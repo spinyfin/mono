@@ -81,6 +81,78 @@ pub struct SettingSnapshot {
     pub enabled: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Snapshot of one registered string/selection per-installation setting.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct StringSettingSnapshot {
+    /// Stable setting key (e.g. `"coordinator.model"`).
+    pub key: String,
+    /// Human-readable description rendered in settings UIs.
+    pub description: String,
+    /// Registry default value.
+    pub default_value: String,
+    /// Current persisted (or default) setting value.
+    pub value: String,
+    /// Preset option values presented by pickers.
+    #[serde(default)]
+    pub allowed_values: Vec<String>,
+    /// Whether custom validated values outside `allowed_values` are accepted.
+    #[serde(default)]
+    #[builder(default)]
+    pub allows_custom: bool,
+}
+
+/// Desired versus running model and effort state for one coordinator lane.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CoordinatorConfigStatus {
+    /// Effective desired model (environment override when active, else configured setting).
+    pub model: String,
+    /// Desired reasoning effort level.
+    pub effort: String,
+    /// Persisted setting value, independent of any environment override.
+    pub configured_model: String,
+    /// Environment variable overriding `model`, when active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_override_var: Option<String>,
+    /// Value supplied by `env_override_var`, when active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_override_value: Option<String>,
+    /// Whether a coordinator session is currently running.
+    #[serde(default)]
+    #[builder(default)]
+    pub running: bool,
+    /// Model the currently running session launched with, when `running` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_model: Option<String>,
+    /// Effort the currently running session launched with, when `running` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_effort: Option<String>,
+    /// True when the running session's model or effort differs from desired settings.
+    #[serde(default)]
+    #[builder(default)]
+    pub restart_pending: bool,
+    /// True when the coordinator is currently evaluating an active event.
+    #[serde(default)]
+    #[builder(default)]
+    pub busy: bool,
+    /// Whether this coordinator lane is enabled.
+    #[serde(default = "default_true")]
+    #[builder(default = true)]
+    pub enabled: bool,
+}
+
+/// Combined desired-vs-running configuration snapshot for both coordinators.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CoordinatorsConfigSnapshot {
+    pub interactive: CoordinatorConfigStatus,
+    pub background: CoordinatorConfigStatus,
+}
+
 /// Persisted `[backup.offsite]` configuration. Wire type for
 /// `FrontendEvent::OffsiteBackupSettings`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

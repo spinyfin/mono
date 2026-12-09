@@ -328,6 +328,13 @@ impl ServerState {
         }
     }
 
+    pub(super) async fn push_to_app_session(&self, event: FrontendEvent) {
+        let sink = self.app_session.lock().await.as_ref().map(|handle| handle.sink.clone());
+        if let Some(sink) = sink {
+            send_push(&sink, event);
+        }
+    }
+
     pub(super) fn allocate_session_id(&self) -> String {
         format!(
             "session-{}-{}",

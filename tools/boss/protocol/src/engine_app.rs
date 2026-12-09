@@ -123,6 +123,10 @@ pub struct AttachCoordinatorPaneInput {
     pub session_name: String,
     pub spawn_token: String,
     pub model: String,
+    /// Effort level the coordinator session launched with, when explicitly set
+    /// (omitted for `"default"` or pre-effort records).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// Absolute tmux binary selected by the engine preflight.
     pub tmux_program: String,
     /// Explicit private tmux socket path used to attach the coordinator.
@@ -480,6 +484,7 @@ mod tests {
             session_name: "boss-coordinator".into(),
             spawn_token: "opaque-token".into(),
             model: "opus".into(),
+            effort: None,
             tmux_program: "/opt/homebrew/bin/tmux".into(),
             tmux_socket_path: "/state/boss/tmux.sock".into(),
             coordinator_update_available_version: None,
@@ -514,6 +519,7 @@ mod tests {
             session_name: "boss-coordinator".into(),
             spawn_token: "opaque-token".into(),
             model: "opus".into(),
+            effort: None,
             tmux_program: "/opt/homebrew/bin/tmux".into(),
             tmux_socket_path: "/state/boss/tmux.sock".into(),
             coordinator_update_available_version: Some("2.2.0".into()),

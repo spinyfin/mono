@@ -197,28 +197,97 @@ fn branch_naming_default_is_boss_exec_prefix() {
 
 #[test]
 fn engine_pool_config_round_trips_through_serde() {
+    let coordinators = CoordinatorsConfigSnapshot {
+        interactive: CoordinatorConfigStatus::builder()
+            .model("fable")
+            .effort("high")
+            .configured_model("opus")
+            .env_override_var("BOSS_COORDINATOR_MODEL")
+            .env_override_value("fable")
+            .running(true)
+            .running_model("opus")
+            .running_effort("default")
+            .restart_pending(true)
+            .busy(false)
+            .enabled(true)
+            .build(),
+        background: CoordinatorConfigStatus::builder()
+            .model("sonnet")
+            .effort("medium")
+            .configured_model("sonnet")
+            .running(false)
+            .restart_pending(false)
+            .busy(false)
+            .enabled(true)
+            .build(),
+    };
     let event = FrontendEvent::EnginePoolConfig {
         worker_slots: 8,
         automation_slots: 3,
         review_slots: 8,
-        coordinator_model: "opus".to_string(),
+        coordinator_model: "fable".to_string(),
+        coordinator_effort: Some("high".to_string()),
+        coordinators: Some(coordinators.clone()),
     };
     let json = serde_json::to_string(&event).unwrap();
     assert!(json.contains("\"type\":\"engine_pool_config\""), "serialized: {json}");
     assert!(json.contains("\"worker_slots\":8"), "serialized: {json}");
     assert!(json.contains("\"automation_slots\":3"), "serialized: {json}");
     assert!(json.contains("\"review_slots\":8"), "serialized: {json}");
+    assert!(json.contains("\"coordinator_effort\":\"high\""), "serialized: {json}");
     let parsed: FrontendEvent = serde_json::from_str(&json).unwrap();
     match parsed {
         FrontendEvent::EnginePoolConfig {
             worker_slots,
             automation_slots,
             review_slots,
-            coordinator_model: _,
+            coordinator_model,
+            coordinator_effort,
+            coordinators: parsed_coordinators,
         } => {
             assert_eq!(worker_slots, 8);
             assert_eq!(automation_slots, 3);
             assert_eq!(review_slots, 8);
+            assert_eq!(coordinator_model, "fable");
+            assert_eq!(coordinator_effort.as_deref(), Some("high"));
+            assert_eq!(parsed_coordinators, Some(coordinators));
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+
+    // Legacy payloads without coordinator_effort / coordinators still deserialize.
+    let legacy = r#"{"type":"engine_pool_config","worker_slots":4,"automation_slots":1,"review_slots":2,"coordinator_model":"opus"}"#;
+    match serde_json::from_str::<FrontendEvent>(legacy).unwrap() {
+        FrontendEvent::EnginePoolConfig {
+            coordinator_effort,
+            coordinators,
+            ..
+        } => {
+            assert_eq!(coordinator_effort, None);
+            assert_eq!(coordinators, None);
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+}
+
+#[test]
+fn set_setting_is_backward_compatible_for_bool_and_string() {
+    let legacy_bool = r#"{"type":"set_setting","key":"default_pr_draft_mode","enabled":true}"#;
+    match serde_json::from_str::<FrontendRequest>(legacy_bool).unwrap() {
+        FrontendRequest::SetSetting { key, enabled, value } => {
+            assert_eq!(key, "default_pr_draft_mode");
+            assert_eq!(enabled, Some(true));
+            assert_eq!(value, None);
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+
+    let string_req = r#"{"type":"set_setting","key":"coordinator.model","value":"sonnet"}"#;
+    match serde_json::from_str::<FrontendRequest>(string_req).unwrap() {
+        FrontendRequest::SetSetting { key, enabled, value } => {
+            assert_eq!(key, "coordinator.model");
+            assert_eq!(enabled, None);
+            assert_eq!(value.as_deref(), Some("sonnet"));
         }
         other => panic!("unexpected variant: {other:?}"),
     }

@@ -118,6 +118,9 @@ pub const DEFAULT_ENABLE_DISPATCH_READY_BUS: bool = false;
 /// higher tier — no code change required.
 pub const DEFAULT_COORDINATOR_MODEL: &str = "opus";
 
+/// Environment variable overriding the interactive coordinator model setting.
+pub const COORDINATOR_MODEL_ENV: &str = "BOSS_COORDINATOR_MODEL";
+
 /// Environment variable naming the ACP adapter command for the chat-backed
 /// coordinator (e.g. `node /path/to/claude-agent-acp/dist/index.js` or
 /// `/path/to/claude-agent-acp`). Parsed with shell quoting (`shlex::split`).
@@ -275,6 +278,9 @@ pub struct WorkConfig {
     /// higher tier without a code change.
     #[builder(default = DEFAULT_COORDINATOR_MODEL.to_owned())]
     pub coordinator_model: String,
+    /// Nonblank `BOSS_COORDINATOR_MODEL` environment override when present.
+    /// Takes explicit precedence over persisted `coordinator.model` settings.
+    pub coordinator_model_env_override: Option<String>,
     /// Optional explicit command line (program + args) for the Claude ACP
     /// adapter used when the coordinator runs on the chat backend. Loaded from
     /// [`COORDINATOR_ACP_ADAPTER_CMD_ENV`]; `None` falls back to finding
@@ -337,9 +343,11 @@ impl WorkConfig {
         let enable_dispatch_ready_bus =
             lookup_bool(&lookup, "BOSS_ENABLE_DISPATCH_READY_BUS")?.unwrap_or(DEFAULT_ENABLE_DISPATCH_READY_BUS);
         let progression = load_progression_settings(&lookup)?;
-        let coordinator_model = lookup_string(&lookup, "BOSS_COORDINATOR_MODEL")
+        let coordinator_model_env_override = lookup_string(&lookup, COORDINATOR_MODEL_ENV)
             .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty());
+        let coordinator_model = coordinator_model_env_override
+            .clone()
             .unwrap_or_else(|| DEFAULT_COORDINATOR_MODEL.to_owned());
         let coordinator_acp_adapter_cmd = match lookup_string(&lookup, COORDINATOR_ACP_ADAPTER_CMD_ENV) {
             Some(raw) if !raw.trim().is_empty() => {
@@ -366,6 +374,7 @@ impl WorkConfig {
             .enable_dispatch_ready_bus(enable_dispatch_ready_bus)
             .progression(progression)
             .coordinator_model(coordinator_model)
+            .maybe_coordinator_model_env_override(coordinator_model_env_override)
             .maybe_coordinator_acp_adapter_cmd(coordinator_acp_adapter_cmd)
             .hub(crate::hub::HubConfig::load_from(&lookup)?)
             .build())
@@ -1111,6 +1120,7 @@ mod tests {
         .expect("config loads");
         assert_eq!(config.coordinator_model, DEFAULT_COORDINATOR_MODEL);
         assert_eq!(config.coordinator_model, "opus");
+        assert_eq!(config.coordinator_model_env_override, None);
 
         let config = WorkConfig::load_from(|k| match k {
             "BOSS_COORDINATOR_MODEL" => Some(OsString::from("fable")),
@@ -1119,6 +1129,7 @@ mod tests {
         })
         .expect("config loads");
         assert_eq!(config.coordinator_model, "fable");
+        assert_eq!(config.coordinator_model_env_override.as_deref(), Some("fable"));
     }
 
     /// A blank or whitespace-only `BOSS_COORDINATOR_MODEL` must fall back to
@@ -1141,6 +1152,7 @@ mod tests {
                 config.coordinator_model, DEFAULT_COORDINATOR_MODEL,
                 "blank env value {blank:?} must fall back to the default"
             );
+            assert_eq!(config.coordinator_model_env_override, None);
         }
     }
 

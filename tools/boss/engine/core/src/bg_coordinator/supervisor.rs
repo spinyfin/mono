@@ -39,6 +39,8 @@ pub struct Supervisor {
     pub feature_flags: Arc<FeatureFlagsStore>,
     pub publisher: Arc<dyn boss_execution_contracts::ExecutionPublisher>,
     pub design_docs: Arc<boss_engine_design_docs::DesignDocsService>,
+    /// Optional wakeup signal fired when background coordinator settings change.
+    pub wake: Option<Arc<tokio::sync::Notify>>,
     #[builder(default = POLL)]
     pub poll_interval: Duration,
     #[builder(default = Duration::from_secs(boss_protocol::GATEKEEPER_TIMEOUT_SWEEP_INTERVAL_SECS))]
@@ -245,6 +247,12 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
             flag_generation = Some(generation);
             tokio::select! {
                 _ = stop.changed() => break,
+                _ = async {
+                    match &supervisor.wake {
+                        Some(notify) => notify.notified().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
                 Some(event) = cancels.recv() => {
                     if let Some(session) = &session {
                         match dispatcher.cancel(session, &event).await {
@@ -291,25 +299,90 @@ impl Supervisor {
         let events = self.host.db.active_bg_coordinator_events()?;
         *demand |= !events.is_empty();
         let healthy = session.is_some();
+        let mut checked = false;
+        // Retire a running or adopted session whose (model, effort) no longer
+        // matches desired settings BEFORE `dispatcher.drain` can assign a
+        // queued event to the stale generation — strictly at an idle boundary.
+        if let Some(live) = session.as_ref() {
+            self.host.check(live).await?;
+            checked = true;
+            if !self.host.session_matches_desired_config(&live.record) {
+                let has_evaluating = events
+                    .iter()
+                    .any(|event| event.state == boss_protocol::GatekeeperEventState::Evaluating);
+                let service_idle = live.service.is_idle().await?;
+                if !has_evaluating && service_idle {
+                    tracing::info!(
+                        running_model = %live.record.model,
+                        running_effort = ?live.record.effort,
+                        desired_model = %self.host.desired_model(),
+                        desired_effort = %self.host.desired_effort(),
+                        "background coordinator settings changed; retiring idle session"
+                    );
+                    self.host.retire(session.take()).await?;
+                    *demand = !events.is_empty();
+                    checked = false;
+                }
+            }
+        }
         if session.is_none() && *demand {
             *session = Some(self.host.launch().await?);
             *last_active = Instant::now();
+            checked = false;
         }
         if let Some(live) = session.as_ref() {
-            self.host.check(live).await?;
-            if dispatcher.drain(live).await? {
+            if !checked {
+                self.host.check(live).await?;
+            }
+            // When the live session's (model, effort) differs from desired settings,
+            // only reconcile existing Evaluating events; do not claim new Queued
+            // events onto the stale generation. Once idle, retire below, launch the
+            // replacement, and claim from there.
+            let cancelled = if self.host.session_matches_desired_config(&live.record) {
+                dispatcher.drain(live).await?
+            } else {
+                dispatcher.drain_reconcile_only(live).await?
+            };
+            if cancelled {
                 cancelled_at.get_or_insert(Instant::now());
             }
-            let idle = live.service.is_idle().await? && self.host.db.active_bg_coordinator_events()?.is_empty();
+            let current_events = self.host.db.active_bg_coordinator_events()?;
+            let service_idle = live.service.is_idle().await?;
+            let has_evaluating = current_events
+                .iter()
+                .any(|event| event.state == boss_protocol::GatekeeperEventState::Evaluating);
+            let idle = service_idle && current_events.is_empty();
             if !idle {
                 *last_active = Instant::now();
             }
+            let config_mismatch_idle =
+                !self.host.session_matches_desired_config(&live.record) && !has_evaluating && service_idle;
             let peak_context = self
                 .host
                 .db
                 .bg_coordinator_peak_context(&live.record.spawn_token)?
                 .max(live.service.peak_context_tokens().await?);
-            if should_rotate(
+            if config_mismatch_idle {
+                tracing::info!(
+                    running_model = %live.record.model,
+                    running_effort = ?live.record.effort,
+                    desired_model = %self.host.desired_model(),
+                    desired_effort = %self.host.desired_effort(),
+                    "background coordinator settings changed; retiring newly idle session"
+                );
+                self.host.retire(session.take()).await?;
+                *demand = !current_events.is_empty();
+                if *demand {
+                    *session = Some(self.host.launch().await?);
+                    *last_active = Instant::now();
+                    if let Some(replacement) = session.as_ref()
+                        && self.host.session_matches_desired_config(&replacement.record)
+                        && dispatcher.drain(replacement).await?
+                    {
+                        cancelled_at.get_or_insert(Instant::now());
+                    }
+                }
+            } else if should_rotate(
                 idle,
                 peak_context,
                 self.host.db.bg_coordinator_finished_count(&live.record.spawn_token)?,

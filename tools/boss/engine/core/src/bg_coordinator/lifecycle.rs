@@ -6,8 +6,9 @@ use boss_engine_coordinator_chat::{ChatService, CredentialRedactor, HostEndpoint
 use boss_tmux::{DisplayField, KillSessionError, NewSession, Tmux};
 use boss_work_db::bg_coordinator::BgCoordinatorRecord;
 
-use super::{BgCoordinatorObserver, environment};
+use super::{BgCoordinatorObserver, BgRunningSession, environment};
 use crate::coordinator_tmux::chat_backend::{self, ChatLaunchContext};
+use crate::settings::{BG_COORDINATOR_EFFORT_SETTING, BG_COORDINATOR_MODEL_SETTING, SettingsStore};
 use crate::work::{CoordinatorTmuxRecord, WorkDb};
 
 pub const SESSION: &str = "boss-bg-coordinator";
@@ -19,6 +20,7 @@ pub struct Host {
     pub paths: environment::Paths,
     pub engine_socket: std::path::PathBuf,
     pub observer: Arc<dyn BgCoordinatorObserver>,
+    pub settings: Option<Arc<SettingsStore>>,
     #[builder(default = "opus".to_owned())]
     pub model: String,
     #[builder(default = "medium".to_owned())]
@@ -33,6 +35,23 @@ pub struct Session {
 }
 
 impl Host {
+    pub fn desired_model(&self) -> String {
+        self.settings
+            .as_ref()
+            .and_then(|store| store.get_string(BG_COORDINATOR_MODEL_SETTING))
+            .unwrap_or_else(|| self.model.clone())
+    }
+
+    pub fn desired_effort(&self) -> String {
+        self.settings
+            .as_ref()
+            .and_then(|store| store.get_string(BG_COORDINATOR_EFFORT_SETTING))
+            .unwrap_or_else(|| self.effort.clone())
+    }
+
+    pub fn session_matches_desired_config(&self, record: &BgCoordinatorRecord) -> bool {
+        record.model == self.desired_model() && record.effort.as_deref() == Some(self.desired_effort().as_str())
+    }
     pub fn context(&self, token: &str) -> ChatLaunchContext {
         let db = self.db.clone();
         let spawn_token = token.to_owned();
@@ -121,18 +140,26 @@ impl Host {
             Some(&self.context(&record.spawn_token)),
         )
         .await?;
+        self.observer.running_session(Some(BgRunningSession {
+            spawn_token: record.spawn_token.clone(),
+            model: record.model.clone(),
+            effort: record.effort.clone(),
+        }));
         Ok(Some(Session { record, service }))
     }
 
     pub async fn launch(&self) -> Result<Session> {
-        let settings = environment::provision(&self.paths, &self.effort)?;
+        let model = self.desired_model();
+        let effort = self.desired_effort();
+        let settings = environment::provision(&self.paths, &effort)?;
         let preflight = chat_backend::run_preflight(Some(&self.chat)).await?;
         chat_backend::ensure_private_socket_dir(&self.paths.host_socket)?;
         let generation = chat_backend::create_generation(self.paths.generations.clone())?;
         let mut record = BgCoordinatorRecord::builder()
             .spawn_token(crate::engine_control::generate_token())
             .generation_id(generation.id())
-            .model(&self.model)
+            .model(&model)
+            .effort(&effort)
             .started_at(boss_engine_utils::epoch_time::now_epoch_secs())
             .build();
         // Persist intent before tmux creation so an interrupted setup can be
@@ -177,7 +204,7 @@ impl Host {
         chat_backend::initialize_acp_session(
             &endpoint,
             &self.paths.directory,
-            &self.model,
+            &model,
             Some(&settings),
             self.chat.setup_timeout,
         )
@@ -194,6 +221,11 @@ impl Host {
             self.chat.service_live_timeout,
         )
         .await?;
+        self.observer.running_session(Some(BgRunningSession {
+            spawn_token: record.spawn_token.clone(),
+            model: record.model.clone(),
+            effort: record.effort.clone(),
+        }));
         Ok(Session { record, service })
     }
 
@@ -222,6 +254,7 @@ impl Host {
         // teardown later errors.
         self.observer.bind(None);
         self.observer.trust_root(None);
+        self.observer.running_session(None);
         if let Some(session) = session {
             session.service.shutdown().await;
         }

@@ -90,6 +90,7 @@ pub struct CoordinatorSpawn<'a> {
     pub(crate) tmux: &'a Tmux,
     pub(crate) create_tmux: &'a Tmux,
     pub(crate) model: &'a str,
+    pub(crate) effort: Option<&'a str>,
     pub(crate) working_directory: &'a Path,
     pub(crate) version_probe: &'a dyn ClaudeVersionProbe,
     /// GitHub reader for each product's `BOSS_COORDINATOR.md`, injected
@@ -1141,6 +1142,7 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
         work_db,
         create_tmux: tmux,
         model,
+        effort,
         working_directory,
         version_probe,
         design_docs,
@@ -1166,12 +1168,13 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
     let previous = work_db
         .coordinator_tmux_record()?
         .and_then(|r| PreviousSession::from_record(&r));
+    let effort = inbox::non_default_effort(effort);
     let spawn_token = generate_token();
     if backend == CoordinatorBackend::Chat {
-        work_db.record_coordinator_tmux_spawn_intent_with_backend(
+        work_db.record_coordinator_tmux_spawn_intent_with_backend_and_effort(
             COORDINATOR_SESSION_NAME,
             &spawn_token,
-            model,
+            (model, effort),
             None,
             backend,
             (None, experiment_arms, Some(reason.audit_label())),
@@ -1190,10 +1193,10 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
         None => version_probe.probe().await,
     };
     let chat_generation_id = chat_plan.as_ref().map(|plan| plan.generation.id().to_owned());
-    work_db.record_coordinator_tmux_spawn_intent_with_backend(
+    work_db.record_coordinator_tmux_spawn_intent_with_backend_and_effort(
         COORDINATOR_SESSION_NAME,
         &spawn_token,
-        model,
+        (model, effort),
         claude_version.as_deref(),
         backend,
         (
@@ -1250,7 +1253,7 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
             .context("checking python3 for coordinator terminal input")?;
         crate::driver::initial_prompt::provision(&input_dir, &input_dir, &initial_prompt, &crate::driver::ClaudeDriver)
             .context("provisioning coordinator terminal input")?;
-        let launch = inbox::relay_launch_command(&input_dir, "claude", model);
+        let launch = inbox::relay_launch_command_with_effort(&input_dir, "claude", model, effort);
         format!(
             "{}unset ANTHROPIC_API_KEY; {launch}",
             crate::runner::pane_spawn::path_prepend_clause("BOSS_BIN_DIR")
@@ -1278,9 +1281,28 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
         .await?;
 
     let chat_service = if let Some(plan) = chat_plan {
+        let owned_chat = effort
+            .map(|level| -> Result<_> {
+                let mut ctx = chat.cloned().unwrap_or_default();
+                ctx.inbound_settings_json = Some(inbox::coordinator_inline_settings_json(
+                    ctx.inbound_settings_json.as_deref(),
+                    Some(level),
+                )?);
+                Ok(ctx)
+            })
+            .transpose()?;
+        let effective_chat = owned_chat.as_ref().or(chat);
         Some(
-            chat_backend::complete_chat_launch(work_db, tmux, &spawn_token, model, working_directory, chat, plan)
-                .await?,
+            chat_backend::complete_chat_launch(
+                work_db,
+                tmux,
+                &spawn_token,
+                model,
+                working_directory,
+                effective_chat,
+                plan,
+            )
+            .await?,
         )
     } else {
         None
@@ -1302,6 +1324,7 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
             spawn_token,
             spawn_state: "created".to_owned(),
             model: model.to_owned(),
+            effort: effort.map(str::to_owned),
             launched_claude_version: claude_version,
             spawned_at,
             pane_id: Some(pane_id),
@@ -1909,6 +1932,7 @@ mod tests {
             tmux,
             create_tmux,
             model,
+            effort: None,
             working_directory,
             version_probe,
             design_docs: offline_design_docs(),

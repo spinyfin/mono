@@ -2881,4 +2881,74 @@ mod persistence_regressions {
         assert_eq!(detail("inferred", "model_from_launch_tuple").as_deref(), Some("opus"));
         assert_eq!(detail("synth", "synthetic_model").as_deref(), Some("sonnet"));
     }
+
+    #[tokio::test]
+    async fn historical_usage_slices_are_never_relabeled_when_configured_settings_change() {
+        let (_db_dir, db) = crate::test_support::open_db();
+        let dir = tempfile::TempDir::new().unwrap();
+        let (working_dir, claude_config, projects_dir) = super::tests::setup_projects_dir(&dir);
+
+        let settings = crate::settings::SettingsStore::new(dir.path().join("settings.toml"));
+        settings
+            .set_string(crate::settings::COORDINATOR_MODEL_SETTING, "opus")
+            .unwrap();
+
+        // First generation runs on opus and writes transcript usage.
+        let sess1_path = projects_dir.join("sess-opus.jsonl");
+        std::fs::write(
+            &sess1_path,
+            concat!(
+                r#"{"type":"assistant","timestamp":"2026-11-25T10:05:00Z","message":{"id":"msg-opus-1","model":"claude-opus-4-6","usage":{"input_tokens":100,"output_tokens":25,"cache_creation_input_tokens":0,"cache_read_input_tokens":500}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let recorder = CoordinatorUsageRecorder::for_claude_transcripts();
+        let ctx1 = CoordinatorUsageContext::builder()
+            .working_directory(working_dir.clone())
+            .claude_config_dir(claude_config.clone())
+            .live_record(super::tests::live_record("tok-opus", "opus", 1_795_514_000))
+            .now_epoch_s(1_795_520_000)
+            .build();
+        assert_eq!(recorder.sync(&db, &ctx1).await.unwrap(), 1);
+
+        // User changes configured settings to sonnet and a new generation starts on sonnet.
+        settings
+            .set_string(crate::settings::COORDINATOR_MODEL_SETTING, "sonnet")
+            .unwrap();
+        let sess2_path = projects_dir.join("sess-sonnet.jsonl");
+        std::fs::write(
+            &sess2_path,
+            concat!(
+                r#"{"type":"assistant","timestamp":"2026-11-25T11:05:00Z","message":{"id":"msg-sonnet-1","model":"claude-sonnet-4-5","usage":{"input_tokens":200,"output_tokens":50,"cache_creation_input_tokens":0,"cache_read_input_tokens":800}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let ctx2 = CoordinatorUsageContext::builder()
+            .working_directory(working_dir)
+            .claude_config_dir(claude_config)
+            .live_record(super::tests::live_record("tok-sonnet", "sonnet", 1_795_604_400))
+            .now_epoch_s(1_795_608_000)
+            .build();
+        assert_eq!(recorder.sync(&db, &ctx2).await.unwrap(), 1);
+
+        let records = db.cost_records_for_window(0, i64::MAX).unwrap();
+        assert_eq!(records.len(), 2);
+        let opus_row = records
+            .iter()
+            .find(|r| r.model.as_deref() == Some("claude-opus-4-6"))
+            .expect("historical opus slice must retain claude-opus-4-6");
+        assert_eq!(opus_row.input_tokens, Some(100));
+        assert_eq!(opus_row.execution_model.as_deref(), Some("opus"));
+
+        let sonnet_row = records
+            .iter()
+            .find(|r| r.model.as_deref() == Some("claude-sonnet-4-5"))
+            .expect("new sonnet slice must be recorded under claude-sonnet-4-5");
+        assert_eq!(sonnet_row.input_tokens, Some(200));
+        assert_eq!(sonnet_row.execution_model.as_deref(), Some("sonnet"));
+    }
 }

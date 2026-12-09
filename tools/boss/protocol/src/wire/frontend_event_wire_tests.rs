@@ -623,6 +623,8 @@ fn tag_cases() -> Vec<TagCase> {
                 automation_slots: 2,
                 review_slots: 2,
                 coordinator_model: "claude-opus-4-8".into(),
+                coordinator_effort: Some("high".into()),
+                coordinators: None,
             },
             expected_tag: "engine_pool_config",
         },
@@ -1546,7 +1548,11 @@ fn tag_cases() -> Vec<TagCase> {
         },
         TagCase {
             label: "SettingsList",
-            event: FrontendEvent::SettingsList { settings: vec![] },
+            event: FrontendEvent::SettingsList {
+                settings: vec![],
+                string_settings: vec![],
+                coordinators: None,
+            },
             expected_tag: "settings_list",
         },
         TagCase {
@@ -1567,6 +1573,8 @@ fn tag_cases() -> Vec<TagCase> {
             event: FrontendEvent::SettingSet {
                 key: "some_setting".into(),
                 enabled: true,
+                value: None,
+                coordinators: None,
             },
             expected_tag: "setting_set",
         },

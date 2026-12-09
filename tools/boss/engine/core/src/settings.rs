@@ -40,8 +40,157 @@ pub struct IntSettingSpec {
     pub max: i64,
 }
 
-/// Startup-only agent selections; unknown model slugs are validated by ACP.
-pub const STRING_DEFAULTS: &[(&str, &str)] = &[("bg_coordinator.model", "opus"), ("bg_coordinator.effort", "medium")];
+/// Validation rule for a registered string setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StringSettingValidation {
+    /// Value must match one of [`StringSettingSpec::allowed_values`] verbatim.
+    AllowedOptionsOnly,
+    /// Value must be an adapter-confirmed Claude alias (`opus`, `sonnet`,
+    /// `fable`, `haiku`, optional `[1m]`/`[200k]` suffix) or a versioned full
+    /// Claude model id (`claude-<segments>` with `[a-z0-9.-]`, at least two
+    /// segments after `claude-`, at least one digit, optional `[1m]`/`[200k]`).
+    ClaudeCoordinatorModel,
+}
+
+/// One registered string/selection setting.
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
+pub struct StringSettingSpec {
+    pub key: &'static str,
+    pub description: &'static str,
+    pub default_value: &'static str,
+    pub allowed_values: &'static [&'static str],
+    pub allows_custom: bool,
+    pub validation: StringSettingValidation,
+}
+
+impl StringSettingSpec {
+    pub fn validate(&self, value: &str) -> Result<()> {
+        match self.validation {
+            StringSettingValidation::AllowedOptionsOnly => {
+                if self.allowed_values.contains(&value) {
+                    Ok(())
+                } else {
+                    anyhow::bail!(
+                        "setting {:?} must be one of: {}",
+                        self.key,
+                        self.allowed_values.join(", ")
+                    )
+                }
+            }
+            StringSettingValidation::ClaudeCoordinatorModel => validate_claude_coordinator_model(value)
+                .with_context(|| format!("invalid value for setting {:?}", self.key)),
+        }
+    }
+}
+
+/// Snapshot of one registered string setting's metadata and current value.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct StringSettingSnapshot {
+    pub key: String,
+    pub description: String,
+    pub default_value: String,
+    pub value: String,
+    pub allowed_values: Vec<String>,
+    pub allows_custom: bool,
+}
+
+pub const COORDINATOR_MODEL_SETTING: &str = "coordinator.model";
+pub const COORDINATOR_EFFORT_SETTING: &str = "coordinator.effort";
+pub const BG_COORDINATOR_MODEL_SETTING: &str = "bg_coordinator.model";
+pub const BG_COORDINATOR_EFFORT_SETTING: &str = "bg_coordinator.effort";
+
+const CLAUDE_COORDINATOR_MODEL_OPTIONS: &[&str] = &["opus", "sonnet", "fable"];
+const CLAUDE_COORDINATOR_ACCEPTED_ALIASES: &[&str] = &["opus", "sonnet", "fable", "haiku"];
+const INTERACTIVE_EFFORT_OPTIONS: &[&str] = &["default", "low", "medium", "high", "xhigh", "max"];
+const BACKGROUND_EFFORT_OPTIONS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// Validate a Claude coordinator model slug strictly.
+///
+/// Accepts adapter-confirmed aliases (`opus`, `sonnet`, `fable`, `haiku`) and
+/// versioned full Claude model IDs (`claude-<segments>` with `[a-z0-9.-]`, at
+/// least two hyphen-separated segments after `claude-`, at least one digit),
+/// each with an optional `[1m]` or `[200k]` context-window suffix.
+///
+/// Rejects empty/blank strings, whitespace, uppercase/control/shell characters,
+/// `default`, unversioned bogus strings, and non-Claude models.
+pub fn validate_claude_coordinator_model(raw: &str) -> Result<()> {
+    if raw.is_empty() {
+        anyhow::bail!("Claude coordinator model must not be empty");
+    }
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        anyhow::bail!("Claude coordinator model must not contain whitespace or control characters: {raw:?}");
+    }
+    let base = raw
+        .strip_suffix("[1m]")
+        .or_else(|| raw.strip_suffix("[200k]"))
+        .unwrap_or(raw);
+    if CLAUDE_COORDINATOR_ACCEPTED_ALIASES.contains(&base) {
+        return Ok(());
+    }
+    if let Some(rest) = base.strip_prefix("claude-") {
+        if rest.is_empty()
+            || !rest
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        {
+            anyhow::bail!("Claude coordinator model contains invalid characters: {raw:?}");
+        }
+        if !rest.bytes().any(|b| b.is_ascii_digit()) {
+            anyhow::bail!("full Claude model ID must include a version digit: {raw:?}");
+        }
+        let segments: Vec<&str> = rest.split('-').collect();
+        if segments.len() < 2
+            || segments
+                .iter()
+                .any(|seg| seg.is_empty() || seg.starts_with('.') || seg.ends_with('.') || seg.contains(".."))
+        {
+            anyhow::bail!("full Claude model ID must have at least two valid segments after `claude-`: {raw:?}");
+        }
+        return Ok(());
+    }
+    anyhow::bail!(
+        "unsupported Claude coordinator model {raw:?}; expected one of opus, sonnet, fable, haiku, or a versioned `claude-...` model ID (optional [1m]/[200k] suffix)"
+    )
+}
+
+/// Static registry of string/selection settings. Read with
+/// [`SettingsStore::get_string`]; write with [`SettingsStore::set_string`].
+pub const STRING_REGISTRY: &[StringSettingSpec] = &[
+    StringSettingSpec {
+        key: COORDINATOR_MODEL_SETTING,
+        description: "Claude model for the interactive coordinator session (overridden when BOSS_COORDINATOR_MODEL is set).",
+        default_value: "opus",
+        allowed_values: CLAUDE_COORDINATOR_MODEL_OPTIONS,
+        allows_custom: true,
+        validation: StringSettingValidation::ClaudeCoordinatorModel,
+    },
+    StringSettingSpec {
+        key: COORDINATOR_EFFORT_SETTING,
+        description: "Reasoning effort level for the interactive coordinator session.",
+        default_value: "default",
+        allowed_values: INTERACTIVE_EFFORT_OPTIONS,
+        allows_custom: false,
+        validation: StringSettingValidation::AllowedOptionsOnly,
+    },
+    StringSettingSpec {
+        key: BG_COORDINATOR_MODEL_SETTING,
+        description: "Claude model for the unattended background coordinator session.",
+        default_value: "opus",
+        allowed_values: CLAUDE_COORDINATOR_MODEL_OPTIONS,
+        allows_custom: true,
+        validation: StringSettingValidation::ClaudeCoordinatorModel,
+    },
+    StringSettingSpec {
+        key: BG_COORDINATOR_EFFORT_SETTING,
+        description: "Reasoning effort level for the unattended background coordinator session.",
+        default_value: "medium",
+        allowed_values: BACKGROUND_EFFORT_OPTIONS,
+        allows_custom: false,
+        validation: StringSettingValidation::AllowedOptionsOnly,
+    },
+];
 
 /// Presence in `settings.toml` is a hard error so a stale empty list cannot
 /// silently select a hosting mode that no longer exists.
@@ -167,7 +316,7 @@ struct FileShape {
     settings: HashMap<String, toml::Value>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct SettingsState {
     booleans: HashMap<String, bool>,
     /// The `[backup]` table. Not a boolean setting (it is read straight from
@@ -193,11 +342,20 @@ fn lookup_nested<'a>(settings: &'a HashMap<String, toml::Value>, key: &str) -> O
     Some(current)
 }
 
+#[cfg(test)]
+type BeforeWriteHook = std::sync::Arc<dyn Fn(&SettingsState) -> Result<()> + Send + Sync>;
+
 /// Thread-safe store. In-memory overrides keyed by setting key;
 /// falls back to registry default for any key not in the map.
 pub struct SettingsStore {
     path: PathBuf,
     state: Mutex<SettingsState>,
+    /// Serializes disk writes (and `load()`) across candidate construction,
+    /// temp-file write, atomic rename, and state publication. Lock order:
+    /// always acquire `write_lock` before `state`.
+    write_lock: Mutex<()>,
+    #[cfg(test)]
+    before_write_hook: Mutex<Option<BeforeWriteHook>>,
 }
 
 impl SettingsStore {
@@ -205,6 +363,9 @@ impl SettingsStore {
         Self {
             path,
             state: Mutex::new(SettingsState::default()),
+            write_lock: Mutex::new(()),
+            #[cfg(test)]
+            before_write_hook: Mutex::new(None),
         }
     }
 
@@ -220,6 +381,7 @@ impl SettingsStore {
     /// (all defaults). A parse error returns `Err` without touching the
     /// in-memory map.
     pub fn load(&self) -> Result<()> {
+        let _write_guard = self.write_lock.lock().expect("settings write lock poisoned");
         let contents = match std::fs::read_to_string(&self.path) {
             Ok(s) => s,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -238,16 +400,22 @@ impl SettingsStore {
             backup: parsed.settings.get(BACKUP_TABLE_KEY).cloned(),
             ..SettingsState::default()
         };
-        for (key, _) in STRING_DEFAULTS {
-            if let Some(value) = lookup_nested(&parsed.settings, key) {
+        for spec in STRING_REGISTRY {
+            if let Some(value) = lookup_nested(&parsed.settings, spec.key) {
                 let value = value
                     .as_str()
-                    .filter(|value| !value.trim().is_empty())
-                    .ok_or_else(|| anyhow::anyhow!("setting {key:?} must be a nonempty string"))?;
-                if *key == "bg_coordinator.effort" && !["low", "medium", "high", "xhigh", "max"].contains(&value) {
-                    anyhow::bail!("bg_coordinator.effort must be low, medium, high, xhigh, or max");
+                    .ok_or_else(|| anyhow::anyhow!("setting {:?} must be a string, got {value}", spec.key))?;
+                if let Err(err) = spec.validate(value) {
+                    tracing::warn!(
+                        key = spec.key,
+                        value,
+                        default = spec.default_value,
+                        error = %err,
+                        "settings: ignoring invalid string value on load; using default"
+                    );
+                    continue;
                 }
-                next.strings.insert((*key).to_owned(), value.to_owned());
+                next.strings.insert(spec.key.to_owned(), value.to_owned());
             }
         }
         for spec in INT_REGISTRY {
@@ -310,10 +478,59 @@ impl SettingsStore {
         Some(guard.integers.get(key).copied().unwrap_or(spec.default))
     }
 
+    pub fn is_bool_setting(key: &str) -> bool {
+        REGISTRY.iter().any(|spec| spec.key == key)
+    }
+
+    pub fn is_string_setting(key: &str) -> bool {
+        STRING_REGISTRY.iter().any(|spec| spec.key == key)
+    }
+
     pub fn get_string(&self, key: &str) -> Option<String> {
-        let (_, default) = STRING_DEFAULTS.iter().find(|(name, _)| *name == key)?;
+        let spec = STRING_REGISTRY.iter().find(|spec| spec.key == key)?;
         let guard = self.state.lock().expect("settings lock poisoned");
-        Some(guard.strings.get(key).cloned().unwrap_or_else(|| (*default).to_owned()))
+        Some(
+            guard
+                .strings
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| spec.default_value.to_owned()),
+        )
+    }
+
+    /// Set a registered string setting and atomically persist. Validates before
+    /// writing and publishes to in-memory state only after the atomic rename
+    /// succeeds.
+    pub fn set_string(&self, key: &str, value: &str) -> Result<()> {
+        let spec = STRING_REGISTRY
+            .iter()
+            .find(|spec| spec.key == key)
+            .ok_or_else(|| anyhow::anyhow!("unknown string setting: {key}"))?;
+        spec.validate(value)?;
+        self.update_and_persist(|candidate| {
+            candidate.strings.insert(key.to_owned(), value.to_owned());
+            Ok(())
+        })
+    }
+
+    /// Snapshot of every registered string setting in registry order.
+    pub fn snapshot_string_settings(&self) -> Vec<StringSettingSnapshot> {
+        let guard = self.state.lock().expect("settings lock poisoned");
+        STRING_REGISTRY
+            .iter()
+            .map(|spec| StringSettingSnapshot {
+                key: spec.key.to_owned(),
+                description: spec.description.to_owned(),
+                default_value: spec.default_value.to_owned(),
+                value: guard
+                    .strings
+                    .get(spec.key)
+                    .cloned()
+                    .unwrap_or_else(|| spec.default_value.to_owned()),
+                allowed_values: spec.allowed_values.iter().map(|v| (*v).to_owned()).collect(),
+                allows_custom: spec.allows_custom,
+            })
+            .collect()
     }
 
     /// Convenience for the one-line consumer check.
@@ -326,11 +543,10 @@ impl SettingsStore {
         if !REGISTRY.iter().any(|spec| spec.key == key) {
             anyhow::bail!("unknown setting: {key}");
         }
-        {
-            let mut guard = self.state.lock().expect("settings lock poisoned");
-            guard.booleans.insert(key.to_owned(), enabled);
-        }
-        self.write_to_disk()
+        self.update_and_persist(|candidate| {
+            candidate.booleans.insert(key.to_owned(), enabled);
+            Ok(())
+        })
     }
 
     /// The stored `[backup.offsite]` configuration. `Err` when the section
@@ -368,35 +584,27 @@ impl SettingsStore {
         );
         offsite.insert("keep_daily".to_owned(), toml::Value::Integer(config.keep_daily as i64));
 
-        let mut backup = self
-            .state
-            .lock()
-            .expect("settings lock poisoned")
-            .backup
-            .clone()
-            .and_then(|value| match value {
-                toml::Value::Table(table) => Some(table),
-                _ => None,
-            })
-            .unwrap_or_default();
-        backup.insert("offsite".to_owned(), toml::Value::Table(offsite));
-        let backup = toml::Value::Table(backup);
+        self.update_and_persist(|candidate| {
+            let mut backup = candidate
+                .backup
+                .clone()
+                .and_then(|value| match value {
+                    toml::Value::Table(table) => Some(table),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            backup.insert("offsite".to_owned(), toml::Value::Table(offsite));
+            let backup = toml::Value::Table(backup);
 
-        // Round-trip through the real parser so the stored section is exactly
-        // what the engine will accept at startup.
-        let mut root = toml::Table::new();
-        root.insert(BACKUP_TABLE_KEY.to_owned(), backup.clone());
-        OffsiteConfig::from_toml_str(&toml::to_string(&root).context("serialize backup table")?)?;
+            // Round-trip through the real parser so the stored section is exactly
+            // what the engine will accept at startup.
+            let mut root = toml::Table::new();
+            root.insert(BACKUP_TABLE_KEY.to_owned(), backup.clone());
+            OffsiteConfig::from_toml_str(&toml::to_string(&root).context("serialize backup table")?)?;
 
-        let prior = {
-            let mut guard = self.state.lock().expect("settings lock poisoned");
-            guard.backup.replace(backup)
-        };
-        if let Err(err) = self.write_to_disk() {
-            self.state.lock().expect("settings lock poisoned").backup = prior;
-            return Err(err);
-        }
-        Ok(())
+            candidate.backup = Some(backup);
+            Ok(())
+        })
     }
 
     /// Snapshot of every registered setting in registry order.
@@ -413,32 +621,52 @@ impl SettingsStore {
             .collect()
     }
 
-    fn write_to_disk(&self) -> Result<()> {
-        let serialized = {
-            let guard = self.state.lock().expect("settings lock poisoned");
-            let mut settings = guard
-                .booleans
-                .iter()
-                .map(|(key, value)| (key.clone(), toml::Value::Boolean(*value)))
-                .chain(
-                    guard
-                        .integers
-                        .iter()
-                        .map(|(key, value)| (key.clone(), toml::Value::Integer(*value))),
-                )
-                .chain(
-                    guard
-                        .strings
-                        .iter()
-                        .map(|(key, value)| (key.clone(), toml::Value::String(value.clone()))),
-                )
-                .collect::<HashMap<_, _>>();
-            if let Some(backup) = &guard.backup {
-                settings.insert(BACKUP_TABLE_KEY.to_owned(), backup.clone());
-            }
-            let shape = FileShape { settings };
-            toml::to_string_pretty(&shape).context("serialize settings to TOML")?
-        };
+    fn update_and_persist<F>(&self, mutate: F) -> Result<()>
+    where
+        F: FnOnce(&mut SettingsState) -> Result<()>,
+    {
+        let _write_guard = self.write_lock.lock().expect("settings write lock poisoned");
+        let mut candidate = self.state.lock().expect("settings lock poisoned").clone();
+        mutate(&mut candidate)?;
+        self.write_state_to_disk(&candidate)?;
+        let mut guard = self.state.lock().expect("settings lock poisoned");
+        *guard = candidate;
+        Ok(())
+    }
+
+    fn write_state_to_disk(&self, candidate: &SettingsState) -> Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = self
+            .before_write_hook
+            .lock()
+            .expect("settings hook lock poisoned")
+            .clone()
+        {
+            hook(candidate)?;
+        }
+
+        let mut settings = candidate
+            .booleans
+            .iter()
+            .map(|(key, value)| (key.clone(), toml::Value::Boolean(*value)))
+            .chain(
+                candidate
+                    .integers
+                    .iter()
+                    .map(|(key, value)| (key.clone(), toml::Value::Integer(*value))),
+            )
+            .chain(
+                candidate
+                    .strings
+                    .iter()
+                    .map(|(key, value)| (key.clone(), toml::Value::String(value.clone()))),
+            )
+            .collect::<HashMap<_, _>>();
+        if let Some(backup) = &candidate.backup {
+            settings.insert(BACKUP_TABLE_KEY.to_owned(), backup.clone());
+        }
+        let shape = FileShape { settings };
+        let serialized = toml::to_string_pretty(&shape).context("serialize settings to TOML")?;
 
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
@@ -473,8 +701,9 @@ mod tests {
         assert_eq!(store.get_string("bg_coordinator.model").as_deref(), Some("sonnet"));
         assert_eq!(store.get_string("bg_coordinator.effort").as_deref(), Some("low"));
         std::fs::write(store.path(), "'bg_coordinator.effort' = 'unbounded'\n").unwrap();
-        assert!(store.load().is_err());
-        assert_eq!(store.get_string("bg_coordinator.effort").as_deref(), Some("low"));
+        store.load().unwrap();
+        assert_eq!(store.get_string("bg_coordinator.effort").as_deref(), Some("medium"));
+        assert!(store.set_string("bg_coordinator.effort", "unbounded").is_err());
     }
 
     fn make_store(tmp: &TempDir) -> SettingsStore {
@@ -829,5 +1058,297 @@ mod tests {
         assert!(on_disk.contains("default_pr_draft_mode"));
         assert!(on_disk.contains("true"));
         assert!(!tmp.path().join("settings.toml.tmp").exists());
+    }
+
+    #[test]
+    fn claude_coordinator_model_validation_accepts_valid_and_rejects_invalid() {
+        for valid in [
+            "opus",
+            "sonnet",
+            "fable",
+            "haiku",
+            "opus[1m]",
+            "sonnet[1m]",
+            "fable[1m]",
+            "haiku[200k]",
+            "opus[200k]",
+            "claude-opus-4-6",
+            "claude-sonnet-4-5-20250929",
+            "claude-haiku-4-5",
+            "claude-3-5-sonnet-20241022",
+            "claude-3.5-sonnet",
+            "claude-opus-4-6[1m]",
+            "claude-sonnet-4-6[200k]",
+        ] {
+            validate_claude_coordinator_model(valid)
+                .unwrap_or_else(|e| panic!("expected {valid:?} to be valid: {e:#}"));
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            " opus",
+            "opus ",
+            "opus\n",
+            "opus\t",
+            "Opus",
+            "SONNET",
+            "default",
+            "claude",
+            "claude-",
+            "claude-opus",
+            "claude-foo-bar",
+            "claude-4",
+            "claude--4-6",
+            "claude-opus-4-",
+            "claude-.4-6",
+            "claude-4..6-opus",
+            "opus[999k]",
+            "opus[1m][1m]",
+            "opus;rm -rf /",
+            "opus$(whoami)",
+            "gpt-5",
+            "codex",
+            "grok-3",
+            "gemini-2.5-pro",
+        ] {
+            assert!(
+                validate_claude_coordinator_model(invalid).is_err(),
+                "expected {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn string_settings_set_load_snapshot_and_nested_tables() {
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp);
+        store.load().unwrap();
+
+        let snap = store.snapshot_string_settings();
+        assert_eq!(snap.len(), STRING_REGISTRY.len());
+        assert_eq!(snap[0].key, COORDINATOR_MODEL_SETTING);
+        assert_eq!(snap[0].default_value, "opus");
+        assert_eq!(snap[0].value, "opus");
+        assert!(snap[0].allows_custom);
+        assert_eq!(snap[1].key, COORDINATOR_EFFORT_SETTING);
+        assert_eq!(snap[1].default_value, "default");
+        assert!(!snap[1].allows_custom);
+        assert_eq!(snap[2].key, BG_COORDINATOR_MODEL_SETTING);
+        assert_eq!(snap[2].default_value, "opus");
+        assert!(snap[2].allows_custom);
+        assert_eq!(snap[3].key, BG_COORDINATOR_EFFORT_SETTING);
+        assert_eq!(snap[3].default_value, "medium");
+        assert!(!snap[3].allows_custom);
+
+        store
+            .set_string(COORDINATOR_MODEL_SETTING, "claude-opus-4-6[1m]")
+            .unwrap();
+        store.set_string(COORDINATOR_EFFORT_SETTING, "high").unwrap();
+        store.set_string(BG_COORDINATOR_MODEL_SETTING, "sonnet").unwrap();
+        store.set_string(BG_COORDINATOR_EFFORT_SETTING, "max").unwrap();
+
+        let reloaded = make_store(&tmp);
+        reloaded.load().unwrap();
+        assert_eq!(
+            reloaded.get_string(COORDINATOR_MODEL_SETTING).as_deref(),
+            Some("claude-opus-4-6[1m]")
+        );
+        assert_eq!(reloaded.get_string(COORDINATOR_EFFORT_SETTING).as_deref(), Some("high"));
+        assert_eq!(
+            reloaded.get_string(BG_COORDINATOR_MODEL_SETTING).as_deref(),
+            Some("sonnet")
+        );
+        assert_eq!(
+            reloaded.get_string(BG_COORDINATOR_EFFORT_SETTING).as_deref(),
+            Some("max")
+        );
+
+        // Invalid values are rejected without mutating memory or disk.
+        assert!(reloaded.set_string(COORDINATOR_MODEL_SETTING, "gpt-5").is_err());
+        assert!(reloaded.set_string(BG_COORDINATOR_EFFORT_SETTING, "default").is_err());
+        assert!(reloaded.set_string("unknown.key", "opus").is_err());
+        assert_eq!(
+            reloaded.get_string(COORDINATOR_MODEL_SETTING).as_deref(),
+            Some("claude-opus-4-6[1m]")
+        );
+        assert_eq!(
+            reloaded.get_string(BG_COORDINATOR_EFFORT_SETTING).as_deref(),
+            Some("max")
+        );
+
+        // Nested [coordinator] and [bg_coordinator] tables load cleanly.
+        std::fs::write(
+            store.path(),
+            "[coordinator]\nmodel = 'fable'\neffort = 'xhigh'\n[bg_coordinator]\nmodel = 'haiku'\neffort = 'low'\n",
+        )
+        .unwrap();
+        store.load().unwrap();
+        assert_eq!(store.get_string(COORDINATOR_MODEL_SETTING).as_deref(), Some("fable"));
+        assert_eq!(store.get_string(COORDINATOR_EFFORT_SETTING).as_deref(), Some("xhigh"));
+        assert_eq!(store.get_string(BG_COORDINATOR_MODEL_SETTING).as_deref(), Some("haiku"));
+        assert_eq!(store.get_string(BG_COORDINATOR_EFFORT_SETTING).as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn set_string_rolls_back_in_memory_state_on_write_error() {
+        let tmp = TempDir::new().unwrap();
+        // Point settings path at a directory so atomic rename fails.
+        let dir_path = tmp.path().join("settings.toml");
+        std::fs::create_dir(&dir_path).unwrap();
+        let store = SettingsStore::new(dir_path);
+        assert_eq!(store.get_string(COORDINATOR_MODEL_SETTING).as_deref(), Some("opus"));
+        assert!(store.set_string(COORDINATOR_MODEL_SETTING, "sonnet").is_err());
+        assert_eq!(
+            store.get_string(COORDINATOR_MODEL_SETTING).as_deref(),
+            Some("opus"),
+            "failed disk write must leave in-memory value untouched"
+        );
+    }
+
+    #[test]
+    fn invalid_legacy_string_setting_falls_back_to_default_and_preserves_other_settings() {
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp);
+        std::fs::write(
+            store.path(),
+            concat!(
+                "default_pr_draft_mode = true\n",
+                "\"host_load.retention_days\" = 14\n",
+                "[coordinator]\n",
+                "model = \"Opus\"\n",
+                "effort = \"high\"\n",
+                "[bg_coordinator]\n",
+                "model = \"default\"\n",
+                "effort = \"low\"\n",
+                "[backup.offsite]\n",
+                "enabled = true\n",
+                "destination = \"/mnt/sync\"\n",
+            ),
+        )
+        .unwrap();
+
+        // Invalid legacy string values fall back to defaults per key without
+        // failing the load or dropping sibling settings.
+        store.load().unwrap();
+        assert_eq!(store.get_string(COORDINATOR_MODEL_SETTING).as_deref(), Some("opus"));
+        assert_eq!(store.get_string(COORDINATOR_EFFORT_SETTING).as_deref(), Some("high"));
+        assert_eq!(store.get_string(BG_COORDINATOR_MODEL_SETTING).as_deref(), Some("opus"));
+        assert_eq!(store.get_string(BG_COORDINATOR_EFFORT_SETTING).as_deref(), Some("low"));
+        assert!(store.is_enabled("default_pr_draft_mode"));
+        assert_eq!(store.get_int("host_load.retention_days"), Some(14));
+        let offsite = store.offsite_config().unwrap();
+        assert!(offsite.enabled);
+        assert_eq!(offsite.destination, Some(PathBuf::from("/mnt/sync")));
+
+        // Strict validation still applies on write.
+        assert!(store.set_string(BG_COORDINATOR_MODEL_SETTING, "default").is_err());
+        assert!(store.set_string(COORDINATOR_MODEL_SETTING, "Opus").is_err());
+
+        // A later valid write preserves all loaded non-default settings on disk.
+        store.set("coordinator.direct_developer_mode", true).unwrap();
+        let reloaded = make_store(&tmp);
+        reloaded.load().unwrap();
+        assert!(reloaded.is_enabled("default_pr_draft_mode"));
+        assert!(reloaded.is_enabled("coordinator.direct_developer_mode"));
+        assert_eq!(reloaded.get_int("host_load.retention_days"), Some(14));
+        assert_eq!(reloaded.get_string(COORDINATOR_EFFORT_SETTING).as_deref(), Some("high"));
+        assert_eq!(
+            reloaded.get_string(BG_COORDINATOR_EFFORT_SETTING).as_deref(),
+            Some("low")
+        );
+        let reloaded_offsite = reloaded.offsite_config().unwrap();
+        assert!(reloaded_offsite.enabled);
+        assert_eq!(reloaded_offsite.destination, Some(PathBuf::from("/mnt/sync")));
+    }
+
+    #[test]
+    fn concurrent_settings_writes_serialize_and_failed_write_does_not_corrupt_acknowledged_state() {
+        use std::sync::{Arc, mpsc};
+
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(make_store(&tmp));
+        store.load().unwrap();
+
+        // Phase 1: Writer A enters write_state_to_disk and pauses before failing.
+        // Readers must not see Writer A's uncommitted value, and Writer B must
+        // wait on write_lock instead of racing on settings.toml.tmp, then succeed.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let entered_tx = Mutex::new(Some(entered_tx));
+        *store.before_write_hook.lock().unwrap() = Some(Arc::new(move |candidate: &SettingsState| {
+            if candidate.strings.get(COORDINATOR_MODEL_SETTING).map(String::as_str) == Some("sonnet") {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx.lock().unwrap().recv();
+                anyhow::bail!("simulated disk write failure for writer A");
+            }
+            Ok(())
+        }));
+
+        let store_a = Arc::clone(&store);
+        let writer_a = std::thread::spawn(move || store_a.set_string(COORDINATOR_MODEL_SETTING, "sonnet"));
+
+        entered_rx.recv().unwrap();
+        // While Writer A is mid-write, readers must still observe the prior committed value.
+        assert_eq!(store.get_string(COORDINATOR_MODEL_SETTING).as_deref(), Some("opus"));
+
+        // Start Writer B while Writer A holds write_lock.
+        let store_b = Arc::clone(&store);
+        let writer_b = std::thread::spawn(move || store_b.set_string(BG_COORDINATOR_MODEL_SETTING, "haiku"));
+
+        // Let Writer A fail; Writer B should then proceed and commit cleanly.
+        release_tx.send(()).unwrap();
+        assert!(writer_a.join().unwrap().is_err());
+        writer_b.join().unwrap().unwrap();
+
+        assert_eq!(store.get_string(COORDINATOR_MODEL_SETTING).as_deref(), Some("opus"));
+        assert_eq!(store.get_string(BG_COORDINATOR_MODEL_SETTING).as_deref(), Some("haiku"));
+
+        // Phase 2: Writer C commits "sonnet" while Writer D overlaps and fails
+        // on the same key. Writer D's failure must not overwrite Writer C's
+        // already-acknowledged value.
+        let (c_entered_tx, c_entered_rx) = mpsc::channel();
+        let (c_release_tx, c_release_rx) = mpsc::channel();
+        let c_release_rx = Mutex::new(c_release_rx);
+        let c_entered_tx = Mutex::new(Some(c_entered_tx));
+        *store.before_write_hook.lock().unwrap() = Some(Arc::new(move |candidate: &SettingsState| {
+            match candidate.strings.get(COORDINATOR_MODEL_SETTING).map(String::as_str) {
+                Some("sonnet") => {
+                    if let Some(tx) = c_entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = c_release_rx.lock().unwrap().recv();
+                    Ok(())
+                }
+                Some("fable") => anyhow::bail!("simulated disk write failure for writer D"),
+                _ => Ok(()),
+            }
+        }));
+
+        let store_c = Arc::clone(&store);
+        let writer_c = std::thread::spawn(move || store_c.set_string(COORDINATOR_MODEL_SETTING, "sonnet"));
+        c_entered_rx.recv().unwrap();
+
+        let store_d = Arc::clone(&store);
+        let writer_d = std::thread::spawn(move || store_d.set_string(COORDINATOR_MODEL_SETTING, "fable"));
+
+        c_release_tx.send(()).unwrap();
+        writer_c.join().unwrap().unwrap();
+        assert!(writer_d.join().unwrap().is_err());
+
+        assert_eq!(store.get_string(COORDINATOR_MODEL_SETTING).as_deref(), Some("sonnet"));
+        let reloaded = make_store(&tmp);
+        reloaded.load().unwrap();
+        assert_eq!(
+            reloaded.get_string(COORDINATOR_MODEL_SETTING).as_deref(),
+            Some("sonnet")
+        );
+        assert_eq!(
+            reloaded.get_string(BG_COORDINATOR_MODEL_SETTING).as_deref(),
+            Some("haiku")
+        );
     }
 }

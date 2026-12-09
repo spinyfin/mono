@@ -1,5 +1,7 @@
 use super::*;
-use boss_engine_runtime::bg_coordinator::{BgCoordinatorObserver, Supervisor, environment::Paths, lifecycle::Host};
+use boss_engine_runtime::bg_coordinator::{
+    BgCoordinatorObserver, BgRunningSession, Supervisor, environment::Paths, lifecycle::Host,
+};
 use boss_work_db::gatekeeper_guard::GatekeeperBinding;
 
 #[derive(Default)]
@@ -7,6 +9,8 @@ pub(super) struct BackgroundSlot {
     pub health_error: Option<String>,
     pub supervisor: Option<(tokio::sync::watch::Sender<bool>, tokio::task::JoinHandle<()>)>,
     pub paths: Option<Paths>,
+    pub running_session: Option<BgRunningSession>,
+    pub wake: Option<Arc<tokio::sync::Notify>>,
 }
 
 struct Observer(std::sync::Weak<ServerState>);
@@ -19,17 +23,40 @@ impl BgCoordinatorObserver for Observer {
     }
     fn bind(&self, binding: Option<GatekeeperBinding>) {
         if let Some(state) = self.0.upgrade() {
+            let changed = {
+                let current = state
+                    .bg_coordinator_event
+                    .lock()
+                    .expect("background event mutex poisoned");
+                current.as_ref().map(|b| (&b.event_id, &b.spawn_token))
+                    != binding.as_ref().map(|b| (&b.event_id, &b.spawn_token))
+            };
             state.bind_gatekeeper_event(binding);
+            if changed {
+                tokio::spawn(async move {
+                    state.broadcast_engine_pool_config().await;
+                });
+            }
         }
     }
     fn unbind(&self, event_id: &str) {
         if let Some(state) = self.0.upgrade() {
-            let mut active = state
-                .bg_coordinator_event
-                .lock()
-                .expect("background event mutex poisoned");
-            if active.as_ref().is_some_and(|binding| binding.event_id == event_id) {
-                *active = None;
+            let changed = {
+                let mut active = state
+                    .bg_coordinator_event
+                    .lock()
+                    .expect("background event mutex poisoned");
+                if active.as_ref().is_some_and(|binding| binding.event_id == event_id) {
+                    *active = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                tokio::spawn(async move {
+                    state.broadcast_engine_pool_config().await;
+                });
             }
         }
     }
@@ -44,6 +71,21 @@ impl BgCoordinatorObserver for Observer {
             if changed {
                 tokio::spawn(async move {
                     state.broadcast_engine_health().await;
+                });
+            }
+        }
+    }
+    fn running_session(&self, session: Option<BgRunningSession>) {
+        if let Some(state) = self.0.upgrade() {
+            let changed = {
+                let mut slot = state.bg_coordinator.lock().expect("background slot mutex poisoned");
+                let changed = slot.running_session != session;
+                slot.running_session = session;
+                changed
+            };
+            if changed {
+                tokio::spawn(async move {
+                    state.broadcast_engine_pool_config().await;
                 });
             }
         }
@@ -77,20 +119,22 @@ impl ServerState {
             .expect("background slot mutex poisoned")
             .paths = Some(paths.clone());
         let overrides = overrides.unwrap_or_default();
+        let wake = Arc::new(tokio::sync::Notify::new());
         let host = Host::builder()
             .db(self.work_db.clone())
             .tmux(self.resolve_tmux()?)
             .paths(paths)
             .engine_socket(socket.to_path_buf())
             .observer(Arc::new(Observer(Arc::downgrade(self))))
+            .settings(self.settings.clone())
             .model(
                 self.settings
-                    .get_string("bg_coordinator.model")
+                    .get_string(boss_engine_runtime::settings::BG_COORDINATOR_MODEL_SETTING)
                     .expect("registered model setting"),
             )
             .effort(
                 self.settings
-                    .get_string("bg_coordinator.effort")
+                    .get_string(boss_engine_runtime::settings::BG_COORDINATOR_EFFORT_SETTING)
                     .expect("registered effort setting"),
             )
             .maybe_chat(overrides.chat)
@@ -105,17 +149,29 @@ impl ServerState {
                 .publisher(self.publisher.clone())
                 .design_docs(self.design_docs.clone())
                 .maybe_retry_initial(overrides.retry_initial)
+                .wake(wake.clone())
                 .maybe_poll_interval(overrides.poll_interval)
                 .maybe_sweep_interval(overrides.sweep_interval)
                 .maybe_queued_deadline_secs(overrides.queued_deadline_secs)
                 .maybe_evaluation_deadline_secs(overrides.evaluation_deadline_secs)
                 .build(),
         );
-        self.bg_coordinator
+        let mut slot = self.bg_coordinator.lock().expect("background slot mutex poisoned");
+        slot.supervisor = Some(supervisor);
+        slot.wake = Some(wake);
+        Ok(())
+    }
+
+    pub(super) fn wake_bg_coordinator(&self) {
+        if let Some(wake) = self
+            .bg_coordinator
             .lock()
             .expect("background slot mutex poisoned")
-            .supervisor = Some(supervisor);
-        Ok(())
+            .wake
+            .clone()
+        {
+            wake.notify_one();
+        }
     }
 
     pub(super) async fn shutdown_bg_coordinator(&self) {

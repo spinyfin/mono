@@ -380,9 +380,16 @@ pub enum FrontendEvent {
         automation_slots: u8,
         review_slots: u8,
         /// `--model` slug for the Boss coordinator session. Sourced from the
-        /// engine's `coordinator_model` setting (`BOSS_COORDINATOR_MODEL`,
-        /// default `"opus"`) — independent of the worker effort→model table.
+        /// engine's effective interactive coordinator model (`BOSS_COORDINATOR_MODEL`
+        /// override, else `coordinator.model` setting, default `"opus"`) —
+        /// independent of the worker effort→model table.
         coordinator_model: String,
+        /// Desired interactive coordinator reasoning effort level.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coordinator_effort: Option<String>,
+        /// Desired vs running configuration for interactive and background coordinators.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coordinators: Option<CoordinatorsConfigSnapshot>,
     },
     /// Engine **accepted** a probe for the given run, having first checked
     /// that it can actually be delivered. The engine-minted `probe_id` lets
@@ -1354,7 +1361,13 @@ pub enum FrontendEvent {
     /// Response to [`FrontendRequest::GetSettings`]: a snapshot of every
     /// registered per-installation setting and its current value.
     #[worker(passthrough)]
-    SettingsList { settings: Vec<SettingSnapshot> },
+    SettingsList {
+        settings: Vec<SettingSnapshot>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        string_settings: Vec<StringSettingSnapshot>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coordinators: Option<CoordinatorsConfigSnapshot>,
+    },
     /// Response to [`FrontendRequest::GetOffsiteBackup`] and
     /// [`FrontendRequest::SetOffsiteBackup`]: the persisted off-machine
     /// backup configuration.
@@ -1365,9 +1378,17 @@ pub enum FrontendEvent {
     },
     /// Response to [`FrontendRequest::SetSetting`]: the engine has
     /// persisted the new value. The macOS Settings window uses this as
-    /// the "saved" signal to commit the toggle state.
+    /// the "saved" signal to commit the toggle or selection state.
     #[worker(passthrough)]
-    SettingSet { key: String, enabled: bool },
+    SettingSet {
+        key: String,
+        #[serde(default)]
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coordinators: Option<CoordinatorsConfigSnapshot>,
+    },
     /// Response to [`FrontendRequest::GetSelectedProduct`]: what the
     /// engine knows about the Boss UI's product chooser, including the
     /// specific reason when it knows nothing. Flattened, so the JSON is

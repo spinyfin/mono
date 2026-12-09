@@ -463,7 +463,29 @@ pub(super) async fn handle_get_settings(ctx: Dispatch, req: FrontendRequest) {
             })
             .chain(std::iter::once(throttle))
             .collect();
-        send_response(&sink, &request_id, FrontendEvent::SettingsList { settings });
+        let string_settings = server_state
+            .settings
+            .snapshot_string_settings()
+            .into_iter()
+            .map(|snap| boss_protocol::StringSettingSnapshot {
+                key: snap.key,
+                description: snap.description,
+                default_value: snap.default_value,
+                value: snap.value,
+                allowed_values: snap.allowed_values,
+                allows_custom: snap.allows_custom,
+            })
+            .collect();
+        let coordinators = Some(server_state.coordinators_config_snapshot());
+        send_response(
+            &sink,
+            &request_id,
+            FrontendEvent::SettingsList {
+                settings,
+                string_settings,
+                coordinators,
+            },
+        );
     }
 }
 
@@ -553,27 +575,103 @@ pub(super) async fn handle_set_setting(ctx: Dispatch, req: FrontendRequest) {
         request_id,
         ..
     } = ctx;
-    let FrontendRequest::SetSetting { key, enabled } = req else {
+    let FrontendRequest::SetSetting { key, enabled, value } = req else {
         unreachable!()
     };
-    {
+    let is_bool = key == boss_engine_runtime::worker_throttle::SETTING_KEY
+        || boss_engine_runtime::settings::SettingsStore::is_bool_setting(&key);
+    let is_string = boss_engine_runtime::settings::SettingsStore::is_string_setting(&key);
+
+    if is_bool {
+        let Some(flag) = enabled else {
+            send_work_error(
+                &sink,
+                &request_id,
+                format!("boolean setting {key:?} requires `enabled`"),
+            );
+            return;
+        };
+        if value.is_some() {
+            send_work_error(
+                &sink,
+                &request_id,
+                format!("boolean setting {key:?} does not accept a string `value`"),
+            );
+            return;
+        }
         let result = if key == boss_engine_runtime::worker_throttle::SETTING_KEY {
-            boss_engine_runtime::worker_throttle::set(&server_state.work_db, enabled)
+            boss_engine_runtime::worker_throttle::set(&server_state.work_db, flag)
         } else {
-            server_state.settings.set(&key, enabled)
+            server_state.settings.set(&key, flag)
         };
         match result {
             Ok(()) => {
                 tracing::info!(
                     %key,
-                    enabled,
+                    enabled = flag,
                     "settings: toggled via macOS Settings window",
                 );
-                send_response(&sink, &request_id, FrontendEvent::SettingSet { key, enabled });
+                let coordinators = Some(server_state.coordinators_config_snapshot());
+                send_response(
+                    &sink,
+                    &request_id,
+                    FrontendEvent::SettingSet {
+                        key,
+                        enabled: flag,
+                        value: None,
+                        coordinators,
+                    },
+                );
             }
             Err(err) => send_work_error(&sink, &request_id, &err),
         }
+        return;
     }
+
+    if is_string {
+        let Some(new_value) = value else {
+            send_work_error(&sink, &request_id, format!("string setting {key:?} requires `value`"));
+            return;
+        };
+        if enabled.is_some() {
+            send_work_error(
+                &sink,
+                &request_id,
+                format!("string setting {key:?} does not accept a boolean `enabled`"),
+            );
+            return;
+        }
+        match server_state.settings.set_string(&key, &new_value) {
+            Ok(()) => {
+                tracing::info!(
+                    %key,
+                    value = %new_value,
+                    "settings: updated string setting",
+                );
+                if key == boss_engine_runtime::settings::BG_COORDINATOR_MODEL_SETTING
+                    || key == boss_engine_runtime::settings::BG_COORDINATOR_EFFORT_SETTING
+                {
+                    server_state.wake_bg_coordinator();
+                }
+                server_state.broadcast_engine_pool_config().await;
+                let coordinators = Some(server_state.coordinators_config_snapshot());
+                send_response(
+                    &sink,
+                    &request_id,
+                    FrontendEvent::SettingSet {
+                        key,
+                        enabled: false,
+                        value: Some(new_value),
+                        coordinators,
+                    },
+                );
+            }
+            Err(err) => send_work_error(&sink, &request_id, &err),
+        }
+        return;
+    }
+
+    send_work_error(&sink, &request_id, format!("unknown setting: {key}"));
 }
 
 pub(super) async fn handle_kick_pr_reconcilers(ctx: Dispatch, req: FrontendRequest) {

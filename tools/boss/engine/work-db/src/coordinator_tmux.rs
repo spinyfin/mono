@@ -20,6 +20,7 @@ const HANDOFF_AUTHORIZATION_DELIVERED_KEY: &str = "coordinator.handoff_authoriza
 const SPAWN_TOKEN_KEY: &str = "coordinator.tmux_spawn_token";
 const SPAWN_STATE_KEY: &str = "coordinator.tmux_spawn_state";
 const MODEL_KEY: &str = "coordinator.tmux_model";
+const EFFORT_KEY: &str = "coordinator.tmux_effort";
 const CLAUDE_VERSION_KEY: &str = "coordinator.tmux_claude_version";
 /// Unix epoch seconds at which the spawn intent for the current record was
 /// committed — i.e. when this coordinator session was started. Read back by
@@ -64,6 +65,9 @@ pub struct CoordinatorTmuxRecord {
     pub spawn_token: String,
     pub spawn_state: String,
     pub model: String,
+    /// Non-default reasoning effort level this session launched with, when set.
+    /// `None` for `"default"` or pre-effort records.
+    pub effort: Option<String>,
     /// The `claude --version` output this session actually launched with,
     /// probed once at creation time. `None` for a record predating this
     /// field, or when the probe failed — never a guess.
@@ -207,6 +211,9 @@ impl WorkDb {
         // currently configured model rather than destructively recreating a
         // still-live coordinator merely because the representation evolved.
         let model = value_for(MODEL_KEY)?.unwrap_or_default();
+        let effort = value_for(EFFORT_KEY)?
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty() && v != "default");
         // Same compat posture as `model`: a record predating this field (or
         // written when the version probe failed) has no opinion, not an
         // empty string — the update-available check must treat that as
@@ -238,6 +245,7 @@ impl WorkDb {
             spawn_token,
             spawn_state,
             model,
+            effort,
             launched_claude_version,
             spawned_at,
             pane_id,
@@ -309,7 +317,31 @@ impl WorkDb {
         backend: CoordinatorBackend,
         chat: (Option<&str>, Option<&str>, Option<&str>),
     ) -> Result<()> {
+        self.record_coordinator_tmux_spawn_intent_with_backend_and_effort(
+            session_name,
+            spawn_token,
+            (model, None),
+            claude_version,
+            backend,
+            chat,
+        )
+    }
+
+    pub fn record_coordinator_tmux_spawn_intent_with_backend_and_effort(
+        &self,
+        session_name: &str,
+        spawn_token: &str,
+        model_and_effort: (&str, Option<&str>),
+        claude_version: Option<&str>,
+        backend: CoordinatorBackend,
+        chat: (Option<&str>, Option<&str>, Option<&str>),
+    ) -> Result<()> {
+        let (model, effort) = model_and_effort;
         let (chat_generation_id, experiment_arms, pending_start_reason) = chat;
+        let effort_value = effort
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && *v != "default")
+            .unwrap_or_default();
         let mut conn = self.connect()?;
         let spawned_at = boss_engine_utils::epoch_time::now_epoch_secs().to_string();
         let authorization = (self.token_generator)();
@@ -357,6 +389,7 @@ impl WorkDb {
             (SPAWN_TOKEN_KEY, spawn_token),
             (SPAWN_STATE_KEY, "intended"),
             (MODEL_KEY, model),
+            (EFFORT_KEY, effort_value),
             (CLAUDE_VERSION_KEY, claude_version.unwrap_or_default()),
             (SPAWNED_AT_KEY, spawned_at.as_str()),
             (PANE_ID_KEY, ""),
@@ -523,6 +556,7 @@ mod tests {
                 spawn_token: "token-a".to_owned(),
                 spawn_state: "intended".to_owned(),
                 model: "opus".to_owned(),
+                effort: None,
                 launched_claude_version: Some("2.1.0".to_owned()),
                 spawned_at: None,
                 pane_id: None,
@@ -747,5 +781,34 @@ mod tests {
             Some("recreate_operator_reset"),
             "a retry of an unstarted intent must keep the original start reason"
         );
+    }
+
+    #[test]
+    fn effort_metadata_round_trips_and_default_or_absent_reads_as_none() {
+        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        db.record_coordinator_tmux_spawn_intent_with_backend_and_effort(
+            "boss-coordinator",
+            "token-high",
+            ("sonnet", Some("high")),
+            None,
+            CoordinatorBackend::Chat,
+            (Some("gen-1"), None, Some("first_creation")),
+        )
+        .unwrap();
+        let rec = db.coordinator_tmux_record().unwrap().unwrap();
+        assert_eq!(rec.model, "sonnet");
+        assert_eq!(rec.effort.as_deref(), Some("high"));
+
+        db.record_coordinator_tmux_spawn_intent_with_backend_and_effort(
+            "boss-coordinator",
+            "token-default",
+            ("opus", Some("default")),
+            None,
+            CoordinatorBackend::Terminal,
+            (None, None, None),
+        )
+        .unwrap();
+        let rec = db.coordinator_tmux_record().unwrap().unwrap();
+        assert_eq!(rec.effort, None);
     }
 }

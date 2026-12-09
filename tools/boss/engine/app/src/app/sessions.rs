@@ -136,14 +136,129 @@ pub(super) async fn handle_register_app_session(ctx: Dispatch, req: FrontendRequ
     }
 }
 
+impl ServerState {
+    pub(crate) fn interactive_coordinator_configured_model(&self) -> String {
+        self.settings
+            .get_string(boss_engine_runtime::settings::COORDINATOR_MODEL_SETTING)
+            .unwrap_or_else(|| self.coordinator_model.clone())
+    }
+
+    pub(crate) fn effective_coordinator_model(&self) -> String {
+        self.coordinator_model_env_override
+            .clone()
+            .unwrap_or_else(|| self.interactive_coordinator_configured_model())
+    }
+
+    pub(crate) fn effective_coordinator_effort(&self) -> String {
+        self.settings
+            .get_string(boss_engine_runtime::settings::COORDINATOR_EFFORT_SETTING)
+            .unwrap_or_else(|| "default".to_owned())
+    }
+
+    pub(crate) fn coordinators_config_snapshot(&self) -> boss_protocol::CoordinatorsConfigSnapshot {
+        let interactive_configured_model = self.interactive_coordinator_configured_model();
+        let interactive_model = self.effective_coordinator_model();
+        let interactive_effort = self.effective_coordinator_effort();
+        let interactive_record = self
+            .work_db
+            .coordinator_tmux_record()
+            .ok()
+            .flatten()
+            .filter(|rec| rec.spawn_state == "created");
+        let (interactive_running, interactive_running_model, interactive_running_effort, interactive_restart_pending) =
+            match interactive_record {
+                Some(rec) => {
+                    let running_model = if rec.model.is_empty() {
+                        interactive_model.clone()
+                    } else {
+                        rec.model
+                    };
+                    let running_effort = rec.effort.unwrap_or_else(|| "default".to_owned());
+                    let restart_pending = running_model != interactive_model || running_effort != interactive_effort;
+                    (true, Some(running_model), Some(running_effort), restart_pending)
+                }
+                None => (false, None, None, false),
+            };
+        let interactive = boss_protocol::CoordinatorConfigStatus::builder()
+            .model(interactive_model)
+            .effort(interactive_effort)
+            .configured_model(interactive_configured_model)
+            .maybe_env_override_var(
+                self.coordinator_model_env_override
+                    .as_ref()
+                    .map(|_| boss_engine_runtime::config::COORDINATOR_MODEL_ENV.to_owned()),
+            )
+            .maybe_env_override_value(self.coordinator_model_env_override.clone())
+            .running(interactive_running)
+            .maybe_running_model(interactive_running_model)
+            .maybe_running_effort(interactive_running_effort)
+            .restart_pending(interactive_restart_pending)
+            .busy(false)
+            .enabled(true)
+            .build();
+
+        let bg_model = self
+            .settings
+            .get_string(boss_engine_runtime::settings::BG_COORDINATOR_MODEL_SETTING)
+            .unwrap_or_else(|| "opus".to_owned());
+        let bg_effort = self
+            .settings
+            .get_string(boss_engine_runtime::settings::BG_COORDINATOR_EFFORT_SETTING)
+            .unwrap_or_else(|| "medium".to_owned());
+        let bg_enabled = self.feature_flags.is_enabled("background_coordinator");
+        let bg_busy = self
+            .bg_coordinator_event
+            .lock()
+            .expect("background event mutex poisoned")
+            .is_some();
+        let bg_running = self
+            .bg_coordinator
+            .lock()
+            .expect("background slot mutex poisoned")
+            .running_session
+            .clone();
+        let (bg_is_running, bg_running_model, bg_running_effort, bg_restart_pending) = match bg_running {
+            Some(running) => {
+                let restart_pending =
+                    running.model != bg_model || running.effort.as_deref() != Some(bg_effort.as_str());
+                (true, Some(running.model), running.effort, restart_pending)
+            }
+            None => (false, None, None, false),
+        };
+        let background = boss_protocol::CoordinatorConfigStatus::builder()
+            .model(bg_model.clone())
+            .effort(bg_effort)
+            .configured_model(bg_model)
+            .running(bg_is_running)
+            .maybe_running_model(bg_running_model)
+            .maybe_running_effort(bg_running_effort)
+            .restart_pending(bg_restart_pending)
+            .busy(bg_busy)
+            .enabled(bg_enabled)
+            .build();
+
+        boss_protocol::CoordinatorsConfigSnapshot {
+            interactive,
+            background,
+        }
+    }
+
+    pub(crate) async fn broadcast_engine_pool_config(&self) {
+        self.push_to_app_session(engine_pool_config_event(self)).await;
+    }
+}
+
 /// The pool-size and coordinator-model snapshot, shared by the push at
 /// session registration and the `get_engine_pool_config` read.
 pub(super) fn engine_pool_config_event(server_state: &ServerState) -> FrontendEvent {
+    let coordinators = server_state.coordinators_config_snapshot();
     FrontendEvent::EnginePoolConfig {
         worker_slots: server_state.worker_pool_size,
         automation_slots: server_state.automation_pool_size,
         review_slots: server_state.review_pool_size,
-        coordinator_model: server_state.coordinator_model.clone(),
+        coordinator_model: coordinators.interactive.model.clone(),
+        coordinator_effort: Some(coordinators.interactive.effort.clone()),
+        coordinators: Some(coordinators),
     }
 }
 
@@ -202,12 +317,15 @@ pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<Serve
             .await
             .clone();
         let experiment_arms = coordinator_experiment_arms(&server_state.feature_flags);
+        let desired_model = server_state.effective_coordinator_model();
+        let desired_effort = server_state.effective_coordinator_effort();
         let outcome = match boss_engine_runtime::coordinator_tmux::ensure_for_attach_with_chat(
             &boss_engine_runtime::coordinator_tmux::CoordinatorSpawn::builder()
                 .work_db(server_state.work_db.as_ref())
                 .tmux(&active_tmux)
                 .create_tmux(&tmux)
-                .model(&server_state.coordinator_model)
+                .model(&desired_model)
+                .effort(&desired_effort)
                 .working_directory(&working_directory)
                 .version_probe(&boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe)
                 .design_docs(&server_state.design_docs)
@@ -388,6 +506,7 @@ pub(super) async fn request_coordinator_attachment(
                 session_name: record.session_name.clone(),
                 spawn_token: record.spawn_token.clone(),
                 model: record.model.clone(),
+                effort: record.effort.clone(),
                 tmux_program,
                 tmux_socket_path,
                 coordinator_update_available_version: coordinator_update_available_version.clone(),
@@ -1147,12 +1266,15 @@ impl CoordinatorReset {
                 server_state.coordinator_desired_backend()
             };
             let chat_ctx = server_state.coordinator_chat_launch_context(&_guard);
+            let desired_model = server_state.effective_coordinator_model();
+            let desired_effort = server_state.effective_coordinator_effort();
             let result = boss_engine_runtime::coordinator_tmux::recreate_after_confirmation_with_chat(
                 &boss_engine_runtime::coordinator_tmux::CoordinatorSpawn::builder()
                     .work_db(server_state.work_db.as_ref())
                     .tmux(active_tmux)
                     .create_tmux(&tmux)
-                    .model(&server_state.coordinator_model)
+                    .model(&desired_model)
+                    .effort(&desired_effort)
                     .working_directory(&working_directory)
                     .version_probe(&boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe)
                     .design_docs(&server_state.design_docs)

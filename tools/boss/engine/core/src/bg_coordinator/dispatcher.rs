@@ -193,6 +193,18 @@ impl BgCoordinatorDispatcher {
     /// One active event at a time. Durable acceptance in the intent log closes
     /// the crash gap between the DB claim and queueing the turn.
     pub async fn drain(&self, session: &Session) -> Result<bool> {
+        self.drain_inner(session, true).await
+    }
+
+    /// Reconcile any existing `Evaluating` events (and cancel orphaned turns),
+    /// without claiming new `Queued` events. Used when a live session's config
+    /// no longer matches desired settings so the supervisor can retire it at
+    /// the idle boundary before handing queued work to the replacement.
+    pub(super) async fn drain_reconcile_only(&self, session: &Session) -> Result<bool> {
+        self.drain_inner(session, false).await
+    }
+
+    async fn drain_inner(&self, session: &Session, claim_queued: bool) -> Result<bool> {
         let events = self.db.active_bg_coordinator_events()?;
         let idle = session.service.is_idle().await?;
         if let Some(cancel_escalation) = self.notify_withdrawal(session, idle).await? {
@@ -254,7 +266,8 @@ impl BgCoordinatorDispatcher {
         // Reload after possible session-end requeues so the replacement
         // generation can claim the event in this drain.
         let events = self.db.active_bg_coordinator_events()?;
-        if let Some(event) = events.iter().find(|event| event.state == GatekeeperEventState::Queued)
+        if claim_queued
+            && let Some(event) = events.iter().find(|event| event.state == GatekeeperEventState::Queued)
             && let Some(claimed) = self
                 .db
                 .mark_gatekeeper_event_evaluating(&event.id, Some(&session.record.spawn_token))?

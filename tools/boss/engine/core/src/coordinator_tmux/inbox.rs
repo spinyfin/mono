@@ -100,13 +100,40 @@ pub const AUTHORIZATION_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(15 
 /// `accept` rather than inherited from user or default configuration.
 pub const COORDINATOR_INBOUND_SETTINGS: &str = r#"{"crossSessionInbound":"accept"}"#;
 
+/// Returns `Some(level)` when `effort` is an explicit non-default effort level.
+pub fn non_default_effort(effort: Option<&str>) -> Option<&str> {
+    effort
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != "default")
+}
+
+/// Build inline `--settings` / ACP `options.settings` JSON for the interactive
+/// coordinator, adding `effortLevel` only when `effort` is non-default.
+pub fn coordinator_inline_settings_json(base_json: Option<&str>, effort: Option<&str>) -> Result<String> {
+    let raw = base_json.unwrap_or(COORDINATOR_INBOUND_SETTINGS);
+    let Some(level) = non_default_effort(effort) else {
+        return Ok(raw.to_owned());
+    };
+    let mut parsed: Value =
+        serde_json::from_str(raw).with_context(|| format!("invalid coordinator inline settings JSON: {raw}"))?;
+    let Some(obj) = parsed.as_object_mut() else {
+        bail!("coordinator inline settings must be a JSON object");
+    };
+    obj.insert("effortLevel".to_owned(), json!(level));
+    Ok(parsed.to_string())
+}
+
 /// Shared production command. The brief is never part of it: the terminal
 /// relay delivers it from a private file (see [`relay_launch_command`]).
-fn coordinator_launch_command(executable: &str, model: &str) -> String {
+fn coordinator_launch_command(executable: &str, model: &str, effort: Option<&str>) -> String {
+    let effort_arg = non_default_effort(effort)
+        .map(|level| format!(" --effort {}", boss_ssh_transport::shell_quote(level)))
+        .unwrap_or_default();
     format!(
-        "exec {} --model {} --permission-mode auto --settings {}",
+        "exec {} --model {}{} --permission-mode auto --settings {}",
         boss_ssh_transport::shell_quote(executable),
         boss_ssh_transport::shell_quote(model),
+        effort_arg,
         boss_ssh_transport::shell_quote(COORDINATOR_INBOUND_SETTINGS)
     )
 }
@@ -114,7 +141,18 @@ fn coordinator_launch_command(executable: &str, model: &str) -> String {
 /// The exact pane command `start_new` runs: the coordinator behind the terminal
 /// relay that delivers the private brief from `input_dir`.
 pub fn relay_launch_command(input_dir: &Path, executable: &str, model: &str) -> String {
-    let driver_command = coordinator_launch_command(executable, model);
+    relay_launch_command_with_effort(input_dir, executable, model, None)
+}
+
+/// Same as [`relay_launch_command`], appending `--effort <level>` when
+/// `effort` is non-default.
+pub fn relay_launch_command_with_effort(
+    input_dir: &Path,
+    executable: &str,
+    model: &str,
+    effort: Option<&str>,
+) -> String {
+    let driver_command = coordinator_launch_command(executable, model, effort);
     format!(
         "exec {}",
         crate::driver::initial_prompt::launcher_command(
@@ -626,4 +664,55 @@ fn input_record_matches(value: &Value, message_id: &str, prompt: &str) -> bool {
     // Older Claude releases store the input under the frame's message id;
     // newer ones assign their own uuid and carry the id only in `origin`.
     value["type"] == "user" && ((value["uuid"] == message_id && content == prompt) || attributed)
+}
+
+#[cfg(test)]
+mod effort_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_launch_command_adds_effort_only_when_non_default() {
+        let default_cmd = coordinator_launch_command("claude", "opus", None);
+        assert!(!default_cmd.contains("--effort"), "{default_cmd}");
+        assert!(default_cmd.contains("--permission-mode auto"), "{default_cmd}");
+
+        let explicit_default = coordinator_launch_command("claude", "opus", Some("default"));
+        assert_eq!(explicit_default, default_cmd);
+
+        let high_cmd = coordinator_launch_command("claude", "sonnet", Some("high"));
+        assert!(
+            high_cmd.contains("--model 'sonnet' --effort 'high' --permission-mode auto"),
+            "{high_cmd}"
+        );
+    }
+
+    #[test]
+    fn inline_settings_json_adds_effort_level_only_when_non_default() {
+        assert_eq!(
+            coordinator_inline_settings_json(None, None).unwrap(),
+            COORDINATOR_INBOUND_SETTINGS
+        );
+        assert_eq!(
+            coordinator_inline_settings_json(None, Some("default")).unwrap(),
+            COORDINATOR_INBOUND_SETTINGS
+        );
+        let raw = coordinator_inline_settings_json(None, Some("xhigh")).unwrap();
+        let val: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(val["crossSessionInbound"], "accept");
+        assert_eq!(val["effortLevel"], "xhigh");
+
+        let req = super::super::chat_backend::build_session_new_request(2, Path::new("/tmp"), Some(&raw)).unwrap();
+        assert_eq!(
+            req.pointer("/params/_meta/claudeCode/options/allowDangerouslySkipPermissions"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            req.pointer("/params/_meta/claudeCode/options/settingSources"),
+            Some(&json!(["user", "project", "local"]))
+        );
+        assert_eq!(
+            req.pointer("/params/_meta/claudeCode/options/settings/effortLevel"),
+            Some(&json!("xhigh"))
+        );
+    }
 }
