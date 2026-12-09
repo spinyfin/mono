@@ -315,7 +315,7 @@ The feature ships inert: zero Kiro traffic and no changes to existing shares. On
 - **Configuration integrity depends on knowing every merged scope.** The scope list comes from upstream documentation, and an unlisted scope would make the check incomplete. If user-scope configuration in the owner's HOME is still merged when `KIRO_HOME` is private, an owner with personal Kiro hooks cannot run the driver until that scope can be excluded.
 - **Configuration and authentication isolation need measurement.** A fresh HOME loses the login, and relocating `KIRO_HOME` alone does not isolate it. Expiry, refresh and two runs sharing one login are unmeasured; the launch entry carries those measurements. Do not assume the Antigravity credential strategy transfers unchanged.
 - **Credits are not comparable across drivers.** Kiro runs drop out of token comparisons and token experiments, so those cannot be used to judge Kiro against another driver. Credits show how much Kiro a run used, not whether Kiro was cheaper.
-- **Version drift is visible.** The `/usage` mismatch and V2-only ACP flags show why documentation and local help need versioned fixtures. Unknown upgrades fail admission until requalified.
+- **Version drift is visible.** The `/usage` mismatch and V2-only ACP flags show why documentation and local help need versioned fixtures. Same-major CLI and KAS versions at or above 3.8.1 / 0.66.145 are admitted without new measurements, so behaviour drift within a major is only caught where the launch integrity checks cover it; below-floor, other-major, and unparseable versions are refused.
 - **Remote hosts are excluded.** Work placed on remote hosts gets no Kiro capacity from this design.
 
 ## Proposed implementation task breakdown
