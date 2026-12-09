@@ -20,8 +20,16 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
             } action: { _, geometry in
                 if let geometry { follow.geometryChanged(geometry) }
             }
-            .onAppear { follow.layoutChanged = { requestTarget() } }
-            .onDisappear { follow.layoutChanged = nil }
+            .onAppear {
+                follow.layoutChanged = { requestTarget() }
+                renderProbe?.isFollowing = { follow.isFollowing }
+                renderProbe?.scrollToEdge = { position.scrollTo(edge: $0) }
+            }
+            .onDisappear {
+                follow.layoutChanged = nil
+                renderProbe?.isFollowing = nil
+                renderProbe?.scrollToEdge = nil
+            }
             .onScrollPhaseChange { _, phase, context in
                 renderProbe?.noteScrollPhase(phase)
                 let beginsUserScroll = (phase == .interacting || phase == .decelerating)
