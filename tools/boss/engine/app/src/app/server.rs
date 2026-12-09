@@ -647,6 +647,35 @@ async fn serve_scoped(
             ..Default::default()
         },
     )?;
+    // Check before starting automatic dispatch, then independently of launches.
+    let admission_db = server_state.work_db.clone();
+    tokio::task::spawn_blocking(move || {
+        for driver in boss_engine_driver::DriverRegistry::shared().slugs() {
+            if let Err(error) = admission_db.refresh_driver_cli_admission(driver) {
+                tracing::warn!(driver, ?error, "CLI admission observation failed");
+            }
+        }
+    })
+    .await?;
+    let admission_db = server_state.work_db.clone();
+    let _cli_admission_handle = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let db = admission_db.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                for driver in boss_engine_driver::DriverRegistry::shared().slugs() {
+                    if let Err(error) = db.refresh_driver_cli_admission(driver) {
+                        tracing::warn!(driver, ?error, "CLI admission observation failed");
+                    }
+                }
+            })
+            .await
+            {
+                tracing::warn!(?error, "CLI admission probe task failed");
+            }
+        }
+    });
+
     pre_bind.mark("server_state");
     super::panic_hook::install(&server_state);
 

@@ -228,6 +228,7 @@ struct EngineCondition: Identifiable, Hashable, Sendable {
         case "driver_quota_exhausted": return "Driver Quota Exhausted"
         case "driver_quota_near_limit": return "Driver Quota Near Limit"
         case "driver_credential_failure": return "Driver Credential Failure"
+        case "driver_cli_admission_refused": return "Driver CLI Admission Refused"
         case "driver_spawn_failure_streak": return "Driver Spawn Failure Streak"
         case "ci_infrastructure_failure": return "CI Infrastructure Failure"
         case "host_disk_headroom": return "Host Disk Headroom Low"
@@ -237,7 +238,7 @@ struct EngineCondition: Identifiable, Hashable, Sendable {
 
     var isErrorSeverity: Bool {
         switch kind {
-        case "ci_infrastructure_failure", "driver_credential_failure", "driver_spawn_failure_streak":
+        case "ci_infrastructure_failure", "driver_credential_failure", "driver_spawn_failure_streak", "driver_cli_admission_refused":
             return true
         default:
             return false

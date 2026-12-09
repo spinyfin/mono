@@ -108,7 +108,18 @@ pub(super) fn build_current_conditions(server_state: &ServerState) -> Vec<Engine
         spawn_streaks: &spawn_streaks,
         active_ci_infra: &active_ci_infra,
     };
-    aggregate_conditions(inputs, &server_state.condition_since_tracker, now_epoch_s)
+    let mut conditions = aggregate_conditions(inputs, &ConditionSinceTracker::default(), now_epoch_s);
+    for (driver, reason) in server_state.work_db.driver_cli_refusals().unwrap_or_default() {
+        conditions.push(EngineCondition::builder()
+            .kind(ConditionKind::DriverCliAdmissionRefused)
+            .scope(ConditionScope::Driver(driver))
+            .since_epoch_s(now_epoch_s).last_seen_epoch_s(now_epoch_s)
+            .evidence(reason)
+            .recommended_handling("Install an admitted CLI version or update the admission rule; repair any reported login or host precondition. Admission is rechecked automatically; do not retry refused launches in a loop.")
+            .build());
+    }
+    server_state.condition_since_tracker.resolve_and_prune(&mut conditions);
+    conditions
 }
 
 pub(super) async fn handle_get_conditions(ctx: Dispatch, req: FrontendRequest) {
@@ -159,7 +170,7 @@ pub(super) fn aggregate_conditions(
     // 1. Active driver quota exhaustion holds vs auth-refusal holds.
     if let Some(availability) = inputs.availability {
         let routing_note = if availability.all_unavailable {
-            "No allocated driver remains available; new work waits until a quota resets.".to_owned()
+            "No allocated driver remains available; new work waits for availability to recover.".to_owned()
         } else {
             format!(
                 "Allocated work routes to {}.",
@@ -199,7 +210,7 @@ pub(super) fn aggregate_conditions(
                 )
             };
             let handling = if availability.all_unavailable {
-                "All allocated drivers are quota-exhausted. Let queued work wait for the next reset or \
+                "No allocated driver is available. Let queued work wait for the next reset or \
                  re-probe; do not force-retry quota-failed runs, do not override driver pins to bypass \
                  holds, and do not escalate routine quota waits unless the human asked why work is waiting."
             } else {
@@ -468,7 +479,7 @@ pub(super) fn aggregate_conditions(
 fn condition_priority(kind: ConditionKind) -> u8 {
     match kind {
         ConditionKind::CiInfrastructureFailure => 0,
-        ConditionKind::DriverCredentialFailure => 1,
+        ConditionKind::DriverCredentialFailure | ConditionKind::DriverCliAdmissionRefused => 1,
         ConditionKind::DriverSpawnFailureStreak => 2,
         ConditionKind::HostDiskHeadroom => 3,
         ConditionKind::DriverQuotaExhausted => 4,

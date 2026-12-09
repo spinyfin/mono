@@ -77,6 +77,7 @@ pub struct EngineHealthReport {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum ConditionKind {
+    DriverCliAdmissionRefused,
     DriverQuotaExhausted,
     DriverQuotaNearLimit,
     DriverCredentialFailure,
@@ -88,6 +89,7 @@ pub enum ConditionKind {
 impl ConditionKind {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::DriverCliAdmissionRefused => "driver_cli_admission_refused",
             Self::DriverQuotaExhausted => "driver_quota_exhausted",
             Self::DriverQuotaNearLimit => "driver_quota_near_limit",
             Self::DriverCredentialFailure => "driver_credential_failure",

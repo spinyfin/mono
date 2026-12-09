@@ -41,7 +41,7 @@ async fn quota_exhausted_condition_appears_and_expires_when_quota_recovers() {
     assert!(
         conditions[0]
             .recommended_handling
-            .contains("All allocated drivers are quota-exhausted")
+            .contains("No allocated driver is available")
     );
 
     // With another driver allocated in the split, recommended handling notes rerouting.
@@ -577,5 +577,39 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
     assert_ne!(
         AvailabilityFingerprint::of(&availability, &before_reset_a, t0 + 10),
         AvailabilityFingerprint::of(&availability, &after_first_reset, t0 + 601),
+    );
+}
+
+#[tokio::test]
+async fn cli_admission_condition_preserves_refusal_and_clears_on_recovery() {
+    let (state, _dir) = super::super::tests::test_server_state();
+    let refusal = "observed kiro-cli 3.8.2; only kiro-cli 3.8.1 / KAS 0.66.145 is admitted";
+    state
+        .work_db
+        .record_driver_cli_admission("kiro", Some(refusal))
+        .unwrap();
+    let conditions = build_current_conditions(&state);
+    let condition = conditions
+        .iter()
+        .find(|c| c.kind == ConditionKind::DriverCliAdmissionRefused)
+        .unwrap();
+    assert_eq!(condition.scope, ConditionScope::Driver("kiro".into()));
+    assert_eq!(condition.evidence, refusal);
+    assert!(
+        condition
+            .recommended_handling
+            .contains("Install an admitted CLI version")
+    );
+    state.work_db.set_driver_cli_admission_enabled(false).unwrap();
+    assert!(
+        build_current_conditions(&state)
+            .iter()
+            .any(|c| c.kind == ConditionKind::DriverCliAdmissionRefused)
+    );
+    state.work_db.record_driver_cli_admission("kiro", None).unwrap();
+    assert!(
+        !build_current_conditions(&state)
+            .iter()
+            .any(|c| c.kind == ConditionKind::DriverCliAdmissionRefused)
     );
 }

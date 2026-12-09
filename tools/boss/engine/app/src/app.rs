@@ -1730,6 +1730,9 @@ impl ServerState {
                 "feature-flags: load failed; falling back to registry defaults",
             );
         }
+        work_db.set_driver_cli_admission_enabled(
+            feature_flags.is_enabled(boss_feature_flags::DRIVER_CLI_ADMISSION_FLAG),
+        )?;
         work_db.set_review_quota_hold(feature_flags.is_enabled(boss_feature_flags::REVIEW_QUOTA_HOLD_FLAG))?;
         work_db.set_driver_credential_availability(
             feature_flags.is_enabled(boss_work_db::DRIVER_CREDENTIAL_AVAILABILITY_FLAG),

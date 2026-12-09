@@ -261,3 +261,36 @@ async fn the_pane_listing_names_the_experiment_holding_a_lane() {
         other => panic!("expected feature_flags_list, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn cli_admission_flag_controls_routing_at_runtime() {
+    let (state, _dir) = test_server_state();
+    let sink = make_session_sink();
+    let name = boss_feature_flags::DRIVER_CLI_ADMISSION_FLAG;
+    let flags = list(&state, &sink, "before").await;
+    assert!(find(&flags, name).enabled && find(&flags, name).default_enabled);
+    state
+        .work_db
+        .set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 100, 0, 0))
+        .unwrap();
+    state
+        .work_db
+        .record_driver_cli_admission("claude", Some("version refused"))
+        .unwrap();
+    assert!(state.work_db.driver_availability().unwrap().all_unavailable);
+    set(&state, &sink, "off", name, false, Some("bossctl")).await;
+    assert!(!state.work_db.driver_availability().unwrap().all_unavailable);
+    crate::app::engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "unset"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: name.into(),
+            source: Some("bossctl".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&sink, "unset").await,
+        FrontendEvent::FeatureFlagSet { enabled: true, .. }
+    ));
+    assert!(state.work_db.driver_availability().unwrap().all_unavailable);
+}

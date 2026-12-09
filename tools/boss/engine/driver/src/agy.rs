@@ -168,6 +168,10 @@ fn refuse_agy_plan(env: Vec<crate::EnvDirective>, reason: &str) -> SpawnPlan {
 
 #[async_trait]
 impl AgentDriver for AgyDriver {
+    fn check_cli_admission(&self) -> anyhow::Result<()> {
+        environment::check_cli_admission()
+    }
+
     fn model_api_base_url(&self, _env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
         // The scoped CLI's model continuation service; see the shared-home
         // investigation's captured TLS failure, rather than Google's public API.

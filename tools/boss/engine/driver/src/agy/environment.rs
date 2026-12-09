@@ -249,6 +249,16 @@ fn resolve_agy_binary_with(
     Ok(owned)
 }
 
+/// Qualify the installed CLI without installing or refreshing the staged copy.
+pub(super) fn check_cli_admission() -> anyhow::Result<()> {
+    let host = crate::scoped_home::nonempty_env(AGY_BIN_ENV)
+        .map(Ok)
+        .unwrap_or_else(find_host_agy)?;
+    verify_agy_binary(&host).with_context(|| format!(
+        "Antigravity CLI admission refused; install a vendor-signed version {MIN_QUALIFIED_AGY_VERSION} or newer, or update the admission rule"
+    ))
+}
+
 fn find_host_agy() -> anyhow::Result<PathBuf> {
     let output = Command::new("which")
         .arg("agy")

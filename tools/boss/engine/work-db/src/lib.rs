@@ -1564,3 +1564,5 @@ mod teardown_preservation_attention;
 
 mod ingress_writer;
 pub use boss_write_batch::Receipt as IngressReceipt;
+
+mod driver_cli_admission;
