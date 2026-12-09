@@ -81,6 +81,55 @@ pub const MERGE_INTENT_REASON_REMERGE_REFUSED: &str = "remerge_refused";
 /// a refusal, nothing was said about the PR.
 pub const MERGE_INTENT_REASON_REMERGE_UNANSWERED: &str = "remerge_unanswered";
 
+/// Validated compact explanation of a repair review; full text is detail-view only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeRepairReview {
+    pub summary: String,
+    pub items: Vec<MergeRepairReviewItem>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeRepairReviewItem {
+    pub file: String,
+    pub description: String,
+}
+
+impl MergeRepairReview {
+    pub fn fallback(detail: impl Into<String>) -> Self {
+        Self {
+            summary: "The conflict fix needs your review before merging.".into(),
+            items: Vec::new(),
+            detail: detail.into(),
+        }
+    }
+
+    /// Enforce the same compact contract when reading persisted results.
+    pub fn is_valid(&self) -> bool {
+        compact_review_text(&self.summary, 180)
+            && !self.summary.contains([';', ':'])
+            && self.summary.split_terminator(['.', '!', '?']).count() <= 1
+            && self.items.iter().all(|item| {
+                !item.file.is_empty()
+                    && item.file.chars().count() <= 512
+                    && !item.file.contains(['\n', '\r', '`'])
+                    && compact_review_text(&item.description, 140)
+            })
+    }
+}
+
+fn compact_review_text(text: &str, limit: usize) -> bool {
+    let lower = text.to_ascii_lowercase();
+    !text.trim().is_empty()
+        && text.chars().count() <= limit
+        && !text.contains(['\n', '\r'])
+        && !["before patch", "after patch", "before/after patch"]
+            .iter()
+            .any(|s| lower.contains(s))
+}
+
 /// The standing merge request on a work item, as shown on its card.
 ///
 /// `Task::merge_intent` carries the item's most recent intent while it still

@@ -1092,6 +1092,7 @@ struct WorkCiFailureClassification: Hashable, Identifiable {
 
 /// Complete engine-authored popover; no local diagnostic lines are appended.
 struct WorkMergePopoverStatus: Hashable {
+    var repairReview: WorkMergeRepairReview? = nil
     var summary: String
     var detail: String
     var tone: String
@@ -1101,6 +1102,7 @@ struct WorkMergePopoverStatus: Hashable {
               let summary = object["summary"] as? String,
               let detail = object["detail"] as? String,
               let tone = object["tone"] as? String else { return nil }
-        return Self(summary: summary, detail: detail, tone: tone)
+        return Self(repairReview: WorkMergeRepairReview.parse(object["repair_review"]),
+                    summary: summary, detail: detail, tone: tone)
     }
 }

@@ -98,10 +98,7 @@ async fn persistent_malformed_replies_hold_with_unvalidated_verdict() {
                 reason.contains("Unvalidated model reply: decision=equivalent"),
                 "{reason}"
             );
-            assert!(
-                reason.contains("verdict=\"\"") || reason.contains("verdict=\"Safe\""),
-                "{reason}"
-            );
+            assert!(reason.contains("\"verdict\":"), "{reason}");
         }
         assert_eq!(model.prompts.lock().unwrap().len(), 3);
         assert!(model.replies.lock().unwrap().is_empty());
@@ -117,6 +114,7 @@ async fn valid_needs_review_is_final_even_after_malformed_output() {
                 decision: Verdict::NeedsReview,
                 verdict: "The conflict-fix result changes behavior the original PR change did not include.".into(),
                 differences: vec![Difference {
+                    file: "feature.rs".into(),
                     kind: DifferenceKind::BehaviorChange,
                     detail: "Changes behavior".into(),
                 }],
@@ -130,7 +128,7 @@ async fn valid_needs_review_is_final_even_after_malformed_output() {
 The conflict-fix result changes behavior the original PR change did not include.
 
 Differences:
-- Behavior change: Changes behavior
+- `feature.rs` — Behavior change: Changes behavior
 
 Primary concern:
 Enrollment no longer matches the original PR change.
@@ -139,7 +137,14 @@ Files:
 - `feature.rs`";
     assert_eq!(
         assess_comparison(&comparison(), &model).await.unwrap(),
-        Decision::NeedsReview(expected.into())
+        Decision::StructuredNeedsReview(MergeRepairReview {
+            summary: expected.lines().next().unwrap().into(),
+            items: vec![MergeRepairReviewItem {
+                file: "feature.rs".into(),
+                description: "Changes behavior".into(),
+            }],
+            detail: expected.into(),
+        })
     );
     assert_eq!(model.prompts.lock().unwrap().len(), 2);
 }
@@ -166,7 +171,7 @@ async fn transport_and_rate_limit_failures_during_retry_stay_transient() {
 }
 
 #[test]
-fn schema_constrains_verdict_and_files_and_unvalidated_verdict_is_bounded() {
+fn schema_constrains_verdict_and_files_and_preserves_raw_detail() {
     let properties = &repair_review_schema()["properties"];
     assert_eq!(properties["verdict"]["minLength"], 1);
     assert_eq!(properties["verdict"]["pattern"], "^[^\\r\\n]+$");
@@ -186,5 +191,69 @@ fn schema_constrains_verdict_and_files_and_unvalidated_verdict_is_bounded() {
     };
     let detail = unvalidated_reply(&reply);
     assert!(detail.contains(&"é".repeat(300)));
-    assert!(!detail.contains(&"é".repeat(301)));
+    assert!(detail.contains(&"é".repeat(400)));
+    assert_eq!(properties["verdict"]["maxLength"], 180);
+}
+
+#[tokio::test]
+async fn prose_partial_and_overlong_replies_fail_closed_and_preserve_details() {
+    let base = json!({
+        "decision": "needs_review", "verdict": "The conflict fix changes enrollment and needs review.",
+        "differences": [{"kind": "behavior_change", "file": "feature.rs", "detail": "Enrolls every driver"}],
+        "primary_concern": "Enrollment changed", "files": ["feature.rs"]
+    });
+    assert!(
+        serde_json::from_value::<Reply>(json!({
+            "decision": "equivalent", "verdict": "Safe", "files": ["feature.rs"]
+        }))
+        .is_err(),
+        "partial replies cannot approve a merge"
+    );
+    let valid: Reply = serde_json::from_value(base.clone()).unwrap();
+    let Decision::StructuredNeedsReview(review) = parse_decision(&valid, &comparison()).unwrap() else {
+        panic!("structured review")
+    };
+    assert_eq!(review.items[0].file, "feature.rs");
+    assert_eq!(review.items[0].description, "Enrolls every driver");
+    for raw in [
+        "The AFTER patch changed everything. ".repeat(100),
+        json!({"decision": "needs_review", "verdict": "Changed behavior"}).to_string(),
+        {
+            let mut value = base.clone();
+            value["verdict"] = json!("A very long verdict ".repeat(100));
+            value.to_string()
+        },
+        {
+            let mut value = base.clone();
+            value["differences"][0]["detail"] = json!("Long clause ".repeat(100));
+            value.to_string()
+        },
+        {
+            let mut value = base.clone();
+            value["differences"][0]["file"] = json!("outside.rs");
+            value.to_string()
+        },
+        {
+            let mut value = base.clone();
+            value["verdict"] = json!("The AFTER patch changed behavior.");
+            value.to_string()
+        },
+    ] {
+        let outcome = match serde_json::from_str::<Reply>(&raw) {
+            Ok(reply) => StructuredCallOutcome::Success(reply),
+            Err(_) => StructuredCallOutcome::InvalidOutput(raw.clone()),
+        };
+        let reviewer = Reviewer {
+            replies: Mutex::new(VecDeque::from(vec![outcome; 3])),
+            prompts: Mutex::new(vec![]),
+        };
+        let Decision::NeedsReview(detail) = assess_comparison(&comparison(), &reviewer).await.unwrap() else {
+            panic!("invalid reply must require review")
+        };
+        let fallback = MergeRepairReview::fallback(&detail);
+        assert_eq!(fallback.summary, "The conflict fix needs your review before merging.");
+        assert!(fallback.items.is_empty());
+        assert_eq!(fallback.detail, detail);
+        assert!(!detail.is_empty());
+    }
 }

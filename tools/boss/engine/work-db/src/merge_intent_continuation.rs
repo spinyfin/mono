@@ -330,8 +330,23 @@ impl WorkDb {
     }
     /// Persist a definitive review decision and end its request atomically.
     pub fn end_merge_intent_after_review(&self, intent_id: &str, head: &str, detail: &str) -> Result<()> {
+        self.end_merge_intent_after_structured_review(
+            intent_id,
+            head,
+            &boss_protocol::MergeRepairReview::fallback(detail),
+        )
+    }
+
+    pub fn end_merge_intent_after_structured_review(
+        &self,
+        intent_id: &str,
+        head: &str,
+        review: &boss_protocol::MergeRepairReview,
+    ) -> Result<()> {
+        anyhow::ensure!(review.is_valid(), "invalid compact repair review");
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let detail = serde_json::to_string(review)?;
         tx.execute(
             "UPDATE merge_intent_review_attempts SET error_class = NULL, detail = ?3
              WHERE intent_id = ?1 AND head_sha = ?2",
@@ -343,7 +358,7 @@ impl WorkDb {
             &MergeIntentEnd {
                 status: boss_protocol::MERGE_INTENT_NEEDS_REVIEW,
                 reason: boss_protocol::MERGE_INTENT_REASON_NO_DECISION,
-                detail: Some(format!("Review before merging: {detail}")),
+                detail: Some(format!("Review before merging: {}", review.detail)),
                 decided_head_sha: Some(head.to_owned()),
             },
         )?;

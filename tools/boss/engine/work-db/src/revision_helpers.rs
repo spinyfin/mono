@@ -1766,7 +1766,7 @@ fn attach_task_projections_with_merge_presentation(
     }
     // Reads `ai_review_state`, so it must follow attach_ai_review_state.
     attach_review_section(&mut tasks, &mut chores);
-    crate::merge_popover::attach(&mut tasks, &mut chores, &rev_runtime_index);
+    crate::merge_popover::attach(conn, &mut tasks, &mut chores, &rev_runtime_index);
     if let Err(err) = attach_pr_updated_at(conn, &mut tasks, &mut chores) {
         tracing::warn!(?err, task_id = %task.id, "attach_task_derived_projections: pr_updated_at failed; ignoring");
     }

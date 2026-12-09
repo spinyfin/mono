@@ -44,6 +44,7 @@ fn reviewer_with_differences(
 
 fn difference(kind: DifferenceKind, detail: &str) -> Difference {
     Difference {
+        file: "src/feature.rs".into(),
         kind,
         detail: detail.to_owned(),
     }
@@ -274,7 +275,7 @@ async fn changed_behavior_returns_files_and_plain_explanation() {
 The conflict-fix result enrolls every driver instead of only the drivers the original PR change enrolled.
 
 Differences:
-- Behavior change: Enrolls every driver instead of only the approved drivers.
+- `src/feature.rs` — Behavior change: Enrolls every driver instead of only the approved drivers.
 
 Primary concern:
 The conflict-fix result changes enrollment behavior the original PR change did not include.
@@ -283,7 +284,14 @@ Files:
 - `src/feature.rs`";
     assert_eq!(
         assess_comparison(&comparison, &model).await.unwrap(),
-        Decision::NeedsReview(expected.into())
+        Decision::StructuredNeedsReview(MergeRepairReview {
+            summary: expected.lines().next().unwrap().into(),
+            items: vec![MergeRepairReviewItem {
+                file: "src/feature.rs".into(),
+                description: "Enrolls every driver instead of only the approved drivers.".into(),
+            }],
+            detail: expected.into(),
+        })
     );
     let prompts = model.prompts.lock().unwrap();
     assert!(prompts[0].contains("original_pr_change"));
@@ -760,6 +768,7 @@ async fn needs_review_uses_all_authored_changes_despite_model_file_selection() {
             "needs_review",
             "Behavior changed",
             vec![Difference {
+                file: selection.into(),
                 kind: DifferenceKind::BehaviorChange,
                 detail: "Changed approved behavior.".into(),
             }],
@@ -768,9 +777,16 @@ async fn needs_review_uses_all_authored_changes_despite_model_file_selection() {
         );
         assert_eq!(
             assess_comparison(&comparison, &model).await.unwrap(),
-            Decision::NeedsReview(
-                "Behavior changed\n\nDifferences:\n- Behavior change: Changed approved behavior.\n\nPrimary concern:\nAuthored files differ from the approved patch.\n\nFiles:\n- `src/first.rs`\n- `src/second.rs`".into()
-            )
+            Decision::StructuredNeedsReview(MergeRepairReview {
+                summary: "Behavior changed".into(),
+                items: vec![MergeRepairReviewItem {
+                    file: selection.into(),
+                    description: "Changed approved behavior.".into()
+                }],
+                detail: format!(
+                    "Behavior changed\n\nDifferences:\n- `{selection}` — Behavior change: Changed approved behavior.\n\nPrimary concern:\nAuthored files differ from the approved patch.\n\nFiles:\n- `src/first.rs`\n- `src/second.rs`"
+                ),
+            })
         );
     }
 }

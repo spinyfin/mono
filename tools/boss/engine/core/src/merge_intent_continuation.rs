@@ -28,6 +28,10 @@ pub(super) async fn assess(
     let approved = intent.approved_head_sha.as_deref().expect("approved head checked");
     let detail = match review.assess(&intent.pr_url, approved, head).await {
         Ok(Decision::Equivalent(detail)) => return db.record_merge_intent_review(&intent.id, head, &detail),
+        Ok(Decision::StructuredNeedsReview(review)) => {
+            db.end_merge_intent_after_structured_review(&intent.id, head, &review)?;
+            return Ok(false);
+        }
         Ok(Decision::NeedsReview(detail)) => {
             db.end_merge_intent_after_review(&intent.id, head, &detail)?;
             return Ok(false);

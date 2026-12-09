@@ -270,6 +270,9 @@ struct WorkCardStatusDetail: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             popoverHeader
+            if let review = status.repairReview {
+                MergeRepairReviewContent(review: review)
+            }
             if let findingSummary = status.findingSummary, !findingSummary.isEmpty {
                 MergeGateFindingText(findingSummary, textStyle: .callout)
                     .fixedSize(horizontal: false, vertical: true)

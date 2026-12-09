@@ -115,6 +115,10 @@ enum BossRevealCapture {
             BossCardStatusCapture.start(path: path)
             return
         }
+        if state == "merge-repair" {
+            BossMergeRepairCapture.start(path: path)
+            return
+        }
         if state == "merge-popover" {
             BossCardStatusCapture.startMergePopover(path: path)
             return

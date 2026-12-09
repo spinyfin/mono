@@ -1741,7 +1741,10 @@ async fn skipped_ai_review_defers_to_the_semantic_review_decision() {
             )
             .unwrap();
     assert_eq!(class, None);
-    assert_eq!(detail, "src/feature.rs: changes enrollment");
+    assert_eq!(
+        serde_json::from_str::<boss_protocol::MergeRepairReview>(&detail).unwrap(),
+        boss_protocol::MergeRepairReview::fallback("src/feature.rs: changes enrollment")
+    );
     settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
     assert_eq!(review.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
@@ -2320,6 +2323,14 @@ async fn semantic_review_ends_definitive_failures_and_remembers_exact_head_appro
         Decision::Equivalent("Same behavior".into()),
         Decision::NeedsReview("src/feature.rs changes enrollment".into()),
         Decision::NeedsReview("No repair review API key is configured".into()),
+        Decision::StructuredNeedsReview(boss_protocol::MergeRepairReview {
+            summary: "The conflict fix changes enrollment and needs review.".into(),
+            items: vec![boss_protocol::MergeRepairReviewItem {
+                file: "src/feature.rs".into(),
+                description: "Enrolls every driver".into(),
+            }],
+            detail: "The conflict fix enrolls drivers excluded before the fix.".into(),
+        }),
     ] {
         let f = fixture(APPROVED);
         f.request_accepted(APPROVED);
@@ -2349,6 +2360,26 @@ async fn semantic_review_ends_definitive_failures_and_remembers_exact_head_appro
                     f.on_card().unwrap().reason.as_deref(),
                     Some(MERGE_INTENT_REASON_REMERGE_LIMIT)
                 );
+            }
+            Decision::StructuredNeedsReview(finding) => {
+                assert!(f.github.merges().is_empty());
+                assert!(f.standing().is_none());
+                let shown = f.on_card().unwrap();
+                assert!(shown.detail.unwrap().contains(&finding.detail));
+                let stored: String =
+                    f.db.connect()
+                        .unwrap()
+                        .query_row(
+                            "SELECT detail FROM merge_intent_review_attempts WHERE intent_id = ?1 AND head_sha = ?2",
+                            rusqlite::params![shown.id, FIXED],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<boss_protocol::MergeRepairReview>(&stored).unwrap(),
+                    finding
+                );
+                settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
             }
             Decision::NeedsReview(detail) => {
                 assert!(f.github.merges().is_empty());

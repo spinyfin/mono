@@ -18,6 +18,7 @@ rust_library(
         "//tools/boss/engine/unified-patch",
         "//tools/boss/engine/utility-model",
         "//tools/boss/github",
+        "//tools/boss/protocol",
     ] + all_crate_deps(normal = True),
 )
 
@@ -40,6 +41,7 @@ rust_test(
         "//tools/boss/engine/unified-patch",
         "//tools/boss/engine/utility-model",
         "//tools/boss/github",
+        "//tools/boss/protocol",
     ] + all_crate_deps(
         normal = True,
         normal_dev = True,

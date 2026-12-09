@@ -8,17 +8,88 @@ use boss_protocol::{
 };
 use std::collections::HashMap;
 
-pub(crate) fn attach(tasks: &mut [Task], chores: &mut [Task], runtimes: &HashMap<&str, &TaskRuntime>) {
+pub(crate) fn attach(
+    conn: &rusqlite::Connection,
+    tasks: &mut [Task],
+    chores: &mut [Task],
+    runtimes: &HashMap<&str, &TaskRuntime>,
+) {
+    let reviews = load_reviews(conn, tasks, chores).unwrap_or_else(|error| {
+        tracing::warn!(?error, "could not load compact repair reviews");
+        HashMap::new()
+    });
     for card in tasks.iter_mut().chain(chores.iter_mut()) {
         let hold = runtimes.get(card.id.as_str()).copied();
         card.merge_popover_status = ((card.pr_url.is_some() || card.revision_parent_pr_url.is_some())
             && !card.status.is_terminal())
-        .then(|| resolve(card, hold));
+        .then(|| {
+            let mut status = resolve(card, hold);
+            if status.repair_review.is_some()
+                && let Some(review) = card.merge_intent.as_ref().and_then(|i| reviews.get(&i.id))
+            {
+                status.detail = review.summary.clone();
+                status.repair_review = Some(review.clone());
+            }
+            status
+        });
+    }
+}
+
+/// One indexed batch read, bound to the exact intent and reviewed head.
+fn load_reviews(
+    conn: &rusqlite::Connection,
+    tasks: &[Task],
+    chores: &[Task],
+) -> anyhow::Result<HashMap<String, boss_protocol::MergeRepairReview>> {
+    let ids: Vec<serde_json::Value> = tasks
+        .iter()
+        .chain(chores)
+        .filter_map(|t| t.merge_intent.as_ref())
+        .filter(|i| i.status == MERGE_INTENT_NEEDS_REVIEW)
+        .map(|i| serde_json::json!({"id": i.id, "head": i.decided_head_sha}))
+        .collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut statement = conn.prepare(
+        "SELECT i.id, r.detail FROM json_each(?1) wanted
+         JOIN merge_intents i ON i.id = json_extract(wanted.value, '$.id')
+             AND i.decided_head_sha = json_extract(wanted.value, '$.head')
+         JOIN merge_intent_review_attempts r ON r.intent_id = i.id AND r.head_sha = i.decided_head_sha
+         WHERE r.error_class IS NULL",
+    )?;
+    let rows = statement.query_map([serde_json::to_string(&ids)?], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
+    let mut result = HashMap::new();
+    for row in rows {
+        let (id, raw) = row?;
+        if let Some(review) = raw
+            .and_then(|raw| serde_json::from_str::<boss_protocol::MergeRepairReview>(&raw).ok())
+            .filter(|review| review.is_valid())
+        {
+            result.insert(id, review);
+        }
+    }
+    Ok(result)
+}
+
+fn repair_review_status(raw: &str) -> MergePopoverStatus {
+    review_status(boss_protocol::MergeRepairReview::fallback(raw.trim()))
+}
+
+fn review_status(review: boss_protocol::MergeRepairReview) -> MergePopoverStatus {
+    MergePopoverStatus {
+        summary: "Merge: review needed".into(),
+        detail: review.summary.clone(),
+        tone: "attention".into(),
+        repair_review: Some(review),
     }
 }
 
 pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePopoverStatus {
     let status = |summary: &str, detail: &str, tone: &str| MergePopoverStatus {
+        repair_review: None,
         summary: summary.into(),
         detail: detail.into(),
         tone: tone.into(),
@@ -339,6 +410,7 @@ fn resolve_ended_intent(
     default_tone: &str,
 ) -> MergePopoverStatus {
     let status = |summary: &str, detail: String, tone: &str| MergePopoverStatus {
+        repair_review: None,
         summary: summary.into(),
         detail,
         tone: tone.into(),
@@ -460,6 +532,7 @@ fn resolve_ended_intent(
 
 fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
     let status = |summary: &str, detail: String| MergePopoverStatus {
+        repair_review: None,
         summary: summary.into(),
         detail,
         tone: "attention".into(),
@@ -595,13 +668,7 @@ fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
                     .into(),
             );
         }
-        let cause = sanitize_cause(rest);
-        let detail = if has_action_instruction(&cause) {
-            cause
-        } else {
-            format!("{cause}\nReview these changes, then request the merge again.")
-        };
-        return status("Merge: review needed", detail);
+        return repair_review_status(rest);
     }
     if let Some(rest) = text.strip_prefix("Review before merging:") {
         let lower = rest.to_ascii_lowercase();
@@ -618,23 +685,11 @@ fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
                 "Automatic review of the repair failed.\nReview these changes, then request the merge again.".into(),
             );
         }
-        let cause = sanitize_cause(rest);
-        return status(
-            "Merge: review needed",
-            format!("{cause}\nReview these changes, then request the merge again."),
-        );
+        return repair_review_status(rest);
     }
-    let cause = if text.is_empty() {
-        "The latest changes need review.".to_owned()
-    } else {
-        sanitize_cause(text)
-    };
-    let detail = if has_action_instruction(&cause) {
-        cause
-    } else {
-        format!("{cause}\nReview these changes, then request the merge again.")
-    };
-    status("Merge: review needed", detail)
+    let mut review = boss_protocol::MergeRepairReview::fallback(text.trim());
+    review.summary = "The latest changes need your review before merging.".into();
+    review_status(review)
 }
 
 fn approval_required_detail(task: &Task, requested: bool, paused: bool) -> String {
