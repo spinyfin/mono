@@ -1362,3 +1362,122 @@ flunge's iOS jobs sign with `Apple Distribution: Brian Duff (6ZYE3S7J62)` from t
 - [ ] Change the hub only by the README's procedure {#n7 who=claude hosts=headcrash}
 
   Config, binary and units on headcrash follow `tools/remote-execution/README.md`, "Installing or updating hub files" and "Updating the hub's binary". A hub restart fails every remote action in flight on both operating systems.
+
+## O. Open remediation (current hosts)
+
+These are one-off fixes for the existing fleet, found in the 2026-12-09 audit; remove a step from this section once it is fixed on every host it lists.
+
+- [ ] Install the fseventsd watchdog on gravitas {#o1 who=claude hosts=gravitas}
+
+  Why: its installer was run without `sudo`, so the root LaunchDaemon and the `CI_MACOS_REQUIRE_FSEVENTSD_WATCHDOG=1` line in the Buildkite agent hook are missing. Run K4 with `sudo`, then verify:
+
+  ```sh
+  sudo launchctl print system/com.brianduff.fseventsd-watchdog | grep 'state ='
+  /usr/bin/python3 ~/mono-re/tools/remote-execution/fseventsd/install-fseventsd-monitor.py --check
+  grep -x 'export CI_MACOS_REQUIRE_FSEVENTSD_WATCHDOG=1' /opt/homebrew/etc/buildkite-agent/hooks/environment
+  ```
+
+- [ ] Install the fseventsd watchdog on killingtime {#o2 who=claude hosts=killingtime}
+
+  Why: same as O1 (installer run without `sudo`; LaunchDaemon and hook line missing). Run K4 with `sudo`, then verify:
+
+  ```sh
+  sudo launchctl print system/com.brianduff.fseventsd-watchdog | grep 'state ='
+  /usr/bin/python3 ~/mono-re/tools/remote-execution/fseventsd/install-fseventsd-monitor.py --check
+  grep -x 'export CI_MACOS_REQUIRE_FSEVENTSD_WATCHDOG=1' /opt/homebrew/etc/buildkite-agent/hooks/environment
+  ```
+
+- [ ] Power on diziet and bring it back into the fleet {#o3 who=at-mac hosts=diziet}
+
+  Why: diziet was unreachable over SSH on 2026-12-09 and is not registered with the NativeLink hub (11 of 12 workers up). At the machine, check power and press the power button if it is off (see A8 and N6 for the firmware power-restore setting). Then confirm, from your laptop:
+
+  ```sh
+  ssh diziet 'uptime; tailscale status | head -1; systemctl --user is-active nativelink-worker.service'
+  ssh diziet "journalctl --user -u nativelink-worker -n 50 --no-pager | grep 'Worker registered with scheduler'"
+  ```
+
+  Then run O7 for diziet before leaving the worker registered (J12: a worker without the sandbox must not register).
+
+- [ ] Check and install the action sandbox on headcrash {#o4 who=claude hosts=headcrash}
+
+  Why: the audit found the sandbox with the `bwrap --chdir` fix and its sync and status units on no Linux worker, although an earlier note says it was deployed here on 2026-12-01. First check which is true:
+
+  ```sh
+  cmp ~/nativelink/action-sandbox.sh <checkout>/tools/test-sandbox/linux_remote_action_sandbox.sh && echo SANDBOX_CURRENT
+  grep -c -e '--chdir' ~/nativelink/action-sandbox.sh
+  systemctl --user is-active nativelink-sandbox-sync.timer nativelink-sandbox-status.service
+  ```
+
+  If any of these fails, install it as in J12, then verify with `curl --fail "http://<private ip>:9787/sandbox"` and the three checks above.
+
+- [ ] Check and install the action sandbox on empiricist {#o5 who=claude hosts=empiricist}
+
+  Why: as O4 (not found by the audit; earlier note says deployed 2026-12-01). Check, and if any check fails install as in J12:
+
+  ```sh
+  cmp ~/nativelink/action-sandbox.sh <checkout>/tools/test-sandbox/linux_remote_action_sandbox.sh && echo SANDBOX_CURRENT
+  grep -c -e '--chdir' ~/nativelink/action-sandbox.sh
+  systemctl --user is-active nativelink-sandbox-sync.timer nativelink-sandbox-status.service
+  curl --fail "http://<private ip>:9787/sandbox"
+  ```
+
+- [ ] Check and install the action sandbox on zoologist {#o6 who=claude hosts=zoologist}
+
+  Why: as O4 (not found by the audit; earlier note says deployed 2026-12-01). Check, and if any check fails install as in J12:
+
+  ```sh
+  cmp ~/nativelink/action-sandbox.sh <checkout>/tools/test-sandbox/linux_remote_action_sandbox.sh && echo SANDBOX_CURRENT
+  grep -c -e '--chdir' ~/nativelink/action-sandbox.sh
+  systemctl --user is-active nativelink-sandbox-sync.timer nativelink-sandbox-status.service
+  curl --fail "http://<private ip>:9787/sandbox"
+  ```
+
+- [ ] Check and install the action sandbox on diziet {#o7 who=claude hosts=diziet}
+
+  Why: as O4, and the `bwrap --chdir` fix is unconfirmed here. Do this after O3 brings the host up. Check, and if any check fails install as in J12:
+
+  ```sh
+  cmp ~/nativelink/action-sandbox.sh <checkout>/tools/test-sandbox/linux_remote_action_sandbox.sh && echo SANDBOX_CURRENT
+  grep -c -e '--chdir' ~/nativelink/action-sandbox.sh
+  systemctl --user is-active nativelink-sandbox-sync.timer nativelink-sandbox-status.service
+  curl --fail "http://<private ip>:9787/sandbox"
+  ```
+
+- [ ] Remove the leftover setup sudo rule on headcrash {#o8 who=claude hosts=headcrash}
+
+  Why: the temporary `ci-bootstrap` rule from setup is still present, leaving passwordless root for the login user. Do L3, then verify:
+
+  ```sh
+  ls /etc/sudoers.d
+  sudo -l -U brianduff
+  ```
+
+  `ci-bootstrap` must not be listed and `sudo -l` must show no `NOPASSWD: ALL`.
+
+- [ ] Move node_exporter to the system unit on empiricist {#o9 who=claude hosts=empiricist}
+
+  Why: it runs as a user unit `node-exporter.service` instead of the system `prometheus-node-exporter.service` the Ubuntu setup script installs. Disable the user unit first, then run K10 (the commands are in `prometheus/README.md`):
+
+  ```sh
+  systemctl --user disable --now node-exporter.service
+  sudo bash <checkout>/tools/remote-execution/node_exporter/setup-ubuntu.sh --mode worker
+  systemctl is-active prometheus-node-exporter.service
+  sudo ss -ltnp 'sport = :9100'
+  curl -s 'http://headcrash:9090/api/v1/targets?state=active' | grep -o '"instance":"empiricist"[^}]*"health":"[a-z]*"'
+  ```
+
+  Port 9100 must be held by `prometheus-node-exporter`, and the Prometheus `node` target for empiricist must be `up`.
+
+- [ ] Move node_exporter to the system unit on zoologist {#o10 who=claude hosts=zoologist}
+
+  Why: as O9. Disable the user unit, run K10, verify:
+
+  ```sh
+  systemctl --user disable --now node-exporter.service
+  sudo bash <checkout>/tools/remote-execution/node_exporter/setup-ubuntu.sh --mode worker
+  systemctl is-active prometheus-node-exporter.service
+  sudo ss -ltnp 'sport = :9100'
+  curl -s 'http://headcrash:9090/api/v1/targets?state=active' | grep -o '"instance":"zoologist"[^}]*"health":"[a-z]*"'
+  ```
+
+  Port 9100 must be held by `prometheus-node-exporter`, and the Prometheus `node` target for zoologist must be `up`.
