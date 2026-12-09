@@ -110,7 +110,7 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 
 ### `delta_rereview` (retired: adopted 2026-12-06)
 
-- **Lane:** `pre_merge_review` (now free). Requires `review_batch_fanout`.
+- **Lane:** `pre_merge_review` (now free).
 - **What it is:** from the second pre-merge review round on, a treated family gets one Light-tier (Sonnet) Claude reviewer with no consolidating supervisor, briefed with the prior round's findings and the diff since the last reviewed commit, plus one whole-PR duplication check. First rounds and manual reviews are unchanged. From R2 step 1; see design section 9 and [`token-experiments.md`](token-experiments.md#delta_rereview).
 - **Status:** retired. The control path, the flags and the registry entry are gone. `boss cost experiment delta_rereview` still reads the arms recorded while it ran.
 - **Outcome at adoption** (2026-12-06 19:33 CST, from `boss cost experiment delta_rereview`; treatment minus control):
@@ -288,7 +288,7 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 ### `post_merge_review_slim` (retired: adopted 2026-12-03)
 
-- **Lane:** `post_merge_review` (now free). Requires `review_batch_fanout`.
+- **Lane:** `post_merge_review` (now free).
 - **What it is:** post-merge reviewers run at `medium` effort instead of `large`, get the merged diff embedded (lockfiles excluded), and families minted by a post-merge review are not themselves post-merge reviewed. From R1 steps 1–2; see design section 9 and [`token-experiments.md`](token-experiments.md#post_merge_review_slim).
 - **Status:** retired. The control path, the flags and the registry entry are gone. `boss cost experiment post_merge_review_slim` still reads the arms recorded while it ran.
 - **Outcome at the decision** (2026-12-03 about 14:00 CST): tokens per post-merge review about −32% mean and −33% median, from 6 treatment versus 10 control reviews (Opus at `medium` versus `large` effort). Post-merge follow-ups per merged PR were 0.00 versus 0.09.

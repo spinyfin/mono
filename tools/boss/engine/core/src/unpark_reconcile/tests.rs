@@ -152,12 +152,12 @@ impl Fixture {
         Self::build(ScriptedBudget::unlimited(), Some(ladder))
     }
 
-    /// The engine with review-batch fan-out enabled.
+    /// The engine with permanent delta re-review enabled.
     pub(super) fn with_delta_rereview() -> Self {
         Self::build_with_flags(
             ScriptedBudget::unlimited(),
             None,
-            &["review_batch_fanout", crate::feature_flags::TOKEN_EXPERIMENTS_FLAG],
+            &[crate::feature_flags::TOKEN_EXPERIMENTS_FLAG],
         )
     }
 

@@ -594,7 +594,7 @@ mod tests {
                     .key("blocking_waits")
                     .state("waiting")
                     .splits(true)
-                    .waiting_on(vec!["review_batch_fanout".into()])
+                    .waiting_on(vec!["prereq_flag".into()])
                     .build(),
                 ExperimentListEntry::builder()
                     .key("other_exp")
@@ -606,7 +606,7 @@ mod tests {
             ],
         };
         let text = render_list(&snapshot, false).unwrap();
-        assert!(text.contains("waiting on review_batch_fanout"), "{text}");
+        assert!(text.contains("waiting on prereq_flag"), "{text}");
         assert!(text.contains("held by worker_autocompact"), "{text}");
     }
 }

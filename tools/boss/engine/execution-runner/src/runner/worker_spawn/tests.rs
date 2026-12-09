@@ -517,10 +517,7 @@ mod compose_worker_spawn_tests {
             &db.get_work_item(&task.id).unwrap(),
             workspace.path(),
             None,
-            WorkerSpawnOpts::builder()
-                .review_signal_checks(|_| &[])
-                .review_batch_fanout_enabled(true)
-                .build(),
+            WorkerSpawnOpts::builder().review_signal_checks(|_| &[]).build(),
         )
         .await;
         let error = match result {

@@ -210,14 +210,14 @@ pub enum FrontendEvent {
     /// freshly-enqueued (or reused, if one was already queued) `pr_review`
     /// execution, the work item it targets, and the PR URL under review.
     ///
-    /// `execution` is always populated (one arbitrary leaf when a batch was
-    /// admitted, for backward compatibility with the legacy single-reviewer
-    /// shape). When `review_batch_fanout` admission ran, `batch_id` and
-    /// `batch_generation` carry the admitted batch's identity,
-    /// `batch_execution_ids` carries every member execution (not just the
-    /// one leaf `execution` holds), and `already_active` is `true` when an
-    /// active batch already covered this head and nothing new was started.
-    /// All four are absent/empty for the flag-off legacy path.
+    /// `execution` is always populated (one arbitrary leaf from the admitted
+    /// batch, for backward compatibility with the single-reviewer wire shape).
+    /// When batch admission ran, `batch_id` and `batch_generation` carry the
+    /// admitted batch's identity, `batch_execution_ids` carries every member
+    /// execution (not just the one leaf `execution` holds), and
+    /// `already_active` is `true` when an active batch already covered this
+    /// head and nothing new was started. All four remain absent/empty only for
+    /// historical payloads created before batch admission was unconditional.
     #[worker(transform = pr_review_triggered)]
     PrReviewTriggered {
         execution: WorkExecution,

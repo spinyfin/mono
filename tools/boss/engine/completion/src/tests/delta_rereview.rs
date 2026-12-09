@@ -10,7 +10,7 @@ use tempfile::tempdir;
 use super::*;
 use crate::ReviewBatchEnqueuer;
 use crate::feature_flags::{DELTA_REREVIEW_EXPERIMENT, FeatureFlagsStore, TOKEN_EXPERIMENTS_FLAG};
-use crate::review_admission::{ReviewAdmission, admit_review_with_mode};
+use crate::review_admission::admit_review_with_mode;
 use crate::run_done_declaration::maybe_enqueue_declared_delivery_reviewer;
 use crate::should_use_delta_rereview;
 use crate::work::{
@@ -149,7 +149,6 @@ impl MergeProbe for HeadProbe {
 fn delta_flags(dir: &std::path::Path) -> Arc<FeatureFlagsStore> {
     let flags = Arc::new(FeatureFlagsStore::new(dir.join("feature-flags.toml")));
     flags.load().unwrap();
-    flags.set("review_batch_fanout", true).unwrap();
     flags.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
     flags
 }
@@ -553,9 +552,8 @@ async fn all_trigger_sites_agree_on_round_1_full_batch_and_round_2_delta_routing
         &db,
         &treated_root,
         Some(treated_pr),
-        Some(16),
+        16,
         unpark_handler.delta_rereview_decision(&db, &treated_root),
-        &FakePrStateChecker::always(PrOpenState::Open),
         |_| async {
             Ok(serde_json::json!({
                 "state": "OPEN",
@@ -570,13 +568,10 @@ async fn all_trigger_sites_agree_on_round_1_full_batch_and_round_2_delta_routing
     .await
     .unwrap();
     match unpark_admission {
-        ReviewAdmission::Batch(dispatch) => match *dispatch {
-            ReviewBatchDispatch::Created { batch, executions } => {
-                assert!(batch.single_reviewer);
-                assert_eq!(executions.len(), 1);
-            }
-            _ => panic!("expected solo batch from unpark admission"),
-        },
+        ReviewBatchDispatch::Created { batch, executions } => {
+            assert!(batch.single_reviewer);
+            assert_eq!(executions.len(), 1);
+        }
         _ => panic!("expected solo batch from unpark admission"),
     }
 

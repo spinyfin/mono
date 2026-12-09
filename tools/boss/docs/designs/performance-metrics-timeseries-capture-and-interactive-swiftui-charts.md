@@ -52,7 +52,7 @@ The brief's data inventory is measured and trusted. The code-side survey confirm
 
 ### Correction 3: PR size is on the wire, just not in a column
 
-`enqueue_review_batch` (`engine/core/src/completion/pr_transition.rs:33`) already runs `gh pr view --json baseRefOid,headRefOid,files,additions,deletions` at review-dispatch time and freezes `additions`, `deletions`, and the changed-file list into `ReviewClassification`, which is serialised into `pr_review_batches.classification_json`. That path is behind `review_batch_fanout`, which is **default off** (`engine/feature-flags/src/lib.rs:89`). The default legacy path creates a single `pr_review` execution (`pr_transition.rs:1203`, `work/dispatch_helpers.rs:1599`) with no GitHub call at all. So today: 22 batches have size in JSON, and roughly 4,700 legacy reviews have nothing.
+`enqueue_review_batch` (`engine/core/src/completion/pr_transition.rs:33`) already runs `gh pr view --json baseRefOid,headRefOid,files,additions,deletions` at review-dispatch time and freezes `additions`, `deletions`, and the changed-file list into `ReviewClassification`, which is serialised into `pr_review_batches.classification_json`. (Historical snapshot: when this design was written, that path sat behind the default-off `review_batch_fanout` flag and the legacy path created a single `pr_review` execution with no GitHub call, so 22 batches had size in JSON and roughly 4,700 legacy reviews had nothing; batch review is now unconditional and `review_batch_fanout` has been removed.)
 
 ### Correction 4: the app already has a Metrics window, and it already imports Charts
 

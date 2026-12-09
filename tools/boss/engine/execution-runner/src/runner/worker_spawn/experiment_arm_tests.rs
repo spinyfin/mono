@@ -689,7 +689,6 @@ async fn balanced_tier_reaches_batch_supervisor_launch_without_experiments() {
         None,
         WorkerSpawnOpts::builder()
             .review_signal_checks(|_| &[])
-            .review_batch_fanout_enabled(true)
             .experiment_arms(ExperimentArmSet::new())
             .build(),
     )

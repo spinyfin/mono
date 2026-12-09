@@ -15,7 +15,7 @@ use crate::coordinator::ExecutionCoordinator;
 use crate::dispatch_events::{DispatchEvent, DispatchEventSink, Outcome, Stage};
 use crate::metrics::Registry;
 use crate::orphan_sweep::run_one_pass_for_item_with_min_age;
-use crate::work::{PrOpenState, StaticPrStateChecker, Task, WorkDb, WorkItem};
+use crate::work::{Task, WorkDb, WorkItem};
 use crate::worker_readoption::LiveWorkerConvergence;
 
 /// `updated_at` age the orphan sweep requires before it will treat an `active`
@@ -724,25 +724,19 @@ where
             ),
         );
     }
-    use boss_engine_completion::review_admission::{ReviewAdmission, admit_review_with_mode};
+    use boss_engine_completion::review_admission::admit_review_with_mode;
     let decision = env.completion.delta_rereview_decision(&env.work_db, &task.id);
     match admit_review_with_mode(
         &env.work_db,
         &task.id,
         Some(pr_url),
-        Some(env.completion.review_pool_size()),
+        env.completion.review_pool_size(),
         decision,
-        &StaticPrStateChecker(PrOpenState::Open),
         fetch_metadata,
     )
     .await
     {
-        Ok(ReviewAdmission::Legacy(execution)) => StepRecord::error(
-            Step::AiReview,
-            "admission_refused",
-            anyhow::anyhow!("unexpected single-reviewer admission (execution {})", execution.id),
-        ),
-        Ok(ReviewAdmission::Batch(dispatch)) => match *dispatch {
+        Ok(dispatch) => match dispatch {
             crate::work::ReviewBatchDispatch::Created { batch, .. } => {
                 env.coordinator.kick();
                 StepRecord::ok(

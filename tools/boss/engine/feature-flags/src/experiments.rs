@@ -134,8 +134,7 @@ pub struct ExperimentSpec {
     /// overlap anything (a launch flag, a tool guard, a model choice for one
     /// role). Independent assignment keeps such experiments apart instead.
     pub lane: Option<ExperimentLane>,
-    /// Flags that must be on for the experiment to run, for example
-    /// `review_batch_fanout` for an experiment on batched reviews. With one
+    /// Flags that must be on for the experiment to run. With one
     /// off the experiment resolves to off and records nothing.
     pub requires: &'static [&'static str],
     /// Whether the experiment has a `<key>_ab_split` flag. When `false` it
@@ -877,7 +876,7 @@ mod tests {
     const GAMMA: ExperimentSpec = ExperimentSpec {
         key: "gamma",
         lane: Some(ExperimentLane::PreMergeReview),
-        requires: &["review_batch_fanout"],
+        requires: &["prereq_flag"],
         splits: true,
         focus: ExperimentFocus {
             guardrail: None,
@@ -1036,7 +1035,7 @@ mod tests {
 
     #[test]
     fn the_master_switch_stops_every_experiment_at_once() {
-        let on = ["alpha", "alpha_ab_split", "delta", "review_batch_fanout", "gamma"];
+        let on = ["alpha", "alpha_ab_split", "delta", "prereq_flag", "gamma"];
         for key in ["alpha", "gamma", "delta"] {
             assert_eq!(state(&on, key), ExperimentState::Off, "{key}");
         }
@@ -1051,7 +1050,7 @@ mod tests {
         let without = [TOKEN_EXPERIMENTS_FLAG, "gamma", "gamma_ab_split"];
         assert_eq!(state(&without, "gamma"), ExperimentState::Off);
         assert!(arms(&without, 0).is_empty());
-        let with = [TOKEN_EXPERIMENTS_FLAG, "gamma", "gamma_ab_split", "review_batch_fanout"];
+        let with = [TOKEN_EXPERIMENTS_FLAG, "gamma", "gamma_ab_split", "prereq_flag"];
         assert_eq!(state(&with, "gamma"), ExperimentState::Split);
         assert_eq!(arms(&with, 0).get("gamma"), Some(ExperimentArm::Treatment));
     }
@@ -1134,7 +1133,7 @@ mod tests {
 
     #[test]
     fn experiments_in_different_lanes_and_laneless_ones_overlap() {
-        let on = [TOKEN_EXPERIMENTS_FLAG, "alpha", "gamma", "review_batch_fanout", "delta"];
+        let on = [TOKEN_EXPERIMENTS_FLAG, "alpha", "gamma", "prereq_flag", "delta"];
         let resolved = arms(&on, 0);
         assert_eq!(resolved.len(), 3);
         for key in ["alpha", "gamma", "delta"] {
@@ -1156,7 +1155,7 @@ mod tests {
         let keys: Vec<_> = listings.iter().map(|listing| listing.spec.key).collect();
         assert_eq!(keys, ["alpha", "beta", "gamma", "delta"]);
         assert_eq!(listings[0].spec.lane, Some(ExperimentLane::WorkerPrompt));
-        assert_eq!(listings[2].spec.requires, ["review_batch_fanout"]);
+        assert_eq!(listings[2].spec.requires, ["prereq_flag"]);
         assert!(!listings[3].spec.splits);
         assert!(listings.iter().all(|listing| listing.state == ExperimentListState::Off));
     }
@@ -1192,9 +1191,9 @@ mod tests {
         let on = [TOKEN_EXPERIMENTS_FLAG, "gamma", "gamma_ab_split"];
         assert_eq!(
             listed(&on, "gamma"),
-            ExperimentListState::WaitingOn(vec!["review_batch_fanout"])
+            ExperimentListState::WaitingOn(vec!["prereq_flag"])
         );
-        let satisfied = [TOKEN_EXPERIMENTS_FLAG, "gamma", "gamma_ab_split", "review_batch_fanout"];
+        let satisfied = [TOKEN_EXPERIMENTS_FLAG, "gamma", "gamma_ab_split", "prereq_flag"];
         assert_eq!(listed(&satisfied, "gamma"), ExperimentListState::Split);
         // Switched off, it is not waiting for anything: off is the answer.
         assert_eq!(listed(&[TOKEN_EXPERIMENTS_FLAG], "gamma"), ExperimentListState::Off);
@@ -1238,7 +1237,7 @@ mod tests {
             "delta",
             "gamma",
             "gamma_ab_split",
-            "review_batch_fanout",
+            "prereq_flag",
         ];
         let resolved = resolve_arms(SPECS, &|name| both.contains(&name), &|key| {
             if key == "alpha" { 10 } else { 90 }
