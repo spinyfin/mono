@@ -177,71 +177,7 @@ pub(crate) fn pre_merge_batch_owns_review_recovery_sql(cycle_root_expr: &str) ->
     )
 }
 
-/// SQL boolean over a cycle-root id expression (`cycle_root_expr` is spliced
-/// verbatim — pass a column reference, never user input): true when that
-/// root's NEWEST pre-merge batch leaves the PR head needing a fresh review
-/// that nothing else will schedule:
-///
-/// - it `failed` without a consolidated verdict and is under
-///   [`MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS`] and its root carries no dispatch-failure stamp (the Rust twin is
-///   [`failed_batch_is_remintable_in`]), so `enqueue` will
-///   mint the next generation at the same head — or a generation-1 batch at
-///   the new head if it has since moved; or
-/// - it `completed` with a [`super::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD`]
-///   verdict: the head had already moved when its verdict landed, so the
-///   current head is unreviewed and `enqueue` creates its batch.
-///
-/// Keyed on the newest batch so it switches off the moment a replacement
-/// batch exists in any status, and never re-fires once the cap is reached —
-/// the condition is self-limiting, so a candidate query may splice it with
-/// no inertia cutoff and no attention marker. A skip recorded for the
-/// current PR head is authoritative: automatic readmission must not mint
-/// another batch for a head completion just settled as skipped.
-pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> String {
-    format!(
-        "EXISTS (
-            SELECT 1 FROM pr_review_batches newest
-            WHERE newest.id = (
-                SELECT latest.id FROM pr_review_batches latest
-                WHERE latest.cycle_root_id = {cycle_root_expr}
-                  AND latest.phase = 'pre_merge'
-                ORDER BY latest.created_at DESC, latest.generation DESC, latest.id DESC
-                LIMIT 1
-            )
-            AND NOT EXISTS (
-                SELECT 1 FROM pr_review_verdicts skip
-                JOIN tasks skip_head ON skip_head.id = {cycle_root_expr}
-                WHERE skip.work_item_id = {cycle_root_expr}
-                  AND skip.head_sha = skip_head.pr_head_sha
-                  AND skip.gate_outcome IN ({skips})
-            )
-            AND (
-                (
-                    newest.status = 'failed'
-                    AND newest.generation < {cap}
-                    AND NOT EXISTS (
-                        SELECT 1 FROM tasks stamped
-                        WHERE stamped.id = {cycle_root_expr} AND stamped.dispatch_failed_reason IS NOT NULL
-                    )
-                    AND NOT EXISTS (
-                        SELECT 1 FROM pr_review_verdicts settled
-                        WHERE settled.batch_id = newest.id AND settled.gate_outcome != '{stale_head}'
-                    )
-                )
-                OR (
-                    newest.status = 'completed'
-                    AND EXISTS (
-                        SELECT 1 FROM pr_review_verdicts rv
-                        WHERE rv.batch_id = newest.id AND rv.gate_outcome = '{stale_head}'
-                    )
-                )
-            )
-        )",
-        cap = MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS,
-        stale_head = super::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD,
-        skips = super::review_verdicts::skipped_gate_outcomes_sql(),
-    )
-}
+pub(crate) use super::review_recovery_eligibility::pre_merge_review_needs_readmission_sql;
 
 /// Grace window for [`file_reported_live_review_batch_member_attentions`]'s
 /// reporting-member exemption: any member (leaf or supervisor) that just
@@ -1994,6 +1930,7 @@ impl WorkDb {
             record_awaited_review_head_in_tx(&tx, revision_id, &input.target_sha)?;
         }
         let mut generation = 1;
+        let mut explicit_origin = explicit;
         if let Some(batch) = review_batch_for_target_in(&tx, &input.cycle_root_id, input.phase, &input.target_sha)? {
             let remint = if explicit {
                 matches!(batch.status, ReviewBatchStatus::Completed | ReviewBatchStatus::Failed)
@@ -2033,6 +1970,7 @@ impl WorkDb {
                 return Ok(ReviewBatchDispatch::ExistingBatch { batch, executions });
             }
             generation = batch.generation + 1;
+            explicit_origin |= batch.explicit;
             // The next generation reviews the same push. A re-mint requested
             // for the root (the deferred-admission sweep's readmission arm, or
             // an explicit start) names no revision, so carry the producer
@@ -2084,13 +2022,16 @@ impl WorkDb {
         // as AlreadyReviewed ("this head is settled") while quorum is still
         // outstanding. Checked inside this transaction so it sees the same
         // snapshot the ExistingBatch/LegacyExecution reads above did.
+        // A requested review keeps its origin through automatic retries.
+        let suppress_skip = !explicit_origin && super::review_skip_policy::enabled(&tx)?;
         let already_reviewed = !explicit
             && (WorkDb::already_reviewed_at_head_in_tx(&tx, &input.cycle_root_id, &input.target_sha)?
-                || WorkDb::skip_recorded_at_head_in_tx(&tx, &input.cycle_root_id, &input.target_sha)?
+                || (suppress_skip
+                    && WorkDb::skip_recorded_at_head_in_tx(&tx, &input.cycle_root_id, &input.target_sha)?)
                 || match &input.legacy_task_id {
                     Some(task_id) => {
                         WorkDb::already_reviewed_at_head_in_tx(&tx, task_id, &input.target_sha)?
-                            || WorkDb::skip_recorded_at_head_in_tx(&tx, task_id, &input.target_sha)?
+                            || (suppress_skip && WorkDb::skip_recorded_at_head_in_tx(&tx, task_id, &input.target_sha)?)
                     }
                     None => false,
                 });
@@ -2171,7 +2112,7 @@ impl WorkDb {
             }
             Some(pair) => leaf_member_inputs(&input.classification, &execution_ids, pair)?,
         };
-        let (batch, _) = create_review_batch_in_tx(&tx, input, &members, generation, explicit)?;
+        let (batch, _) = create_review_batch_in_tx(&tx, input, &members, generation, explicit_origin)?;
         let mut pending = PendingEvents::new();
         super::review_batch_quota::reconcile_single_review_batch_for_quota_in_tx(&tx, &batch.id, &mut pending)?;
         let batch = review_batch_by_id_in(&tx, &batch.id)?.unwrap_or(batch);

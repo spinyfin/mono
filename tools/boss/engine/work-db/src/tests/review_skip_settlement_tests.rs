@@ -176,6 +176,16 @@ fn live_review_takes_precedence_over_previous_skip_and_cycle_attention() {
         db.get_task_runtime(&id).unwrap().dispatch_wait_reason.as_deref(),
         Some("review_batch")
     );
+    db.set_review_skip_settlement(false).unwrap();
+    assert_eq!(
+        db.get_task_runtime(&id).unwrap().dispatch_wait_reason.as_deref(),
+        Some("human_review")
+    );
+    db.set_review_skip_settlement(true).unwrap();
+    assert_eq!(
+        db.get_task_runtime(&id).unwrap().dispatch_wait_reason.as_deref(),
+        Some("review_batch")
+    );
 }
 
 fn skip_batch_input(root_id: &str, target_sha: &str) -> crate::ReviewBatchCreateInput {
@@ -330,7 +340,7 @@ fn stale_capacity_marker_without_admission_is_not_a_reservation() {
     let (db, _, id, _) = fixture();
     db.file_admission_deferred_attention(&id, "https://github.com/test/repo/pull/7")
         .unwrap();
-    let _live = match db
+    let live = match db
         .create_pre_merge_review_batch(skip_batch_input(&id, "other"), "https://github.com/test/repo")
         .unwrap()
     {
@@ -341,6 +351,25 @@ fn stale_capacity_marker_without_admission_is_not_a_reservation() {
         db.list_tasks_awaiting_pre_merge_review_admission().unwrap().is_empty(),
         "a live batch at another head must not be an admission candidate"
     );
+    // Stale batch members are terminal, so queued-execution waits cannot mask
+    // the review reservation classification on the current head.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id IN
+         (SELECT execution_id FROM pr_review_batch_members WHERE batch_id = ?1)",
+            [&live.id],
+        )
+        .unwrap();
+    // Admission consumes the old marker; model a stale marker filed afterward.
+    db.file_admission_deferred_attention(&id, "https://github.com/test/repo/pull/7")
+        .unwrap();
+    db.set_review_skip_settlement(false).unwrap();
+    assert_eq!(
+        db.get_task_runtime(&id).unwrap().dispatch_wait_reason.as_deref(),
+        Some("review_reservation")
+    );
+    db.set_review_skip_settlement(true).unwrap();
     let runtime = db.get_task_runtime(&id).unwrap();
     assert_ne!(runtime.dispatch_wait_reason.as_deref(), Some("review_reservation"));
     assert!(
@@ -397,6 +426,13 @@ fn skipped_noop_chain_clearance_does_not_claim_verified_clean() {
         db.merge_intent_review_clearance(&id, Some(&chain)).unwrap(),
         MergeIntentReviewClearance::NothingToReview
     );
+    assert!(
+        db.get_task_runtime(&id)
+            .unwrap()
+            .dispatch_wait_label
+            .unwrap()
+            .contains("Merge may proceed")
+    );
     let task = card(&db, &product, &id);
     assert_eq!(
         task.ai_review_badge.as_ref().unwrap().label,
@@ -433,5 +469,24 @@ fn approved_owner_with_a_skipped_head_awaits_merge() {
                 .as_deref(),
             Some(outcome)
         );
+    }
+}
+
+#[test]
+fn disabling_settlement_restores_admission_for_skipped_heads() {
+    for enabled in [true, false] {
+        let (db, _, id, execution) = fixture();
+        fail_newest_batch(&db, &id, "new");
+        db.record_settled_review_skip(&execution, &id, Some("new"), REVIEW_GATE_OUTCOME_SKIPPED_NOOP, None)
+            .unwrap();
+        db.set_review_skip_settlement(enabled).unwrap();
+        assert_eq!(
+            db.list_tasks_awaiting_pre_merge_review_admission().unwrap().len(),
+            usize::from(!enabled)
+        );
+        let dispatch = db
+            .create_pre_merge_review_batch(skip_batch_input(&id, "new"), "https://github.com/test/repo")
+            .unwrap();
+        assert_eq!(matches!(dispatch, crate::ReviewBatchDispatch::AlreadyReviewed), enabled);
     }
 }

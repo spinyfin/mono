@@ -628,6 +628,16 @@ fn review_badge_distinguishes_a_head_whose_reviewers_failed_to_start() {
             badge.tooltip
         );
     }
+    for outcome in [REVIEW_GATE_OUTCOME_SKIPPED_NOOP, REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP] {
+        let skipped = ReviewBadgeHistory {
+            current_outcome: Some(outcome.into()),
+            ..history.clone()
+        };
+        assert_eq!(
+            badge_presentation("not_reviewed", None, Some(&skipped), "card").label,
+            "AI review failed to start"
+        );
+    }
     // Any other state is presented as before.
     let badge = badge_presentation("reviewing", None, Some(&history), "card");
     assert_eq!(badge.label, "AI reviewing…");

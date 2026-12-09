@@ -108,3 +108,71 @@ pub(super) fn item_and_guide_roots_for_execution_sql(execution_expr: &str) -> St
          WHERE a.execution_id = {execution_expr}"
     )
 }
+
+/// SQL boolean over a cycle-root id expression (`cycle_root_expr` is spliced
+/// verbatim — pass a column reference, never user input): true when that
+/// root's NEWEST pre-merge batch leaves the PR head needing a fresh review
+/// that nothing else will schedule:
+///
+/// - it `failed` without a consolidated verdict and is under
+///   [`MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS`] and its root carries no dispatch-failure stamp (the Rust twin is
+///   [`failed_batch_is_remintable_in`]), so `enqueue` will
+///   mint the next generation at the same head — or a generation-1 batch at
+///   the new head if it has since moved; or
+/// - it `completed` with a [`super::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD`]
+///   verdict: the head had already moved when its verdict landed, so the
+///   current head is unreviewed and `enqueue` creates its batch.
+///
+/// Keyed on the newest batch so it switches off the moment a replacement
+/// batch exists in any status, and never re-fires once the cap is reached —
+/// the condition is self-limiting, so a candidate query may splice it with
+/// no inertia cutoff and no attention marker. A skip recorded for the
+/// current PR head suppresses automatic readmission while skip settlement
+/// is enabled, except when retrying an explicitly requested batch.
+pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> String {
+    format!(
+        "EXISTS (
+            SELECT 1 FROM pr_review_batches newest
+            WHERE newest.id = (
+                SELECT latest.id FROM pr_review_batches latest
+                WHERE latest.cycle_root_id = {cycle_root_expr}
+                  AND latest.phase = 'pre_merge'
+                ORDER BY latest.created_at DESC, latest.generation DESC, latest.id DESC
+                LIMIT 1
+            )
+            AND (NOT ({skip_enabled}) OR NOT EXISTS (
+                SELECT 1 FROM pr_review_verdicts skip
+                JOIN tasks skip_head ON skip_head.id = {cycle_root_expr}
+                WHERE skip.work_item_id = {cycle_root_expr}
+                  AND skip.head_sha = skip_head.pr_head_sha
+                  AND skip.gate_outcome IN ({skips})
+                  AND NOT (newest.explicit = 1 AND newest.target_sha = skip.head_sha)
+            ))
+            AND (
+                (
+                    newest.status = 'failed'
+                    AND newest.generation < {cap}
+                    AND NOT EXISTS (
+                        SELECT 1 FROM tasks stamped
+                        WHERE stamped.id = {cycle_root_expr} AND stamped.dispatch_failed_reason IS NOT NULL
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM pr_review_verdicts settled
+                        WHERE settled.batch_id = newest.id AND settled.gate_outcome != '{stale_head}'
+                    )
+                )
+                OR (
+                    newest.status = 'completed'
+                    AND EXISTS (
+                        SELECT 1 FROM pr_review_verdicts rv
+                        WHERE rv.batch_id = newest.id AND rv.gate_outcome = '{stale_head}'
+                    )
+                )
+            )
+        )",
+        cap = MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS,
+        stale_head = super::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD,
+        skips = super::review_verdicts::skipped_gate_outcomes_sql(),
+        skip_enabled = super::review_skip_policy::ENABLED_SQL,
+    )
+}
