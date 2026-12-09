@@ -2090,7 +2090,7 @@ mod credits;
 mod reports;
 
 use reports::{
-    format_top_row_usd, format_unpriced_share, print_measurement_summary, print_task_cost_report,
+    format_top_row_usd, format_unpriced_share, print_cost_buckets, print_measurement_summary, print_task_cost_report,
     print_window_cost_report, with_pricing_caveats,
 };
 

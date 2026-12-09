@@ -277,8 +277,8 @@ impl QuotaCache {
         }
         let _cycle = self.locks.cycle.lock().await;
         {
-            let mut state = self.locks.state.lock().await;
-            state.pending = probes.iter().map(|probe| probe.driver().to_owned()).collect();
+            let mut state = self.locks.state.lock().expect("quota cache mutex poisoned");
+            state.pending = pending_slugs(probes.iter().map(|probe| probe.driver()));
         }
         let mut join_set = tokio::task::JoinSet::new();
         for probe in &probes {
@@ -289,13 +289,14 @@ impl QuotaCache {
             match joined {
                 Ok(entry) => {
                     landed += 1;
-                    let _ = self.record_landed(&entry).await;
+                    let expanded = crate::agy::fanout_entry(entry);
+                    let _ = self.record_landed(&expanded).await;
                 }
                 Err(err) => tracing::error!(?err, "driver_quota: background probe task failed"),
             }
         }
         let sampled_all = probes.len() == self.probes.len();
-        let mut state = self.locks.state.lock().await;
+        let mut state = self.locks.state.lock().expect("quota cache mutex poisoned");
         state.pending.clear();
         if sampled_all {
             state.snapshot.generated_at_epoch_s = Some(now_epoch_s());
@@ -316,7 +317,7 @@ impl QuotaCache {
             match joined {
                 Ok(entry) => {
                     let expanded = crate::agy::fanout_entry(entry);
-                    let partial = self.record_landed(&expanded);
+                    let partial = self.record_landed(&expanded).await;
                     entries.extend(expanded);
                     progress(partial);
                 }
@@ -357,26 +358,30 @@ impl QuotaCache {
 
     /// Fold landed probe entries into the running cycle's state and return the
     /// partial snapshot to publish.
-    fn record_landed(&self, landed: &[DriverQuotaEntry]) -> DriverQuotaSnapshot {
-        let mut state = self.locks.state.lock().expect("quota cache mutex poisoned");
-        for entry in landed {
-            match state
-                .snapshot
-                .entries
-                .iter_mut()
-                .find(|existing| existing.driver == entry.driver)
-            {
-                Some(existing) => *existing = entry.clone(),
-                None => state.snapshot.entries.push(entry.clone()),
+    async fn record_landed(&self, landed: &[DriverQuotaEntry]) -> DriverQuotaSnapshot {
+        let partial = {
+            let mut state = self.locks.state.lock().expect("quota cache mutex poisoned");
+            for entry in landed {
+                match state
+                    .snapshot
+                    .entries
+                    .iter_mut()
+                    .find(|existing| existing.driver == entry.driver)
+                {
+                    Some(existing) => *existing = entry.clone(),
+                    None => state.snapshot.entries.push(entry.clone()),
+                }
+                state.pending.retain(|driver| *driver != entry.driver);
             }
-            state.pending.retain(|driver| *driver != entry.driver);
+            sort_for_display(&mut state.snapshot.entries);
+            let mut partial = state.snapshot.clone();
+            partial.refresh_throttled = false;
+            partial.pending_drivers = state.pending.clone();
+            partial
+        };
+        for entry in landed {
+            self.persist_entry(entry).await;
         }
-        sort_for_display(&mut state.snapshot.entries);
-        let mut partial = state.snapshot.clone();
-        partial.refresh_throttled = false;
-        partial.pending_drivers = state.pending.clone();
-        drop(state);
-        self.persist_entry(entry).await;
         partial
     }
 
@@ -883,6 +888,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn app_and_background_cycles_persist_every_expanded_driver_entry() {
+        for background in [false, true] {
+            let cache = QuotaCache::new(vec![CountingProbe::token_free("agy", 7.0)]);
+            let sink = Arc::new(RecordingSink {
+                entries: std::sync::Mutex::new(Vec::new()),
+            });
+            cache.set_sink(sink.clone());
+            if background {
+                assert_eq!(cache.sample_token_free().await, 1);
+            } else {
+                cache.snapshot(false).await;
+            }
+            let snapshot = cache.cached_snapshot();
+            assert_eq!(
+                snapshot
+                    .entries
+                    .iter()
+                    .map(|entry| entry.driver.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["agy", "agy-3p"]
+            );
+            assert!(cache.lookup(false).await.snapshot.pending_drivers.is_empty());
+            assert_eq!(*sink.entries.lock().expect("sink mutex"), snapshot.entries);
+        }
+    }
+
+    #[tokio::test]
     async fn background_sampling_is_independent_of_completion_ttl() {
         let probe = CountingProbe::token_free("codex", 2.0);
         let cache = QuotaCache::new(vec![probe.clone()]);
@@ -890,8 +922,13 @@ mod tests {
         // Simulate a probe completing after its scheduled tick. The next tick
         // sees an app snapshot younger than DEFAULT_TTL, but must still sample.
         for expected_calls in 2..=3 {
-            cache.locks.state.lock().await.snapshot.generated_at_epoch_s =
-                Some(now_epoch_s() - (DEFAULT_TTL.as_secs() as i64 - 1));
+            cache
+                .locks
+                .state
+                .lock()
+                .expect("quota cache mutex poisoned")
+                .snapshot
+                .generated_at_epoch_s = Some(now_epoch_s() - (DEFAULT_TTL.as_secs() as i64 - 1));
             assert_eq!(cache.sample_token_free().await, 1);
             assert_eq!(probe.calls.load(Ordering::SeqCst), expected_calls);
         }

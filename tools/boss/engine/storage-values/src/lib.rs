@@ -67,7 +67,7 @@ pub struct ProjectPropertyAuditEntry {
 /// such task (answer agent, automation triage, a guide whose owner can no
 /// longer be resolved) it is the execution's raw `work_item_id` and the task
 /// fields are `None`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[derive(Debug, Clone, PartialEq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CostRunRecord {
     pub inbound_turns: Option<i64>,

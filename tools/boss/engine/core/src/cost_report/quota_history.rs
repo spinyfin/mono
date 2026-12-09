@@ -106,6 +106,8 @@ fn fold_quota_delta(fold: &mut RunFold, delta: &QuotaCounterDelta, driver: &str)
         agent_active_ms: delta.agent_active_ms,
         usage_unavailable: delta.usage_unavailable.then_some("usage unavailable"),
         usd: UsdOutcome::NotRequested,
+        credit_billed: is_credit_billed_run(Some(driver), delta.tokens, false),
+        provider_credits: None,
         convention: input_convention(Some(driver).filter(|slug| !slug.is_empty())),
     });
 }

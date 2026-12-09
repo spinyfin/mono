@@ -740,29 +740,20 @@ pub enum FrontendRequest {
     /// Replies with [`FrontendEvent::DispatchStateResult`].
     GetDispatchState,
 
-    /// Read the per-driver provider quota snapshot — what each driver's own
-    /// provider reports the maintainer has consumed of the current
-    /// subscription window. Served from the engine's cache; a probe cycle
-    /// runs only when the cache is older than the service's TTL, or when
-    /// `refresh` is set and the anti-hammer floor has elapsed. Never
-    /// triggered by engine startup. Replies with
-    /// [`FrontendEvent::DriverQuotaUsageResult`].
-    ///
-    /// `refresh` marks an explicit refresh from the Preferences pane; it
-    /// bypasses the TTL but not the floor, and a refusal comes back as
-    /// `refresh_throttled` on the snapshot rather than as an error or a
-    /// silently unchanged timestamp. The handler replies from cache and
-    /// pushes a second result if a cycle is due, so the request loop is
-    /// never blocked on a probe.
+    /// Read cached provider quota and optionally retained history with token totals.
+    /// Replies with [`FrontendEvent::DriverQuotaUsageResult`], then pushes probe results
+    /// if the 15-minute cache TTL expired. Engine startup never waits on probes.
+    /// A separate token-free background cycle starts 15 minutes after startup.
+    /// `refresh` bypasses the TTL but keeps the anti-hammer floor; refusals set
+    /// `refresh_throttled`. The handler replies immediately from cache so the
+    /// request loop never waits for probes.
     GetDriverQuotaUsage {
         #[serde(default)]
         refresh: bool,
-        /// Inclusive start of the retained-history window, epoch seconds.
-        /// When set, the reply's snapshot carries [`crate::DriverQuotaHistory`].
+        /// Inclusive history start (epoch s); adds [`crate::DriverQuotaHistory`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         since_epoch_s: Option<i64>,
-        /// Inclusive end of the retained-history window, epoch seconds.
-        /// Defaults to now when `since_epoch_s` is set and this is omitted.
+        /// Inclusive history end (epoch s); defaults to now.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until_epoch_s: Option<i64>,
     },

@@ -132,7 +132,6 @@ fn rank_experiments(entries: &[(u32, ExperimentSpec)]) -> Vec<ExperimentSpec> {
     ranked.into_iter().map(|(_, spec)| spec).collect()
 }
 
-
 /// Kill switch for the provider-quota background sampler. See the registry
 /// entry. App-driven probes persist regardless of this flag.
 pub const DRIVER_QUOTA_BACKGROUND_SAMPLE_FLAG: &str = "driver_quota_background_sample";
