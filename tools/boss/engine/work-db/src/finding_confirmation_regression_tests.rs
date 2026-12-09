@@ -1,10 +1,11 @@
-use super::tests::{dispose, medium_findings, run_done, triggered};
+use super::tests::{dispose, high_deferred_scope, medium_findings, run_done, triggered};
 use super::*;
+use crate::WorkItem;
 use crate::finding_dispositions::tests::fixture_for_review;
 use boss_pr_review::ReviewFindingResolution;
 use boss_protocol::{
     FindingDispositionProposalPayload, OperatorAnswer, OperatorAnswerType, OperatorChoiceOption, OperatorQuestion,
-    ProposalKind,
+    OperatorQuestionView, ProposalKind,
 };
 
 fn resume_execution(db: &WorkDb, task: &str) -> String {
@@ -273,8 +274,10 @@ fn mixed_decision_names_scope_and_rejections_and_renders_clean_details() {
     let (owed, titles) = owed_rejections(&conn, &task).unwrap();
     let subject = resolve_question_subject(&conn, &task).unwrap();
     let question = build_decision_question(&owed, &titles, subject);
-    assert!(question.text.contains("leave 1 finding(s) out of this PR"));
-    assert!(question.text.contains("confirm 1 other finding(s) were wrongly raised"));
+    assert_eq!(
+        question.text,
+        "Proceed on #42 without these changes: Finding 1; Add a test for edge case?"
+    );
     let OperatorAnswerType::PerItemChoice { items, choices, .. } = &question.answer_type else {
         panic!(
             "mixed owed findings must be a per-item card, got {:?}",
@@ -573,6 +576,201 @@ fn upgrade_does_not_bind_an_ambiguous_legacy_finding() {
     assert_eq!(snapshot, None, "ambiguous content cannot identify the owner's finding");
 }
 
+fn presented_choices(question: &OperatorQuestionView) -> Vec<String> {
+    let OperatorAnswerType::MultipleChoice { choices, .. } = &question.answer_type else {
+        panic!("expected multiple choice");
+    };
+    choices.clone()
+}
+
+#[test]
+fn stored_legacy_scope_and_mixed_questions_show_plain_labels_before_and_after_explanation() {
+    for (legacy_confirm, legacy_reject, presented_confirm, mixed) in [
+        (LEGACY_CHOICES[1].0, LEGACY_CHOICES[1].1, CONFIRM_SCOPE, false),
+        (LEGACY_CHOICES[2].0, LEGACY_CHOICES[2].1, CONFIRM_MIXED, true),
+    ] {
+        let mut review = high_deferred_scope(true);
+        if mixed {
+            review.findings.push(
+                boss_pr_review::ReviewFinding::builder()
+                    .id("C2")
+                    .sources(vec!["claude_reviewer".into()])
+                    .severity(ReviewFindingSeverity::High)
+                    .category(boss_pr_review::ReviewFindingCategory::Correctness)
+                    .file("src/lib.rs")
+                    .title("Missing null guard")
+                    .detail("Add a guard.")
+                    .confidence(boss_pr_review::ReviewFindingConfidence::High)
+                    .build(),
+            );
+        }
+        let (db, revision_id, execution_id, _) = fixture_for_review("legacy-present", &review);
+        dispose(
+            &db,
+            &revision_id,
+            &execution_id,
+            "C1",
+            FindingDisposition::ScopeDisposition,
+        )
+        .unwrap();
+        if mixed {
+            dispose(
+                &db,
+                &revision_id,
+                &execution_id,
+                "C2",
+                FindingDisposition::RejectedPremise,
+            )
+            .unwrap();
+        }
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            [&execution_id],
+        )
+        .unwrap();
+        conn.execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&revision_id])
+            .unwrap();
+        drop(conn);
+        db.reconcile_stale_attention_signals().unwrap();
+        let question_id = db.list_operator_questions(&revision_id).unwrap()[0].question.id.clone();
+        let conn = db.connect().unwrap();
+        let stored: String = conn
+            .query_row(
+                "SELECT question_json FROM operator_questions WHERE id = ?1",
+                [&question_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut stored_question: OperatorQuestion = serde_json::from_str(&stored).unwrap();
+        stored_question.answer_type = OperatorAnswerType::multiple_choice(vec![
+            OperatorChoiceOption::resume(legacy_confirm),
+            OperatorChoiceOption::resume(legacy_reject),
+        ]);
+        stored_question.explanation = format!(
+            "Context:\nDecide.\n{legacy_confirm}: leave it.\n{legacy_reject}: fix it.\nRecommendation:\n{legacy_confirm}\nEvidence supports leaving it.\nDetails:\nstored."
+        );
+        conn.execute(
+            "UPDATE operator_questions SET question_json = ?2, original_question_json = ?2 WHERE id = ?1",
+            params![question_id, serde_json::to_string(&stored_question).unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO finding_decision_explanations(question_id, enqueued_at, finished) VALUES (?1, 1, 1)",
+            [&question_id],
+        )
+        .unwrap();
+        drop(conn);
+
+        let before = &db.list_operator_questions(&revision_id).unwrap()[0].question;
+        assert_eq!(
+            presented_choices(before),
+            vec![
+                presented_confirm.to_string(),
+                present_choice_label(legacy_reject).to_string()
+            ],
+            "{legacy_confirm}"
+        );
+        assert!(
+            before
+                .explanation
+                .contains(&format!("Recommendation:\n{presented_confirm}\n")),
+            "{}",
+            before.explanation
+        );
+        assert!(!before.explanation.contains(legacy_confirm), "{}", before.explanation);
+        let durable: String = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT question_json FROM operator_questions WHERE id = ?1",
+                [&question_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(durable.contains(legacy_confirm), "stored row stays legacy: {durable}");
+
+        let mut generated = stored_question.clone();
+        generated.explanation = format!(
+            "What this question is asking:\nThe PR leaves a case out.\n\nWhat the finding wants:\nCover the case.\n\nWhat the scope increase would be:\nA small extra hunk.\n\nWhat happens if you drop it:\nThe case stays uncovered.\n\nRecommendation:\n{legacy_confirm}\nEvidence already covers it.\n\nDetails:\nstored."
+        );
+        let pending = db.prepare_finding_decisions().unwrap();
+        assert!(
+            pending.is_empty(),
+            "finished explanation bookkeeping must not enqueue again"
+        );
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE operator_questions SET question_json = ?2 WHERE id = ?1",
+                params![question_id, serde_json::to_string(&generated).unwrap()],
+            )
+            .unwrap();
+        let after = &db.list_operator_questions(&revision_id).unwrap()[0].question;
+        assert_eq!(
+            presented_choices(after),
+            vec![
+                presented_confirm.to_string(),
+                present_choice_label(legacy_reject).to_string()
+            ]
+        );
+        assert!(
+            after
+                .explanation
+                .contains(&format!("Recommendation:\n{presented_confirm}\n")),
+            "{}",
+            after.explanation
+        );
+
+        let WorkItem::Task(task) = db.get_work_item(&revision_id).unwrap() else {
+            panic!("revision");
+        };
+        let board = task.operator_question.expect("board projection");
+        assert_eq!(
+            presented_choices(&board),
+            vec![
+                presented_confirm.to_string(),
+                present_choice_label(legacy_reject).to_string()
+            ]
+        );
+
+        db.answer_operator_question(
+            &question_id,
+            OperatorAnswer::MultipleChoice {
+                value: presented_confirm.into(),
+            },
+        )
+        .unwrap();
+        let row = &db.list_finding_dispositions_for_work_item(&revision_id).unwrap()[0];
+        assert_eq!(row.owner_answer.as_deref(), Some(ANSWER_CONFIRMED));
+    }
+}
+
+#[test]
+fn refusal_shell_quotes_a_headline_with_backticks_and_quotes() {
+    let mut review = high_deferred_scope(true);
+    review.findings[0].title = r#"Fix `broken` "quote" handling"#.into();
+    let (db, revision_id, execution_id, _) = fixture_for_review("quoted-headline", &review);
+    dispose(
+        &db,
+        &revision_id,
+        &execution_id,
+        "C1",
+        FindingDisposition::ScopeDisposition,
+    )
+    .unwrap();
+    let refusal = run_done(&db, &revision_id, &execution_id, RunDoneOutcome::Delivered, None)
+        .expect_err("owed confirmation must refuse");
+    assert!(
+        refusal.contains("--question 'Ship #42 without this work: Fix `broken` \"quote\" handling?'"),
+        "{refusal}"
+    );
+    assert!(
+        !refusal.contains(r#"--question "Ship"#),
+        "headline must not sit in double quotes: {refusal}"
+    );
+}
+
 fn mixed_per_item_fixture() -> (WorkDb, String, OperatorQuestion, boss_protocol::OperatorQuestionView) {
     let mut review = medium_findings(2);
     review.findings[0].required_resolution = Some(ReviewFindingResolution::ScopeDisposition);
@@ -855,4 +1053,56 @@ fn evidence_lookup_error_rolls_back_owner_answer() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn stored_legacy_confirmation_choices_remain_answerable() {
+    for (confirm, reject) in LEGACY_CHOICES {
+        let question = OperatorQuestion {
+            text: String::new(),
+            explanation: String::new(),
+            answer_type: OperatorAnswerType::multiple_choice(vec![
+                OperatorChoiceOption::resume(confirm),
+                OperatorChoiceOption::resume(reject),
+            ]),
+        };
+        assert!(is_confirmation_decision(&question));
+        assert!(is_confirm_answer(confirm));
+        assert!(!is_confirm_answer(reject));
+    }
+}
+
+#[test]
+fn every_confirmation_kind_names_the_work_in_plain_words() {
+    let titles = parse_revision_findings("### [high] Require fresh CI before automatic merges\n**Finding id:** `C1`\n**File:** `merge.rs`\n\nRequire fresh results.").into_iter().map(|f| (f.id.clone(), f)).collect();
+    for kinds in [
+        vec!["scope_disposition"],
+        vec!["rejected_premise"],
+        vec!["not_reproducible"],
+        vec!["already_handled"],
+        vec!["scope_disposition", "rejected_premise"],
+    ] {
+        let owed = kinds
+            .into_iter()
+            .map(|kind| OwedRejection {
+                finding_id: "C1".into(),
+                severity: "high".into(),
+                disposition: kind.into(),
+                evidence: "Existing checks cover this.".into(),
+                review_round: 1,
+            })
+            .collect::<Vec<_>>();
+        let question = build_decision_question(&owed, &titles, None);
+        let (work, choices) = match question.answer_type {
+            OperatorAnswerType::MultipleChoice { choices, .. } => (question.text, choices),
+            OperatorAnswerType::PerItemChoice { items, choices, .. } => (items[0].label.clone(), choices),
+            other => panic!("unexpected decision: {other:?}"),
+        };
+        assert!(work.contains("Require fresh CI before automatic merges"));
+        for text in std::iter::once(work).chain(choices) {
+            for jargon in ["disposition", "finding id", "rejected_premise", "leaf", "C1"] {
+                assert!(!text.contains(jargon), "{text}");
+            }
+        }
+    }
 }

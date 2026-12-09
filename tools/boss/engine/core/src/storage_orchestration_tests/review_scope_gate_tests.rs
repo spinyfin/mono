@@ -339,6 +339,21 @@ fn mixed_verdict_files_ordinary_revision_and_one_scope_decision() {
         decision.name
     );
 
+    let preparing = db.list_operator_questions(&decision_id).unwrap();
+    assert!(preparing[0].question.preparing);
+    assert!(
+        preparing[0]
+            .question
+            .explanation
+            .starts_with("This finding was left out of the automatic revision."),
+        "{}",
+        preparing[0].question.explanation
+    );
+    let pending = db.prepare_finding_decisions().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].context["pr_title"], "Add bracket seeding");
+    assert!(db.finish_finding_decision(&pending[0], &pending[0].original).unwrap());
+
     let questions = db.list_operator_questions(&decision_id).unwrap();
     assert_eq!(questions.len(), 1);
     assert_eq!(questions[0].status, boss_protocol::OperatorQuestionStatus::Open);

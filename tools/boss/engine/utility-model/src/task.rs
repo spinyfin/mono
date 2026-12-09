@@ -38,11 +38,13 @@ pub enum UtilityTask {
     /// single completion, not an agent session, so it cannot explore the
     /// repository; it is fed the packet and nothing else.
     ReviewGuide,
+    /// Plain-language review finding decisions and recommendations.
+    FindingDecision,
 }
 
 /// Every task, in declaration order. Used by providers that resolve their
 /// whole table up front and by the crate's own coverage tests.
-pub const ALL_TASKS: [UtilityTask; 7] = [
+pub const ALL_TASKS: [UtilityTask; 8] = [
     UtilityTask::LiveStatus,
     UtilityTask::PaneSummary,
     UtilityTask::AttentionsBackstop,
@@ -50,6 +52,7 @@ pub const ALL_TASKS: [UtilityTask; 7] = [
     UtilityTask::MergeIntentReview,
     UtilityTask::Planner,
     UtilityTask::ReviewGuide,
+    UtilityTask::FindingDecision,
 ];
 
 impl UtilityTask {
@@ -65,6 +68,7 @@ impl UtilityTask {
             Self::MergeIntentReview => "merge_intent_review",
             Self::Planner => "planner",
             Self::ReviewGuide => "review_guide",
+            Self::FindingDecision => "finding_decision",
         }
     }
 
@@ -76,7 +80,12 @@ impl UtilityTask {
         match self {
             Self::AttentionsBackstop => Some("BOSS_BACKSTOP_API_KEY"),
             Self::CommentIntent => Some("BOSS_INTENT_CLASSIFIER_API_KEY"),
-            Self::LiveStatus | Self::PaneSummary | Self::Planner | Self::MergeIntentReview | Self::ReviewGuide => None,
+            Self::LiveStatus
+            | Self::PaneSummary
+            | Self::Planner
+            | Self::MergeIntentReview
+            | Self::ReviewGuide
+            | Self::FindingDecision => None,
         }
     }
 
@@ -93,6 +102,7 @@ impl UtilityTask {
             Self::MergeIntentReview => "BOSS_UTILITY_MODEL_MERGE_INTENT_REVIEW",
             Self::Planner => "BOSS_UTILITY_MODEL_PLANNER",
             Self::ReviewGuide => "BOSS_UTILITY_MODEL_REVIEW_GUIDE",
+            Self::FindingDecision => "BOSS_UTILITY_MODEL_FINDING_DECISION",
         }
     }
 
@@ -113,6 +123,7 @@ impl UtilityTask {
             // Balanced tier: a guide is read by a person, so prose quality
             // matters, but the call is one bounded completion, not a session.
             Self::ReviewGuide => "claude-sonnet-4-6",
+            Self::FindingDecision => "claude-sonnet-4-6",
         }
     }
 }
