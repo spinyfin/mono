@@ -1,0 +1,1586 @@
+[
+  {
+    "number": 3680,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": "tools/boss/engine/core/src/host_adapter.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 173,
+          "deletions": 8,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3679,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": "tools/boss/docs/designs/hub-and-spoke-distributed-engine.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 18,
+          "deletions": 6,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3654,
+    "inventory": {
+      "complete": false,
+      "reported_files": 3,
+      "files": [
+        {
+          "path": "tools/boss/engine/core/src/spawn_flow.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 80,
+          "deletions": 9,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/execution-runner/src/runner/pane_spawn.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 3,
+          "deletions": 3,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/tmux/src/tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 9,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3653,
+    "inventory": {
+      "complete": false,
+      "reported_files": 4,
+      "files": [
+        {
+          "path": "tools/boss/docs/designs/automatic-pr-review-guides.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 14,
+          "deletions": 12,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/review-guide/src/context.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 5,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/review-guide/src/lib.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 12,
+          "deletions": 11,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/review_guide_context.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 54,
+          "deletions": 5,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3652,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": "AGENTS.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3651,
+    "inventory": {
+      "complete": false,
+      "reported_files": 5,
+      "files": [
+        {
+          "path": ".bazelrc",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 6,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": ".buildkite/README.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 3,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": ".buildkite/steps/tests/remote_execution_test.sh",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": ".ci.bazelrc",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 7,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/test-sandbox/README.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 8,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3650,
+    "inventory": {
+      "complete": false,
+      "reported_files": 3,
+      "files": [
+        {
+          "path": ".bazelrc",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 16,
+          "deletions": 11,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/test-sandbox/README.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 6,
+          "deletions": 3,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/test-sandbox/dev_remote_source_test.sh",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 13,
+          "deletions": 6,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3649,
+    "inventory": {
+      "complete": false,
+      "reported_files": 8,
+      "files": [
+        {
+          "path": "tools/boss/engine/core/src/live_status_loop.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 3,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/core/src/live_status_refresh_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 4,
+          "deletions": 4,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/driver/src/agy/home.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 6,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/driver/src/agy/home_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 48,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/driver/src/agy/permissions.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 26,
+          "deletions": 13,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/driver/src/agy/permissions_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 14,
+          "deletions": 4,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/driver/src/agy/rules_probe.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 17,
+          "deletions": 25,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/driver/src/grok/permissions.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 3,
+          "deletions": 7,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3644,
+    "inventory": {
+      "complete": false,
+      "reported_files": 4,
+      "files": [
+        {
+          "path": ".buildkite/README.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 3,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": ".buildkite/steps/boss-release.sh",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 21,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": ".buildkite/steps/tests/remote_execution_test.sh",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": ".ci.bazelrc",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3643,
+    "inventory": {
+      "complete": false,
+      "reported_files": 5,
+      "files": [
+        {
+          "path": "tools/boss/docs/designs/task-persistence-parking-and-autonomous-progression.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 4,
+          "deletions": 3,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/core/src/config.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/progression_calibration.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 20,
+          "deletions": 8,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/progression_calibration_sweep_tests.rs",
+          "previous_path": null,
+          "change": "added",
+          "kind": "unknown",
+          "additions": 84,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/progression_calibration_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 5,
+          "deletions": 2,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3631,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": ".ci.bazelrc",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 2,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3630,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": "tools/boss/installer/pkg.bzl",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 7,
+          "deletions": 2,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3626,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": "tools/boss/engine/spoke/tests/session.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 95,
+          "deletions": 8,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3624,
+    "inventory": {
+      "complete": false,
+      "reported_files": 6,
+      "files": [
+        {
+          "path": "tools/boss/engine/app/src/app/pane_delivery.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 3,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/probe_interrupt.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 19,
+          "deletions": 12,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/probes.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 0,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/tests/parked_delivery.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 85,
+          "deletions": 5,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/tests/worker_probe_dispatch.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 22,
+          "deletions": 8,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/worker_events.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 9,
+          "deletions": 8,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3616,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": "tools/boss/docs/designs/antigravity-driver-fourth-driver-google-gemini-cli.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 71,
+          "deletions": 44,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3610,
+    "inventory": {
+      "complete": false,
+      "reported_files": 2,
+      "files": [
+        {
+          "path": "tools/boss/engine/work-db/src/insert_helpers.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 3,
+          "deletions": 3,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/task_insert.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 5,
+          "deletions": 4,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3605,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": "tools/checkleft/src/change_detection/shallow.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 57,
+          "deletions": 4,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3604,
+    "inventory": {
+      "complete": false,
+      "reported_files": 6,
+      "files": [
+        {
+          "path": "AGENTS.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 4,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "BOSS_COORDINATOR.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 11,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/Ghostty/BossPaneModel.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/execution-runner/src/operator_question.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/execution-runner/src/runner/prompt.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/execution-runner/src/runner/prompt/design.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3579,
+    "inventory": {
+      "complete": false,
+      "reported_files": 7,
+      "files": [
+        {
+          "path": "tools/boss/engine/work-db/src/dep_helpers.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 5,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/dispatch.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 6,
+          "deletions": 8,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/dispatch_admission.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 7,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/progression_verb_effects.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 8,
+          "deletions": 7,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/revision_sequencing.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 8,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/tests/revision_sequencing.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 48,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/workitems.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 3,
+          "deletions": 2,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3578,
+    "inventory": {
+      "complete": false,
+      "reported_files": 3,
+      "files": [
+        {
+          "path": "tools/boss/engine/spoke/src/lib.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 49,
+          "deletions": 49,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/spoke/tests/hub.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 20,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/spoke/tests/session.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 3,
+          "deletions": 6,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3577,
+    "inventory": {
+      "complete": false,
+      "reported_files": 6,
+      "files": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tests/positioning_refusal.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 23,
+          "deletions": 24,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/metrics/src/population_timing.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 3,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/dispatch_helpers.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 9,
+          "deletions": 6,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/pre_start_failure.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 10,
+          "deletions": 4,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/tests/wait_scale_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/unscheduled_wait.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 1,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3571,
+    "inventory": {
+      "complete": false,
+      "reported_files": 3,
+      "files": [
+        {
+          "path": "tools/boss/docs/driver-traffic-and-api-key-settings.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 3,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/driver_allocation.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 28,
+          "deletions": 15,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/driver_allocation/tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 82,
+          "deletions": 1,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3569,
+    "inventory": {
+      "complete": false,
+      "reported_files": 5,
+      "files": [
+        {
+          "path": "tools/boss/docs/designs/antigravity-driver-acceptance-ledger.md",
+          "previous_path": null,
+          "change": "added",
+          "kind": "unknown",
+          "additions": 58,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/docs/designs/antigravity-driver-fourth-driver-google-gemini-cli.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 5,
+          "deletions": 5,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/spoke-adapter/tests/coordinator.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 16,
+          "deletions": 16,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/spoke-adapter/tests/main.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 23,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/spoke-adapter/tests/regressions.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 1,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3556,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": "tools/boss/docs/designs/antigravity-driver-fourth-driver-google-gemini-cli.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 44,
+          "deletions": 41,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3552,
+    "inventory": {
+      "complete": false,
+      "reported_files": 7,
+      "files": [
+        {
+          "path": "tools/boss/docs/worker-prompt-delivery.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/app/src/app.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/tests/worker_pane_interaction.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 34,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/core/src/runner/pane_spawn/spawn_confirmation_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 3,
+          "deletions": 3,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/execution-runner/src/runner/pane_spawn.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/tmux/src/lib.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 21,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/tmux/src/tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 15,
+          "deletions": 4,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3551,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": "tools/boss/docs/designs/antigravity-driver-fourth-driver-google-gemini-cli.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 93,
+          "deletions": 74,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3542,
+    "inventory": {
+      "complete": false,
+      "reported_files": 5,
+      "files": [
+        {
+          "path": "tools/boss/app-macos/Sources/ContentView.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 0,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/WorkBoardToolbar.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 0,
+          "deletions": 94,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/WorkSelectionHistory.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 7,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/WorkSwitcherToolbar.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 12,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Tests/BossTests/WorkSwitcherTests.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 24,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3541,
+    "inventory": {
+      "complete": false,
+      "reported_files": 4,
+      "files": [
+        {
+          "path": "tools/boss/engine/execution-runner/src/runner/prompt.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 13,
+          "deletions": 9,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/execution-runner/src/runner/prompt/compose_prompt_tests/invocation.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 49,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/execution-runner/src/runner/prompt/compose_prompt_tests/non_bazel_gate.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 32,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/execution-runner/src/runner/prompt/repo_gate.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 8,
+          "deletions": 3,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3540,
+    "inventory": {
+      "complete": false,
+      "reported_files": 5,
+      "files": [
+        {
+          "path": "tools/boss/app-macos/Sources/AttachmentViewerView.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 5,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/EngineClient+Parsers.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 6,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/Models.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 5,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Sources/TranscriptViewerView.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 7,
+          "deletions": 20,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/app-macos/Tests/BossTests/TranscriptViewTests.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 33,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3537,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": "tools/boss/app-macos/Tests/EngineIntegration/EngineReconnectIntegrationTests.swift",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 70,
+          "deletions": 3,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3520,
+    "inventory": {
+      "complete": false,
+      "reported_files": 7,
+      "files": [
+        {
+          "path": "tools/boss/engine/core/src/legacy_store_cleanup.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 3,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/recovery/src/execution_bookmark/legacy_cleanup.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 5,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/recovery/src/execution_bookmark/legacy_cleanup_acceptance_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 43,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/storage-values/src/attention_kinds.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 3,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/storage-values/src/attention_lifecycle.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 5,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/legacy_store_cleanup.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 34,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/tests/legacy_store_cleanup_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 50,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3512,
+    "inventory": {
+      "complete": false,
+      "reported_files": 4,
+      "files": [
+        {
+          "path": "tools/boss/engine/app/src/app/tests/transient_recovery_slot_release.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 0,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tests/predecessor_lease_hold.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 0,
+          "deletions": 5,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/core/src/transient_recovery.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 21,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/spoke-hub/tests/journal.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 6,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3509,
+    "inventory": {
+      "complete": false,
+      "reported_files": 3,
+      "files": [
+        {
+          "path": "tools/boss/engine/core/src/coordinator_tests/predecessor_lease_hold.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 4,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/core/src/transient_recovery.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 22,
+          "deletions": 6,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/tests/design_doc_contention_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 5,
+          "deletions": 1,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3506,
+    "inventory": {
+      "complete": false,
+      "reported_files": 3,
+      "files": [
+        {
+          "path": "tools/boss/docs/work-tree-scale-measurement.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 4,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/tests/work_tree_scale_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 2,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3504,
+    "inventory": {
+      "complete": false,
+      "reported_files": 6,
+      "files": [
+        {
+          "path": "MODULE.bazel",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 21,
+          "deletions": 5,
+          "patch_complete": false
+        },
+        {
+          "path": "MODULE.bazel.lock",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/docs/work-tree-scale-measurement.md",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/schema_init.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 37,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/tests/board_projection_scale.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 1,
+          "deletions": 3,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/tests/work_tree_scale_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 64,
+          "deletions": 12,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3500,
+    "inventory": {
+      "complete": false,
+      "reported_files": 3,
+      "files": [
+        {
+          "path": "tools/boss/engine/app/src/app.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 9,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 32,
+          "deletions": 87,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/app/src/app/tests/server_fixture.rs",
+          "previous_path": null,
+          "change": "added",
+          "kind": "unknown",
+          "additions": 22,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3492,
+    "inventory": {
+      "complete": false,
+      "reported_files": 1,
+      "files": [
+        {
+          "path": "tools/boss/bossctl/src/agents_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 10,
+          "deletions": 12,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3490,
+    "inventory": {
+      "complete": false,
+      "reported_files": 5,
+      "files": [
+        {
+          "path": "Cargo.lock",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 0,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "MODULE.bazel.lock",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 2,
+          "deletions": 2,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/execution-runner/BUILD.bazel",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 0,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/execution-runner/Cargo.toml",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 0,
+          "deletions": 1,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/execution-runner/src/lib.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 0,
+          "deletions": 1,
+          "patch_complete": false
+        }
+      ]
+    }
+  },
+  {
+    "number": 3488,
+    "inventory": {
+      "complete": false,
+      "reported_files": 3,
+      "files": [
+        {
+          "path": "tools/boss/engine/app/src/app/executions.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 33,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/dispatch.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 36,
+          "deletions": 0,
+          "patch_complete": false
+        },
+        {
+          "path": "tools/boss/engine/work-db/src/review_guide_jobs_tests.rs",
+          "previous_path": null,
+          "change": "modified",
+          "kind": "unknown",
+          "additions": 36,
+          "deletions": 0,
+          "patch_complete": false
+        }
+      ]
+    }
+  }
+]

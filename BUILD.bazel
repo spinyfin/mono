@@ -1,5 +1,10 @@
 # Root BUILD file
 
+exports_files(
+    ["BOSS_AUTO_MERGE.json"],
+    visibility = ["//tools/boss/engine/auto-merge-policy:__pkg__"],
+)
+
 exports_files([
     "Cargo.lock",
     "Cargo.toml",
