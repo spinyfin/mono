@@ -747,7 +747,7 @@ fn diagnose_timeline_labels_slots_with_pool_name() {
     let interactive = ev_from_json(
         r#"{"ts_epoch_ms":1,"stage":"worker_claimed","outcome":"ok","execution_id":"e1","worker_id":"worker-29","details":{"pool":"main","execution_kind":"implementation","slot_id":57,"page":"Deck 4","spilled":false}}"#,
     );
-    let rendered = render_timeline(&[interactive.clone()], &[], 1);
+    let rendered = render_timeline(std::slice::from_ref(&interactive), &[], 1);
     assert!(
         rendered.contains("slot:      57 (interactive pool)"),
         "upper-main slot 57 must show its physical pool:\n{rendered}"
@@ -796,7 +796,7 @@ fn diagnose_timeline_labels_slots_with_pool_name() {
     let page_only = ev_from_json(
         r#"{"ts_epoch_ms":4,"stage":"spawn","outcome":"ok","execution_id":"e1","worker_id":"worker-1","details":{"page":"Bridge Crew"}}"#,
     );
-    let rendered_page_only = render_timeline(&[page_only.clone()], &[], 4);
+    let rendered_page_only = render_timeline(std::slice::from_ref(&page_only), &[], 4);
     assert!(!rendered_page_only.contains("details:"), "{rendered_page_only}");
     assert!(
         !evidence_line(&page_only).contains("details="),
