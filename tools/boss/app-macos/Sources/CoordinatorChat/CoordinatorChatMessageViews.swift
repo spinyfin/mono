@@ -322,7 +322,11 @@ private struct CoordinatorChatTurnBoundaryView: View {
             } else {
                 HStack(spacing: 8) {
                     VStack { Divider() }
-                    Text(label).font(.caption2).foregroundStyle(.secondary).fixedSize()
+                    Text(label)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                        .textSelection(.enabled)
                     VStack { Divider() }
                 }
             }
@@ -332,11 +336,13 @@ private struct CoordinatorChatTurnBoundaryView: View {
                 Text("Coordinator: \(stop.replacingOccurrences(of: "_", with: " "))")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
             }
             if let error = boundary.error, !error.isEmpty {
                 Text(CoordinatorChatTurnSource.isExternal(boundary) ? "Coordinator error: \(error)" : error)
                     .font(.caption)
                     .foregroundStyle(.red)
+                    .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -408,6 +414,7 @@ private struct CoordinatorChatNoticeView: View {
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                     .lineLimit(3)
+                    .textSelection(.enabled)
             }
             .foregroundStyle(tint)
             .padding(.horizontal, 8)
@@ -443,7 +450,6 @@ private struct CoordinatorChatNoticeView: View {
                     .font(.caption)
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
             }
             if let hint {
                 Text(hint)
@@ -462,6 +468,7 @@ private struct CoordinatorChatNoticeView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(tint.opacity(0.32), lineWidth: 1)
         )
+        .textSelection(.enabled)
     }
 }
 

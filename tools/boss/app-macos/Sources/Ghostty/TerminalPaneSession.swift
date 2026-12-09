@@ -217,6 +217,8 @@ final class TerminalPaneSession: ObservableObject, Identifiable {
     }
 
     private var paneMonitorTracker: PaneMonitorTracker
+    private var surfaceStatusGeneration: UInt64 = 0
+    private var paneMonitorGeneration: UInt64 = 0
     /// Called on the main actor when the pane's child process exits. Only
     /// the coordinator pane uses it, to rebuild its local tmux client while
     /// the engine-owned detached coordinator session remains unaffected.
@@ -247,9 +249,44 @@ final class TerminalPaneSession: ObservableObject, Identifiable {
         if displayTitle != name { displayTitle = name }
     }
 
-    func attach(hostView: GhosttyTerminalHostView) {
+    func attach(hostView: GhosttyTerminalHostView, deferPublish: Bool = false) {
         self.hostView = hostView
-        terminalReady = true
+        guard !terminalReady else { return }
+        if deferPublish {
+            DispatchQueue.main.async { [weak self, weak hostView] in
+                guard let self, let hostView, self.hostView === hostView, !self.isReleased else { return }
+                if !self.terminalReady {
+                    self.terminalReady = true
+                }
+            }
+        } else {
+            terminalReady = true
+        }
+    }
+
+    func setSurfaceStatus(failure: String?, message: String?, deferPublish: Bool = false) {
+        // Even an unchanged immediate value supersedes an older queued update.
+        surfaceStatusGeneration &+= 1
+        let generation = surfaceStatusGeneration
+        guard surfaceFailure != failure || statusMessage != message else { return }
+        if deferPublish {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isReleased, self.surfaceStatusGeneration == generation else { return }
+                if self.surfaceFailure != failure {
+                    self.surfaceFailure = failure
+                }
+                if self.statusMessage != message {
+                    self.statusMessage = message
+                }
+            }
+        } else {
+            if surfaceFailure != failure {
+                surfaceFailure = failure
+            }
+            if statusMessage != message {
+                statusMessage = message
+            }
+        }
     }
 
     /// Move the existing surface into `container` without creating a PTY or
@@ -284,7 +321,19 @@ final class TerminalPaneSession: ObservableObject, Identifiable {
         }
     }
 
-    func updatePaneMonitor(snapshot: PaneMonitorSnapshot?) {
-        paneMonitorState = paneMonitorTracker.evaluate(snapshot)
+    func updatePaneMonitor(snapshot: PaneMonitorSnapshot?, deferPublish: Bool = false) {
+        paneMonitorGeneration &+= 1
+        let generation = paneMonitorGeneration
+        let next = paneMonitorTracker.evaluate(snapshot)
+        guard paneMonitorState != next else { return }
+        if deferPublish {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isReleased, self.paneMonitorGeneration == generation,
+                      self.paneMonitorState != next else { return }
+                self.paneMonitorState = next
+            }
+        } else {
+            paneMonitorState = next
+        }
     }
 }

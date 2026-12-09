@@ -994,7 +994,7 @@
     "@@rules_swift_package_manager+//:extensions.bzl%swift_deps": {
       "general": {
         "bzlTransitiveDigest": "D0Ag7pIyJxeT1lCoYzWXDibKbzZGt0FT+aGaZMgn4Kc=",
-        "usagesDigest": "gzomkN3q1wDy9FdJkblH7mYgHXdKSFzhfwWWS1Rp4ao=",
+        "usagesDigest": "OKR5xKgvJPTWR+gNN6vxlMPRCLDWZcBCInK0DHrTDSU=",
         "recordedInputs": [
           "REPO_MAPPING:rules_swift_package_manager+,bazel_skylib bazel_skylib+",
           "REPO_MAPPING:rules_swift_package_manager+,bazel_tools bazel_tools",
@@ -1028,7 +1028,8 @@
               "patch_cmds_win": [],
               "patch_tool": "",
               "patches": [
-                "@@//third_party/patches:swiftpkg_textual-0.3.1-main-actor-with-attachments.patch"
+                "@@//third_party/patches:swiftpkg_textual-0.3.1-main-actor-with-attachments.patch",
+                "@@//third_party/patches:swiftpkg_textual-0.3.1-layout-feedback.patch"
               ],
               "publicly_expose_all_targets": false,
               "replace_scm_with_registry": false

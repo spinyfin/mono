@@ -1,0 +1,57 @@
+import SwiftUI
+
+/// Keep layout-driven position updates local to the scroll view so a composer
+/// resize does not reevaluate the transcript owner or its message builders.
+struct CoordinatorChatScrollFollowing: ViewModifier {
+    @Environment(\.coordinatorChatRenderProbe) private var renderProbe
+    @State private var position = ScrollPosition(idType: String.self)
+    @State private var followsMeasuredEdge = false
+
+    let follow: CoordinatorChatFollowState
+    let bottomTarget: String
+    let contentVersion: UInt64
+    let sendVersion: UInt64
+
+    func body(content: Content) -> some View {
+        content
+            .scrollPosition($position, anchor: .bottom)
+            .onScrollGeometryChange(for: CoordinatorChatScrollGeometry?.self) {
+                follow.isUserScrolling ? CoordinatorChatScrollGeometry($0) : nil
+            } action: { _, geometry in
+                if let geometry { follow.geometryChanged(geometry) }
+            }
+            .onAppear { follow.layoutChanged = { requestTarget() } }
+            .onDisappear { follow.layoutChanged = nil }
+            .onScrollPhaseChange { _, phase, context in
+                renderProbe?.noteScrollPhase(phase)
+                let beginsUserScroll = (phase == .interacting || phase == .decelerating)
+                    && !follow.isUserScrolling
+                if beginsUserScroll { position = ScrollPosition(idType: String.self) }
+                let wasUserScrolling = follow.isUserScrolling
+                follow.phaseChanged(phase, geometry: CoordinatorChatScrollGeometry(context.geometry))
+                // A lazy marker can retain its old position after traversing
+                // rows. Resume at the measured edge when the gesture ends.
+                if phase == .idle, wasUserScrolling, follow.shouldFollowLayout {
+                    followsMeasuredEdge = true
+                    requestTarget()
+                }
+            }
+            .onChange(of: contentVersion, initial: true) { _, _ in requestTarget(resetToTarget: true) }
+            .onChange(of: sendVersion) { _, _ in
+                follow.pinToBottom()
+                requestTarget(resetToTarget: true)
+            }
+            .onChange(of: follow.pinVersion) { _, _ in requestTarget(resetToTarget: true) }
+    }
+
+    private func requestTarget(resetToTarget: Bool = false) {
+        if resetToTarget { followsMeasuredEdge = false }
+        follow.scheduleCatchUpIfNeeded {
+            if followsMeasuredEdge {
+                position.scrollTo(edge: .bottom)
+            } else {
+                position.scrollTo(id: bottomTarget, anchor: .bottom)
+            }
+        }
+    }
+}

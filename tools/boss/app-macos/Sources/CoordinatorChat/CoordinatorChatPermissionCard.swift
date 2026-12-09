@@ -181,6 +181,7 @@ struct CoordinatorChatPermissionCard: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(model.tone.color.opacity(model.isPending ? 0.40 : 0.22), lineWidth: 1)
         )
+        .textSelection(.enabled)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("coordinator-chat-permission-card")
     }

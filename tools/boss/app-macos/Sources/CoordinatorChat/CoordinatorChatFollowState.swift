@@ -6,16 +6,22 @@ import SwiftUI
 @MainActor
 @Observable
 final class CoordinatorChatFollowState {
+    private(set) var pinVersion = 0
     private(set) var isFollowing = true
     private(set) var isUserScrolling = false
     // Pixel offsets and lazy height estimates only feed the intent state
     // machine. They are not observed, so a layout pass does not invalidate
     // views that read isFollowing or isUserScrolling.
+    @ObservationIgnored var layoutChanged: (@MainActor () -> Void)?
     @ObservationIgnored private var geometry: CoordinatorChatScrollGeometry?
+
+    @ObservationIgnored private var catchUpScheduled = false
+    @ObservationIgnored private var pendingScroll: (@MainActor () -> Void)?
 
     var shouldFollowLayout: Bool { isFollowing && !isUserScrolling }
 
     func pinToBottom() {
+        pinVersion &+= 1
         isFollowing = true
         isUserScrolling = false
         geometry = nil
@@ -45,6 +51,23 @@ final class CoordinatorChatFollowState {
             isFollowing = false
         }
     }
+
+    // Commit only the latest requested follow outside the view update, and
+    // recheck user intent before applying it. Queue bookkeeping is unobserved.
+    func scheduleCatchUpIfNeeded(scrollToBottom: @escaping @MainActor () -> Void) {
+        guard shouldFollowLayout else { return }
+        pendingScroll = scrollToBottom
+        guard !catchUpScheduled else { return }
+        catchUpScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.catchUpScheduled = false
+            let scroll = self.pendingScroll
+            self.pendingScroll = nil
+            guard self.shouldFollowLayout else { return }
+            scroll?()
+        }
+    }
 }
 
 struct CoordinatorChatScrollGeometry: Equatable {
@@ -68,6 +91,7 @@ struct CoordinatorChatScrollGeometry: Equatable {
     }
 
     var isAtBottom: Bool {
-        offsetY + containerSize.height >= contentSize.height + bottomInset - 20
+        let bottomOffset = max(0, contentSize.height + bottomInset - containerSize.height)
+        return offsetY >= bottomOffset - 20
     }
 }

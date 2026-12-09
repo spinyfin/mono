@@ -267,6 +267,7 @@ struct CoordinatorChatToolDetails: View {
                 Text(notRun)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.orange)
+                    .textSelection(.enabled)
                     .accessibilityIdentifier("coordinator-chat-tool-not-run")
             }
             if let name = model.toolName {
@@ -326,6 +327,7 @@ struct CoordinatorChatBoundedBlock: View {
                 Label(note, systemImage: "scissors")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
                     .accessibilityIdentifier("coordinator-chat-truncation-marker")
             }
         }

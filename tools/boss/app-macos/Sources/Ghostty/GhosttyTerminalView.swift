@@ -85,15 +85,21 @@ struct GhosttyTerminalView: NSViewRepresentable {
         let anchor = GhosttyTerminalAnchorView()
         session.homeAnchor = anchor
         if !anchor.reuseHost(of: session) {
-            anchor.install(GhosttyTerminalHostView(
+            let host = GhosttyTerminalHostView(
                 runtime: runtime,
                 session: session,
                 launchSpec: launchSpec,
                 paneMonitorEnabled: paneMonitorEnabled,
-                isSurfaceVisible: isSurfaceVisible
-            ))
-        } else {
-            (anchor.host ?? session.hostView)?.setSurfaceVisible(isSurfaceVisible)
+                isSurfaceVisible: isSurfaceVisible,
+                isHostedByRepresentable: true
+            )
+            host.isInsideViewUpdate = true
+            anchor.install(host)
+            host.isInsideViewUpdate = false
+        } else if let host = anchor.host ?? session.hostView {
+            host.isInsideViewUpdate = true
+            host.setSurfaceVisible(isSurfaceVisible)
+            host.isInsideViewUpdate = false
         }
         return anchor
     }
@@ -101,6 +107,8 @@ struct GhosttyTerminalView: NSViewRepresentable {
     func updateNSView(_ view: GhosttyTerminalAnchorView, context: Context) {
         session.homeAnchor = view
         if let host = view.host ?? session.hostView {
+            host.isInsideViewUpdate = true
+            defer { host.isInsideViewUpdate = false }
             host.setSurfaceVisible(isSurfaceVisible)
             host.syncGeometry()
             host.reconcilePaneMonitor(enabled: paneMonitorEnabled)
@@ -288,13 +296,21 @@ final class GhosttyTerminalHostView: NSView {
         let surface: ghostty_surface_t
     }
 
+    /// True when owned by `GhosttyTerminalView` (`NSViewRepresentable`) so
+    /// `@Published` mutations on `session` during `makeNSView`, `updateNSView`,
+    /// or `NSHostingView`-driven `viewDidMoveToWindow` are deferred out of
+    /// SwiftUI's view-update pass.
+    let isHostedByRepresentable: Bool
+    var isInsideViewUpdate = false
+
     init(
         runtime: @autoclosure @escaping () -> GhosttyRuntime,
         session: TerminalPaneSession,
         launchSpec: TerminalLaunchSpec,
         paneMonitorEnabled: Bool,
         isSurfaceVisible: Bool = true,
-        surfaceCreationEnabled: Bool = true
+        surfaceCreationEnabled: Bool = true,
+        isHostedByRepresentable: Bool = false
     ) {
         self.runtimeProvider = runtime
         self.surfaceCreationEnabled = surfaceCreationEnabled
@@ -302,6 +318,8 @@ final class GhosttyTerminalHostView: NSView {
         self.launchSpec = launchSpec
         self.paneMonitorEnabled = paneMonitorEnabled
         self.logicalSurfaceVisible = isSurfaceVisible
+        self.isHostedByRepresentable = isHostedByRepresentable
+        self.isInsideViewUpdate = isHostedByRepresentable
         super.init(frame: NSRect(x: 0, y: 0, width: 320, height: 820))
 
         wantsLayer = true
@@ -310,6 +328,7 @@ final class GhosttyTerminalHostView: NSView {
         installAppVisibilityObserversIfNeeded()
         attemptSurfaceCreation()
         reconcileVisibility(force: true)
+        self.isInsideViewUpdate = false
     }
 
     /// Create the libghostty surface if we don't already have one, and
@@ -341,9 +360,8 @@ final class GhosttyTerminalHostView: NSView {
             // A surface came up: clear the failure latch so a later teardown
             // and recreation can record a new `surface_failed`.
             reportedSurfaceCreationFailure = false
-            session.statusMessage = nil
-            session.surfaceFailure = nil
-            session.attach(hostView: self)
+            session.setSurfaceStatus(failure: nil, message: nil, deferPublish: isInsideViewUpdate)
+            session.attach(hostView: self, deferPublish: isInsideViewUpdate)
             if case .worker(let slotId) = session.role, session.id.hasPrefix("run-") {
                 let runId = String(session.id.dropFirst(4))
                 let pid = foregroundPid
@@ -387,10 +405,13 @@ final class GhosttyTerminalHostView: NSView {
                     diagnostic: diagnostic
                 )
             }
-            session.surfaceFailure = Self.surfaceFailureReason(host: host)
-            session.statusMessage = host.activeDisplayCount == 0
-                ? "Waiting for an active display…"
-                : "Surface creation failed…"
+            session.setSurfaceStatus(
+                failure: Self.surfaceFailureReason(host: host),
+                message: host.activeDisplayCount == 0
+                    ? "Waiting for an active display…"
+                    : "Surface creation failed…",
+                deferPublish: isInsideViewUpdate
+            )
             installScreenObserverIfNeeded()
             // The pane stays in its surface-less placeholder; if the display
             // returns, the screen-change / window-move retries above recreate
@@ -851,6 +872,11 @@ final class GhosttyTerminalHostView: NSView {
     }
 
     override func viewDidMoveToWindow() {
+        let previousInUpdate = isInsideViewUpdate
+        if isHostedByRepresentable {
+            isInsideViewUpdate = true
+        }
+        defer { isInsideViewUpdate = previousInUpdate }
         super.viewDidMoveToWindow()
         updateWindowVisibilityObservers(for: window)
 
@@ -1296,17 +1322,17 @@ final class GhosttyTerminalHostView: NSView {
     private func stopPaneMonitor() {
         paneMonitorTimer?.invalidate()
         paneMonitorTimer = nil
-        session.updatePaneMonitor(snapshot: nil)
+        session.updatePaneMonitor(snapshot: nil, deferPublish: isInsideViewUpdate)
     }
 
     private func updatePaneMonitorState() {
         guard let surface else {
-            session.updatePaneMonitor(snapshot: nil)
+            session.updatePaneMonitor(snapshot: nil, deferPublish: isInsideViewUpdate)
             return
         }
 
         let visibleContents = readVisibleContents(from: surface)
-        session.updatePaneMonitor(snapshot: makePaneSnapshot(from: visibleContents))
+        session.updatePaneMonitor(snapshot: makePaneSnapshot(from: visibleContents), deferPublish: isInsideViewUpdate)
     }
 
     var hasVisibleOutput: Bool {

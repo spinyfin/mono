@@ -6,6 +6,34 @@ import Textual
 
 private let designDocTimingLog = Logger(subsystem: "com.boss.app", category: "DesignDocTiming")
 
+/// Timing instrumentation must not invalidate the layout it is measuring.
+/// Records initial layout timing at most once per view identity so a view
+/// reappearing later does not emit a spurious ~0 ms parse log.
+@MainActor
+final class MarkdownInitialLayoutTiming {
+    private var startTime: Date?
+    private var hasHeight = false
+    private(set) var hasLogged = false
+
+    func viewAppeared(canLog: Bool, at now: Date = Date()) -> Int? {
+        guard !hasLogged else { return nil }
+        if startTime == nil { startTime = now }
+        return completeIfReady(canLog: canLog, at: now)
+    }
+
+    func heightMeasured(_ hasHeight: Bool, canLog: Bool, at now: Date = Date()) -> Int? {
+        self.hasHeight = hasHeight
+        return completeIfReady(canLog: canLog, at: now)
+    }
+
+    private func completeIfReady(canLog: Bool, at now: Date) -> Int? {
+        guard !hasLogged, canLog, hasHeight, let start = startTime else { return nil }
+        hasLogged = true
+        startTime = nil
+        return Int(now.timeIntervalSince(start) * 1000)
+    }
+}
+
 /// Selects how wide the document scroll column clamps to. Prose-only
 /// documents keep today's centered reading column (`readable`); documents
 /// containing a table widen the column (`wide`) so the table can use the
@@ -241,16 +269,6 @@ struct MarkdownDocumentChrome: View {
     }
 }
 
-/// Preference key used to detect when `StructuredText` has been laid out for the
-/// first time, signalling Textual has completed parsing (drives the
-/// `phase=parse` / `phase=interactive` timing logs).
-private struct StructuredTextHeightKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
-    }
-}
-
 /// Test-only probe: `DocumentStructuredText` records its chunk index on
 /// appear so a hosting test can observe that `LazyVStack` instantiates
 /// only on-screen sections. Production callers leave this nil.
@@ -358,8 +376,7 @@ private struct MarkdownDocumentColumn: View {
     @State private var cachedChunkHeadings: Set<String>? = nil
     @State private var cachedDocumentMeasure: CGFloat? = nil
     @State private var findCorpusKey: PreparedMarkdownKey? = nil
-    @State private var parseStartTime: Date? = nil
-    @State private var parseLogged = false
+    @State private var parseTiming = MarkdownInitialLayoutTiming()
     /// Per-chunk comment-anchor partition, memoized across `body` evaluations.
     @State private var commentAnchorMapCache = MarkdownCommentAnchorMap.Cache()
     @State private var parsedDocumentCache = MarkdownParsedDocument.Cache()
@@ -391,6 +408,9 @@ private struct MarkdownDocumentColumn: View {
     }
 
     var body: some View {
+        let horizontalPadding = compact ? MarkdownDocumentLayout.compactHorizontalPadding : MarkdownDocumentLayout.horizontalPadding
+        let verticalPadding = compact ? MarkdownDocumentLayout.compactVerticalPadding : MarkdownDocumentLayout.verticalPadding
+        let documentMeasure = matchingPrepared?.documentMeasure ?? cachedDocumentMeasure ?? MarkdownDocumentMeasure.forSource(source)
         VStack(spacing: 0) {
             if findState.isActive {
                 MarkdownFindBar(state: findState, isFocused: $findFieldFocused, onClose: closeFindBar)
@@ -437,20 +457,21 @@ private struct MarkdownDocumentColumn: View {
                             .bossMarkdown()
                             .environment(\.markdownProseMeasure, MarkdownDocumentMeasure.proseContent)
                             .environment(\.markdownEditorialStyle, true)
-                            .background(
-                                GeometryReader { geo in
-                                    Color.clear.preference(
-                                        key: StructuredTextHeightKey.self,
-                                        value: geo.size.height
+                            .onGeometryChange(for: Bool.self) { proxy in
+                                proxy.size.height > DocumentStructuredText.placeholderHeight
+                            } action: { hasHeight in
+                                if hasHeight {
+                                    recordInitialParseIfNeeded(
+                                        durationMs: parseTiming.heightMeasured(true, canLog: !projectShortID.isEmpty)
                                     )
                                 }
-                            )
+                            }
                     }
                 }
                 .scrollTargetLayout()
-                .padding(.horizontal, compact ? MarkdownDocumentLayout.compactHorizontalPadding : MarkdownDocumentLayout.horizontalPadding)
-                .padding(.vertical, compact ? MarkdownDocumentLayout.compactVerticalPadding : MarkdownDocumentLayout.verticalPadding)
-                .frame(maxWidth: matchingPrepared?.documentMeasure ?? cachedDocumentMeasure ?? MarkdownDocumentMeasure.forSource(source))
+                .padding(.horizontal, horizontalPadding)
+                .padding(.vertical, verticalPadding)
+                .frame(maxWidth: documentMeasure)
                 .frame(maxWidth: .infinity)
                 .background(MarkdownScrollViewCapture(controller: scrollController))
             }
@@ -480,22 +501,16 @@ private struct MarkdownDocumentColumn: View {
             .onAppear {
                 if let initialFragment { navigate(to: initialFragment) }
             }
-            .textSelection(.enabled)
             .background(viewerBackground)
             .foregroundStyle(viewerForeground)
         }
         .onAppear {
-            parseStartTime = Date()
-            parseLogged = false
+            // Geometry and appearance callbacks can arrive in either order.
+            recordInitialParseIfNeeded(
+                durationMs: parseTiming.viewAppeared(canLog: !projectShortID.isEmpty)
+            )
             if matchingPrepared == nil {
                 refreshCachedChunks(source: source, headings: collapsedByDefaultHeadings)
-            }
-            // Only the unprepared path needs a nudge: `refreshCachedChunks`
-            // replaces parsed content under unchanged chunk text, and
-            // StructuredText re-parses only when its tagged markup changes. A
-            // prepared document supplies its parsed chunks up front, so bumping
-            // here would re-parse and re-lay-out every visible chunk for nothing.
-            if matchingPrepared == nil {
                 highlightGeneration &+= 1
             }
             columnProbe?.columnAppearGenerations.append(highlightGeneration)
@@ -550,21 +565,6 @@ private struct MarkdownDocumentColumn: View {
             guard findState.isActive, let fraction = findState.currentMatchScrollFraction else { return }
             scrollController.scrollToFraction(fraction)
         }
-        .onPreferenceChange(StructuredTextHeightKey.self) { height in
-            guard !parseLogged, height > 0, let start = parseStartTime,
-                  !projectShortID.isEmpty else { return }
-            let ms = Int(Date().timeIntervalSince(start) * 1000)
-            let bytes = source.utf8.count
-            designDocTimingLog.info("phase=parse project=\(projectShortID, privacy: .public) duration_ms=\(ms, privacy: .public) bytes=\(bytes, privacy: .public)")
-            if let clickStart = clickStartTime {
-                let totalMs = Int(Date().timeIntervalSince(clickStart) * 1000)
-                designDocTimingLog.info("phase=interactive project=\(projectShortID, privacy: .public) duration_ms=\(totalMs, privacy: .public)")
-            }
-            DispatchQueue.main.async {
-                parseLogged = true
-                parseStartTime = nil
-            }
-        }
         // Hidden buttons for the standard macOS find shortcuts. ⌘⇧K (Add
         // Comment, WithCommentsModifier) doesn't collide with ⌘F/⌘G/⇧⌘G.
         // Next/Previous are disabled (rather than absent) while there's nothing
@@ -585,6 +585,16 @@ private struct MarkdownDocumentColumn: View {
         }
     }
 
+    private func recordInitialParseIfNeeded(durationMs: Int?) {
+        guard let ms = durationMs, !projectShortID.isEmpty else { return }
+        let bytes = source.utf8.count
+        designDocTimingLog.info("phase=parse project=\(projectShortID, privacy: .public) duration_ms=\(ms, privacy: .public) bytes=\(bytes, privacy: .public)")
+        if let clickStart = clickStartTime {
+            let totalMs = Int(Date().timeIntervalSince(clickStart) * 1000)
+            designDocTimingLog.info("phase=interactive project=\(projectShortID, privacy: .public) duration_ms=\(totalMs, privacy: .public)")
+        }
+    }
+
     @ViewBuilder
     private var header: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -594,6 +604,7 @@ private struct MarkdownDocumentColumn: View {
                     .foregroundStyle(BossMarkdownPalette.ink)
                     .tracking(-0.2)
                     .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
                 Spacer(minLength: 12)
                 if let url = githubURL {
                     Link(destination: url) {
@@ -612,6 +623,7 @@ private struct MarkdownDocumentColumn: View {
                         Text(repoLabel)
                             .font(.caption.monospaced())
                             .foregroundStyle(BossMarkdownPalette.muted)
+                            .textSelection(.enabled)
                     }
                     if let subtitle, !subtitle.isEmpty {
                         Text(subtitle)
@@ -620,6 +632,7 @@ private struct MarkdownDocumentColumn: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .help(subtitle)
+                            .textSelection(.enabled)
                     }
                 }
             }
@@ -654,6 +667,7 @@ private struct MarkdownDocumentColumn: View {
             Text(loadError)
                 .foregroundStyle(BossMarkdownPalette.alert)
                 .font(.callout)
+                .textSelection(.enabled)
             if let url = githubURL {
                 Link("Open on GitHub instead", destination: url)
                     .font(.callout)
@@ -1059,6 +1073,8 @@ enum MarkdownHeadingSections {
 /// `highlightGeneration` and stripping that tag inside the parser — never
 /// by `.id()`, which would discard the parsed tree and reset scroll.
 private struct DocumentStructuredText: View {
+    nonisolated static let placeholderHeight: CGFloat = 1
+
     let text: String
     let parser: any MarkupParser
     let highlightGeneration: Int
@@ -1072,6 +1088,10 @@ private struct DocumentStructuredText: View {
         )
         .textual.textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
+        // StructuredText starts empty and parses on appearance. Keep that
+        // initial row visible to LazyVStack so a short document can mount and
+        // publish its parsed content without an unrelated state change.
+        .frame(minHeight: Self.placeholderHeight, alignment: .topLeading)
         .onAppear {
             appearProbe?.record(chunkIndex)
         }

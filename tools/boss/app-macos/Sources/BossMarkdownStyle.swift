@@ -1028,33 +1028,18 @@ extension StructuredText.TableCellStyle where Self == BossTableCellStyle {
     static func boss(editorial: Bool) -> Self { .init(editorial: editorial) }
 }
 
-/// Reports the width available to a block *before* it enters a horizontal
-/// scroll container, and hands it to `content`.
-///
-/// `Overflow` derives its container width from `.onScrollGeometryChange`,
-/// which is `nil` until the scroll view has real scroll geometry — on the
-/// first layout pass, in `.wrap` mode (which has no scroll view at all), and
-/// for a view hosted in a bare offscreen `NSHostingView`, the shape this
-/// repo's screenshot harnesses use. Without a fallback the table style sees
-/// `nil` and lays the table out at its unbounded natural width, which is the
-/// layout those harnesses then photograph.
-///
-/// `.onGeometryChange` reports the block's own width, which is set by the
-/// enclosing document column, so it is available on the first pass wherever
-/// the view is hosted.
-///
-/// The measured view is pinned to `maxWidth: .infinity`, so that width comes
-/// from the document column and never from the table content it wraps — the
-/// measurement cannot feed back into itself and oscillate.
+/// Measures the parent's proposal before entering the horizontal scroll view.
+/// Both flexible bounds are explicit so an intrinsically wide table cannot
+/// enlarge the measured viewport and feed that width back into table layout.
 private struct AvailableWidthReader<Content: View>: View {
     @State private var availableWidth: CGFloat?
     @ViewBuilder let content: (CGFloat?) -> Content
 
     var body: some View {
         content(availableWidth)
-            .frame(maxWidth: .infinity)
+            .frame(minWidth: 0, maxWidth: .infinity)
             .onGeometryChange(for: CGFloat.self, of: \.size.width) { width in
-                guard width > 0 else { return }
+                guard width > 0, availableWidth != width else { return }
                 availableWidth = width
             }
     }
