@@ -6,6 +6,9 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
     @Environment(\.coordinatorChatRenderProbe) private var renderProbe
     @State private var position = ScrollPosition(idType: String.self)
     @State private var followsMeasuredEdge = false
+    @State private var pendingEdgeCatchUp = false
+    @State private var catchUpAtMeasuredEdge = false
+    @State private var alternateBottomAnchor = false
 
     let follow: CoordinatorChatFollowState
     let bottomTarget: String
@@ -13,15 +16,23 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
     let sendVersion: UInt64
 
     func body(content: Content) -> some View {
+        let _ = (follow.renderProbe = renderProbe)
         content
-            .scrollPosition($position, anchor: .bottom)
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .scrollPosition($position)
             .onScrollGeometryChange(for: CoordinatorChatScrollGeometry?.self) {
                 follow.isUserScrolling ? CoordinatorChatScrollGeometry($0) : nil
             } action: { _, geometry in
                 if let geometry { follow.geometryChanged(geometry) }
             }
             .onAppear {
-                follow.layoutChanged = { requestTarget() }
+                follow.layoutChanged = {
+                    if catchUpAtMeasuredEdge {
+                        catchUpAtMeasuredEdge = false
+                        followsMeasuredEdge = true
+                    }
+                    requestTarget()
+                }
                 renderProbe?.isFollowing = { follow.isFollowing }
                 renderProbe?.scrollToEdge = { position.scrollTo(edge: $0) }
             }
@@ -47,18 +58,34 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
             .onChange(of: contentVersion, initial: true) { _, _ in requestTarget(resetToTarget: true) }
             .onChange(of: sendVersion) { _, _ in
                 follow.pinToBottom()
+                pendingEdgeCatchUp = follow.repinnedFromUnpinned
                 requestTarget(resetToTarget: true)
             }
-            .onChange(of: follow.pinVersion) { _, _ in requestTarget(resetToTarget: true) }
+            .onChange(of: follow.pinVersion) { _, _ in
+                pendingEdgeCatchUp = follow.repinnedFromUnpinned
+                requestTarget(resetToTarget: true)
+            }
     }
 
     private func requestTarget(resetToTarget: Bool = false) {
-        if resetToTarget { followsMeasuredEdge = false }
+        if resetToTarget {
+            followsMeasuredEdge = false
+            catchUpAtMeasuredEdge = false
+        }
         follow.scheduleCatchUpIfNeeded {
+            renderProbe?.scrollCommands += 1
             if followsMeasuredEdge {
                 position.scrollTo(edge: .bottom)
             } else {
-                position.scrollTo(id: bottomTarget, anchor: .bottom)
+                alternateBottomAnchor.toggle()
+                position.scrollTo(
+                    id: bottomTarget,
+                    anchor: alternateBottomAnchor ? .bottom : .bottomLeading
+                )
+                if pendingEdgeCatchUp {
+                    pendingEdgeCatchUp = false
+                    catchUpAtMeasuredEdge = true
+                }
             }
         }
     }
