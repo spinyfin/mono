@@ -27,7 +27,8 @@ mod reference_links;
 pub use composition::{compose_prompt, linked_range_ok, valid_linked_path};
 
 pub use context::{
-    GuideContext, Project, RelatedWork, Relation, Revision, RevisionOrigin, RootTask, render_guide_context,
+    GuideContext, OriginMergedPr, PostMergeReviewFinding, PostMergeReviewFollowup, PostMergeReviewReport, Project,
+    RelatedWork, Relation, Revision, RevisionOrigin, RootTask, render_guide_context,
 };
 
 mod update {
@@ -80,7 +81,7 @@ Keep (or, if the previous guide has no `## Orientation`, add) `## Orientation` a
         #[test]
         fn update_template_is_versioned_and_pinned() {
             assert_eq!(UPDATE_PROMPT_VERSION, "review-guide-update-v6");
-            assert_eq!(crate::PROMPT_VERSION, "review-guide-v13");
+            assert_eq!(crate::PROMPT_VERSION, "review-guide-v14");
             assert_eq!(
                 format!("{:x}", Sha256::digest(UPDATE_PROMPT_TEMPLATE.as_bytes())),
                 "880793c09faf6c9c7d9a100c75bb2a1adb7a3b2ed87bd1cc1b68164475a47e78"
@@ -130,7 +131,7 @@ use boss_pr_review_sources::{SourcePacket, SourceSide};
 /// version constant and prompt id — the desired-comparison key an attempt
 /// binds to includes the prompt version, so a prompt change never silently
 /// reinterprets an already-captured comparison's existing readable version.
-pub const PROMPT_VERSION: &str = "review-guide-v13";
+pub const PROMPT_VERSION: &str = "review-guide-v14";
 
 /// The exact production prompt template, byte-identical to the fenced block
 /// in `automatic-pr-review-guides.md`'s "Prompt contract" section. Only the
@@ -160,6 +161,12 @@ Orientation requirements. Write `## Orientation` in plain language for a reader 
 - When the Task context names a containing project, explain how the change fits the bigger picture: what the project as a whole is building, which part of it this PR delivers, which earlier pieces it builds on, and which later pieces it enables. Draw these from the project summary, the design document (read it from the checkout when its path is given), and the other project work listed in the Task context; do not name pieces those sources do not support. When the Task context says there is no containing project, do not describe one.
 - Explain, in one line, each term, internal concept, or acronym that the rest of the guide relies on, in plain language where it is first used.
 - When the Task context lists revisions filed against this PR (review findings, CI fixes, merge-conflict resolutions, or human-requested changes), first summarize the PR as a whole (what the original change does and why, as above) and only then say what the revisions change relative to it and why, for example which review findings they address. A reader who has not seen the original PR or any earlier guide must be able to follow the guide from the Orientation alone. When the Task context lists no revisions, describe the change itself.
+- When the Task context includes a `Post-merge review follow-up origin` section, open `## Orientation` with a short, explicit block before the rest of the orientation narrative (do not shorten or omit the purpose, project context, design/plan links, or plain-language term explanations that follow it):
+  - Start with `The original change (#<merged PR>, merged <date>) did:` followed by 1–3 bullets summarizing what the already-merged PR did, taken from the Task context's merged original PR record.
+  - Next, `A post-merge review found these issues:` followed by one bullet per structured finding from the Task context (short title and file/location, linked to the revision-pinned file/line or the finding report). If this PR addresses only some of those findings, state which ones it addresses and why the others are excluded.
+  - Next, `This PR addresses them by:` followed by bullets mapping each fix in this PR to the finding it resolves, when that mapping is clear.
+  - If the Task context marks the original PR record or the post-merge review findings as missing, state that in one line rather than guessing.
+  When the Task context has no `Post-merge review follow-up origin` section, omit this block.
 
 Make the core change concrete with one worked example. Give the input and relevant state, trace the decisive old and new behavior, and show the observable result. Choose an example supported by the implementation or tests; label invented inputs as illustrative. Include a contrasting boundary or failure case only when it helps explain the changed contract. For changes without a runtime behavior, use an equivalent concrete before/after scenario. Ground every step in source you have actually read.
 
@@ -190,7 +197,7 @@ Submit the finished Markdown guide using `\"$BOSS_BIN\" propose review-guide --b
 /// newline) — matches the value recorded in the design doc, computed
 /// independently from the doc's own fenced block as a second source of
 /// truth. See `prompt_template_hash_is_pinned`.
-pub const PROMPT_TEMPLATE_SHA256: &str = "96f4525e45ac3daae886e56ad366eebfe1a6b10cfc61ab3ee47c19efe6027708";
+pub const PROMPT_TEMPLATE_SHA256: &str = "d31109078bad8baa67e19b18af282a3c5e7db1874b5a851d1233b9e76a360644";
 
 /// The metadata substituted into [`PROMPT_TEMPLATE`] for one comparison.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -1052,8 +1059,29 @@ mod tests {
     }
 
     #[test]
+    fn prompt_requires_post_merge_followup_opening_block() {
+        assert_eq!(PROMPT_VERSION, "review-guide-v14");
+        assert!(PROMPT_TEMPLATE.contains("The original change (#"));
+        assert!(PROMPT_TEMPLATE.contains("A post-merge review found these issues:"));
+        assert!(PROMPT_TEMPLATE.contains("This PR addresses them by:"));
+        assert!(
+            PROMPT_TEMPLATE.contains(
+                "When the Task context has no `Post-merge review follow-up origin` section, omit this block."
+            )
+        );
+    }
+
+    #[test]
+    fn ordinary_pr_context_omits_post_merge_followup_origin() {
+        let rendered = render_guide_context(&primary_context());
+        assert!(!rendered.contains("Post-merge review follow-up origin"));
+        assert!(!rendered.contains("The original change (#"));
+        assert!(!rendered.contains("A post-merge review found these issues:"));
+    }
+
+    #[test]
     fn prompt_directs_the_model_to_its_pinned_workspace() {
-        assert_eq!(PROMPT_VERSION, "review-guide-v13");
+        assert_eq!(PROMPT_VERSION, "review-guide-v14");
         assert!(PROMPT_TEMPLATE.contains("read-only checkout of the repository"));
         assert!(PROMPT_TEMPLATE.contains("git --git-dir {{GIT_DIR}} show {{BASE_SHA}}:<path>"));
         assert!(PROMPT_TEMPLATE.contains(

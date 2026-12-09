@@ -108,6 +108,58 @@ pub struct Project {
     pub related_work: Vec<RelatedWork>,
 }
 
+/// Metadata and summary of the already-merged original PR that triggered a
+/// post-merge review. Title and summary come from the original PR's recorded
+/// source capture (or are omitted when that metadata is missing) — never from
+/// the origin task's name or description.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct OriginMergedPr {
+    pub pr_number: Option<i64>,
+    pub pr_url: Option<String>,
+    pub title: Option<String>,
+    pub summary: Option<String>,
+    /// Date the original PR merged (`YYYY-MM-DD` UTC), if recorded.
+    pub merged_date: Option<String>,
+}
+
+/// One structured finding from a post-merge review batch/verdict.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct PostMergeReviewFinding {
+    pub id: Option<String>,
+    pub severity: String,
+    pub category: String,
+    pub title: String,
+    pub file: String,
+    pub location: Option<String>,
+    pub detail: String,
+    /// Whether this follow-up PR addresses this finding.
+    #[builder(default = true)]
+    pub included_in_followup: bool,
+    /// Why the finding was excluded from this follow-up PR, when
+    /// `included_in_followup` is false.
+    pub exclusion_reason: Option<String>,
+}
+
+/// Structured report from the post-merge review that minted this follow-up PR.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct PostMergeReviewReport {
+    pub verdict_summary: Option<String>,
+    #[builder(default)]
+    pub findings: Vec<PostMergeReviewFinding>,
+}
+
+/// Provenance for a follow-up PR filed from a merged PR's post-merge review.
+/// Either field may be `None` when the corresponding engine record is missing,
+/// so the guide states the gap in one line instead of guessing.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+pub struct PostMergeReviewFollowup {
+    pub origin_pr: Option<OriginMergedPr>,
+    pub review: Option<PostMergeReviewReport>,
+}
+
 /// Everything the orientation section is built from.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 pub struct GuideContext {
@@ -118,6 +170,8 @@ pub struct GuideContext {
     #[builder(default)]
     pub revisions: Vec<Revision>,
     pub project: Option<Project>,
+    /// Present when this PR is a follow-up to a merged PR's post-merge review.
+    pub post_merge_review_followup: Option<PostMergeReviewFollowup>,
 }
 
 /// Render the `### Task context` block appended to the prompt.
@@ -142,6 +196,10 @@ pub fn render_guide_context(context: &GuideContext) -> String {
         out.push_str("- Task description:\n\n");
         out.push_str(&quote_description(context.root.description.as_deref()));
         out.push('\n');
+    }
+
+    if let Some(followup) = &context.post_merge_review_followup {
+        render_post_merge_followup(&mut out, followup);
     }
 
     out.push_str("#### Revisions filed against this PR\n\n");
@@ -225,6 +283,122 @@ pub fn render_guide_context(context: &GuideContext) -> String {
         }
     }
     out
+}
+
+fn render_post_merge_followup(out: &mut String, followup: &PostMergeReviewFollowup) {
+    out.push_str("#### Post-merge review follow-up origin\n\n");
+    out.push_str(
+        "This PR is a follow-up to findings from a post-merge review of an already-merged PR. \
+         Open `## Orientation` with the explicit post-merge follow-up block before the general orientation narrative.\n\n",
+    );
+
+    match &followup.origin_pr {
+        None => {
+            out.push_str(
+                "- Merged original PR: missing from engine records. State in one line that the original PR details are unavailable rather than guessing.\n",
+            );
+        }
+        Some(origin) => {
+            match (origin.pr_number, origin.pr_url.as_deref()) {
+                (Some(num), Some(url)) => {
+                    let _ = writeln!(out, "- Merged original PR: #{num} ({})", one_line(url));
+                }
+                (Some(num), None) => {
+                    let _ = writeln!(out, "- Merged original PR: #{num}");
+                }
+                (None, Some(url)) => {
+                    let _ = writeln!(out, "- Merged original PR: {}", one_line(url));
+                }
+                (None, None) => {
+                    out.push_str("- Merged original PR: PR number not recorded\n");
+                }
+            }
+            match origin.merged_date.as_deref() {
+                Some(date) => {
+                    let _ = writeln!(out, "- Merged date: {}", one_line(date));
+                }
+                None => out.push_str("- Merged date: not recorded\n"),
+            }
+            match origin.title.as_deref().map(str::trim).filter(|title| !title.is_empty()) {
+                Some(title) => {
+                    let _ = writeln!(out, "- Original PR title: {}", one_line(title));
+                }
+                None => out.push_str(
+                    "- Original PR title: missing from engine records. State in one line that the original PR title is unavailable rather than guessing.\n",
+                ),
+            }
+            match origin
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|summary| !summary.is_empty())
+            {
+                Some(_) => {
+                    out.push_str("- Original PR summary:\n\n");
+                    out.push_str(&quote_description(origin.summary.as_deref()));
+                    out.push('\n');
+                }
+                None => out.push_str(
+                    "- Original PR summary: missing from engine records. State in one line that the original PR summary is unavailable rather than guessing.\n\n",
+                ),
+            }
+        }
+    }
+
+    match &followup.review {
+        None => {
+            out.push_str(
+                "- Post-merge review findings: missing from engine records. State in one line that the post-merge review findings are unavailable rather than guessing.\n\n",
+            );
+        }
+        Some(review) => {
+            if let Some(summary) = review.verdict_summary.as_deref() {
+                out.push_str("- Post-merge review summary:\n\n");
+                out.push_str(&quote_description(Some(summary)));
+                out.push('\n');
+            }
+            if review.findings.is_empty() {
+                out.push_str(
+                    "- Post-merge review findings: none recorded in the verdict. State in one line that no structured findings were recorded rather than guessing.\n\n",
+                );
+            } else {
+                let _ = writeln!(out, "- Post-merge review findings ({}):\n", review.findings.len());
+                for (index, finding) in review.findings.iter().enumerate() {
+                    let location = finding
+                        .location
+                        .as_deref()
+                        .map(|loc| format!(" ({})", one_line(loc)))
+                        .unwrap_or_default();
+                    let id_suffix = finding
+                        .id
+                        .as_deref()
+                        .map(|id| format!(" [id: {}]", one_line(id)))
+                        .unwrap_or_default();
+                    let _ = writeln!(
+                        out,
+                        "  {}. [{} / {}] {} — {}{location}{id_suffix}",
+                        index + 1,
+                        one_line(&finding.severity),
+                        one_line(&finding.category),
+                        one_line(&finding.title),
+                        one_line(&finding.file),
+                    );
+                    if finding.included_in_followup {
+                        out.push_str("     - Follow-up scope: addressed by this PR\n");
+                    } else {
+                        let reason = finding
+                            .exclusion_reason
+                            .as_deref()
+                            .map(one_line)
+                            .unwrap_or_else(|| "excluded from this follow-up PR".to_owned());
+                        let _ = writeln!(out, "     - Follow-up scope: excluded ({reason})");
+                    }
+                    let _ = writeln!(out, "     - Detail: {}", one_line(&finding.detail));
+                }
+                out.push('\n');
+            }
+        }
+    }
 }
 
 /// Collapse whitespace so a title or goal cannot introduce structure.
@@ -383,5 +557,114 @@ mod tests {
         assert!(rendered.contains("- Design document: `docs/designs/transport.md` on `main`"));
         assert!(rendered.contains("Retry policy types (done) — builds on (earlier piece)"));
         assert!(rendered.contains("Circuit breaker (todo) — enabled by this change (later piece)"));
+    }
+
+    #[test]
+    fn post_merge_followup_renders_origin_pr_and_findings() {
+        let followup = PostMergeReviewFollowup::builder()
+            .origin_pr(
+                OriginMergedPr::builder()
+                    .pr_number(3910)
+                    .pr_url("https://github.com/acme/widget/pull/3910")
+                    .title("Preserve background coordinator context")
+                    .summary("Kept coordinator state alive across background reloads.")
+                    .merged_date("2026-12-01")
+                    .build(),
+            )
+            .review(
+                PostMergeReviewReport::builder()
+                    .verdict_summary("Two issues remain in lock cleanup and notes protection.")
+                    .findings(vec![
+                        PostMergeReviewFinding::builder()
+                            .id("f-1")
+                            .severity("high")
+                            .category("bug")
+                            .title("Missing lock release on error")
+                            .file("src/coordinator.rs")
+                            .location("line 88")
+                            .detail("Release the guard before returning early.")
+                            .included_in_followup(true)
+                            .build(),
+                        PostMergeReviewFinding::builder()
+                            .id("f-2")
+                            .severity("medium")
+                            .category("architecture")
+                            .title("Migrate legacy note files")
+                            .file("src/notes.rs")
+                            .detail("Backfill old note headers.")
+                            .included_in_followup(false)
+                            .exclusion_reason("held for scope-gate decision (scope-expanding: A)")
+                            .build(),
+                    ])
+                    .build(),
+            )
+            .build();
+        let rendered = render_guide_context(
+            &GuideContext::builder()
+                .root(root())
+                .post_merge_review_followup(followup)
+                .build(),
+        );
+        assert!(rendered.contains("#### Post-merge review follow-up origin"));
+        assert!(rendered.contains("- Merged original PR: #3910 (https://github.com/acme/widget/pull/3910)"));
+        assert!(rendered.contains("- Merged date: 2026-12-01"));
+        assert!(rendered.contains("- Original PR title: Preserve background coordinator context"));
+        assert!(rendered.contains("> Kept coordinator state alive across background reloads."));
+        assert!(!rendered.contains("Original PR title: missing from engine records"));
+        assert!(
+            rendered.contains("[high / bug] Missing lock release on error — src/coordinator.rs (line 88) [id: f-1]")
+        );
+        assert!(rendered.contains("Follow-up scope: addressed by this PR"));
+        assert!(rendered.contains("Follow-up scope: excluded (held for scope-gate decision (scope-expanding: A))"));
+    }
+
+    #[test]
+    fn post_merge_followup_with_missing_records_states_gap_without_guessing() {
+        let followup = PostMergeReviewFollowup::builder().build();
+        let rendered = render_guide_context(
+            &GuideContext::builder()
+                .root(root())
+                .post_merge_review_followup(followup)
+                .build(),
+        );
+        assert!(rendered.contains("Merged original PR: missing from engine records."));
+        assert!(rendered.contains("Post-merge review findings: missing from engine records."));
+    }
+
+    #[test]
+    fn post_merge_followup_omitted_when_absent() {
+        let rendered = render_guide_context(&GuideContext::builder().root(root()).build());
+        assert!(!rendered.contains("Post-merge review follow-up origin"));
+        assert!(!rendered.contains("The original change (#"));
+    }
+
+    #[test]
+    fn origin_pr_without_title_or_summary_states_the_gap() {
+        let followup = PostMergeReviewFollowup::builder()
+            .origin_pr(
+                OriginMergedPr::builder()
+                    .pr_number(4238)
+                    .pr_url("https://github.com/acme/widget/pull/4238")
+                    .build(),
+            )
+            .build();
+        let rendered = render_guide_context(
+            &GuideContext::builder()
+                .root(root())
+                .post_merge_review_followup(followup)
+                .build(),
+        );
+        assert!(rendered.contains("- Merged original PR: #4238 (https://github.com/acme/widget/pull/4238)"));
+        assert!(rendered.contains("Original PR title: missing from engine records."));
+        assert!(rendered.contains("Original PR summary: missing from engine records."));
+        let origin_block = rendered
+            .split("#### Post-merge review follow-up origin")
+            .nth(1)
+            .unwrap()
+            .split("#### Revisions filed against this PR")
+            .next()
+            .unwrap();
+        assert!(!origin_block.contains("Add retry backoff"));
+        assert!(!origin_block.contains("Retries should back off"));
     }
 }
