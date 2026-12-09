@@ -353,6 +353,7 @@ mod credential_tests {
                     window: DriverQuotaWindow::Weekly,
                     resets_at_epoch_s: None,
                     resets_at_text: None,
+                    display_only_reason: None,
                     source: "fixture".into(),
                 })
             } else {
