@@ -155,6 +155,11 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
             "progress",
         );
     }
+    let revision_in_flight =
+        (task.has_in_progress_revision && !task.in_revision_blocked_only) || kind == Some("merge_paused");
+    if revision_in_flight && let Some(intent) = ended_intent {
+        return ended_intent_with_in_flight_revision(task, intent, blocking);
+    }
     if !task.has_in_progress_revision
         && let Some(intent) = ended_intent.filter(|i| i.status == MERGE_INTENT_NEEDS_REVIEW)
     {
@@ -403,6 +408,53 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
         "Request the merge when you are ready.",
         "neutral",
     )
+}
+
+fn ended_intent_with_in_flight_revision(
+    task: &Task,
+    intent: &MergeIntent,
+    blocking: Option<&boss_protocol::MergeBlockingState>,
+) -> MergePopoverStatus {
+    let review_asked = task.ai_review_state.as_deref() == Some("reviewed_with_findings")
+        || intent.detail.as_deref().is_some_and(|d| d.contains("automatic review"))
+        || blocking.is_some_and(|b| b.status_line.contains("automatic review asked for changes"));
+    let cause = if review_asked {
+        "The merge request ended because the automatic review asked for changes.".to_owned()
+    } else if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION) {
+        "The merge request ended because a revision ran after the merge was requested.".to_owned()
+    } else {
+        sanitize_cause(
+            intent
+                .detail
+                .as_deref()
+                .unwrap_or("The previous merge request is no longer active."),
+        )
+    };
+    let next = blocking
+        .and_then(|b| b.next_step.as_deref())
+        .map(str::trim)
+        .filter(|step| !step.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let name = task
+                .ai_review_badge
+                .as_ref()
+                .and_then(|b| b.findings_revision_title.as_deref())
+                .unwrap_or("A revision");
+            let rev_status = task
+                .ai_review_badge
+                .as_ref()
+                .and_then(|b| b.findings_revision_status.as_deref())
+                .unwrap_or("running");
+            format!(
+                "Nothing for you to do yet: {name} is addressing them ({rev_status}). Request the merge again after the revision finishes."
+            )
+        });
+    MergePopoverStatus {
+        summary: "Merge: request ended".into(),
+        detail: format!("{cause}\n{next}"),
+        tone: "progress".into(),
+    }
 }
 
 fn resolve_ended_intent(

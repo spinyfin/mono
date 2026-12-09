@@ -740,3 +740,88 @@ fn unspecified_review_again_cause_is_neutral_and_actionable() {
             .contains("Review these changes, then request the merge again.")
     );
 }
+
+#[test]
+fn ended_merge_request_with_running_review_revision_is_in_progress() {
+    let mut task = card();
+    intent_with(
+        &mut task,
+        "invalidated",
+        Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION),
+        Some(
+            "Merge request ended: the automatic review asked for changes after the merge was requested. Review the result, then merge again.",
+        ),
+        None,
+    );
+    task.has_in_progress_revision = true;
+    task.ai_review_state = Some("reviewed_with_findings".into());
+    block(
+        &mut task,
+        "merge_paused",
+        "boss",
+        "Merge request paused: the automatic review asked for changes after the merge was requested.",
+        "Nothing for you to do yet: PR #4361 review: 2 finding(s) is running; it will be re-reviewed, then request the merge again.",
+    );
+    let result = resolve(&task, None);
+    assert_eq!(result.summary, "Merge: request ended");
+    assert_eq!(result.tone, "progress");
+    assert!(result.detail.contains("automatic review asked for changes"));
+    assert!(result.detail.contains("PR #4361 review: 2 finding(s)"));
+    assert!(result.detail.contains("Nothing for you to do yet"));
+    assert!(!result.detail.contains("Review the updated pull request"));
+    assert!(!result.detail.contains("Your action"));
+}
+
+#[test]
+fn ended_merge_request_with_in_flight_signal_and_no_slice_flag_is_in_progress() {
+    let mut task = card();
+    intent_with(
+        &mut task,
+        "needs_review",
+        Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION),
+        Some(
+            "Merge request ended: the automatic review asked for changes after the merge was requested. Review the result, then merge again.",
+        ),
+        None,
+    );
+    task.has_in_progress_revision = false;
+    block(
+        &mut task,
+        "merge_paused",
+        "boss",
+        "Merge request paused: the automatic review asked for changes after the merge was requested.",
+        "Nothing for you to do yet: Rebase onto main is running; it will be re-reviewed, then request the merge again.",
+    );
+    let result = resolve(&task, None);
+    assert_eq!(result.tone, "progress");
+    assert!(result.detail.contains("Rebase onto main"));
+}
+
+#[test]
+fn ended_merge_request_without_running_revision_stays_actionable() {
+    let mut task = card();
+    intent_with(
+        &mut task,
+        "invalidated",
+        Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION),
+        Some(
+            "Merge request ended: the automatic review asked for changes after the merge was requested. Review the result, then merge again.",
+        ),
+        None,
+    );
+    let result = resolve(&task, None);
+    assert_eq!(result.summary, "Merge: request ended");
+    assert_eq!(result.tone, "attention");
+    assert!(result.detail.contains("automatic review asked for changes"));
+    assert!(result.detail.contains("request the merge again"));
+}
+
+#[test]
+fn resolving_conflict_stays_in_progress() {
+    let mut task = card();
+    task.pr_mergeable_state = Some("conflicting".into());
+    task.merge_queue_state = Some("resolving_conflicts".into());
+    let result = resolve(&task, None);
+    assert_eq!(result.summary, "Merge: resolving conflicts");
+    assert_eq!(result.tone, "progress");
+}

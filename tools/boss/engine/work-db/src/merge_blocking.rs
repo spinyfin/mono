@@ -244,7 +244,7 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
         }
     };
 
-    attach_active_revisions(tasks, &mut signals);
+    attach_active_revisions(tasks, chores, &mut signals);
 
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
         if task.kind == TaskKind::Revision || task.status.is_terminal() || task.pr_url.is_none() {
@@ -264,9 +264,9 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
     }
 }
 
-fn attach_active_revisions(tasks: &[Task], signals: &mut HashMap<String, MergeBlockingSignals>) {
+fn attach_active_revisions(tasks: &[Task], chores: &[Task], signals: &mut HashMap<String, MergeBlockingSignals>) {
     let mut parent_lookup: HashMap<&str, (&TaskKind, Option<&str>)> = HashMap::new();
-    for t in tasks {
+    for t in tasks.iter().chain(chores.iter()) {
         parent_lookup.insert(t.id.as_str(), (&t.kind, t.parent_task_id.as_deref()));
     }
     let walk_to_root = |start: &str| -> Option<String> {
@@ -281,29 +281,45 @@ fn attach_active_revisions(tasks: &[Task], signals: &mut HashMap<String, MergeBl
         None
     };
 
-    for rev in tasks {
+    for rev in tasks.iter().chain(chores.iter()) {
         if rev.kind != TaskKind::Revision || !rev.status.can_still_change_pr() || rev.status == TaskStatus::Blocked {
             continue;
         }
         let Some(root_id) = walk_to_root(&rev.id) else {
             continue;
         };
-        let status_label = match rev.status {
-            TaskStatus::Todo => "queued",
-            TaskStatus::Active => "running",
-            _ => "pending",
-        };
-        let entry = signals.entry(root_id).or_default();
-        let replace = entry
-            .active_revision
-            .as_ref()
-            .is_none_or(|existing| existing.status == "queued" && status_label == "running");
-        if replace {
+        record_active_revision(
+            signals.entry(root_id).or_default(),
+            &rev.name,
+            revision_run_label(&rev.status),
+        );
+    }
+}
+
+fn revision_run_label(status: &TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Todo => "queued",
+        TaskStatus::Active => "running",
+        _ => "pending",
+    }
+}
+
+fn record_active_revision(entry: &mut MergeBlockingSignals, title: &str, status_label: &str) {
+    match &mut entry.active_revision {
+        None => {
             entry.active_revision = Some(ActiveRevisionSummary {
-                title: rev.name.clone(),
+                title: title.to_owned(),
                 status: status_label.to_owned(),
             });
         }
+        Some(existing) if existing.status == "queued" && status_label == "running" => {
+            existing.title = title.to_owned();
+            existing.status = status_label.to_owned();
+        }
+        Some(existing) if existing.status == status_label && !existing.title.contains(title) => {
+            existing.title = format!("{} and {}", existing.title, title);
+        }
+        _ => {}
     }
 }
 
@@ -589,6 +605,33 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
         );
     }
 
+    // In-flight revisions on the chain, including ones omitted from the
+    // current board slice. Same todo/active rule as `has_in_progress_revision`.
+    let rev_sql = format!(
+        "WITH RECURSIVE descendants(root_id, id, kind, name, status, depth) AS (
+            SELECT id, id, kind, name, status, 0 FROM tasks WHERE id IN ({placeholders})
+            UNION ALL
+            SELECT d.root_id, t.id, t.kind, t.name, t.status, d.depth + 1
+              FROM tasks t JOIN descendants d ON t.parent_task_id = d.id
+             WHERE t.kind = 'revision' AND t.deleted_at IS NULL AND t.archived_at IS NULL
+               AND t.archived_by IS NULL AND d.depth < 20
+         )
+         SELECT root_id, name, status FROM descendants
+          WHERE kind = 'revision' AND status IN ('todo', 'active')"
+    );
+    let mut stmt = conn.prepare(&rev_sql)?;
+    let rev_rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?)?;
+    for (root_id, name, status) in rev_rows {
+        let label = if status == "active" { "running" } else { "queued" };
+        record_active_revision(result.entry(root_id).or_default(), &name, label);
+    }
+
     Ok(result)
 }
 
@@ -838,89 +881,92 @@ fn resolve_ended_merge_intent(
     intent: &boss_protocol::MergeIntent,
     active_rev: Option<&ActiveRevisionSummary>,
 ) -> MergeBlockingState {
-    if intent.status != MERGE_INTENT_NEEDS_REVIEW {
-        let has_active_revision = task.has_in_progress_revision && !task.in_revision_blocked_only;
-        let is_findings_revision = has_active_revision
-            && (task.ai_review_state.as_deref() == Some("reviewed_with_findings")
-                || task
-                    .ai_review_badge
-                    .as_ref()
-                    .and_then(|b| b.findings_revision_title.as_ref())
-                    .is_some());
-        let is_rereview_pending = task.ai_reviewing
-            || matches!(task.ai_review_state.as_deref(), Some("reviewing" | "review_queued"))
-            || task.review_blocked_category.as_deref() == Some("review_readmission_pending");
+    let has_active_revision = (task.has_in_progress_revision && !task.in_revision_blocked_only) || active_rev.is_some();
+    let is_findings_revision = has_active_revision
+        && (task.ai_review_state.as_deref() == Some("reviewed_with_findings")
+            || task
+                .ai_review_badge
+                .as_ref()
+                .and_then(|b| b.findings_revision_title.as_ref())
+                .is_some());
+    let is_rereview_pending = task.ai_reviewing
+        || matches!(task.ai_review_state.as_deref(), Some("reviewing" | "review_queued"))
+        || task.review_blocked_category.as_deref() == Some("review_readmission_pending");
 
-        if is_findings_revision {
-            let badge = task.ai_review_badge.as_ref();
-            let rev_title = badge
-                .and_then(|b| b.findings_revision_title.as_deref())
-                .or_else(|| active_rev.map(|r| r.title.as_str()))
-                .unwrap_or("the findings revision");
-            let rev_status = badge
-                .and_then(|b| b.findings_revision_status.as_deref())
-                .or_else(|| active_rev.map(|r| r.status.as_str()))
-                .unwrap_or("running");
-            let findings_phrase = match badge.and_then(|b| b.finding_count) {
-                Some(1) => "1 finding".to_owned(),
-                Some(n) => format!("{n} findings"),
-                None => "review findings".to_owned(),
-            };
-            let status_line =
-                "Merge request paused: the automatic review asked for changes after the merge was requested."
-                    .to_owned();
-            let next_step = format!(
-                "Nothing for you to do yet: {rev_title} is fixing {findings_phrase} ({rev_status}); it will be re-reviewed, then request the merge again."
-            );
-            return MergeBlockingState {
-                kind: MERGE_BLOCKING_KIND_MERGE_PAUSED.to_owned(),
-                badge_label: "Merge paused".to_owned(),
-                tooltip: format!("{status_line}\n{next_step}"),
-                status_line,
-                next_actor: Some(MERGE_NEXT_ACTOR_BOSS.to_owned()),
-                next_step: Some(next_step),
-                popover_title: Some("Merge paused: fixing review findings".to_owned()),
-            };
-        }
+    if is_findings_revision {
+        let badge = task.ai_review_badge.as_ref();
+        let rev_title = badge
+            .and_then(|b| b.findings_revision_title.as_deref())
+            .or_else(|| active_rev.map(|r| r.title.as_str()))
+            .unwrap_or("the findings revision");
+        let rev_status = badge
+            .and_then(|b| b.findings_revision_status.as_deref())
+            .or_else(|| active_rev.map(|r| r.status.as_str()))
+            .unwrap_or("running");
+        let findings_phrase = match badge.and_then(|b| b.finding_count) {
+            Some(1) => "1 finding".to_owned(),
+            Some(n) => format!("{n} findings"),
+            None => "review findings".to_owned(),
+        };
+        let status_line =
+            "Merge request paused: the automatic review asked for changes after the merge was requested.".to_owned();
+        let next_step = format!(
+            "Nothing for you to do yet: {rev_title} is fixing {findings_phrase} ({rev_status}); it will be re-reviewed, then request the merge again."
+        );
+        return MergeBlockingState {
+            kind: MERGE_BLOCKING_KIND_MERGE_PAUSED.to_owned(),
+            badge_label: "Merge paused".to_owned(),
+            tooltip: format!("{status_line}\n{next_step}"),
+            status_line,
+            next_actor: Some(MERGE_NEXT_ACTOR_BOSS.to_owned()),
+            next_step: Some(next_step),
+            popover_title: Some("Merge paused: fixing review findings".to_owned()),
+        };
+    }
 
-        if is_rereview_pending && !has_active_revision {
-            let state_word = if task.ai_reviewing || task.ai_review_state.as_deref() == Some("reviewing") {
-                "running"
-            } else {
-                "queued"
-            };
-            let status_line = "Merge request paused: waiting for AI re-review on the updated pull request.".to_owned();
-            let next_step = format!(
-                "Nothing for you to do yet: AI review is {state_word}; wait for it to finish, then request the merge again."
-            );
-            return MergeBlockingState {
-                kind: MERGE_BLOCKING_KIND_MERGE_PAUSED.to_owned(),
-                badge_label: "Merge paused".to_owned(),
-                tooltip: format!("{status_line}\n{next_step}"),
-                status_line,
-                next_actor: Some(MERGE_NEXT_ACTOR_BOSS.to_owned()),
-                next_step: Some(next_step),
-                popover_title: Some("Merge paused: re-review pending".to_owned()),
-            };
-        }
+    if is_rereview_pending && !has_active_revision {
+        let state_word = if task.ai_reviewing || task.ai_review_state.as_deref() == Some("reviewing") {
+            "running"
+        } else {
+            "queued"
+        };
+        let status_line = "Merge request paused: waiting for AI re-review on the updated pull request.".to_owned();
+        let next_step = format!(
+            "Nothing for you to do yet: AI review is {state_word}; wait for it to finish, then request the merge again."
+        );
+        return MergeBlockingState {
+            kind: MERGE_BLOCKING_KIND_MERGE_PAUSED.to_owned(),
+            badge_label: "Merge paused".to_owned(),
+            tooltip: format!("{status_line}\n{next_step}"),
+            status_line,
+            next_actor: Some(MERGE_NEXT_ACTOR_BOSS.to_owned()),
+            next_step: Some(next_step),
+            popover_title: Some("Merge paused: re-review pending".to_owned()),
+        };
+    }
 
-        if has_active_revision {
-            let rev_title = active_rev.map(|r| r.title.as_str()).unwrap_or("A revision");
-            let rev_status = active_rev.map(|r| r.status.as_str()).unwrap_or("running");
-            let status_line = "Merge request paused: a revision started after the merge was requested.".to_owned();
-            let next_step = format!(
-                "Nothing for you to do yet: {rev_title} is {rev_status}; it will be re-reviewed, then request the merge again."
-            );
-            return MergeBlockingState {
-                kind: MERGE_BLOCKING_KIND_MERGE_PAUSED.to_owned(),
-                badge_label: "Merge paused".to_owned(),
-                tooltip: format!("{status_line}\n{next_step}"),
-                status_line,
-                next_actor: Some(MERGE_NEXT_ACTOR_BOSS.to_owned()),
-                next_step: Some(next_step),
-                popover_title: Some("Merge paused: revision in progress".to_owned()),
-            };
-        }
+    if has_active_revision {
+        let rev_title = active_rev.map(|r| r.title.as_str()).unwrap_or("A revision");
+        let rev_status = active_rev.map(|r| r.status.as_str()).unwrap_or("running");
+        let review_asked = task.ai_review_state.as_deref() == Some("reviewed_with_findings")
+            || intent.detail.as_deref().is_some_and(|d| d.contains("automatic review"));
+        let status_line = if review_asked {
+            "Merge request paused: the automatic review asked for changes after the merge was requested.".to_owned()
+        } else {
+            "Merge request paused: a revision started after the merge was requested.".to_owned()
+        };
+        let next_step = format!(
+            "Nothing for you to do yet: {rev_title} is {rev_status}; it will be re-reviewed, then request the merge again."
+        );
+        return MergeBlockingState {
+            kind: MERGE_BLOCKING_KIND_MERGE_PAUSED.to_owned(),
+            badge_label: "Merge paused".to_owned(),
+            tooltip: format!("{status_line}\n{next_step}"),
+            status_line,
+            next_actor: Some(MERGE_NEXT_ACTOR_BOSS.to_owned()),
+            next_step: Some(next_step),
+            popover_title: Some("Merge paused: revision in progress".to_owned()),
+        };
     }
 
     let (popover_title, status_line, next_step) = if intent.status == MERGE_INTENT_NEEDS_REVIEW {

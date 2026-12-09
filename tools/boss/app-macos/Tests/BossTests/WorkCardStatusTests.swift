@@ -2298,6 +2298,59 @@ final class WorkCardStatusTests: XCTestCase {
         assertNoBodyLineRepeatsTitle(merge)
     }
 
+    func testEndedMergeRequestWithRunningReviewRevisionIsNotRed() {
+        var paused = task()
+        paused.mergeIntent = .init(
+            status: "invalidated",
+            reason: "non_remediation_revision",
+            detail: "Merge request ended: the automatic review asked for changes after the merge was requested. Review the result, then merge again."
+        )
+        paused.hasInProgressRevision = true
+        paused.mergePopoverStatus = WorkMergePopoverStatus.parse([
+            "summary": "Merge: request ended",
+            "detail": "The merge request ended because the automatic review asked for changes.\nNothing for you to do yet: PR #4361 review: 2 finding(s) is running; it will be re-reviewed, then request the merge again.",
+            "tone": "progress"
+        ])
+        let merge = status(paused, .merge)
+        XCTAssertEqual(merge.tone, .progress)
+        XCTAssertEqual(merge.summary, "Merge: request ended")
+        XCTAssertTrue(merge.detail.contains("PR #4361 review: 2 finding(s)"))
+        XCTAssertTrue(merge.detail.contains("Nothing for you to do yet"))
+        XCTAssertFalse(merge.detail.contains("Your action"))
+    }
+
+    func testEndedMergeRequestWithoutRunningRevisionIsActionable() {
+        var blocked = task()
+        blocked.mergeIntent = .init(
+            status: "invalidated",
+            reason: "non_remediation_revision",
+            detail: "Merge request ended: the automatic review asked for changes after the merge was requested. Review the result, then merge again."
+        )
+        blocked.mergePopoverStatus = WorkMergePopoverStatus.parse([
+            "summary": "Merge: request ended",
+            "detail": "The merge request ended because the automatic review asked for changes.\nReview the updated pull request, then request the merge again.",
+            "tone": "attention"
+        ])
+        let merge = status(blocked, .merge)
+        XCTAssertEqual(merge.tone, .attention)
+        XCTAssertEqual(merge.summary, "Merge: request ended")
+        XCTAssertTrue(merge.detail.contains("request the merge again"))
+    }
+
+    func testConflictResolutionRevisionKeepsMergeInProgress() {
+        var resolving = task()
+        resolving.prMergeableState = "conflicting"
+        resolving.mergeQueueState = "resolving_conflicts"
+        resolving.mergePopoverStatus = WorkMergePopoverStatus.parse([
+            "summary": "Merge: resolving conflicts",
+            "detail": "Boss is fixing the merge conflict. You do not need to do anything yet.",
+            "tone": "progress"
+        ])
+        let merge = status(resolving, .merge)
+        XCTAssertEqual(merge.tone, .progress)
+        XCTAssertEqual(merge.summary, "Merge: resolving conflicts")
+    }
+
     func testMergeBlockedHumanActorKeepsRedGlyphAndYourActionLine() {
         var blocked = task()
         blocked.mergeIntent = .init(

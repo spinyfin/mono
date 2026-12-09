@@ -1,4 +1,5 @@
 use super::*;
+mod merge_ended_revision_tests;
 mod merge_evidence_tests;
 
 use crate::test_support::*;
