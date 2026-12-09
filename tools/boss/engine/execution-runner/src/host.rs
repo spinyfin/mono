@@ -238,10 +238,6 @@ pub struct StartWorkerInput {
     /// Forwarded to worker rules to gate operator question guidance.
     #[builder(default)]
     pub run_done_proposals_seam_enabled: bool,
-    /// Forwarded to worker rules so the Revisions `propose blocked` sentence
-    /// matches the revision prompt's seam-gated blocked channel.
-    #[builder(default)]
-    pub worker_signal_proposals_seam_enabled: bool,
     /// Forwarded to `WorkerSetupInput` — see that field's doc. Ignored
     /// unless `worker_kind` is [`WorkerKind::Reviewer`].
     #[builder(default)]
