@@ -111,6 +111,7 @@ extension ChatViewModel {
             producedTaskRevealRequestByID.removeAll()
             updateBoardLoad { $0.noteDisconnected() }
             disconnectOffsiteBackupEdit()
+            disconnectStringSettingEdits()
             if engine.hasUnsentAction(kind: "recreate_coordinator") {
                 coordinatorResetWaiting = false
             } else {
@@ -316,6 +317,7 @@ extension ChatViewModel {
             if navigatorReviewGuides.fail(message: message, requestID: requestId) { return }
             failBoardRead(requestID: requestId)
             if settleOffsiteBackupError(message, requestID: requestId) { return }
+            if settleStringSettingWorkError(message: message, requestId: requestId) { return }
             // An error carrying the answer's own request id is not ambiguous:
             // settle it onto that card without blaming any other request.
             if settleOperatorAnswerWorkError(message: message, requestId: requestId) { return }
@@ -508,6 +510,26 @@ extension ChatViewModel {
             if name == "current_conditions_feed" {
                 refreshEngineHealth()
             }
+            if name == "background_coordinator", let snapshot = coordinatorsConfig {
+                let priorBg = snapshot.background
+                let updatedBg = CoordinatorConfigStatus(
+                    model: priorBg.model,
+                    effort: priorBg.effort,
+                    configuredModel: priorBg.configuredModel,
+                    envOverrideVar: priorBg.envOverrideVar,
+                    envOverrideValue: priorBg.envOverrideValue,
+                    running: priorBg.running,
+                    runningModel: priorBg.runningModel,
+                    runningEffort: priorBg.runningEffort,
+                    restartPending: priorBg.restartPending,
+                    busy: priorBg.busy,
+                    enabled: enabled
+                )
+                coordinatorsConfig = CoordinatorsConfigSnapshot(
+                    interactive: snapshot.interactive,
+                    background: updatedBg
+                )
+            }
         case .engineHealthResult(let apiKeyPresent, let issues, let conditions, let conditionsEnabled):
             engineAnthropicApiKeyPresent = apiKeyPresent
             engineHealthIssues = issues
@@ -531,22 +553,33 @@ extension ChatViewModel {
             trunkTokenSource = source
             trunkTokenQueueCheck = queueCheck
             trunkTokenNote = note
-        case .enginePoolConfig(let workerSlots, let automationSlots, let reviewSlots, let coordinatorModel):
-            coordinatorModelConfigured(coordinatorModel)
+        case .enginePoolConfig(let workerSlots, let automationSlots, let reviewSlots, let coordinatorModel, let coordinatorEffort, let coordinators):
+            coordinatorModelConfigured(coordinatorModel, effort: coordinatorEffort, coordinators: coordinators)
             panePoolConfigHandler?(workerSlots, automationSlots, reviewSlots, coordinatorModel)
-        case .settingsList(let settings):
+        case .settingsList(let settings, let stringSettings, let coordinators):
             engineSettings = settings
+            engineStringSettings = stringSettings
+            if let coordinators {
+                applyCoordinatorsConfigSnapshot(coordinators)
+            }
         case .offsiteBackupSettings(let settings, let requestId):
             receiveOffsiteBackup(settings, requestID: requestId)
-        case .settingSet(let key, let enabled):
-            if let idx = engineSettings.firstIndex(where: { $0.key == key }) {
-                let prior = engineSettings[idx]
-                engineSettings[idx] = EngineSetting(
-                    key: prior.key,
-                    description: prior.description,
-                    defaultEnabled: prior.defaultEnabled,
-                    enabled: enabled
-                )
+        case .settingSet(let key, let enabled, let value, let coordinators, let requestId):
+            if let value {
+                receiveStringSettingSet(key: key, value: value, coordinators: coordinators, requestId: requestId)
+            } else {
+                if let idx = engineSettings.firstIndex(where: { $0.key == key }) {
+                    let prior = engineSettings[idx]
+                    engineSettings[idx] = EngineSetting(
+                        key: prior.key,
+                        description: prior.description,
+                        defaultEnabled: prior.defaultEnabled,
+                        enabled: enabled
+                    )
+                }
+                if let coordinators {
+                    applyCoordinatorsConfigSnapshot(coordinators)
+                }
             }
         case .hostsList(let hosts):
             registeredHosts = hosts
@@ -1058,6 +1091,7 @@ extension ChatViewModel {
         if hasPendingGrantCiFixAttempt() { return true }
         if !pendingMoveOriginByTaskID.isEmpty { return true }
         if !pendingDragAdmissionChecks.isEmpty { return true }
+        if !pendingStringSettingRequests.isEmpty { return true }
         if engineAttemptDetailRequestID != nil { return true }
         if hasInFlightGatekeeperRequest { return true }
         if navigatorReviewGuides.readers.values.contains(where: { $0.requestID != nil }) { return true }

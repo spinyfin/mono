@@ -288,12 +288,49 @@ final class ResyncRefetchTests: XCTestCase {
         XCTAssertEqual(recorder.counts["get_engine_pool_config"], 1)
         XCTAssertTrue(configs.isEmpty)
 
-        model.applyEventForTest(.enginePoolConfig(workerSlots: 6, automationSlots: 2, reviewSlots: 3, coordinatorModel: "sonnet"))
+        let snapshot = CoordinatorsConfigSnapshot(
+            interactive: CoordinatorConfigStatus(
+                model: "sonnet",
+                effort: "high",
+                configuredModel: "sonnet",
+                envOverrideVar: nil,
+                envOverrideValue: nil,
+                running: true,
+                runningModel: "opus",
+                runningEffort: "default",
+                restartPending: true,
+                busy: false,
+                enabled: true
+            ),
+            background: CoordinatorConfigStatus(
+                model: "sonnet",
+                effort: "medium",
+                configuredModel: "sonnet",
+                envOverrideVar: nil,
+                envOverrideValue: nil,
+                running: false,
+                runningModel: nil,
+                runningEffort: nil,
+                restartPending: false,
+                busy: false,
+                enabled: true
+            )
+        )
+        model.applyEventForTest(.enginePoolConfig(
+            workerSlots: 6,
+            automationSlots: 2,
+            reviewSlots: 3,
+            coordinatorModel: "sonnet",
+            coordinatorEffort: "high",
+            coordinators: snapshot
+        ))
         XCTAssertEqual(configs.count, 1)
         XCTAssertEqual(configs.first?.0, 6)
         XCTAssertEqual(configs.first?.1, 2)
         XCTAssertEqual(configs.first?.2, 3)
         XCTAssertEqual(configs.first?.3, "sonnet")
+        XCTAssertEqual(model.coordinatorsConfig, snapshot)
+        XCTAssertEqual(model.requestedCoordinatorEffort, "high")
     }
 
     func testReconnectBeforeTheTimerStillRecoversDesignDocAndQuota() async {

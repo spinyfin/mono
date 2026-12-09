@@ -83,6 +83,9 @@ struct EngineCoordinatorAttachRequest: Sendable, Equatable {
     let sessionName: String
     let spawnToken: String
     let model: String
+    /// Effort level the coordinator session launched with, when explicitly set
+    /// (`nil` for `"default"` or pre-effort records).
+    let effort: String?
     let tmuxProgram: String
     /// Explicit tmux `-S` path for the engine-owned private server.
     let tmuxSocketPath: String
@@ -108,11 +111,13 @@ struct EngineCoordinatorAttachRequest: Sendable, Equatable {
         tmuxSocketPath: String,
         newerInstalledClaudeVersion: String?,
         newerInstalledAdapterVersion: String? = nil,
-        backend: CoordinatorBackend = .terminal
+        backend: CoordinatorBackend = .terminal,
+        effort: String? = nil
     ) {
         self.sessionName = sessionName
         self.spawnToken = spawnToken
         self.model = model
+        self.effort = effort
         self.tmuxProgram = tmuxProgram
         self.tmuxSocketPath = tmuxSocketPath
         self.newerInstalledClaudeVersion = newerInstalledClaudeVersion
@@ -129,7 +134,56 @@ enum EngineCoordinatorAttachResult: Sendable {
 struct CoordinatorModelRecreateConfirmation: Equatable {
     let currentModel: String
     let requestedModel: String
+    let currentEffort: String
+    let requestedEffort: String
     let expectedSpawnToken: String
+
+    init(
+        currentModel: String,
+        requestedModel: String,
+        currentEffort: String = "default",
+        requestedEffort: String = "default",
+        expectedSpawnToken: String
+    ) {
+        self.currentModel = currentModel
+        self.requestedModel = requestedModel
+        self.currentEffort = currentEffort
+        self.requestedEffort = requestedEffort
+        self.expectedSpawnToken = expectedSpawnToken
+    }
+
+    var modelChanged: Bool { currentModel != requestedModel }
+    var effortChanged: Bool { currentEffort != requestedEffort }
+
+    var dialogTitle: String {
+        if modelChanged && effortChanged {
+            return "Restart Picard with new model and effort?"
+        } else if modelChanged {
+            return "Restart Picard with a new model?"
+        } else {
+            return "Restart Picard with a new effort level?"
+        }
+    }
+
+    var confirmButtonTitle: String {
+        if modelChanged && effortChanged {
+            return "Restart with \(requestedModel) (\(requestedEffort))"
+        } else if modelChanged {
+            return "Restart with \(requestedModel)"
+        } else {
+            return "Restart with \(requestedEffort) effort"
+        }
+    }
+
+    var dialogMessage: String {
+        if modelChanged && effortChanged {
+            return "Picard is running \(currentModel) (effort: \(currentEffort)). Boss will request a fresh handoff first, then replace its session with \(requestedModel) (effort: \(requestedEffort)). The full conversation is permanently discarded."
+        } else if modelChanged {
+            return "Picard is running \(currentModel). Boss will request a fresh handoff first, then replace its session. The full conversation is permanently discarded."
+        } else {
+            return "Picard is running \(currentModel) with \(currentEffort) effort. Boss will request a fresh handoff first, then replace its session with \(requestedEffort) effort. The full conversation is permanently discarded."
+        }
+    }
 }
 
 /// Mirrors `boss_protocol::CoordinatorRecreateReason` on the wire. Both

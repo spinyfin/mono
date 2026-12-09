@@ -144,4 +144,76 @@ final class CoordinatorResetTests: XCTestCase {
         XCTAssertFalse(model.coordinatorResetWaiting)
         XCTAssertNil(model.pendingCoordinatorReset)
     }
+
+    func testEffortOnlyMismatchRequiresConfirmationAndUsesEffortCopy() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        var requests: [[String: Any]] = []
+        model.outboundRecorder = { requests.append($0) }
+        model.engine.simulateConnectedForTesting = true
+
+        model.coordinatorPaneAttached(EngineCoordinatorAttachRequest(
+            sessionName: "boss-coordinator", spawnToken: "tok-1", model: "opus",
+            tmuxProgram: "/usr/bin/tmux", tmuxSocketPath: "/tmp/boss-test.sock",
+            newerInstalledClaudeVersion: nil, effort: "default"
+        ))
+        model.coordinatorModelConfigured("opus", effort: "high")
+
+        // Never restarts silently — waits for explicit confirmation.
+        XCTAssertFalse(model.coordinatorResetWaiting)
+        XCTAssertTrue(requests.isEmpty)
+        let confirmation = try? XCTUnwrap(model.coordinatorModelRecreateConfirmation)
+        XCTAssertEqual(confirmation?.currentModel, "opus")
+        XCTAssertEqual(confirmation?.requestedModel, "opus")
+        XCTAssertEqual(confirmation?.currentEffort, "default")
+        XCTAssertEqual(confirmation?.requestedEffort, "high")
+        XCTAssertEqual(confirmation?.dialogTitle, "Restart Picard with a new effort level?")
+        XCTAssertEqual(confirmation?.confirmButtonTitle, "Restart with high effort")
+
+        model.confirmCoordinatorModelRecreate()
+        XCTAssertTrue(model.coordinatorResetWaiting)
+        XCTAssertEqual(requests.last?["type"] as? String, "recreate_coordinator")
+        XCTAssertEqual(requests.last?["reason"] as? String, "model_mismatch")
+        XCTAssertEqual(requests.last?["expected_spawn_token"] as? String, "tok-1")
+    }
+
+    func testDecliningOneTargetStillPromptsForNewTargetAndAllowsSettingsApply() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        var requests: [[String: Any]] = []
+        model.outboundRecorder = { requests.append($0) }
+        model.engine.simulateConnectedForTesting = true
+
+        model.coordinatorPaneAttached(EngineCoordinatorAttachRequest(
+            sessionName: "boss-coordinator", spawnToken: "tok-1", model: "opus",
+            tmuxProgram: "/usr/bin/tmux", tmuxSocketPath: "/tmp/boss-test.sock",
+            newerInstalledClaudeVersion: nil, effort: "default"
+        ))
+        model.coordinatorModelConfigured("sonnet", effort: "default")
+        XCTAssertNotNil(model.coordinatorModelRecreateConfirmation)
+
+        // Declining sonnet suppresses duplicate auto-prompts for the same target.
+        model.cancelCoordinatorModelRecreate()
+        XCTAssertNil(model.coordinatorModelRecreateConfirmation)
+        model.coordinatorModelConfigured("sonnet", effort: "default")
+        XCTAssertNil(model.coordinatorModelRecreateConfirmation)
+
+        // Settings can still explicitly inspect and apply the pending change.
+        XCTAssertEqual(model.pendingInteractiveConfigConfirmation?.requestedModel, "sonnet")
+
+        // Changing to a different target (fable + high) re-prompts cleanly.
+        model.coordinatorModelConfigured("fable", effort: "high")
+        XCTAssertEqual(model.coordinatorModelRecreateConfirmation?.requestedModel, "fable")
+        XCTAssertEqual(model.coordinatorModelRecreateConfirmation?.requestedEffort, "high")
+        XCTAssertEqual(
+            model.coordinatorModelRecreateConfirmation?.dialogTitle,
+            "Restart Picard with new model and effort?"
+        )
+
+        // Dismiss auto-prompt when Settings opens its own sheet, then confirm from Settings.
+        model.dismissAutoCoordinatorRecreatePrompt()
+        XCTAssertNil(model.coordinatorModelRecreateConfirmation)
+        model.applyConfirmedInteractiveConfigChange()
+        XCTAssertTrue(model.coordinatorResetWaiting)
+        XCTAssertEqual(requests.last?["type"] as? String, "recreate_coordinator")
+        XCTAssertEqual(requests.last?["reason"] as? String, "model_mismatch")
+    }
 }

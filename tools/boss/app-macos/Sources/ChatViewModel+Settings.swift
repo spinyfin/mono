@@ -128,4 +128,73 @@ extension ChatViewModel {
         }
         engine.sendSetSetting(key: key, enabled: enabled)
     }
+
+    func stringSetting(for key: String) -> EngineStringSetting? {
+        engineStringSettings.first { $0.key == key }
+    }
+
+    /// Persist one per-installation string/selection setting. Deliberately
+    /// avoids optimistic mutation so an engine-rejected value never alters
+    /// stored UI state; `setting_set` commits accepted values and correlated
+    /// `work_error` responses render inline on the control that failed.
+    func setEngineStringSetting(key: String, value: String) {
+        stringSettingErrors[key] = nil
+        guard let requestId = engine.sendSetStringSetting(key: key, value: value) else {
+            stringSettingErrors[key] = "Not connected to the engine. Try again after reconnecting."
+            return
+        }
+        pendingStringSettingRequests[requestId] = key
+        pendingStringSettingKeys.insert(key)
+    }
+
+    func clearStringSettingError(for key: String) {
+        stringSettingErrors[key] = nil
+    }
+
+    func receiveStringSettingSet(
+        key: String,
+        value: String,
+        coordinators: CoordinatorsConfigSnapshot?,
+        requestId: String?
+    ) {
+        if let requestId {
+            pendingStringSettingRequests.removeValue(forKey: requestId)
+        } else {
+            pendingStringSettingRequests = pendingStringSettingRequests.filter { $0.value != key }
+        }
+        pendingStringSettingKeys = Set(pendingStringSettingRequests.values)
+        stringSettingErrors[key] = nil
+        if let idx = engineStringSettings.firstIndex(where: { $0.key == key }) {
+            let prior = engineStringSettings[idx]
+            engineStringSettings[idx] = EngineStringSetting(
+                key: prior.key,
+                description: prior.description,
+                defaultValue: prior.defaultValue,
+                value: value,
+                allowedValues: prior.allowedValues,
+                allowsCustom: prior.allowsCustom
+            )
+        }
+        if let coordinators {
+            applyCoordinatorsConfigSnapshot(coordinators)
+        }
+    }
+
+    func settleStringSettingWorkError(message: String, requestId: String?) -> Bool {
+        guard let requestId, let key = pendingStringSettingRequests.removeValue(forKey: requestId) else {
+            return false
+        }
+        pendingStringSettingKeys = Set(pendingStringSettingRequests.values)
+        stringSettingErrors[key] = message
+        return true
+    }
+
+    func disconnectStringSettingEdits() {
+        guard !pendingStringSettingRequests.isEmpty else { return }
+        for key in Set(pendingStringSettingRequests.values) {
+            stringSettingErrors[key] = "Connection lost before the setting change was confirmed."
+        }
+        pendingStringSettingRequests.removeAll()
+        pendingStringSettingKeys.removeAll()
+    }
 }

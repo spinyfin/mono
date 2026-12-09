@@ -108,6 +108,53 @@ struct EngineSetting: Identifiable, Hashable {
     let enabled: Bool
 }
 
+/// Stable keys for registered coordinator string/selection settings.
+enum CoordinatorSettingKey {
+    static let interactiveModel = "coordinator.model"
+    static let interactiveEffort = "coordinator.effort"
+    static let backgroundModel = "bg_coordinator.model"
+    static let backgroundEffort = "bg_coordinator.effort"
+}
+
+/// Snapshot of one per-installation string/selection setting, decoded from
+/// `settings_list.string_settings`. Mirrors `boss_protocol::StringSettingSnapshot`.
+struct EngineStringSetting: Identifiable, Hashable, Sendable {
+    var id: String { key }
+    let key: String
+    let description: String
+    let defaultValue: String
+    let value: String
+    let allowedValues: [String]
+    let allowsCustom: Bool
+}
+
+/// Desired versus running model and effort state for one coordinator lane.
+/// Mirrors `boss_protocol::CoordinatorConfigStatus`.
+struct CoordinatorConfigStatus: Hashable, Sendable {
+    let model: String
+    let effort: String
+    let configuredModel: String
+    let envOverrideVar: String?
+    let envOverrideValue: String?
+    let running: Bool
+    let runningModel: String?
+    let runningEffort: String?
+    let restartPending: Bool
+    let busy: Bool
+    let enabled: Bool
+
+    var hasEnvOverride: Bool {
+        envOverrideVar != nil && envOverrideValue != nil
+    }
+}
+
+/// Combined desired-vs-running configuration snapshot for both coordinators.
+/// Mirrors `boss_protocol::CoordinatorsConfigSnapshot`.
+struct CoordinatorsConfigSnapshot: Hashable, Sendable {
+    let interactive: CoordinatorConfigStatus
+    let background: CoordinatorConfigStatus
+}
+
 /// The `[backup.offsite]` off-machine backup configuration, decoded from an
 /// `offsite_backup_settings` response. Mirrors
 /// `boss_protocol::OffsiteBackupSettings`.

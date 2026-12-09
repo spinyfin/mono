@@ -1089,7 +1089,16 @@ final class EngineClient: @unchecked Sendable {
             let automationSlots = (payload["automation_slots"] as? NSNumber)?.intValue ?? 3
             let reviewSlots = (payload["review_slots"] as? NSNumber)?.intValue ?? 8
             let coordinatorModel = payload["coordinator_model"] as? String ?? "opus"
-            emit(.enginePoolConfig(workerSlots: workerSlots, automationSlots: automationSlots, reviewSlots: reviewSlots, coordinatorModel: coordinatorModel))
+            let coordinatorEffort = payload["coordinator_effort"] as? String
+            let coordinators = (payload["coordinators"] as? [String: Any]).flatMap(parseCoordinatorsConfigSnapshot)
+            emit(.enginePoolConfig(
+                workerSlots: workerSlots,
+                automationSlots: automationSlots,
+                reviewSlots: reviewSlots,
+                coordinatorModel: coordinatorModel,
+                coordinatorEffort: coordinatorEffort,
+                coordinators: coordinators
+            ))
         case "engine_request":
             guard
                 let requestId = payload["request_id"] as? String,
@@ -1146,6 +1155,7 @@ final class EngineClient: @unchecked Sendable {
                 let sessionName = request["session_name"] as? String ?? ""
                 let spawnToken = request["spawn_token"] as? String ?? ""
                 let model = request["model"] as? String ?? ""
+                let effort = request["effort"] as? String
                 let tmuxProgram = request["tmux_program"] as? String ?? ""
                 let tmuxSocketPath = request["tmux_socket_path"] as? String ?? ""
                 let newerInstalledClaudeVersion = request["coordinator_update_available_version"] as? String
@@ -1160,7 +1170,8 @@ final class EngineClient: @unchecked Sendable {
                         tmuxSocketPath: tmuxSocketPath,
                         newerInstalledClaudeVersion: newerInstalledClaudeVersion,
                         newerInstalledAdapterVersion: newerInstalledAdapterVersion,
-                        backend: backend
+                        backend: backend,
+                        effort: effort
                     ))
                 ))
             case "detach_worker_pane":
@@ -1499,7 +1510,10 @@ final class EngineClient: @unchecked Sendable {
         case "settings_list":
             let raw = payload["settings"] as? [[String: Any]] ?? []
             let settings = raw.compactMap(parseEngineSetting)
-            emit(.settingsList(settings: settings))
+            let rawStrings = payload["string_settings"] as? [[String: Any]] ?? []
+            let stringSettings = rawStrings.compactMap(parseEngineStringSetting)
+            let coordinators = (payload["coordinators"] as? [String: Any]).flatMap(parseCoordinatorsConfigSnapshot)
+            emit(.settingsList(settings: settings, stringSettings: stringSettings, coordinators: coordinators))
         case "offsite_backup_settings":
             emit(.offsiteBackupSettings(OffsiteBackupSettings(
                 enabled: (payload["enabled"] as? NSNumber)?.boolValue ?? false,
@@ -1511,8 +1525,16 @@ final class EngineClient: @unchecked Sendable {
         case "setting_set":
             let key = payload["key"] as? String ?? ""
             let enabled = (payload["enabled"] as? NSNumber)?.boolValue ?? false
+            let value = payload["value"] as? String
+            let coordinators = (payload["coordinators"] as? [String: Any]).flatMap(parseCoordinatorsConfigSnapshot)
             if !key.isEmpty {
-                emit(.settingSet(key: key, enabled: enabled))
+                emit(.settingSet(
+                    key: key,
+                    enabled: enabled,
+                    value: value,
+                    coordinators: coordinators,
+                    requestId: envelopeRequestId
+                ))
             }
         case "hosts_list":
             let raw = payload["hosts"] as? [[String: Any]] ?? []

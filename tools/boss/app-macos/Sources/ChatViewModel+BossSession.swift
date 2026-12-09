@@ -1,5 +1,11 @@
 import Foundation
 
+struct DeclinedCoordinatorRecreate: Equatable {
+    let token: String
+    let model: String
+    let effort: String
+}
+
 /// Session-registration handshake with the engine, plus the
 /// spawn-capability-restored report ContentView pushes down after a
 /// sleep/wake cycle. The engine reads the detached coordinator pane pid
@@ -11,10 +17,31 @@ extension ChatViewModel {
                           direction: "app", kind: "coordinator_reset_\(stage)",
                           body: ["source": source])
     }
-    func coordinatorModelConfigured(_ model: String) {
+    func coordinatorModelConfigured(
+        _ model: String,
+        effort: String? = nil,
+        coordinators: CoordinatorsConfigSnapshot? = nil
+    ) {
+        if let coordinators {
+            applyCoordinatorsConfigSnapshot(coordinators)
+            return
+        }
         let model = model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else { return }
         requestedCoordinatorModel = model
+        if let effort {
+            let trimmedEffort = effort.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedEffort.isEmpty {
+                requestedCoordinatorEffort = trimmedEffort
+            }
+        }
+        refreshCoordinatorModelRecreateConfirmation()
+    }
+
+    func applyCoordinatorsConfigSnapshot(_ snapshot: CoordinatorsConfigSnapshot) {
+        coordinatorsConfig = snapshot
+        requestedCoordinatorModel = snapshot.interactive.model
+        requestedCoordinatorEffort = snapshot.interactive.effort
         refreshCoordinatorModelRecreateConfirmation()
     }
 
@@ -22,25 +49,108 @@ extension ChatViewModel {
         if request.spawnToken != pendingCoordinatorReset?.token {
             clearCoordinatorReset()
         }
+        let trimmedEffort = (request.effort ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedEffort = trimmedEffort.isEmpty ? "default" : trimmedEffort
         attachedCoordinatorModel = request.model
+        attachedCoordinatorEffort = resolvedEffort
         attachedCoordinatorSpawnToken = request.spawnToken
         attachedCoordinatorBackend = request.backend
         coordinatorUpdateAvailable = request.newerInstalledClaudeVersion
         coordinatorAdapterUpdateAvailable = request.newerInstalledAdapterVersion
+        if let snapshot = coordinatorsConfig {
+            let prior = snapshot.interactive
+            let restartPending = request.model != prior.model || resolvedEffort != prior.effort
+            let updatedInteractive = CoordinatorConfigStatus(
+                model: prior.model,
+                effort: prior.effort,
+                configuredModel: prior.configuredModel,
+                envOverrideVar: prior.envOverrideVar,
+                envOverrideValue: prior.envOverrideValue,
+                running: true,
+                runningModel: request.model,
+                runningEffort: resolvedEffort,
+                restartPending: restartPending,
+                busy: prior.busy,
+                enabled: prior.enabled
+            )
+            coordinatorsConfig = CoordinatorsConfigSnapshot(
+                interactive: updatedInteractive,
+                background: snapshot.background
+            )
+        }
         refreshCoordinatorModelRecreateConfirmation()
         coordinatorChat.coordinatorAttached(backend: request.backend)
+    }
+
+    /// Pending interactive coordinator recreate details whenever the attached
+    /// session's model or effort differs from the engine's desired config,
+    /// regardless of whether the automatic prompt was declined earlier.
+    var pendingInteractiveConfigConfirmation: CoordinatorModelRecreateConfirmation? {
+        guard let requestedModel = requestedCoordinatorModel,
+              let attachedModel = attachedCoordinatorModel,
+              let spawnToken = attachedCoordinatorSpawnToken,
+              !attachedModel.isEmpty
+        else {
+            return nil
+        }
+        let requestedEffort = requestedCoordinatorEffort ?? "default"
+        let attachedEffort = attachedCoordinatorEffort ?? "default"
+        guard attachedModel != requestedModel || attachedEffort != requestedEffort else {
+            return nil
+        }
+        return CoordinatorModelRecreateConfirmation(
+            currentModel: attachedModel,
+            requestedModel: requestedModel,
+            currentEffort: attachedEffort,
+            requestedEffort: requestedEffort,
+            expectedSpawnToken: spawnToken
+        )
     }
 
     func confirmCoordinatorModelRecreate() {
         guard let confirmation = coordinatorModelRecreateConfirmation else { return }
         logCoordinatorReset("confirmed", source: "model_change")
         coordinatorModelRecreateConfirmation = nil
+        declinedCoordinatorRecreate = nil
         beginCoordinatorReset(token: confirmation.expectedSpawnToken, reason: .modelMismatch)
     }
 
     func cancelCoordinatorModelRecreate() {
-        declinedCoordinatorRecreateToken = coordinatorModelRecreateConfirmation?.expectedSpawnToken
+        if let confirmation = coordinatorModelRecreateConfirmation {
+            declinedCoordinatorRecreate = DeclinedCoordinatorRecreate(
+                token: confirmation.expectedSpawnToken,
+                model: confirmation.requestedModel,
+                effort: confirmation.requestedEffort
+            )
+        }
         coordinatorModelRecreateConfirmation = nil
+    }
+
+    /// Hide the main-window prompt when Settings opens its own explicit
+    /// confirmation sheet for the same config change, avoiding duplicate dialogs.
+    func dismissAutoCoordinatorRecreatePrompt() {
+        coordinatorModelRecreateConfirmation = nil
+    }
+
+    func declineInteractiveConfigChange(_ confirmation: CoordinatorModelRecreateConfirmation?) {
+        if let confirmation {
+            declinedCoordinatorRecreate = DeclinedCoordinatorRecreate(
+                token: confirmation.expectedSpawnToken,
+                model: confirmation.requestedModel,
+                effort: confirmation.requestedEffort
+            )
+        }
+        coordinatorModelRecreateConfirmation = nil
+    }
+
+    /// Trigger the confirmed handoff/recreate flow from Settings ▸ Workers
+    /// after the user explicitly confirmed the dialog there.
+    func applyConfirmedInteractiveConfigChange() {
+        guard let confirmation = pendingInteractiveConfigConfirmation else { return }
+        logCoordinatorReset("confirmed", source: "model_change")
+        coordinatorModelRecreateConfirmation = nil
+        declinedCoordinatorRecreate = nil
+        beginCoordinatorReset(token: confirmation.expectedSpawnToken, reason: .modelMismatch)
     }
 
     /// Perform an operator-confirmed coordinator reset: destroys the current
@@ -152,21 +262,20 @@ extension ChatViewModel {
     }
 
     private func refreshCoordinatorModelRecreateConfirmation() {
-        guard let requested = requestedCoordinatorModel,
-              let attached = attachedCoordinatorModel,
-              let spawnToken = attachedCoordinatorSpawnToken,
-              !attached.isEmpty,
-              attached != requested,
-              declinedCoordinatorRecreateToken != spawnToken
-        else {
+        guard let confirmation = pendingInteractiveConfigConfirmation else {
             coordinatorModelRecreateConfirmation = nil
             return
         }
-        coordinatorModelRecreateConfirmation = CoordinatorModelRecreateConfirmation(
-            currentModel: attached,
-            requestedModel: requested,
-            expectedSpawnToken: spawnToken
+        let signature = DeclinedCoordinatorRecreate(
+            token: confirmation.expectedSpawnToken,
+            model: confirmation.requestedModel,
+            effort: confirmation.requestedEffort
         )
+        guard declinedCoordinatorRecreate != signature else {
+            coordinatorModelRecreateConfirmation = nil
+            return
+        }
+        coordinatorModelRecreateConfirmation = confirmation
     }
 
     /// Called by ContentView when `GhosttyRuntime` observes the system's
