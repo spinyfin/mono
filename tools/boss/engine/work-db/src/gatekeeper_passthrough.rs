@@ -138,11 +138,7 @@ fn materialize_existing_question_card_in_tx(
     }
 
     let promotable = status == "pending_gatekeeper"
-        || (status == "withdrawn"
-            && matches!(
-                withdrawn_reason.as_deref(),
-                Some("task_not_parkable" | "status_edited" | "reason_edited")
-            ));
+        || (status == "withdrawn" && matches!(withdrawn_reason.as_deref(), Some("status_edited" | "reason_edited")));
     if !promotable {
         tracing::error!(
             event_id = %event.id,
@@ -734,7 +730,7 @@ impl WorkDb {
                    AND NOT EXISTS (
                        SELECT 1 FROM operator_questions oq
                        WHERE oq.gatekeeper_event_id = ge.id
-                         AND NOT (oq.status = 'withdrawn' AND oq.withdrawn_reason IN ('task_not_parkable', 'status_edited', 'reason_edited'))
+                         AND NOT (oq.status = 'withdrawn' AND oq.withdrawn_reason IN ('status_edited', 'reason_edited'))
                    )
                    AND ge.id = (
                        SELECT latest.id

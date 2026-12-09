@@ -2974,7 +2974,11 @@ fn every_trigger_kind_passthrough_yields_visible_actionable_card_on_immediate_an
 
             if kind == GatekeeperTriggerKind::UnparkableQuestion {
                 if !immediate {
-                    assert!(db.promote_all_active_gatekeeper_events_unavailable().unwrap().is_empty());
+                    assert!(
+                        db.promote_all_active_gatekeeper_events_unavailable()
+                            .unwrap()
+                            .is_empty()
+                    );
                 }
                 let events = db.list_gatekeeper_events_for_item(&chore.id).unwrap();
                 assert_eq!(events.len(), 1);

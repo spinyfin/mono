@@ -1545,6 +1545,39 @@ fn promote_gatekeeper_event_passthrough_in_tx(
     event.disposition = Some(disposition);
     event.resolved_at = Some(now.to_owned());
 
+    let can_hold = query_task(tx, &event.work_item_id)?.is_some_and(|task| {
+        task.deleted_at.is_none()
+            && (matches!(
+                task.status,
+                boss_protocol::TaskStatus::Active | boss_protocol::TaskStatus::Todo
+            ) || (task.status == boss_protocol::TaskStatus::Blocked
+                && matches!(
+                    task.blocked_reason.as_deref(),
+                    Some(BLOCKED_REASON_AWAITING_GATEKEEPER | "awaiting_operator_answer" | "worker_failed")
+                )))
+    });
+    if event.trigger_kind == GatekeeperTriggerKind::OperatorQuestion && !can_hold {
+        let question_attention = create_question_fallback(tx, &event)?;
+        if let Some(oq_id) = event.operator_question_id.as_deref() {
+            tx.execute(
+                "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'task_not_parkable'
+                 WHERE id = ?1 AND status = 'pending_gatekeeper'",
+                [oq_id],
+            )?;
+        }
+        return Ok(Some(GatekeeperPromotionSummary {
+            event_id: event.id,
+            work_item_id: event.work_item_id,
+            product_id: event.product_id,
+            trigger_kind: event.trigger_kind,
+            prior_state,
+            disposition,
+            operator_question_id: event.operator_question_id,
+            coordinator_spawn_token: event.coordinator_spawn_token,
+            question_attention,
+        }));
+    }
+
     let materialized = crate::gatekeeper_passthrough::materialize_passthrough_card_in_tx(tx, pending, &event, now)?;
 
     if matches!(
