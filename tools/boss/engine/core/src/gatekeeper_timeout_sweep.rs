@@ -86,6 +86,29 @@ impl GatekeeperTimeoutSweep {
         }
     }
 
+    /// Materialize cards for work items still blocked by a passed-through
+    /// event that has none, independent of gatekeeper availability.
+    fn backfill_passthrough_cards(&self) -> Vec<GatekeeperPromotionSummary> {
+        match self.work_db.backfill_passthrough_cards_on_startup() {
+            Ok(backfilled) => {
+                if !backfilled.is_empty() {
+                    tracing::info!(
+                        backfilled = backfilled.len(),
+                        "gatekeeper startup backfill: materialized cards for blocked passthrough items",
+                    );
+                }
+                backfilled
+            }
+            Err(err) => {
+                tracing::error!(
+                    ?err,
+                    "gatekeeper startup backfill: failed to materialize cards for blocked passthrough items"
+                );
+                Vec::new()
+            }
+        }
+    }
+
     /// Boot-time crash recovery: promote overdue events (or active events
     /// whose governing feature flag is disabled / coordinator unavailable) and
     /// backfill cards for any work item currently blocked by a previously
@@ -93,13 +116,14 @@ impl GatekeeperTimeoutSweep {
     /// `evaluating` rows for dispatch or adoption.
     pub async fn run_startup_reconciliation(&self, now_epoch: i64) -> GatekeeperStartupReconciliation {
         if !self.is_any_gatekeeper_active() {
-            let promoted = match self.work_db.promote_all_active_gatekeeper_events_unavailable() {
+            let mut promoted = match self.work_db.promote_all_active_gatekeeper_events_unavailable() {
                 Ok(promoted) => promoted,
                 Err(err) => {
                     tracing::warn!(?err, "gatekeeper startup recovery: unavailable promotion failed");
                     return GatekeeperStartupReconciliation::default();
                 }
             };
+            promoted.extend(self.backfill_passthrough_cards());
             self.notify_promoted(&promoted).await;
             return GatekeeperStartupReconciliation {
                 promoted,
@@ -145,23 +169,7 @@ impl GatekeeperTimeoutSweep {
                 "gatekeeper startup recovery: failed to enqueue pending follow-up batches"
             );
         }
-        match self.work_db.backfill_passthrough_cards_on_startup() {
-            Ok(backfilled) => {
-                if !backfilled.is_empty() {
-                    tracing::info!(
-                        backfilled = backfilled.len(),
-                        "gatekeeper startup backfill: materialized cards for blocked passthrough items",
-                    );
-                    reconciliation.promoted.extend(backfilled);
-                }
-            }
-            Err(err) => {
-                tracing::error!(
-                    ?err,
-                    "gatekeeper startup backfill: failed to materialize cards for blocked passthrough items"
-                );
-            }
-        }
+        reconciliation.promoted.extend(self.backfill_passthrough_cards());
         disabled_promoted.append(&mut reconciliation.promoted);
         reconciliation.promoted = disabled_promoted;
         self.notify_promoted(&reconciliation.promoted).await;

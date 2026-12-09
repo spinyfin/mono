@@ -1231,16 +1231,22 @@ pub(super) fn apply_item_answer_in_tx(
         ) if ctx.disposition == Some(ChoiceDisposition::Park) => {
             let (value, guidance, _) = choice_answer.choice_parts().expect("guarded multiple choice");
             stop_live_asking_execution(tx, pending, &mut effect, "operator parked work item from decision card")?;
-            let block = crate::proposals::choice_block_with_guidance(&question.question, value, guidance, &timestamp);
-            effect.touched_work_item_ids = crate::operator_disposition::park_answer_in_tx(
-                tx,
-                pending,
-                task,
-                &question.question,
-                &block,
-                ctx.now,
-                attribution,
-            )?;
+            effect.touched_work_item_ids = match guidance.map(str::trim).filter(|g| !g.is_empty()) {
+                None => answered.with_choice(value).park_in_tx(tx, pending)?,
+                Some(_) => {
+                    let block =
+                        crate::proposals::choice_block_with_guidance(&question.question, value, guidance, &timestamp);
+                    crate::operator_disposition::park_answer_in_tx(
+                        tx,
+                        pending,
+                        task,
+                        &question.question,
+                        &block,
+                        ctx.now,
+                        attribution,
+                    )?
+                }
+            };
         }
         (
             OperatorAnswer::MultipleChoice { value } | OperatorAnswer::GuidedChoice { value, .. },

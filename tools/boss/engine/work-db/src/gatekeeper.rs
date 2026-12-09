@@ -1577,18 +1577,42 @@ fn promote_gatekeeper_event_passthrough_in_tx(
             question_attention,
         }));
     }
+    if event.trigger_kind == GatekeeperTriggerKind::FollowupProposals {
+        // Follow-up batches stay in the origin's `followup` attention group
+        // for human review. Do not park the origin behind a blocker card.
+        return Ok(Some(GatekeeperPromotionSummary {
+            event_id: event.id,
+            work_item_id: event.work_item_id,
+            product_id: event.product_id,
+            trigger_kind: event.trigger_kind,
+            prior_state,
+            disposition,
+            operator_question_id: event.operator_question_id,
+            coordinator_spawn_token: event.coordinator_spawn_token,
+            question_attention: None,
+        }));
+    }
+
+    // CI judgement events are not worker blockers: passthrough falls back to the
+    // deterministic CI path by requesting a PR reconcile instead of raising a card.
+    if event.trigger_kind.is_ci_judgement() {
+        if let Some(pr_url) = crate::ci_coordinator_judgement::ci_judgement_pr_url(&event) {
+            pending.push(boss_event_bus::Event::PrReconcileRequested { pr_url });
+        }
+        return Ok(Some(GatekeeperPromotionSummary {
+            event_id: event.id,
+            work_item_id: event.work_item_id,
+            product_id: event.product_id,
+            trigger_kind: event.trigger_kind,
+            prior_state,
+            disposition,
+            operator_question_id: event.operator_question_id,
+            coordinator_spawn_token: event.coordinator_spawn_token,
+            question_attention: None,
+        }));
+    }
 
     let materialized = crate::gatekeeper_passthrough::materialize_passthrough_card_in_tx(tx, pending, &event, now)?;
-
-    if matches!(
-        event.trigger_kind,
-        GatekeeperTriggerKind::CiAmbiguousClassification
-            | GatekeeperTriggerKind::CiFairTestJudgement
-            | GatekeeperTriggerKind::CiExhaustedBudget
-    ) && let Some(pr_url) = crate::ci_coordinator_judgement::ci_judgement_pr_url(&event)
-    {
-        pending.push(boss_event_bus::Event::PrReconcileRequested { pr_url });
-    }
 
     Ok(Some(GatekeeperPromotionSummary {
         event_id: event.id,
