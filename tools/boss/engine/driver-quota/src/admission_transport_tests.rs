@@ -25,7 +25,16 @@ impl FixtureDir {
     pub(crate) fn script(&self, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = self.0.join("probe");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        // A separate shell writes the file so this process never holds a write
+        // fd on it. Otherwise a child forked by a parallel test inherits that fd
+        // until it execs, and Linux fails our exec of the script with ETXTBSY.
+        let written = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf '#!/bin/sh\n%s\n' "$2" > "$1""#, "sh"])
+            .arg(&path)
+            .arg(body)
+            .status()
+            .unwrap();
+        assert!(written.success(), "writing the fixture script failed");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         path
     }
