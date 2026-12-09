@@ -800,6 +800,10 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
             exclusions.push(format!("{driver} excluded: CLI admission refused: {reason}"));
             continue;
         }
+        if let Some(reason) = refusals.get(driver) {
+            exclusions.push(format!("{driver} excluded: CLI admission refused: {reason}"));
+            continue;
+        }
         let Some(block) = binding_blocking_allowance(&entries, driver, None, now) else {
             available.push(driver);
             continue;
