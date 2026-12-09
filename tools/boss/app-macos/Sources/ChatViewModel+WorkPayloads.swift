@@ -50,7 +50,7 @@ extension ChatViewModel {
                     expandedOverride: section.expandedOverride, totalCount: section.totalCount)
             }
         }
-        cachedNavigatorSections = nil
+        cachedNavigatorSnapshot = nil
         cachedNavigatorCompatibility = nil
         cachedInReviewRevisionsByParentID = cachedInReviewRevisionsByParentID?.mapValues(replace)
         cachedDoneRevisionsByParentID = cachedDoneRevisionsByParentID?.mapValues(replace)
