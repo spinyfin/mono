@@ -2229,8 +2229,8 @@ pub fn insert_execution(conn: &Connection, input: CreateExecutionInput) -> Resul
     )?;
 
     // Decide (and durably record) which driver governs this execution —
-    // explicit row override, Codex-percentage roll, or no override at all
-    // — before returning. Dispatch claim and launch composition revalidate
+    // explicit row override, traffic-split allocation, or pool pin —
+    // before returning. Dispatch claim and launch composition revalidate
     // this initial decision against current shares and row constraints.
     // Hook routing reads the saved result without changing a live worker.
     //
@@ -2239,38 +2239,7 @@ pub fn insert_execution(conn: &Connection, input: CreateExecutionInput) -> Resul
     // roll back execution creation for every other item reconciled in the
     // same product transaction. Claim-time revalidation refuses the row and
     // fails it visibly. Any other error (database access) still propagates.
-    let routing = match decide_execution_driver_for_probe(conn, &input.work_item_id, input.kind, Some(&id)) {
-        Ok(routing) => routing,
-        Err(err) if err.is::<DriverAllocationWait>() => {
-            let wait = err.downcast_ref::<DriverAllocationWait>().unwrap();
-            super::driver_exhaustion::park_allocation(conn, &id, wait)?;
-            ProbeDriverRouting::new(DriverDecision::allocation_wait(wait.split), wait.drivers.clone())
-        }
-        Err(err) if err.downcast_ref::<DriverAllocationRefused>().is_some() => {
-            tracing::warn!(
-                execution_id = %id,
-                work_item_id = %input.work_item_id,
-                error = %format!("{err:#}"),
-                "driver allocation refused at insert; recording the refusal so dispatch fails this execution visibly",
-            );
-            ProbeDriverRouting::new(
-                DriverDecision::allocation_failed(
-                    err.downcast_ref::<DriverAllocationRefused>()
-                        .and_then(|refused| refused.split_at_decision),
-                ),
-                Vec::new(),
-            )
-        }
-        Err(err) => return Err(err),
-    };
-    record_execution_driver_decision(
-        conn,
-        &id,
-        &input.work_item_id,
-        &routing.decision,
-        &now,
-        &routing.exhausted_drivers,
-    )?;
+    record_allocated_driver_at_insert(conn, &id, &input.work_item_id, input.kind, &now)?;
 
     query_execution(conn, &id)?.with_context(|| format!("missing execution after insert: {id}"))
 }

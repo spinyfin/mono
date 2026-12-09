@@ -467,8 +467,8 @@ fn insert_run_with_driver(
     driver: Option<&str>,
 ) {
     conn.execute(
-        "INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at, driver)
-         VALUES (?1, ?2, ?3, 'completed', 'https://example.test/repo', ?4, ?5)",
+        "INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at, driver, model)
+         VALUES (?1, ?2, ?3, 'completed', 'https://example.test/repo', ?4, ?5, 'opus')",
         params![execution_id, work_item_id, kind, created.to_string(), driver],
     )
     .unwrap();
@@ -1429,4 +1429,29 @@ fn usage_series_loads_pre_window_runs_of_in_window_finished_executions() {
         report.buckets[0].cells[0].measurement.runs_total, 0,
         "the pre-window run is attribution-only"
     );
+}
+
+#[test]
+fn allocated_only_cost_drivers_are_resolved_not_launch_tuples() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let conn = db.connect().unwrap();
+    insert_task(&conn, "allocated", &product, "chore", None);
+    for (id, model) in [("null_model", None), ("empty_model", Some(""))] {
+        insert_run_with_driver(&conn, id, id, "allocated", "chore_implementation", 1500, Some("kiro"));
+        conn.execute("UPDATE work_executions SET model=?2 WHERE id=?1", params![id, model])
+            .unwrap();
+    }
+    drop(conn);
+    let records = db.usage_records_for_window(1000, 2000).unwrap();
+    assert_eq!(records.runs.len(), 2);
+    for run in &records.runs {
+        assert_eq!(run.driver, RecordedDriver::Resolved("kiro".into()));
+    }
+    for execution in &records.duration_executions {
+        assert_eq!(execution.driver, RecordedDriver::Resolved("kiro".into()));
+    }
+    let costs = db.cost_records_for_window(1000, 2000).unwrap();
+    assert_eq!(costs.len(), 2);
+    assert!(costs.iter().all(|cost| cost.driver.as_deref() == Some("kiro")));
 }

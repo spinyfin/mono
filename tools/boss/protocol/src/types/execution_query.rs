@@ -66,6 +66,7 @@ pub struct ExecutionQuery {
     pub kind: Vec<String>,
     #[builder(default)]
     pub status: Vec<String>,
+    /// Allocated driver, including executions that failed before the first turn.
     #[builder(default)]
     pub driver: Vec<String>,
     #[builder(default)]
@@ -73,7 +74,7 @@ pub struct ExecutionQuery {
     /// Current owning-task setting, not a launch-time snapshot.
     #[builder(default)]
     pub reasoning: Vec<String>,
-    /// Recorded execution effort, never inferred from current policy.
+    /// Recorded execution effort, frozen at launch, never inferred from current policy.
     #[builder(default)]
     pub effort: Vec<String>,
     pub since_epoch_s: Option<i64>,

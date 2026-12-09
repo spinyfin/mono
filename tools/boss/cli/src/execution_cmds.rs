@@ -10,7 +10,7 @@ pub(crate) enum ExecutionCommand {
 
 #[derive(Debug, Args)]
 #[command(
-    after_help = "Filters combine with AND; repeated or comma-separated values combine with OR.\nUse '(unset)' for missing values. Model, driver and effort are recorded launch values; reasoning is the current task setting.\nExamples:\n  boss execution list --created-via progression_sweep --status queued,ready,waiting_dependency,claimed,running --group-by status,dispatch_wait_reason\n  boss execution list --since 3d --group-by reasoning,model --json"
+    after_help = "Filters combine with AND; repeated or comma-separated values combine with OR.\nUse '(unset)' for missing values. Driver is recorded when allocated, including runs that fail before the first turn. Model and effort are recorded at launch; reasoning is the current task setting.\nExamples:\n  boss execution list --created-via progression_sweep --status queued,ready,waiting_dependency,claimed,running --group-by status,dispatch_wait_reason\n  boss execution list --since 3d --group-by reasoning,model --json"
 )]
 pub(crate) struct ExecutionListArgs {
     #[arg(long, value_delimiter = ',')]

@@ -24,7 +24,15 @@ fn launch_config_is_frozen_per_execution_without_backfilling_unrecorded_rows() {
     let (_dir, db) = open_db();
     let execution = ready_execution(&db);
 
-    assert_eq!(execution.driver, None, "newly queued work has not launched yet");
+    assert_eq!(
+        execution.model, None,
+        "newly queued work has not launched yet; driver may already be allocated"
+    );
+    assert_eq!(
+        execution.driver.as_deref(),
+        Some("claude"),
+        "default split allocates the engine default driver at insert"
+    );
     let recorded = db
         .record_execution_launch_config(&execution.id, "codex", "gpt-5.5-codex", Some(EffortLevel::Large))
         .unwrap();
@@ -194,4 +202,75 @@ fn fail_execution_start_preserves_last_error_and_live_cancel_preserves_reason_on
     );
     let runs = db.list_runs(&live_exec.id).unwrap();
     assert_eq!(runs.last().unwrap().error_text.as_deref(), Some("parent PR merged"));
+}
+
+#[test]
+fn resume_allocation_preserves_recovery_timing_with_and_without_provider() {
+    use boss_engine_driver::{ProviderLimitKind, ProviderLimitSignal};
+    for (provider, exhausted) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (_dir, db) = open_db();
+        let execution = ready_execution(&db);
+        let observed = boss_engine_utils::epoch_time::now_epoch_secs();
+        let signal = ProviderLimitSignal {
+            kind: if exhausted {
+                ProviderLimitKind::QuotaExhausted
+            } else {
+                ProviderLimitKind::RateLimit
+            },
+            provider_message: "quota exhausted".into(),
+            reset_epoch_s: if exhausted { Some(observed + 3600) } else { None },
+            retry_after_secs: if exhausted { None } else { Some(8) },
+        };
+        // Both routes must preserve their own retry timing even when allocation waits.
+        db.record_driver_exhaustion("claude", &execution.id, &signal, observed)
+            .unwrap();
+        let successor = if provider {
+            db.requeue_provider_limit(&execution.id, "claude", &signal, observed, "quota exhausted")
+                .unwrap()
+                .successor()
+                .unwrap()
+        } else {
+            db.request_resume_execution(&execution.id, 1, observed + 60, "transient failure")
+                .unwrap()
+                .unwrap()
+        };
+        let source: Option<String> = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT dispatch_not_before_source FROM work_executions WHERE id=?1",
+                [&successor.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            source.as_deref(),
+            Some(if !provider {
+                "failure_backoff"
+            } else if exhausted {
+                "driver_quota"
+            } else {
+                "provider_rate_limit"
+            })
+        );
+        let expected_deadline = observed
+            + if !provider {
+                60
+            } else if exhausted {
+                3600
+            } else {
+                8
+            };
+        assert_eq!(
+            successor.dispatch_not_before.as_deref(),
+            Some(expected_deadline.to_string().as_str())
+        );
+        assert_eq!(successor.dispatch_wait_reason.is_some(), provider);
+        let decision = db.get_execution_driver_decision(&successor.id).unwrap().unwrap();
+        assert_eq!(decision.driver.is_none(), exhausted);
+        assert_eq!(successor.driver, decision.driver);
+        if !exhausted {
+            assert_eq!(successor.driver.as_deref(), Some("claude"));
+        }
+    }
 }

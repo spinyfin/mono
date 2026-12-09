@@ -42,6 +42,11 @@ fn zero_share_reallocates_queued_work_and_records_the_exclusion() {
             .as_deref(),
         Some("agy")
     );
+    assert_eq!(
+        db.get_execution(&execution.id).unwrap().driver.as_deref(),
+        Some("agy"),
+        "allocation copies the chosen driver onto the execution before spawn"
+    );
 
     split = DriverTrafficSplit::new(54, 16, 30, 0);
     db.set_driver_traffic_split(split).unwrap();
@@ -54,6 +59,11 @@ fn zero_share_reallocates_queued_work_and_records_the_exclusion() {
     ));
     let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
     assert_ne!(decision.driver.as_deref(), Some("agy"));
+    assert_eq!(
+        db.get_execution(&execution.id).unwrap().driver,
+        decision.driver,
+        "revalidation before launch updates the execution's allocated driver"
+    );
     let snapshot = decision_snapshot(&db, &execution.id);
     assert_eq!(
         snapshot["exclusions"],
@@ -423,4 +433,29 @@ fn work_resumed_attention_survives_a_later_pre_start_failure() {
         })
         .unwrap();
     assert_eq!(status, "open", "a failed bookkeeping run is not a resumed run");
+}
+
+#[test]
+fn driverless_revalidation_clears_only_unlaunched_identity() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, &product.id, "allocation withdrawal");
+    let execution = create_ready_chore_execution(&db, &chore.id);
+    let conn = db.connect().unwrap();
+    let failed = DriverDecision::allocation_failed(None);
+    record_execution_driver_decision(&conn, &execution.id, &chore.id, &failed, &now_string(), &[]).unwrap();
+    drop(conn);
+    assert!(db.get_execution(&execution.id).unwrap().driver.is_none());
+    db.record_execution_launch_config(&execution.id, "kiro", "opus", None)
+        .unwrap();
+    record_execution_driver_decision(
+        &db.connect().unwrap(),
+        &execution.id,
+        &chore.id,
+        &failed,
+        &now_string(),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(db.get_execution(&execution.id).unwrap().driver.as_deref(), Some("kiro"));
 }

@@ -829,6 +829,75 @@ fn allocate_among(
         })
 }
 
+/// Decide and persist the driver for a newly inserted execution, including
+/// the `work_executions.driver` stamp so a pre-start failure still lists
+/// under `--driver`. Allocation refusals stay on this row instead of
+/// rolling back the insert.
+pub(crate) fn record_allocated_driver_at_insert(
+    conn: &Connection,
+    execution_id: &str,
+    work_item_id: &str,
+    kind: ExecutionKind,
+    now: &str,
+) -> Result<()> {
+    record_allocated_driver(conn, execution_id, work_item_id, kind, now, true)
+}
+
+/// Record routing for a resume whose retry timing is owned by its recovery path.
+pub(crate) fn record_allocated_driver_for_resume(
+    conn: &Connection,
+    execution_id: &str,
+    work_item_id: &str,
+    kind: ExecutionKind,
+    now: &str,
+) -> Result<()> {
+    record_allocated_driver(conn, execution_id, work_item_id, kind, now, false)
+}
+
+fn record_allocated_driver(
+    conn: &Connection,
+    execution_id: &str,
+    work_item_id: &str,
+    kind: ExecutionKind,
+    now: &str,
+    park: bool,
+) -> Result<()> {
+    let routing = match decide_execution_driver_for_probe(conn, work_item_id, kind, Some(execution_id)) {
+        Ok(routing) => routing,
+        Err(err) if err.is::<DriverAllocationWait>() => {
+            let wait = err.downcast_ref::<DriverAllocationWait>().unwrap();
+            if park {
+                super::driver_exhaustion::park_allocation(conn, execution_id, wait)?;
+            }
+            ProbeDriverRouting::new(DriverDecision::allocation_wait(wait.split), wait.drivers.clone())
+        }
+        Err(err) if err.downcast_ref::<DriverAllocationRefused>().is_some() => {
+            tracing::warn!(
+                execution_id,
+                work_item_id,
+                error = %format!("{err:#}"),
+                "driver allocation refused at insert; recording the refusal so dispatch fails this execution visibly",
+            );
+            ProbeDriverRouting::new(
+                DriverDecision::allocation_failed(
+                    err.downcast_ref::<DriverAllocationRefused>()
+                        .and_then(|refused| refused.split_at_decision),
+                ),
+                Vec::new(),
+            )
+        }
+        Err(err) => return Err(err),
+    };
+    record_execution_driver_decision(
+        conn,
+        execution_id,
+        work_item_id,
+        &routing.decision,
+        now,
+        &routing.exhausted_drivers,
+    )
+}
+
 /// Persist `decision` in the transaction that inserts or claims the
 /// execution, and refresh it if launch composition finds changed inputs.
 /// This durable record also routes subsequent worker hook events.
@@ -880,6 +949,19 @@ pub(crate) fn record_execution_driver_decision(
             split_json,
             now,
         ],
+    )?;
+    stamp_allocated_driver(conn, execution_id, decision)?;
+    Ok(())
+}
+
+/// Keep unlaunched execution identity in sync with allocation, including withdrawal.
+/// A successful launch freezes identity by recording a non-empty model.
+pub(crate) fn stamp_allocated_driver(conn: &Connection, execution_id: &str, decision: &DriverDecision) -> Result<()> {
+    let driver = decision.driver.as_deref().filter(|driver| !driver.is_empty());
+    conn.execute(
+        "UPDATE work_executions SET driver = ?2
+         WHERE id = ?1 AND (model IS NULL OR model = '') AND driver IS NOT ?2",
+        params![execution_id, driver],
     )?;
     Ok(())
 }

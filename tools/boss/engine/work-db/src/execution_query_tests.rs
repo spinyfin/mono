@@ -253,3 +253,60 @@ fn product_filter_also_includes_product_project_and_automation_executions() {
         assert!(row.owning_task_id.is_none());
     }
 }
+
+#[test]
+fn a_pre_start_failure_lists_under_its_allocated_driver_with_status_and_last_error() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let task = create_active_chore(&db, &product, "kiro pre-start");
+    db.update_work_item(
+        &task,
+        WorkItemPatch {
+            driver: Some("kiro".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&task)
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(execution.driver.as_deref(), Some("kiro"));
+    assert!(execution.model.is_none());
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'failed', last_error = 'kiro admission refused (unsupported_version)'
+             WHERE id = ?1",
+            [&execution.id],
+        )
+        .unwrap();
+    let listed = db
+        .query_executions(
+            &ExecutionQuery::builder()
+                .driver(vec!["kiro".into()])
+                .status(vec!["failed".into()])
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(listed.rows.len(), 1);
+    assert_eq!(listed.rows[0].id, execution.id);
+    assert_eq!(listed.rows[0].status, "failed");
+    assert_eq!(listed.rows[0].driver.as_deref(), Some("kiro"));
+    assert_eq!(
+        listed.rows[0].last_error.as_deref(),
+        Some("kiro admission refused (unsupported_version)")
+    );
+    let unset = db
+        .query_executions(&ExecutionQuery::builder().driver(vec!["(unset)".into()]).build())
+        .unwrap();
+    assert!(
+        unset.rows.iter().all(|row| row.id != execution.id),
+        "an allocated pre-start failure must not group as (unset)"
+    );
+}

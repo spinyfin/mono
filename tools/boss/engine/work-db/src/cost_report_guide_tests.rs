@@ -207,14 +207,15 @@ fn a_completed_review_guide_run_is_in_the_window_and_task_cost_records_with_its_
         for_task[1], expected,
         "both fetches project the guide run identically aside from driver resolution"
     );
-    assert!(
-        guide.driver.is_none(),
-        "the window fetch leaves a NULL launch tuple as stored"
+    assert_eq!(
+        guide.driver.as_deref(),
+        Some("codex"),
+        "a review guide records its pool driver at allocation"
     );
     assert_eq!(
         for_task[1].driver.as_deref(),
         Some("codex"),
-        "the work-item fetch resolves a NULL review-guide launch tuple"
+        "the work-item fetch reports the same allocated review-guide driver"
     );
 }
 

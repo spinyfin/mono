@@ -11,11 +11,11 @@
 //! `spawn_requested`.
 //!
 //! Driver/model resolution survives the restart: allocation is persisted
-//! on `execution_driver_decisions` at insert time and
-//! [`crate::runner::compose_worker_spawn`] re-reads it. Launch-config
-//! columns (`work_executions.driver` / `model`) are frozen only *after*
-//! a successful spawn, so they are empty in this gap; re-resolution is
-//! deterministic under the same split.
+//! on `execution_driver_decisions` at insert time (and copied onto
+//! `work_executions.driver` then) and
+//! [`crate::runner::compose_worker_spawn`] re-reads it. The launch-config
+//! `model` column is frozen only *after* a successful spawn, so it is
+//! empty in this gap; re-resolution is deterministic under the same split.
 //!
 //! Pane presence is decided by oracles, never guessed. If a required
 //! oracle cannot be asked, the reconcile emits `startup_pane_respawn`

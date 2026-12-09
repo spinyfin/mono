@@ -56,6 +56,7 @@ pub(crate) fn refresh_execution_driver_decision_conn(
                 }
                 if let Some(refused) = err.downcast_ref::<DriverAllocationRefused>() {
                     let failed = DriverDecision::allocation_failed(refused.split_at_decision);
+                    stamp_allocated_driver(conn, execution_id, &failed)?;
                     if previous.as_ref() != Some(&failed) {
                         record_execution_driver_decision(
                             conn,
@@ -91,6 +92,7 @@ pub(crate) fn refresh_execution_driver_decision_conn(
         ],
     )?;
     if previous.as_ref() == Some(&decision) {
+        stamp_allocated_driver(conn, execution_id, &decision)?;
         return Ok(Some(decision));
     }
     record_execution_driver_decision(

@@ -252,7 +252,10 @@ mod tests {
                 },
             )
             .unwrap();
-            assert!(db.launched_driver_slug(id).unwrap().is_none());
+            assert!(
+                db.get_execution(id).unwrap().model.is_none(),
+                "prompt confirmation runs before the launch tuple freezes the model"
+            );
             let config = dir.path().join(if driver == "codex" { ".codex" } else { ".claude" });
             let home = dir.path().join("private-prompt-home");
             std::fs::create_dir_all(&config).unwrap();

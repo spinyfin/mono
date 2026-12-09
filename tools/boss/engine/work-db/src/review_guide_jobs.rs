@@ -1605,6 +1605,13 @@ fn insert_review_guide_execution(
             branch_naming_json
         ],
     )?;
+    record_allocated_driver_at_insert(
+        conn,
+        &id,
+        comparison_id,
+        boss_protocol::ExecutionKind::PrReviewGuide,
+        &now,
+    )?;
     query_execution(conn, &id)?.with_context(|| format!("missing review-guide execution after insert: {id}"))
 }
 

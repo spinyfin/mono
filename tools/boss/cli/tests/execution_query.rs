@@ -105,3 +105,55 @@ async fn execution_query_lists_and_groups_across_products() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execution_query_lists_a_pre_start_failure_under_its_allocated_driver() -> Result<()> {
+    let engine = TestEngine::spawn().await?;
+    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
+    let db = engine.db()?;
+    let product = create_product(&mut client, "Kiro listing").await?;
+    let chore = create_chore_with(
+        &mut client,
+        CreateChoreInput::builder()
+            .product_id(&product.id)
+            .name("Kiro spawn")
+            .autostart(false)
+            .driver("kiro")
+            .build(),
+    )
+    .await?;
+    let execution = db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(&chore.id)
+            .kind(ExecutionKind::ChoreImplementation)
+            .status(ExecutionStatus::Ready)
+            .build(),
+    )?;
+    assert_eq!(execution.driver.as_deref(), Some("kiro"));
+    db.connect()?.execute(
+        "UPDATE work_executions SET status = 'failed', last_error = 'kiro admission refused (unsupported_version)'
+         WHERE id = ?1",
+        [&execution.id],
+    )?;
+    let rows = run_boss(
+        engine.socket_str(),
+        &["execution", "list", "--driver", "kiro", "--status", "failed"],
+    )?;
+    let row = rows["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == execution.id)
+        .unwrap_or_else(|| panic!("expected the failed kiro execution in {rows}"));
+    assert_eq!(row["status"], "failed");
+    assert_eq!(row["driver"], "kiro");
+    assert_eq!(row["last_error"], "kiro admission refused (unsupported_version)");
+    let grouped = run_boss(engine.socket_str(), &["execution", "list", "--group-by", "driver"])?;
+    assert!(
+        grouped["groups"].as_array().unwrap().iter().any(|group| {
+            group["keys"]["driver"] == "kiro" && group["count"].as_u64().is_some_and(|count| count >= 1)
+        }),
+        "{grouped}"
+    );
+    Ok(())
+}
