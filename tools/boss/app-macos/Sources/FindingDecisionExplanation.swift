@@ -72,12 +72,12 @@ struct FindingDecisionContent: View {
 
 struct FindingRecommendationLabel: View {
     let choice: String
-    let recommendation: FindingDecisionExplanation?
+    let recommendedChoice: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(choice)
-            if recommendation?.choice == choice {
+            if recommendedChoice == choice {
                 Label("Recommended", systemImage: "star.fill")
                     .font(.caption.bold()).foregroundStyle(Color.accentColor)
             }
