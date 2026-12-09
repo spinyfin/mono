@@ -186,7 +186,7 @@ enum CoordinatorChatMarkdownSegments {
             var content = line
             var depth = 0
             while true {
-                let leading = leadingIndentWidth(content)
+                let leading = CoordinatorChatMarkdownFence.leadingIndentWidth(content)
                 let active = listIndents[depth]?.last ?? 0
                 let trimmed = content.drop(while: { $0 == " " || $0 == "\t" })
                 guard leading <= active + 3, trimmed.first == ">" else { break }
@@ -200,13 +200,14 @@ enum CoordinatorChatMarkdownSegments {
                 depth += 1
             }
             let isBlank = content.allSatisfy { $0 == " " || $0 == "\t" }
-            let leading = leadingIndentWidth(content)
+            let leading = CoordinatorChatMarkdownFence.leadingIndentWidth(content)
             let trimmed = content.drop(while: { $0 == " " || $0 == "\t" })
-            let marker = CoordinatorChatMarkdownFence.listMarkerWidth(trimmed, column: leading)
+            let isBreak = CoordinatorChatMarkdownFence.isThematicBreak(trimmed)
+            let marker = isBreak ? nil : CoordinatorChatMarkdownFence.listMarkerWidth(trimmed, column: leading)
             let isParagraph = !isBlank && marker == nil
                 && CoordinatorChatMarkdownFence.parseOpening(content) == nil
-                && !trimmed.hasPrefix("#") && !trimmed.hasPrefix(">")
-                && !isThematicBreak(trimmed)
+                && !CoordinatorChatMarkdownFence.isATXHeading(trimmed) && !trimmed.hasPrefix(">")
+                && !isBreak
             // A shallower-quote paragraph line continues a deeper open paragraph lazily.
             if isParagraph, paragraphDepths.contains(where: { $0 > depth }) { return }
             listIndents = listIndents.filter { $0.key <= depth }
@@ -468,12 +469,6 @@ enum CoordinatorChatMarkdownSegments {
         return CoordinatorChatMarkdownFence.isClosing(line[idx...], char: char, minLength: minLength)
     }
 
-    private static func isThematicBreak(_ trimmed: Substring) -> Bool {
-        let chars = trimmed.filter { $0 != " " && $0 != "\t" }
-        guard chars.count >= 3, let first = chars.first, "*-_".contains(first) else { return false }
-        return chars.allSatisfy { $0 == first }
-    }
-
     private static func leadingSpaceCount(_ line: Substring) -> Int {
         var count = 0
         for ch in line {
@@ -481,20 +476,6 @@ enum CoordinatorChatMarkdownSegments {
             count += 1
         }
         return count
-    }
-
-    private static func leadingIndentWidth(_ line: Substring) -> Int {
-        var width = 0
-        for ch in line {
-            if ch == " " {
-                width += 1
-            } else if ch == "\t" {
-                width += 4 - (width % 4)
-            } else {
-                break
-            }
-        }
-        return width
     }
 
     private static func isBlockQuoteLine(_ line: Substring) -> Bool {

@@ -276,11 +276,67 @@ enum CoordinatorChatMarkdownFence {
     }
 
     private static func skipSpacesAndTabs(_ rest: inout Substring) -> Int {
+        let width = leadingIndentWidth(rest)
+        rest = rest.drop(while: { $0 == " " || $0 == "\t" })
+        return width
+    }
+
+    /// Width of the leading spaces and tabs, expanding tabs to 4-column stops.
+    static func leadingIndentWidth(_ line: Substring) -> Int {
         var count = 0
-        while rest.first == " " || rest.first == "\t" {
-            count += rest.first == "\t" ? 4 - (count % 4) : 1
-            rest = rest.dropFirst()
+        for ch in line {
+            if ch == " " {
+                count += 1
+            } else if ch == "\t" {
+                count += 4 - (count % 4)
+            } else {
+                break
+            }
         }
         return count
+    }
+
+    /// CommonMark ATX heading: 0–3 spaces, 1–6 `#`, then end of line or whitespace.
+    static func isATXHeading(_ line: Substring) -> Bool {
+        var idx = line.startIndex
+        var spaces = 0
+        while idx < line.endIndex, line[idx] == " ", spaces < 4 {
+            spaces += 1
+            idx = line.index(after: idx)
+        }
+        guard spaces < 4 else { return false }
+        var hashes = 0
+        while idx < line.endIndex, line[idx] == "#", hashes < 7 {
+            hashes += 1
+            idx = line.index(after: idx)
+        }
+        guard (1...6).contains(hashes) else { return false }
+        if idx == line.endIndex { return true }
+        return line[idx] == " " || line[idx] == "\t"
+    }
+
+    /// CommonMark thematic break: 0–3 spaces, then three or more of `*`, `-`,
+    /// or `_` with only spaces or tabs between them.
+    static func isThematicBreak(_ line: Substring) -> Bool {
+        var idx = line.startIndex
+        var spaces = 0
+        while idx < line.endIndex, line[idx] == " ", spaces < 4 {
+            spaces += 1
+            idx = line.index(after: idx)
+        }
+        guard idx < line.endIndex else { return false }
+        let marker = line[idx]
+        guard marker == "*" || marker == "-" || marker == "_" else { return false }
+        var count = 0
+        while idx < line.endIndex {
+            let ch = line[idx]
+            if ch == marker {
+                count += 1
+            } else if ch != " " && ch != "\t" {
+                return false
+            }
+            idx = line.index(after: idx)
+        }
+        return count >= 3
     }
 }

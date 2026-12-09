@@ -532,6 +532,24 @@ final class CoordinatorChatCodeBlockCopyTests: XCTestCase {
         )
     }
 
+    func testSpacedThematicBreakDoesNotOpenListItemForIndentedFence() {
+        for rule in ["* * *", "- - -"] {
+            let markdown = "\(rule)\n\n    ```sh\n    echo hi\n    ```"
+            XCTAssertTrue(
+                CoordinatorChatMarkdownSegments.fencedSources(in: markdown).isEmpty,
+                "markdown: \(markdown)"
+            )
+        }
+    }
+
+    func testHashNumberLineIsParagraphContinuationNotHeading() {
+        let markdown = "- Run this:\n#123 tracks this\n\n    ```sh\n    echo hi\n    ```"
+        XCTAssertEqual(
+            CoordinatorChatMarkdownSegments.fencedSources(in: markdown).map(\.rawCode),
+            ["echo hi"]
+        )
+    }
+
     func testReferenceCollectorStopsBeforeFollowingProse() {
         let markdown = """
         See [guide][setup].

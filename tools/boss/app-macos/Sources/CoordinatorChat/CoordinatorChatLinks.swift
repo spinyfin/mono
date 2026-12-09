@@ -150,8 +150,8 @@ enum CoordinatorChatLinks {
                 if !indented { inList = CoordinatorChatMarkdownFence.startsListItem(trimmedCR) }
                 let isLinkDef = CoordinatorChatMarkdownFence.isLinkReferenceDefinition(trimmedCR)
                 previousLineWasParagraph = !inList
-                    && !isATXHeading(trimmedCR)
-                    && !isThematicBreak(trimmedCR)
+                    && !CoordinatorChatMarkdownFence.isATXHeading(trimmedCR)
+                    && !CoordinatorChatMarkdownFence.isThematicBreak(trimmedCR)
                     && !isLinkDef
 
                 if isLinkDef {
@@ -442,49 +442,5 @@ enum CoordinatorChatLinks {
     /// part of an indented code block.
     private static func hasCodeIndent(_ line: Substring) -> Bool {
         line.hasPrefix("\t") || line.hasPrefix("    ")
-    }
-
-    /// CommonMark ATX heading: 0–3 spaces, 1–6 `#`, then end of line or whitespace.
-    private static func isATXHeading(_ line: Substring) -> Bool {
-        var idx = line.startIndex
-        var spaces = 0
-        while idx < line.endIndex, line[idx] == " ", spaces < 4 {
-            spaces += 1
-            idx = line.index(after: idx)
-        }
-        guard spaces < 4 else { return false }
-        var hashes = 0
-        while idx < line.endIndex, line[idx] == "#", hashes < 7 {
-            hashes += 1
-            idx = line.index(after: idx)
-        }
-        guard (1...6).contains(hashes) else { return false }
-        if idx == line.endIndex { return true }
-        return line[idx] == " " || line[idx] == "\t"
-    }
-
-    /// CommonMark thematic break: 0–3 spaces, then three or more of `*`, `-`,
-    /// or `_` with only spaces or tabs between them.
-    private static func isThematicBreak(_ line: Substring) -> Bool {
-        var idx = line.startIndex
-        var spaces = 0
-        while idx < line.endIndex, line[idx] == " ", spaces < 4 {
-            spaces += 1
-            idx = line.index(after: idx)
-        }
-        guard idx < line.endIndex else { return false }
-        let marker = line[idx]
-        guard marker == "*" || marker == "-" || marker == "_" else { return false }
-        var count = 0
-        while idx < line.endIndex {
-            let ch = line[idx]
-            if ch == marker {
-                count += 1
-            } else if ch != " " && ch != "\t" {
-                return false
-            }
-            idx = line.index(after: idx)
-        }
-        return count >= 3
     }
 }
