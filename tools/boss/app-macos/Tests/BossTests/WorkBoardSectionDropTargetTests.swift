@@ -87,8 +87,26 @@ final class WorkBoardSectionDropTargetTests: XCTestCase {
     /// Merging renders expanded by default, so the drop target the reorder
     /// happens inside is group-qualified and resolves as a reorder rather
     /// than falling back to the column.
+    ///
+    /// `dropGroupKey` reads the persisted toggle for the production
+    /// `"done-merging"` id, so this test must isolate that key. Other tests
+    /// (and a live app on the same defaults suite) can leave it set, which
+    /// would make the section look collapsed even though its default is
+    /// expanded.
     func testMergingSectionIsGroupQualifiedByDefault() {
+        let key = WorkBoardSectionCollapse.storageKey(sectionID: "done-merging")
+        let previous = BossDefaults.store.object(forKey: key)
+        defer {
+            if let previous {
+                BossDefaults.store.set(previous, forKey: key)
+            } else {
+                BossDefaults.store.removeObject(forKey: key)
+            }
+        }
+        BossDefaults.store.removeObject(forKey: key)
         let merging = ChatViewModel.mergingSection(items: [makeTask()])
+        XCTAssertEqual(merging?.defaultExpanded, true)
+        XCTAssertEqual(merging?.groupKey, .merging)
         XCTAssertEqual(merging?.dropGroupKey, .merging)
     }
 
