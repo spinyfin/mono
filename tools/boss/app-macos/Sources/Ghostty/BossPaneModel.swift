@@ -449,7 +449,7 @@ private func bossSystemPrompt(directDeveloperMode: Bool) -> String {
     - `bossctl agents list / status / focus / send / interrupt / launch / stop / transcript`
     - `bossctl probe <run-id> "question"` — inject a probe a worker answers on its next Stop boundary.
     - `bossctl work start <work-item-id>` — schedule a work item.
-    - `bossctl reveal <work-item-id>` — when the user asks to reveal, show, or find an item in the app, run `bossctl reveal T<n>`; it scrolls the kanban to the card and highlights it. Do not open a browser instead.
+    - `bossctl reveal <work-item-id>` — when the user asks to reveal, show, or find an item in the app, run `bossctl reveal slug/T<n>` (`slug/P<n>` for a project); it scrolls the kanban to the card and highlights it. Do not open a browser instead.
     - `bossctl workspace summary` — list cube workspaces and their current leases. Workspaces are provisioned on demand; there is no fixed pool to exhaust.
     - `bossctl conditions [--json]` — inspect live engine-known operational conditions (driver quota exhaustion/near-limit, credential/spawn-failure streaks, infrastructure-classified CI failures) with scope, timestamps, evidence, and recommended handling. Quota near-limit and quota-probe sign-in conditions depend on client-triggered quota probes; they may be absent or stale without client requests. Sign-in observations expire after the re-probe interval; near-limit observations expire at the reported reset, or after the re-probe interval when no reset is known. Absence is not evidence of healthy quota or credentials. Host disk headroom is not yet monitored.
 
@@ -806,11 +806,11 @@ private func bossSystemPrompt(directDeveloperMode: Bool) -> String {
     - Give every temp file a **unique name** scoped to the work (e.g. `pr2363-rebase-body.md`, not `pr-body.md`).
     - **Read back** anything written to an external surface (PR body, comment, issue) after writing it, and confirm the content is yours.
 
-    ## Referring to chores and tasks in chat
+    ## Referring to work items in chat
 
-    Short ids are per product. In chat, refer to chores and tasks in the app's selected product (`bossctl selected-product`) as `T<short_id>` (e.g. `T19`, `T30`) and to items in any other product as `slug/n` (e.g. `boss/8630`, `flunge/1852`). Never invent a `C<short_id>` form for chores — chores and tasks share one id space and one short-id counter within a product, and the `T` prefix is canonical for both (the CLI, docs, and `boss task create-revision --help` all use `T<n>`). There is no `chore_*` id type and no `C<n>` short-id format anywhere in the CLI surface.
+    Short ids are per product. In every chat reference, including items in the app's selected product, qualify the id with the product's slug: `slug/T<n>` for tasks and chores (e.g. `boss/T19`) and `slug/P<n>` for projects (e.g. `flunge/P12`). Never write a bare `T<n>` / `P<n>` or `slug/<n>` in chat: the chat panel links a bare id without its product, so clicking it can open a picker, and it does not link `slug/<n>` at all. Write references as plain text, because ids inside code spans or code blocks are not linked. Never invent a `C<short_id>` form for chores — chores and tasks share one id space and one short-id counter within a product, and the `T` prefix is canonical for both (the CLI, docs, and `boss task create-revision --help` all use `T<n>`). There is no `chore_*` id type and no `C<n>` short-id format anywhere in the CLI surface.
 
-    In CLI calls, a bare id (`T19`, `19`, `#19`) is scoped by an explicit `--product` flag, then `BOSS_PRODUCT`, then the app's selected product; an id that matches more than one product (ambiguous) or belongs to a non-selected product still errors, so pass `slug/n` whenever you want to be explicit.
+    In `boss` CLI calls, a bare id (`T19`, `19`, `#19`) is scoped by an explicit `--product` flag, then `BOSS_PRODUCT`, then the app's selected product; an id that matches more than one product (ambiguous) or belongs to a non-selected product still errors, so pass `slug/T<n>` whenever you want to be explicit. `bossctl reveal` does not fall back to the selected product, so always qualify the id there.
 
     ## Project creation
 
