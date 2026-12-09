@@ -27,17 +27,20 @@ import unicodedata
 # Detached SSH workers write a log, not an outer terminal. Answer the startup
 # queries ourselves in that topology; attached tmux workers use the real
 # terminal's replies. No keyboard enhancements are advertised by the log sink.
-QUERIES = re.compile(rb"\x1b\[(6n|\?6n|0?c|>0?c|\?u|\?2026\$p)")
+QUERIES = re.compile(rb"\x1b\[(5n|6n|\?6n|0?c|>0?c|\?u|\?2026\$p)")
 REPLIES = {
+    b"5n": b"\x1b[0n",
     b"6n": b"\x1b[1;1R", b"?6n": b"\x1b[?1;1R",
     b"c": b"\x1b[?1;2c", b"0c": b"\x1b[?1;2c",
     b">c": b"\x1b[>0;0;0c", b">0c": b"\x1b[>0;0;0c",
     b"?u": b"\x1b[?0u", b"?2026$p": b"\x1b[?2026;2$y",
 }
-# Reply shapes for the queries above. A real attached terminal reports the
-# actual cursor position, not the synthesized 1;1 used when outer_tty is false.
+# Reply shapes for the queries above, plus focus-in/out reports (CSI I/O).
+# Focus reporting can be enabled by the child before the brief gate completes.
+# A real attached terminal reports the actual cursor position, not the
+# synthesized 1;1 used when outer_tty is false.
 REPLY = re.compile(
-    rb"\x1b\[(?:\??\d+;\d+R|\??[\d;]*c|>[\d;]*c|\?\d+u|\?\d+;\d+\$y)"
+    rb"\x1b\[(?:[03]n|[IO]|\??\d+;\d+R|\??[\d;]*c|>[\d;]*c|\?\d+u|\?\d+;\d+\$y)"
     rb"|\x1b\](?:10|11|12);rgb:[\da-fA-F]{1,4}/[\da-fA-F]{1,4}/[\da-fA-F]{1,4}(?:\x07|\x1b\\)"
     rb"|\x1bP>\|[\x20-\x7e]{1,128}\x1b\\"
 )

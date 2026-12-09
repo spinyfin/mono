@@ -191,7 +191,16 @@ def main():
         json.dumps({"argv": args, "env_keys": sorted(os.environ.keys())})
     )
 
+    # Workspace trust must be established by argv before startup, never by
+    # typing an answer into a trust dialog.
+    assert "--trust-workspace" in args, "workspace was not pre-trusted"
     tty.setraw(0)
+    if MODE == "newer_version":
+        os.write(1, b"\x1b[2J\x1b[6n\x1b[5n\x1b[?1004h\x1b]11;?\x07")
+        replies = b""
+        while not replies.endswith(b"\x1b[0n"):
+            replies += os.read(0, 4096)
+        assert replies == b"\x1b[1;1R\x1b[0n", replies
     os.write(1, b"\x1b[?2004h")
 
     if MODE == "tui_signed_out":

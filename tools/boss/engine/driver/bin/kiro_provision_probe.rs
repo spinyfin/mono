@@ -5,11 +5,13 @@
 //! Reads `BOSS_KIRO_HOMES_DIR`, `BOSS_KIRO_AUTH_DIR`, and `BOSS_KIRO_BIN` from
 //! the environment so every artifact lives under the probe's isolated output
 //! directory and never touches production Boss state.
+//! `--launch-script <path>` also stages a harmless first-turn brief and writes
+//! the production spawn plan for execution in the supplied workspace.
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use boss_engine_driver::{AgentDriver, KiroDriver, PermissionInput, WorkerKind};
+use boss_engine_driver::{AgentDriver, KiroDriver, PermissionInput, SpawnRequest, WorkerKind, render_env_directive};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -19,6 +21,7 @@ async fn main() -> Result<()> {
     let mut workspace = None;
     let mut events_socket = None;
     let mut boss_event = None;
+    let mut launch_script = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -27,6 +30,9 @@ async fn main() -> Result<()> {
             "--workspace" => workspace = args.next().map(PathBuf::from),
             "--events-socket" => events_socket = args.next().map(PathBuf::from),
             "--boss-event" => boss_event = args.next().map(PathBuf::from),
+            "--launch-script" => {
+                launch_script = Some(PathBuf::from(args.next().context("--launch-script requires a path")?));
+            }
             other => bail!("unknown argument: {other}"),
         }
     }
@@ -42,8 +48,13 @@ async fn main() -> Result<()> {
     );
 
     let driver = KiroDriver::default();
+    let prompt = if launch_script.is_some() {
+        "Reply exactly KIRO_STARTUP_OK. Do not use tools."
+    } else {
+        "concurrent qualification"
+    };
     driver
-        .provision_workspace(&workspace, "concurrent qualification", &run_id)
+        .provision_workspace(&workspace, prompt, &run_id)
         .await
         .context("KiroDriver::provision_workspace failed")?;
 
@@ -79,6 +90,24 @@ async fn main() -> Result<()> {
         .context("KiroDriver::write_permission_config failed")?;
 
     let container = homes_dir.join(&run_id);
+    if let Some(path) = launch_script {
+        let rules = driver.agent_rules_destination(&workspace, &run_id);
+        std::fs::write(rules, "# Kiro startup qualification\nDo not use tools.\n")?;
+        driver.attest_worker_rules(&run_id)?;
+        let plan = driver.spawn_invocation(
+            SpawnRequest::builder()
+                .model("amazon-ergo")
+                .non_opus_auto_mode(false)
+                .run_id(&run_id)
+                .build(),
+        );
+        let mut script = String::new();
+        for directive in &plan.env {
+            script.push_str(&render_env_directive(directive));
+        }
+        script.push_str(&plan.command);
+        boss_engine_driver::initial_prompt::write_private(&path, script.as_bytes())?;
+    }
     let info = serde_json::json!({
         "run_id": run_id,
         "container": container,
