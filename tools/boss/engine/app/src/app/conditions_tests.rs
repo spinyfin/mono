@@ -158,6 +158,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
     assert_ne!(first[0].evidence, later[0].evidence);
     let availability = boss_work_db::DriverAvailability::builder()
         .configured(DriverTrafficSplit::default())
+        .auth_failures(vec![])
         .build();
     use super::super::driver_availability::AvailabilityFingerprint;
     assert_eq!(
@@ -485,6 +486,7 @@ fn availability_fingerprint_tracks_quota_health_countdown_buckets() {
                 .reset_reported(true)
                 .build(),
         ])
+        .auth_failures(vec![])
         .build();
 
     // Both timestamps render "in about 5 minutes" in due_phrase.
@@ -508,6 +510,7 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
     let t0 = 1_796_590_000;
     let availability = boss_work_db::DriverAvailability::builder()
         .configured(DriverTrafficSplit::default())
+        .auth_failures(vec![])
         .build();
 
     let snapshot = DriverQuotaSnapshot {
