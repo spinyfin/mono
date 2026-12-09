@@ -81,7 +81,7 @@ impl ServerState {
             let Some(record) = records.get_mut(probe_id).filter(|record| record.run_id == run_id) else {
                 return ExpireStep::Done;
             };
-            if !awaits_receipt(record.state) || record.resumed == Some(ProbeResumeEvidence::Confirmed) {
+            if !awaits_receipt(record) || record.resumed == Some(ProbeResumeEvidence::Confirmed) {
                 return ExpireStep::Done;
             }
             if !operation_ended {
@@ -151,6 +151,8 @@ fn resume_probe_queue(
     })
 }
 
-fn awaits_receipt(state: ProbeDeliveryState) -> bool {
-    state.is_in_progress() || state == ProbeDeliveryState::Unconfirmed
+/// Expiring a probe that was already settled would overwrite its explanation
+/// and surface it a second time.
+fn awaits_receipt(record: &super::probes::ProbeRecord) -> bool {
+    record.state.is_in_progress() || (record.state == ProbeDeliveryState::Unconfirmed && !record.settled_unconfirmed)
 }

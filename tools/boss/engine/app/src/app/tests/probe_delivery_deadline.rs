@@ -553,6 +553,19 @@ async fn requested_interrupting_probe_displaces_buffered_notice_on_agy() {
         notice_record.displaced_by_probe.as_deref(),
         Some(urgent_probe_id.as_str())
     );
+
+    // The displacement is the notice's final outcome: its deadline passing
+    // must not restate it or surface it again.
+    let attentions = server.work_db.list_attention_items(&run).unwrap().len();
+    tokio::time::advance(super::super::probe_deadline::PROBE_MAX_DELIVERY_LIFETIME + Duration::from_secs(1)).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!server.expire_probe_delivery(&run, &notice_id).await);
+    let expired_record = server.probe_record(&notice_id).unwrap();
+    assert_eq!(expired_record.state, ProbeDeliveryState::Unconfirmed);
+    assert_eq!(expired_record.detail, notice_record.detail);
+    assert_eq!(server.work_db.list_attention_items(&run).unwrap().len(), attentions);
 }
 
 #[tokio::test(start_paused = true)]
