@@ -707,12 +707,24 @@ async fn terse_worker_output_records_applied_and_persists_prompt_placement() {
     );
 }
 
-fn extract_launch_flag_value(script: &str, flag: &str) -> Option<String> {
-    let args = shlex::split(script).expect("launch script must be POSIX-quotable");
+/// Decode the exact payload carried on `command` for `channel`
+/// (`--append-system-prompt`, `--rules`, or Codex's `-c developer_instructions=...`),
+/// returning `None` when that channel does not appear in the launch args.
+fn extract_launch_flag_value(command: &str, channel: &str) -> Option<String> {
+    let args = shlex::split(command).expect("launch command must be POSIX-quotable");
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        if arg == flag {
-            return iter.next().cloned();
+        if channel.starts_with("--") {
+            if arg == channel {
+                return iter.next().cloned();
+            }
+        } else if arg == "-c"
+            && let Some(val) = iter.next()
+            && let Some(raw_toml) = val.strip_prefix(&format!("{channel}="))
+        {
+            let decoded: String = serde_json::from_str(raw_toml)
+                .unwrap_or_else(|err| panic!("failed to decode TOML basic string {raw_toml:?}: {err}"));
+            return Some(decoded);
         }
     }
     None
@@ -888,6 +900,24 @@ async fn assert_driver_instruction_channel_persistence(driver: &str, expected_ch
 async fn instruction_channel_persistence_claude() {
     assert_driver_instruction_channel_persistence("claude", Some("--append-system-prompt"), true).await;
     assert_driver_instruction_channel_persistence("claude", Some("--append-system-prompt"), false).await;
+}
+
+#[tokio::test]
+async fn instruction_channel_persistence_codex() {
+    assert_driver_instruction_channel_persistence("codex", Some("developer_instructions"), true).await;
+    assert_driver_instruction_channel_persistence("codex", Some("developer_instructions"), false).await;
+}
+
+#[tokio::test]
+async fn instruction_channel_persistence_grok() {
+    assert_driver_instruction_channel_persistence("grok", Some("--rules"), true).await;
+    assert_driver_instruction_channel_persistence("grok", Some("--rules"), false).await;
+}
+
+#[tokio::test]
+async fn instruction_channel_persistence_agy() {
+    assert_driver_instruction_channel_persistence("agy", None, true).await;
+    assert_driver_instruction_channel_persistence("agy", None, false).await;
 }
 
 /// A GitHub that serves one fixed `BOSS.md` at one fixed sha.

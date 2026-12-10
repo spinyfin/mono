@@ -506,7 +506,7 @@ fn worker_launch_options_in(
 
 /// Build the per-launch experiment directives recorded with launch evidence,
 /// owning the single `v{N}` version formatting and channel attribution.
-fn launch_experiment_directives(
+pub fn launch_experiment_directives(
     driver: &dyn crate::driver::AgentDriver,
     applications: &crate::work::TreatmentApplications,
 ) -> Vec<boss_protocol::LaunchExperimentDirective> {
@@ -640,10 +640,6 @@ fn record_tool_guard_application(
 #[cfg(test)]
 #[path = "pane_spawn/launch_options_tests.rs"]
 mod launch_options_tests;
-
-#[cfg(test)]
-#[path = "pane_spawn_launch_options_tests.rs"]
-mod instruction_channel_tests;
 
 /// `ExecutionRunner` that writes per-lease configuration, starts a detached
 /// tmux worker, and registers its pid for hook-event correlation. The macOS
