@@ -74,3 +74,131 @@ pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
         run_predicate: None,
     },
 };
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::store;
+    use crate::*;
+
+    #[test]
+    fn prompt_placed_terse_worker_output_is_retired_beside_its_instruction_channel_successor() {
+        assert!(is_retired_experiment(TERSE_WORKER_OUTPUT_EXPERIMENT));
+        assert!(
+            !EXPERIMENTS
+                .iter()
+                .any(|spec| spec.key == TERSE_WORKER_OUTPUT_EXPERIMENT)
+        );
+        assert!(!is_retired_experiment(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT));
+        let retired = retired_experiment(TERSE_WORKER_OUTPUT_EXPERIMENT).expect("retired");
+        assert_eq!(retired.successor, Some(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT));
+        assert_eq!(retired.outcome, RetiredExperimentOutcome::Restarted);
+        for retired in RETIRED_EXPERIMENTS {
+            if let Some(successor) = retired.successor {
+                assert!(
+                    EXPERIMENTS.iter().any(|spec| spec.key == successor),
+                    "successor {successor} of {} must be a registered experiment",
+                    retired.key
+                );
+            }
+        }
+        assert_ne!(
+            TERSE_WORKER_OUTPUT_EXPERIMENT,
+            TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT
+        );
+        // Turning the old flag on is inert: it names no registered experiment.
+        assert_eq!(
+            experiment_state(&EXPERIMENTS, TERSE_WORKER_OUTPUT_EXPERIMENT, &|_| true),
+            ExperimentState::Off
+        );
+        // A subsequent launch no longer delivers the retired directive.
+        let (_tmp, store) = store();
+        let mut recorded: ExperimentArmSet = [(TERSE_WORKER_OUTPUT_EXPERIMENT, ExperimentArm::Treatment)]
+            .into_iter()
+            .collect();
+        store.stop_experiments_not_running(&mut recorded);
+        assert_eq!(
+            recorded.get(TERSE_WORKER_OUTPUT_EXPERIMENT),
+            Some(ExperimentArm::Stopped)
+        );
+        assert!(!store.is_experiment_treated(TERSE_WORKER_OUTPUT_EXPERIMENT, 0));
+    }
+
+    #[test]
+    fn terse_worker_output_instructions_shares_the_worker_prompt_lane_behind_blocking_waits() {
+        let position = |key: &str| EXPERIMENTS.iter().position(|spec| spec.key == key).unwrap();
+        assert!(position(BLOCKING_WAITS_EXPERIMENT) < position(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT));
+        let spec = EXPERIMENTS
+            .iter()
+            .find(|spec| spec.key == TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT)
+            .expect("terse_worker_output_instructions is registered");
+        assert_eq!(spec.lane, Some(ExperimentLane::WorkerPrompt));
+        assert!(spec.requires.is_empty());
+        assert!(spec.splits);
+        assert_eq!(
+            ab_split_flag_name(spec.key),
+            TERSE_WORKER_OUTPUT_INSTRUCTIONS_AB_SPLIT_FLAG
+        );
+
+        let (_tmp, store) = store();
+        assert_eq!(
+            store.experiment_state(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
+            ExperimentState::Off
+        );
+
+        // blocking_waits is registered before terse_worker_output_instructions, so it holds terse.
+        store.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
+        store.set(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, true).unwrap();
+        assert_eq!(
+            store.experiment_state(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
+            ExperimentState::Held {
+                holder: BLOCKING_WAITS_EXPERIMENT,
+            }
+        );
+        store.set(BLOCKING_WAITS_EXPERIMENT, false).unwrap();
+
+        // With blocking_waits off, terse_worker_output_instructions runs its 50/50 split.
+        assert_eq!(
+            store.experiment_state(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
+            ExperimentState::Split
+        );
+        assert_eq!(
+            store
+                .resolve_experiment_arms(|_| 10)
+                .get(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
+            Some(ExperimentArm::Treatment)
+        );
+        assert_eq!(
+            store
+                .resolve_experiment_arms(|_| 90)
+                .get(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
+            Some(ExperimentArm::Control)
+        );
+
+        // Turning the split off treats every family.
+        store
+            .set(TERSE_WORKER_OUTPUT_INSTRUCTIONS_AB_SPLIT_FLAG, false)
+            .unwrap();
+        assert_eq!(
+            store.experiment_state(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
+            ExperimentState::All
+        );
+        assert!(
+            store
+                .resolve_experiment_arms(|_| 90)
+                .is_treated(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT)
+        );
+
+        // Turning the master switch or experiment flag off stops it.
+        store.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
+        assert_eq!(
+            store.experiment_state(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
+            ExperimentState::Off
+        );
+        store.set(TOKEN_EXPERIMENTS_FLAG, true).unwrap();
+        store.set(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, false).unwrap();
+        assert_eq!(
+            store.experiment_state(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
+            ExperimentState::Off
+        );
+    }
+}

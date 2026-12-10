@@ -23,3 +23,33 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     default_enabled: false,
     capability_id: None,
 };
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::make_store;
+    use tempfile::TempDir;
+
+    #[test]
+    fn codex_sandbox_enforced_defaults_off_and_can_be_enabled() {
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp);
+        store.load().unwrap();
+        assert!(
+            !store.is_enabled("codex_sandbox_enforced"),
+            "codex_sandbox_enforced must default disabled (danger-full-access by default)"
+        );
+        let snap = store.snapshot_all(None);
+        let sandbox = snap
+            .iter()
+            .find(|s| s.name == "codex_sandbox_enforced")
+            .expect("codex_sandbox_enforced must be in registry");
+        assert!(!sandbox.default_enabled);
+        assert_eq!(sandbox.category, "codex");
+
+        store.set("codex_sandbox_enforced", true).unwrap();
+        assert!(store.is_enabled("codex_sandbox_enforced"));
+        let store2 = make_store(&tmp);
+        store2.load().unwrap();
+        assert!(store2.is_enabled("codex_sandbox_enforced"));
+    }
+}

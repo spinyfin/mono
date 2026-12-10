@@ -42,3 +42,78 @@ pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
         capability_id: None,
     },
 )];
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::make_store;
+    use crate::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn conflict_deferral_is_off_by_default_for_every_pr() {
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp);
+        store.load().unwrap();
+        assert!(!store.is_enabled(CONFLICT_RESOLUTION_DEFERRAL_FLAG));
+        // The split defaults on so that enabling deferral starts the experiment.
+        assert!(store.is_enabled(CONFLICT_RESOLUTION_DEFERRAL_AB_SPLIT_FLAG));
+        for pr_number in [None, Some(1), Some(2), Some(3559), Some(3560)] {
+            let arm = store.conflict_deferral_arm(pr_number);
+            assert_eq!(arm, ConflictDeferralArm::Off, "pr {pr_number:?}");
+            assert!(!arm.defers());
+            assert_eq!(arm.ledger_label(), None);
+        }
+    }
+
+    #[test]
+    fn conflict_deferral_splits_by_pr_number_parity() {
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp);
+        store.load().unwrap();
+        store.set(CONFLICT_RESOLUTION_DEFERRAL_FLAG, true).unwrap();
+
+        for odd in [1, 3559, 100_001] {
+            let arm = store.conflict_deferral_arm(Some(odd));
+            assert_eq!(arm, ConflictDeferralArm::Deferred, "pr {odd}");
+            assert!(arm.defers());
+            assert_eq!(arm.ledger_label(), Some("deferred"));
+        }
+        for even in [0, 2, 3560] {
+            let arm = store.conflict_deferral_arm(Some(even));
+            assert_eq!(arm, ConflictDeferralArm::Control, "pr {even}");
+            assert!(!arm.defers());
+            assert_eq!(arm.ledger_label(), Some("control"));
+        }
+        // A PR the experiment cannot classify keeps the established behaviour.
+        assert_eq!(store.conflict_deferral_arm(None), ConflictDeferralArm::Control);
+    }
+
+    #[test]
+    fn conflict_deferral_without_the_split_defers_every_pr() {
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp);
+        store.load().unwrap();
+        store.set(CONFLICT_RESOLUTION_DEFERRAL_FLAG, true).unwrap();
+        store.set(CONFLICT_RESOLUTION_DEFERRAL_AB_SPLIT_FLAG, false).unwrap();
+        for pr_number in [None, Some(2), Some(3559), Some(3560)] {
+            assert_eq!(
+                store.conflict_deferral_arm(pr_number),
+                ConflictDeferralArm::Deferred,
+                "pr {pr_number:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn conflict_deferral_split_alone_changes_nothing() {
+        // The split only chooses among PRs once deferral itself is on.
+        assert_eq!(
+            ConflictDeferralArm::assign(false, true, Some(3559)),
+            ConflictDeferralArm::Off
+        );
+        assert_eq!(
+            ConflictDeferralArm::assign(false, false, Some(3559)),
+            ConflictDeferralArm::Off
+        );
+    }
+}

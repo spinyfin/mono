@@ -16,3 +16,33 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     default_enabled: false,
     capability_id: None,
 };
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::make_store;
+    use tempfile::TempDir;
+
+    #[test]
+    fn attentions_questions_backstop_defaults_off_and_can_be_enabled() {
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp);
+        store.load().unwrap();
+        assert!(
+            !store.is_enabled("attentions_questions_backstop"),
+            "attentions_questions_backstop must default disabled"
+        );
+        let snap = store.snapshot_all(None);
+        let qs = snap
+            .iter()
+            .find(|s| s.name == "attentions_questions_backstop")
+            .expect("attentions_questions_backstop must be in registry");
+        assert!(!qs.default_enabled);
+        assert_eq!(qs.category, "attentions");
+
+        store.set("attentions_questions_backstop", true).unwrap();
+        assert!(store.is_enabled("attentions_questions_backstop"));
+        let store2 = make_store(&tmp);
+        store2.load().unwrap();
+        assert!(store2.is_enabled("attentions_questions_backstop"));
+    }
+}

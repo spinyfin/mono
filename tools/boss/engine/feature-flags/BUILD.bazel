@@ -1,5 +1,5 @@
 load("@mono_crates//:defs.bzl", "all_crate_deps")
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
 
@@ -96,6 +96,48 @@ rust_test(
     srcs = ["build.rs"],
     crate_root = "build.rs",
     edition = "2024",
+)
+
+# Compile and run the same unit tests against the Cargo fallback's generated
+# modules, including the cfg(test) modules inside each flag file.
+rust_binary(
+    name = "fallback_generator",
+    testonly = True,
+    srcs = ["build.rs"],
+    crate_root = "build.rs",
+    edition = "2024",
+)
+
+genrule(
+    name = "fallback_generated_flags",
+    testonly = True,
+    srcs = ["build.rs"] + glob(["src/flags/*.rs"]),
+    outs = ["fallback/generated_flags.rs"],
+    cmd = "CARGO_MANIFEST_DIR=$$PWD/$$(dirname $(location build.rs)) OUT_DIR=$$PWD/$(@D) $(location :fallback_generator)",
+    tools = [":fallback_generator"],
+)
+
+rust_test(
+    name = "fallback_feature_flags_test",
+    size = "small",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/flags/*.rs"],
+    ),
+    compile_data = [":fallback_generated_flags"],
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    rustc_env = {
+        "BOSS_FEATURE_FLAGS_GENERATED_RS": "$(execpath :fallback_generated_flags)",
+    },
+    deps = all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
 )
 
 rust_test(
