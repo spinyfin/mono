@@ -407,6 +407,16 @@ final class CoordinatorChatFollowTests: XCTestCase {
         for delta: Int32 in [100_000, -100_000] {
             let phases = probe.nonIdleScrollPhases
             try CoordinatorChatPerformanceFixture.scroll(scroll, delta: delta)
+            if delta > 0 {
+                // A single oversized wheel event can be clamped before the
+                // clip view reaches the top; keep scrolling until it does.
+                let topDeadline = Date().addingTimeInterval(2)
+                while scroll.documentVisibleRect.minY >= 20, Date() < topDeadline {
+                    try CoordinatorChatPerformanceFixture.scroll(scroll, delta: 2_000)
+                    host.layoutSubtreeIfNeeded()
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+                }
+            }
             let deadline = Date().addingTimeInterval(2)
             repeat { settle(host) }
             while (probe.nonIdleScrollPhases == phases || probe.scrollPhase != .idle) && Date() < deadline
@@ -414,7 +424,7 @@ final class CoordinatorChatFollowTests: XCTestCase {
             XCTAssertEqual(probe.scrollPhase, .idle)
             // Complete the deferred target update and lazy row measurement.
             for _ in 0..<3 { settle(host) }
-            if delta > 0 { XCTAssertLessThan(scroll.documentVisibleRect.minY, 20) }
+            if delta > 0 { assertAtTop(scroll) }
         }
         assertAtBottom(scroll)
         fixture.model.draft = String(repeating: "A longer draft grows the composer.\n", count: 12)
@@ -638,6 +648,26 @@ final class CoordinatorChatFollowTests: XCTestCase {
             scroll.scrollerStyle = .legacy
         }
         for child in view.subviews { setLegacyScrollers(in: child) }
+    }
+
+    private func assertAtTop(_ scroll: NSScrollView, file: StaticString = #filePath, line: UInt = #line) {
+        // A large wheel event can still be settling when the phase reports idle.
+        // Wait for a stable top offset instead of sampling one layout pass.
+        let deadline = Date().addingTimeInterval(2)
+        var stableTurns = 0
+        var previousMinY: CGFloat?
+        while stableTurns < 3, Date() < deadline {
+            scroll.window?.contentView?.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            let minY = scroll.documentVisibleRect.minY
+            if minY < 20, previousMinY == minY {
+                stableTurns += 1
+            } else {
+                stableTurns = 0
+            }
+            previousMinY = minY
+        }
+        XCTAssertLessThan(scroll.documentVisibleRect.minY, 20, file: file, line: line)
     }
 
     private func assertAtBottom(_ scroll: NSScrollView, file: StaticString = #filePath, line: UInt = #line) {
