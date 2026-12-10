@@ -665,15 +665,15 @@ async fn settle_with_options(
                 if !approved_to_continue {
                     return Ok(Some(Settled::ReviewProgress));
                 }
-            } else if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX) {
-                if !db.record_merge_intent_review_fix_continued(
+            } else if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX)
+                && !db.record_merge_intent_review_fix_continued(
                     &intent.id,
                     &head,
                     "No authored changes were introduced after the approved head.",
                     revision_generation,
-                )? {
-                    return Ok(Some(Settled::ReviewProgress));
-                }
+                )?
+            {
+                return Ok(Some(Settled::ReviewProgress));
             }
             // Assessment awaits external work. Recheck authorization and pending
             // revisions immediately before handing the checked head to merging.
