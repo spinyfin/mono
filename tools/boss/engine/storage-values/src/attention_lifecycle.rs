@@ -477,6 +477,13 @@ pub const ATTENTION_LIFECYCLES: &[AttentionLifecycle] = &[
          un-pause the suppressed auto-nudge without the coordinator having answered.",
     ),
     entry(
+        EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND,
+        ClearedBy::HumanDecision,
+        "Records that an auto-applied escalation to the human-reserved `max` level was already honoured; \
+         no later run undoes that level change, and the notice exists so a human sees it. It pauses \
+         nothing, so leaving it open until a human dismisses it blocks no work.",
+    ),
+    entry(
         WORKER_BLOCKED_ATTENTION_KIND,
         ClearedBy::ProducerReconciles,
         "Same coordinator-ack contract as `worker_escalation`: the marker pauses this run's auto-nudge \
