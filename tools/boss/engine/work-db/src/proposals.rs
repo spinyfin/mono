@@ -92,10 +92,12 @@ pub struct SubmitWorkerProposalOutcome {
     pub preserved_attentions: Vec<(Attention, AttentionGroup)>,
     /// Present only for a fresh `effort_escalation` proposal that was
     /// synchronously auto-applied (`auto_apply_effort_escalation` enabled).
-    /// Threaded out so `app::proposals::handle_submit_proposal` can record an
-    /// `engine-audit.log` event, publish `WorkItemUpdated` and any prominent
-    /// `max`-escalation notice, and release the current run after delivering
-    /// the proposal ack.
+    /// The `engine-audit.log` record is already staged inside work-db when the
+    /// escalation applies, so callers must not write a second one. Threaded
+    /// out so `app::proposals::handle_submit_proposal` can publish
+    /// `WorkItemUpdated` and any prominent `max`-escalation notice, and
+    /// trigger the release of the current run after delivering the proposal
+    /// ack.
     pub effort_escalation_applied: Option<AppliedEffortEscalation>,
 }
 

@@ -19,7 +19,7 @@ pub struct EffortEscalationRelease {
 /// with no extra membership/attempt linkage. Reviewers, conflict
 /// resolution, CI remediation, and other side-table kinds recover
 /// through their own retry paths.
-fn mints_generic_effort_escalation_successor(kind: &ExecutionKind) -> bool {
+pub(crate) fn mints_generic_effort_escalation_successor(kind: &ExecutionKind) -> bool {
     matches!(
         kind,
         ExecutionKind::TaskImplementation
@@ -128,42 +128,36 @@ impl WorkDb {
             && !super::parking::is_parked(&tx, &task.id)?
             && super::deps::gating_prereqs_for(&tx, &task.id)?.is_empty()
         {
-            let new_id = next_id("exec");
-            let branch_naming_json = serde_json::to_string(&existing.branch_naming).unwrap_or_default();
             let prefer_is_soft = preferred_workspace_id.is_some() || existing.prefer_is_soft;
             let allow_dirty = preferred_workspace_id.is_some() || existing.allow_dirty;
+            // Canonical insert: also records the driver allocation decision.
+            let inserted = insert_execution(
+                &tx,
+                CreateExecutionInput::builder()
+                    .work_item_id(existing.work_item_id.clone())
+                    .kind(existing.kind)
+                    .status(ExecutionStatus::Ready)
+                    .repo_remote_url(existing.repo_remote_url.clone())
+                    .maybe_cube_repo_id(existing.cube_repo_id.clone())
+                    .priority(existing.priority)
+                    .maybe_preferred_workspace_id(preferred_workspace_id.clone())
+                    .prefer_is_soft(prefer_is_soft)
+                    .allow_dirty(allow_dirty)
+                    .build(),
+            )?;
             tx.execute(
-                "INSERT INTO work_executions (
-                    id, work_item_id, kind, status, repo_remote_url, cube_repo_id, cube_lease_id,
-                    cube_workspace_id, workspace_path, priority, preferred_workspace_id,
-                    created_at, started_at, finished_at, prefer_is_soft, allow_dirty,
-                    transient_failure_count, branch_naming, worker_branch_prefix,
-                    owner_task_id
-                 ) VALUES (?1, ?2, ?3, 'ready', ?4, ?5, NULL, NULL, NULL, ?6, ?7, ?8, NULL, NULL, ?9, ?10, ?11, ?12, ?13,
-                    (SELECT owner_task_id FROM work_executions WHERE id = ?14))",
-                params![
-                    new_id,
-                    existing.work_item_id,
-                    existing.kind.as_str(),
-                    existing.repo_remote_url,
-                    existing.cube_repo_id,
-                    existing.priority,
-                    preferred_workspace_id,
-                    now.as_str(),
-                    prefer_is_soft as i64,
-                    allow_dirty as i64,
-                    existing.transient_failure_count,
-                    branch_naming_json,
-                    existing.worker_branch_prefix,
-                    execution_id,
-                ],
+                "UPDATE work_executions
+                 SET transient_failure_count = ?2,
+                     owner_task_id = (SELECT owner_task_id FROM work_executions WHERE id = ?3)
+                 WHERE id = ?1",
+                params![inserted.id, existing.transient_failure_count, execution_id],
             )?;
             pending.push(boss_event_bus::Event::ExecutionStatusChanged {
-                execution_id: new_id.clone(),
+                execution_id: inserted.id.clone(),
                 task_id: task.id.clone(),
                 status: ExecutionStatus::Ready.as_str().to_owned(),
             });
-            query_execution(&tx, &new_id)?
+            query_execution(&tx, &inserted.id)?
         } else {
             None
         };

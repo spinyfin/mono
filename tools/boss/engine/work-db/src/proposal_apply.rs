@@ -799,6 +799,21 @@ fn apply_effort_escalation(
     }
 
     let execution = query_execution(tx, execution_id).require("execution", execution_id)?;
+    // Only implementation-style kinds read `tasks.effort_level` on their next
+    // dispatch. Reviewers, guides, conflict-resolution and CI-remediation runs
+    // are retried at their own persisted level, so rewriting the parent task's
+    // effort (and cancelling the run) would have no effect for them. Route
+    // those to the coordinator-visible attention path instead.
+    if !crate::effort_escalation_release::mints_generic_effort_escalation_successor(&execution.kind) {
+        return Ok(ApplyDecision::Applied(file_effort_escalation_attention(
+            tx,
+            execution_id,
+            &payload,
+            proposal_id,
+            payload_json,
+            background_coordinator_enabled,
+        )?));
+    }
     let Some(task) = query_task(tx, &execution.work_item_id)? else {
         // Product/project design, automation triage, and similar non-task
         // work items have no `tasks.effort_level` to update. File the same
