@@ -220,7 +220,7 @@ pub(crate) fn classify_deterministic(comparison: &RangeDiff, context: &ReviewFix
                 continue;
             }
             (Some(b), None) => {
-                push_unique(&mut disqualifier_reasons, "removed a file from the pull request");
+                push_unique(&mut disqualifier_reasons, "reverted the approved changes in a file");
                 note_file(
                     path,
                     if b.status == "removed" {
@@ -238,8 +238,13 @@ pub(crate) fn classify_deterministic(comparison: &RangeDiff, context: &ReviewFix
                     || a.status == "renamed"
                     || a.status == "removed" =>
             {
-                push_unique(&mut disqualifier_reasons, "renamed or changed file status");
-                note_file(path, format!("File status changed (`{}` -> `{}`)", b.status, a.status));
+                if a.status == "removed" {
+                    push_unique(&mut disqualifier_reasons, "deleted a file");
+                    note_file(path, "Deleted a file from the approved change".into());
+                } else {
+                    push_unique(&mut disqualifier_reasons, "renamed or changed file status");
+                    note_file(path, format!("File status changed (`{}` -> `{}`)", b.status, a.status));
+                }
             }
             _ => {}
         }
@@ -886,6 +891,7 @@ mod tests {
                 .any(|i| i.file == "b.txt" && i.description.contains("outside the approved change"))
         );
         assert!(!review.summary.contains("added a new file"));
+        assert!(review.summary.contains("reverted"));
     }
 
     #[test]
