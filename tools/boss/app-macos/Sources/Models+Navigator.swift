@@ -173,7 +173,17 @@ struct NavigatorBriefDraft: Equatable {
 struct WorkNavigatorState {
     var mode: WorkViewMode = .kanban
     var kanbanCardOnExit: String?
-    var selectedRootID: String?
+    var selectedRootID: String? {
+        didSet {
+            if selectedRootID != oldValue { pendingReadyMerge = nil }
+        }
+    }
+    struct PendingReadyMerge {
+        let taskID: String
+        let scope: String
+        var readyIDs: [String]
+    }
+    var pendingReadyMerge: PendingReadyMerge?
     var retainedTask: WorkTask?
     var selectedAtSection: NavigatorSection?
     var tab: NavigatorDetailSlot = .activity

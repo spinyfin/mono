@@ -85,12 +85,14 @@ extension ChatViewModel {
         if mergeFeedbackNotice?.taskID == task.id { clearMergeFeedback() }
         mergingWhenReadyIDs.insert(task.id)
         mergeRevisionConfirmationOrigins[task.id] = origin
+        if origin == .board { beginNavigatorReadyMerge(for: task.id) }
         beginMergeRequestFeedback(for: task.id)
         // A send dropped while disconnected never gets a reply; release the
         // in-flight state now so the control isn't stuck.
         if let requestID = engine.sendMergeWhenReady(workItemID: task.id) {
             mergeRequestIDsByTaskID[task.id] = requestID
         } else {
+            cancelNavigatorReadyMerge(for: task.id)
             MergeRequestDiagnostics.record("send_failed", body: ["work_item_id": task.id])
             mergingWhenReadyIDs.remove(task.id)
             mergeRequestStartedAt.removeValue(forKey: task.id)
@@ -157,6 +159,7 @@ extension ChatViewModel {
         if let requestID = engine.sendMergeWhenReady(workItemID: confirmation.workItemID, confirmedRevisions: confirmation.revisions) {
             mergeRequestIDsByTaskID[workItemID] = requestID
         } else {
+            cancelNavigatorReadyMerge(for: workItemID)
             MergeRequestDiagnostics.record("send_failed", body: ["work_item_id": workItemID])
             mergingWhenReadyIDs.remove(workItemID)
             mergeRequestStartedAt.removeValue(forKey: workItemID)
@@ -175,6 +178,7 @@ extension ChatViewModel {
               confirmation.workItemID == workItemID,
               confirmation.id == confirmationID else { return }
         pendingMergeRevisionConfirmation = nil
+        cancelNavigatorReadyMerge(for: workItemID)
         mergingWhenReadyIDs.remove(confirmation.workItemID)
         mergeErrorNoticesByTaskID.removeValue(forKey: workItemID)
         mergeRevisionConfirmationOrigins.removeValue(forKey: confirmation.workItemID)

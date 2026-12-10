@@ -3,6 +3,95 @@ import XCTest
 
 @MainActor
 final class NavigatorSelectionTests: XCTestCase {
+    private func readyMergeModel(selected: String = "middle") -> ChatViewModel {
+        let model = NavigatorTestFixture.model([
+            NavigatorTestFixture.task("first", section: "ready", order: "a"),
+            NavigatorTestFixture.task("middle", section: "ready", order: "b"),
+            NavigatorTestFixture.task("last", section: "ready", order: "c"),
+        ])
+        model.engine.simulateConnectedForTesting = true
+        model.setWorkViewMode(.navigator)
+        model.selectWorkCard(selected)
+        model.mergeWhenReady(for: model.navigatorSelectedTask!)
+        return model
+    }
+
+    private func finishReadyMerge(_ model: ChatViewModel, id: String = "middle") {
+        let tasks = model.navigatorTasks.map {
+            $0.id == id ? NavigatorTestFixture.task(id, section: "landed") : $0
+        }
+        NavigatorTestFixture.snapshot(model, tasks)
+    }
+
+    func testReadyMergeAdvancesMiddleOnlyAfterEngineTransition() {
+        let model = readyMergeModel()
+        let reveal = model.navigator.revealGeneration
+        XCTAssertEqual(model.navigator.selectedRootID, "middle")
+        model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: "middle",
+            requestID: model.mergeRequestIDsByTaskID["middle"], prURL: "u", action: "merge_requested"))
+        XCTAssertEqual(model.navigator.selectedRootID, "middle")
+        finishReadyMerge(model)
+        XCTAssertEqual(model.navigator.selectedRootID, "last")
+        XCTAssertEqual(model.selectedWorkCardID, "last")
+        XCTAssertNotEqual(model.navigator.revealGeneration, reveal)
+        XCTAssertFalse(model.navigatorCollapsed.contains(.ready))
+    }
+
+    func testReadyMergeLastSelectsRowAbove() {
+        let model = readyMergeModel(selected: "last")
+        finishReadyMerge(model, id: "last")
+        XCTAssertEqual(model.navigator.selectedRootID, "middle")
+    }
+
+    func testReadyMergeEmptyKeepsMergedSelection() {
+        let model = readyMergeModel()
+        NavigatorTestFixture.snapshot(model, [NavigatorTestFixture.task("middle", section: "landed")])
+        XCTAssertEqual(model.navigator.selectedRootID, "middle")
+        XCTAssertEqual(model.navigatorSelectedTask?.navigator?.root?.displaySection, .landed)
+        XCTAssertNil(model.navigator.pendingReadyMerge)
+    }
+
+    func testReadyMergeDoesNotAdvanceAfterHumanSelectsAwayAndBack() {
+        let model = readyMergeModel()
+        model.selectWorkCard("first")
+        model.selectWorkCard("middle")
+        finishReadyMerge(model)
+        XCTAssertEqual(model.navigator.selectedRootID, "middle")
+    }
+
+    func testReadyMergeFailureKeepsSelectionAndError() throws {
+        let model = readyMergeModel()
+        let request = try XCTUnwrap(model.mergeRequestIDsByTaskID["middle"])
+        model.applyEventForTest(.workError(message: "Merge refused", requestId: request))
+        XCTAssertEqual(model.navigator.selectedRootID, "middle")
+        XCTAssertEqual(model.mergeErrorNoticesByTaskID["middle"], "Merge refused")
+        finishReadyMerge(model)
+        XCTAssertEqual(model.navigator.selectedRootID, "middle")
+    }
+
+    func testReadyMergeDisconnectedSendDoesNotArmAdvance() {
+        let model = readyMergeModel()
+        model.failOutstandingMergeRequests(message: "Disconnected")
+        model.engine.simulateConnectedForTesting = false
+        model.mergeWhenReady(for: model.navigatorSelectedTask!)
+        XCTAssertNotNil(model.mergeErrorNoticesByTaskID["middle"])
+        finishReadyMerge(model)
+        XCTAssertEqual(model.navigator.selectedRootID, "middle")
+    }
+
+    func testReadyMergeUsesOrderingAtTransitionAndIgnoresOtherDepartures() {
+        let model = readyMergeModel()
+        NavigatorTestFixture.snapshot(model, [
+            NavigatorTestFixture.task("last", section: "ready", order: "a"),
+            NavigatorTestFixture.task("middle", section: "ready", order: "b"),
+            NavigatorTestFixture.task("first", section: "ready", order: "c"),
+        ])
+        finishReadyMerge(model, id: "last")
+        XCTAssertEqual(model.navigator.selectedRootID, "middle")
+        finishReadyMerge(model)
+        XCTAssertEqual(model.navigator.selectedRootID, "first")
+    }
+
     func testReadyIsTheFirstNavigatorSectionAndCountsLikeTheOthers() {
         XCTAssertEqual(
             NavigatorSection.allCases.map(\.title),
