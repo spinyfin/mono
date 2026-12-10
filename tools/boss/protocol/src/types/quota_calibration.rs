@@ -232,6 +232,17 @@ pub struct QuotaFitQuality {
     pub downweighted_blocks: u32,
     /// Movement in those blocks the model left unexplained, in points.
     pub downweighted_points: f64,
+    /// Blocks with no engine tokens that were down-weighted for the same
+    /// reason: a burst of outside usage while the engine was idle. They pull
+    /// the background rate down if left at full weight, so they are counted
+    /// apart from the active blocks above.
+    #[serde(default)]
+    #[builder(default)]
+    pub downweighted_idle_blocks: u32,
+    /// Movement in those blocks the model left unexplained, in points.
+    #[serde(default)]
+    #[builder(default)]
+    pub downweighted_idle_points: f64,
     /// Rounding noise from the provider's reporting step, as a share of the
     /// variation in block movement. The block length is chosen to keep this
     /// small.

@@ -191,6 +191,15 @@ fn fit_lines(fit: &QuotaFitQuality, tz: &DisplayTz) -> Vec<String> {
         .token_points_standard_error
         .map(|error| format!(" ± {}", significant(error)))
         .unwrap_or_default();
+    let idle_aside = if fit.downweighted_idle_blocks > 0 {
+        format!(
+            ", and {} more blocks with no engine tokens, {} points",
+            fit.downweighted_idle_blocks,
+            significant(fit.downweighted_idle_points),
+        )
+    } else {
+        String::new()
+    };
     vec![
         format!(
             "  Sample: {} blocks with engine tokens ({} blocks and {} fitted terms in all), each block {} long, from \
@@ -210,7 +219,7 @@ fn fit_lines(fit: &QuotaFitQuality, tz: &DisplayTz) -> Vec<String> {
             significant(fit.max_abs_residual_points),
         ),
         format!(
-            "  Set aside as likely usage outside Boss: {} of {} blocks, {} points unexplained.",
+            "  Set aside as likely usage outside Boss: {} of {} blocks, {} points unexplained{idle_aside}.",
             fit.downweighted_blocks,
             fit.active_blocks,
             significant(fit.downweighted_points),
@@ -431,6 +440,8 @@ mod tests {
             .max_abs_residual_points(1.9)
             .downweighted_blocks(3)
             .downweighted_points(4.5)
+            .downweighted_idle_blocks(2)
+            .downweighted_idle_points(1.5)
             .quantization_share(0.04)
             .token_points(70.1)
             .token_points_standard_error(3.2)
@@ -573,6 +584,10 @@ mod tests {
         );
         assert!(
             text.contains("Set aside as likely usage outside Boss: 3 of 40 blocks, 4.50 points unexplained"),
+            "{text}"
+        );
+        assert!(
+            text.contains("and 2 more blocks with no engine tokens, 1.50 points"),
             "{text}"
         );
         assert!(text.contains("70.1 ± 3.20 attributed to engine tokens"), "{text}");

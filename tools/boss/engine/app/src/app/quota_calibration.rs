@@ -195,32 +195,50 @@ async fn kiro_pool(server_state: &ServerState, work_db: &WorkDb, now: i64) -> an
     let days = settings.get_int(KIRO_BILLING_PERIOD_DAYS_SETTING).unwrap_or(30).max(1);
     let since = now.saturating_sub(days.saturating_mul(SECONDS_PER_DAY));
     let reader = work_db.reader()?;
-    let totals = boss_work_db::db_diagnostics::spawn_blocking(move || -> anyhow::Result<_> {
+    let (totals, unmeasured_runs) = boss_work_db::db_diagnostics::spawn_blocking(move || -> anyhow::Result<_> {
         let mut records = reader.cost_records_for_window(since, now)?;
-        records.retain(|record| record.provider_credits.is_some());
         reader.resolve_cost_record_drivers(&mut records);
+        // Kiro runs that recorded no credits at all (failed capture, an older
+        // run, one not yet reported) are counted before they are dropped, so
+        // the share can say it is missing their usage.
+        let unmeasured = records
+            .iter()
+            .filter(|record| record.driver.as_deref() == Some(DRIVER_SLUG_KIRO) && record.provider_credits.is_none())
+            .count();
+        records.retain(|record| record.provider_credits.is_some());
         let report = boss_engine_runtime::cost_report::build_window_cost_report(since, now, &records, false, now);
-        Ok(report
+        let totals = report
             .overall
             .provider_credits
             .into_iter()
-            .find(|totals| totals.unit == PROVIDER_CREDIT_UNIT_KIRO))
+            .find(|totals| totals.unit == PROVIDER_CREDIT_UNIT_KIRO);
+        Ok((totals, unmeasured))
     })
     .await
     .map_err(|err| anyhow::anyhow!("kiro credit load task failed: {err}"))??;
-    Ok(kiro_pool_from(allowance, plan, days, since..now, totals.as_ref()))
+    Ok(kiro_pool_from(
+        allowance,
+        plan,
+        days,
+        since..now,
+        totals.as_ref(),
+        unmeasured_runs,
+    ))
 }
 
 /// Credits over allowance, with no fitted weight and no conversion to tokens.
 /// A set `kiro.credit_allowance` wins over the plan total Kiro reported.
 /// Only the main portion counts toward the share: it is the portion Kiro's
-/// own session total reports.
+/// own session total reports. `unmeasured_runs` counts Kiro runs in the
+/// window that recorded no credits; any of them makes the total and share a
+/// lower bound.
 fn kiro_pool_from(
     allowance_setting: i64,
     plan: Option<KiroPlanReport>,
     billing_period_days: i64,
     window: std::ops::Range<i64>,
     totals: Option<&ProviderCreditTotals>,
+    unmeasured_runs: usize,
 ) -> KiroCreditPool {
     let allowance = if allowance_setting > 0 {
         Some((allowance_setting as f64, KiroAllowanceSource::Setting))
@@ -239,7 +257,7 @@ fn kiro_pool_from(
         .until_epoch_s(window.end)
         .runs_with_credits(totals.map_or(0, |totals| totals.runs_with_credits))
         .maybe_main_credits(main)
-        .main_credits_partial(totals.is_some_and(ProviderCreditTotals::main_partial))
+        .main_credits_partial(unmeasured_runs > 0 || totals.is_some_and(ProviderCreditTotals::main_partial))
         .maybe_auxiliary_credits(totals.and_then(|totals| totals.auxiliary))
         .maybe_delegated_credits(totals.and_then(|totals| totals.delegated))
         .maybe_percent_of_allowance(percent)
@@ -446,7 +464,7 @@ mod tests {
 
     #[test]
     fn kiro_share_is_main_credits_over_the_allowance() {
-        let pool = kiro_pool_from(2_000, None, 30, 100..200, Some(&totals(3, Some(150.0), 3)));
+        let pool = kiro_pool_from(2_000, None, 30, 100..200, Some(&totals(3, Some(150.0), 3)), 0);
 
         assert_eq!(pool.allowance_credits, Some(2_000.0));
         assert_eq!(pool.allowance_source, Some(KiroAllowanceSource::Setting));
@@ -462,14 +480,14 @@ mod tests {
 
     #[test]
     fn kiro_share_is_withheld_until_the_allowance_is_known_and_credits_exist() {
-        let unknown = kiro_pool_from(0, None, 30, 100..200, Some(&totals(3, Some(150.0), 2)));
+        let unknown = kiro_pool_from(0, None, 30, 100..200, Some(&totals(3, Some(150.0), 2)), 0);
         assert_eq!(unknown.allowance_credits, None);
         assert_eq!(unknown.allowance_source, None);
         assert_eq!(unknown.percent_of_allowance, None);
         assert_eq!(unknown.main_credits, Some(150.0), "credits are still reported");
         assert!(unknown.main_credits_partial, "one run recorded no main portion");
 
-        let no_runs = kiro_pool_from(2_000, None, 30, 100..200, None);
+        let no_runs = kiro_pool_from(2_000, None, 30, 100..200, None, 0);
         assert_eq!(no_runs.allowance_credits, Some(2_000.0));
         assert_eq!(no_runs.runs_with_credits, 0);
         assert_eq!(
@@ -477,7 +495,7 @@ mod tests {
             "no recorded credits is unknown, not 0%"
         );
 
-        let no_main = kiro_pool_from(2_000, None, 30, 100..200, Some(&totals(1, None, 0)));
+        let no_main = kiro_pool_from(2_000, None, 30, 100..200, Some(&totals(1, None, 0)), 0);
         assert_eq!(no_main.percent_of_allowance, None);
     }
 
@@ -493,7 +511,14 @@ mod tests {
 
     #[test]
     fn kiro_allowance_is_the_plan_total_kiro_reported_unless_the_setting_overrides_it() {
-        let reported = kiro_pool_from(0, Some(plan(9_326.0)), 30, 100..200, Some(&totals(3, Some(93.26), 3)));
+        let reported = kiro_pool_from(
+            0,
+            Some(plan(9_326.0)),
+            30,
+            100..200,
+            Some(&totals(3, Some(93.26), 3)),
+            0,
+        );
         assert_eq!(reported.allowance_credits, Some(9_326.0));
         assert_eq!(reported.allowance_source, Some(KiroAllowanceSource::ProviderReport));
         assert_eq!(reported.percent_of_allowance, Some(1.0));
@@ -505,6 +530,7 @@ mod tests {
             30,
             100..200,
             Some(&totals(3, Some(150.0), 3)),
+            0,
         );
         assert_eq!(overridden.allowance_credits, Some(2_000.0));
         assert_eq!(overridden.allowance_source, Some(KiroAllowanceSource::Setting));
@@ -595,5 +621,76 @@ mod tests {
         let zero = serde_json::to_string(&plan(0.0)).unwrap();
         state.work_db.set_metadata(KIRO_PLAN_KEY, &zero).unwrap();
         assert_eq!(load_kiro_plan(&state.work_db), None, "a zero allowance divides nothing");
+    }
+
+    /// Two Kiro runs in the window, one with recorded credits and one with
+    /// none: the share is a lower bound and says so.
+    #[tokio::test]
+    async fn a_kiro_run_without_credits_makes_the_share_a_lower_bound() {
+        use boss_engine_storage_values::provider_credits::{
+            ProviderCreditAmount, ProviderCreditPortion, ProviderCreditRecord, ProviderCreditSource, ProviderCreditUnit,
+        };
+        let (state, _dir) = test_server_state();
+        let db = &state.work_db;
+        let product = db
+            .create_product(
+                boss_protocol::CreateProductInput::builder()
+                    .name("kiro-credits")
+                    .build(),
+            )
+            .unwrap();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs() + 60;
+
+        let mut executions = Vec::new();
+        for name in ["measured", "unmeasured"] {
+            let task = db
+                .create_chore(
+                    boss_protocol::CreateChoreInput::builder()
+                        .product_id(product.id.clone())
+                        .name(name)
+                        .repo_remote_url("https://github.com/org/repo.git")
+                        .build(),
+                )
+                .unwrap();
+            let execution = db
+                .request_execution(
+                    boss_protocol::RequestExecutionInput::builder()
+                        .work_item_id(task.id.clone())
+                        .build(),
+                )
+                .unwrap();
+            db.record_execution_launch_config(&execution.id, DRIVER_SLUG_KIRO, "auto", None)
+                .unwrap();
+            db.start_execution_run(&execution.id, "worker-1", "mono", "lease-1", "ws-1", "/tmp/ws-1")
+                .unwrap();
+            executions.push(execution.id);
+        }
+        db.record_provider_credits(
+            &executions[0],
+            &ProviderCreditRecord {
+                unit: ProviderCreditUnit::KiroCredit,
+                session_id: "session-1".into(),
+                turn_id: None,
+                cli_version: None,
+                amounts: vec![ProviderCreditAmount {
+                    portion: ProviderCreditPortion::Main,
+                    amount: 100.0,
+                    source: ProviderCreditSource::SessionUsage,
+                }],
+            },
+        )
+        .unwrap();
+
+        let kiro = read_report(&state, &state.work_db, false, now)
+            .await
+            .unwrap()
+            .kiro
+            .expect("the Kiro pool is always reported");
+        assert_eq!(kiro.main_credits, Some(100.0));
+        assert_eq!(kiro.runs_with_credits, 1);
+        assert!(
+            kiro.main_credits_partial,
+            "a run with no credits is missing from the total"
+        );
     }
 }

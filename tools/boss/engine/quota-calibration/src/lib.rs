@@ -494,6 +494,8 @@ fn calibrate_series(driver: &str, intervals: &[&DriverQuotaHistoryInterval]) -> 
                 .max_abs_residual_points(summary.max_abs_residual)
                 .downweighted_blocks(summary.downweighted_blocks)
                 .downweighted_points(summary.downweighted_points)
+                .downweighted_idle_blocks(summary.downweighted_idle_blocks)
+                .downweighted_idle_points(summary.downweighted_idle_points)
                 .quantization_share(quantization_share)
                 .token_points(summary.token_points)
                 .maybe_token_points_standard_error(summary.token_points_standard_error)
@@ -690,6 +692,10 @@ struct Summary {
     max_abs_residual: f64,
     downweighted_blocks: u32,
     downweighted_points: f64,
+    /// Down-weighted blocks with no engine tokens, and their unexplained
+    /// points.
+    downweighted_idle_blocks: u32,
+    downweighted_idle_points: f64,
     /// Tokens per fitted class, in millions.
     class_units: Vec<f64>,
     token_points: f64,
@@ -708,6 +714,8 @@ impl Summary {
         let mut max_abs_residual = 0.0_f64;
         let mut downweighted_blocks = 0;
         let mut downweighted_points = 0.0;
+        let mut downweighted_idle_blocks = 0;
+        let mut downweighted_idle_points = 0.0;
         let mut active_hours = 0.0;
         let mut class_units = vec![0.0; fitted_classes.len()];
         let active = || {
@@ -718,6 +726,12 @@ impl Summary {
                 .filter(|((block, _), _)| block.active())
                 .map(|((block, residual), weight)| (block, *residual, *weight))
         };
+        for ((block, residual), weight) in blocks.iter().zip(&output.residuals).zip(&output.weights) {
+            if !block.active() && *weight < 1.0 {
+                downweighted_idle_blocks += 1;
+                downweighted_idle_points += residual;
+            }
+        }
         for (block, residual, weight) in active() {
             active_blocks += 1;
             movement += block.moved;
@@ -774,6 +788,8 @@ impl Summary {
             .max_abs_residual(max_abs_residual)
             .downweighted_blocks(downweighted_blocks)
             .downweighted_points(downweighted_points)
+            .downweighted_idle_blocks(downweighted_idle_blocks)
+            .downweighted_idle_points(downweighted_idle_points)
             .class_units(class_units)
             .token_points(token_points)
             .maybe_token_points_standard_error(token_points_standard_error)

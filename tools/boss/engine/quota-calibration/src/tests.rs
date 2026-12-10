@@ -482,6 +482,28 @@ fn bursts_of_outside_usage_are_downweighted_and_reported() {
 }
 
 #[test]
+fn bursts_of_outside_usage_while_the_engine_is_idle_are_reported() {
+    let mut ticks = with_weekly_resets(workload(5, 20 * TICKS_PER_DAY, 1.0));
+    let mut burst_points = 0.0;
+    for (index, tick) in ticks.iter_mut().enumerate() {
+        if index % 53 == 7 && !tick.active() && !tick.reset {
+            tick.outside = 2.0;
+            burst_points += 2.0;
+        }
+    }
+    assert!(burst_points >= 10.0, "{burst_points}");
+    let series = Series::builder().driver("grok").step(0.1).build();
+    let series = only_series(&series.history(&ticks));
+
+    let fit = series.fit.as_ref().expect("fit ran");
+    assert!(fit.downweighted_idle_blocks > 0, "{fit:#?}");
+    assert!(
+        (fit.downweighted_idle_points - burst_points).abs() < 0.3 * burst_points,
+        "{fit:#?}, bursts {burst_points}"
+    );
+}
+
+#[test]
 fn outside_usage_in_most_blocks_is_refused() {
     let mut ticks = workload(6, 10 * TICKS_PER_DAY, 1.0);
     let mut sequence = Sequence(60);
