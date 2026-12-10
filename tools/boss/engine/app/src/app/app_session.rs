@@ -164,7 +164,7 @@ impl ServerState {
                     sink.log_stuck(&session_id, "priority queue full", None);
                 }
                 sink.close();
-                sink.trigger_shutdown();
+                sink.trigger_shutdown(super::session_end::SessionEndReason::AppSessionWedged);
                 return Err(SendToAppError::SessionWedged);
             }
             (request_id, sink)

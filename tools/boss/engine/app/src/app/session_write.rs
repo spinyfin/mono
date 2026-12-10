@@ -105,7 +105,7 @@ impl SessionSink {
                 tracing::error!(session_id, ?err, "failed to write event to frontend socket");
             }
             self.close();
-            self.trigger_shutdown();
+            self.trigger_shutdown(super::session_end::SessionEndReason::from_write_error(err));
         }
         self.queue.lock().expect("session queue lock poisoned").in_flight = None;
         result

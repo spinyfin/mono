@@ -8,16 +8,70 @@ import os
 /// session, or a transient socket error) doesn't hammer the engine with
 /// a fresh connect attempt every second forever. `EngineClient` now
 /// escalates its reconnect delay across consecutive failed attempts
-/// (`reconnectDelays`) instead of a flat 1-second retry, and only
-/// resets the delay once `RegisterAppSession` actually completes.
+/// (`reconnectDelays`, with upward-only jitter) instead of a flat
+/// 1-second retry, and only resets the delay once a registered session
+/// has stayed up for `stableSessionInterval`.
 ///
-/// This spins up a real Unix-domain socket server (no Rust engine
-/// needed) that accepts each connection and immediately closes it
-/// without ever sending `app_session_registered`, so every reconnect
-/// attempt counts as a fresh failure and the gaps between accepts
-/// should escalate.
+/// The end-to-end tests spin up a real Unix-domain socket server (no
+/// Rust engine needed) that accepts each connection and immediately
+/// closes it — with or without first sending `app_session_registered` —
+/// so every reconnect attempt counts as a fresh failure and the gaps
+/// between accepts should escalate.
 final class EngineClientReconnectBackoffTests: XCTestCase {
     func testReconnectDelayEscalatesAcrossConsecutiveFailures() throws {
+        try assertReconnectGapsEscalate(greeting: nil, neededAccepts: 4)
+    }
+
+    /// A session that completes `RegisterAppSession` and is then dropped
+    /// straight away (an undecodable frame, an evicted session) must keep
+    /// backing off. The backoff used to reset the moment
+    /// `app_session_registered` arrived, so this loop reconnected every
+    /// 0.5 s forever, re-running the app's start-up reads each time.
+    func testReconnectDelayEscalatesWhenSessionsRegisterThenDropImmediately() throws {
+        // Three accepts (two gaps, ~1.5 s) are enough: the old reset made
+        // both gaps ~0.5 s, which fails the escalation check.
+        try assertReconnectGapsEscalate(
+            greeting: Data("{\"payload\":{\"type\":\"app_session_registered\"}}\n".utf8),
+            neededAccepts: 3
+        )
+    }
+
+    func testJitteredDelayStaysWithinBoundsAndNeverOverlapsTheNextStep() {
+        let steps = EngineClient.reconnectDelays
+        let jitter = EngineClient.reconnectJitterFraction
+        for (attempt, base) in steps.enumerated() {
+            XCTAssertEqual(EngineClient.reconnectDelay(attempt: attempt, unitRandom: 0), base, accuracy: 1e-9)
+            XCTAssertEqual(EngineClient.reconnectDelay(attempt: attempt, unitRandom: 1), base * (1 + jitter), accuracy: 1e-9)
+            let mid = EngineClient.reconnectDelay(attempt: attempt, unitRandom: 0.5)
+            XCTAssertGreaterThan(mid, base)
+            XCTAssertLessThan(mid, base * (1 + jitter))
+            if attempt + 1 < steps.count {
+                // Strict escalation survives jitter: the longest draw for one
+                // step is shorter than the shortest draw for the next.
+                XCTAssertLessThan(
+                    EngineClient.reconnectDelay(attempt: attempt, unitRandom: 1),
+                    EngineClient.reconnectDelay(attempt: attempt + 1, unitRandom: 0)
+                )
+            }
+        }
+        // Bounded: past the schedule, and for out-of-range draws, the delay
+        // is clamped to the last step plus its jitter.
+        let ceiling = steps[steps.count - 1] * (1 + jitter)
+        XCTAssertEqual(EngineClient.reconnectDelay(attempt: 1_000, unitRandom: 7), ceiling, accuracy: 1e-9)
+        XCTAssertEqual(EngineClient.reconnectDelay(attempt: -3, unitRandom: -1), steps[0], accuracy: 1e-9)
+        XCTAssertLessThanOrEqual(ceiling, 40)
+    }
+
+    func testOnlyAStableRegisteredSessionResetsTheBackoff() {
+        let stable = EngineClient.stableSessionInterval
+        XCTAssertEqual(EngineClient.attemptAfterDisconnect(current: 4, registeredFor: nil), 4, "never registered")
+        XCTAssertEqual(EngineClient.attemptAfterDisconnect(current: 4, registeredFor: 0.01), 4, "dropped right after registering")
+        XCTAssertEqual(EngineClient.attemptAfterDisconnect(current: 4, registeredFor: stable - 0.1), 4)
+        XCTAssertEqual(EngineClient.attemptAfterDisconnect(current: 4, registeredFor: stable), 0)
+        XCTAssertEqual(EngineClient.attemptAfterDisconnect(current: 4, registeredFor: 3_600), 0)
+    }
+
+    private func assertReconnectGapsEscalate(greeting: Data?, neededAccepts: Int) throws {
         let temporaryDirectory = ProcessInfo.processInfo.environment["TEST_TMPDIR"]
             ?? NSTemporaryDirectory()
         let socketPath = "\(temporaryDirectory)/boss-engineclient-backoff-test-\(UUID().uuidString).sock"
@@ -25,10 +79,9 @@ final class EngineClientReconnectBackoffTests: XCTestCase {
 
         let server = try ImmediatelyClosingUnixSocketServer(path: socketPath)
         let acceptTimes = OSAllocatedUnfairLock(initialState: [Date]())
-        let neededAccepts = 4
         let exp = expectation(description: "enough reconnect attempts observed")
 
-        server.acceptRepeatedlyAndCloseImmediately {
+        server.acceptRepeatedlyAndCloseImmediately(writing: greeting) {
             let count: Int = acceptTimes.withLock {
                 $0.append(Date())
                 return $0.count
@@ -43,8 +96,9 @@ final class EngineClientReconnectBackoffTests: XCTestCase {
         client.start()
         defer { client.stop() }
 
-        // Delays are 0.5, 1, 2, 4... seconds; four accepts span ~3.5s of
-        // scheduled backoff plus connection overhead.
+        // Delays are 0.5, 1, 2, 4... seconds plus up to 25% upward jitter;
+        // four accepts span ~3.5-4.4s of scheduled backoff plus connection
+        // overhead.
         wait(for: [exp], timeout: 10)
 
         let times = acceptTimes.withLock { $0 }
@@ -64,12 +118,14 @@ final class EngineClientReconnectBackoffTests: XCTestCase {
             )
         }
 
-        // Loose absolute bounds matching the 0.5/1/2 schedule, generous
-        // enough to absorb scheduling jitter without caring about exact
-        // timing.
+        // Loose absolute bounds matching the 0.5/1/2 schedule (each step at
+        // most 25% longer with jitter), generous enough to absorb scheduling
+        // noise without caring about exact timing.
         XCTAssertGreaterThan(gaps[0], 0.3)
         XCTAssertLessThan(gaps[0], 1.2)
-        XCTAssertGreaterThan(gaps[2], 1.2)
+        if gaps.count > 2 {
+            XCTAssertGreaterThan(gaps[2], 1.2)
+        }
     }
 }
 
@@ -113,15 +169,20 @@ private final class ImmediatelyClosingUnixSocketServer {
     }
 
     /// Accepts connections forever (until the test process tears the
-    /// listener down in `deinit`), closing each one right away and
-    /// invoking `onAccept` synchronously from the accept loop's
-    /// background queue.
-    func acceptRepeatedlyAndCloseImmediately(onAccept: @escaping @Sendable () -> Void) {
+    /// listener down in `deinit`), writing `greeting` (if any) and then
+    /// closing each one right away, invoking `onAccept` synchronously from
+    /// the accept loop's background queue.
+    func acceptRepeatedlyAndCloseImmediately(writing greeting: Data? = nil, onAccept: @escaping @Sendable () -> Void) {
         let fd = listenFD
         DispatchQueue.global(qos: .userInitiated).async {
             while true {
                 let clientFD = accept(fd, nil, nil)
                 guard clientFD >= 0 else { return }
+                if let greeting {
+                    greeting.withUnsafeBytes { bytes in
+                        _ = Darwin.write(clientFD, bytes.baseAddress, bytes.count)
+                    }
+                }
                 close(clientFD)
                 onAccept()
             }

@@ -512,6 +512,10 @@ pub(super) struct SessionSink {
     #[builder(skip)]
     wakers: SinkWakers,
     shutdown: StdMutex<Option<oneshot::Sender<()>>>,
+    /// Why the session was shut down, recorded by the first
+    /// [`Self::trigger_shutdown`] so the teardown log names the cause.
+    #[builder(default)]
+    shutdown_reason: StdMutex<Option<super::session_end::SessionEndReason>>,
     /// In-flight population-timing traces for this session, keyed by the
     /// envelope `request_id`. The `get_work_tree` handler stashes a partial
     /// trace here (decode + DB + assemble segments) right before enqueueing
@@ -591,7 +595,7 @@ impl SessionSink {
             }
             EnqueueOutcome::Slow => {
                 self.close();
-                self.trigger_shutdown();
+                self.trigger_shutdown(super::session_end::SessionEndReason::SlowConsumer);
             }
             EnqueueOutcome::Closed => {}
         }
@@ -647,10 +651,19 @@ impl SessionSink {
         self.wakers.writer.notify_one();
     }
 
-    pub(super) fn trigger_shutdown(&self) {
+    /// Stop the session's reader loop. Only the first call records its
+    /// `reason`; later calls (for example the writer task's exit path after a
+    /// write failure already shut the session down) are no-ops.
+    pub(super) fn trigger_shutdown(&self, reason: super::session_end::SessionEndReason) {
         if let Some(tx) = self.shutdown.lock().expect("shutdown lock poisoned").take() {
+            *self.shutdown_reason.lock().expect("shutdown reason lock poisoned") = Some(reason);
             let _ = tx.send(());
         }
+    }
+
+    /// The reason recorded by the first [`Self::trigger_shutdown`], if any.
+    pub(super) fn shutdown_reason(&self) -> Option<super::session_end::SessionEndReason> {
+        *self.shutdown_reason.lock().expect("shutdown reason lock poisoned")
     }
 
     /// Pop an available envelope without waiting for a producer.
@@ -916,7 +929,7 @@ impl TopicBroker {
         for (session_id, sink) in slow {
             sink.log_stuck(&session_id, "outbound queue full", Some(topic));
             sink.close();
-            sink.trigger_shutdown();
+            sink.trigger_shutdown(super::session_end::SessionEndReason::SlowConsumer);
             self.remove_session(&session_id).await;
         }
     }
