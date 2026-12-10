@@ -455,7 +455,7 @@ pub(crate) struct AuthoredFile {
 }
 
 pub(crate) fn reviewable_authored_files(files: &[source::FilePatch]) -> Vec<AuthoredFile> {
-    authored_files_excluding(files, |path| patch::is_generated_lockfile(path))
+    authored_files_excluding(files, patch::is_generated_lockfile)
 }
 
 pub(crate) fn authored_files_excluding(
