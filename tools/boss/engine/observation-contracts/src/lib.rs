@@ -807,6 +807,13 @@ pub enum StopOutcome {
     RunDoneDeclaredWithoutDelivery { detail: String },
     /// The attempt ended with a continuation gated on its recorded prerequisites.
     WaitingPrerequisites,
+    /// The merge-conflict delivery gate refused a conflict revision's
+    /// completion (GitHub still reports the PR conflicting, could not report
+    /// it, or the bound PR URL was missing) and has already failed the
+    /// execution. Unlike [`Self::RunDoneDeclaredWithoutDelivery`] this is
+    /// reachable from every completion path the gate guards — the Stop
+    /// path and the merge-poller `pr_recheck` path as well as a declaration.
+    ConflictDeliveryUnverified { detail: String },
     /// A primary execution's completion resolved to a PR that is already
     /// bound to a different work item (`pr_binding_guard`). Nothing was
     /// bound: the execution failed visibly, the task row records `detail`

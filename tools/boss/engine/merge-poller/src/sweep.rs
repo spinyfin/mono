@@ -673,6 +673,9 @@ pub(crate) async fn sweep_pending_pr(handler: &dyn CompletionRequests, execution
         // SubmitProposal RPC handler (`app::proposals`), never from
         // `recheck_for_pr` — covered for exhaustiveness.
         | StopOutcome::RunDoneDeclaredWithoutDelivery { .. }
+        // The conflict delivery gate already failed the execution; nothing
+        // further for the sweep to do.
+        | StopOutcome::ConflictDeliveryUnverified { .. }
         // The foreign-PR guard already failed the execution and filed its
         // attention item. A merged PR on a non-default base fails the same
         // way, with its own outcome.
@@ -801,6 +804,7 @@ pub(crate) async fn sweep_late_pr(
         // A new bind of a PR merged into a non-default base files
         // `pr_merged_unsupported_base` and leaves the work unbound. Late
         // recovery of an already-terminal execution takes that same path.
+        | StopOutcome::ConflictDeliveryUnverified { .. }
         | StopOutcome::ForeignPrRefused { .. }
         | StopOutcome::MergedUnsupportedBaseRefused { .. } => {}
         // Late-PR recheck applies the base policy before binding. A refused

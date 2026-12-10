@@ -71,13 +71,19 @@ fn parse_rebase_payload(payload: serde_json::Value) -> Result<RebaseOutcome> {
                 .collect()
         })
         .unwrap_or_default();
-    Ok(RebaseOutcome {
-        clean,
-        pushed,
-        conflicted_files,
-        linearized_commits,
-        linearize_decline,
-    })
+    let main_ref = payload
+        .get("main_ref")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    Ok(RebaseOutcome::builder()
+        .clean(clean)
+        .pushed(pushed)
+        .conflicted_files(conflicted_files)
+        .linearized_commits(linearized_commits)
+        .maybe_linearize_decline(linearize_decline)
+        .maybe_main_ref(main_ref)
+        .build())
 }
 
 impl CommandCubeClient {

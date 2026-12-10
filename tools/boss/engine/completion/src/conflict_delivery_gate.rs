@@ -18,6 +18,33 @@ pub(super) enum ConflictDeliveryDecision {
     ClosedUnmerged,
     /// Delivery failed and the execution has already been failed.
     Failed(StopOutcome),
+    /// GitHub's answer does not yet describe the head the worker pushed (the
+    /// read still shows an older head), so no verdict was reached and the
+    /// execution was left live for the next Stop / `pr_recheck` to re-run the
+    /// gate.
+    Unsettled(StopOutcome),
+}
+
+/// Wraps a [`MergeProbe`] so a read whose head is not `expected_head` is
+/// reported as `UNKNOWN` mergeability. GitHub can serve the previous head's
+/// `CONFLICTING` for a moment after a push; the existing `UNKNOWN` retry loop
+/// then waits it out instead of failing a resolution that did work.
+struct HeadPinnedProbe<'a> {
+    inner: &'a dyn MergeProbe,
+    expected_head: Option<&'a str>,
+}
+
+#[async_trait::async_trait]
+impl MergeProbe for HeadPinnedProbe<'_> {
+    async fn probe(&self, pr_url: &str) -> anyhow::Result<PrLifecycleProbe> {
+        let mut probe = self.inner.probe(pr_url).await?;
+        if let PrLifecycleState::Open(open) = &mut probe.state
+            && (self.expected_head.is_none() || probe.head_ref_oid.as_deref() != self.expected_head)
+        {
+            open.mergeability = OpenPrMergeability::Unknown;
+        }
+        Ok(probe)
+    }
 }
 
 impl WorkerCompletionHandler {
@@ -57,17 +84,49 @@ impl WorkerCompletionHandler {
             {
                 return ConflictDeliveryDecision::Failed(StopOutcome::DbError);
             }
-            return ConflictDeliveryDecision::Failed(StopOutcome::RunDoneDeclaredWithoutDelivery { detail });
+            return ConflictDeliveryDecision::Failed(self.delivery_unverified(execution, detail));
+        };
+        // A conflict revision's verdict must describe the head the worker
+        // published: pin the probe to the attempt's remote branch head, read
+        // via git rather than the eventually consistent GitHub PR record.
+        let conflict_revision = self.is_merge_conflict_revision(execution);
+        let attempt = if conflict_revision {
+            let root = self.work_db.review_cycle_root_id(&execution.work_item_id);
+            self.work_db
+                .list_conflict_resolutions(None, &[], Some(&root), None)
+                .ok()
+                .and_then(|rows| {
+                    rows.into_iter()
+                        .find(|row| row.revision_task_id.as_deref() == Some(execution.work_item_id.as_str()))
+                })
+        } else {
+            None
         };
         let probe = HeadRecordingProbe {
             inner: self.merge_probe.as_ref(),
             head: std::sync::Mutex::new(None),
             base: std::sync::Mutex::new(None),
         };
-        let result = tokio::time::timeout(
-            super::run_done_declaration::DECLARED_DELIVERY_NETWORK_BUDGET,
-            conflict_stop_gate::verify_conflict_cleared(&probe, pr_url, self.conflict_unknown_backoff),
-        )
+        let result = tokio::time::timeout(super::run_done_declaration::DECLARED_DELIVERY_NETWORK_BUDGET, async {
+            if !conflict_revision {
+                return conflict_stop_gate::verify_conflict_cleared(&probe, pr_url, self.conflict_unknown_backoff)
+                    .await;
+            }
+            let expected_head = match attempt {
+                Some(attempt) => self
+                    .branch_verifier
+                    .fetch_remote_head(&execution.repo_remote_url, &attempt.head_branch)
+                    .await
+                    .ok()
+                    .filter(|head| !head.is_empty()),
+                None => None,
+            };
+            let pinned = HeadPinnedProbe {
+                inner: &probe,
+                expected_head: expected_head.as_deref(),
+            };
+            conflict_stop_gate::verify_conflict_cleared(&pinned, pr_url, self.conflict_unknown_backoff).await
+        })
         .await;
         let observed_head = probe.head.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
         // Preserve publication evidence even if mergeability is unavailable
@@ -86,7 +145,8 @@ impl WorkerCompletionHandler {
             tracing::error!(execution_id = %execution.id, ?err, "could not record revision delivery head");
             return ConflictDeliveryDecision::Failed(StopOutcome::DbError);
         }
-        let reason = match result {
+        let retry_key = format!("conflict-delivery:{}", execution.id);
+        let reason = match &result {
             Ok(ConflictClearance::Cleared) => {
                 let verified_head = observed_head;
                 let current_base = probe.base.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -100,13 +160,20 @@ impl WorkerCompletionHandler {
                 {
                     reconciliation_error
                 } else {
+                    self.nudge_breaker.forget(&retry_key);
                     return ConflictDeliveryDecision::Proceed {
                         verified_head: delivered_head,
                     };
                 }
             }
-            Ok(ConflictClearance::Merged) => return ConflictDeliveryDecision::Merged,
-            Ok(ConflictClearance::ClosedUnmerged) => return ConflictDeliveryDecision::ClosedUnmerged,
+            Ok(ConflictClearance::Merged) => {
+                self.nudge_breaker.forget(&retry_key);
+                return ConflictDeliveryDecision::Merged;
+            }
+            Ok(ConflictClearance::ClosedUnmerged) => {
+                self.nudge_breaker.forget(&retry_key);
+                return ConflictDeliveryDecision::ClosedUnmerged;
+            }
             Ok(ConflictClearance::StillConflicting {
                 raw_mergeable,
                 raw_merge_state_status,
@@ -115,6 +182,22 @@ impl WorkerCompletionHandler {
             Ok(ConflictClearance::Unavailable) => "GitHub mergeability could not be verified (probe failed)".into(),
             Err(_) => "GitHub mergeability verification timed out".into(),
         };
+        if conflict_revision
+            && matches!(
+                result,
+                Ok(ConflictClearance::Indeterminate | ConflictClearance::Unavailable) | Err(_)
+            )
+        {
+            let retry = !matches!(
+                self.nudge_breaker.record(&retry_key, "unsettled", 3, (self.now_fn)(),),
+                crate::nudge_breaker::NudgeDecision::Trip { .. }
+            );
+            if retry {
+                tracing::info!(execution_id = %execution.id, %reason,
+                    "conflict verification unsettled; retaining execution for bounded recheck");
+                return ConflictDeliveryDecision::Unsettled(StopOutcome::DetectorFailed);
+            }
+        }
         let files = self
             .work_db
             .revision_conflicting_files(&execution.work_item_id)
@@ -133,7 +216,19 @@ impl WorkerCompletionHandler {
         {
             return ConflictDeliveryDecision::Failed(StopOutcome::DbError);
         }
-        ConflictDeliveryDecision::Failed(StopOutcome::RunDoneDeclaredWithoutDelivery { detail })
+        self.nudge_breaker.forget(&retry_key);
+        ConflictDeliveryDecision::Failed(self.delivery_unverified(execution, detail))
+    }
+
+    /// A conflict revision's refusal is reachable from every completion path
+    /// the gate guards; an ordinary revision's stays the declared-run-done
+    /// refusal.
+    fn delivery_unverified(&self, execution: &crate::work::WorkExecution, detail: String) -> StopOutcome {
+        if self.is_merge_conflict_revision(execution) {
+            StopOutcome::ConflictDeliveryUnverified { detail }
+        } else {
+            StopOutcome::RunDoneDeclaredWithoutDelivery { detail }
+        }
     }
 
     fn queue_eviction_attempt_for_revision(&self, revision_id: &str) -> Option<crate::work::ConflictResolution> {
