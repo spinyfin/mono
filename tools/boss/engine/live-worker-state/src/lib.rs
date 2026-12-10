@@ -9,7 +9,8 @@
 //! [`LiveWorkerStateRegistry::apply_sequenced_event`].
 //!
 //! Keyed by slot id (the interactive pool spans slots 1..=16 and 45..=60
-//! across four pages, with automation/review/progression in 17..=44), not
+//! across four pages, with automation/review/progression in 17..=44 and
+//! explicit main overflow in 61..=68; 69..=199 are unallocated), not
 //! run id — run records finalise quickly after spawn (they model the spawn
 //! act, not the worker's life). Two consecutive runs in the same slot reuse
 //! the slot key.

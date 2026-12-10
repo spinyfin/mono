@@ -9,17 +9,22 @@ use crate::{DispatchPool, REMOTE_SLOT_BASE};
 /// First legacy slot of the upper main range (main indexes 17..=32).
 const MAIN_UPPER_SLOT_FIRST: u8 = 45;
 /// Last legacy slot of the upper main range, including explicit-launch overflow.
-const MAIN_UPPER_SLOT_LAST: u8 = 68;
+const MAIN_UPPER_SLOT_LAST: u8 = MAIN_OVERFLOW_SLOT_FIRST + MAX_WORKER_OVERFLOW as u8 - 1;
+const MAIN_OVERFLOW_SLOT_FIRST: u8 = 61;
 
 /// Explicit main-worker launches may occupy eight extra slots.
 pub const MAX_WORKER_OVERFLOW: usize = 8;
 
+const _: () =
+    assert!(MAX_WORKER_OVERFLOW > 0 && MAX_WORKER_OVERFLOW <= (REMOTE_SLOT_BASE - MAIN_OVERFLOW_SLOT_FIRST) as usize);
+
 /// Overflow slots follow all regular local pools.
 pub fn is_overflow_slot(slot: u8) -> bool {
-    (61..=68).contains(&slot)
+    (MAIN_OVERFLOW_SLOT_FIRST..=MAIN_UPPER_SLOT_LAST).contains(&slot)
 }
 /// `legacy slot - offset` is the main index for the upper main range.
 const MAIN_UPPER_SLOT_OFFSET: u8 = 28;
+const MAIN_UPPER_INDEX_LAST: u32 = (MAIN_UPPER_SLOT_LAST - MAIN_UPPER_SLOT_OFFSET) as u32;
 
 /// Remote virtual slots are not a dispatch pool: their execution can be of any kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,7 +92,7 @@ impl WorkerSlotIdentity {
                 let index = self.index.get();
                 return match index {
                     1..=16 => Some(index as u8),
-                    17..=40 => Some((index + u32::from(MAIN_UPPER_SLOT_OFFSET)) as u8),
+                    17..=MAIN_UPPER_INDEX_LAST => Some((index + u32::from(MAIN_UPPER_SLOT_OFFSET)) as u8),
                     _ => None,
                 };
             }

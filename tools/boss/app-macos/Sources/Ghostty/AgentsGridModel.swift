@@ -380,7 +380,7 @@ final class AgentsGridModel: ObservableObject {
         let automation = states.filter { $0.pool == "automation" }.count
         let review = states.filter { $0.pool == "review" }.count
         return "Interactive \(main)/\(interactivePoolSize) · Automation \(automation)/\(automationPoolSize) · Review \(review)/\(reviewPoolSize)"
-            + (overflow > 0 ? " · Overflow \(overflow)/8" : "")
+            + (overflow > 0 ? " · Overflow \(overflow)/\(WorkersWorkspaceModel.overflowSlotRange.count)" : "")
     }
 
     private func scheduleQuietApply() {

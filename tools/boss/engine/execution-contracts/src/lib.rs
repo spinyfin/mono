@@ -386,7 +386,8 @@ pub const WORKER_PAGE_COUNT: usize = 4;
 /// automation, review and progression ranges stay disjoint and engine/app
 /// agree on the slot namespace. Main indexes 1..=16 use legacy slots 1..=16
 /// and 17..=32 use legacy slots 45..=60 (see `boss_protocol::worker_identity`),
-/// so the other pools' slot numbers never moved.
+/// with explicit overflow indexes 33..=40 in slots 61..=68, so the other
+/// pools' slot numbers never moved.
 pub const MAX_WORKER_POOL_SIZE: usize = WORKER_PAGE_SIZE * WORKER_PAGE_COUNT;
 
 /// Hard cap on the automation worker pool. The runtime config can request a
@@ -644,6 +645,8 @@ pub struct WorkerPool {
     /// pool this is). See [`Self::prefix`]'s doc for why this must be pool-specific
     /// rather than always `MAX_WORKER_POOL_SIZE`.
     hard_cap: usize,
+    /// Only the main pool can restore or explicitly claim overflow identities.
+    allows_overflow: bool,
 }
 
 #[derive(Debug)]
@@ -738,21 +741,21 @@ fn log_pool_claim(worker_id: &str, execution_id: &str, selection: &str) {
 
 impl WorkerPool {
     pub fn new(size: usize) -> Self {
-        Self::new_with_prefix(size, "worker-", MAX_WORKER_POOL_SIZE)
+        Self::new_with_prefix(size, "worker-", MAX_WORKER_POOL_SIZE, true)
     }
 
     /// Construct an automation pool. Slots are named `auto-worker-N` so
     /// `pool_for_worker_id` can distinguish them from main-pool slots.
     /// Capped at [`MAX_AUTOMATION_POOL_SIZE`].
     pub fn new_automation(size: usize) -> Self {
-        Self::new_with_prefix(size, AUTOMATION_WORKER_ID_PREFIX, MAX_AUTOMATION_POOL_SIZE)
+        Self::new_with_prefix(size, AUTOMATION_WORKER_ID_PREFIX, MAX_AUTOMATION_POOL_SIZE, false)
     }
 
     /// Construct a review pool. Slots are named `review-N` so
     /// `pool_for_worker_id` can distinguish them from main- and
     /// automation-pool slots. Capped at [`MAX_REVIEW_POOL_SIZE`].
     pub fn new_review(size: usize) -> Self {
-        Self::new_with_prefix(size, REVIEW_WORKER_ID_PREFIX, MAX_REVIEW_POOL_SIZE)
+        Self::new_with_prefix(size, REVIEW_WORKER_ID_PREFIX, MAX_REVIEW_POOL_SIZE, false)
     }
 
     /// Construct the progression pool. Slots are named `progression-N` so
@@ -761,10 +764,10 @@ impl WorkerPool {
     /// [`MAX_PROGRESSION_POOL_SIZE`]; nothing spills into it and it spills into
     /// nothing.
     pub fn new_progression(size: usize) -> Self {
-        Self::new_with_prefix(size, PROGRESSION_WORKER_ID_PREFIX, MAX_PROGRESSION_POOL_SIZE)
+        Self::new_with_prefix(size, PROGRESSION_WORKER_ID_PREFIX, MAX_PROGRESSION_POOL_SIZE, false)
     }
 
-    fn new_with_prefix(size: usize, prefix: &'static str, hard_cap: usize) -> Self {
+    fn new_with_prefix(size: usize, prefix: &'static str, hard_cap: usize, allows_overflow: bool) -> Self {
         let clamped = if size > hard_cap {
             tracing::warn!(
                 requested = size,
@@ -787,6 +790,7 @@ impl WorkerPool {
             len: clamped,
             prefix,
             hard_cap,
+            allows_overflow,
             inner: Arc::new(Mutex::new(WorkerPoolInner { workers })),
         }
     }
@@ -924,7 +928,7 @@ impl WorkerPool {
     ) -> Option<String> {
         let mut inner = self.inner.lock().await;
         let cap = self.hard_cap
-            + if allow_overflow && self.prefix == "worker-" {
+            + if allow_overflow && self.allows_overflow {
                 boss_protocol::worker_identity::MAX_WORKER_OVERFLOW
             } else {
                 0
@@ -983,12 +987,33 @@ impl WorkerPool {
     ///
     /// Returns `true` when the slot is claimed by `execution_id` on return.
     /// Idempotent: a slot already claimed by the same execution succeeds
-    /// without touching anything. Refuses (returns `false`) when the slot does
-    /// not exist or is claimed by a DIFFERENT execution — yanking a live
+    /// without touching anything. Refuses (returns `false`) when the slot
+    /// is missing, invalid or is claimed by a DIFFERENT execution — yanking a live
     /// claim to re-adopt a survivor would create the very double-worker state
     /// re-adoption exists to prevent.
     pub async fn reclaim_slot(&self, worker_id: &str, execution_id: &str) -> bool {
         let mut inner = self.inner.lock().await;
+        // Overflow entries are created on demand and disappear on restart. Restore
+        // their canonical identity before adopting a surviving pane in that slot.
+        if self.allows_overflow {
+            let index = worker_id.strip_prefix(self.prefix).and_then(|suffix| {
+                let index = suffix.parse::<usize>().ok()?;
+                (suffix == index.to_string()).then_some(index)
+            });
+            if let Some(index) = index.filter(|&index| {
+                index > self.hard_cap && index <= self.hard_cap + boss_protocol::worker_identity::MAX_WORKER_OVERFLOW
+            }) {
+                while inner.workers.len() < index {
+                    let worker_id = format!("{}{}", self.prefix, inner.workers.len() + 1);
+                    inner.workers.push(WorkerSlot {
+                        worker_id,
+                        execution_id: None,
+                        last_workspace_id: None,
+                        working: false,
+                    });
+                }
+            }
+        }
         let Some(worker) = inner.workers.iter_mut().find(|worker| worker.worker_id == worker_id) else {
             return false;
         };
@@ -1189,16 +1214,17 @@ pub use boss_engine_storage_values::pool_policy::{
 };
 
 /// Format a valid legacy slot using the shared protocol codec, or `None` for
-/// zero or unallocated slots (61 through 199).
+/// zero or unallocated slots (69 through 199). Slots 61..=68 name main overflow.
 pub fn try_worker_id_for_slot(slot_id: u8) -> Option<String> {
     boss_protocol::worker_identity::WorkerSlotIdentity::from_legacy_slot(slot_id)
         .and_then(|identity| identity.to_legacy_worker_id())
 }
 
-/// Format a valid legacy slot using the shared protocol codec.
+/// Format a valid legacy slot using the shared protocol codec, including
+/// main overflow slots 61..=68.
 ///
 /// # Panics
-/// Panics for zero or unallocated slots (61 through 199). Use
+/// Panics for zero or unallocated slots (69 through 199). Use
 /// [`try_worker_id_for_slot`] when accepting untrusted or unvalidated slot
 /// numbers.
 pub fn worker_id_for_slot(slot_id: u8) -> String {
