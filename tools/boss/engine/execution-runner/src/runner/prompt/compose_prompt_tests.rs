@@ -1,7 +1,7 @@
 #![cfg(test)]
 //! Tests for the worker prompt composition family.
 
-use super::super::work_item::{extract_pr_url_from_text, task_bound_pr_url};
+use super::super::work_item::task_bound_pr_url;
 use boss_protocol::{ExecutionStatus, TaskStatus};
 
 use super::*;
@@ -619,59 +619,6 @@ fn work_item_pr_url_returns_none_for_project() {
 // `boss_github::pr_url::pr_number_from_url`; its canonical-parse and
 // malformed-rejection cases are covered by that helper's own unit tests
 // in `tools/boss/github/src/pr_url.rs`.
-
-#[test]
-fn extract_pr_url_from_text_finds_bare_url() {
-    let s = "see https://github.com/org/repo/pull/42 for context";
-    assert_eq!(extract_pr_url_from_text(s), Some("https://github.com/org/repo/pull/42"),);
-}
-
-#[test]
-fn extract_pr_url_from_text_strips_trailing_punctuation() {
-    let s = "follow-up on https://github.com/org/repo/pull/42.";
-    assert_eq!(extract_pr_url_from_text(s), Some("https://github.com/org/repo/pull/42"),);
-}
-
-#[test]
-fn extract_pr_url_from_text_strips_subpath() {
-    let s = "see https://github.com/org/repo/pull/42/files";
-    assert_eq!(extract_pr_url_from_text(s), Some("https://github.com/org/repo/pull/42"),);
-}
-
-#[test]
-fn extract_pr_url_from_text_handles_markdown_link() {
-    let s = "[PR](https://github.com/org/repo/pull/7) is in review";
-    assert_eq!(extract_pr_url_from_text(s), Some("https://github.com/org/repo/pull/7"),);
-}
-
-#[test]
-fn extract_pr_url_from_text_returns_none_for_issue_url() {
-    let s = "> Imported from https://github.com/org/repo/issues/742";
-    assert_eq!(extract_pr_url_from_text(s), None);
-}
-
-#[test]
-fn extract_pr_url_from_text_returns_none_for_no_url() {
-    assert_eq!(extract_pr_url_from_text("just a #235 reference"), None);
-    assert_eq!(extract_pr_url_from_text(""), None);
-}
-
-#[test]
-fn extract_pr_url_from_text_returns_none_when_two_distinct_prs() {
-    // Two distinct PR URLs in the same text — abort rather than
-    // guess; the worker is safer in the new-PR flow than bound to
-    // the wrong existing PR.
-    let s = "rebase https://github.com/org/repo/pull/10 onto https://github.com/org/repo/pull/20";
-    assert_eq!(extract_pr_url_from_text(s), None);
-}
-
-#[test]
-fn extract_pr_url_from_text_dedupes_same_url() {
-    // The same PR mentioned twice (once bare, once with /files) is
-    // still one match.
-    let s = "PR https://github.com/org/repo/pull/42 also at https://github.com/org/repo/pull/42/files";
-    assert_eq!(extract_pr_url_from_text(s), Some("https://github.com/org/repo/pull/42"),);
-}
 
 #[test]
 fn task_bound_pr_url_prefers_explicit_column() {

@@ -1469,6 +1469,85 @@ mod tests {
     }
 
     #[test]
+    fn extract_from_text_drops_surrounding_punctuation_and_markdown() {
+        assert_eq!(
+            extract_pr_url_from_text("follow-up on https://github.com/org/repo/pull/42.").as_deref(),
+            Some("https://github.com/org/repo/pull/42"),
+        );
+        assert_eq!(
+            extract_pr_url_from_text("[PR](https://github.com/org/repo/pull/7) is in review").as_deref(),
+            Some("https://github.com/org/repo/pull/7"),
+        );
+    }
+
+    #[test]
+    fn extract_from_text_strips_subpath_query_and_fragment() {
+        for decorated in [
+            "see https://github.com/org/repo/pull/42/files",
+            "see https://github.com/org/repo/pull/42?w=1",
+            "see https://github.com/org/repo/pull/42#issuecomment-1",
+        ] {
+            assert_eq!(
+                extract_pr_url_from_text(decorated).as_deref(),
+                Some("https://github.com/org/repo/pull/42"),
+                "{decorated}",
+            );
+        }
+    }
+
+    #[test]
+    fn extract_from_text_rejects_non_pr_github_urls_and_prose() {
+        for text in [
+            "",
+            "just a #235 reference",
+            "> Imported from https://github.com/org/repo/issues/742",
+            "https://github.com/org/repo/tree/main",
+            "https://github.com/org/repo",
+            "https://github.com/org/repo/pull/",
+        ] {
+            assert_eq!(extract_pr_url_from_text(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn extract_from_text_rejects_malformed_owner_or_repo_segments() {
+        for text in [
+            "https://github.com//repo/pull/1",
+            "https://github.com/org//pull/1",
+            "https://github.com/bad owner/repo/pull/1",
+            "https://github.com/org/re@po/pull/1",
+        ] {
+            assert_eq!(extract_pr_url_from_text(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn extract_all_counts_one_url_once_across_decorations() {
+        let text = "PR https://github.com/org/repo/pull/42 also at \
+                    https://github.com/org/repo/pull/42/files?w=1#diff-abc";
+        assert_eq!(
+            extract_all_pr_urls_from_text(text),
+            vec!["https://github.com/org/repo/pull/42".to_owned()],
+        );
+    }
+
+    #[test]
+    fn extract_all_surfaces_distinct_urls_instead_of_guessing() {
+        // Two distinct PRs in one text are both reported; the caller picks
+        // by head branch rather than by position. (`extract_pr_url_from_text`
+        // deliberately returns the first one; see
+        // `extract_returns_first_match_when_stdout_has_multiple`.)
+        let text = "rebase https://github.com/org/repo/pull/10 onto https://github.com/org/repo/pull/20";
+        assert_eq!(
+            extract_all_pr_urls_from_text(text),
+            vec![
+                "https://github.com/org/repo/pull/10".to_owned(),
+                "https://github.com/org/repo/pull/20".to_owned(),
+            ],
+        );
+    }
+
+    #[test]
     fn extract_all_returns_every_url_in_output_order() {
         // A `cube pr create` whose checkleft gate echoed the PR body: the
         // body's origin-PR citation comes before the URL of the new PR.
