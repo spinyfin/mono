@@ -219,3 +219,25 @@ async fn shutdown_returns_at_deadline_when_a_task_blocks_inside_a_poll() {
     })
     .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn consecutive_shutdowns_with_a_stuck_task_pay_one_timeout() {
+    let shared = Shared::default();
+    // A registration that never completes, as a task wedged in synchronous work would be.
+    shared.state.lock().unwrap().tasks.insert(
+        0,
+        Entry {
+            abort: None,
+            spawned_at: Location::caller(),
+        },
+    );
+    let started = tokio::time::Instant::now();
+    shared.shutdown(DRAIN_TIMEOUT).await;
+    assert_eq!(started.elapsed(), DRAIN_TIMEOUT);
+    shared.shutdown(DRAIN_TIMEOUT).await;
+    assert_eq!(
+        started.elapsed(),
+        DRAIN_TIMEOUT,
+        "second shutdown must return immediately"
+    );
+}
