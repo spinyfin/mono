@@ -494,7 +494,6 @@ final class NavigatorActivityTests: XCTestCase {
         let view = WorkNavigatorAgent(context: context(model), workspace: nil)
         let activity = model.navigatorSelectedActivity(for: root)!
         XCTAssertEqual(view.remoteHost(for: activity), "spoke-1")
-        XCTAssertTrue(view.hasAgentPane)
         model.applyEventForTest(.workerLiveStatesList(states: [liveState(runId: "run", activity: .working)]))
         XCTAssertNil(WorkNavigatorAgent(context: context(model), workspace: nil).remoteHost(for: activity))
     }

@@ -46,7 +46,6 @@ final class NavigatorLifecycleTests: XCTestCase {
         XCTAssertTrue(view(model, workspace: workspace).isSlotActive)
         model.navigator.tab = .activity
         XCTAssertFalse(view(model, workspace: workspace).isSlotActive, "Only the Agent tab drives pane attach and watch")
-        model.navigator.tab = .agent
         model.navigator.tab = .history
         XCTAssertFalse(view(model, workspace: workspace).isSlotActive)
         model.navigator.tab = .agent

@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 @testable import Boss
 
@@ -103,12 +105,42 @@ final class NavigatorAgentTabTests: XCTestCase {
         }
     }
 
-    func testSpawningOnlyWhileARunIsGenuinelyStarting() {
+    func testSpawningOnlyOnPositiveEvidence() {
         XCTAssertEqual(agent(model(root(section: "working"), worker: .spawning)).state, .spawning)
-        XCTAssertEqual(agent(model(root(section: "working"))).state, .spawning,
-                       "Listed by the engine but not yet reported by the worker store")
         let starting = root(section: "backlog", waitKind: "starting", activities: [])
-        XCTAssertEqual(agent(model(starting)).state, .spawning)
+        XCTAssertEqual(agent(model(starting)).state, .spawning, "The engine's starting wait is positive evidence")
+        XCTAssertEqual(agent(model(root(section: "working"))).state, .connecting,
+                       "Listed by the engine but absent from the worker store is unknown, not starting")
+    }
+
+    func testListedRunWithNoWorkerReport() {
+        var inputs = NavigatorAgentInputs()
+        inputs.selected = activity()
+        inputs.selectedIsListed = true
+        XCTAssertEqual(NavigatorAgentState.resolve(inputs), .connecting)
+        XCTAssertFalse(NavigatorAgentState.connecting.showsPane)
+
+        inputs.failedWait = true
+        inputs.failureSummary = "boom"
+        guard case .failed(let summary, _) = NavigatorAgentState.resolve(inputs) else {
+            return XCTFail("A failed wait outranks a missing worker report")
+        }
+        XCTAssertEqual(summary, "boom")
+
+        inputs.failedWait = false
+        inputs.starting = true
+        XCTAssertEqual(NavigatorAgentState.resolve(inputs), .spawning)
+    }
+
+    func testNoMountedPaneForARunWithoutAWorker() {
+        let view = agent(model(root(section: "working")))
+        XCTAssertFalse(view.isLiveSelected)
+        let live = agent(model(root(section: "working"), worker: .working))
+        XCTAssertTrue(live.isLiveSelected)
+        XCTAssertFalse(live.selectedRunEnded)
+        let terminated = agent(model(root(section: "working"), worker: .terminated))
+        XCTAssertFalse(terminated.isLiveSelected)
+        XCTAssertTrue(terminated.selectedRunEnded)
     }
 
     func testEndedRunStatesItAndLinksTheTranscript() {
@@ -145,6 +177,37 @@ final class NavigatorAgentTabTests: XCTestCase {
         inputs.selected = activity("old")
         inputs.starting = true
         XCTAssertEqual(NavigatorAgentState.resolve(inputs), .spawning)
+
+        // The retained old pick has left the live list, so it is not mounted.
+        let starting = root(section: "backlog", waitKind: "starting", activities: [])
+        let model = model(starting)
+        model.setNavigatorActivity(executionID: "old", rootID: "root")
+        let view = agent(model)
+        XCTAssertEqual(view.state, .spawning)
+        XCTAssertFalse(view.inputs.selectedIsListed)
+        XCTAssertNil(view.mountedRun, "The previous run is neither shown nor attached while a retry starts")
+    }
+
+    // MARK: Last run
+
+    private func queued(_ status: String, id: String = "queued") -> ExecutionVM {
+        ExecutionVM(id: id, workItemId: "root", kind: "task", status: status, driver: nil, model: nil,
+                    effortLevel: nil, runId: nil, startedAt: nil, endedAt: nil,
+                    startedDate: nil, endedDate: nil)
+    }
+
+    func testQueuedExecutionsAreNotARun() {
+        let resting = root(section: "backlog", activities: [])
+        for status in ["queued", "ready", "waiting_dependency"] {
+            let state = agent(model(resting, executions: [queued(status)])).state
+            XCTAssertEqual(state, .neverStarted, status)
+        }
+        let withHistory = agent(model(resting, executions: [
+            execution(status: "completed"), queued("queued"),
+        ])).state
+        XCTAssertEqual(withHistory, .ended(transcript: TranscriptViewerRef(taskId: "root", preselectExecutionId: "last")))
+        let preStartFailure = agent(model(resting, executions: [queued("failed", id: "never-ran")])).state
+        guard case .failed = preStartFailure else { return XCTFail("\(preStartFailure)") }
     }
 
     // MARK: No stale footer
@@ -155,9 +218,35 @@ final class NavigatorAgentTabTests: XCTestCase {
             model: model, root: model.navigatorSelectedTask!, ask: nil, isReadOnly: false
         ))
         XCTAssertEqual(view.variant, .working)
-        let slot = WorkNavigatorTerminalSlot(selected: activity(), ended: false, isLive: true,
-                                             isActive: true, workspace: WorkersWorkspaceModel())
-        XCTAssertEqual(slot.pendingText, "Connecting to the agent pane…",
-                       "A live run with no pane yet says it is connecting, never a generic 'Agent starting…'")
+        let host = NSHostingView(rootView: view.frame(width: 500, height: 400))
+        host.frame = NSRect(x: 0, y: 0, width: 500, height: 400)
+        for _ in 0..<3 {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        _ = NSApplication.shared.perform(
+            NSSelectorFromString("accessibilitySetValue:forAttribute:"),
+            with: NSNumber(value: true), with: "AXEnhancedUserInterface"
+        )
+        defer {
+            _ = NSApplication.shared.perform(
+                NSSelectorFromString("accessibilitySetValue:forAttribute:"),
+                with: NSNumber(value: false), with: "AXEnhancedUserInterface"
+            )
+        }
+        XCTAssertNil(findAX(host) { $0.id == "navigator-terminal-unavailable" || $0.id == "navigator-terminal" })
+        XCTAssertNil(findAX(host) { $0.label.contains("Agent starting") })
+    }
+
+    private struct AXInfo { let id: String; let label: String }
+
+    private func findAX(_ element: Any, _ match: (AXInfo) -> Bool) -> NSObject? {
+        guard let node = element as? NSObject, let ax = node as? any NSAccessibilityProtocol else { return nil }
+        let info = AXInfo(id: ax.accessibilityIdentifier() ?? "", label: ax.accessibilityLabel() ?? "")
+        if match(info) { return node }
+        for child in ax.accessibilityChildren() ?? [] {
+            if let found = findAX(child, match) { return found }
+        }
+        return nil
     }
 }

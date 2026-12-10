@@ -6,8 +6,6 @@ import SwiftUI
 struct WorkNavigatorAgent: View {
     let context: NavigatorDetailContext
     var workspace: WorkersWorkspaceModel?
-    @Environment(\.openWindow) private var openWindow
-
     private var model: ChatViewModel { context.model }
     private var root: WorkTask { context.root }
     private var projection: NavigatorRoot? { root.navigator?.root }
@@ -49,18 +47,29 @@ struct WorkNavigatorAgent: View {
         inputs.failureTranscript = failed ? activity.failureTranscript : nil
         if let last = lastExecution {
             inputs.lastRun = NavigatorActivity(executionId: last.id, taskId: last.workItemId, runId: last.runId)
-            inputs.lastRunFailed = ["failed", "abandoned", "cancelled", "orphaned"].contains(last.status)
+            inputs.lastRunFailed = WorkNavigatorActivity.isFailedStatus(last.status)
         }
         return inputs
     }
 
     var state: NavigatorAgentState { NavigatorAgentState.resolve(inputs) }
 
+    /// Execution statuses that are queued work, not a run.
+    private static let pendingExecutionStatuses: Set<String> = ["queued", "ready", "waiting_dependency"]
+
+    /// Whether an execution record is an actual run (or a recorded failure to
+    /// start one), as opposed to queued work that has not begun.
+    static func isActualRun(_ execution: ExecutionVM) -> Bool {
+        if WorkNavigatorActivity.isFailedStatus(execution.status) { return true }
+        if pendingExecutionStatuses.contains(execution.status) { return false }
+        return execution.runId != nil || execution.startedDate != nil || execution.endedDate != nil
+    }
+
     /// The newest recorded run of any task in the family.
     private var lastExecution: ExecutionVM? {
         model.navigatorFamily(of: root)
             .flatMap { model.executionsByTaskID[$0.id] ?? [] }
-            .filter { !Self.nonAgentExecutionKinds.contains($0.kind) }
+            .filter { !Self.nonAgentExecutionKinds.contains($0.kind) && Self.isActualRun($0) }
             .max { ($0.endedDate ?? $0.startedDate ?? .distantPast) < ($1.endedDate ?? $1.startedDate ?? .distantPast) }
     }
 
@@ -73,6 +82,9 @@ struct WorkNavigatorAgent: View {
             pane(starting: false)
         case .spawning:
             pane(starting: true)
+        case .connecting:
+            NavigatorAgentNotice(headline: "Connecting to the agent pane…", systemImage: "terminal",
+                                 detail: nil, transcript: nil)
         case .ended(let transcript):
             NavigatorAgentNotice(headline: "The last run has ended.", systemImage: "stop.circle",
                                  detail: nil, transcript: transcript)
@@ -85,22 +97,32 @@ struct WorkNavigatorAgent: View {
         }
     }
 
+    /// The selected run, only while the engine still lists it. A retained
+    /// pick that has left the list belongs to an earlier run, never to the
+    /// one now starting, so it is not mounted as the agent pane.
+    private var listedSelection: NavigatorActivity? { mountedRun }
+
+    /// The run a pane may be mounted (and attached) for, if any.
+    var mountedRun: NavigatorActivity? { inputs.selectedIsListed ? selected : nil }
+
     @ViewBuilder
     private func pane(starting: Bool) -> some View {
-        if let selected, let host = remoteHost(for: selected) {
+        if let selected = listedSelection, let host = remoteHost(for: selected) {
             WorkNavigatorRemotePane(
                 model: model.remotePaneViewer, selected: selected, host: host,
-                ended: false, isActive: isSlotActive
+                ended: selectedRunEnded, isActive: isSlotActive
             )
-        } else if let selected, let workspace {
+        } else if let selected = listedSelection, let workspace {
             WorkNavigatorTerminalSlot(
-                selected: selected, ended: false, isLive: true, isActive: isSlotActive,
+                selected: selected, ended: selectedRunEnded, isLive: isLiveSelected, isActive: isSlotActive,
                 workspace: workspace,
                 pendingText: starting ? "Starting the agent…" : "Connecting to the agent pane…"
             )
         } else {
-            NavigatorAgentNotice(headline: "Starting the agent…", systemImage: "hourglass",
-                                 detail: nil, transcript: nil)
+            NavigatorAgentNotice(
+                headline: starting ? "Starting the agent…" : "Connecting to the agent pane…",
+                systemImage: starting ? "hourglass" : "terminal", detail: nil, transcript: nil
+            )
         }
     }
 
@@ -115,13 +137,6 @@ struct WorkNavigatorAgent: View {
         guard let live = model.liveWorkerStates.byRunID[activity.runId ?? activity.executionId],
               live.isSpokeHosted else { return nil }
         return live.hostId ?? "remote host"
-    }
-
-    /// Only hosted terminals and remote panes are an agent pane.
-    var hasAgentPane: Bool {
-        guard let selected else { return false }
-        return remoteHost(for: selected) != nil
-            || workspace?.viewer(forRunId: selected.runId ?? selected.executionId)?.session?.hostView != nil
     }
 
     // MARK: Run picker
@@ -297,7 +312,9 @@ struct WorkNavigatorTerminalSlot: View {
     var runId: String { selected.runId ?? selected.executionId }
     var session: TerminalPaneSession? { workspace.viewer(forRunId: runId)?.session }
 
-    var presentation: Presentation {
+    var presentation: Presentation { presentation(for: session) }
+
+    func presentation(for session: TerminalPaneSession?) -> Presentation {
         Self.presentation(hasHostedSession: session?.hostView != nil, ended: ended,
                           failure: workspace.viewerAttachFailuresByRunId[runId])
     }
@@ -312,35 +329,12 @@ struct WorkNavigatorTerminalSlot: View {
 
     var body: some View {
         Group {
-            if presentation == .terminal, let session {
-                VStack(alignment: .leading, spacing: 4) {
-                    if !isLive {
-                        Text("Showing the last session. It is not a live agent.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    EmbeddedWorkerTerminalView(session: session, isActive: isActive)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .accessibilityIdentifier("navigator-terminal")
-                }
-            } else if presentation == .ended {
-                VStack(spacing: 8) {
-                    Label("Execution ended.", systemImage: "stop.circle")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                    Button("Open transcript") {
-                        openWindow(id: "transcript-viewer", value: TranscriptViewerRef(
-                            taskId: selected.taskId, preselectExecutionId: selected.executionId
-                        ))
-                    }
-                    .buttonStyle(.link)
-                    .accessibilityIdentifier("navigator-open-transcript")
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            } else if case .attachFailure(let reason) = presentation {
-                NavigatorPaneNotice(text: "Agent pane could not attach: \(reason)", systemImage: "exclamationmark.triangle")
+            if let session {
+                // Host creation publishes only on the session, so a child that
+                // observes it must stay mounted while the host is still nil.
+                NavigatorSlotSessionContent(session: session, slot: self)
             } else {
-                NavigatorPaneNotice(text: pendingText, systemImage: "terminal")
+                content(session: nil)
             }
         }
         .onAppear { updateAttachRequest(owner: attachOwner) }
@@ -356,11 +350,55 @@ struct WorkNavigatorTerminalSlot: View {
         }
     }
 
+    @ViewBuilder
+    func content(session: TerminalPaneSession?) -> some View {
+        let presentation = presentation(for: session)
+        if presentation == .terminal, let session {
+            VStack(alignment: .leading, spacing: 4) {
+                if !isLive {
+                    Text("Showing the last session. It is not a live agent.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                EmbeddedWorkerTerminalView(session: session, isActive: isActive)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityIdentifier("navigator-terminal")
+            }
+        } else if presentation == .ended {
+            VStack(spacing: 8) {
+                Label("Execution ended.", systemImage: "stop.circle")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Button("Open transcript") {
+                    openWindow(id: "transcript-viewer", value: TranscriptViewerRef(
+                        taskId: selected.taskId, preselectExecutionId: selected.executionId
+                    ))
+                }
+                .buttonStyle(.link)
+                .accessibilityIdentifier("navigator-open-transcript")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else if case .attachFailure(let reason) = presentation {
+            NavigatorPaneNotice(text: "Agent pane could not attach: \(reason)", systemImage: "exclamationmark.triangle")
+        } else {
+            NavigatorPaneNotice(text: pendingText, systemImage: "terminal")
+        }
+    }
+
     func requestAttachIfNeeded(owner: String) {
         guard Self.shouldRequestAttach(isActive: isActive, isLive: isLive, ended: ended, hasSession: session != nil)
         else { return }
         workspace.requestViewerAttach(forRuns: [runId], owner: owner)
     }
+}
+
+/// The slot's body once a viewer session exists. It observes the session,
+/// which is the only thing that publishes when the host view is attached.
+struct NavigatorSlotSessionContent: View {
+    @ObservedObject var session: TerminalPaneSession
+    let slot: WorkNavigatorTerminalSlot
+
+    var body: some View { slot.content(session: session) }
 }
 
 /// Read-only view of a worker hosted on another machine, through the same

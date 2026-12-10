@@ -55,9 +55,6 @@ final class NavigatorLayoutTests: XCTestCase {
         let model = model([NavigatorTestFixture.task()])
         let context = context(model)
         let workspace = WorkersWorkspaceModel()
-        let view = WorkNavigatorAgent(context: context, workspace: workspace)
-        XCTAssertFalse(view.hasAgentPane)
-        XCTAssertFalse(WorkNavigatorAgent(context: context, workspace: nil).hasAgentPane)
         let selected = try XCTUnwrap(model.navigatorSelectedActivity(for: context.root))
         var requested: [String] = []
         workspace.onViewerAttachRequested = { requested.append($0) }
@@ -70,16 +67,15 @@ final class NavigatorLayoutTests: XCTestCase {
             tmuxSocketPath: "/state/boss/tmux.sock", summary: nil, taskTitle: nil
         ))
         let session = try XCTUnwrap(workspace.viewer(forRunId: "run")?.session)
-        XCTAssertFalse(view.hasAgentPane, "A viewer without a host still uses a slim row")
+        XCTAssertEqual(slot.presentation, .unavailable, "A viewer without a host is not a terminal")
         let host = GhosttyTerminalHostView(
             runtime: GhosttyRuntime.shared, session: session, launchSpec: session.launchSpec,
             paneMonitorEnabled: false, surfaceCreationEnabled: false
         )
         session.hostView = host
         session.terminalReady = true
-        XCTAssertTrue(view.hasAgentPane)
+        XCTAssertEqual(slot.presentation, .terminal)
         session.hostView = nil
-        XCTAssertFalse(view.hasAgentPane)
         XCTAssertEqual(slot.presentation, .unavailable)
         _ = workspace.attachWorkerPane(EngineAttachRequest(
             runId: "run", slotId: 1, sessionName: "boss-1-run",
@@ -93,7 +89,42 @@ final class NavigatorLayoutTests: XCTestCase {
         root.navigator = nil
         let model = model([root])
         let context = NavigatorDetailContext(model: model, root: root, ask: nil, isReadOnly: false)
-        XCTAssertFalse(WorkNavigatorAgent(context: context, workspace: WorkersWorkspaceModel()).hasAgentPane)
+        XCTAssertEqual(WorkNavigatorAgent(context: context, workspace: WorkersWorkspaceModel()).state, .neverStarted)
+    }
+
+    private func containsTerminalClaimView(_ view: NSView) -> Bool {
+        view.subviews.contains { $0 is GhosttyTerminalClaimView || containsTerminalClaimView($0) }
+    }
+
+    func testSlotShowsTheTerminalWhenAHostAttachesAfterTheFirstRender() throws {
+        let workspace = WorkersWorkspaceModel()
+        _ = workspace.attachWorkerPane(EngineAttachRequest(
+            runId: "run", slotId: 1, sessionName: "boss-1-run",
+            tmuxSocketPath: "/state/boss/tmux.sock", summary: nil, taskTitle: nil
+        ))
+        let session = try XCTUnwrap(workspace.viewer(forRunId: "run")?.session)
+        let selected = NavigatorActivity(executionId: "execution", taskId: "root", runId: "run")
+        let hostView = NSHostingView(rootView: WorkNavigatorTerminalSlot(
+            selected: selected, ended: false, isLive: true, isActive: true, workspace: workspace
+        ).frame(width: 400, height: 300))
+        hostView.frame = NSRect(x: 0, y: 0, width: 400, height: 300)
+        func settle() {
+            for _ in 0..<3 {
+                hostView.layoutSubtreeIfNeeded()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+        }
+        settle()
+        XCTAssertFalse(containsTerminalClaimView(hostView), "No host yet: the pending notice shows")
+        // Only the session publishes when its host is created; the workspace
+        // and navigator models are untouched.
+        let terminal = GhosttyTerminalHostView(
+            runtime: GhosttyRuntime.shared, session: session, launchSpec: session.launchSpec,
+            paneMonitorEnabled: false, surfaceCreationEnabled: false
+        )
+        session.attach(hostView: terminal)
+        settle()
+        XCTAssertTrue(containsTerminalClaimView(hostView), "The late host attach re-renders the slot")
     }
 
     func testCollapsedWorkspaceLayoutsRenderAtNarrowAndWideWidths() throws {

@@ -9,8 +9,8 @@ import UpdateCore
 /// example `working-agent`) opens the Agent tab instead of Activity.
 ///
 /// Isolated captures do not mount Agents Ghostty surfaces, so the Agent tab
-/// of a working root shows its "Starting the agent…" pane notice rather than
-/// a live PTY; the other states show their plain statement of the last run.
+/// of a working root shows its "Connecting to the agent pane…" notice rather
+/// than a live PTY; the other states show their plain statement of the last run.
 @MainActor
 enum BossNavigatorActivityCapture {
     private static var window: NSWindow?

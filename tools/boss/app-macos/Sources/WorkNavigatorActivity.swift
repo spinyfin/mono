@@ -46,9 +46,13 @@ struct WorkNavigatorActivity: View {
         let executionID: String?
     }
 
-    private func failedStatus(_ status: String?) -> Bool {
+    /// Execution statuses that mean a run did not complete. Shared with the
+    /// Agent tab so both tabs agree on whether the last run failed.
+    static func isFailedStatus(_ status: String?) -> Bool {
         ["failed", "abandoned", "cancelled", "orphaned"].contains(status ?? "")
     }
+
+    private func failedStatus(_ status: String?) -> Bool { Self.isFailedStatus(status) }
 
     var failureTarget: FailureTarget {
         let family = model.navigatorFamily(of: root)

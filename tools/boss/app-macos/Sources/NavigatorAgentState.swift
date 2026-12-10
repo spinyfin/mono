@@ -8,6 +8,9 @@ enum NavigatorAgentState: Equatable {
     case live
     /// A run is genuinely being spawned and has no worker to show yet.
     case spawning
+    /// The engine lists a run but the worker store has not reported on it, so
+    /// nothing says whether it is starting, running or gone.
+    case connecting
     /// The last run finished or its worker is gone.
     case ended(transcript: TranscriptViewerRef?)
     /// The last run failed. `summary` is the engine's recorded error, if any.
@@ -19,7 +22,7 @@ enum NavigatorAgentState: Equatable {
     var showsPane: Bool {
         switch self {
         case .live, .spawning: true
-        case .ended, .failed, .neverStarted: false
+        case .connecting, .ended, .failed, .neverStarted: false
         }
     }
 }
@@ -50,9 +53,14 @@ extension NavigatorAgentState {
         if let selected = inputs.selected, inputs.selectedIsListed {
             let transcript = Self.transcript(selected)
             switch inputs.worker {
-            // A run the engine lists with no worker report yet has been
-            // dispatched but not attached: it is still being created.
-            case .spawning, nil: return .spawning
+            case .spawning: return .spawning
+            // Absence from the worker store is not evidence of anything: only
+            // an engine failure or a "starting" wait says more than "unknown".
+            case nil:
+                if inputs.failedWait {
+                    return .failed(summary: inputs.failureSummary, transcript: inputs.failureTranscript ?? transcript)
+                }
+                return inputs.starting ? .spawning : .connecting
             case .errored: return .failed(summary: inputs.failureSummary, transcript: transcript)
             case .terminated: return .ended(transcript: transcript)
             case .working, .waitingForInput, .waitingOnWork, .waitOverdue, .idle: return .live
