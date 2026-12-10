@@ -472,3 +472,51 @@ fn operator_questions_must_not_leak_engine_jargon_or_execution_ids() {
     };
     assert!(allowed.validate_no_cli_instructions().is_ok());
 }
+
+#[test]
+fn small_overage_allowance_math_and_formatting() {
+    assert_eq!(super::FileCountBypassSpec::SMALL_OVERAGE_NUMERATOR, 11);
+    assert_eq!(super::FileCountBypassSpec::SMALL_OVERAGE_DENOMINATOR, 10);
+
+    assert_eq!(super::FileCountBypassSpec::small_overage_max_files(30), 33);
+    assert!(!super::FileCountBypassSpec::new(30, 30).is_within_small_overage());
+    assert!(super::FileCountBypassSpec::new(31, 30).is_within_small_overage());
+    assert!(super::FileCountBypassSpec::new(33, 30).is_within_small_overage());
+    assert!(!super::FileCountBypassSpec::new(34, 30).is_within_small_overage());
+
+    assert_eq!(super::FileCountBypassSpec::small_overage_max_files(25), 28);
+    assert!(super::FileCountBypassSpec::new(28, 25).is_within_small_overage());
+    assert!(!super::FileCountBypassSpec::new(29, 25).is_within_small_overage());
+
+    assert_eq!(super::FileCountBypassSpec::small_overage_max_files(0), 0);
+    assert!(!super::FileCountBypassSpec::new(0, 0).is_within_small_overage());
+    assert!(!super::FileCountBypassSpec::new(1, 0).is_within_small_overage());
+
+    let spec = super::FileCountBypassSpec::new(33, 30);
+    assert_eq!(
+        spec.small_overage_summary(),
+        "33 / 30 files: within small-overage allowance"
+    );
+    assert_eq!(
+        spec.small_overage_bypass_directive(),
+        "BYPASS_CHANGE_FILE_COUNT=Small-overage allowance: 33 / 30 files (within 33-file allowance)"
+    );
+}
+
+#[test]
+fn no_section_stops_before_details() {
+    assert_eq!(
+        explanation_no_section(
+            "Context:\nContext\nYes:\nYes\nNo:\n  Ship the smaller change.\n\n Keep the rest.\nRecommendation:\nYes\nDetails:\nNo:\nStay blocked."
+        ),
+        Some("Ship the smaller change. Keep the rest.".into())
+    );
+    assert_eq!(explanation_no_section("Context:\nNo answer section"), None);
+    assert_eq!(
+        explanation_section(
+            "Context:\nC\nSplit:\nLand the first PR.\nBypass limit:\n Keep one PR.\nRecommendation:\nBypass limit",
+            "Bypass limit:"
+        ),
+        Some("Keep one PR.".into())
+    );
+}
