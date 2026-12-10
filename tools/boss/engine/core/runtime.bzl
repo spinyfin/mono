@@ -195,6 +195,7 @@ def runtime_libraries():
             "//tools/boss/engine/pr-review-sources",
             "//tools/boss/engine/pr-template",
             "//tools/boss/engine/recovery",
+            "//tools/boss/engine/settings",
             "//tools/boss/engine/review-guide",
             "//tools/boss/engine/spoke-hub",
             "//tools/boss/engine/ssh-transport",

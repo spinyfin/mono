@@ -1339,6 +1339,7 @@ dependencies = [
  "boss-engine-planner-validation",
  "boss-engine-recovery",
  "boss-engine-recovery-fixtures",
+ "boss-engine-settings",
  "boss-engine-stdout-progress",
  "boss-engine-storage-values",
  "boss-engine-structured-call",
@@ -1400,6 +1401,20 @@ dependencies = [
  "tonic",
  "tracing",
  "wiremock",
+]
+
+[[package]]
+name = "boss-engine-settings"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bon",
+ "boss-engine-host-load",
+ "boss-engine-offsite-backup",
+ "serde",
+ "tempfile",
+ "toml",
+ "tracing",
 ]
 
 [[package]]

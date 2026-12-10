@@ -1,0 +1,17 @@
+[package]
+name = "boss-engine-settings"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+anyhow = { workspace = true }
+bon = { workspace = true }
+boss-engine-host-load = { path = "../host-load" }
+boss-engine-offsite-backup = { path = "../offsite-backup" }
+serde = { workspace = true, features = ["derive"] }
+toml = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

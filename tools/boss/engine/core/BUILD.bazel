@@ -1089,6 +1089,7 @@ sh_test(
         "//tools/boss/engine/app:srcs",
         "//tools/boss/engine/driver:srcs",
         "//tools/boss/engine/execution-runner:srcs",
+        "//tools/boss/engine/settings:srcs",
         "//tools/boss/protocol:srcs",
     ],
 )
