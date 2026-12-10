@@ -569,6 +569,14 @@ http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "ht
 # Match headcrash's collector; fetched by the explicit host installer only.
 http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
 
+# Offline application/reuse tests for the exact source in build-worker.sh.
+http_file(
+    name = "nativelink_hub_source",
+    downloaded_file_path = "nativelink-1.8.6.tar.gz",
+    sha256 = "87972aebb8884b0e3d1db06a2250597f20f85397b9cf35120b407d4a9d51965e",
+    urls = ["https://api.github.com/repos/TraceMachina/nativelink/tarball/37f3b206a8e6d55613abae2b18a0665fff24e096"],
+)
+
 http_file(
     name = "buildkite_agent_metrics_linux_amd64",
     downloaded_file_path = "buildkite-agent-metrics",

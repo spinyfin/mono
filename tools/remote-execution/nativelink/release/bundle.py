@@ -77,6 +77,13 @@ def pack(repo, binaries, output, version, platform):
         root = Path(temp)
         for name in ("nativelink", "release-probe"):
             shutil.copy2(binaries / name, root / name)
+        if platform == "linux-x86_64":
+            # The hub is a separate artifact, installed by the owner during a
+            # maintenance window. The worker controller never installs it.
+            (root / "hub").mkdir()
+            shutil.copy2(binaries / "hub/nativelink", root / "hub/nativelink")
+            for name in ("hub.json5", "worker-slots-exporter.py"):
+                shutil.copy2(source / name, root / "hub" / name)
         # Preserve the pinned upstream's license with the binary.
         shutil.copy2(binaries / "LICENSE", root / "LICENSE")
         for path in (source / "release").glob("*.py"):

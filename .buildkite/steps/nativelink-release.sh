@@ -58,6 +58,8 @@ case "${1:-}" in
       with_signing_env bash "${release}/../build-worker.sh" --src "$source_dir" --out "$binaries"
     else
       bash "${release}/../build-worker.sh" --src "$source_dir" --out "$binaries"
+      bash "${release}/../build-worker.sh" --role hub \
+        --src "${source_dir}-hub" --out "${binaries}/hub"
     fi
     bazel build --remote_download_outputs=toplevel //tools/remote-execution/nativelink/release-probe:release-probe
     bazel test //tools/remote-execution/nativelink/release-probe:release-probe_test //tools/remote-execution:release_test

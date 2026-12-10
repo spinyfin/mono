@@ -311,14 +311,12 @@ fi
 # Hub restart exporter (textfile) and slots/CAS exporter.
 # ---------------------------------------------------------------------------
 
-# CAS cap: 95% of the store filesystem, minus 5 GB for the action cache.
-# The live hub.env value is that formula; the number stays on the host.
-grep -q -E '^//   NL_HUB_CAS_MAX_BYTES   Size of the CAS in bytes. 95% of the filesystem' "$hub" ||
-  fail "hub.json5 must size NL_HUB_CAS_MAX_BYTES at 95% of the filesystem"
-grep -q -F 'minus 5 GB for the' "$hub" ||
-  fail "hub.json5 must subtract 5 GB from the CAS cap for the action cache"
-grep -q -F 'NL_HUB_CAS_MAX_BYTES=<95% of that filesystem, minus 5 GB, in bytes>' "$readme" ||
-  fail "README.md's hub.env example must size the CAS at 95% minus 5 GB"
+# The new namespace shares disk with the retained raw CAS. The old single-CAS
+# sizing rule cannot be used until the owner removes the rollback namespace.
+grep -q -F 'Physical CAS cap; reserve the retained raw CAS' "$hub" ||
+  fail "hub.json5 must reserve the retained raw CAS before sizing the new CAS"
+grep -q -F '5 GB action cache' "$hub" ||
+  fail "hub.json5 must reserve space for the action cache"
 
 # Restart exporter: reads the system unit as root, writes node_exporter's
 # textfile directory atomically, never restarts the hub.
@@ -359,7 +357,7 @@ grep -q -F '/admin/scheduler/MAIN_SCHEDULER/workers' "$slots_exporter" ||
   fail "worker-slots-exporter.py must ask the admin API about MAIN_SCHEDULER"
 grep -q -F 'IN_MOVED_TO into' "$slots_exporter" ||
   fail "worker-slots-exporter.py must keep its comments on inotify insert/eviction counters"
-grep -q -F 'A walk of cas-content/d2 every 15 min' "$slots_exporter" ||
+grep -q -F 'A walk of cas-zstd-content-v1/d2 every 15 min' "$slots_exporter" ||
   fail "worker-slots-exporter.py must keep its comments on the 15-minute low-priority walk"
 grep -q -F 'time.sleep(900)' "$slots_exporter" ||
   fail "worker-slots-exporter.py must walk the CAS every 15 minutes"
@@ -418,7 +416,7 @@ sed -n -E 's/^  "([a-z0-9-]+\.patch) ([a-z-]+) ((Darwin|Linux)(,(Darwin|Linux))*
 # takes.
 reported_version() {
   local markers
-  markers="$(awk -v r="$1" -v p="$2" '$4 == r && ("," $3 ",") ~ ("," p ",") { s = s (s == "" ? "" : ".") $2 } END { print s }' "$patch_list")"
+  markers="$(awk -v r="$1" -v p="$2" '$4 == r && $2 != "-" && ("," $3 ",") ~ ("," p ",") { s = s (s == "" ? "" : ".") $2 } END { print s }' "$patch_list")"
   [[ -n "$markers" ]] && echo "${version}+${markers}"
 }
 

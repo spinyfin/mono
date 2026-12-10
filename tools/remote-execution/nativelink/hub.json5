@@ -12,10 +12,9 @@
 // variable that is not set fails the start; nothing has a default.
 //
 //   NL_HUB_DATA            Directory for the stores, on the internal disk.
-//   NL_HUB_CAS_MAX_BYTES   Size of the CAS in bytes. 95% of the filesystem
-//                          that holds NL_HUB_DATA, minus 5 GB for the
-//                          action cache: the store evicts at this size,
-//                          and a store that fills its disk first stalls.
+//   NL_HUB_CAS_MAX_BYTES   Physical CAS cap; reserve the retained raw CAS,
+//                          5 GB action cache, other users and staging first.
+//                          See release/README.md before the namespace switch.
 //   NL_HUB_CLIENT_LISTEN   <address>:<port> for Bazel clients and workers'
 //                          cache traffic. Clients name it as
 //                          grpc://<host>:<port>.
@@ -25,10 +24,24 @@
   stores: [
     {
       name: "CAS_MAIN_STORE",
-      filesystem: {
-        content_path: "${NL_HUB_DATA}/cas-content",
-        temp_path: "${NL_HUB_DATA}/cas-tmp",
-        eviction_policy: { max_bytes: "${NL_HUB_CAS_MAX_BYTES}" },
+      // Must be the immediate instance store for wire passthrough. Never
+      // point this backend at cas-content: raw and zstd entries share keys.
+      compression: {
+        compression_algorithm: {
+          zstd: {
+            temp_path: "${NL_HUB_DATA}/cas-zstd-stage-v1",
+            // Preserve uploaded frames; identity uploads encode once at level 3.
+            compression_level: 3,
+            max_recompression_size: 0,
+          },
+        },
+        backend: {
+          filesystem: {
+            content_path: "${NL_HUB_DATA}/cas-zstd-content-v1",
+            temp_path: "${NL_HUB_DATA}/cas-zstd-tmp-v1",
+            eviction_policy: { max_bytes: "${NL_HUB_CAS_MAX_BYTES}" },
+          },
+        },
       },
     },
     // completeness_checking: a cached result is only served while every

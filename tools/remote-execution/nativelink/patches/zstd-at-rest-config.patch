@@ -1,0 +1,1165 @@
+NativeLink zstd at-rest CAS: config.
+
+Applies to NativeLink v1.8.6 (37f3b206a8e6d55613abae2b18a0665fff24e096).
+Apply after compressed-upload-restart.patch and duration-histogram-buckets.patch.
+Upstream: https://github.com/TraceMachina/nativelink/pull/2641
+Commit: 0fc7ba343250d103dcba3a4458eb0b3c0c67ff7a
+Upstream merge base: df7de0dca26a025064740283a8d8dc3718d7e89d
+See zstd-at-rest.md for backport changes and the ordered patch series.
+
+diff --git a/.github/styles/config/vocabularies/TraceMachina/accept.txt b/.github/styles/config/vocabularies/TraceMachina/accept.txt
+--- a/.github/styles/config/vocabularies/TraceMachina/accept.txt
++++ b/.github/styles/config/vocabularies/TraceMachina/accept.txt
+@@ -206,6 +206,7 @@
+ [Tt]oolchainize
+ [Tt]oolchainized
+ [Vv]endored
++[Vv]alidator
+ dev_dependency
+ Fumadocs
+ Turborepo
+@@ -503,3 +504,24 @@
+ OSS
+ AccessKey
+ SigV4
++[Pp]assthrough
++[Rr]ecompression
++[Rr]ecompressions
++[Dd]ecodable
++libzstd
++windowLog
++[Ss]eekable
++[Tt]ranscodes
++[Ii]nterop
++[Dd]esynchronization
++max_recompression_size
++EXDEV
++[Oo]bservability
++[Uu]nguessable
++fsync
++max_concurrent_staged_uploads
++max_concurrent_identity_ops
++max_inline_commit_size
++stage_timeout_s
++commit_timeout_s
++compressed_upload_idle_timeout_s
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3304,6 +3304,7 @@
+  "webpki-roots",
+  "wincode",
+  "zip",
++ "zstd",
+ ]
+ 
+ [[package]]
+diff --git a/deployment-examples/docker-compose/README.md b/deployment-examples/docker-compose/README.md
+--- a/deployment-examples/docker-compose/README.md
++++ b/deployment-examples/docker-compose/README.md
+@@ -128,6 +128,7 @@
+ 
+ - [`docker-compose.yml`](./docker-compose.yml) - Docker Compose file for single worker deployment
+ - [`local-storage-cas.json5`](./local-storage-cas.json5) - Local storage CAS configuration for single worker
++- [`local-storage-cas-zstd.json5`](./local-storage-cas-zstd.json5) - Same, but the CAS selects `compression_algorithm.zstd` to keep blobs as zstd at rest for byte-for-byte `--remote_cache_compression` passthrough (see the file's header comment for the dedicated-namespace and placement rules)
+ - [`scheduler.json5`](./scheduler.json5) - Scheduler configuration for single worker deployment
+ - [`worker.json5`](./worker.json5) - Worker configuration for single worker deployment
+ 
+diff --git a/deployment-examples/docker-compose/local-storage-cas-zstd.json5 b/deployment-examples/docker-compose/local-storage-cas-zstd.json5
+new file mode 100644
+--- /dev/null
++++ b/deployment-examples/docker-compose/local-storage-cas-zstd.json5
+@@ -0,0 +1,242 @@
++// Variant of `local-storage-cas.json5` that stores CAS blobs as zstd streams
++// at rest via the `zstd` algorithm of `compression`, instead of raw bytes
++// behind `compression` with its `lz4` algorithm.
++//
++// The payoff over plain `compression`: a Bazel client built with
++// `--remote_cache_compression` (enabled below via `remote_cache_compression`
++// on the `capabilities` service) gets served the stored zstd bytes
++// byte-for-byte on a cache hit — no decompress-then-recompress round trip at
++// the gRPC boundary. Identity clients (no `--remote_cache_compression`) are
++// unaffected: they still get plain decompressed bytes.
++//
++// Read this whole comment block before adapting this file. `compression` with
++// the `zstd` algorithm has deployment constraints that are not optional
++// footnotes; getting them wrong
++// either silently corrupts a mixed namespace or forces a cache flush later.
++// Full explanation:
++// https://github.com/TraceMachina/nativelink/blob/main/web/apps/docs/content/docs/reference/nativelink-config/store-overview.mdx
++//
++// 1. DEDICATED, EMPTY NAMESPACE ONLY. The `compression.backend` below,
++//    when `compression_algorithm.zstd` is selected,
++//    (`CAS_ZSTD_CONTENT_STORE`, and the paths it writes) must never be shared
++//    with a store, instance, or NativeLink version that reads or writes those
++//    same keys as raw bytes. The digest key is identical either way, raw CAS
++//    values are unstructured (a raw blob can legitimately start with the
++//    zstd magic number), so there is no safe way to sniff which encoding an
++//    entry is in. That's why this file uses brand-new `*-cas-zstd` paths
++//    instead of the `content_path-cas` paths from `local-storage-cas.json5` —
++//    reusing those would mix raw and zstd values under one namespace.
++//
++// 2. NO IN-PLACE MIGRATION. Selecting `compression_algorithm.zstd` for an existing
++//    populated CAS, or turning it back off, both require a cache flush (or
++//    cutting over to a new namespace as done here) — not an in-place
++//    conversion. The same applies to a rolling/mixed-version deploy against
++//    one shared namespace: unsupported, because some replicas would write
++//    raw and others zstd to the same keys.
++//
++// 3. PLACEMENT: the `compression` store with `compression_algorithm.zstd` must
++//    be the store an instance/service points at directly for the passthrough
++//    optimization above to apply. Wrappers such
++//    as `fast_slow`, `dedup`, `existence_cache`, `cache_metrics`, `shard`,
++//    `ref_store`, and `size_partitioning` are fine *inside* it (they then
++//    operate on the physical zstd stream). A wrapper placed *outside*
++//    the zstd compression store (e.g. `verify` around it) is still correct,
++//    but forces that wrapper to decode the stream, which disables passthrough at that
++//    boundary.
++//
++// 4. CAS-ONLY. `compression_algorithm.zstd` only supports digest-keyed CAS entries; never
++//    point an AC store at it (`AC_MAIN_STORE` below stays plain `filesystem`).
++{
++  stores: [
++    {
++      name: "CAS_MAIN_STORE",
++      compression: {
++        compression_algorithm: {
++          zstd: {
++            // Staging directory for upload validation. MUST be on the same
++            // filesystem as the `filesystem` backend's `content_path` below:
++            // that backend commits a staged upload with rename(2), which fails
++            // with EXDEV across filesystems. Kept on the same
++            // `/root/.cache/nativelink` tree here for exactly that reason.
++            temp_path: "/root/.cache/nativelink/tmp_path-cas-zstd-stage",
++
++            // Reject a compressed upload over this many wire bytes with
++            // RESOURCE_EXHAUSTED rather than staging it.
++            max_compressed_upload_size: "512MiB",
++
++            // How many uploads may hold a staged file at once. Sizes worst-case
++            // temp disk usage together with max_compressed_upload_size:
++            //   max_concurrent_staged_uploads * max_compressed_upload_size
++            // Recompression adds no staging file (it reuses the same
++            // descriptor), but does hold up to max_recompression_size in memory.
++            // Monitor `temp_path` against the disk bound.
++            max_concurrent_staged_uploads: 4,
++
++            // How many uncompressed (identity) reads and writes to admit at
++            // once. Identity clients — anything without
++            // --remote_cache_compression — are encoded/decoded on a blocking
++            // thread held for the whole transfer, so this bound keeps a flood of
++            // slow identity clients from starving the process-wide blocking pool
++            // that filesystem I/O also uses.
++            max_concurrent_identity_ops: 256,
++
++            // Level used to encode uploads this store compresses itself, and to
++            // re-encode incoming compressed uploads when
++            // max_recompression_size > 0. Omit for the default of 3.
++            //
++            // Valid range is 1..=19 — enforced at startup. This is *not* the
++            // full zstd range (up to 22): standard levels 1-19 cap the encoded
++            // frame's window size at windowLog <= 23 (<= 8MiB), which every
++            // Bazel/zstd-jni client can decode with plain libzstd defaults.
++            // Bazel's decoder never calls setLongMax, so its hard ceiling is
++            // windowLog <= 27 (128MiB) - 19 keeps a large margin under that and
++            // is what caps the field, not a smaller "safe zstd" limit. Long-
++            // distance matching and dictionaries are never enabled by this
++            // store.
++            //
++            // 9 is a general-purpose default here: it costs a fraction of level
++            // 19's CPU per byte. Raise it toward 19 for an archival cache whose
++            // blobs are read far more often than written.
++            compression_level: 9,
++
++            // Recompression is only attempted for uploads whose *decoded* size
++            // is within this bound, and the smaller of the original and
++            // re-encoded stream is kept. 0 disables recompression entirely (an
++            // incoming compressed stream is always stored as-is), while still
++            // letting `compression_level` pick the level used for brand-new,
++            // non-precompressed uploads. A positive value requires
++            // `compression_level`; without it, startup fails rather than
++            // silently doing nothing.
++            max_recompression_size: "64MiB",
++
++            // Concurrent recompressions admitted by this store instance.
++            // Recompression is best-effort: an upload that finds every slot busy
++            // commits its original stream rather than queueing, so a small pool
++            // here throttles recompression without throttling uploads.
++            max_concurrent_recompressions: 1,
++
++            // Compressed uploads at or below this size are validated and
++            // committed straight from memory, with no staging file and no
++            // fsync. BatchUpdateBlobs payloads are small and numerous, so a
++            // per-blob disk round trip would dominate their cost.
++            max_inline_commit_size: "4MiB",
++
++            // Total time one upload may spend being validated and staged,
++            // measured from admission to a staging slot. Unlike the ByteStream
++            // per-message idle timeout, continuous slow progress does NOT reset
++            // it. On expiry the blocking validator retains its slot and cleanup
++            // guard until its input closes; ByteStream closes that input when
++            // the store fails. Size this against max_compressed_upload_size and
++            // the slowest upload bandwidth worth serving.
++            stage_timeout_s: 600,
++
++            // Time budget for a staged upload's optional recompression plus the
++            // inner-store commit, after the client stream is done. Bounds a
++            // stalled backend holding a staging slot.
++            commit_timeout_s: 300,
++          },
++        },
++
++        // MUST be a brand-new/empty namespace — see note 1 above. Everything
++        // under `backend` here is a complete, dedicated CAS stack; nothing
++        // else in this file (or any other deployment) may read or write it
++        // as raw bytes.
++        backend: {
++          fast_slow: {
++            fast: {
++              memory: {
++                eviction_policy: {
++                  // 500mb. Absorbs hot re-reads without touching disk.
++                  max_bytes: 500000000,
++                },
++              },
++            },
++            slow: {
++              filesystem: {
++                content_path: "/root/.cache/nativelink/content_path-cas-zstd",
++                temp_path: "/root/.cache/nativelink/tmp_path-cas-zstd",
++                eviction_policy: {
++                  // 10gb.
++                  max_bytes: 10000000000,
++                },
++              },
++            },
++          },
++        },
++      },
++    },
++    {
++      // Holds blob-to-chunks layouts for the SplitBlob/SpliceBlob RPCs used
++      // by Bazel's --experimental_remote_cache_chunking. Must not verify
++      // digests and must not be the same store as the CAS.
++      name: "CHUNK_INDEX_STORE",
++      filesystem: {
++        content_path: "/root/.cache/nativelink/content_path-chunk-index",
++        temp_path: "/root/.cache/nativelink/tmp_path-chunk-index",
++        eviction_policy: {
++          // 100mb.
++          max_bytes: 100000000,
++        },
++      },
++    },
++    {
++      // Plain filesystem store: zstd compression is CAS-only (note 4 above), so
++      // the AC never goes anywhere near it.
++      name: "AC_MAIN_STORE",
++      filesystem: {
++        content_path: "/root/.cache/nativelink/content_path-ac",
++        temp_path: "/root/.cache/nativelink/tmp_path-ac",
++        eviction_policy: {
++          // 500mb.
++          max_bytes: 500000000,
++        },
++      },
++    },
++  ],
++  servers: [
++    {
++      listener: {
++        http: {
++          socket_address: "0.0.0.0:50051",
++        },
++      },
++      services: {
++        cas: [
++          {
++            cas_store: "CAS_MAIN_STORE",
++
++            // Optional: enables content-defined chunking
++            // (SplitBlob/SpliceBlob) for Bazel clients running with
++            // --experimental_remote_cache_chunking.
++            experimental_chunking: {
++              index_store: "CHUNK_INDEX_STORE",
++            },
++          },
++        ],
++        ac: [
++          {
++            ac_store: "AC_MAIN_STORE",
++          },
++        ],
++        capabilities: [
++          {
++            // Advertises zstd to clients so ByteStream/CAS RPCs accept and
++            // serve compressed-blobs/zstd/... payloads. This is what makes
++            // the byte-for-byte passthrough in the zstd compression store reachable —
++            // without it, every client uses identity transfers and
++            // zstd compression still stores zstd at rest, but every read pays
++            // a decompress.
++            remote_cache_compression: true,
++          },
++        ],
++        bytestream: {
++          cas_stores: {
++            "": "CAS_MAIN_STORE",
++          },
++        },
++        fetch: {},
++        push: {},
++      },
++    },
++  ],
++}
+diff --git a/nativelink-config/examples/stores-config.json5 b/nativelink-config/examples/stores-config.json5
+--- a/nativelink-config/examples/stores-config.json5
++++ b/nativelink-config/examples/stores-config.json5
+@@ -184,7 +184,7 @@
+            "content_path": "/tmp/nativelink/data/content_path-cas",
+            "temp_path": "/tmp/nativelink/data/tmp_path-cas",
+            "eviction_policy": {
+-             "max_bytes": "2gb",
++             "max_bytes": "2gb"
+            }
+          }
+        }
+@@ -192,6 +192,30 @@
+     },
+     {
+       name: "13",
++      "compression": {
++       "compression_algorithm": {
++         "zstd": {
++           "temp_path": "/var/tmp/nativelink-zstd",
++           "max_compressed_upload_size": "512MiB",
++           "max_concurrent_staged_uploads": 4,
++           "max_concurrent_identity_ops": 256,
++           "compression_level": 9,
++           "max_recompression_size": "64MiB",
++           "max_concurrent_recompressions": 1,
++           "max_inline_commit_size": "4MiB",
++           "stage_timeout_s": 600,
++           "commit_timeout_s": 300
++         }
++       },
++       "backend": {
++         "memory": {
++           "eviction_policy": { "max_bytes": "10GiB" }
++         }
++       }
++     }
++    },
++    {
++      name: "14",
+       "dedup": {
+        "index_store": {
+          "memory": {
+@@ -230,7 +254,7 @@
+      }
+     },
+     {
+-      name: "14",
++      name: "15",
+       "existence_cache": {
+        "backend": {
+          "memory": {
+@@ -246,7 +270,7 @@
+      }
+     },
+     {
+-      name: "15",
++      name: "16",
+       "fast_slow": {
+        "fast": {
+          "filesystem": {
+@@ -269,7 +293,7 @@
+      }
+     },
+     {
+-      name: "16",
++      name: "17",
+       "shard": {
+        "stores": [
+         {
+@@ -285,7 +309,7 @@
+      }
+     },
+     {
+-      name: "17",
++      name: "18",
+       "filesystem": {
+        "content_path": "/tmp/nativelink/data-worker-test/content_path-cas",
+        "temp_path": "/tmp/nativelink/data-worker-test/tmp_path-cas",
+@@ -295,13 +319,13 @@
+      }
+     },
+     {
+-      name: "18",
++      name: "19",
+       "ref_store": {
+        "name": "FS_CONTENT_STORE"
+      }
+     },
+     {
+-      name: "19",
++      name: "20",
+       "size_partitioning": {
+        "size": "128mib",
+        "lower_store": {
+@@ -318,7 +342,7 @@
+      }
+     },
+     {
+-      name: "20",
++      name: "21",
+       "grpc": {
+        "instance_name": "main",
+        "endpoints": [
+@@ -339,7 +363,7 @@
+      }
+     },
+     {
+-      name: "21",
++      name: "22",
+       "redis_store": {
+        "addresses": [
+          "redis://127.0.0.1:6379/",
+@@ -348,11 +372,11 @@
+      }
+     },
+     {
+-      name: "22",
++      name: "23",
+       "noop": {}
+     },
+     {
+-      name: "23",
++      name: "24",
+       "experimental_mongo": {
+          "connection_string": "mongodb://localhost:27017",
+          "database": "nativelink",
+diff --git a/nativelink-config/src/backcompat.rs b/nativelink-config/src/backcompat.rs
+--- a/nativelink-config/src/backcompat.rs
++++ b/nativelink-config/src/backcompat.rs
+@@ -117,6 +117,7 @@
+                         persist_stream_on_disconnect_timeout_s: old_config
+                             .persist_stream_on_disconnect_timeout_s,
+                         recover_unknown_uuid_resumes: true,
++                        compressed_upload_idle_timeout_s: 0,
+                     },
+                 })
+                 .collect();
+diff --git a/nativelink-config/src/cas_server.rs b/nativelink-config/src/cas_server.rs
+--- a/nativelink-config/src/cas_server.rs
++++ b/nativelink-config/src/cas_server.rs
+@@ -441,6 +441,21 @@
+     )]
+     pub persist_stream_on_disconnect_timeout_s: usize,
+ 
++    /// How long, in seconds, to wait for the *next* `WriteRequest` of a
++    /// compressed (`compressed-blobs/...`) upload before failing it with
++    /// `DEADLINE_EXCEEDED`. A client that keeps making progress resets the
++    /// deadline on every message, so this never rejects a large upload — it
++    /// bounds a client that opens a compressed write, takes a store slot, then
++    /// stalls or never sends `finish_write`.
++    ///
++    /// Default: 60 seconds
++    #[serde(
++        default,
++        deserialize_with = "convert_duration_with_shellexpand",
++        skip_serializing_if = "is_default"
++    )]
++    pub compressed_upload_idle_timeout_s: usize,
++
+     /// Recover a resumed upload (a write whose first offset is nonzero) that
+     /// reaches an instance holding no state for its UUID, which happens when
+     /// several instances sit behind a load balancer without session affinity.
+@@ -465,6 +480,7 @@
+             max_bytes_per_stream: 0,
+             persist_stream_on_disconnect_timeout_s: 0,
+             recover_unknown_uuid_resumes: true,
++            compressed_upload_idle_timeout_s: 0,
+         }
+     }
+ }
+diff --git a/nativelink-config/src/stores.rs b/nativelink-config/src/stores.rs
+--- a/nativelink-config/src/stores.rs
++++ b/nativelink-config/src/stores.rs
+@@ -337,7 +337,7 @@
+     /// is a concern it is often faster and more efficient to use this
+     /// store before those stores.
+     ///
+-    /// **Example JSON Config:**
++    /// **LZ4 example:**
+     /// ```json
+     /// "compression": {
+     ///   "compression_algorithm": {
+@@ -348,12 +348,49 @@
+     ///       "content_path": "/tmp/nativelink/data/content_path-cas",
+     ///       "temp_path": "/tmp/nativelink/data/tmp_path-cas",
+     ///       "eviction_policy": {
+-    ///         "max_bytes": "2gb",
++    ///         "max_bytes": "2gb"
+     ///       }
+     ///     }
+     ///   }
+     /// }
+     /// ```
++    ///
++    /// **Zstd example:**
++    /// ```json
++    /// "compression": {
++    ///   "compression_algorithm": {
++    ///     "zstd": {
++    ///       "temp_path": "/var/tmp/nativelink-zstd",
++    ///       "max_compressed_upload_size": "512MiB",
++    ///       "max_concurrent_staged_uploads": 4,
++    ///       "max_concurrent_identity_ops": 256,
++    ///       "compression_level": 9,
++    ///       "max_recompression_size": "64MiB",
++    ///       "max_concurrent_recompressions": 1,
++    ///       "max_inline_commit_size": "4MiB",
++    ///       "stage_timeout_s": 600,
++    ///       "commit_timeout_s": 300
++    ///     }
++    ///   },
++    ///   "backend": {
++    ///     "memory": {
++    ///       "eviction_policy": { "max_bytes": "10GiB" }
++    ///     }
++    ///   }
++    /// }
++    /// ```
++    ///
++    /// The `zstd` algorithm keeps CAS blobs as zstd streams at rest and serves them
++    /// byte-for-byte to `--remote_cache_compression` clients. Its `backend` MUST be
++    /// a new or empty dedicated namespace, never shared with processes that read or
++    /// write the same keys as raw bytes. Rollout and rollback require a cache flush
++    /// or new namespace — there is no in-place migration.
++    ///
++    /// For byte-for-byte passthrough, this compression store must be the store the
++    /// instance points at directly. `fast_slow`, `dedup`, `existence_cache`,
++    /// `cache_metrics`, `shard`, `ref`, and `size_partitioning` may appear **inside**
++    /// its `backend`. Any wrapper **outside** it is correct but disables passthrough
++    /// at that boundary.
+     ///
+     Compression(Box<CompressionSpec>),
+ 
+@@ -1295,7 +1332,7 @@
+     pub max_decode_block_size: u32,
+ }
+ 
+-#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy)]
++#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+ #[serde(rename_all = "snake_case")]
+ #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+ pub enum CompressionAlgorithm {
+@@ -1307,6 +1344,11 @@
+     ///
+     /// see: <https://lz4.github.io/lz4/>
+     Lz4(Lz4Config),
++
++    /// Zstd compression keeps blobs as standard zstd streams at rest. When this
++    /// compression store is directly configured for an instance, zstd wire-compression
++    /// clients can receive the stored stream byte-for-byte.
++    Zstd(ZstdConfig),
+ }
+ 
+ #[derive(Serialize, Deserialize, Debug, Clone)]
+@@ -1322,6 +1364,89 @@
+ 
+     /// The compression algorithm to use.
+     pub compression_algorithm: CompressionAlgorithm,
++}
++
++#[derive(Serialize, Deserialize, Debug, Default, PartialEq, Eq, Clone)]
++#[serde(deny_unknown_fields)]
++#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
++pub struct ZstdConfig {
++    /// Operator-controlled staging directory for validation. Put it on the same
++    /// filesystem as the `content_path` of a `filesystem` backend: that backend
++    /// commits by `rename(2)`, which fails with `EXDEV` across filesystems.
++    #[serde(default, deserialize_with = "convert_string_with_shellexpand")]
++    pub temp_path: String,
++
++    /// Max compressed wire bytes accepted by an upload. Exceeding it returns
++    /// `RESOURCE_EXHAUSTED`. Accepts "512MiB"-style strings.
++    #[serde(default, deserialize_with = "convert_data_size_with_shellexpand")]
++    pub max_compressed_upload_size: u64,
++
++    /// Max uploads holding staging files at once. `0` means "use default 4"
++    /// at construction time.
++    /// Default: 0
++    #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
++    pub max_concurrent_staged_uploads: usize,
++
++    /// Max concurrent uncompressed (identity) reads and writes this store will
++    /// admit. Each one occupies a blocking thread for the whole transfer, so
++    /// this bound keeps a flood of slow identity clients from starving the
++    /// process-wide blocking pool that filesystem I/O also uses. `0` means "use
++    /// default 256" at construction time.
++    /// Default: 0
++    #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
++    pub max_concurrent_identity_ops: usize,
++
++    /// Level used to encode uploads this store compresses itself (identity
++    /// uploads) and, when `max_recompression_size > 0`, to re-encode incoming
++    /// compressed uploads. Omitted uses level 3. Validated `1..=19` at startup.
++    pub compression_level: Option<i32>,
++
++    /// Max uncompressed blob size eligible for optional recompression of an
++    /// already-compressed upload. `0` disables recompression. Requires
++    /// `compression_level` to be set; a positive value without it is rejected
++    /// at startup rather than silently doing nothing.
++    #[serde(default, deserialize_with = "convert_data_size_with_shellexpand")]
++    pub max_recompression_size: u64,
++
++    /// Concurrent recompressions admitted by this store. Recompression is
++    /// best-effort: an upload that finds every slot busy commits the client's
++    /// original stream instead of queueing behind them, so this never blocks a
++    /// staging slot. `0` means "use default 1" at construction time.
++    /// Default: 0
++    #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
++    pub max_concurrent_recompressions: usize,
++
++    /// Maximum time, in seconds, one upload may spend being validated and
++    /// staged, measured from the moment it is admitted to a staging slot. Unlike
++    /// a per-message idle timeout, continuous slow progress does not reset it.
++    /// On expiry it fails with `DEADLINE_EXCEEDED`; the non-cancellable blocking
++    /// validator retains its slot and staged-file cleanup guard until its input
++    /// closes and it exits, so callers must promptly close the input after the
++    /// failure. Size it against `max_compressed_upload_size` and the slowest
++    /// upload bandwidth worth serving.
++    /// `0` means "use default 600" at construction time.
++    /// Default: 0
++    #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
++    pub stage_timeout_s: u64,
++
++    /// Maximum time, in seconds, allowed for the optional recompression of a
++    /// staged upload plus its inner-store commit. The timer starts after the
++    /// client stream has finished validation and staging, so it does not reject
++    /// a steadily progressing large upload. On expiry it fails with
++    /// `DEADLINE_EXCEEDED`, removes the staged file, and releases its slot.
++    /// `0` means "use default 300" at construction time.
++    /// Default: 0
++    #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
++    pub commit_timeout_s: u64,
++
++    /// Compressed uploads at or below this many bytes are validated and
++    /// committed straight from memory, with no staging file and no `fsync`.
++    /// `BatchUpdateBlobs` payloads are small and numerous, so writing each one
++    /// to disk would dominate their cost. Larger uploads always stage to
++    /// `temp_path`. `0` means "use default 4MiB" at construction time.
++    /// Default: 0
++    #[serde(default, deserialize_with = "convert_data_size_with_shellexpand")]
++    pub max_inline_commit_size: u64,
+ }
+ 
+ /// Eviction policy always works on LRU (Least Recently Used). Any time an entry
+@@ -2351,3 +2476,53 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn zstd_compression_algorithm_parses_and_defaults() {
++        let cfg: StoreSpec = serde_json5::from_str(
++            r#"{ compression: { compression_algorithm: { zstd: {
++                 temp_path: "/var/tmp/nl-zstd", max_compressed_upload_size: "512MiB",
++                 compression_level: 19, max_recompression_size: "64MiB" } },
++                 backend: { memory: {} } } }"#,
++        )
++        .unwrap();
++        let StoreSpec::Compression(spec) = cfg else {
++            panic!("wrong variant")
++        };
++        let CompressionAlgorithm::Zstd(spec) = spec.compression_algorithm else {
++            panic!("wrong compression algorithm")
++        };
++        assert_eq!(spec.max_compressed_upload_size, 512 * 1024 * 1024);
++        assert_eq!(spec.compression_level, Some(19));
++        assert_eq!(spec.max_recompression_size, 64 * 1024 * 1024);
++        assert_eq!(spec.max_concurrent_staged_uploads, 0); // 0 = "use default 4" at construction
++        assert_eq!(spec.max_concurrent_recompressions, 0); // 0 = "use default 1"
++        assert_eq!(spec.max_concurrent_identity_ops, 0); // 0 = "use default 256"
++        assert_eq!(spec.stage_timeout_s, 0); // 0 = "use default 600"
++        assert_eq!(spec.max_inline_commit_size, 0); // 0 = "use default 4MiB"
++    }
++
++    #[test]
++    fn zstd_compression_level_may_be_omitted() {
++        // `compression_level` has no `#[serde(default)]`; confirm the documented
++        // "omitted means the default level" spelling actually deserializes.
++        let cfg: StoreSpec = serde_json5::from_str(
++            r#"{ compression: { compression_algorithm: { zstd: {
++                 temp_path: "/var/tmp/nl-zstd", max_compressed_upload_size: "512MiB" } },
++                 backend: { memory: {} } } }"#,
++        )
++        .unwrap();
++        let StoreSpec::Compression(spec) = cfg else {
++            panic!("wrong variant")
++        };
++        let CompressionAlgorithm::Zstd(spec) = spec.compression_algorithm else {
++            panic!("wrong compression algorithm")
++        };
++        assert_eq!(spec.compression_level, None);
++        assert_eq!(spec.max_recompression_size, 0);
++    }
++}
+diff --git a/nativelink-config/tests/json5_test.rs b/nativelink-config/tests/json5_test.rs
+--- a/nativelink-config/tests/json5_test.rs
++++ b/nativelink-config/tests/json5_test.rs
+@@ -13,26 +13,16 @@
+ // limitations under the License.
+ 
+ use std::fs;
+-use std::path::Path;
++use std::path::{Path, PathBuf};
+ 
+ use nativelink_config::cas_server::CasConfig;
+ 
+-#[test]
+-fn test_example_parsing() {
+-    let mut examples_path = Path::new(".")
+-        .canonicalize()
+-        .expect("Can canonicalize current dir");
+-
+-    if examples_path.join("nativelink-config").exists() {
+-        // inside bazel
+-        examples_path = examples_path.join("nativelink-config");
+-    }
+-    examples_path = examples_path.join("examples");
+-
+-    let mut found_at_least_one_entry = false;
+-
+-    for entry in fs::read_dir(&examples_path)
+-        .unwrap_or_else(|e| panic!("Failed to read from {examples_path:?}: {e}"))
++/// Parses every `.json5` config directly under `dir`, returning how many it
++/// found. Panics with the offending path on the first parse failure.
++fn parse_all_configs_in(dir: &Path) -> usize {
++    let mut parsed = 0;
++    for entry in
++        fs::read_dir(dir).unwrap_or_else(|e| panic!("Failed to read from {}: {e}", dir.display()))
+     {
+         let config_file = entry.unwrap().path().display().to_string();
+         if !config_file.contains(".json5") {
+@@ -40,8 +30,55 @@
+         }
+         CasConfig::try_from_json5_file(&config_file)
+             .unwrap_or_else(|e| panic!("Error while reading {config_file}: {e}"));
+-        found_at_least_one_entry = true;
++        parsed += 1;
++    }
++    parsed
++}
++
++/// The repository root, whether the test runs from the workspace root or from
++/// inside the `nativelink-config` package (as it does under bazel).
++fn repo_root() -> PathBuf {
++    let cwd = Path::new(".")
++        .canonicalize()
++        .expect("Can canonicalize current dir");
++    if cwd.join("nativelink-config").exists() {
++        cwd
++    } else {
++        cwd.parent()
++            .expect("nativelink-config has a parent directory")
++            .to_path_buf()
++    }
++}
++
++#[test]
++fn test_example_parsing() {
++    let examples_path = repo_root().join("nativelink-config").join("examples");
++    assert!(
++        parse_all_configs_in(&examples_path) > 0,
++        "expected at least one example config in {}",
++        examples_path.display()
++    );
++}
++
++/// The `deployment-examples` trees are what operators copy, so a config that
++/// does not even parse is worse than a missing one. Nothing used to check them,
++/// which let an unbalanced brace ship in `local-storage-cas-zstd.json5`.
++#[test]
++fn test_deployment_example_parsing() {
++    let deployment_examples = repo_root().join("deployment-examples");
++    let mut parsed = 0;
++    for entry in fs::read_dir(&deployment_examples)
++        .unwrap_or_else(|e| panic!("Failed to read from {}: {e}", deployment_examples.display()))
++    {
++        let dir = entry.unwrap().path();
++        if dir.is_dir() {
++            parsed += parse_all_configs_in(&dir);
++        }
+     }
+ 
+-    assert!(found_at_least_one_entry);
++    assert!(
++        parsed > 0,
++        "expected at least one deployment example config under {}",
++        deployment_examples.display()
++    );
+ }
+diff --git a/nativelink-store/BUILD.bazel b/nativelink-store/BUILD.bazel
+--- a/nativelink-store/BUILD.bazel
++++ b/nativelink-store/BUILD.bazel
+@@ -68,6 +68,7 @@
+         "src/size_partitioning_store.rs",
+         "src/store_manager.rs",
+         "src/verify_store.rs",
++        "src/zstd_store.rs",
+     ],
+     proc_macro_deps = [
+         "@crates//:async-trait",
+@@ -130,6 +131,7 @@
+         "@crates//:uuid",
+         "@crates//:webpki-roots",
+         "@crates//:wincode",
++        "@crates//:zstd",
+     ] + select({
+         "@platforms//os:macos": ["@crates//:libc"],
+         "//conditions:default": [],
+@@ -174,6 +176,7 @@
+         "tests/store_manager_test.rs",
+         "tests/tls_client_no_roots_test.rs",
+         "tests/verify_store_test.rs",
++        "tests/zstd_store_test.rs",
+     ],
+     compile_data = [
+         "tests/mongo_runner/mod.rs",
+@@ -248,6 +251,7 @@
+         "@crates//:webpki-roots",
+         "@crates//:wincode",
+         "@crates//:zip",
++        "@crates//:zstd",
+     ] + select({
+         # The caps crate only compiles on Linux: capabilities are a Linux
+         # kernel concept, and macOS is also `unix`.
+@@ -276,6 +280,7 @@
+         "@crates//:redis",
+         "@crates//:serde_json",
+         "@crates//:sha2",
++        "@crates//:tracing-test",
+     ],
+ )
+ 
+diff --git a/nativelink-store/Cargo.toml b/nativelink-store/Cargo.toml
+--- a/nativelink-store/Cargo.toml
++++ b/nativelink-store/Cargo.toml
+@@ -138,6 +138,7 @@
+   "alloc",
+   "derive",
+ ] }
++zstd = { version = "0.14.3", default-features = false }
+ 
+ [target.'cfg(target_os = "macos")'.dependencies]
+ libc = { version = "0.2.177", default-features = false }
+diff --git a/web/apps/docs/content/docs/how-to/stores/compression.mdx b/web/apps/docs/content/docs/how-to/stores/compression.mdx
+--- a/web/apps/docs/content/docs/how-to/stores/compression.mdx
++++ b/web/apps/docs/content/docs/how-to/stores/compression.mdx
+@@ -255,3 +255,20 @@
+   Shrinking bytes at rest instead of on the wire, with the `compression` store
+   wrapper.
+ </NextStep>
++
++## Skipping the decompress/recompress round trip: `compression_algorithm.zstd`
++
++`compression_algorithm: { lz4: ... }` always decompresses to raw bytes at
++the store boundary, so a wire-compressed request still pays a
++decompress-on-write and recompress-on-read even though the bytes were zstd on
++the wire the whole time. `compression_algorithm: { zstd: ... }` closes that
++gap: it keeps blobs as zstd **at rest** and, when it's the outermost store an
++instance points at, serves them
++byte-for-byte to `--remote_cache_compression` clients — no recompress on a
++hit. Identity clients still get plain decompressed bytes.
++
++It has real deployment constraints — a dedicated, empty backend namespace,
++no in-place migration, and a capped `compression_level` — that don't apply
++to `compression_algorithm: { lz4: ... }`. See
++[Store overview → Pass-through compression](/reference/nativelink-config/store-overview#pass-through-compression-compression_algorithmzstd)
++for the full picture before adopting it.
+diff --git a/web/apps/docs/content/docs/reference/nativelink-config/store-overview.mdx b/web/apps/docs/content/docs/reference/nativelink-config/store-overview.mdx
+--- a/web/apps/docs/content/docs/reference/nativelink-config/store-overview.mdx
++++ b/web/apps/docs/content/docs/reference/nativelink-config/store-overview.mdx
+@@ -74,7 +74,7 @@
+ 
+ | Store key | Wraps | What it adds |
+ | --- | --- | --- |
+-| `compression` | one store | LZ4-compresses on write, decompresses on read. |
++| `compression` | one store | Select `lz4` for NativeLink's LZ4 framing, or `zstd` for standard zstd frames and optional wire-compression passthrough. |
+ | `dedup` | two stores (`index_store` + `content_store`) | Rolling-hash chunking so only changed slices upload. |
+ | `fast_slow` | two stores (`fast` + `slow`) | Reads try `fast` first, fall back to `slow`, and backfill `fast`. Writes mirror to both. |
+ | `shard` | N stores | Routes by digest hash. The standard shape for scaling CAS past one backend. |
+@@ -104,6 +104,10 @@
+   - `existence_cache` and `size_partitioning` are CAS-only; `completeness_checking`
+     is AC-only. Using them on the other store type produces confusing
+     correctness bugs, not a config error.
++  - `compression` with `compression_algorithm: { zstd: ... }` is the one
++    algorithm choice that is not position-agnostic: it must be the store an
++    instance points at directly, or its main benefit does not apply. See the
++    dedicated section below before deploying it.
+ </Callout>
+ 
+ ## Choosing a terminal backend [#choosing-a-terminal-backend]
+@@ -204,3 +208,230 @@
+   schedulers, and workers.
+ - [Production configuration](/operate/production-config): the store
+   composition a real cluster uses end to end.
++
++## Pass-through compression: `compression_algorithm.zstd`
++
++The `zstd` algorithm of `compression` keeps CAS blobs as zstd streams **at
++rest** instead of raw bytes. Unlike `compression_algorithm: { lz4: ... }`
++(which uses NativeLink's LZ4 framing and decompresses back to raw bytes at
++the `StoreDriver` boundary), `compression_algorithm: { zstd: ... }` can serve its stored bytes
++**byte-for-byte** to a Bazel client running `--remote_cache_compression` on
++a cache hit — no decompress-then-recompress round trip at the gRPC
++boundary. Identity clients (no `--remote_cache_compression`) are unaffected:
++they still receive plain decompressed bytes. See
++[Remote cache compression](/how-to/stores/compression) for the wire-level
++feature this pairs with.
++
++It is **CAS-only** — every operation requires a digest key. Never point an
++AC store at it.
++
++**Example JSON5 config:**
++
++```json5
++{
++  name: "CAS_MAIN_STORE",
++  compression: {
++    compression_algorithm: {
++      zstd: {
++        temp_path: "/var/tmp/nativelink-zstd",
++        max_compressed_upload_size: "512MiB",
++        max_concurrent_staged_uploads: 4,
++        max_concurrent_identity_ops: 256,
++        compression_level: 9,
++        max_recompression_size: "64MiB",
++        max_concurrent_recompressions: 1,
++        max_inline_commit_size: "4MiB",
++        stage_timeout_s: 600,
++        commit_timeout_s: 300,
++      },
++    },
++    backend: { memory: { eviction_policy: { max_bytes: "10GiB" } } },
++  },
++}
++```
++
++### Placement: it must be the outermost store
++
++Every wrapper in the table above can nest at any depth. `compression` with
++`compression_algorithm.zstd` is different: **it must be the store the
++instance/CAS/ByteStream service points at directly** for the byte-for-byte
++passthrough to apply. `fast_slow`,
++`dedup`, `existence_cache`, `cache_metrics`, `shard`, `ref_store`, and
++`size_partitioning` are all fine **inside** it — they then operate on the
++physical zstd stream exactly as they would on raw bytes.
++
++A wrapper placed **outside** the zstd compression store (for example,
++`verify` wrapping it) is still correct, but that wrapper has to decode the
++stream to do its job, which disables passthrough at that boundary.
++
++<Callout type="warn" title="backend must be a dedicated, empty namespace — no in-place migration">
++  The `backend` of `compression_algorithm.zstd` stores digest → zstd bytes,
++  not digest → raw bytes. The digest key is identical either way, and raw CAS payloads are
++  unstructured — an arbitrary raw blob can legitimately start with the zstd
++  magic number — so there is no safe way to sniff which encoding a given
++  entry is in. Version 1 has no in-place migration.
++
++  - `backend` must point at a brand-new or empty store namespace, never one
++    a raw-bytes reader or writer touches — including a plain
++    `filesystem`/`experimental_cloud_object_store` CAS, a different
++    instance, or a pre-zstd NativeLink version pointed at the same
++    path/bucket/prefix.
++  - Rollout **and** rollback both require a cache flush (or cutting over to
++    a new namespace) — there is no supported way to select or remove zstd
++    compression in place against a populated namespace.
++  - A rolling/mixed-version deployment against **one shared namespace** is
++    unsupported: while some replicas write raw bytes and others write zstd
++    to the same keys, every reader misinterprets roughly half the entries.
++</Callout>
++
++### `compression_level`: capped at 19, not 22
++
++`compression_level` is optional and sets the level used for **two** things: the
++uploads this store compresses itself (identity clients), and the re-encoding of
++incoming compressed uploads when `max_recompression_size > 0`. Omitted, it uses
++level 3 and never re-encodes an already-compressed upload. When set, it must be
++in `1..=19` — NativeLink rejects anything outside that range at
++config-validation time (startup).
++
++Level 9 is a reasonable general-purpose choice; it costs a fraction of level
++19's CPU per byte. Reach for the high end only when blobs are read far more often
++than written.
++
++The zstd level isn't recorded in the frame; decoders are level-agnostic. The
++actual cross-client constraint is **window size**. Standard levels 1–19 cap
++the encoded frame at `windowLog ≤ 23` (≤ 8 MiB), decodable by every
++Bazel/zstd-jni client using plain `libzstd` defaults. Bazel's decoder never
++calls `setLongMax`, so its hard ceiling is `windowLog ≤ 27` (128 MiB) —
++level 19 keeps a wide margin under that ceiling rather than chasing the
++absolute cap. Zstd compression never enables long-distance matching or external
++dictionaries (REAPI has no dictionary channel, and long-distance matching
++alone can push `windowLog` past 23).
++
++### Bounds and admission: stopping a zstd bomb
++
++Every compressed input is bounded from both ends. `max_compressed_upload_size`
++caps the compressed bytes a client may push; exceeding it fails the upload with
++`RESOURCE_EXHAUSTED`. Independently, the decoder's output sink is capped at the
++digest's declared uncompressed size and rejects with `INVALID_ARGUMENT` the
++moment decoded bytes *would* exceed it — so a small "zstd bomb" that expands to
++a huge buffer is stopped at the first over-limit block rather than being fully
++materialized. The decoder also rejects frames requesting more than an 8 MiB
++history window, before their header can cause zstd's larger default allocation.
++Zero-digest validation streams through the same bounded decoder with an output
++cap of zero: it never allocates the decoded output, and it takes an admission
++permit like any other staged upload, so it cannot spawn unbounded decode jobs.
++
++`max_concurrent_staged_uploads` admits a bounded number of compressed uploads at
++a time, but admission alone can't stop a stalled client or backend from parking
++on a slot forever. The deadlines below fail the RPC with `DEADLINE_EXCEEDED`.
++Validation runs in a non-cancellable blocking task, so a staging timeout does
++not release admission early: the task retains its slot and cleanup guard until
++its input closes and it exits. The ByteStream fast path stops its client pump on
++a store failure, closing that input promptly. Direct store callers must do the
++same. Cancellation, validation failure, and success all clean up once the
++validator has stopped.
++
++- **`stage_timeout_s`** — total seconds one upload may spend being validated and
++  staged, measured from the moment it takes a staging slot. Unlike an idle
++  timeout, continuous slow progress does not reset it. Size it against
++  `max_compressed_upload_size` and the slowest upload bandwidth worth serving.
++  `0` uses the default of 600.
++- **`commit_timeout_s`** — seconds to wait, after validation and staging, for
++  optional recompression and the inner-store commit. Bounds a stalled backend.
++  `0` uses the default of 300.
++- **`compressed_upload_idle_timeout_s`** — a ByteStream instance setting, not a
++  store setting: how long to wait for the *next* `WriteRequest` of a compressed
++  upload. A client making continuous progress is never timed out, only an idle
++  one. `0` uses the default of 60. (Earlier builds reused
++  `persist_stream_on_disconnect_timeout_s` for this; it is now its own knob,
++  because how long a disconnected upload stays resumable has nothing to do with
++  how long an attached client may stall.)
++
++Two admission bounds sit alongside those deadlines:
++
++- **`max_concurrent_staged_uploads`** — compressed uploads validating or staging
++  at once. `0` uses the default of 4.
++- **`max_concurrent_identity_ops`** — uncompressed (identity) reads and writes at
++  once. Each one holds a blocking thread for the whole transfer, so without a
++  bound a flood of slow identity clients can starve the process-wide blocking
++  pool that filesystem I/O also uses. Raising it trades that risk for more
++  queuing on this store; `0` uses the default of 256.
++
++Small compressed uploads skip staging altogether. **`max_inline_commit_size`**
++(default 4 MiB) is the ceiling below which an upload is validated and committed
++straight from memory — no staging file, no `fsync`. `BatchUpdateBlobs` payloads
++are small and numerous, so a per-blob disk round trip would dominate their cost.
++Inline uploads are validated exactly as staged ones are and take the same
++staging admission permit and `stage_timeout_s`.
++
++### `temp_path`: staging directory, size and place it deliberately
++
++Zstd compression stages every compressed upload larger than
++`max_inline_commit_size` as a temp file under `temp_path` before committing it to
++`backend`. Recompression keeps the decoded bytes in bounded memory and overwrites
++the same validated descriptor only when the result is smaller, so it never adds a
++second staging file.
++
++`temp_path` must be a private directory owned by the operator and **not** writable
++by local users you do not trust. At startup the store verifies it is a directory, rejects
++a world-writable directory that lacks the sticky bit, and probes that it is
++writable. Each staging file is created exclusively (`O_EXCL` / `create_new`) under
++an unguessable name, with `0o600` applied atomically at creation rather than by a
++later `chmod`. Every staged file is removed on success, error, and cancellation.
++
++- **What defends against an observe-and-replace race depends on the backend.**
++  Both the validated descriptor and its pathname are handed to `backend` at
++  commit. Backends that stream the bytes — the default, so `memory`,
++  `experimental_cloud_object_store`, and friends — read the exact descriptor that
++  was validated, and never reopen the path. A `filesystem` backend instead drops
++  the descriptor and commits with `rename(2)` on the pathname, so for that backend
++  the guarantee rests on exclusive creation of an unguessable name inside an
++  operator-private directory, which is why the directory checks above are not
++  optional.
++- **Worst-case temp disk usage** is roughly `max_concurrent_staged_uploads
++  * max_compressed_upload_size`. Recompression uses bounded memory, capped by
++  `max_recompression_size`, rather than an additional staging file. Size and
++  monitor `temp_path` against the disk bound, not just steady-state usage.
++- **Put `temp_path` on the same filesystem as the `content_path` of a
++  `filesystem` backend.** That backend commits with the `rename(2)` above, and a
++  cross-filesystem rename fails with `EXDEV` — the upload fails, the blob is
++  never stored, and the temp file is still cleaned up — instead of silently
++  falling back to a copy.
++
++### Recompression: keep whichever encoding is smaller
++
++With `compression_level` set and `max_recompression_size > 0`, an incoming
++upload whose *decoded* size is within `max_recompression_size` gets
++re-encoded at `compression_level`, and zstd compression keeps whichever of the
++original or re-encoded stream is smaller. `max_recompression_size: 0`
++disables recompression entirely — `compression_level` still picks the level
++used to encode brand-new, not-already-compressed uploads; incoming compressed
++streams are left unchanged.
++
++Because re-encoding needs a level, `max_recompression_size > 0` **requires**
++`compression_level`. Setting the ceiling without a level is rejected at startup
++rather than silently disabling recompression.
++
++`max_concurrent_recompressions` bounds how many re-encodes run at once, and it is
++**best-effort**: an upload that finds every slot busy commits its original stream
++instead of queuing. That matters because the upload is holding a staging slot
++while it waits, so a small recompression pool would otherwise throttle the entire
++upload path. Skipped recompressions are counted in the store's metrics
++(`recompressions_skipped_busy`); a persistently high rate means the pool is too
++small for the offered load, not that anything failed. Recompression also runs
++under the same `commit_timeout_s` deadline as the inner-store commit.
++
++### Observability
++
++The store publishes its own counters, so the bounds above can be tuned against
++measurements rather than guesses:
++
++| Metric | What it tells you |
++| --- | --- |
++| `wire_uploads`, `wire_upload_bytes` | How much traffic actually takes the compressed fast path. |
++| `wire_downloads` | Cache hits served byte-for-byte, with no re-encode. |
++| `batch_zstd_passthroughs`, `batch_identity_decodes` | The same split for `BatchReadBlobs`. |
++| `inline_commits`, `staged_commits` | How much of the upload mix stays in memory vs. hits `temp_path`. Tune `max_inline_commit_size` from this. |
++| `staged_uploads_inflight`, `identity_ops_inflight` | Live occupancy against `max_concurrent_staged_uploads` / `max_concurrent_identity_ops`. Sustained saturation means requests are queuing. |
++| `recompressions_applied`, `recompressions_rejected`, `recompressions_skipped_busy` | Whether recompression is earning its CPU, and whether its pool is too small. |
++| `stage_timeouts`, `commit_timeouts` | Deadlines that fired. A nonzero `stage_timeouts` is either a trickling client or a `stage_timeout_s` set below real upload times. |
+diff --git a/deployment-examples/BUILD.bazel b/deployment-examples/BUILD.bazel
+new file mode 100644
+--- /dev/null
++++ b/deployment-examples/BUILD.bazel
+@@ -0,0 +1,5 @@
++filegroup(
++    name = "configs",
++    srcs = glob(["*/*.json5"]),
++    visibility = ["//nativelink-config:__pkg__"],
++)
+diff --git a/nativelink-config/BUILD.bazel b/nativelink-config/BUILD.bazel
+--- a/nativelink-config/BUILD.bazel
++++ b/nativelink-config/BUILD.bazel
+@@ -89,7 +89,10 @@
+     ],
+     data = glob(
+         ["examples/*.json5"],
+-    ) + ["tests/duplicate_servers.json5"],
++    ) + [
++        "tests/duplicate_servers.json5",
++        "//deployment-examples:configs",
++    ],
+     deps = [
+         "//nativelink-config",
+         "//nativelink-error",
