@@ -192,7 +192,7 @@ fn every_worker_kind_and_driver_teaches_effort_proposals_without_retired_markers
                         .maybe_conflict_attempt((kind == ExecutionKind::RevisionImplementation).then_some(&conflict))
                         .maybe_ci_attempt((kind == ExecutionKind::CiRemediation).then_some(&ci))
                         .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-                        .worker_signal_proposals_seam_enabled(seam)
+                        .run_done_proposals_seam_enabled(seam)
                         .slim_worker_brief(slim)
                         .build(),
                 );
