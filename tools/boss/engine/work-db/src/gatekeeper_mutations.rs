@@ -350,12 +350,24 @@ impl WorkDb {
     /// active evaluating turn ownership, verifies `pr_url` belongs to the
     /// active event's work item or PR revision chain, and enforces the
     /// per-PR/job rate limit (1 background retry per job per hour).
-    pub fn check_bg_ci_retry_allowed(&self, binding: &GatekeeperBinding, pr_url: &str, job_key: &str) -> Result<()> {
+    pub fn check_bg_ci_retry_allowed(
+        &self,
+        binding: &GatekeeperBinding,
+        pr_url: &str,
+        job_key: &str,
+        build_scope: Option<&str>,
+    ) -> Result<()> {
         let conn = self.connect()?;
         let event = crate::gatekeeper_guard::load_event(&conn, &binding.event_id)?;
         crate::gatekeeper_guard::check_active_turn(&event, binding)?;
         check_bg_ci_retry_pr_scope(&conn, &event, pr_url)?;
-        check_bg_ci_retry_rate_limit(&conn, pr_url, job_key, boss_engine_utils::epoch_time::now_epoch_secs())?;
+        check_bg_ci_retry_rate_limit(
+            &conn,
+            pr_url,
+            job_key,
+            build_scope,
+            boss_engine_utils::epoch_time::now_epoch_secs(),
+        )?;
         Ok(())
     }
 
@@ -368,6 +380,7 @@ impl WorkDb {
         binding: &GatekeeperBinding,
         pr_url: &str,
         job_key: &str,
+        build_scope: Option<&str>,
         mut detail: serde_json::Value,
     ) -> Result<String> {
         let reservation = next_id("ci_retry");
@@ -375,11 +388,20 @@ impl WorkDb {
             boss_github::pr_url::canonical_pr_url(pr_url).unwrap_or_else(|| pr_url.to_ascii_lowercase())
         );
         detail["job_key"] = serde_json::json!(job_key.trim().to_ascii_lowercase());
+        if let Some(scope) = build_scope.map(str::trim).filter(|s| !s.is_empty()) {
+            detail["build_scope"] = serde_json::json!(scope);
+        }
         detail["reservation"] = serde_json::json!(reservation);
         detail["status"] = serde_json::json!("pending");
         self.gatekeeper_transaction(binding, |tx, _, event| {
             check_bg_ci_retry_pr_scope(tx, event, pr_url)?;
-            check_bg_ci_retry_rate_limit(tx, pr_url, job_key, boss_engine_utils::epoch_time::now_epoch_secs())?;
+            check_bg_ci_retry_rate_limit(
+                tx,
+                pr_url,
+                job_key,
+                build_scope,
+                boss_engine_utils::epoch_time::now_epoch_secs(),
+            )?;
             Ok(((), Kind::RetryCiJob, event.work_item_id.clone(), detail))
         })?;
         let conn = self.connect()?;
@@ -449,17 +471,25 @@ fn check_bg_ci_retry_pr_scope(conn: &Connection, event: &boss_protocol::Gatekeep
     ))
 }
 
-fn check_bg_ci_retry_rate_limit(conn: &Connection, pr_url: &str, job_key: &str, now_epoch: i64) -> Result<()> {
+fn check_bg_ci_retry_rate_limit(
+    conn: &Connection,
+    pr_url: &str,
+    job_key: &str,
+    build_scope: Option<&str>,
+    now_epoch: i64,
+) -> Result<()> {
     let canonical_pr = boss_github::pr_url::canonical_pr_url(pr_url).unwrap_or_else(|| pr_url.to_ascii_lowercase());
     let normalized_job = job_key.trim().to_ascii_lowercase();
     // A rebuild's new number inherits its predecessor's reservation. While
-    // the result is unknown, fail closed for that pipeline: a timed-out POST
-    // may already have created the next build.
-    let build_scope = normalized_job
-        .strip_prefix("build:https://buildkite.com/")
-        .and_then(|_| normalized_job.rsplit_once("/builds/"))
-        .map(|(scope, _)| scope)
-        .unwrap_or("");
+    // the result is unknown, fail closed for that pipeline: a timed-out PUT
+    // may already have created the next build. Callers pass the pipeline
+    // scope computed by incomplete_build::scope_key so this check cannot
+    // drift from the build-key format.
+    let build_scope = build_scope
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let cutoff = now_epoch.saturating_sub(BG_CI_RETRY_RATE_LIMIT_WINDOW_SECS);
     let last_retry_at: Option<i64> = conn
         .query_row(

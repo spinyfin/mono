@@ -819,10 +819,11 @@ async fn no_failed_job_build_returns_metadata_rebuilds_and_limits_aliases() {
         spawn_token: "spawn-ci".into(),
     };
     let successor = "build:https://buildkite.com/spinyfin/mono/builds/501";
+    let successor_scope = boss_ci_log_reader::incomplete_build::scope_from_key(successor);
     let error = fx
         .state
         .work_db
-        .check_bg_ci_retry_allowed(&binding, &fx.pr_url, successor)
+        .check_bg_ci_retry_allowed(&binding, &fx.pr_url, successor, successor_scope)
         .unwrap_err();
     assert!(error.to_string().contains("Rate limit"), "{error}");
     let conn = fx.state.work_db.connect().unwrap();
@@ -830,12 +831,32 @@ async fn no_failed_job_build_returns_metadata_rebuilds_and_limits_aliases() {
     drop(conn);
     fx.state
         .work_db
-        .check_bg_ci_retry_allowed(&binding, &fx.pr_url, successor)
+        .check_bg_ci_retry_allowed(&binding, &fx.pr_url, successor, successor_scope)
         .unwrap();
     let again = fx
         .send(json!({"type": "retry_ci_job", "pr": "mono#42", "reason": "hour elapsed"}))
         .await;
     assert_eq!(again["type"], "ci_job_retried", "{again}");
+}
+
+#[tokio::test]
+async fn no_job_selector_accepts_build_and_step_checks_on_the_same_incomplete_build() {
+    let mut canceled = bk_job("job-canceled", "bazel-build-test", "host", 0);
+    canceled.outcome.state = "canceled".into();
+    canceled.outcome.exit_status = None;
+    let fx = BgCiFixture::new(
+        "",
+        vec![
+            build_failure(),
+            bk_failure("buildkite/mono/bazel-build-test", "job-canceled"),
+        ],
+        vec![canceled],
+    );
+    let reply = fx
+        .send(json!({"type": "retry_ci_job", "pr": "mono#42", "reason": "same build"}))
+        .await;
+    assert_eq!(reply["type"], "ci_job_retried", "{reply}");
+    assert_eq!(*fx.retried_job_ids.lock().unwrap(), vec!["job-canceled"]);
 }
 
 #[tokio::test]
@@ -914,13 +935,15 @@ async fn incomplete_build_ambiguous_retry_failure_never_rebuilds_or_repeats() {
             event_id: "gk_ci".into(),
             spawn_token: "spawn-ci".into(),
         };
+        let successor = "build:https://buildkite.com/spinyfin/mono/builds/501";
         let error = fx
             .state
             .work_db
             .check_bg_ci_retry_allowed(
                 &binding,
                 &fx.pr_url,
-                "build:https://buildkite.com/spinyfin/mono/builds/501",
+                successor,
+                boss_ci_log_reader::incomplete_build::scope_from_key(successor),
             )
             .unwrap_err();
         assert!(error.to_string().contains("Rate limit"), "{error}");
