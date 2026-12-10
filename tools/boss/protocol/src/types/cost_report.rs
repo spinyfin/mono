@@ -6,7 +6,7 @@
 //! `cache_read_tokens`, `agent_active_ms`). Token counts are the
 //! measured, exact figures the system recorded; any USD figure
 //! derived from them is an *estimate* against a human-maintained
-//! pricing table (`boss-engine`'s `cost_pricing` module) and is
+//! pricing table (the `boss-cost-pricing` crate) and is
 //! always optional and clearly separated from the token totals.
 //!
 //! ## NULL vs. zero
@@ -179,8 +179,8 @@ pub struct CostMeasurement {
     /// real, measured zero — e.g. a run that failed pre-model-call).
     pub runs_zero: u32,
     pub total_tokens: i64,
-    /// USD estimate against the pricing table in `boss-engine`'s
-    /// `cost_pricing` module. `None` unless the caller explicitly
+    /// USD estimate against the pricing table in the
+    /// `boss-cost-pricing` crate. `None` unless the caller explicitly
     /// asked for one (`boss cost ... --usd`). Always labelled as an
     /// estimate in CLI output — never treated as billing truth.
     #[serde(default, skip_serializing_if = "Option::is_none")]

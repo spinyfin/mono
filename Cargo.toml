@@ -125,6 +125,7 @@ members = [
   "tools/boss/engine/transient-error",
   "tools/boss/engine/unified-patch",
   "tools/boss/engine/usage-report",
+  "tools/boss/engine/cost-pricing",
   "tools/boss/engine/utility-model",
   "tools/boss/engine/utils",
   "tools/boss/trunk_auth",

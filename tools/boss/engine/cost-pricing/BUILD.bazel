@@ -1,0 +1,21 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+# Model price table and USD estimator. Kept out of boss-engine so a price
+# update rebuilds and retests only this crate.
+rust_library(
+    name = "cost-pricing",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_cost_pricing",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/core:__pkg__"],
+    deps = ["//tools/boss/engine/usage-report"],
+)
+
+rust_test(
+    name = "cost-pricing_test",
+    size = "small",
+    crate = ":cost-pricing",
+    edition = "2024",
+    deps = ["//tools/boss/engine/usage-report"],
+)
