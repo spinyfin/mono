@@ -1,7 +1,7 @@
 import Combine
 import Foundation
 
-/// Everything the navigator list and its scope picker derive from the model,
+/// Everything the navigator list derives from the model,
 /// as one value. `WorkNavigatorView` renders from this behind a
 /// `WorkPresentationValue`, so a model publish that leaves it unchanged (a
 /// worker live-status tick, an unrelated notice) never re-evaluates the list.
@@ -15,12 +15,6 @@ struct NavigatorChromeValue: Equatable {
     let revealGeneration: UUID
     let isSearchActive: Bool
     let searchText: String
-    let scopeSelection: String
-    let selectedProductName: String?
-    let visibleProjectCount: Int
-    let projects: [WorkProject]
-    let selectedProject: WorkProject?
-    let projectAttentionCount: Int
 
     var sections: [NavigatorSectionRows] { list.sections }
     var projectNames: [String: String] { list.projectNames }
@@ -33,11 +27,7 @@ struct NavigatorChromeValue: Equatable {
         return lhs.selectedRootID == rhs.selectedRootID && lhs.revealGeneration == rhs.revealGeneration
             && lhs.list == rhs.list && lhs.isSearchActive == rhs.isSearchActive && lhs.searchText == rhs.searchText
             && lhs.isConnected == rhs.isConnected && lhs.scopeKey == rhs.scopeKey
-            && lhs.scopeSelection == rhs.scopeSelection && lhs.visibleProjectCount == rhs.visibleProjectCount
-            && lhs.projectAttentionCount == rhs.projectAttentionCount
-            && lhs.compatibilityMessage == rhs.compatibilityMessage
-            && lhs.selectedProductName == rhs.selectedProductName && lhs.collapsed == rhs.collapsed
-            && lhs.projects == rhs.projects && lhs.selectedProject == rhs.selectedProject
+            && lhs.compatibilityMessage == rhs.compatibilityMessage && lhs.collapsed == rhs.collapsed
     }
 
     @MainActor
@@ -51,19 +41,6 @@ struct NavigatorChromeValue: Equatable {
         revealGeneration = model.navigator.revealGeneration
         isSearchActive = model.isWorkSearchActive
         searchText = model.workSearchText
-        let visible = model.visibleSelectedProjectFilterIDs
-        if model.filterToChoresOnly {
-            scopeSelection = "unprojected"
-        } else if visible.count > 1 {
-            scopeSelection = "multiple"
-        } else {
-            scopeSelection = visible.first ?? ""
-        }
-        selectedProductName = model.selectedProduct?.name
-        visibleProjectCount = visible.count
-        projects = model.projectsForSelectedProduct
-        selectedProject = model.selectedProject
-        projectAttentionCount = model.navigatorProjectAttentionCount
     }
 }
 

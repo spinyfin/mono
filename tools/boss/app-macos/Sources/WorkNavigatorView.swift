@@ -5,6 +5,9 @@ struct WorkNavigatorView: View, @MainActor Equatable {
     var workspace: WorkersWorkspaceModel? = nil
     @StateObject private var state: WorkPresentationValue<NavigatorChromeValue>
     let registry: NavigatorDetailRegistry
+    // Unused, but removing this environment read changes how SwiftUI diffs the
+    // rows (row comparisons on a select rise ~6x, past the navigator
+    // performance budget), so it stays until that budget is re-derived.
     @Environment(\.openWindow) private var openWindow
     @FocusState private var focus: Focus?
     private enum Focus: Hashable {
@@ -66,7 +69,6 @@ struct WorkNavigatorView: View, @MainActor Equatable {
         let sections = value.sections
         let searchText = value.searchText
         return VStack(spacing: 8) {
-            scopePicker(value)
             TextField("Search tasks and revision asks", text: Binding(
                 get: { searchText }, set: { model.workSearchText = $0 }))
                 .textFieldStyle(.roundedBorder).padding(.horizontal, 8)
@@ -127,47 +129,6 @@ struct WorkNavigatorView: View, @MainActor Equatable {
             .id(scope)
         }
         .padding(.vertical, 8)
-    }
-
-    private func scopePicker(_ value: NavigatorChromeValue) -> some View {
-        let selection = value.scopeSelection
-        return HStack {
-            Picker("Scope", selection: Binding(
-                get: { selection },
-                set: { id in
-                    guard id != "multiple" else { return }
-                    model.changeNavigatorScope {
-                        model.selectedProjectFilterIDs = id.isEmpty || id == "unprojected" ? [] : [id]
-                        model.filterToChoresOnly = id == "unprojected"
-                        model.defaults.set(model.filterToChoresOnly, forKey: model.filterToChoresOnlyDefaultsKey)
-                        model.persistProjectFilterIDs()
-                    }
-                }
-            )) {
-                Text(value.selectedProductName ?? "All projects").tag("")
-                Text("No project").tag("unprojected")
-                if value.visibleProjectCount > 1 {
-                    Text("\(value.visibleProjectCount) projects").tag("multiple")
-                }
-                ForEach(value.projects) { project in Text(project.name).tag(project.id) }
-            }
-            .labelsHidden()
-            if let projectID = value.selectedProject?.id {
-                Button {
-                    guard let project = model.project(withID: projectID) else { return }
-                    model.pendingWorkEditRequest = WorkEditRequest(item: .project(project))
-                } label: { Image(systemName: "info.circle") }
-                    .help("Project information").disabled(!value.isConnected)
-            }
-            if value.projectAttentionCount > 0 {
-                Button { openWindow(id: "attentions") } label: {
-                    Label("\(value.projectAttentionCount)", systemImage: "bell.badge")
-                }
-                .help("Open project notifications")
-                .accessibilityLabel("\(value.projectAttentionCount) project notifications")
-            }
-        }
-        .padding(.horizontal, 8)
     }
 
     private func sectionHeader(_ section: NavigatorSectionRows, value: NavigatorChromeValue) -> some View {

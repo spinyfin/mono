@@ -156,6 +156,34 @@ final class NavigatorModeRegressionTests: XCTestCase {
         XCTAssertFalse(model.navigatorIncludes(NavigatorTestFixture.task(project: "beta")))
     }
 
+    func testToolbarProductSwitchRetargetsTheNavigatorList() {
+        let first = NavigatorTestFixture.task("first-root")
+        let model = NavigatorTestFixture.model([first])
+        model.setWorkViewMode(.navigator)
+        let other = WorkProduct(id: "other", name: "other", slug: "other", description: "", repoRemoteURL: nil, status: "active", createdAt: "", updatedAt: "")
+        let second = NavigatorTestFixture.task("second-root", productID: other.id)
+        model.products = [NavigatorTestFixture.product, other]
+        model.applyWorkTree(product: other, projects: [], tasks: [second], chores: [], taskRuntimes: [],
+                            dependencies: [], ideas: [], attentionItems: [], attentionGroups: [], attentionMembers: [])
+        WorkSwitcherSelection.product(NavigatorTestFixture.product.id).apply(to: model)
+        XCTAssertEqual(model.navigatorTasks.map(\.id), ["first-root"])
+        let firstScope = model.navigatorScopeKey
+        WorkSwitcherSelection.product(other.id).apply(to: model)
+        XCTAssertEqual(model.navigatorTasks.map(\.id), ["second-root"])
+        XCTAssertNotEqual(model.navigatorScopeKey, firstScope)
+        XCTAssertEqual(model.navigatorVisibleRows.map(\.id), ["second-root"])
+    }
+
+    func testToolbarNoProjectChoiceScopesTheNavigatorToUnprojectedWork() {
+        let model = NavigatorTestFixture.model([NavigatorTestFixture.task("root", project: "alpha")])
+        model.setWorkViewMode(.navigator)
+        WorkSwitcherSelection.noProject.apply(to: model)
+        XCTAssertTrue(model.filterToChoresOnly)
+        XCTAssertTrue(model.navigatorScopeKey.hasSuffix("|unprojected"))
+        WorkSwitcherSelection.allProjects.apply(to: model)
+        XCTAssertFalse(model.filterToChoresOnly)
+    }
+
     func testRootHistoryPrunesDeletedScopesAndSkipsUnchangedWrites() {
         let model = NavigatorTestFixture.model([])
         model.selectionHistory.rememberRoot("root", scope: "product|alpha")

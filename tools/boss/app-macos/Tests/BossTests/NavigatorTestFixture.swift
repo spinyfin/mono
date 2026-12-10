@@ -6,8 +6,9 @@ enum NavigatorTestFixture {
     static let product = WorkProduct(id: "product", name: "Navigator", slug: "navigator", description: "",
                                     repoRemoteURL: nil, status: "active", createdAt: "", updatedAt: "")
     static func task(_ id: String = "root", section: String = "working", order: String = "0",
-                     project: String? = nil, rootID: String? = nil, detail: String = "activity", kind: String? = nil) -> WorkTask {
-        var task = WorkTask(id: id, productID: product.id, projectID: project,
+                     project: String? = nil, rootID: String? = nil, detail: String = "activity", kind: String? = nil,
+                     productID: String? = nil) -> WorkTask {
+        var task = WorkTask(id: id, productID: productID ?? product.id, projectID: project,
                             kind: kind ?? (rootID == nil ? "task" : "revision"), name: "Improve navigation \(id)",
                             description: "A readable **brief** for \(id).", status: "active", priority: "medium",
                             ordinal: nil, prURL: "https://github.com/spinyfin/mono/pull/3629", deletedAt: nil,
