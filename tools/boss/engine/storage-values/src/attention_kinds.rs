@@ -611,3 +611,4 @@ pub const FOREIGN_PR_REFUSED_ATTENTION_KIND: &str = "foreign_pr_binding_refused"
 
 /// A declared finalize has remained stuck despite retries.
 pub const RUN_DONE_FINALIZE_STUCK_ATTENTION_KIND: &str = "run_done_finalize_stuck";
+
