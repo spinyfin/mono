@@ -348,9 +348,7 @@ fn plan(conn: &Connection, item: &Task, action: &OwnerAction) -> Result<std::res
                 return Ok(Err(format!("{target} has no pull request to merge")));
             };
             if task.status == TaskStatus::Done {
-                return Ok(Ok(Plan::AlreadyDone(format!(
-                    "{target}'s pull request is already completed"
-                ))));
+                return Ok(Ok(Plan::AlreadyDone(format!("{target} is already done"))));
             }
             if task.status != TaskStatus::InReview {
                 return Ok(Err(format!(

@@ -1,6 +1,6 @@
 //! Prerequisite completion invalidates the decision's premise, not just its edge.
 use super::*;
-use boss_protocol::{OperatorAnswer, OperatorQuestionStatus};
+use boss_protocol::{GatekeeperDisposition, GatekeeperEventState, OperatorAnswer, OperatorQuestionStatus};
 
 fn file_waiting_question(fx: &Fx, reason: &str, criterion: &str) -> (String, String, String) {
     let prerequisite = fx.pr_item("Repair green tests", "pass");
@@ -120,6 +120,12 @@ fn merge_answer_after_completion_records_satisfaction_and_continues() {
         OperatorQuestionStatus::Answered
     );
     assert!(fx.task(&dependent).description.contains("nothing was left to change"));
+    assert!(fx.task(&dependent).description.contains("is already done"));
+    assert!(
+        !fx.task(&dependent)
+            .description
+            .contains("pull request is already completed")
+    );
     assert_eq!(fx.task(&dependent).status, TaskStatus::Todo);
     assert!(
         fx.db
@@ -221,9 +227,10 @@ fn another_unfinished_prerequisite_keeps_the_dependency_hold() {
 }
 
 #[test]
-fn archived_prerequisite_is_not_reported_as_a_successful_merge() {
+fn archived_prerequisite_withdraws_merge_card_without_claiming_a_merge() {
     let fx = fx();
     let (dependent, prerequisite) = waiting_question(&fx, "dependency", "2");
+    // Direct answer before reconciliation still refuses (never claims a merge).
     fx.sql(&format!(
         "UPDATE tasks SET status = 'archived' WHERE id = '{prerequisite}'"
     ));
@@ -236,6 +243,42 @@ fn archived_prerequisite_is_not_reported_as_a_successful_merge() {
         fx.db.list_operator_questions(&dependent).unwrap()[0].status,
         OperatorQuestionStatus::Open
     );
+
+    // Reconciliation (via sweep or archive cascade) withdraws the obsolete merge
+    // card with `prerequisite_archived`, without fabricating an owner answer,
+    // and restores/releases the dependent.
+    assert_eq!(
+        fx.db.try_reconcile_dependency_if_resolved(&dependent).unwrap(),
+        DependencyUnblockOutcome::Unblocked
+    );
+    let question = fx.db.list_operator_questions(&dependent).unwrap().remove(0);
+    assert_eq!(question.status, OperatorQuestionStatus::Withdrawn);
+    assert_eq!(question.withdrawn_reason.as_deref(), Some("prerequisite_archived"));
+    assert!(question.answer.is_none());
+    assert_eq!(fx.task(&dependent).status, TaskStatus::Todo);
+}
+
+#[test]
+fn archiving_prerequisite_with_separate_hold_withdraws_card_and_restores_hold() {
+    let fx = fx();
+    let (dependent, prerequisite) = waiting_question(&fx, "ci_failure", "2");
+    fx.db
+        .update_work_item(
+            &prerequisite,
+            WorkItemPatch {
+                status: Some("archived".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let question = fx.db.list_operator_questions(&dependent).unwrap().remove(0);
+    assert_eq!(question.status, OperatorQuestionStatus::Withdrawn);
+    assert_eq!(question.withdrawn_reason.as_deref(), Some("prerequisite_archived"));
+    assert!(question.answer.is_none());
+    let task = fx.task(&dependent);
+    assert_eq!(task.status, TaskStatus::Blocked);
+    assert_eq!(task.blocked_reason.as_deref(), Some("ci_failure"));
+    assert_eq!(task.blocked_detail.as_deref(), Some("Original hold"));
 }
 
 #[test]
@@ -378,6 +421,214 @@ fn completion_preserves_an_unrelated_question_queued_behind_the_obsolete_card() 
         questions
             .iter()
             .any(|q| q.withdrawn_reason.as_deref() == Some("prerequisite_completed"))
+    );
+    assert_eq!(
+        fx.task(&dependent).blocked_reason.as_deref(),
+        Some("awaiting_operator_answer")
+    );
+}
+
+#[test]
+fn structured_wait_preserves_unrelated_queued_decision_when_prerequisite_completes() {
+    let fx = fx();
+    let (dependent, prerequisite) = waiting_question(&fx, "dependency", "2");
+    let conn = fx.db.connect().unwrap();
+    conn.execute(
+        "UPDATE operator_questions SET question_json = json_set(question_json, '$.answer_type', json(?2))
+         WHERE work_item_id = ?1",
+        params![
+            dependent,
+            json!({"kind": "link_prerequisite_task", "work_item_id": prerequisite, "name": "Repair green tests"})
+                .to_string()
+        ],
+    )
+    .unwrap();
+    drop(conn);
+    fx.sql(&format!(
+        "INSERT INTO operator_questions (id, work_item_id, question_json, status, created_at)
+         SELECT 'oq_other_after_wait', work_item_id,
+                json_set(json_set(question_json, '$.text', 'Keep the stricter policy?'),
+                         '$.answer_type', json('{{\"kind\":\"yes_no\"}}')),
+                'pending_gatekeeper', created_at
+         FROM operator_questions WHERE work_item_id = '{dependent}'"
+    ));
+    merge(&fx, &prerequisite);
+    let questions = fx.db.list_operator_questions(&dependent).unwrap();
+    assert!(
+        questions
+            .iter()
+            .any(|q| q.question.id == "oq_other_after_wait" && q.status == OperatorQuestionStatus::Open),
+        "unrelated queued decision must stay answerable: {questions:?}"
+    );
+    assert!(
+        questions
+            .iter()
+            .any(|q| { q.question.id != "oq_other_after_wait" && q.status == OperatorQuestionStatus::Answered }),
+        "structured wait question should be answered: {questions:?}"
+    );
+    let task = fx.task(&dependent);
+    assert_eq!(task.status, TaskStatus::Blocked);
+    assert_eq!(task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    assert!(!task.autostart);
+    assert!(
+        fx.db
+            .list_executions(Some(&dependent))
+            .unwrap()
+            .iter()
+            .all(|e| e.kind != ExecutionKind::ChoreImplementation),
+        "work must stay held while the unrelated decision is unanswered"
+    );
+}
+
+#[test]
+fn progression_structured_wait_preserves_independent_ci_failure_hold_and_autostart() {
+    let fx = fx();
+    let prerequisite = fx.pr_item("Repair green tests", "pass");
+    let dependent = fx.chore("Fix CI on dependent");
+    fx.sql(&format!(
+        "UPDATE tasks SET status = 'blocked', blocked_reason = 'ci_failure',
+         blocked_detail = 'Original CI hold', autostart = 0, last_status_actor = 'engine'
+         WHERE id = '{dependent}';
+         INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, created_at)
+         VALUES ('{dependent}', '{prerequisite}', '1')"
+    ));
+    let run = file_merge_question(&fx, &dependent, &prerequisite, "2");
+    fx.db.finish_progression_declared(&run).unwrap();
+    let conn = fx.db.connect().unwrap();
+    conn.execute(
+        "UPDATE operator_questions SET question_json = json_set(question_json, '$.answer_type', json(?2))
+         WHERE work_item_id = ?1",
+        params![
+            dependent,
+            json!({"kind": "link_prerequisite_task", "work_item_id": prerequisite, "name": "Repair green tests"})
+                .to_string()
+        ],
+    )
+    .unwrap();
+    drop(conn);
+    merge(&fx, &prerequisite);
+    let task = fx.task(&dependent);
+    assert_eq!(task.status, TaskStatus::Blocked);
+    assert_eq!(task.blocked_reason.as_deref(), Some("ci_failure"));
+    assert_eq!(task.blocked_detail.as_deref(), Some("Original CI hold"));
+    assert!(!task.autostart, "autostart must remain disabled");
+    assert!(
+        fx.db
+            .list_executions(Some(&dependent))
+            .unwrap()
+            .iter()
+            .all(|e| e.kind != ExecutionKind::ChoreImplementation)
+    );
+}
+
+#[test]
+fn card_only_reconciliation_reports_decision_reconciled_not_unblocked() {
+    let fx = fx();
+    let (dependent, prerequisite) = waiting_question(&fx, "ci_failure", "2");
+    fx.sql(&format!("UPDATE tasks SET status = 'done' WHERE id = '{prerequisite}'"));
+    assert_eq!(
+        fx.db.try_reconcile_dependency_if_resolved(&dependent).unwrap(),
+        DependencyUnblockOutcome::DecisionReconciled
+    );
+    assert_eq!(fx.task(&dependent).status, TaskStatus::Blocked);
+    assert_eq!(fx.task(&dependent).blocked_reason.as_deref(), Some("ci_failure"));
+    assert_eq!(
+        fx.db.try_reconcile_dependency_if_resolved(&dependent).unwrap(),
+        DependencyUnblockOutcome::Nothing
+    );
+    assert!(!fx.db.try_unblock_dependency_if_resolved(&dependent).unwrap());
+}
+
+#[test]
+fn gatekeeper_parked_merge_card_is_withdrawn_and_event_resolved_on_completion() {
+    let fx = fx();
+    let prerequisite = fx.pr_item("Repair green tests", "pass");
+    let dependent = fx.chore("Rebase and test through gatekeeper");
+    fx.sql(&format!(
+        "UPDATE tasks SET status = 'blocked', blocked_reason = 'dependency',
+         blocked_detail = 'Original hold', autostart = 1, last_status_actor = 'engine'
+         WHERE id = '{dependent}';
+         INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, created_at)
+         VALUES ('{dependent}', '{prerequisite}', '1')"
+    ));
+    let run = fx.run(&dependent, FINGERPRINT, "S13_revision_chain");
+    let payload = json!({
+        "outcome": "blocked", "summary": "The prerequisite must land first", "criterion": "2",
+        "question": {
+            "text": "Merge the test fix and continue?",
+            "answer_type": {"kind": "yes_no"},
+            "explanation": "Context:\nTests need a prerequisite fix.\nYes:\nMerge the fix and rebase and test the dependent change.\nNo:\nKeep waiting.\nRecommendation:\nI recommend Yes because the prerequisite is ready."
+        },
+        "answer_actions": [{"answer": "yes", "action": {"kind": "merge", "item": prerequisite}}]
+    });
+    let canonical = boss_engine_proposal_validation::validate_payload(ProposalKind::RunDone, &payload)
+        .unwrap()
+        .canonical_json;
+    let outcome = fx
+        .db
+        .submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &run,
+                work_item_id: &dependent,
+                kind: ProposalKind::RunDone,
+                payload_json: &canonical,
+                idempotency_key: "ask-gatekeeper",
+            },
+            ProposalApplyFlags {
+                background_coordinator: true,
+                ..ProposalApplyFlags::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.proposal.state, ProposalState::Applied);
+    fx.db.finish_progression_declared(&run).unwrap();
+    assert_eq!(
+        fx.task(&dependent).blocked_reason.as_deref(),
+        Some("awaiting_gatekeeper")
+    );
+    let event = fx
+        .db
+        .get_active_gatekeeper_event_for_item(&dependent)
+        .unwrap()
+        .expect("gatekeeper event should be active");
+    assert_eq!(
+        fx.db.list_operator_questions(&dependent).unwrap()[0].status,
+        OperatorQuestionStatus::PendingGatekeeper
+    );
+
+    merge(&fx, &prerequisite);
+
+    let question = fx.db.list_operator_questions(&dependent).unwrap().remove(0);
+    assert_eq!(question.status, OperatorQuestionStatus::Withdrawn);
+    assert_eq!(question.withdrawn_reason.as_deref(), Some("prerequisite_completed"));
+    let stored_event = fx.db.get_gatekeeper_event(&event.id).unwrap().unwrap();
+    assert_eq!(stored_event.state, GatekeeperEventState::Resolved);
+    assert_eq!(stored_event.disposition, Some(GatekeeperDisposition::QuestionWithdrawn));
+    let task = fx.task(&dependent);
+    assert_eq!(task.status, TaskStatus::Todo);
+    assert!(task.autostart);
+    assert!(task.blocked_reason.is_none());
+}
+
+#[test]
+fn legacy_restore_refuses_when_audit_derives_blocked_without_valid_reason() {
+    let fx = fx();
+    let (dependent, prerequisite) = waiting_question(&fx, "dependency", "2");
+    // Drop the full snapshot and corrupt the latest progression_question audit
+    // entry so its prior blocked_reason is NULL (e.g. from an ambiguous/chained
+    // park), which must refuse to restore and leave the card open.
+    fx.sql(&format!(
+        "DELETE FROM progression_question_prior_state;
+         UPDATE task_status_audit SET old_value = NULL
+         WHERE work_item_id = '{dependent}' AND property = 'blocked_reason' AND basis = 'progression_question';"
+    ));
+    merge(&fx, &prerequisite);
+    let question = fx.db.list_operator_questions(&dependent).unwrap().remove(0);
+    assert_eq!(
+        question.status,
+        OperatorQuestionStatus::Open,
+        "legacy restore with missing prior blocked_reason must leave the card open"
     );
     assert_eq!(
         fx.task(&dependent).blocked_reason.as_deref(),

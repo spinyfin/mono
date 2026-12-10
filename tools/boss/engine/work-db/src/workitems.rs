@@ -2379,29 +2379,41 @@ impl WorkDb {
         Ok(out)
     }
 
+    /// Check whether `work_item_id` has an obsolete prerequisite decision card
+    /// to reconcile and whether it is still gated by unsatisfied prerequisites.
+    /// Finished waits inside a stored cycle and same-chain owner↔revision
+    /// cycles are dropped first, and a leftover waiting execution the item will
+    /// not auto-start is cancelled. Returns [`DependencyUnblockOutcome::Unblocked`]
+    /// when the item was unblocked,
+    /// [`DependencyUnblockOutcome::DecisionReconciled`] when only a decision
+    /// card was reconciled while another hold or gate remained, and
+    /// [`DependencyUnblockOutcome::Nothing`] when no change was made.
+    pub fn try_reconcile_dependency_if_resolved(&self, work_item_id: &str) -> Result<DependencyUnblockOutcome> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = now_string();
+        let mut pending = PendingEvents::new();
+        let outcome = crate::dep_helpers::repair_stale_dependency_graph(&mut pending, &tx, work_item_id, &now)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(outcome)
+    }
+
     /// Check whether `work_item_id` is still gated by unsatisfied
     /// prerequisites. If not — all prereqs are done and the block was
     /// engine-owned — restore its rest status and return `true`.
     /// Finished waits inside a stored cycle and same-chain owner↔revision
     /// cycles are dropped first, and a leftover waiting execution the item will
     /// not auto-start is cancelled. Returns `false` when the item was not
-    /// blocked, is human-blocked, or still has gating prereqs.
+    /// unblocked (not blocked, human-blocked, still has gating prereqs, or
+    /// only had an obsolete decision card reconciled while another hold
+    /// remained).
     ///
-    /// Used by the periodic dependency-unblock sweeper as a per-item
-    /// fallback for the case where the event-driven cascade
-    /// ([`cascade_dependents_after_prereq_status_change`]) silently
-    /// skipped this row (e.g. `last_status_actor` mismatch from a
-    /// concurrent update, or engine was offline when the prereq landed).
+    /// Used by tests and callers that only need to know whether the item
+    /// itself was unblocked; the periodic dependency-unblock sweeper calls
+    /// [`Self::try_reconcile_dependency_if_resolved`] to track card-only
+    /// reconciliations separately from unblocks.
     pub fn try_unblock_dependency_if_resolved(&self, work_item_id: &str) -> Result<bool> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let now = now_string();
-        let mut pending = PendingEvents::new();
-        let was_blocked = deps::lookup_work_item_status(&tx, work_item_id)?.as_deref() == Some("blocked");
-        crate::dep_helpers::repair_stale_dependency_graph(&mut pending, &tx, work_item_id, &now)?;
-        let still_blocked = deps::lookup_work_item_status(&tx, work_item_id)?.as_deref() == Some("blocked");
-        commit_and_publish(tx, pending, self.event_bus())?;
-        Ok(was_blocked && !still_blocked)
+        Ok(self.try_reconcile_dependency_if_resolved(work_item_id)?.is_unblocked())
     }
 
     /// Reconcile pre-existing `blocks` edges between two revisions on the same
@@ -2441,7 +2453,7 @@ impl WorkDb {
         let mut dependents_unblocked = 0usize;
         for dependent_id in dependents {
             stage_task_board_change(&mut pending, &tx, &dependent_id)?;
-            if maybe_engine_unblock_dependent(&mut pending, &tx, &dependent_id, &now)? {
+            if maybe_engine_unblock_dependent(&mut pending, &tx, &dependent_id, &now)?.is_unblocked() {
                 dependents_unblocked += 1;
             }
         }

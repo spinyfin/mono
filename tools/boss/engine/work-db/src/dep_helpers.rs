@@ -916,6 +916,26 @@ pub(crate) fn add_dependency_edge_in_tx_as_actor(
     Ok((edge, reaped))
 }
 
+/// Outcome of evaluating a dependent for dependency unblock and prerequisite
+/// decision reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DependencyUnblockOutcome {
+    /// No change was made (not blocked, still gated, or not engine-owned).
+    Nothing,
+    /// An obsolete prerequisite decision card was reconciled (withdrawn or
+    /// answered), but the dependent itself was not unblocked for dispatch
+    /// (e.g. another hold, another prerequisite, or a queued decision remains).
+    DecisionReconciled,
+    /// The dependent was unblocked (all gating prerequisites satisfied).
+    Unblocked,
+}
+
+impl DependencyUnblockOutcome {
+    pub fn is_unblocked(self) -> bool {
+        self == Self::Unblocked
+    }
+}
+
 /// Flip a dependent off `blocked` if (a) its current status is
 /// `blocked`, (b) the block was engine-owned — either
 /// `blocked_reason = 'dependency'` (the authoritative signal set by
@@ -927,10 +947,13 @@ pub(crate) fn add_dependency_edge_in_tx_as_actor(
 /// primary PR, or a revision whose implementation has completed); otherwise
 /// `todo`.
 ///
-/// Returns `true` when an unblock was written, `false` when the item
-/// was skipped (not blocked, not engine-owned, or still gated). This
-/// lets callers (and the periodic dep-unblock sweep) distinguish a
-/// real action from a no-op without scanning the DB a second time.
+/// Returns [`DependencyUnblockOutcome::Unblocked`] when an unblock was
+/// written, [`DependencyUnblockOutcome::DecisionReconciled`] when an obsolete
+/// prerequisite decision card was withdrawn/resolved while another hold or
+/// gate kept the item from unblocking, or [`DependencyUnblockOutcome::Nothing`]
+/// when the item was skipped. This lets callers (and the periodic dep-unblock
+/// sweep) distinguish a real unblock from a card-only reconciliation or a
+/// no-op without scanning the DB a second time.
 ///
 /// Emits a `tracing::info!` line on each successful unblock so the
 /// chain `prereq → done → dependent unblocked` is visible after the
@@ -942,7 +965,7 @@ pub fn maybe_engine_unblock_dependent(
     conn: &Connection,
     dependent_id: &str,
     now_epoch: &str,
-) -> Result<bool> {
+) -> Result<DependencyUnblockOutcome> {
     maybe_engine_unblock_dependent_as_actor(pending, conn, dependent_id, now_epoch, "engine")
 }
 
@@ -952,8 +975,8 @@ pub(crate) fn maybe_engine_unblock_dependent_as_actor(
     dependent_id: &str,
     now_epoch: &str,
     actor: &str,
-) -> Result<bool> {
-    let question_resolved = crate::prerequisite_decisions::reconcile(pending, conn, dependent_id, now_epoch)?;
+) -> Result<DependencyUnblockOutcome> {
+    let reconcile_outcome = crate::prerequisite_decisions::reconcile(pending, conn, dependent_id, now_epoch)?;
     if dependent_id.starts_with("task_")
         && deps::clear_satisfied_same_chain_revision_edges_for_dependent(conn, dependent_id)? > 0
     {
@@ -961,10 +984,10 @@ pub(crate) fn maybe_engine_unblock_dependent_as_actor(
     }
     let current = match deps::lookup_work_item_status(conn, dependent_id)? {
         Some(s) => s,
-        None => return Ok(false),
+        None => return Ok(DependencyUnblockOutcome::Nothing),
     };
     if current != "blocked" {
-        return Ok(question_resolved);
+        return Ok(reconcile_outcome);
     }
     // Guard: only auto-unblock if the engine was responsible for the block.
     // For tasks, `blocked_reason = 'dependency'` is the canonical signal —
@@ -992,11 +1015,11 @@ pub(crate) fn maybe_engine_unblock_dependent_as_actor(
         engine_owned
     };
     if !eligible {
-        return Ok(question_resolved);
+        return Ok(reconcile_outcome);
     }
     let gating = deps::gating_prereqs_for(conn, dependent_id)?;
     if !gating.is_empty() {
-        return Ok(question_resolved);
+        return Ok(reconcile_outcome);
     }
     if dependent_id.starts_with("proj_") {
         write_engine_project_status(conn, dependent_id, ProjectStatus::Planned, now_epoch)?;
@@ -1073,7 +1096,7 @@ pub(crate) fn maybe_engine_unblock_dependent_as_actor(
             );
         }
     }
-    Ok(true)
+    Ok(DependencyUnblockOutcome::Unblocked)
 }
 
 /// Walk every `blocks` dependent of `prereq_id` and run the
@@ -1139,7 +1162,7 @@ pub(crate) fn repair_stale_dependency_graph(
     conn: &Connection,
     work_item_id: &str,
     now_epoch: &str,
-) -> Result<bool> {
+) -> Result<DependencyUnblockOutcome> {
     let mut peers = Vec::new();
     for edge in deps::list_edges_touching(conn, work_item_id)? {
         if edge.relation != deps::RELATION_BLOCKS {
@@ -1157,15 +1180,14 @@ pub(crate) fn repair_stale_dependency_graph(
             peers.push(peer);
         }
     }
-    let dropped = deps::drop_stale_blocks_edges(conn, work_item_id)?;
-    let mut changed = dropped > 0;
-    changed |= maybe_engine_unblock_dependent(pending, conn, work_item_id, now_epoch)?;
-    changed |= cancel_ineligible_waiting_occupancy(pending, conn, work_item_id)?;
+    let _dropped = deps::drop_stale_blocks_edges(conn, work_item_id)?;
+    let outcome = maybe_engine_unblock_dependent(pending, conn, work_item_id, now_epoch)?;
+    cancel_ineligible_waiting_occupancy(pending, conn, work_item_id)?;
     for peer in peers {
-        changed |= maybe_engine_unblock_dependent(pending, conn, &peer, now_epoch)?;
-        changed |= cancel_ineligible_waiting_occupancy(pending, conn, &peer)?;
+        maybe_engine_unblock_dependent(pending, conn, &peer, now_epoch)?;
+        cancel_ineligible_waiting_occupancy(pending, conn, &peer)?;
     }
-    Ok(changed)
+    Ok(outcome)
 }
 
 fn waiting_occupancy_should_promote(conn: &Connection, work_item_id: &str) -> Result<bool> {
