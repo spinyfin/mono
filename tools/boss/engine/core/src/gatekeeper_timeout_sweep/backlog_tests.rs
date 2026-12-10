@@ -122,7 +122,7 @@ async fn drain(
             rebase_real_timestamps(db, now);
         }
         let report = sweep.run_pass_report(now).await;
-        result.timed_out_queued += report.timed_out_queued;
+        result.timed_out_queued += report.timed_out_queued + report.timed_out_queue_bound;
         result.timed_out_evaluating += report.timed_out_evaluating;
         rebase_real_timestamps(db, now);
 
@@ -182,8 +182,9 @@ async fn paced_backlog_with_pickup_deadlines_is_evaluated_without_timeouts() {
 
 #[tokio::test]
 async fn unpaced_backlog_with_enqueue_deadlines_mass_times_out() {
-    // Baseline reproducing the incident: everything enqueued at once, deadline
-    // counted from enqueue.
+    // Baseline: an unpaced backlog with enqueue-based deadlines, where every
+    // event is queued at once and the queued deadline expires before the
+    // coordinator reaches most of them.
     let (dir, db) = open_db();
     let db = Arc::new(db);
     let product = create_product(&db);
@@ -217,8 +218,8 @@ async fn unpaced_backlog_with_pickup_deadlines_does_not_time_out() {
 
 #[tokio::test]
 async fn paced_backlog_with_enqueue_deadlines_does_not_mass_time_out() {
-    // Pacing is unconditional, so even with the flag off a burst no longer
-    // fails open wholesale: only four events are ever waiting.
+    // Pacing is unconditional, so with the flag off a burst still only keeps
+    // four events waiting and none of them fails open.
     let (dir, db) = open_db();
     let db = Arc::new(db);
     let product = create_product(&db);
@@ -283,7 +284,8 @@ async fn stuck_queued_event_fails_open_at_queue_bound_through_the_sweep() {
         after,
         SweepReport {
             promoted: 1,
-            timed_out_queued: 1,
+            timed_out_queue_bound: 1,
+            timed_out_queued: 0,
             timed_out_evaluating: 0
         }
     );
@@ -324,11 +326,66 @@ async fn picked_up_event_fails_open_when_it_exceeds_the_evaluation_deadline() {
         SweepReport {
             promoted: 1,
             timed_out_queued: 0,
-            timed_out_evaluating: 1
+            timed_out_evaluating: 1,
+            timed_out_queue_bound: 0
         }
     );
     assert_eq!(
         db.get_gatekeeper_event(&event_id).unwrap().unwrap().state,
         GatekeeperEventState::Passthrough
     );
+}
+
+#[tokio::test]
+async fn requeued_followup_timeout_counts_the_evaluation_deadline() {
+    let (dir, db) = open_db();
+    let db = Arc::new(db);
+    let product = create_product(&db);
+    stage_followup_groups(&db, &product, 2);
+    let sweep = sweep_with(&db, &flags(&dir, false), 1);
+    sweep.run_pass_report(CLOCK0).await;
+    rebase_real_timestamps(&db, CLOCK0);
+    let event = db.active_bg_coordinator_events().unwrap().remove(0);
+    db.mark_gatekeeper_event_evaluating(&event.id, Some("tok"))
+        .unwrap()
+        .unwrap();
+    db.requeue_evaluating_gatekeeper_event(&event.id, "session ended")
+        .unwrap()
+        .unwrap();
+    let before = sweep
+        .run_pass_report(CLOCK0 + GATEKEEPER_EVALUATION_DEADLINE_SECS - 1)
+        .await;
+    assert_eq!(before, SweepReport::default());
+    let after = sweep
+        .run_pass_report(CLOCK0 + GATEKEEPER_EVALUATION_DEADLINE_SECS)
+        .await;
+    assert_eq!(after.timed_out_evaluating, 1);
+    assert_eq!(after.timed_out_queued, 0);
+    assert_eq!(after.timed_out_queue_bound, 0);
+    let guard = sweep.backlog_drain.lock().unwrap();
+    let progress = guard.as_ref().unwrap();
+    assert_eq!(progress.timed_out_evaluation_deadline, 1);
+    assert_eq!(progress.timed_out_queue_bound, 0);
+    assert_eq!(progress.timed_out_queued_deadline, 0);
+}
+
+#[tokio::test]
+async fn pickup_queue_bound_override_controls_timeout() {
+    let (dir, db) = open_db();
+    let db = Arc::new(db);
+    let product = create_product(&db);
+    stage_followup_groups(&db, &product, 1);
+    let sweep = GatekeeperTimeoutSweep::builder()
+        .work_db(db.clone())
+        .feature_flags(flags(&dir, true))
+        .is_available(Arc::new(|| true))
+        .queue_bound_secs(1)
+        .build();
+    sweep.run_pass_report(CLOCK0).await;
+    rebase_real_timestamps(&db, CLOCK0);
+    assert_eq!(sweep.run_pass_report(CLOCK0).await, SweepReport::default());
+    let report = sweep.run_pass_report(CLOCK0 + 1).await;
+    assert_eq!(report.promoted, 1);
+    assert_eq!(report.timed_out_queue_bound, 1);
+    assert_eq!(report.timed_out_queued + report.timed_out_evaluating, 0);
 }

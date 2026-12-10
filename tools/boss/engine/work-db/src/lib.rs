@@ -1068,7 +1068,7 @@ pub use finding_dispositions::FindingDispositionRecord;
 pub use gatekeeper::{
     FOLLOWUP_BACKLOG_MAX_ACTIVE_EVENTS, FollowupBacklogProgress, GATEKEEPER_EVALUATION_DEADLINE_SECS,
     GATEKEEPER_QUEUE_BOUND_SECS, GATEKEEPER_QUEUED_DEADLINE_SECS, GatekeeperDeadlineBasis, GatekeeperIngressOutcome,
-    GatekeeperPromotionSummary, GatekeeperSessionEndOutcome, GatekeeperStartupReconciliation,
+    GatekeeperPromotionSummary, GatekeeperSessionEndOutcome, GatekeeperStartupReconciliation, GatekeeperTimeoutBound,
     MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS, MAX_GATEKEEPER_EVALUATION_ATTEMPTS, MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR,
     MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION,
 };

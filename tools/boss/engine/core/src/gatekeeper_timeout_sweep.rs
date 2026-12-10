@@ -39,12 +39,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use boss_feature_flags::{FeatureFlagsStore, GATEKEEPER_PICKUP_DEADLINES_FLAG};
-use boss_protocol::{GATEKEEPER_TIMEOUT_SWEEP_INTERVAL_SECS, GatekeeperEventState, GatekeeperTriggerKind};
+use boss_protocol::{GATEKEEPER_TIMEOUT_SWEEP_INTERVAL_SECS, GatekeeperTriggerKind};
 
 use crate::work::{
     FOLLOWUP_BACKLOG_MAX_ACTIVE_EVENTS, FollowupBacklogProgress, GATEKEEPER_EVALUATION_DEADLINE_SECS,
     GATEKEEPER_QUEUE_BOUND_SECS, GATEKEEPER_QUEUED_DEADLINE_SECS, GatekeeperDeadlineBasis, GatekeeperPromotionSummary,
-    GatekeeperStartupReconciliation, WorkDb,
+    GatekeeperStartupReconciliation, GatekeeperTimeoutBound, WorkDb,
 };
 
 pub type AvailabilityCheck = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -57,12 +57,15 @@ fn default_available() -> AvailabilityCheck {
 
 /// Running totals for one follow-up backlog drain, from the first pass that
 /// found backlog until nothing is waiting or active.
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 struct BacklogDrain {
     started_at: i64,
     enqueued: usize,
     timed_out_queue_bound: usize,
+    timed_out_queued_deadline: usize,
     timed_out_evaluation_deadline: usize,
-    last_logged: Option<(usize, usize, usize, usize, usize)>,
+    last_logged: Option<(usize, usize, usize, usize, usize, usize)>,
 }
 
 #[derive(bon::Builder)]
@@ -98,9 +101,11 @@ pub struct GatekeeperTimeoutSweep {
 pub struct SweepReport {
     /// Total events promoted to passthrough, for any reason.
     pub promoted: usize,
-    /// Events that failed open from `queued` (queue deadline or queue bound).
+    /// Events that exceeded the pickup-mode queue bound.
+    pub timed_out_queue_bound: usize,
+    /// Events that exceeded the enqueue-mode queued deadline.
     pub timed_out_queued: usize,
-    /// Events that failed open from `evaluating`.
+    /// Events that exceeded the evaluation deadline, including requeued events.
     pub timed_out_evaluating: usize,
 }
 
@@ -114,9 +119,10 @@ impl SweepReport {
             if summary.disposition != boss_protocol::GatekeeperDisposition::PassthroughTimeout {
                 continue;
             }
-            match summary.prior_state {
-                GatekeeperEventState::Queued => report.timed_out_queued += 1,
-                GatekeeperEventState::Evaluating => report.timed_out_evaluating += 1,
+            match summary.fired_bound {
+                Some(GatekeeperTimeoutBound::QueueBound) => report.timed_out_queue_bound += 1,
+                Some(GatekeeperTimeoutBound::QueuedDeadline) => report.timed_out_queued += 1,
+                Some(GatekeeperTimeoutBound::EvaluationDeadline) => report.timed_out_evaluating += 1,
                 _ => {}
             }
         }
@@ -132,7 +138,8 @@ impl crate::sweep_loop::SweepOutcome for SweepReport {
     fn log(&self) {
         tracing::warn!(
             promoted = self.promoted,
-            timed_out_queued = self.timed_out_queued,
+            timed_out_queue_bound = self.timed_out_queue_bound,
+            timed_out_queued_deadline = self.timed_out_queued,
             timed_out_evaluating = self.timed_out_evaluating,
             "gatekeeper timeout sweep: promoted active events to fail-open passthrough",
         );
@@ -333,16 +340,17 @@ impl GatekeeperTimeoutSweep {
         progress: &FollowupBacklogProgress,
         promoted: &[GatekeeperPromotionSummary],
     ) {
-        let (mut timed_out_queue, mut timed_out_evaluation) = (0usize, 0usize);
+        let (mut timed_out_queue, mut timed_out_queued_deadline, mut timed_out_evaluation) = (0usize, 0usize, 0usize);
         for summary in promoted {
             if summary.trigger_kind != GatekeeperTriggerKind::FollowupProposals
                 || summary.disposition != boss_protocol::GatekeeperDisposition::PassthroughTimeout
             {
                 continue;
             }
-            match summary.prior_state {
-                GatekeeperEventState::Queued => timed_out_queue += 1,
-                GatekeeperEventState::Evaluating => timed_out_evaluation += 1,
+            match summary.fired_bound {
+                Some(GatekeeperTimeoutBound::QueueBound) => timed_out_queue += 1,
+                Some(GatekeeperTimeoutBound::QueuedDeadline) => timed_out_queued_deadline += 1,
+                Some(GatekeeperTimeoutBound::EvaluationDeadline) => timed_out_evaluation += 1,
                 _ => {}
             }
         }
@@ -354,11 +362,13 @@ impl GatekeeperTimeoutSweep {
             started_at: now_epoch,
             enqueued: 0,
             timed_out_queue_bound: 0,
+            timed_out_queued_deadline: 0,
             timed_out_evaluation_deadline: 0,
             last_logged: None,
         });
         drain.enqueued += progress.enqueued.len();
         drain.timed_out_queue_bound += timed_out_queue;
+        drain.timed_out_queued_deadline += timed_out_queued_deadline;
         drain.timed_out_evaluation_deadline += timed_out_evaluation;
         let evaluated = self
             .work_db
@@ -369,6 +379,7 @@ impl GatekeeperTimeoutSweep {
             progress.remaining,
             evaluated,
             drain.timed_out_queue_bound,
+            drain.timed_out_queued_deadline,
             drain.timed_out_evaluation_deadline,
         );
         let finished = progress.remaining == 0 && progress.active == 0;
@@ -380,6 +391,7 @@ impl GatekeeperTimeoutSweep {
                 remaining_backlog = progress.remaining,
                 evaluated = evaluated,
                 timed_out_queue_bound = drain.timed_out_queue_bound,
+                timed_out_queued_deadline = drain.timed_out_queued_deadline,
                 timed_out_evaluation_deadline = drain.timed_out_evaluation_deadline,
                 finished,
                 "gatekeeper follow-up backlog batch progress",

@@ -72,6 +72,9 @@ pub struct GatekeeperPromotionSummary {
     pub product_id: String,
     pub trigger_kind: GatekeeperTriggerKind,
     pub prior_state: GatekeeperEventState,
+    /// The deadline that fired; absent for promotions unrelated to a deadline.
+    #[builder(default)]
+    pub fired_bound: Option<GatekeeperTimeoutBound>,
     pub disposition: GatekeeperDisposition,
     pub operator_question_id: Option<String>,
     pub coordinator_spawn_token: Option<String>,
@@ -86,6 +89,14 @@ pub struct GatekeeperPromotionSummary {
 pub enum GatekeeperSessionEndOutcome {
     Requeued { event_id: String, evaluation_attempts: u32 },
     Passthrough(Box<GatekeeperPromotionSummary>),
+}
+
+/// The bound that caused an overdue event to fail open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatekeeperTimeoutBound {
+    QueueBound,
+    QueuedDeadline,
+    EvaluationDeadline,
 }
 
 /// Which instant a gatekeeper deadline counts from.
@@ -1632,6 +1643,7 @@ fn promote_gatekeeper_event_passthrough_in_tx(
         product_id: event.product_id,
         trigger_kind: event.trigger_kind,
         prior_state: event.state,
+        fired_bound: None,
         disposition,
         operator_question_id: event.operator_question_id,
         coordinator_spawn_token: event.coordinator_spawn_token,
@@ -2022,7 +2034,7 @@ impl WorkDb {
     ///   evaluation.
     ///
     /// Either way an overdue event fails open to `passthrough_timeout`; the
-    /// returned summaries' `prior_state` says which bound fired.
+    /// returned summaries' `fired_bound` says which bound fired.
     pub fn promote_overdue_gatekeeper_events_with_basis(
         &self,
         now_epoch: i64,
@@ -2036,7 +2048,8 @@ impl WorkDb {
         let eval_cutoff = now_epoch.saturating_sub(evaluation_deadline_secs);
         let sql = match basis {
             GatekeeperDeadlineBasis::Enqueue => {
-                "SELECT id, state FROM gatekeeper_events
+                "SELECT id, CASE WHEN state = 'queued' AND evaluation_attempts = 0
+                     THEN 'queued_deadline' ELSE 'evaluation_deadline' END FROM gatekeeper_events
                  WHERE (state = 'queued'
                         AND evaluation_attempts = 0
                         AND CAST(created_at AS INTEGER) <= ?1)
@@ -2047,7 +2060,8 @@ impl WorkDb {
                  ORDER BY CAST(created_at AS INTEGER) ASC, id ASC"
             }
             GatekeeperDeadlineBasis::Pickup => {
-                "SELECT id, state FROM gatekeeper_events
+                "SELECT id, CASE WHEN state = 'queued'
+                     THEN 'queue_bound' ELSE 'evaluation_deadline' END FROM gatekeeper_events
                  WHERE (state = 'queued' AND CAST(created_at AS INTEGER) <= ?1)
                     OR (state = 'evaluating'
                         AND CAST(COALESCE(started_at, created_at) AS INTEGER) <= ?2)
@@ -2066,13 +2080,18 @@ impl WorkDb {
         let now = now_epoch.to_string();
         let mut pending = PendingEvents::new();
         let mut promoted = Vec::with_capacity(overdue.len());
-        for (event_id, state) in overdue {
-            let reason = match (basis, state.as_str()) {
-                (GatekeeperDeadlineBasis::Enqueue, _) => "evaluation or queue deadline elapsed",
-                (GatekeeperDeadlineBasis::Pickup, "queued") => "queue bound elapsed before pickup",
-                (GatekeeperDeadlineBasis::Pickup, _) => "evaluation deadline elapsed after pickup",
+        for (event_id, bound) in overdue {
+            let fired_bound = match bound.as_str() {
+                "queue_bound" => GatekeeperTimeoutBound::QueueBound,
+                "queued_deadline" => GatekeeperTimeoutBound::QueuedDeadline,
+                _ => GatekeeperTimeoutBound::EvaluationDeadline,
             };
-            if let Some(summary) = promote_gatekeeper_event_passthrough_in_tx(
+            let reason = match (basis, fired_bound) {
+                (GatekeeperDeadlineBasis::Enqueue, _) => "evaluation or queue deadline elapsed",
+                (_, GatekeeperTimeoutBound::QueueBound) => "queue bound elapsed before pickup",
+                _ => "evaluation deadline elapsed after pickup",
+            };
+            if let Some(mut summary) = promote_gatekeeper_event_passthrough_in_tx(
                 &tx,
                 &mut pending,
                 &event_id,
@@ -2080,6 +2099,7 @@ impl WorkDb {
                 &now,
                 Some(reason),
             )? {
+                summary.fired_bound = Some(fired_bound);
                 promoted.push(summary);
             }
         }

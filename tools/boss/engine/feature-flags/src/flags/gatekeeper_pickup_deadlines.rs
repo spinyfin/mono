@@ -15,7 +15,7 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
          separately with a much longer limit, so a burst of events (a flag turning on, an engine \
          restart, a backlog sweep) is evaluated over time instead of timing out untriaged. Events \
          that exceed either bound still fail open to passthrough. DEFAULT OFF: when off, both \
-         deadlines count from enqueue (180s queued, 300s evaluating) exactly as before.",
+         deadlines count from enqueue (180s queued, 300s evaluating).",
     category: "coordinator",
     default_enabled: false,
     capability_id: None,
