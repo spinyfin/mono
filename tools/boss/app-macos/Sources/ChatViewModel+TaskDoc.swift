@@ -91,4 +91,13 @@ extension ChatViewModel {
             urlOpener(url)
         }
     }
+
+    /// Fetch the work item's attached doc for the navigator Review tab through
+    /// the same engine GitHub path the standalone design-doc viewer uses.
+    /// Cached bodies stay on screen; a later reply updates the same ref.
+    func loadNavigatorAttachedDoc(for root: WorkTask, refresh: Bool = false) {
+        guard let attached = NavigatorReviewAttachedDoc.resolved(from: root) else { return }
+        if !refresh, case .loaded = designDocContentByRef[attached.ref] { return }
+        engine.sendGetProductDesignDoc(ref: attached.ref)
+    }
 }
