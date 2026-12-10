@@ -73,7 +73,6 @@ pub struct GatekeeperPromotionSummary {
     pub trigger_kind: GatekeeperTriggerKind,
     pub prior_state: GatekeeperEventState,
     /// The deadline that fired; absent for promotions unrelated to a deadline.
-    #[builder(default)]
     pub fired_bound: Option<GatekeeperTimeoutBound>,
     pub disposition: GatekeeperDisposition,
     pub operator_question_id: Option<String>,

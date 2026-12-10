@@ -385,7 +385,6 @@ pub struct BgCoordinatorOverrides {
     /// Override the queued fail-open deadline in seconds when pickup deadlines are off.
     pub queued_deadline_secs: Option<i64>,
     /// Override the queue bound in seconds when pickup deadlines are on.
-    #[builder(default)]
     pub queue_bound_secs: Option<i64>,
     /// Override the evaluating fail-open deadline in seconds.
     pub evaluation_deadline_secs: Option<i64>,
