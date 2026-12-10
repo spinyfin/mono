@@ -155,8 +155,8 @@ pub(crate) fn effort_escalation_directive(boss: &str) -> String {
          Call `{boss} propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\"` \
          when the assigned work needs a higher effort tier than it was classified at. \
          Submission is synchronous and validated immediately: the response states whether effort was applied or attention was filed. \
-         With `auto_apply_effort_escalation` enabled (the default), task/chore effort changes apply immediately and release the run; the next dispatch uses the new effort. \
-         When disabled, or for work without a task/chore effort field, the result is attention-only. \
+         With `auto_apply_effort_escalation` enabled (the default), effort changes for work with an effort field apply immediately and release the run; the next dispatch uses the new effort. \
+         When disabled, or for work without an effort field, the result is attention-only. \
          Read the returned decision to learn whether effort changed or the run was released. \
          Attention-only outcome: Submission does not change effort or release the run. \
          Attention-only decisions require acknowledgement and pause auto-nudges until acknowledged. \
