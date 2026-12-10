@@ -1869,15 +1869,26 @@ pub struct CodexDriver {
     // Keep this type non-unit so callers can use `Default` uniformly with
     // stateful drivers without tripping clippy's unit-default lint.
     observe_timeout: Option<Duration>,
+    hook_trust_binary: Option<PathBuf>,
 }
 
 impl CodexDriver {
+    /// Use an explicit CLI for hook-trust observation, such as the Bazel-pinned
+    /// release in integration tests. The full trust handshake still runs.
+    pub fn with_hook_trust_binary(hook_trust_binary: PathBuf) -> Self {
+        Self {
+            hook_trust_binary: Some(hook_trust_binary),
+            ..Self::default()
+        }
+    }
+
     /// Construct a driver whose [`AgentDriver::write_permission_config`] uses
     /// `observe_timeout` for the `codex app-server` `hooks/list` trust
     /// observation instead of the production 10s deadline.
     pub fn with_observe_timeout(observe_timeout: Duration) -> Self {
         Self {
             observe_timeout: Some(observe_timeout),
+            ..Self::default()
         }
     }
 }
@@ -2260,7 +2271,7 @@ impl AgentDriver for CodexDriver {
                 render_review_guide_config(&input.workspace_path, socket)
             };
         }
-        let codex_bin = resolve_codex_bin();
+        let codex_bin = self.hook_trust_binary.clone().unwrap_or_else(resolve_codex_bin);
         write_hooks_and_attest(
             &codex_home,
             &hook_cwd,

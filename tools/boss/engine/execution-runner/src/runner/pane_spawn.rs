@@ -673,6 +673,8 @@ pub struct PaneSpawnRunner {
 
 #[derive(Default)]
 struct PaneSpawnOverrides {
+    #[cfg(any(test, feature = "test-support"))]
+    driver: std::sync::OnceLock<Arc<dyn crate::driver::AgentDriver>>,
     boss_event_path: std::sync::OnceLock<PathBuf>,
     #[cfg(any(test, feature = "test-support"))]
     tmux_host: std::sync::OnceLock<TmuxWorkerHost>,
@@ -686,6 +688,12 @@ struct PaneSpawnOverrides {
 }
 
 impl PaneSpawnRunner {
+    /// Inject the real driver configured with hermetic test dependencies.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_driver(&self, driver: Arc<dyn crate::driver::AgentDriver>) {
+        assert!(self.overrides.driver.set(driver).is_ok());
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_tmux_host(&self, host: TmuxWorkerHost) {
         assert!(self.overrides.tmux_host.set(host).is_ok());
@@ -1258,6 +1266,13 @@ impl ExecutionRunner for PaneSpawnRunner {
                     execution.id,
                 )
             })?;
+
+        #[cfg(any(test, feature = "test-support"))]
+        let driver = {
+            let configured = self.overrides.driver.get().cloned().unwrap_or(driver);
+            assert_eq!(configured.descriptor().name, spawn_config.driver);
+            configured
+        };
 
         // Write the initial prompt (and gitignore + pre-trust) via the driver's
         // WorkspaceProvisioning capability. The driver's config_dir and
