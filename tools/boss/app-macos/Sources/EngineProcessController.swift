@@ -540,18 +540,26 @@ final class EngineProcessController: @unchecked Sendable {
     }
 
     private func launchEngine(command: String, bossBinDir: String?, socketPath: String) throws -> pid_t {
+        // Rotation happens ahead of the launch-handler seam so tests exercise it;
+        // a failure is reported but never prevents the launch.
+        EngineLaunchLog.preservePreviousOrReport(at: URL(fileURLWithPath: launchErrorPath)) { [weak self] message in
+            self?.emit(message)
+        }
         if let launchHandler {
             return try launchHandler(command, bossBinDir, socketPath)
         }
         return try launchDetached(command: command, bossBinDir: bossBinDir, socketPath: socketPath)
     }
 
-    private func launchDetached(command: String, bossBinDir: String?, socketPath: String) throws -> pid_t {
-        let launchErrorPath = URL(fileURLWithPath: paths.pidPath)
+    private var launchErrorPath: String {
+        URL(fileURLWithPath: paths.pidPath)
             .deletingLastPathComponent()
             .appendingPathComponent("engine-launch.log")
             .path
-        try EngineLaunchLog.preservePrevious(at: URL(fileURLWithPath: launchErrorPath))
+    }
+
+    private func launchDetached(command: String, bossBinDir: String?, socketPath: String) throws -> pid_t {
+        let launchErrorPath = self.launchErrorPath
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
         // zsh's BG_NICE option (on by default) reduces the priority of any
