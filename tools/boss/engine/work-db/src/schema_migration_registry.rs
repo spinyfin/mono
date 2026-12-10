@@ -289,11 +289,6 @@ pub(super) fn all() -> Vec<Migration> {
             apply: attentions::lifecycle::migrate,
         },
         Migration {
-            id: schema_gatekeeper::MIGRATION_ID.into(),
-            legacy_version: None,
-            apply: schema_gatekeeper::migrate,
-        },
-        Migration {
             id: "20261118_1200_backfill_progression_launch_failed".into(),
             legacy_version: None,
             apply: |conn| {
@@ -307,6 +302,11 @@ pub(super) fn all() -> Vec<Migration> {
                 )?;
                 Ok(())
             },
+        },
+        Migration {
+            id: schema_gatekeeper::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: schema_gatekeeper::migrate,
         },
         Migration {
             id: bg_coordinator::MIGRATION_ID.into(),
