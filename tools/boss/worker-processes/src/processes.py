@@ -259,13 +259,13 @@ def snapshot(key, value, workspace):
         changed = False
         for pid, (parent, birth, argv, bazel_root) in list(lineage.items()):
             if pid not in owned and parent in owned:
-                if resident_bazel(argv, bazel_root, pid):
-                    del lineage[pid]
-                    continue
                 try:
                     if birth_and_parent(parent)[0] != owned[parent] or birth_and_parent(pid) != (birth, parent):
                         continue
                 except OSError:
+                    continue
+                if resident_bazel(argv, bazel_root, pid):
+                    del lineage[pid]
                     continue
                 owned[pid] = birth
                 record_identity(pid, birth, {key: value})

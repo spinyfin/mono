@@ -27,7 +27,6 @@ from health import Scheduler
 from local_network import check as check_local_network
 from macho_uuid import require_distinct, require_uuid
 from macos_metadata import verify as verify_macos_metadata
-from volume_access import check as check_volume_access
 
 RESTORED_EXIT_CODE = 75
 MACOS_LABEL = "com.brianduff.nativelink"
@@ -38,7 +37,7 @@ LAUNCHD_BOOTSTRAP_ATTEMPTS = 100
 
 
 class RestoredAfterFailure(RuntimeError):
-    """Deploy failed, but the previous installation was restored safely."""
+    """Deploy failed, but the previous installation was restored and verified."""
 
 
 def run(*args):
@@ -295,8 +294,6 @@ class Installation:
                 raise RuntimeError(str(error)) from error
             verify_macos_metadata(self.release / "nativelink")
             check_local_network(self.release / "nativelink", self.host)
-            if not self._bootstrap_baseline:
-                self._check_macos_volume_access()
         return manifest
 
     def _known_unsigned_binaries(self):
@@ -350,28 +347,12 @@ class Installation:
             log_service.start(self)
 
     def _ensure_registered_service_started(self):
-        if self.mac:
-            check_volume_access(
-                self.root / "nativelink", self.root / "nativelink",
-                self.recovery_probe(self.state.get("release")), self.host, self.team,
-                self.release / "signer/sign-boss-app.sh", grant=False)
         if not self._service_active():
             # Recovery may precede the first managed Linux release, whose
             # existing unit can legitimately use a different binary filename.
             self.start(expected_binary=self.active_binary())
         else:
             self._ensure_logger_started()
-
-    def _check_macos_volume_access(self, *, grant=False):
-        check_volume_access(
-            self.root / "nativelink",
-            self.release / "nativelink",
-            self.release / "release-probe",
-            self.host,
-            self.team,
-            self.release / "signer/sign-boss-app.sh",
-            grant=grant,
-        )
 
     def grant_local_network(self):
         if not self.mac:
@@ -382,16 +363,6 @@ class Installation:
         self.signature(self.release / "nativelink")
         verify_macos_metadata(self.release / "nativelink")
         check_local_network(self.release / "nativelink", self.host, grant=True)
-
-    def grant_volume_access(self):
-        if not self.mac:
-            raise RuntimeError("Disk/volume TCC grants apply only to Mac workers")
-        manifest = verify(self.release)
-        if manifest["platform"] != self.host["platform"]:
-            raise RuntimeError("Wrong release platform")
-        self.signature(self.release / "nativelink")
-        verify_macos_metadata(self.release / "nativelink")
-        self._check_macos_volume_access(grant=True)
 
     def stop(self):
         if self.mac:
@@ -630,15 +601,6 @@ class Installation:
             print(f"Recovery after scheduler failure: {error}", flush=True)
         self.stop()
         self.write_installation(directory, verify_signature=not is_bootstrap)
-        if self.mac and is_bootstrap:
-            print("Unsigned bootstrap baseline restored stopped; install and grant the signed worker before resuming.",
-                  file=sys.stderr, flush=True)
-            return
-        if self.mac:
-            check_volume_access(
-                self.root / "nativelink", self.root / "nativelink",
-                self.recovery_probe(probe_release), self.host, self.team,
-                self.release / "signer/sign-boss-app.sh", grant=False)
         self.start()
         self.scheduler.healthy(
             self.host, self.recovery_probe(probe_release), old_id,
@@ -686,8 +648,6 @@ class Installation:
                     shutil.copy2(path, staged / path.name)
                 shutil.copy2(self.release / "nativelink", staged / "nativelink")
                 self.write_installation(staged)
-            if self.mac:
-                self._check_macos_volume_access()
             self.start()
             self.scheduler.healthy(self.host, self.release / "release-probe", old_id)
         except BaseException as error:
@@ -798,10 +758,6 @@ class Installation:
                         f"baseline {binary} before snapshot creation",
                         file=sys.stderr, flush=True,
                     )
-                self.stop()
-                print("Unsigned baseline retained stopped until signed installation and grant verification.",
-                      file=sys.stderr, flush=True)
-                return
             self._ensure_registered_service_started()
             self.scheduler.healthy(
                 self.host, self.recovery_probe(self.state.get("release")), "",
@@ -871,7 +827,7 @@ class Installation:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("preflight", "deploy", "rollback", "recover_pending",
-                                           "grant_local_network", "grant_volume_access"))
+                                           "grant_local_network"))
     parser.add_argument("release", type=Path)
     parser.add_argument("host")
     parser.add_argument("team")

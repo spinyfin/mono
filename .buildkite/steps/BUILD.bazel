@@ -43,7 +43,6 @@ exports_files(
         "mac-app-build.sh",
         "mac_app_build_decision.py",
         "macos-fseventsd-watchdog-check.sh",
-        "macos-removable-volumes-check.sh",
         "release-release.sh",
         "remote-execution.sh",
         "repobin-release.sh",

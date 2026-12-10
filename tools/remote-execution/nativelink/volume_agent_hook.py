@@ -3,13 +3,10 @@
 
 import json
 import os
-from pathlib import Path
 import socket
 import sys
 import urllib.request
 
-sys.path.insert(0, str(Path(__file__).parent / "release"))
-from macos_tcc import external_volumes, tcc_preflight
 from volume_probe import Probe, sweep
 
 
@@ -25,68 +22,8 @@ def fresh_stall(result):
     return bool(result.get("fresh") and result.get("stalled", not result.get("ok")))
 
 
-def check_agent_tcc(config):
-    """Ensure buildkite-agent has TCC authorization before a job touches external volumes."""
-    try:
-        configured_external = config.get("external_volumes")
-        mounts = sorted(set(configured_external or []) | set(external_volumes()))
-    except Exception as error:
-        print(
-            f"VOLUME TCC CHECK UNAVAILABLE: host={socket.gethostname()} {error}; "
-            "failing this job before touching external volumes",
-            file=sys.stderr,
-            flush=True,
-        )
-        return False
-    if not mounts:
-        return True
-    try:
-        all_files = tcc_preflight("kTCCServiceSystemPolicyAllFiles")
-        removable = tcc_preflight("kTCCServiceSystemPolicyRemovableVolumes")
-    except Exception as error:
-        print(
-            f"VOLUME TCC PREFLIGHT FAILED: host={socket.gethostname()} {error}; "
-            f"external_volumes={mounts}",
-            file=sys.stderr,
-            flush=True,
-        )
-        return False
-    if all_files == 0 or removable == 0:
-        return True
-    print(
-        f"BUILDKITE AGENT MISSING MACOS DISK TCC GRANT: host={socket.gethostname()} "
-        f"FullDiskAccess={all_files} RemovableVolumes={removable} external_volumes={mounts}. "
-        "Refusing to run job so buildkite-agent does not raise an interactive Removable "
-        "Volumes prompt (for example after a Homebrew buildkite-agent upgrade). Grant Full "
-        "Disk Access to the active buildkite-agent binary in System Settings > Privacy & "
-        "Security > Full Disk Access; see tools/remote-execution/nativelink/macos-worker-signing.md.",
-        file=sys.stderr,
-        flush=True,
-    )
-    return False
-
-
-def disconnect_agents(config):
-    # Disable launchd respawn before the graceful Agent API disconnect. This
-    # leaves the failing job free to finish, and never kills another job.
-    commands = [Probe(label, command=["/bin/launchctl", "disable",
-                 f"gui/{os.getuid()}/{label}"]) for label in config["agent_labels"]]
-    sweep(commands)
-    stop = Probe("Buildkite disconnect", timeout=10,
-                 command=[config["agent_binary"], "stop"])
-    sweep([stop])
-    if not all(command.up for command in commands) or not stop.up:
-        print("Agent disconnect/disable failed; manually pause this host's agents "
-              "in Buildkite. The hook will continue rejecting jobs.", file=sys.stderr)
-
-
-def check(config, *, enforce_tcc=None):
-    """Return 0 to run the job; 1 to fail it, disabling agents for missing grants or a sustained stall."""
-    if enforce_tcc is None:
-        enforce_tcc = "external_volumes" in config
-    if enforce_tcc and not check_agent_tcc(config):
-        disconnect_agents(config)
-        return 1
+def check(config):
+    """Return 0 to run the job; 1 to fail it, disabling agents only for a sustained stall."""
     try:
         result = request_check(config)
     except (OSError, ValueError) as error:
@@ -137,10 +74,20 @@ def check(config, *, enforce_tcc=None):
     print("Failing this job and disconnecting this agent. After resolving the privacy "
           "prompt, re-enable launchd labels listed in volume-health.json; see the "
           "remote-execution runbook.", file=sys.stderr, flush=True)
-    disconnect_agents(config)
+    # Disable launchd respawn before the graceful Agent API disconnect. This
+    # leaves the failing job free to finish, and never kills another job.
+    commands = [Probe(label, command=["/bin/launchctl", "disable",
+                 f"gui/{os.getuid()}/{label}"]) for label in config["agent_labels"]]
+    sweep(commands)
+    stop = Probe("Buildkite disconnect", timeout=10,
+                 command=[config["agent_binary"], "stop"])
+    sweep([stop])
+    if not all(command.up for command in commands) or not stop.up:
+        print("Agent disconnect/disable failed; manually pause this host's agents "
+              "in Buildkite. The hook will continue rejecting jobs.", file=sys.stderr)
     return 1
 
 
 if __name__ == "__main__":
     with open(sys.argv[1]) as config_file:
-        sys.exit(check(json.load(config_file), enforce_tcc=True))
+        sys.exit(check(json.load(config_file)))

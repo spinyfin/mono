@@ -33,7 +33,6 @@ import macos_metadata
 from local_network_test import IdentityTests, LocalNetworkTests
 from local_network_scan_test import LocalNetworkScanTests
 from log_rotation_test import LogReleaseMixin, LogWriterTests
-from volume_access_test import VolumeAccessTests
 
 
 class ReleaseTests(LogReleaseMixin, unittest.TestCase):
@@ -41,7 +40,6 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         self.network_check = stack.enter_context(patch.object(install, "check_local_network"))
-        self.volume_check = stack.enter_context(patch.object(install, "check_volume_access"))
         stack.enter_context(patch.object(install, "verify_macos_metadata"))
         self.temp = tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"])
         self.addCleanup(self.temp.cleanup)
@@ -122,100 +120,6 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         for host in (hosts[0], hosts[2]):
             self.assertIn(transport.grant_command(host, paths[host["name"]], "ABCDE12345"),
                           output.getvalue())
-            self.assertIn(transport.grant_volume_command(host, paths[host["name"]], "ABCDE12345"),
-                          output.getvalue())
-
-    def test_volume_access_preflight_post_deploy_and_grant_flow(self):
-        instance = self.transaction()
-        instance.preflight()
-        self.volume_check.assert_called_once_with(
-            instance.root / "nativelink",
-            instance.release / "nativelink",
-            instance.release / "release-probe",
-            instance.host,
-            instance.team,
-            instance.release / "signer/sign-boss-app.sh",
-            grant=False,
-        )
-        self.volume_check.side_effect = RuntimeError("missing Removable Volumes grant")
-        with self.assertRaisesRegex(RuntimeError, "missing Removable Volumes grant"):
-            instance.deploy()
-        instance.scheduler.drain.assert_not_called()
-        instance.stop.assert_not_called()
-        self.assertFalse(instance.state_path.exists())
-
-        # Post-install volume verification failure triggers automatic rollback.
-        self.volume_check.reset_mock()
-        self.volume_check.side_effect = [None, RuntimeError("post-upgrade TCC lost"), None]
-        with self.assertRaisesRegex(install.RestoredAfterFailure, "post-upgrade TCC lost"):
-            instance.deploy()
-        self.assertEqual(self.volume_check.call_count, 3)
-        self.assertEqual((instance.root / "nativelink").read_text(), "previous")
-
-        # Grant helper verifies release signature/metadata then invokes grant=True.
-        self.volume_check.reset_mock()
-        self.volume_check.side_effect = None
-        instance.grant_volume_access()
-        self.volume_check.assert_called_once_with(
-            instance.root / "nativelink",
-            instance.release / "nativelink",
-            instance.release / "release-probe",
-            instance.host,
-            instance.team,
-            instance.release / "signer/sign-boss-app.sh",
-            grant=True,
-        )
-
-    def test_volume_failure_precedes_start_and_recovery_checks_restored_binary(self):
-        instance = self.transaction()
-        events = []
-        instance.start.side_effect = lambda: events.append("start")
-        instance.scheduler.healthy.side_effect = lambda *_a, **_k: events.append("healthy")
-        def volume_check(installed, candidate, *_a, **_k):
-            content = Path(installed).read_text()
-            events.append("volume:" + content)
-            if content != "previous":
-                raise RuntimeError("candidate grant lost")
-            if Path(candidate) == Path(installed):
-                self.assertEqual(len(events), 3)
-                self.assertNotIn("start", events)
-                self.assertNotIn("healthy", events)
-        self.volume_check.side_effect = volume_check
-        with self.assertRaisesRegex(install.RestoredAfterFailure, "candidate grant lost"):
-            instance.deploy()
-        self.assertEqual(events[-2:], ["start", "healthy"])
-
-    def test_recovery_never_starts_restored_signed_worker_without_grant(self):
-        instance = self.transaction()
-        self.volume_check.side_effect = [None, RuntimeError("candidate denied"), RuntimeError("baseline denied")]
-        with self.assertRaisesRegex(RuntimeError, "baseline denied"):
-            instance.deploy()
-        instance.start.assert_not_called()
-        instance.scheduler.healthy.assert_not_called()
-        self.assertEqual((instance.root / "nativelink").read_text(), "previous")
-        self.assertIn("pending", json.loads(instance.state_path.read_text()))
-
-    def test_grant_volume_controller_runs_from_workstation_without_fleet_state(self):
-        with patch.object(controller, "controller_state_dir") as state, \
-                patch.object(controller.Transport, "command") as command:
-            controller.main([
-                "grant-volume-access", "--host", "determinist",
-                "--release", "/Users/brianduff/nativelink/releases/candidate",
-                "--identity", "/key", "--known-hosts", "/hosts", "--team", "6ZYE3S7J62",
-            ])
-        state.assert_not_called()
-        self.assertEqual(command.call_args.kwargs, {"tty": True})
-        self.assertIn("grant_volume_access", command.call_args.args[1])
-        for host, release, message in (
-                ("empiricist", "/home/bduff/nativelink/releases/candidate", "apply only to Mac workers"),
-                ("determinist", "/tmp/candidate", "must name an installed release directory")):
-            with self.subTest(host=host), patch.object(controller.Transport, "command") as cmd:
-                with self.assertRaisesRegex(ValueError, message):
-                    controller.main([
-                        "grant-volume-access", "--host", host, "--release", release,
-                        "--identity", "/key", "--known-hosts", "/hosts", "--team", "6ZYE3S7J62",
-                    ])
-                cmd.assert_not_called()
 
     def test_grant_controller_runs_from_workstation_without_fleet_state(self):
         with patch.object(controller, "controller_state_dir") as state, \
@@ -1301,15 +1205,9 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         inst._service_active = Mock(return_value=True)
         instance.scheduler.healthy.side_effect = healthy_check
 
-        def verify_installed_volume_identity(installed, candidate, *_args, **_kwargs):
-            self.assertEqual(Path(installed).read_text(), "signed-a")
-            self.assertEqual(Path(candidate).read_text(), "signed-a")
-            inst.start.assert_not_called()
-        self.volume_check.side_effect = verify_installed_volume_identity
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
             inst.deploy()
-        self.volume_check.assert_called_once()
 
         self.assertIn("BOOTSTRAP:", stderr.getvalue())
         self.assertEqual((instance.root / "nativelink").read_text(), "signed-a")
@@ -1334,26 +1232,6 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         inst_after.signature = Mock(side_effect=verify_signed_only)
         with self.assertRaises(subprocess.CalledProcessError):
             inst_after.preflight()
-
-    def test_bootstrap_volume_failure_restores_unsigned_baseline_without_starting_it(self):
-        instance = self.transaction()
-        (instance.root / "nativelink").write_text("unsigned-baseline")
-        def signature(binary):
-            if Path(binary).read_text() == "unsigned-baseline":
-                raise RuntimeError("unsigned")
-        instance.signature.side_effect = signature
-        def denied(installed, *_args, **_kwargs):
-            self.assertNotEqual(Path(installed).read_text(), "unsigned-baseline")
-            instance.start.assert_not_called()
-            raise RuntimeError("signed worker needs volume grant")
-        self.volume_check.side_effect = denied
-        with self.assertRaisesRegex(install.RestoredAfterFailure, "needs volume grant"):
-            instance.deploy()
-        self.volume_check.assert_called_once()
-        instance.start.assert_not_called()
-        instance.scheduler.healthy.assert_not_called()
-        self.assertEqual((instance.root / "nativelink").read_text(), "unsigned-baseline")
-        self.assertIn("bootstrap_rollback", json.loads(instance.state_path.read_text()))
 
     def test_unsigned_mac_baseline_failed_health_check_restores_by_checksum_and_records_loudly(self):
         instance = self.transaction()
@@ -1554,10 +1432,7 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         # Before any snapshot or bootstrap_rollback exists, recover_pending accepts the unsigned baseline.
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
-            recovering = make_inst(rel_a, pending_release=rel_a)
-            recovering.recover_pending()
-        recovering.stop.assert_called_once()
-        recovering.start.assert_not_called()
+            make_inst(rel_a, pending_release=rel_a).recover_pending()
         self.assertIn("before snapshot creation", stderr.getvalue())
 
         # After an automatic bootstrap restore, recover_pending verifies recorded checksums.
@@ -1706,7 +1581,7 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
             ):
                 real_inst.start()
 
-    def test_rollback_stops_unsigned_baseline_and_fences_signed_restart_failure(self):
+    def test_bootstrap_rollback_recovers_across_launchctl_exit_5_and_fences_if_unrecoverable(self):
         instance = self.transaction()
         host = instance.host
         (instance.root / "nativelink").write_text("unsigned-baseline")
@@ -1768,25 +1643,24 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
             with self.assertRaisesRegex(install.RestoredAfterFailure, "New worker did not register"):
                 inst.deploy()
 
-        self.assertFalse(state["loaded"])
-        self.assertEqual(instance.scheduler.healthy.call_count, 1)
+        self.assertTrue(state["loaded"])
         self.assertEqual((instance.root / "nativelink").read_text(), "unsigned-baseline")
         self.assertNotIn("pending", json.loads(instance.state_path.read_text()))
 
-        # A verified signed baseline can restart, but a permanent launchd error
-        # during that restore must retain the pending fence.
-        (instance.root / "nativelink").write_text("signed-baseline")
-        state["loaded"] = True
-        def fail_on_signed_restore(argv, **kwargs):
-            if argv[1] == "bootstrap" and (instance.root / "nativelink").read_text() == "signed-baseline":
+        # If bootstrap permanently fails with exit 5 during restore, pending fence stays set.
+        def fail_on_restore(argv, **kwargs):
+            if argv[1] == "bootstrap" and (instance.root / "nativelink").read_text() == "unsigned-baseline":
                 state["permanent_eio"] = True
             return fake_launchctl(argv, **kwargs)
+
         inst_fail = install.Installation(rel_a, host, "ABCDE12345", instance.scheduler)
-        inst_fail.signature = Mock()
-        instance.scheduler.healthy.side_effect = RuntimeError("New worker did not register: anaplian")
+        inst_fail.signature = Mock(side_effect=verify_signed_only)
+        instance.scheduler.healthy.side_effect = [
+            RuntimeError("New worker did not register: anaplian"),
+        ]
         with patch.object(install.log_service, "start"), \
                 patch.object(install, "LAUNCHD_BOOTSTRAP_ATTEMPTS", 3), \
-                patch.object(install.subprocess, "run", side_effect=fail_on_signed_restore), \
+                patch.object(install.subprocess, "run", side_effect=fail_on_restore), \
                 patch.object(install.time, "sleep"):
             with self.assertRaisesRegex(RuntimeError, "Bootstrap failed: 5: Input/output error") as ctx:
                 inst_fail.deploy()

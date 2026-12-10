@@ -239,12 +239,11 @@ def require(result):
     return result.stdout
 
 
-def cleanup(target, directory, *, runner=None):
+def cleanup(target, directory):
     """Wait for this exact job to unload before removing its private files."""
-    runner = runner or launchctl
-    result = runner("bootout", target)
+    result = launchctl("bootout", target)
     for _ in range(40):
-        status = runner("print", target)
+        status = launchctl("print", target)
         if status.returncode == 113:  # launchd's specific service-not-found result
             shutil.rmtree(directory)
             return

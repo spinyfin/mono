@@ -179,6 +179,22 @@ class OwnershipTests(unittest.TestCase):
             self.assertEqual(owned, {41: (1, 0), 43: (3, 0)})
             self.assertEqual(unknown, [])
 
+    def test_unproven_descendant_never_touches_external_output_base(self):
+        args = [b"bazel(mono)", b"-jar", b"/install/A-server.jar",
+                b"--workspace_directory=/ci/mono",
+                b"--output_base=/Volumes/build-storage/ci-output-bases/foreign"]
+        facts = {41: ((1, 0), "/outside", [b"sh"], [b"BOSS_RUN_ID=owner"], 1),
+                 42: ((2, 0), "/ci/mono", args, [], 41)}
+        for identities in ({41: ((3, 0), 1), 42: ((2, 0), 41)},
+                           {41: ((1, 0), 1), 42: ((2, 0), 99)}):
+            with self.subTest(identities=identities), \
+                    patch(__name__ + ".pids", return_value=[42, 41]), \
+                    patch(__name__ + ".inspect", side_effect=facts.__getitem__), \
+                    patch(__name__ + ".birth_and_parent", side_effect=identities.__getitem__), \
+                    patch.object(Path, "read_text", side_effect=AssertionError("unproven output_base touched")):
+                owned, occupants, unknown, _ = snapshot("BOSS_RUN_ID", "owner", None)
+                self.assertEqual((owned, occupants, unknown), ({41: (1, 0)}, [], []))
+
     def test_registered_shell_survives_parent_exit_and_loses_no_ownership(self):
         for shell in ("/bin/bash", "/bin/zsh") if sys.platform == "darwin" else ("/bin/bash",):
             with self.subTest(shell=shell), tempfile.TemporaryDirectory() as directory:

@@ -56,7 +56,6 @@ sh_test(
         "tests/local_network_test.py",
         "tests/log_rotation_test.py",
         "tests/release_test.py",
-        "tests/volume_access_test.py",
         ":release_files",
         "//.buildkite:pipeline_ymls",
         "//.buildkite/steps:nativelink-release.sh",
@@ -149,7 +148,6 @@ sh_test(
     srcs = ["tests/volume_probe_test.sh"],
     data = [
         "nativelink/install-volume-probe.py",
-        "nativelink/release/macos_tcc.py",
         "nativelink/volume-scrape-config.py",
         "nativelink/volume_agent_hook.py",
         "nativelink/volume_exporter.py",
@@ -278,9 +276,4 @@ sh_test(
 exports_files(
     ["nativelink/release/hosts.json"],
     visibility = ["//tools/remote-execution/prometheus:__pkg__"],
-)
-
-exports_files(
-    ["nativelink/release/macos_tcc.py"],
-    visibility = ["//.buildkite/steps/tests:__pkg__"],
 )
