@@ -934,8 +934,11 @@ pub(super) fn waiting_dependency_ids(conn: &Connection, ids: &[&str]) -> Result<
     if ids.is_empty() {
         return Ok(Vec::new());
     }
+    // Start from the small pending-status set. With a whole board's ids,
+    // SQLite otherwise probes every item's execution history through the
+    // work-item index, even though almost none are waiting on dependencies.
     let mut stmt = conn.prepare(
-        "SELECT DISTINCT work_item_id FROM work_executions
+        "SELECT DISTINCT work_item_id FROM work_executions INDEXED BY work_executions_ready_idx
          WHERE work_item_id IN (SELECT value FROM json_each(?1))
            AND status = 'waiting_dependency'",
     )?;
