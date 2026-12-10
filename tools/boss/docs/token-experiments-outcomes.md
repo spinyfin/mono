@@ -282,7 +282,7 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 - **What it is:** on Claude, a `large` design or investigation run launches at `high` instead of `xhigh` on the same model, and a `small` or `medium` one launches on Opus instead of Fable. From R9; see design section 9 and [`token-experiments.md`](token-experiments.md#investigation_routing).
 - **Status:** `off`. Merged inert in mono#3954 on 2026-11-30 (late evening CT). No family has recorded either arm, so it has never been switched on. Status reason unknown.
 - **Outcome so far:** none.
-- **Decision:** none.
+- **Decision (2026-12-09):** adopt Opus unconditionally for `trivial`, `small` and `medium` Claude runs with investigation reasoning, across every arm. Keep historical arm records and the separate experimental `large` effort reduction. `large`, `max` and unset effort keep Fable by default.
 
 <a id="review_guide_when_ready"></a>
 

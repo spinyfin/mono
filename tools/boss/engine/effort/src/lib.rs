@@ -508,7 +508,9 @@ pub fn is_design_or_investigation_tier(kind: Option<&TaskKind>, reasoning: Optio
 /// Resolve dispatch knobs. The dedicated design/investigation tier is
 /// evaluated after explicit task and pool overrides and resolves through the
 /// selected driver's menu. `DesignPostmortem` is excluded by its distinct task kind.
-/// Tier selection preserves the row's effort mapping; the explicit design
+/// The tier model can depend on effort: Claude investigation reasoning uses
+/// Opus through medium and Fable for large, max or unset effort. Tier selection preserves the
+/// row's effort mapping; the explicit design
 /// xhigh override still takes precedence over that mapping.
 ///
 /// Optional driver work-type tables refine standard effort and can select an
@@ -708,7 +710,10 @@ pub fn resolve_spawn_config_in_with_evidence(
         let model = menu
             .design_investigation_model
             .ok_or_else(|| SpawnResolutionError::IneligibleDesignInvestigationDriver { driver: driver.clone() })?;
-        (model().to_owned(), ModelResolutionSource::DesignInvestigationTier)
+        (
+            model(input.reasoning, effort_level).to_owned(),
+            ModelResolutionSource::DesignInvestigationTier,
+        )
     } else if let Some((_, model)) = menu
         .work_type_policy
         .and_then(|policy| policy.kind_models.iter().find(|(kind, _)| Some(kind) == input.kind))
@@ -773,7 +778,10 @@ pub fn resolve_spawn_config_in_with_evidence(
     } else {
         Some("effort_unchanged")
     };
-    if let Some(routed_model) = routing.and_then(|routing| routing.model) {
+    if let Some(routed_model) = routing
+        .and_then(|routing| routing.model)
+        .filter(|routed| *routed != model)
+    {
         model = routed_model.to_owned();
         model_source = ModelResolutionSource::InvestigationRouting;
     }
@@ -1230,7 +1238,7 @@ mod tests {
                 default_model_for_level: stub_default_model_for_level,
                 model_for_reasoning: stub_model_for_reasoning,
                 review_model_for_tier: |_| "stub-model",
-                design_investigation_model: Some(|| "stub-tier"),
+                design_investigation_model: Some(|_, _| "stub-tier"),
                 investigation_routing: None,
                 prompt_addendum_for_level: stub_prompt_addendum_for_level,
                 model_requires_auto_permissions: stub_model_requires_auto_permissions,
@@ -2099,6 +2107,16 @@ mod tests {
                             .build(),
                     )
                     .unwrap();
+                    let expected_model = if driver == "claude"
+                        && reasoning == ReasoningMode::Investigation
+                        && matches!(
+                            level,
+                            Some(EffortLevel::Trivial | EffortLevel::Small | EffortLevel::Medium)
+                        ) {
+                        "opus"
+                    } else {
+                        expected_model
+                    };
                     assert_eq!(cfg.model, expected_model, "{driver} {kind:?} {reasoning:?}");
                     assert_eq!(cfg.effort_value, expected_effort);
                     assert_eq!(cfg.model_source, ModelResolutionSource::DesignInvestigationTier);
@@ -2507,7 +2525,7 @@ mod tests {
     }
 
     #[test]
-    fn investigation_reasoning_reaches_fable_with_mapped_effort_at_every_effort_level() {
+    fn investigation_reasoning_uses_effort_aware_model_with_mapped_effort() {
         // The headline requirement: a `small` or `medium` row must be able to
         // dispatch to Opus WITHOUT changing its effort level. Before the
         // `reasoning` column, the only way to reach Opus on one of these rows
@@ -2529,8 +2547,13 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                cfg.model, "fable",
-                "investigation reasoning at effort {level:?} must reach fable"
+                cfg.model,
+                if matches!(level, EffortLevel::Large | EffortLevel::Max) {
+                    "fable"
+                } else {
+                    "opus"
+                },
+                "investigation reasoning at effort {level:?}"
             );
             let menu = menu_for_driver_in(&DriverRegistry::default(), "claude").unwrap();
             assert_eq!(cfg.effort_value, (menu.effort_value_for_level)(level));
@@ -2575,7 +2598,7 @@ mod tests {
                 .build(),
         )
         .unwrap();
-        assert_eq!(cfg.model, "fable");
+        assert_eq!(cfg.model, "opus");
         assert_eq!(cfg.effort_value, Some("medium"));
         assert_eq!(
             cfg.prompt_addendum, None,

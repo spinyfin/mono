@@ -63,8 +63,9 @@ fn claude_effort_value_for_level(level: EffortLevel) -> Option<&'static str> {
 ///
 /// Family aliases, not pinned snapshots, for the same reason as
 /// [`claude_default_model_for_level`]. Fable is deliberately absent: it is the
-/// most expensive model in the menu and is only ever reachable through an
-/// explicit per-row `--model fable`, never as a table default.
+/// most expensive model in the menu. The dedicated design/investigation
+/// menu selects it for large, max or unset effort; explicit pins can also
+/// select it at any level.
 fn claude_model_for_reasoning(reasoning: ReasoningMode) -> &'static str {
     match reasoning {
         ReasoningMode::Standard => "sonnet",
@@ -193,7 +194,13 @@ static CLAUDE_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
         default_model_for_level: claude_default_model_for_level,
         model_for_reasoning: claude_model_for_reasoning,
         review_model_for_tier: claude_review_model_for_tier,
-        design_investigation_model: Some(|| "fable"),
+        design_investigation_model: Some(|reasoning, level| match (reasoning, level) {
+            (
+                Some(ReasoningMode::Investigation),
+                Some(EffortLevel::Trivial | EffortLevel::Small | EffortLevel::Medium),
+            ) => "opus",
+            _ => "fable",
+        }),
         investigation_routing: Some(investigation_routing_for_level),
         prompt_addendum_for_level: claude_prompt_addendum_for_level,
         model_requires_auto_permissions: claude_model_requires_auto_permissions,

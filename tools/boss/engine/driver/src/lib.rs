@@ -423,6 +423,9 @@ impl CapabilitySet {
 /// Resolve a selected model and effort into their concrete spawn values.
 pub type ModelEffortResolver = fn(&str, Option<&str>) -> (String, Option<&'static str>);
 
+/// Selects the dedicated tier model from a row's reasoning and effort.
+pub type DesignInvestigationModel = fn(Option<ReasoningMode>, Option<EffortLevel>) -> &'static str;
+
 /// Per-driver model and effort menu (capability: [`Capability::ModelAndEffortMenu`]).
 ///
 /// Static data and function pointers let the menu live in a `static`
@@ -479,8 +482,10 @@ pub struct ModelMenu {
     pub review_model_for_tier: fn(ReviewModelTier) -> &'static str,
     /// Dedicated model for design and investigation dispatch, when this
     /// driver is eligible for that tier. Kept in the driver menu so model
-    /// vocabulary remains owned by the driver that accepts it.
-    pub design_investigation_model: Option<fn() -> &'static str>,
+    /// vocabulary remains owned by the driver that accepts it. Claude selects
+    /// Opus for investigation reasoning through medium effort; other dedicated
+    /// tier runs retain Fable.
+    pub design_investigation_model: Option<DesignInvestigationModel>,
     /// Optional per-effort step-down for the `investigation_routing` experiment.
     /// `None` for drivers that do not participate in the treatment.
     pub investigation_routing: Option<fn(Option<EffortLevel>) -> InvestigationRouting>,

@@ -135,7 +135,7 @@ static KIRO_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
         default_model_for_level: model_menu::default_model_for_level,
         model_for_reasoning: model_menu::model_for_reasoning,
         review_model_for_tier: model_menu::review_model_for_tier,
-        design_investigation_model: Some(model_menu::design_investigation_model),
+        design_investigation_model: Some(|_, _| model_menu::design_investigation_model()),
         investigation_routing: None,
         prompt_addendum_for_level: model_menu::prompt_addendum_for_level,
         model_requires_auto_permissions: model_menu::model_requires_auto_permissions,
