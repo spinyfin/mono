@@ -5,9 +5,9 @@ struct WorkNavigatorView: View, @MainActor Equatable {
     var workspace: WorkersWorkspaceModel? = nil
     @StateObject private var state: WorkPresentationValue<NavigatorChromeValue>
     let registry: NavigatorDetailRegistry
-    // Unused, but removing this environment read changes how SwiftUI diffs the
-    // rows (row comparisons on a select rise ~6x, past the navigator
-    // performance budget), so it stays until that budget is re-derived.
+    // Not read by this view. Reading the environment value changes how SwiftUI
+    // diffs the navigator rows; removing it makes row comparisons on a select
+    // exceed the `chromeComparison` budget enforced in NavigatorPerformanceTests.
     @Environment(\.openWindow) private var openWindow
     @FocusState private var focus: Focus?
     private enum Focus: Hashable {
@@ -69,9 +69,22 @@ struct WorkNavigatorView: View, @MainActor Equatable {
         let sections = value.sections
         let searchText = value.searchText
         return VStack(spacing: 8) {
-            TextField("Search tasks and revision asks", text: Binding(
-                get: { searchText }, set: { model.workSearchText = $0 }))
-                .textFieldStyle(.roundedBorder).padding(.horizontal, 8)
+            HStack(spacing: 6) {
+                TextField("Search tasks and revision asks", text: Binding(
+                    get: { searchText }, set: { model.workSearchText = $0 }))
+                    .textFieldStyle(.roundedBorder)
+                // The toolbar switcher only shows with the sidebar hidden, so the
+                // project-information entry must also live here.
+                if value.isConnected && model.selectedProject != nil {
+                    Button { WorkSwitcherSelection.projectInfo.apply(to: model) } label: {
+                        Image(systemName: "info.circle")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Project information")
+                    .accessibilityLabel("Project information")
+                }
+            }
+            .padding(.horizontal, 8)
             GeometryReader { geometry in
                 ScrollViewReader { proxy in
                     ScrollView {
