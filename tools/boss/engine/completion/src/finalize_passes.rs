@@ -5,7 +5,7 @@
 
 use super::*;
 
-enum AssistantTurnRead {
+pub(super) enum AssistantTurnRead {
     Turns(Vec<String>),
     NoPath,
     Unreadable,
@@ -2041,6 +2041,16 @@ impl WorkerCompletionHandler {
             AssistantTurnRead::Unreadable => TriageTranscript::Unreadable,
             AssistantTurnRead::NoAssistantText { event_count } => TriageTranscript::NoAssistantText { event_count },
         }
+    }
+
+    /// Read the worker's assistant text turns individually (in chronological
+    /// order), preserving per-turn boundaries for callers that inspect only
+    /// the final assistant turn.
+    pub(super) async fn read_assistant_text_turns(&self, execution_id: &str) -> AssistantTurnRead {
+        let driver = crate::driver_transcript::driver_for_spawned_execution(&self.work_db, execution_id);
+        self.read_assistant_text_turns_inner(execution_id, driver.as_deref())
+            .await
+            .0
     }
 
     /// Reads the assistant turns with the flush-race retry loop. Also returns

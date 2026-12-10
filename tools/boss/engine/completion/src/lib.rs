@@ -168,6 +168,9 @@ mod run_done_declaration;
 mod stop;
 mod teardown;
 mod worker_signals;
+pub use worker_signals::{
+    EffortEscalationFinalizeOutcome, LEGACY_EFFORT_ESCALATION_MARKER_FINGERPRINT, PROBE_LEGACY_EFFORT_ESCALATION_MARKER,
+};
 
 // Re-export contribution-gate types into this parent so sibling completion
 // submodules (which `use super::*`) can name them — same pattern as the

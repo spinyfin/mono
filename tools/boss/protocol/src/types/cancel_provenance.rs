@@ -70,6 +70,10 @@ pub enum CancelSource {
     StaleRevisionRetirement,
     /// `request_execution` abandoned a governing execution whose worker is gone.
     StaleGoverningExecution,
+    /// A live worker submitted an accepted `effort_escalation` proposal; the
+    /// engine applied the new effort level and released this execution so the
+    /// next dispatch picks it up instead of holding a slot idle.
+    EffortEscalation,
     /// A source written by a newer engine; accepted only when reading.
     #[serde(other)]
     Unrecognized,
@@ -102,6 +106,7 @@ impl CancelSource {
         Self::WorkItemSettled,
         Self::StaleRevisionRetirement,
         Self::StaleGoverningExecution,
+        Self::EffortEscalation,
     ];
 
     /// The stable wire / database spelling.
@@ -131,6 +136,7 @@ impl CancelSource {
             Self::WorkItemSettled => "work_item_settled",
             Self::StaleRevisionRetirement => "stale_revision_retirement",
             Self::StaleGoverningExecution => "stale_governing_execution",
+            Self::EffortEscalation => "effort_escalation",
         }
     }
 
@@ -287,11 +293,12 @@ mod tests {
                 | CancelSource::StrandedExecutionSweep
                 | CancelSource::WorkItemSettled
                 | CancelSource::StaleRevisionRetirement
-                | CancelSource::StaleGoverningExecution => expected += 1,
+                | CancelSource::StaleGoverningExecution
+                | CancelSource::EffortEscalation => expected += 1,
                 CancelSource::Unrecognized => panic!("ALL must not contain Unrecognized"),
             }
         }
-        assert_eq!(expected, 23);
+        assert_eq!(expected, 24);
         assert_eq!(CancelSource::ALL.len(), expected);
     }
 

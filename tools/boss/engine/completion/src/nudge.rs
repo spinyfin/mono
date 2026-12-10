@@ -99,7 +99,7 @@ impl WorkerCompletionHandler {
                 .await;
             return StopOutcome::Held { reason: record.reason };
         }
-        // Unresolved `propose blocked` / `[effort-escalation]` holds the
+        // Unresolved blocker or attention-only effort proposals hold the
         // slot: lease, pane, and `waiting_human` stay attached until a
         // coordinator resolves the attention item. No time bound, and the
         // circuit breaker is not consulted — that is the AGENTS.md

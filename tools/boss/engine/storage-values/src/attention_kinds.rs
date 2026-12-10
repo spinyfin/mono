@@ -312,8 +312,15 @@ pub const TMUX_ADOPTION_SCHEMA_SKEW_ATTENTION_KIND: &str = "tmux_adoption_schema
 /// explicit socket. Cleared when a later run starts on the same item.
 pub const TMUX_LEGACY_LABEL_SERVER_ATTENTION_KIND: &str = "tmux_legacy_label_server";
 
-/// Engine-owned `work_attention_items.kind` for a filed `[effort-escalation]` signal.
+/// Engine-owned `work_attention_items.kind` for a filed effort-escalation signal
+/// (used when `auto_apply_effort_escalation` is turned off).
 pub const WORKER_ESCALATION_ATTENTION_KIND: &str = "worker_escalation";
+
+/// Engine-owned `work_attention_items.kind` for a prominent coordinator/app notice
+/// when an auto-applied effort escalation honours `requested_level = max`
+/// (human-reserved for planning). Distinct from [`WORKER_ESCALATION_ATTENTION_KIND`]
+/// so it surfaces prominently without pausing auto-nudge or holding a worker slot.
+pub const EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND: &str = "effort_escalation_max_notice";
 
 /// Engine-owned `work_attention_items.kind` for a filed `[blocked]` signal.
 pub const WORKER_BLOCKED_ATTENTION_KIND: &str = "worker_blocked";

@@ -1926,8 +1926,9 @@ fn conflict_porting_and_stop_conditions(attempt: &ConflictResolution) -> String 
          where it now lives. Preserve the PR's behaviour and every earlier review fix. A resolution \
          that only makes the textual conflict disappear is not enough.\n\n\
          **Effort is not a reason to stop.** If the port is bigger than this attempt's sizing, keep \
-         going and call the effort-escalation proposal command (`propose effort-escalation`) described above. Never exit because the work \
-         is large.\n\n",
+         going and call the effort-escalation proposal command (`\"$BOSS_BIN\" propose \
+         effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\"`) described \
+         above. Never exit silently because the work is large.\n\n",
     );
     out.push_str("### Stop conditions\n\n");
     out.push_str(

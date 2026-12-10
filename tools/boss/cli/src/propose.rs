@@ -70,9 +70,9 @@ pub(crate) struct ProposeArgs {
 /// One proposal submission per variant, matching `ProposalKind` exactly.
 #[derive(Debug, Clone, Subcommand)]
 pub(crate) enum ProposeCommand {
-    /// Escalate this run's effort level. Applied synchronously at
-    /// submission: files a worker-signal attention and pauses the
-    /// auto-nudge loop until acknowledged.
+    /// Escalate this work item's effort level. Applied synchronously at
+    /// submission: updates the work item's effort level with provenance for
+    /// the next dispatch, records an audit entry, and releases this run.
     ///
     /// Example: `boss propose effort-escalation --level large --reason
     /// "multi-subsystem race; brief didn't mention the engine/app boundary"`
@@ -1653,6 +1653,9 @@ async fn run_propose_submit(ctx: &RunContext, command: ProposeCommand) -> Result
                         );
                     } else {
                         println!("{} submitted ({}).", proposal.id, proposal.state);
+                    }
+                    if let Some(reason) = proposal.decision_reason.as_deref() {
+                        println!("{reason}");
                     }
                 }
             },

@@ -69,7 +69,6 @@ pub(super) fn submit_run_done_question(
                 idempotency_key: key,
             },
             ProposalApplyFlags {
-                pr_created_proposals_seam: false,
                 background_coordinator,
                 ..ProposalApplyFlags::default()
             },
@@ -126,7 +125,6 @@ fn flag_off_preserves_direct_open_question_and_bare_blocked_parity() {
             idempotency_key: "blk-off-1",
         },
         ProposalApplyFlags {
-            pr_created_proposals_seam: false,
             background_coordinator: false,
             ..ProposalApplyFlags::default()
         },
@@ -305,7 +303,6 @@ fn live_signals_enqueue_up_to_per_execution_cap_without_dropping_attention() {
             idempotency_key: "esc-1",
         },
         ProposalApplyFlags {
-            pr_created_proposals_seam: false,
             background_coordinator: true,
             ..ProposalApplyFlags::default()
         },
@@ -331,7 +328,6 @@ fn live_signals_enqueue_up_to_per_execution_cap_without_dropping_attention() {
             idempotency_key: "blk-2",
         },
         ProposalApplyFlags {
-            pr_created_proposals_seam: false,
             background_coordinator: true,
             ..ProposalApplyFlags::default()
         },
@@ -814,7 +810,6 @@ fn flag_on_same_as_links_before_gatekeeper_ingress() {
                 idempotency_key: "linked",
             },
             ProposalApplyFlags {
-                pr_created_proposals_seam: false,
                 background_coordinator: true,
                 ..ProposalApplyFlags::default()
             },
@@ -893,7 +888,6 @@ fn submit_live_blocked(db: &WorkDb, exec_id: &str, chore_id: &str, key: &str, ba
             idempotency_key: key,
         },
         ProposalApplyFlags {
-            pr_created_proposals_seam: false,
             background_coordinator,
             ..ProposalApplyFlags::default()
         },
@@ -922,7 +916,6 @@ fn submit_followup_proposal(db: &WorkDb, exec_id: &str, chore_id: &str, key: &st
             idempotency_key: key,
         },
         ProposalApplyFlags {
-            pr_created_proposals_seam: false,
             background_coordinator: false,
             ..ProposalApplyFlags::default()
         },
@@ -1140,7 +1133,6 @@ fn calibration_queries_exercise_boundary_and_reset_cases() {
                 idempotency_key: "bnd-esc",
             },
             ProposalApplyFlags {
-                pr_created_proposals_seam: false,
                 background_coordinator: false,
                 ..ProposalApplyFlags::default()
             },

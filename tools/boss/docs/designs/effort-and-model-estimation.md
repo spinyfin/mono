@@ -274,15 +274,15 @@ When a worker decides the work is bigger than estimated, it submits a typed prop
 
 Submission is synchronous and validated immediately (`--level` must be one of `trivial|small|medium|large|max`; `--reason` is required), so a malformed call returns a typed error the worker can fix in-run.
 
-The engine files a `worker_escalation` attention item on the originating work item and pauses auto-nudges until it is acknowledged. It does not change effort, write an `effort_escalations` audit row, or release the run. This applies to task and non-task executions alike. A human or coordinator must reclassify the work before a later dispatch uses a different effort level.
+With `auto_apply_effort_escalation` enabled (the default), task/chore proposals synchronously update effort with worker provenance and the verbatim reason, write an `effort_escalations` audit row, and release the run after acknowledging the result. Implementation runs queue a successor; review and remediation runs retain their role-specific recovery paths. The next dispatch uses the updated effort. Escalation to `max` is honoured and surfaced prominently, and background-coordinator ingress remains enabled when configured.
 
-Legacy `[effort-escalation]` markers still file attention items at Stop. New workers are always taught the synchronous command; proposal submission and legacy marker detection are unconditional.
+When automatic application is disabled, or the work item has no task/chore effort field, the engine files a `worker_escalation` attention item and pauses auto-nudges until acknowledgement. These attention-only outcomes leave effort and the current run unchanged.
 
-Automatic effort updates and run release under `auto_apply_effort_escalation`, plus corrective-only handling of leftover markers, belong to [PR #4357](https://github.com/spinyfin/mono/pull/4357) and are not current behavior.
+Legacy `[effort-escalation]` text is never applied or filed as attention: a leftover marker in the final message receives corrective guidance to use the proposal command. New workers of every kind and driver are taught the command.
 
 ### Rationale
 
-Synchronous validation lets workers fix malformed requests immediately. The current run keeps its existing model; effort changes require review and apply on a later dispatch.
+Synchronous validation lets workers fix malformed requests immediately. Persisting the applied result makes replay and recovery independent of later flag changes. The current run never swaps models in place; applied effort changes take effect on the next dispatch.
 
 ### Out of scope for this design
 

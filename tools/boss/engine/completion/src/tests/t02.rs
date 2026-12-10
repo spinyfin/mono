@@ -818,6 +818,220 @@ async fn effort_escalation_proposal_files_attention_and_suppresses_nudge() {
 }
 
 #[tokio::test]
+async fn legacy_effort_escalation_marker_triggers_corrective_nudge_and_is_not_applied() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, product_id, chore_id, execution_id) = fixture(workspace.path());
+    write_assistant_transcript(
+        &db,
+        workspace.path(),
+        &execution_id,
+        "Hit a multi-subsystem race.\n\n\
+         [effort-escalation] requested_level=large reason=\"multi-subsystem race; rule-3 missed\"\n",
+    );
+    let detector = StubPrDetector::ok(None);
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), detector);
+
+    let outcome = handler.on_stop(&execution_id).await;
+    assert_eq!(
+        outcome,
+        StopOutcome::AwaitingInput,
+        "retired [effort-escalation] marker must trigger corrective nudge rather than parking idle; got {outcome:?}",
+    );
+    let queued = probes.snapshot();
+    assert_eq!(queued.len(), 1, "expected exactly one corrective nudge; got {queued:?}");
+    assert!(
+        queued[0].1.contains("not supported") && queued[0].1.contains("propose effort-escalation"),
+        "corrective nudge must explain the marker is unsupported and instruct `boss propose effort-escalation`; got: {}",
+        queued[0].1,
+    );
+    let items = db.list_attention_items(&execution_id).unwrap();
+    assert!(
+        items
+            .iter()
+            .all(|i| i.kind != worker_escalation::WORKER_ESCALATION_ATTENTION_KIND),
+        "retired [effort-escalation] marker must not file a worker_escalation attention; got {items:?}",
+    );
+    // Work item effort and audit table must remain untouched — text marker is never parsed/applied.
+    match db.get_work_item(&chore_id).unwrap() {
+        WorkItem::Chore(t) => {
+            assert_eq!(t.status, TaskStatus::Active);
+            assert!(
+                t.effort_level.is_none(),
+                "effort_level must not be mutated by text marker"
+            );
+            assert!(t.effort_matched_rule.is_none());
+        }
+        other => panic!("expected chore, got {other:?}"),
+    }
+    assert!(
+        db.list_effort_escalations_for_product(&product_id, None)
+            .unwrap()
+            .is_empty(),
+        "text marker must not record an effort_escalations audit row",
+    );
+}
+
+#[tokio::test]
+async fn malformed_legacy_effort_escalation_marker_also_triggers_corrective_nudge() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product_id, _chore_id, execution_id) = fixture(workspace.path());
+    write_assistant_transcript(
+        &db,
+        workspace.path(),
+        &execution_id,
+        "I need guidance before proceeding.\n\n[effort-escalation]\n",
+    );
+    let detector = StubPrDetector::ok(None);
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), detector);
+
+    let outcome = handler.on_stop(&execution_id).await;
+    assert_eq!(outcome, StopOutcome::AwaitingInput, "got {outcome:?}");
+    let queued = probes.snapshot();
+    assert_eq!(queued.len(), 1, "expected corrective nudge; got {queued:?}");
+    assert!(
+        queued[0].1.contains("propose effort-escalation"),
+        "got: {}",
+        queued[0].1,
+    );
+    let items = db.list_attention_items(&execution_id).unwrap();
+    assert!(
+        items
+            .iter()
+            .all(|i| i.kind != worker_escalation::WORKER_ESCALATION_ATTENTION_KIND),
+        "malformed legacy [effort-escalation] marker must not file a worker_escalation attention; got {items:?}",
+    );
+}
+
+#[tokio::test]
+async fn pr_review_legacy_effort_escalation_marker_triggers_corrective_nudge() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product_id, _chore_id, execution_id, _pr_url) = pr_review_exec_fixture(workspace.path(), None);
+    write_assistant_transcript(
+        &db,
+        workspace.path(),
+        &execution_id,
+        "Review is too large for this pass.\n\n\
+         [effort-escalation] requested_level=large reason=\"review spans several subsystems\"\n",
+    );
+    let detector = StubPrDetector::ok(None);
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), detector);
+
+    let outcome = handler.on_stop(&execution_id).await;
+    assert_eq!(
+        outcome,
+        StopOutcome::AwaitingInput,
+        "pr_review finalizer must not swallow the retired marker; got {outcome:?}",
+    );
+    let queued = probes.snapshot();
+    assert_eq!(queued.len(), 1, "expected exactly one corrective nudge; got {queued:?}");
+    assert!(
+        queued[0].1.contains("not supported") && queued[0].1.contains("propose effort-escalation"),
+        "corrective nudge must instruct `boss propose effort-escalation`; got: {}",
+        queued[0].1,
+    );
+    let items = db.list_attention_items(&execution_id).unwrap();
+    assert!(
+        items
+            .iter()
+            .all(|i| i.kind != worker_escalation::WORKER_ESCALATION_ATTENTION_KIND),
+        "retired marker must not file worker_escalation attention; got {items:?}",
+    );
+}
+
+#[tokio::test]
+async fn review_guide_legacy_effort_escalation_marker_triggers_corrective_nudge() {
+    let (dir, db) = crate::test_support::open_db();
+    let db = Arc::new(db);
+    let product = crate::test_support::create_product(&db);
+    let root = crate::test_support::create_active_chore(&db, &product, "guide producer");
+    let (series, comparison) = crate::test_support::seed_review_guide_series(&db, &root);
+    let attempt = db
+        .create_pr_review_guide_attempt(&series, &comparison, boss_review_guide::PROMPT_VERSION)
+        .unwrap();
+    let execution = db.create_pr_review_guide_execution(&comparison, "acme/widget").unwrap();
+    db.bind_pr_review_guide_attempt_execution(&attempt.id, &execution.id)
+        .unwrap();
+    db.start_execution_run(
+        &execution.id,
+        "review-1",
+        "mono",
+        "lease-1",
+        "ws-1",
+        dir.path().to_str().unwrap(),
+    )
+    .unwrap();
+    write_assistant_transcript(
+        &db,
+        dir.path(),
+        &execution.id,
+        "Guide work is bigger than estimated.\n\n\
+         [effort-escalation] requested_level=large reason=\"guide spans several subsystems\"\n",
+    );
+    let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let outcome = harness.handler.on_stop(&execution.id).await;
+    assert_eq!(
+        outcome,
+        StopOutcome::AwaitingInput,
+        "review-guide finalizer must not swallow the retired marker; got {outcome:?}",
+    );
+    let queued = harness.probes.snapshot();
+    assert_eq!(queued.len(), 1, "expected exactly one corrective nudge; got {queued:?}");
+    assert!(
+        queued[0].1.contains("propose effort-escalation"),
+        "got: {}",
+        queued[0].1,
+    );
+    let attempt = db
+        .pr_review_guide_attempt_for_execution(&execution.id)
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        attempt.status, "failed",
+        "corrective nudge must not fail the guide attempt; got {}",
+        attempt.status
+    );
+}
+
+#[tokio::test]
+async fn finalize_effort_escalation_releases_pane_lease_and_queues_successor() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    let detector = StubPrDetector::ok(None);
+    let TestHarness {
+        handler, pane, cube, ..
+    } = TestHarness::new(db.clone(), detector);
+
+    let outcome = handler
+        .finalize_effort_escalation(&execution_id, "Effort escalated to `large`")
+        .await;
+    let successor_id = match outcome {
+        EffortEscalationFinalizeOutcome::Released {
+            successor_execution_id: Some(id),
+        } => id,
+        other => panic!("expected Released with successor execution, got {other:?}"),
+    };
+    assert_ne!(successor_id, execution_id);
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().status,
+        ExecutionStatus::Cancelled,
+    );
+    assert_eq!(db.get_execution(&successor_id).unwrap().status, ExecutionStatus::Ready,);
+    assert_eq!(
+        pane.calls.lock().await.as_slice(),
+        std::slice::from_ref(&execution_id),
+        "pane must be released so the run does not hold a slot idle",
+    );
+    assert!(
+        !cube.release_calls.lock().await.is_empty(),
+        "cube workspace lease must be released",
+    );
+    match db.get_work_item(&chore_id).unwrap() {
+        WorkItem::Chore(t) => assert_eq!(t.status, TaskStatus::Todo),
+        other => panic!("expected chore, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn blocked_proposal_files_attention_and_suppresses_nudge() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
@@ -863,12 +1077,18 @@ async fn transcript_markers_do_not_file_worker_signals_or_deferred_scope() {
          [deferred-scope] summary=\"notifications wiring\" reason=\"needs new data plumbing\"\n",
     );
     let detector = StubPrDetector::ok(None);
-    let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector);
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), detector);
 
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
         !matches!(outcome, StopOutcome::EscalationPending { .. }),
         "transcript markers must not suppress the nudge; got {outcome:?}",
+    );
+    let queued = probes.snapshot();
+    assert_eq!(queued.len(), 1, "expected exactly one nudge; got {queued:?}");
+    assert_eq!(
+        queued[0].1, PROBE_LEGACY_EFFORT_ESCALATION_MARKER,
+        "the retired [effort-escalation] marker gets the corrective reply",
     );
     let items = db.list_attention_items(&execution_id).unwrap();
     assert!(

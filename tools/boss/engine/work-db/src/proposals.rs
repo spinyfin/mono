@@ -90,6 +90,28 @@ pub struct SubmitWorkerProposalOutcome {
     /// `FrontendEvent::AttentionCreated` only after the transaction commits.
     #[builder(default)]
     pub preserved_attentions: Vec<(Attention, AttentionGroup)>,
+    /// Present only for a fresh `effort_escalation` proposal that was
+    /// synchronously auto-applied (`auto_apply_effort_escalation` enabled).
+    /// Threaded out so `app::proposals::handle_submit_proposal` can record an
+    /// `engine-audit.log` event, publish `WorkItemUpdated` and any prominent
+    /// `max`-escalation notice, and release the current run after delivering
+    /// the proposal ack.
+    pub effort_escalation_applied: Option<AppliedEffortEscalation>,
+}
+
+/// Summary of an auto-applied `effort_escalation` proposal, returned from
+/// storage after the commit so the app layer can emit audit/frontend events.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct AppliedEffortEscalation {
+    pub escalation_id: String,
+    pub product_id: String,
+    pub work_item_id: String,
+    pub original_level: boss_protocol::EffortLevel,
+    pub new_level: boss_protocol::EffortLevel,
+    pub reason: String,
+    /// Prominent coordinator/app notice id filed when `new_level == max`.
+    pub max_notice_id: Option<String>,
 }
 
 /// Feature flags threaded from the engine into synchronous proposal apply.
@@ -98,6 +120,7 @@ pub struct ProposalApplyFlags {
     pub pr_created_proposals_seam: bool,
     pub background_coordinator: bool,
     pub bg_coordinator_followup_triage: bool,
+    pub auto_apply_effort_escalation: bool,
 }
 
 impl ProposalApplyFlags {
@@ -519,6 +542,7 @@ impl WorkDb {
             staged_followup,
             review_batch_quorum_outcome,
             preserved_attentions,
+            effort_escalation_applied,
         ) = {
             let mut conn = self.connect()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -543,6 +567,7 @@ impl WorkDb {
                     review_batch_quorum_outcome: None,
                     signal_retirement: None,
                     preserved_attentions: Vec::new(),
+                    effort_escalation_applied: None,
                 }));
             }
 
@@ -598,8 +623,7 @@ impl WorkDb {
                             verified_ci,
                             prepared_guide: guide,
                             question_worker: question_worker.as_ref(),
-                            pr_created_proposals_seam_enabled: flags.pr_created_proposals_seam,
-                            background_coordinator_enabled: flags.background_coordinator,
+                            flags,
                             preserved_attentions: &mut preserved_attentions,
                         },
                     )?),
@@ -636,6 +660,7 @@ impl WorkDb {
                 decided_at,
                 post_commit_audit_line,
                 review_batch_quorum_outcome,
+                effort_escalation_applied,
             ) = match apply_decision {
                 Some(ApplyDecision::Applied(outcome)) => {
                     pending.append(outcome.pending_events);
@@ -643,10 +668,11 @@ impl WorkDb {
                         ProposalState::Applied,
                         outcome.applied_ref,
                         Some(ProposalDecider::Policy),
-                        None,
+                        outcome.decision_reason,
                         Some(now.clone()),
                         outcome.post_commit_audit_line,
                         outcome.review_batch_quorum_outcome,
+                        outcome.effort_escalation_applied,
                     )
                 }
                 Some(ApplyDecision::Rejected(reason)) => (
@@ -660,6 +686,7 @@ impl WorkDb {
                     Some(now.clone()),
                     None,
                     None,
+                    None,
                 ),
                 Some(ApplyDecision::Staged(outcome)) => {
                     pending.append(outcome.pending_events);
@@ -671,9 +698,10 @@ impl WorkDb {
                         None,
                         outcome.post_commit_audit_line,
                         outcome.review_batch_quorum_outcome,
+                        None,
                     )
                 }
-                None => (ProposalState::Proposed, None, None, None, None, None, None),
+                None => (ProposalState::Proposed, None, None, None, None, None, None, None),
             };
 
             // A failed CI probe (pending CI, provider outage, timeout) depends on
@@ -735,6 +763,7 @@ impl WorkDb {
                 staged_followup,
                 review_batch_quorum_outcome,
                 preserved_attentions,
+                effort_escalation_applied,
             )
         };
 
@@ -769,6 +798,7 @@ impl WorkDb {
             review_batch_quorum_outcome,
             signal_retirement: None,
             preserved_attentions,
+            effort_escalation_applied,
         }))
     }
 
@@ -1778,44 +1808,7 @@ mod tests {
         assert_eq!(item.kind, proposal_apply::ATTENTION_PROPOSAL_DEFAULT_KIND);
     }
 
-    /// `effort_escalation` auto-applies the same as the legacy
-    /// `[effort-escalation]` marker: a `worker_escalation`-kind attention
-    /// item. That row, while unresolved, is the entire auto-nudge-pause
-    /// mechanism (`unresolved_worker_signal_reason` in `completion.rs`
-    /// re-derives it reactively), so asserting the row exists open with
-    /// the right kind is asserting the pause takes effect.
-    #[test]
-    fn auto_apply_effort_escalation_files_a_worker_escalation_attention() {
-        let (_dir, db) = open_db();
-        let (execution_id, chore_id) = execution_for_new_chore(&db, "Cleanup");
-
-        let outcome = submit(
-            &db,
-            &execution_id,
-            &chore_id,
-            ProposalKind::EffortEscalation,
-            r#"{"requested_level":"large","reason":"multi-subsystem race"}"#,
-            "key-1",
-        )
-        .unwrap();
-
-        assert_eq!(outcome.proposal.state, ProposalState::Applied);
-        assert_eq!(
-            outcome.proposal.decided_by,
-            Some(boss_protocol::ProposalDecider::Policy)
-        );
-        let applied_ref = outcome.proposal.applied_ref.unwrap();
-
-        let items = db.list_attention_items(&execution_id).unwrap();
-        let item = items.iter().find(|i| i.id == applied_ref).unwrap();
-        assert_eq!(
-            item.kind,
-            boss_engine_storage_values::attention_kinds::WORKER_ESCALATION_ATTENTION_KIND
-        );
-        assert_eq!(item.status, "open");
-        assert!(item.body_markdown.contains("multi-subsystem race"));
-        assert!(item.body_markdown.contains("large"));
-    }
+    mod effort_tests;
 
     /// `blocked` auto-applies the same as the legacy `[blocked]` marker: a
     /// `worker_blocked`-kind attention item, pausing the auto-nudge loop the

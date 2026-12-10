@@ -5,7 +5,149 @@
 
 use super::*;
 
+/// Corrective nudge sent when a worker's final message still emits the retired
+/// legacy `[effort-escalation]` text marker instead of calling
+/// `boss propose effort-escalation`.
+pub const PROBE_LEGACY_EFFORT_ESCALATION_MARKER: &str = "The `[effort-escalation]` text marker is not supported and was NOT applied. \
+To request an effort escalation, run:\n\
+\"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\"\n\
+Otherwise, continue your work or finish and declare the run done.";
+
+/// Circuit-breaker fingerprint for [`PROBE_LEGACY_EFFORT_ESCALATION_MARKER`].
+pub const LEGACY_EFFORT_ESCALATION_MARKER_FINGERPRINT: &str = "legacy-effort-escalation-marker";
+
+/// Result of [`WorkerCompletionHandler::finalize_effort_escalation`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffortEscalationFinalizeOutcome {
+    /// Execution was cancelled and its pane/lease/slot released. Carries the
+    /// ready successor execution id when the work item was auto-requeued.
+    Released { successor_execution_id: Option<String> },
+    /// Execution was already terminal — idempotent no-op.
+    AlreadyTerminal,
+    /// Storage error while releasing the execution.
+    DbError,
+}
+
 impl WorkerCompletionHandler {
+    /// Release a live execution after an accepted `effort_escalation` proposal
+    /// was auto-applied. Mirrors `finalize_declared_run_done`: takes the
+    /// per-execution boundary lock, cancels the live execution with
+    /// `CancelSource::EffortEscalation`, tears down the pane and releases the
+    /// cube lease/slot, publishes terminal/work-item events, and kicks the
+    /// scheduler so any ready successor dispatches at the new effort level.
+    pub async fn finalize_effort_escalation(
+        &self,
+        execution_id: &str,
+        detail: &str,
+    ) -> EffortEscalationFinalizeOutcome {
+        let lock = self.boundary_lock(execution_id);
+        let _boundary = lock.lock().await;
+        let execution = match self.work_db.get_execution(execution_id) {
+            Ok(execution) => execution,
+            Err(err) => {
+                tracing::error!(
+                    execution_id,
+                    ?err,
+                    "effort_escalation finalize: execution lookup failed"
+                );
+                return EffortEscalationFinalizeOutcome::DbError;
+            }
+        };
+        if !execution.status.is_live() {
+            return EffortEscalationFinalizeOutcome::AlreadyTerminal;
+        }
+
+        let teardown = self.begin_teardown(&execution.id);
+        let release = match self
+            .work_db
+            .release_execution_for_effort_escalation(&execution.id, detail)
+        {
+            Ok(Some(release)) => release,
+            Ok(None) => return EffortEscalationFinalizeOutcome::AlreadyTerminal,
+            Err(err) => {
+                tracing::error!(
+                    execution_id = %execution.id,
+                    ?err,
+                    "effort_escalation finalize: failed to release execution in DB",
+                );
+                return EffortEscalationFinalizeOutcome::DbError;
+            }
+        };
+
+        self.staged_pr_urls.forget(&execution.id);
+        self.nudge_breaker.forget(&execution.id);
+        self.build_wait_tracker.forget(&execution.id);
+        self.background_children_tracker.forget(&execution.id);
+        self.hold_registry.release(&execution.id);
+        crate::structured_output::clear_all(&self.structured_output_dir, &execution.id);
+        self.finish_worker_teardown(
+            &execution.id,
+            &release.cancelled_execution.work_item_id,
+            release.released_lease_id.as_deref(),
+            release.released_workspace_path.as_deref().map(std::path::Path::new),
+            "effort_escalation_released",
+            teardown,
+        )
+        .await;
+
+        let work_item_id = release.cancelled_execution.work_item_id.clone();
+        self.publisher
+            .publish(
+                &release.cancelled_execution.id,
+                &work_item_id,
+                release.cancelled_execution.status.as_str(),
+                "effort_escalation_released",
+            )
+            .await;
+        if let Some(work_item) = release.work_item.as_ref() {
+            self.publisher
+                .publish_work_item_changed(work_item.product_id(), &work_item_id, "effort_escalation_released")
+                .await;
+        }
+        self.publisher.kick_scheduler();
+
+        let successor_execution_id = release.successor_execution.map(|exec| exec.id);
+        tracing::info!(
+            execution_id = %execution.id,
+            work_item_id = %work_item_id,
+            successor_execution_id = ?successor_execution_id,
+            "effort_escalation finalize: released live execution, pane, and lease for next dispatch",
+        );
+        EffortEscalationFinalizeOutcome::Released { successor_execution_id }
+    }
+
+    /// Whether the worker's final assistant message still carries the retired
+    /// `[effort-escalation]` text marker and no `effort_escalation` proposal
+    /// exists for this execution. This check only selects the corrective reply
+    /// ([`PROBE_LEGACY_EFFORT_ESCALATION_MARKER`]): the marker's fields are
+    /// never parsed or applied and nothing is recorded.
+    pub(super) async fn detect_legacy_effort_escalation_marker(&self, execution: &crate::work::WorkExecution) -> bool {
+        let crate::finalize_passes::AssistantTurnRead::Turns(turns) =
+            self.read_assistant_text_turns(&execution.id).await
+        else {
+            return false;
+        };
+        let has_marker = turns
+            .last()
+            .is_some_and(|turn| turn.lines().any(|line| line.trim().starts_with("[effort-escalation]")));
+        if !has_marker {
+            return false;
+        }
+        let already_proposed = self
+            .work_db
+            .list_worker_proposals_for_execution(&execution.id, ProposalKind::EffortEscalation)
+            .ok()
+            .is_some_and(|rows| !rows.is_empty());
+        if !already_proposed {
+            tracing::warn!(
+                execution_id = %execution.id,
+                work_item_id = %execution.work_item_id,
+                "retired [effort-escalation] text marker in the final message; sending a corrective reply",
+            );
+        }
+        !already_proposed
+    }
+
     /// Shared fallback-hit recorder every proposal-backed seam uses: bumps
     /// `counter` and logs a WARN carrying the seam name, the signal/marker
     /// kind, and `detail` — a channel-neutral description of what triggered
