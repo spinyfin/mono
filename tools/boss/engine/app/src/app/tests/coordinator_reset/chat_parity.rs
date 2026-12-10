@@ -54,7 +54,8 @@ async fn wait_for_reset_prompt(f: &ChatFixture) -> String {
 async fn wait_for_pending_cleared(state: &Arc<ServerState>) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while state
-            .coordinator_authorization_delivery_pending
+            .coordinator
+            .authorization_delivery_pending
             .lock()
             .unwrap()
             .is_some()
@@ -121,7 +122,8 @@ async fn chat_pending_reset_does_not_stall_the_connection_read_loop() {
     assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
     assert!(
         f.state
-            .coordinator_reset_in_flight
+            .coordinator
+            .reset_in_flight
             .load(std::sync::atomic::Ordering::Acquire)
     );
 
@@ -159,7 +161,8 @@ async fn chat_pending_reset_does_not_stall_the_connection_read_loop() {
     );
     assert!(
         f.state
-            .coordinator_reset_in_flight
+            .coordinator
+            .reset_in_flight
             .load(std::sync::atomic::Ordering::Acquire)
     );
 
@@ -216,7 +219,7 @@ async fn chat_rpc_fixture(
 /// tmux server is never probed on the chat route.
 async fn contended_chat_reset(token: &str) {
     let (f, _read, mut write, connection) = chat_rpc_fixture(token).await;
-    let guard = f.state.coordinator_tmux_lock.lock().await;
+    let guard = f.state.coordinator.tmux_lock.lock().await;
     let start = std::time::Instant::now();
     reset(&mut write, token, false).await;
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -282,12 +285,12 @@ async fn busy_chat_reset(force: bool, recreation: bool, token: &str) {
     let guard = if recreation {
         None
     } else {
-        Some(f.state.coordinator_tmux_lock.lock().await)
+        Some(f.state.coordinator.tmux_lock.lock().await)
     };
     reset(&mut write, token, force).await;
     let guard = if recreation {
         wait_for_reset_prompt(&f).await;
-        Some(f.state.coordinator_tmux_lock.lock().await)
+        Some(f.state.coordinator.tmux_lock.lock().await)
     } else {
         guard
     };

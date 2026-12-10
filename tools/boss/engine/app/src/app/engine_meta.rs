@@ -1537,7 +1537,8 @@ fn should_recover_terminal_after_disabling_chat(server_state: &ServerState) -> b
         return false;
     }
     let attached = server_state
-        .coordinator_attached_spawn_token
+        .coordinator
+        .attached_spawn_token
         .lock()
         .expect("coordinator attached token mutex poisoned")
         .clone();
@@ -1569,7 +1570,7 @@ mod coordinator_chat_fallback_tests {
 
         // Failed terminal -> chat reset: attached token is the old terminal session while
         // the DB holds the failed chat intent token.
-        *state.coordinator_attached_spawn_token.lock().unwrap() = Some("tok-terminal".to_owned());
+        *state.coordinator.attached_spawn_token.lock().unwrap() = Some("tok-terminal".to_owned());
         state
             .work_db
             .record_coordinator_tmux_spawn_intent_with_backend(
@@ -1585,7 +1586,7 @@ mod coordinator_chat_fallback_tests {
 
         // Attached token matches the current chat record: the app confirms replacement
         // explicitly via RecreateCoordinator without racing attach recovery.
-        *state.coordinator_attached_spawn_token.lock().unwrap() = Some("tok-chat-intent".to_owned());
+        *state.coordinator.attached_spawn_token.lock().unwrap() = Some("tok-chat-intent".to_owned());
         assert!(!should_recover_terminal_after_disabling_chat(&state));
 
         // Supervisor rotated the DB record after a failed retry: attached token is now

@@ -170,7 +170,7 @@ pub(super) async fn handle_verify_coordinator_reset_request(ctx: Dispatch, req: 
     let pending = if authorization {
         current.as_deref().is_some_and(|token| {
             is_authorization_pending_for(
-                &server_state.coordinator_authorization_delivery_pending,
+                &server_state.coordinator.authorization_delivery_pending,
                 &pending_id,
                 token,
             )
@@ -226,7 +226,7 @@ pub(super) fn is_authorization_pending_for(
 
 /// Dispatches [`boss_engine_runtime::coordinator_tmux::inbox::HandoffDelivery`]
 /// by `record.backend`:
-/// - `Terminal` delegates to `ServerState::coordinator_handoff_delivery`
+/// - `Terminal` delegates to `ServerState::coordinator.handoff_delivery`
 ///   (`ClaudeInbox` in production, or a test double).
 /// - `Chat` resolves the live `ChatService` from `ServerState` and delegates to
 ///   [`boss_engine_runtime::coordinator_tmux::chat_delivery::ChatDelivery`].
@@ -242,7 +242,7 @@ impl ServerHandoffDelivery {
     fn chat_delivery(&self) -> boss_engine_runtime::coordinator_tmux::chat_delivery::ChatDelivery {
         boss_engine_runtime::coordinator_tmux::chat_delivery::ChatDelivery::from_optional(
             self.state.live_coordinator_chat_service(),
-            self.state.coordinator_chat_delivery_timeout,
+            self.state.coordinator.chat_delivery_timeout,
         )
     }
 }
@@ -258,7 +258,8 @@ impl boss_engine_runtime::coordinator_tmux::inbox::HandoffDelivery for ServerHan
         match record.backend {
             boss_protocol::CoordinatorBackend::Terminal => {
                 self.state
-                    .coordinator_handoff_delivery
+                    .coordinator
+                    .handoff_delivery
                     .deliver(tmux, record, prompt)
                     .await
             }
@@ -276,7 +277,8 @@ impl boss_engine_runtime::coordinator_tmux::inbox::HandoffDelivery for ServerHan
         match record.backend {
             boss_protocol::CoordinatorBackend::Terminal => {
                 self.state
-                    .coordinator_handoff_delivery
+                    .coordinator
+                    .handoff_delivery
                     .deliver_locked(tmux, record, prompt, guard)
                     .await
             }
@@ -298,7 +300,8 @@ impl boss_engine_runtime::coordinator_tmux::inbox::HandoffDelivery for ServerHan
         match record.backend {
             boss_protocol::CoordinatorBackend::Terminal => {
                 self.state
-                    .coordinator_handoff_delivery
+                    .coordinator
+                    .handoff_delivery
                     .deliver_accepted(tmux, record, prompt, guard)
                     .await
             }
@@ -338,7 +341,7 @@ pub(super) async fn deliver_authorization(
     trigger: &'static str,
 ) -> boss_protocol::CoordinatorHandoffAuthorizationDelivery {
     use std::sync::atomic::Ordering;
-    let pending = state.coordinator_authorization_delivery_pending.clone();
+    let pending = state.coordinator.authorization_delivery_pending.clone();
     let attempt_id = NEXT_DELIVERY_ATTEMPT.fetch_add(1, Ordering::Relaxed);
     enum AcceptedAuthorization {
         Coalesced(boss_protocol::CoordinatorBackend),
@@ -362,7 +365,7 @@ pub(super) async fn deliver_authorization(
         };
         let tmux = state.tmux_from_program(program)?;
         let legacy = boss_tmux::Tmux::for_legacy_label_server(tmux.program().to_path_buf()).ok();
-        let guard = state.coordinator_tmux_lock.lock().await;
+        let guard = state.coordinator.tmux_lock.lock().await;
         let tmux = boss_engine_runtime::coordinator_tmux::resolve_active_handle(&tmux, legacy.as_ref()).await;
         let record = state
             .work_db
@@ -527,7 +530,7 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
         unreachable!()
     };
     // Pin authorization and attribution to one coordinator generation.
-    let _lifecycle = server_state.coordinator_tmux_lock.lock().await;
+    let _lifecycle = server_state.coordinator.tmux_lock.lock().await;
     let expected = work_db.coordinator_handoff_authorization().ok().flatten();
     let coordinator_pid = server_state.current_boss_pid();
     let permitted = coordinator_peer(&server_state, peer_pid)
@@ -596,7 +599,7 @@ pub(super) async fn handle_set_coordinator_handoff(ctx: Dispatch, req: FrontendR
     }
     match work_db.set_coordinator_handoff(&body, writer, now) {
         Ok(handoff) => {
-            server_state.coordinator_handoff_written.notify_waiters();
+            server_state.coordinator.handoff_written.notify_waiters();
             boss_engine_runtime::audit::record_event(
                 "coordinator_handoff_written",
                 &serde_json::json!({

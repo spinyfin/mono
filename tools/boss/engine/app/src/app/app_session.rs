@@ -228,7 +228,8 @@ impl ServerState {
         self.viewer_reattach_retry_attempt.store(0, Ordering::Relaxed);
         self.viewer_reattach_retry_scheduled.store(false, Ordering::Relaxed);
         *self
-            .coordinator_attached_spawn_token
+            .coordinator
+            .attached_spawn_token
             .lock()
             .expect("coordinator attached token mutex poisoned") = None;
         // Nor does the prior session's product-chooser selection: the newly
@@ -269,7 +270,8 @@ impl ServerState {
             self.clear_selected_product();
             self.clear_coordinator_draft_state();
             *self
-                .coordinator_attached_spawn_token
+                .coordinator
+                .attached_spawn_token
                 .lock()
                 .expect("coordinator attached token mutex poisoned") = None;
             tracing::warn!(

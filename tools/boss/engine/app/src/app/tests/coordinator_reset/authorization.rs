@@ -88,7 +88,8 @@ async fn proof_survives_input_confirmation_until_turn_end() {
     tokio::time::timeout(Duration::from_secs(2), async {
         while f
             .state
-            .coordinator_authorization_delivery_pending
+            .coordinator
+            .authorization_delivery_pending
             .lock()
             .unwrap()
             .is_some()
@@ -121,7 +122,8 @@ async fn confirmation_timeout_withdraws_authorization_proof() {
     tokio::time::timeout(Duration::from_secs(2), async {
         while f
             .state
-            .coordinator_authorization_delivery_pending
+            .coordinator
+            .authorization_delivery_pending
             .lock()
             .unwrap()
             .is_some()
@@ -148,7 +150,8 @@ async fn confirmation_failure_withdraws_authorization_proof() {
     tokio::time::timeout(Duration::from_secs(2), async {
         while f
             .state
-            .coordinator_authorization_delivery_pending
+            .coordinator
+            .authorization_delivery_pending
             .lock()
             .unwrap()
             .is_some()
@@ -187,7 +190,8 @@ async fn missed_turn_end_releases_authorization_after_coalesce_window() {
     tokio::time::timeout(Duration::from_secs(2), async {
         while f
             .state
-            .coordinator_authorization_delivery_pending
+            .coordinator
+            .authorization_delivery_pending
             .lock()
             .unwrap()
             .is_some()

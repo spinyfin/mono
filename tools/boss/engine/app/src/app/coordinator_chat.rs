@@ -64,7 +64,8 @@ impl boss_engine_runtime::coordinator_tmux::chat_backend::ChatReplacementObserve
 impl ServerState {
     /// The running coordinator chat service, if there is one.
     pub(super) fn coordinator_chat(&self) -> Option<Arc<dyn ChatBackend>> {
-        self.coordinator_chat
+        self.coordinator
+            .chat
             .lock()
             .expect("coordinator_chat lock")
             .backend
@@ -76,7 +77,8 @@ impl ServerState {
         #[cfg(test)]
         {
             if let Some(root) = self
-                .coordinator_chat
+                .coordinator
+                .chat
                 .lock()
                 .expect("coordinator_chat lock")
                 .test_launch_overrides
@@ -92,7 +94,8 @@ impl ServerState {
     /// The currently attached live [`ChatService`], if the coordinator runs on
     /// the chat backend.
     pub(super) fn live_coordinator_chat_service(&self) -> Option<ChatService> {
-        self.coordinator_chat
+        self.coordinator
+            .chat
             .lock()
             .expect("coordinator_chat lock")
             .live_service
@@ -102,7 +105,7 @@ impl ServerState {
     /// Makes `backend` the chat service the `CoordinatorChat` RPC talks to.
     #[cfg(test)]
     pub(super) fn set_coordinator_chat(&self, backend: Option<Arc<dyn ChatBackend>>) {
-        let mut slot = self.coordinator_chat.lock().expect("coordinator_chat lock");
+        let mut slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
         slot.backend = backend;
         slot.live_service = None;
         slot.failure_reason = None;
@@ -115,7 +118,7 @@ impl ServerState {
     /// spawning the topic forwarder.
     #[cfg(test)]
     pub(super) fn set_live_coordinator_chat_service(&self, service: Option<ChatService>) {
-        let mut slot = self.coordinator_chat.lock().expect("coordinator_chat lock");
+        let mut slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
         slot.backend = service
             .as_ref()
             .map(|svc| Arc::new(svc.clone()) as Arc<dyn ChatBackend>);
@@ -127,7 +130,8 @@ impl ServerState {
     /// for in-process chat lifecycle tests.
     #[cfg(test)]
     pub(super) fn set_test_chat_launch_overrides(&self, overrides: Option<ChatLaunchContext>) {
-        self.coordinator_chat
+        self.coordinator
+            .chat
             .lock()
             .expect("coordinator_chat lock")
             .test_launch_overrides = overrides;
@@ -152,20 +156,20 @@ impl ServerState {
         _lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
     ) -> ChatLaunchContext {
         let (live_service, test_overrides) = {
-            let slot = self.coordinator_chat.lock().expect("coordinator_chat lock");
+            let slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
             #[cfg(test)]
             let overrides = slot.test_launch_overrides.clone();
             #[cfg(not(test))]
             let overrides: Option<ChatLaunchContext> = None;
             (slot.live_service.clone(), overrides)
         };
-        let pending_auth = self.coordinator_authorization_delivery_pending.clone();
+        let pending_auth = self.coordinator.authorization_delivery_pending.clone();
         let is_authorization_pending: boss_engine_runtime::coordinator_tmux::chat_delivery::AuthorizationPendingChecker =
             Arc::new(move |id, spawn_token| {
                 super::coordinator_handoff::is_authorization_pending_for(&pending_auth, id, spawn_token)
             });
         let mut ctx = ChatLaunchContext::builder()
-            .maybe_adapter_cmd(self.coordinator_acp_adapter_cmd.clone())
+            .maybe_adapter_cmd(self.coordinator.acp_adapter_cmd.clone())
             .maybe_live_service(live_service)
             .replacement_observer(Arc::new(AppChatReplacementObserver(Arc::downgrade(self))))
             .is_authorization_pending(is_authorization_pending)
@@ -184,7 +188,8 @@ impl ServerState {
 
     /// Latest recorded chat backend failure reason, if any.
     pub(super) fn coordinator_chat_failure_reason(&self) -> Option<String> {
-        self.coordinator_chat
+        self.coordinator
+            .chat
             .lock()
             .expect("coordinator_chat lock")
             .failure_reason
@@ -200,7 +205,7 @@ impl ServerState {
     ) {
         let generation_id = service.generation_id().to_owned();
         let (previous_service, previous_forwarder) = {
-            let mut slot = self.coordinator_chat.lock().expect("coordinator_chat lock");
+            let mut slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
             let same_generation = slot
                 .live_service
                 .as_ref()
@@ -232,7 +237,7 @@ impl ServerState {
         let handle = boss_task_scope::spawn(async move {
             forward_chat_service_events(state, forward_service, pushes).await;
         });
-        let mut slot = self.coordinator_chat.lock().expect("coordinator_chat lock");
+        let mut slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
         if slot
             .live_service
             .as_ref()
@@ -249,7 +254,7 @@ impl ServerState {
     /// chat failure. The recreate path still shuts down the live service.
     pub(super) async fn abort_coordinator_chat_replacement_without_failure(&self) {
         let previous_forwarder = {
-            let mut slot = self.coordinator_chat.lock().expect("coordinator_chat lock");
+            let mut slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
             slot.backend = None;
             slot.live_service = None;
             slot.failure_reason = None;
@@ -264,7 +269,7 @@ impl ServerState {
     /// running on or switching back to the terminal backend).
     pub(super) async fn clear_coordinator_chat_service(&self) {
         let (previous_service, previous_forwarder) = {
-            let mut slot = self.coordinator_chat.lock().expect("coordinator_chat lock");
+            let mut slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
             slot.backend = None;
             slot.failure_reason = None;
             (slot.live_service.take(), slot.forwarder.take())
@@ -283,7 +288,7 @@ impl ServerState {
     /// [`TOPIC_COORDINATOR_CHAT`].
     pub(super) async fn record_coordinator_chat_failure(&self, reason: String, auth_state: CoordinatorChatAuthState) {
         let (generation, previous_service, previous_forwarder) = {
-            let mut slot = self.coordinator_chat.lock().expect("coordinator_chat lock");
+            let mut slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
             let generation = slot
                 .live_service
                 .as_ref()
@@ -313,7 +318,7 @@ impl ServerState {
     /// running for the next engine to adopt.
     pub(super) async fn shutdown_coordinator_chat(&self) {
         let (service, forwarder) = {
-            let mut slot = self.coordinator_chat.lock().expect("coordinator_chat lock");
+            let mut slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
             slot.backend = None;
             (slot.live_service.take(), slot.forwarder.take())
         };
@@ -381,7 +386,7 @@ async fn forward_chat_service_events(
                         let status = status_rx.borrow().clone();
                         if let ConnectionStatus::Stopped { reason } = status {
                             let still_current = {
-                                let mut slot = server_state.coordinator_chat.lock().expect("coordinator_chat lock");
+                                let mut slot = server_state.coordinator.chat.lock().expect("coordinator_chat lock");
                                 let current = slot
                                     .live_service
                                     .as_ref()
@@ -501,7 +506,7 @@ mod failure_publication_tests {
             let starts = starts.clone();
             let generation = generation.clone();
             tokio::spawn(async move {
-                let guard = state.coordinator_tmux_lock.lock().await;
+                let guard = state.coordinator.tmux_lock.lock().await;
                 assert!(state.coordinator_chat_launch_context(&guard).live_service.is_none());
                 snapshot_taken.send(()).unwrap();
                 finish_received.await.unwrap();
@@ -523,12 +528,12 @@ mod failure_publication_tests {
         snapshot_received.await.unwrap();
         // The supervisor is deterministically queued while attach owns a
         // snapshot with no service; it cannot take that same stale snapshot.
-        assert!(state.coordinator_tmux_lock.try_lock().is_err());
+        assert!(state.coordinator.tmux_lock.try_lock().is_err());
         let supervisor = {
             let state = state.clone();
             let expected = generation.id().to_owned();
             tokio::spawn(async move {
-                let guard = state.coordinator_tmux_lock.lock().await;
+                let guard = state.coordinator.tmux_lock.lock().await;
                 let context = state.coordinator_chat_launch_context(&guard);
                 assert_eq!(context.live_service.unwrap().generation_id(), expected);
             })
@@ -537,7 +542,7 @@ mod failure_publication_tests {
         attach.await.unwrap();
         supervisor.await.unwrap();
         assert_eq!(starts.load(Ordering::SeqCst), 1);
-        let guard = state.coordinator_tmux_lock.lock().await;
+        let guard = state.coordinator.tmux_lock.lock().await;
         let context = state.coordinator_chat_launch_context(&guard);
         context
             .replacement_observer
@@ -675,10 +680,10 @@ mod failure_publication_tests {
         .await
         .unwrap();
         {
-            let guard = server_state.coordinator_tmux_lock.lock().await;
+            let guard = server_state.coordinator.tmux_lock.lock().await;
             server_state.install_coordinator_chat_service(service, &guard).await;
         }
-        let guard = server_state.coordinator_tmux_lock.lock().await;
+        let guard = server_state.coordinator.tmux_lock.lock().await;
         server_state
             .coordinator_chat_launch_context(&guard)
             .replacement_observer
@@ -741,7 +746,7 @@ mod failure_publication_tests {
         let sub_ack = app_sink.next().await.expect("subscribe ack").payload;
         assert!(matches!(sub_ack, FrontendEvent::Subscribed { .. }), "{sub_ack:?}");
 
-        let guard = server_state.coordinator_tmux_lock.lock().await;
+        let guard = server_state.coordinator.tmux_lock.lock().await;
         server_state
             .coordinator_chat_launch_context(&guard)
             .replacement_observer

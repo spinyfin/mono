@@ -3,6 +3,7 @@
 //! App registration excludes automated callers before considering restart
 //! recovery. See [`super::Dispatch`] for the per-request context.
 
+use super::coordinator_state::CoordinatorInstalledVersionCacheEntry;
 use super::*;
 use boss_engine_runtime::coordinator_tmux::ClaudeVersionProbe;
 
@@ -140,11 +141,12 @@ impl ServerState {
     pub(crate) fn interactive_coordinator_configured_model(&self) -> String {
         self.settings
             .get_string(boss_engine_runtime::settings::COORDINATOR_MODEL_SETTING)
-            .unwrap_or_else(|| self.coordinator_model.clone())
+            .unwrap_or_else(|| self.coordinator.model.clone())
     }
 
     pub(crate) fn effective_coordinator_model(&self) -> String {
-        self.coordinator_model_env_override
+        self.coordinator
+            .model_env_override
             .clone()
             .unwrap_or_else(|| self.interactive_coordinator_configured_model())
     }
@@ -184,11 +186,12 @@ impl ServerState {
             .effort(interactive_effort)
             .configured_model(interactive_configured_model)
             .maybe_env_override_var(
-                self.coordinator_model_env_override
+                self.coordinator
+                    .model_env_override
                     .as_ref()
                     .map(|_| boss_engine_runtime::config::COORDINATOR_MODEL_ENV.to_owned()),
             )
-            .maybe_env_override_value(self.coordinator_model_env_override.clone())
+            .maybe_env_override_value(self.coordinator.model_env_override.clone())
             .running(interactive_running)
             .maybe_running_model(interactive_running_model)
             .maybe_running_effort(interactive_running_effort)
@@ -270,7 +273,8 @@ pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<Serve
     // upgrade installed after the cache was first populated is never
     // observed for the lifetime of this engine process.
     *server_state
-        .coordinator_installed_version_cache
+        .coordinator
+        .installed_version_cache
         .lock()
         .expect("coordinator installed-version cache mutex poisoned") = None;
     let program = match server_state.tmux_preflight.read() {
@@ -311,7 +315,7 @@ pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<Serve
         .flatten()
         .is_some_and(|rec| rec.backend == boss_protocol::CoordinatorBackend::Chat);
     let (outcome, active_tmux) = {
-        let _guard = server_state.coordinator_tmux_lock.lock().await;
+        let _guard = server_state.coordinator.tmux_lock.lock().await;
         let chat_ctx = server_state.coordinator_chat_launch_context(&_guard);
         let active_tmux = boss_engine_runtime::coordinator_tmux::resolve_active_handle(&tmux, legacy_tmux.as_ref())
             .await
@@ -454,7 +458,8 @@ pub(super) async fn request_coordinator_attachment(
     // attach entry point so registration always re-probes.
     let cached_installed_versions = {
         let cache = server_state
-            .coordinator_installed_version_cache
+            .coordinator
+            .installed_version_cache
             .lock()
             .expect("coordinator installed-version cache mutex poisoned");
         cache
@@ -470,14 +475,15 @@ pub(super) async fn request_coordinator_attachment(
                 .await;
             let probed_adapter = if record.backend == boss_protocol::CoordinatorBackend::Chat {
                 boss_engine_runtime::coordinator_tmux::probe_installed_adapter_version(
-                    server_state.coordinator_acp_adapter_cmd.as_deref(),
+                    server_state.coordinator.acp_adapter_cmd.as_deref(),
                 )
                 .await
             } else {
                 None
             };
             *server_state
-                .coordinator_installed_version_cache
+                .coordinator
+                .installed_version_cache
                 .lock()
                 .expect("coordinator installed-version cache mutex poisoned") = Some(
                 CoordinatorInstalledVersionCacheEntry::builder()
@@ -519,11 +525,13 @@ pub(super) async fn request_coordinator_attachment(
     {
         Ok(EngineToAppResponse::AttachCoordinatorPane { result: Ok(_) }) => {
             *server_state
-                .coordinator_attached_spawn_token
+                .coordinator
+                .attached_spawn_token
                 .lock()
                 .expect("coordinator attached token mutex poisoned") = Some(record.spawn_token.clone());
             if let Some(entry) = server_state
-                .coordinator_installed_version_cache
+                .coordinator
+                .installed_version_cache
                 .lock()
                 .expect("coordinator installed-version cache mutex poisoned")
                 .as_mut()
@@ -556,7 +564,8 @@ pub(super) async fn refresh_coordinator_update_available(
     record: boss_work_db::CoordinatorTmuxRecord,
 ) -> super::coordinator_auto_upgrade::PendingCoordinatorUpgrade {
     let existing_entry = server_state
-        .coordinator_installed_version_cache
+        .coordinator
+        .installed_version_cache
         .lock()
         .expect("coordinator installed-version cache mutex poisoned")
         .clone()
@@ -575,7 +584,7 @@ pub(super) async fn refresh_coordinator_update_available(
             .await;
         let probed_adapter = if record.backend == boss_protocol::CoordinatorBackend::Chat {
             boss_engine_runtime::coordinator_tmux::probe_installed_adapter_version(
-                server_state.coordinator_acp_adapter_cmd.as_deref(),
+                server_state.coordinator.acp_adapter_cmd.as_deref(),
             )
             .await
         } else {
@@ -622,7 +631,8 @@ pub(super) async fn refresh_coordinator_update_available(
             .map_or_else(Instant::now, |entry| entry.probed_at)
     };
     *server_state
-        .coordinator_installed_version_cache
+        .coordinator
+        .installed_version_cache
         .lock()
         .expect("coordinator installed-version cache mutex poisoned") = Some(
         CoordinatorInstalledVersionCacheEntry::builder()
@@ -954,7 +964,8 @@ pub(super) async fn handle_recreate_coordinator(ctx: Dispatch, req: FrontendRequ
         }
     };
     if server_state
-        .coordinator_reset_in_flight
+        .coordinator
+        .reset_in_flight
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
@@ -973,7 +984,7 @@ pub(super) async fn handle_recreate_coordinator(ctx: Dispatch, req: FrontendRequ
     // replies to engine-to-app requests. Detach it; the reply still lands on
     // the original `request_id`.
     boss_task_scope::spawn(async move {
-        let _in_flight = ResetInFlight(server_state.coordinator_reset_in_flight.clone());
+        let _in_flight = ResetInFlight(server_state.coordinator.reset_in_flight.clone());
         let _ = CoordinatorReset::builder()
             .server_state(server_state)
             .reply((sink, request_id))
@@ -999,14 +1010,15 @@ pub(super) async fn run_auto_upgrade_reset(
     post_upgrade_notice: String,
 ) -> bool {
     if server_state
-        .coordinator_reset_in_flight
+        .coordinator
+        .reset_in_flight
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         tracing::info!("coordinator auto-upgrade skipped: a coordinator reset is already in progress");
         return false;
     }
-    let _in_flight = ResetInFlight(server_state.coordinator_reset_in_flight.clone());
+    let _in_flight = ResetInFlight(server_state.coordinator.reset_in_flight.clone());
     CoordinatorReset::builder()
         .server_state(server_state)
         .tmux(tmux)
@@ -1171,11 +1183,11 @@ impl CoordinatorReset {
                 boss_engine_runtime::coordinator_tmux::reset_handoff::HandoffRequest::builder()
                     .work_db(server_state.work_db.as_ref())
                     .tmux(active_tmux)
-                    .lifecycle_lock(&server_state.coordinator_tmux_lock)
-                    .written(&server_state.coordinator_handoff_written)
+                    .lifecycle_lock(&server_state.coordinator.tmux_lock)
+                    .written(&server_state.coordinator.handoff_written)
                     .expected_token(&expected_spawn_token)
                     .force(force_without_handoff)
-                    .timeout(server_state.coordinator_handoff_timeout)
+                    .timeout(server_state.coordinator.handoff_timeout)
                     .delivery(&delivery)
                     .require_fresh(require_fresh_handoff)
                     .build(),
@@ -1222,7 +1234,7 @@ impl CoordinatorReset {
             // Take the recreation lock before sending the missing-handoff warning:
             // a restart that is then refused as busy must never have been announced.
             let _guard = match boss_engine_runtime::coordinator_tmux::reset_handoff::acquire_lifecycle_lock(
-                &server_state.coordinator_tmux_lock,
+                &server_state.coordinator.tmux_lock,
                 &expected_spawn_token,
                 "recreation",
             )
@@ -1250,7 +1262,7 @@ impl CoordinatorReset {
                     reply.as_ref(),
                     format!(
                         "Coordinator reset: no fresh handoff was written within {}s (or the coordinator's turn ended without one). Restarting with potentially missing context.",
-                        server_state.coordinator_handoff_timeout.as_secs()
+                        server_state.coordinator.handoff_timeout.as_secs()
                     ),
                 );
             }
@@ -1472,7 +1484,7 @@ mod tests {
     use super::super::tests::{make_session_sink, test_server_state};
     use super::*;
 
-    /// `ServerState::coordinator_model` — sourced from
+    /// `ServerState::coordinator.model` — sourced from
     /// `WorkConfig::coordinator_model` (`BOSS_COORDINATOR_MODEL`, default
     /// `"opus"`) — is independent of the worker effort→model table: a
     /// change to the worker dispatch table must never silently change what
@@ -1480,7 +1492,7 @@ mod tests {
     #[test]
     fn coordinator_model_defaults_to_opus_independent_of_effort_table() {
         let (server_state, _temp) = test_server_state();
-        assert_eq!(server_state.coordinator_model, "opus");
+        assert_eq!(server_state.coordinator.model, "opus");
     }
 
     /// Pins the `EnginePoolConfig.coordinator_model` push itself: driving
@@ -1488,7 +1500,7 @@ mod tests {
     /// `FrontendEvent::EnginePoolConfig` it enqueues, rather than only the
     /// `ServerState` default the field is read from. Guards against a
     /// regression that reverts the push's source back to the effort table
-    /// while leaving `ServerState::coordinator_model` (and the test above)
+    /// while leaving `ServerState::coordinator.model` (and the test above)
     /// untouched.
     #[tokio::test]
     async fn coordinator_model_push_reflects_server_state() {
@@ -1504,7 +1516,7 @@ mod tests {
         let pushed = sink.next().await.expect("EnginePoolConfig push");
         match pushed.payload {
             FrontendEvent::EnginePoolConfig { coordinator_model, .. } => {
-                assert_eq!(coordinator_model, server_state.coordinator_model);
+                assert_eq!(coordinator_model, server_state.coordinator.model);
                 assert_eq!(coordinator_model, "opus");
             }
             other => panic!("expected EnginePoolConfig, got {other:?}"),

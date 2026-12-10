@@ -355,7 +355,8 @@ async fn handoff_show_only_reads_without_minting_or_delivering_authorization() {
         );
         assert!(
             f.state
-                .coordinator_authorization_delivery_pending
+                .coordinator
+                .authorization_delivery_pending
                 .lock()
                 .unwrap()
                 .is_none()
@@ -730,7 +731,8 @@ async fn timeout_is_reported_on_the_original_request_without_blocking_the_handle
         .await;
     tokio::time::timeout(Duration::from_secs(5), async {
         while state
-            .coordinator_reset_in_flight
+            .coordinator
+            .reset_in_flight
             .load(std::sync::atomic::Ordering::Acquire)
         {
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -847,7 +849,7 @@ async fn handoff_write_through_the_handler_replaces_the_coordinator() {
         )
         .await;
     tokio::time::timeout(Duration::from_secs(5), async {
-        while state.coordinator_attached_spawn_token.lock().unwrap().as_deref() != Some(attach.spawn_token.as_str()) {
+        while state.coordinator.attached_spawn_token.lock().unwrap().as_deref() != Some(attach.spawn_token.as_str()) {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     })
@@ -941,7 +943,8 @@ async fn pending_reset_does_not_stall_the_connection_read_loop() {
     assert!(started.elapsed() < Duration::from_secs(1));
     assert!(
         state
-            .coordinator_reset_in_flight
+            .coordinator
+            .reset_in_flight
             .load(std::sync::atomic::Ordering::Acquire)
     );
 
@@ -984,7 +987,8 @@ async fn pending_reset_does_not_stall_the_connection_read_loop() {
     );
     assert!(
         state
-            .coordinator_reset_in_flight
+            .coordinator
+            .reset_in_flight
             .load(std::sync::atomic::Ordering::Acquire)
     );
 
@@ -1178,7 +1182,8 @@ async fn reset_delivery_failure_names_the_failing_step_and_reason() {
     assert!(runner.position("new-session").is_none());
     wait_until("a failed delivery must release the reset", || {
         !state
-            .coordinator_reset_in_flight
+            .coordinator
+            .reset_in_flight
             .load(std::sync::atomic::Ordering::Acquire)
     })
     .await;

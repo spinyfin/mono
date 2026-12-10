@@ -152,7 +152,8 @@ impl ServerState {
     /// re-registration) and resets the idle window.
     pub(super) fn clear_coordinator_draft_state(&self) {
         *self
-            .coordinator_has_draft
+            .coordinator
+            .has_draft
             .lock()
             .expect("coordinator draft state mutex poisoned") = None;
         self.note_coordinator_idle_activity();
@@ -162,14 +163,16 @@ impl ServerState {
     /// `None` if unreported or the app is disconnected.
     pub(super) fn coordinator_has_draft(&self) -> Option<bool> {
         *self
-            .coordinator_has_draft
+            .coordinator
+            .has_draft
             .lock()
             .expect("coordinator draft state mutex poisoned")
     }
 
     /// Resets the coordinator idle window on observed activity.
     pub(super) fn note_coordinator_idle_activity(&self) {
-        self.coordinator_idle_tracker
+        self.coordinator
+            .idle_tracker
             .lock()
             .expect("coordinator idle tracker mutex poisoned")
             .note_activity();
@@ -194,7 +197,8 @@ pub(super) async fn handle_report_coordinator_draft_state(ctx: Dispatch, req: Fr
         return;
     }
     *server_state
-        .coordinator_has_draft
+        .coordinator
+        .has_draft
         .lock()
         .expect("coordinator draft state mutex poisoned") = Some(has_draft);
     if has_draft {
@@ -219,9 +223,10 @@ pub(super) async fn evaluate_idle_auto_upgrade_at(
         None => None,
     };
     let has_draft = server_state.coordinator_has_draft();
-    let reset_in_flight = server_state.coordinator_reset_in_flight.load(Ordering::Acquire);
+    let reset_in_flight = server_state.coordinator.reset_in_flight.load(Ordering::Acquire);
     server_state
-        .coordinator_idle_tracker
+        .coordinator
+        .idle_tracker
         .lock()
         .expect("coordinator idle tracker mutex poisoned")
         .evaluate(
