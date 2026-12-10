@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     board_caches::BoardCaches,
-    board_projection::{CachedProjection as Projection, Refresh},
+    board_projection::{CachedProjection as Projection, Refresh, RefreshLimits},
 };
 use boss_metrics::population_timing::PopulationTrace;
 
@@ -106,8 +106,10 @@ fn board_projection_evicts_oversized_content_without_truncating_the_response() {
                 &mut PopulationTrace::disabled(),
                 &BoardCaches::default(),
                 100,
-                None,
-                LIMIT,
+                RefreshLimits {
+                    done_sections: None,
+                    max_retained_bytes: LIMIT,
+                },
             )
             .unwrap();
         assert_eq!(refresh, expected);
