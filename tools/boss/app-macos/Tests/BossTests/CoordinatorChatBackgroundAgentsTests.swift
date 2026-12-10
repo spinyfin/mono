@@ -139,33 +139,91 @@ final class CoordinatorChatBackgroundAgentsTests: XCTestCase {
         ], nowMs: nowMs)
         let empty = CoordinatorChatBackgroundAgentsSnapshot.make(items: [], nowMs: nowMs)
 
-        let shots: [(String, CoordinatorChatBackgroundAgentsSnapshot, CGFloat)] = [
-            ("background-agents-popover.png", populated, 430),
-            ("background-agents-popover-empty.png", empty, 60),
-        ]
-        for (name, snapshot, height) in shots {
-            let host = NSHostingView(rootView: CoordinatorChatBackgroundAgentsList(snapshot: snapshot, now: now)
-                .background(Color(nsColor: .windowBackgroundColor))
-                .frame(width: 400, height: height))
-            host.appearance = NSAppearance(named: .aqua)
-            host.frame = NSRect(x: 0, y: 0, width: 400, height: height)
-            host.layoutSubtreeIfNeeded()
-            guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
-                throw XCTSkip("bitmapImageRepForCachingDisplay returned nil")
-            }
-            host.cacheDisplay(in: host.bounds, to: rep)
-            if let dir = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"],
-               let data = rep.representation(using: .png, properties: [:]) {
-                try data.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name))
-            }
-            guard !isUniformlyBlank(rep) else {
-                throw XCTSkip("render came back uniformly blank; host does not support offscreen SwiftUI rendering")
-            }
-        }
-        XCTAssertEqual(populated.running.count, 2)
-        XCTAssertEqual(populated.recent.count, 2)
-        XCTAssertTrue(empty.isEmpty)
+        let content = CoordinatorChatBackgroundAgentsList.content(snapshot: populated, now: now)
+        XCTAssertFalse(content.showsEmptyText)
+        XCTAssertEqual(content.runningRows.map(\.identifier), [
+            "coordinator-chat-background-agent-run-1", "coordinator-chat-background-agent-run-2",
+        ])
+        XCTAssertEqual(content.runningRows.map(\.isDimmed), [false, false])
+        XCTAssertEqual(content.runningRows[0].texts.first, "Check the build and test results")
+        XCTAssertTrue(content.runningRows[0].texts[1].hasSuffix("3m 5s elapsed"))
+        XCTAssertEqual(content.runningRows[0].texts.last, "Read build output · running")
+        XCTAssertEqual(content.runningRows[1].texts.last, "gh pr list · running")
+        XCTAssertEqual(content.recentHeading, "Finished in the last 30 minutes")
+        XCTAssertEqual(content.recentRows.map(\.identifier), [
+            "coordinator-chat-background-agent-done", "coordinator-chat-background-agent-bad",
+        ])
+        XCTAssertEqual(content.recentRows.map(\.isDimmed), [true, true])
+        XCTAssertTrue(content.recentRows[1].texts[1].hasPrefix("failed · started "))
+
+        let emptyContent = CoordinatorChatBackgroundAgentsList.content(snapshot: empty, now: now)
+        XCTAssertTrue(emptyContent.showsEmptyText)
+        XCTAssertTrue(emptyContent.runningRows.isEmpty)
+        XCTAssertNil(emptyContent.recentHeading)
         XCTAssertEqual(CoordinatorChatBackgroundAgentsList.emptyText, "No background agents running")
+
+        // The real views render, and the two states look different.
+        let populatedPixels = try renderPixels(
+            CoordinatorChatBackgroundAgentsList(snapshot: populated, now: now), height: 430, name: "background-agents-popover.png"
+        )
+        let emptyPixels = try renderPixels(
+            CoordinatorChatBackgroundAgentsList(snapshot: empty, now: now), height: 60, name: "background-agents-popover-empty.png"
+        )
+        XCTAssertFalse(isUniformlyBlank(populatedPixels), "populated popover rendered blank")
+        XCTAssertFalse(isUniformlyBlank(emptyPixels), "empty popover rendered blank")
+        XCTAssertNotEqual(populatedPixels.tiffRepresentation, emptyPixels.tiffRepresentation)
+    }
+
+    func testRowDetailLineShowsStatusStartAndDuration() {
+        let snapshot = CoordinatorChatBackgroundAgentsSnapshot.make(items: [
+            agentItem("run", status: .running, startedAgoSec: 185),
+            agentItem("done", status: .completed, startedAgoSec: 600, endedAgoSec: 120, durationMs: 480_000, seq: 2),
+        ], nowMs: nowMs)
+        let running = snapshot.running[0].detailLine(now: now)
+        XCTAssertTrue(running.hasPrefix("running · started "), running)
+        XCTAssertTrue(running.hasSuffix("3m 5s elapsed"), running)
+        let done = snapshot.recent[0].detailLine(now: now)
+        XCTAssertTrue(done.hasPrefix("completed · started "), done)
+        XCTAssertTrue(done.hasSuffix("took 8m 0s"), done)
+    }
+
+    func testRunningAgentsButtonLabelRule() {
+        let label = "2 background agents running"
+        XCTAssertEqual(CoordinatorChatRunningAgentsButton.displayLabel(label: label, isPresented: false), label)
+        XCTAssertEqual(CoordinatorChatRunningAgentsButton.displayLabel(label: label, isPresented: true), label)
+        XCTAssertNil(CoordinatorChatRunningAgentsButton.displayLabel(label: nil, isPresented: false))
+        XCTAssertEqual(
+            CoordinatorChatRunningAgentsButton.displayLabel(label: nil, isPresented: true),
+            CoordinatorChatBackgroundAgentsList.emptyText
+        )
+    }
+
+    func testStatusRowCountsAndPopoverShareOneRule() {
+        let model = CoordinatorChatModel()
+        model.loadFixture(generation: "agents", items: [
+            agentItem("bg", status: .running, startedAgoSec: 20),
+            agentItem("done", status: .completed, startedAgoSec: 60, endedAgoSec: 10, durationMs: 50_000, seq: 2),
+        ])
+        let snapshot = model.backgroundAgentsSnapshot(now: now)
+        XCTAssertEqual(snapshot.running.count, model.backgroundAgentCount + model.unknownRunningAgentCount)
+    }
+
+    /// Renders the view offscreen, writing a PNG when the test sandbox offers
+    /// an outputs dir.
+    private func renderPixels<V: View>(_ view: V, height: CGFloat, name: String) throws -> NSBitmapImageRep {
+        let host = NSHostingView(rootView: view
+            .background(Color(nsColor: .windowBackgroundColor))
+            .frame(width: 400, height: height))
+        host.appearance = NSAppearance(named: .aqua)
+        host.frame = NSRect(x: 0, y: 0, width: 400, height: height)
+        host.layoutSubtreeIfNeeded()
+        let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: rep)
+        if let dir = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"],
+           let data = rep.representation(using: .png, properties: [:]) {
+            try data.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name))
+        }
+        return rep
     }
 
     private func isUniformlyBlank(_ rep: NSBitmapImageRep) -> Bool {

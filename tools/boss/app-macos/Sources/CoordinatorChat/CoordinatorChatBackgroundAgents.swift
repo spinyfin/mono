@@ -40,6 +40,23 @@ struct CoordinatorChatBackgroundAgentEntry: Identifiable, Equatable, Sendable {
         return isRunning ? "\(text) elapsed" : "took \(text)"
     }
 
+    /// "running · started 3:04 PM · 3m 5s elapsed".
+    func detailLine(now: Date) -> String {
+        let started = startedAt.formatted(date: .omitted, time: .shortened)
+        return "\(status.rawValue) · started \(started) · \(durationLabel(now: now))"
+    }
+
+    /// Text lines of the popover row, top to bottom: name, status/timing, an
+    /// optional launch-mode note, and the latest activity when known.
+    func rowTexts(now: Date) -> [String] {
+        var texts = [name, detailLine(now: now)]
+        if launchMode == .unknown { texts.append("Launch mode unavailable") }
+        if let latestActivity { texts.append(latestActivity) }
+        return texts
+    }
+
+    var rowIdentifier: String { "coordinator-chat-background-agent-\(id)" }
+
     var statusIcon: String {
         switch status {
         case .running: "arrow.triangle.2.circlepath"
@@ -67,16 +84,13 @@ struct CoordinatorChatBackgroundAgentsSnapshot: Equatable, Sendable {
 
     var isEmpty: Bool { running.isEmpty && recent.isEmpty }
 
-    /// Mirrors the status row's count: running agents launched in the
-    /// background, plus running agents whose launch mode is unknown.
+    /// Lists the agents the status row counts (`isBackgroundListed`).
     static func make(items: [CoordinatorChatItem], nowMs: UInt64) -> Self {
         var running: [CoordinatorChatBackgroundAgentEntry] = []
         var recent: [CoordinatorChatBackgroundAgentEntry] = []
         for item in items {
             guard let agent = item.agent else { continue }
-            let isCounted = agent.launchMode == .background
-                || (agent.launchMode == .unknown && agent.status == .running)
-            guard isCounted else { continue }
+            guard agent.isBackgroundListed else { continue }
             let isFinished: Bool
             switch agent.status {
             case .running: isFinished = false
@@ -131,6 +145,35 @@ struct CoordinatorChatBackgroundAgentsPopover: View {
 
 struct CoordinatorChatBackgroundAgentsList: View {
     static let emptyText = "No background agents running"
+    static let recentHeading = "Finished in the last 30 minutes"
+
+    /// What the list shows, derived once so the view and its tests agree.
+    struct Content: Equatable {
+        struct Row: Equatable {
+            let identifier: String
+            let texts: [String]
+            let isDimmed: Bool
+        }
+
+        /// True when no agent is running (the empty-state text is shown).
+        let showsEmptyText: Bool
+        let runningRows: [Row]
+        /// Nil when no agent finished recently.
+        let recentHeading: String?
+        let recentRows: [Row]
+    }
+
+    static func content(snapshot: CoordinatorChatBackgroundAgentsSnapshot, now: Date) -> Content {
+        func row(_ entry: CoordinatorChatBackgroundAgentEntry, dimmed: Bool) -> Content.Row {
+            .init(identifier: entry.rowIdentifier, texts: entry.rowTexts(now: now), isDimmed: dimmed)
+        }
+        return Content(
+            showsEmptyText: snapshot.running.isEmpty,
+            runningRows: snapshot.running.map { row($0, dimmed: false) },
+            recentHeading: snapshot.recent.isEmpty ? nil : recentHeading,
+            recentRows: snapshot.recent.map { row($0, dimmed: true) }
+        )
+    }
 
     let snapshot: CoordinatorChatBackgroundAgentsSnapshot
     let now: Date
@@ -152,7 +195,7 @@ struct CoordinatorChatBackgroundAgentsList: View {
                 }
                 if !snapshot.recent.isEmpty {
                     if !snapshot.running.isEmpty { Divider() }
-                    Text("Finished in the last 30 minutes")
+                    Text(Self.recentHeading)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 12)
@@ -188,12 +231,12 @@ struct CoordinatorChatBackgroundAgentRowView: View {
                 Text(entry.name)
                     .font(.callout.weight(.medium))
                     .lineLimit(2)
-                Text("\(entry.status.rawValue) · started \(startedText) · \(entry.durationLabel(now: now))")
+                Text(entry.detailLine(now: now))
                     .font(.caption)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                 if entry.launchMode == .unknown {
-                    Text("Launch mode unavailable")
+                    Text(entry.rowTexts(now: now)[2])
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -212,11 +255,7 @@ struct CoordinatorChatBackgroundAgentRowView: View {
         .opacity(isDimmed ? 0.6 : 1)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(entry.accessibilityLabel)
-        .accessibilityIdentifier("coordinator-chat-background-agent-\(entry.id)")
-    }
-
-    private var startedText: String {
-        entry.startedAt.formatted(date: .omitted, time: .shortened)
+        .accessibilityIdentifier(entry.rowIdentifier)
     }
 
     private var iconColor: Color {
@@ -243,6 +282,10 @@ struct CoordinatorChatRunningAgentsButton: View {
     /// While the popover is open the anchor stays put even if the last agent
     /// finishes, so the empty state is shown instead of the popover vanishing.
     private var displayLabel: String? {
+        Self.displayLabel(label: label, isPresented: isPresented)
+    }
+
+    static func displayLabel(label: String?, isPresented: Bool) -> String? {
         label ?? (isPresented ? CoordinatorChatBackgroundAgentsList.emptyText : nil)
     }
 
