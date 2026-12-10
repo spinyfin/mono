@@ -81,6 +81,7 @@ sh_test(
     data = [
         "nativelink/macos-worker-signing.md",
         "nativelink/verify-launchdaemon-network.py",
+        "tests/config_release_test.py",
         "tests/developer_tools_test.py",
         "tests/ephemeral_workers_test.py",
         "tests/hub_release_test.py",

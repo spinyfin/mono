@@ -37,9 +37,10 @@ from hub_release_test import HubReleaseTests
 from ephemeral_workers_test import EphemeralWorkerFleetTests
 from worker_policy_test import WorkerPolicyTests
 from log_rotation_test import LogReleaseMixin, LogWriterTests
+from config_release_test import ConfigReleaseMixin
 
 
-class ReleaseTests(LogReleaseMixin, unittest.TestCase):
+class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
     def setUp(self):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
@@ -961,8 +962,8 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         bins.mkdir()
         log = self.root / "uploaded"
         scripts = {
-            "git": '#!/bin/bash\nif [[ "$3" == rev-parse ]]; then printf "%040d\\n" 1; else exit "$DIFF_RESULT"; fi\n',
-            "buildkite-agent": '#!/bin/bash\nprintf "%s\\n" "$NATIVELINK_RELEASE_VERSION" > "$UPLOAD_LOG"\ncat > "${UPLOAD_LOG}.pipeline"\n',
+            "git": '#!/bin/bash\nif [[ "$3" == rev-parse ]]; then printf "%040d\\n" 1; elif [[ "$3" == show ]]; then echo \'{"hosts":[]}\'; else printf "%s\\n" "$CHANGED_PATH"; exit "$DIFF_RESULT"; fi\n',
+            "buildkite-agent": '#!/bin/bash\nprintf "%s\\n" "$NATIVELINK_RELEASE_VERSION" "$3" > "$UPLOAD_LOG"\n[[ -n "$3" ]] || cat > "${UPLOAD_LOG}.pipeline"\n',
         }
         for name, text in scripts.items():
             (bins / name).write_text(text)
@@ -972,22 +973,30 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
                "BUILDKITE_BUILD_NUMBER": "123", "BUILDKITE_BUILD_CHECKOUT_PATH": str(REPO),
                "UPLOAD_LOG": str(log)}
         script = REPO / ".buildkite/steps/nativelink-release.sh"
-        for manual, diff, automatic, success, uploaded in (
-                ("0", "0", "1", True, False), ("0", "1", "1", True, True),
-                ("0", "128", "1", False, False), ("1", "128", "1", True, True),
-                ("1", "0", "0", True, True)):
+        binary = "tools/remote-execution/nativelink/build-worker.sh"
+        inventory = "tools/remote-execution/nativelink/release/hosts.json"
+        for manual, diff, changed, automatic, success, pipeline in (
+                ("0", "0", "", "1", True, None),
+                ("0", "0", binary, "1", True, "binary"),
+                ("0", "0", inventory, "1", True, "config"),
+                ("0", "128", "", "1", False, None),
+                ("1", "128", "", "1", True, "binary"),
+                ("1", "0", "", "0", True, "binary")):
             if log.exists():
                 log.unlink()
             result = subprocess.run(["bash", str(script), "select"], capture_output=True,
                                     env={**env, "NATIVELINK_RELEASE": manual, "DIFF_RESULT": diff,
+                                         "CHANGED_PATH": changed,
                                          "NATIVELINK_WORKER_AUTO_ROLLOUT": automatic})
             self.assertEqual(result.returncode == 0, success, result.stderr)
-            self.assertEqual(log.exists(), uploaded)
-            if uploaded:
-                pipeline = Path(str(log) + ".pipeline").read_text()
-                self.assertIn('key: "nativelink-deploy"', pipeline)
-                self.assertIn('block: "Roll out NativeLink hub', pipeline)
-                self.assertEqual('key: "nativelink-approve"' in pipeline, automatic == "0")
+            self.assertEqual(log.exists(), pipeline is not None)
+            if pipeline == "config":
+                self.assertIn("pipeline-nativelink-config-release.yml", log.read_text())
+            elif pipeline:
+                rendered = Path(str(log) + ".pipeline").read_text()
+                self.assertIn('key: "nativelink-deploy"', rendered)
+                self.assertIn('block: "Roll out NativeLink hub', rendered)
+                self.assertEqual('key: "nativelink-approve"' in rendered, automatic == "0")
 
 
     def test_controller_rejects_wrong_account_and_home_before_touching_state(self):
