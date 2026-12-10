@@ -24,6 +24,7 @@ pub mod chat_backend;
 pub mod chat_delivery;
 pub mod inbox;
 pub mod reset_handoff;
+pub mod version;
 
 mod claude_version;
 mod prompt_nudge;
@@ -806,18 +807,6 @@ async fn confirm_existing_intent(work_db: &WorkDb, tmux: &Tmux, record: &Coordin
 }
 
 pub use chat_backend::{coordinator_adapter_update_available, probe_installed_adapter_version};
-
-/// Resolve the production coordinator session directory under Application
-/// Support. Callers pass the result into lifecycle helpers so tests can
-/// inject a prepared temporary directory instead.
-pub fn coordinator_working_directory() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is required for the coordinator session"))?;
-    Ok(PathBuf::from(home)
-        .join("Library")
-        .join("Application Support")
-        .join("Boss")
-        .join("boss-session"))
-}
 
 #[cfg(test)]
 mod tests;
