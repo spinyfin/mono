@@ -282,6 +282,48 @@ mod work {
                         }
                     );
                 }
+
+                /// Integration test compiled outside `boss_work_db` linking `:work-db`
+                /// as an `.rlib`: proves build-generated `src/migrations/*.rs` modules
+                /// survive archive linking and run during `WorkDb::open`.
+                #[test]
+                fn generated_migration_modules_survive_rlib_linking_on_open() {
+                    let (_dir, db) = open_db();
+                    let conn = rusqlite::Connection::open(db.path()).unwrap();
+                    let applied: std::collections::BTreeSet<String> = conn
+                        .prepare("SELECT id FROM schema_migrations")
+                        .unwrap()
+                        .query_map([], |row| row.get(0))
+                        .unwrap()
+                        .collect::<rusqlite::Result<_>>()
+                        .unwrap();
+                    for expected_module_id in [
+                        "20261118_0258_execution_launch_failed",
+                        "20261118_1200_backfill_progression_launch_failed",
+                        "20261118_1200_execution_force_launched",
+                        "20261127_2052_run_context_shape",
+                        "20261127_2200_review_batch_single_reviewer",
+                        "20261128_2019_run_tool_classes",
+                        "20261130_1630_review_scope_decisions",
+                        "20261203_0721_pr_head_observation_generation",
+                        "20261203_1945_conflict_declared_blocker",
+                        "20261204_1729_execution_guardrails",
+                        "20261204_1815_launch_evidence_instructions_and_options",
+                        "20261204_2230_review_batch_driver_park",
+                        "20261206_0408_host_timing",
+                        "20261206_0515_ci_failure_classifications",
+                        "20261207_0045_ci_coordinator_judgement",
+                    ] {
+                        assert!(
+                            applied.contains(expected_module_id),
+                            "generated migration module {expected_module_id} missing when :work-db is linked as an rlib"
+                        );
+                    }
+                    assert!(
+                        boss_work_db::table_exists(&conn, "ci_coordinator_extra_attempts").unwrap(),
+                        "expected table created by generated migration module"
+                    );
+                }
             }
         }
     }

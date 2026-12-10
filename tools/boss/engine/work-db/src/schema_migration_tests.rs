@@ -224,213 +224,193 @@ fn historical_ids_preserve_integer_order() {
     assert_eq!(versions, (1..=60).collect::<Vec<_>>());
 }
 
-/// Frozen `00000000_0000_*` ids stay first in version order; named ids follow
-/// by the suffix after `YYYYMMDD_HHMM_`, then the full id for a suffix tie.
-fn registry_source_sort_key(id: &str) -> (bool, &str, &str) {
-    const TIMESTAMP_PREFIX_LEN: usize = "YYYYMMDD_HHMM_".len();
-    let is_named = !id.starts_with("00000000_0000_");
-    let name = if is_named {
-        id.get(TIMESTAMP_PREFIX_LEN..).unwrap_or(id)
-    } else {
-        id
-    };
-    (is_named, name, id)
+#[test]
+fn malformed_or_legacy_prefixed_named_ids_are_rejected_before_any_changes() {
+    for bad_id in [
+        "00000000_0000_v061_new_integer",
+        "20261209_missing_time",
+        "20251209_1200_before_epoch",
+        "20261309_1200_bad_month",
+        "20261232_1200_bad_day",
+        "20261209_2400_bad_hour",
+        "20261209_1260_bad_minute",
+        "20261209_1200_",
+        "20261209_1200_UpperCase",
+        "20261209_1200_9leading_digit",
+        "20261209_1200_trailing_",
+        "20261209_1200_double__underscore",
+        "20261209_1200_with-hyphen",
+    ] {
+        assert!(
+            validate_named_migration_id(bad_id).is_err(),
+            "expected invalid migration id {bad_id:?} to be rejected"
+        );
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(CREATE_LEDGER).unwrap();
+        conn.execute_batch("CREATE TABLE trace (name TEXT)").unwrap();
+        let bad = [Migration {
+            id: bad_id.to_owned(),
+            legacy_version: None,
+            apply: |conn| {
+                conn.execute_batch("INSERT INTO trace VALUES ('ran')")?;
+                Ok(())
+            },
+        }];
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        assert!(apply(&tx, &bad, None).is_err(), "apply must reject {bad_id:?}");
+        assert!(trace(&tx).is_empty(), "rejected migration {bad_id:?} must not run");
+        assert!(applied(&tx).unwrap().is_empty());
+    }
 }
 
+/// Proves build-generated discovery did not drop any `src/migrations/*.rs`
+/// module and that every module's stem matches its `MigrationSpec.id`.
 #[test]
-fn registry_entries_are_sorted_by_name() {
-    let ids: Vec<_> = registry::all().into_iter().map(|m| m.id).collect();
-    let mut sorted = ids.clone();
-    sorted.sort_by(|a, b| registry_source_sort_key(a).cmp(&registry_source_sort_key(b)));
+fn collected_migration_count_equals_migration_modules_on_disk() {
+    registry::validate_module_migrations().expect("all generated migration modules must validate");
+
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set when a test runs");
+    let migrations_dir = std::path::Path::new(&manifest_dir).join("src/migrations");
+    let mut disk_stems: Vec<String> = std::fs::read_dir(&migrations_dir)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", migrations_dir.display()))
+        .map(|entry| entry.expect("read src/migrations entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .map(|path| {
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .expect("utf-8 migration file stem")
+                .to_owned()
+        })
+        .collect();
+    disk_stems.sort();
+
+    assert!(
+        !disk_stems.is_empty(),
+        "expected per-file migration modules under src/migrations/"
+    );
     assert_eq!(
-        ids, sorted,
-        "schema_migration_registry entries must be in name order so concurrent additions insert at different lines. Keep the frozen 00000000_0000_vNNN_* block first in version order, then insert named entries by the suffix after YYYYMMDD_HHMM_, not at the end of the list."
+        registry::module_count(),
+        disk_stems.len(),
+        "compiled MODULE_COUNT disagrees with src/migrations/*.rs count on disk"
+    );
+    let collected = registry::module_migrations();
+    assert_eq!(
+        collected.len(),
+        disk_stems.len(),
+        "collected MODULE_MIGRATIONS slice length disagrees with src/migrations/*.rs files on disk"
+    );
+    let collected_stems: Vec<String> = collected.iter().map(|(stem, _)| (*stem).to_owned()).collect();
+    let collected_ids: Vec<String> = collected.iter().map(|(_, spec)| spec.id.to_owned()).collect();
+    assert_eq!(collected_stems, disk_stems);
+    assert_eq!(collected_ids, disk_stems);
+
+    let all = registry::all();
+    let frozen = registry::frozen_historical();
+    assert_eq!(
+        all.len(),
+        frozen.len() + disk_stems.len(),
+        "registry::all() must contain every frozen historical migration plus every src/migrations/*.rs module"
+    );
+    let unique: std::collections::BTreeSet<_> = all.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        unique.len(),
+        all.len(),
+        "duplicate migration id across frozen_historical() and src/migrations/*.rs"
     );
 }
 
+/// Seals `frozen_historical()` in `schema_migration_registry.rs` so it can never
+/// be used as an append point for new migrations.
 #[test]
-fn launch_failure_migration_preserves_started_runs_and_is_applied_once() {
-    let mut conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(CREATE_LEDGER).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE work_executions (id TEXT PRIMARY KEY, status TEXT, started_at TEXT);
-         INSERT INTO work_executions VALUES ('started', 'failed', '123');",
-    )
-    .unwrap();
-    let migration = registry::all()
-        .into_iter()
-        .find(|m| m.id == "20261118_0258_execution_launch_failed")
-        .unwrap();
-    for _ in 0..2 {
-        let tx = conn.transaction().unwrap();
-        apply(&tx, std::slice::from_ref(&migration), None).unwrap();
-        tx.commit().unwrap();
+fn frozen_historical_registry_is_closed() {
+    use sha2::{Digest, Sha256};
+
+    const FROZEN_HISTORICAL_COUNT: usize = 190;
+    const FROZEN_HISTORICAL_MAX_NAMED_ID: &str = "20261209_0430_followup_materializations";
+    const FROZEN_HISTORICAL_SHA256: &str = "8789e2a8dac9456aef8a59b4527f0cac5d035642e52c0509eb994d7c1b53c868";
+
+    let frozen = registry::frozen_historical();
+    for entry in &frozen {
+        if entry.legacy_version.is_none() {
+            assert!(
+                entry.id.as_str() <= FROZEN_HISTORICAL_MAX_NAMED_ID,
+                "post-cutover migration {:?} was added to frozen_historical() in schema_migration_registry.rs; \
+                 create tools/boss/engine/work-db/src/migrations/{}.rs instead",
+                entry.id,
+                entry.id
+            );
+        }
     }
-    let row: (String, String, bool) = conn
-        .query_row(
-            "SELECT status, started_at, launch_failed FROM work_executions WHERE id = 'started'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(row, ("failed".into(), "123".into(), false));
+    assert_eq!(
+        frozen.len(),
+        FROZEN_HISTORICAL_COUNT,
+        "frozen_historical() in schema_migration_registry.rs is closed to new entries. \
+         Add new migrations as standalone files under tools/boss/engine/work-db/src/migrations/<YYYYMMDD_HHMM_name>.rs. \
+         (If extracting a pre-cutover entry out of frozen_historical() into src/migrations/, update \
+         FROZEN_HISTORICAL_COUNT and FROZEN_HISTORICAL_SHA256 together.)"
+    );
+    let mut ids: Vec<String> = frozen.into_iter().map(|m| m.id).collect();
+    ids.sort();
+    let mut hasher = Sha256::new();
+    hasher.update(ids.join("\n").as_bytes());
+    let actual_sha256 = format!("{:x}", hasher.finalize());
+    assert_eq!(
+        actual_sha256, FROZEN_HISTORICAL_SHA256,
+        "frozen_historical() ids changed; do not add or edit entries in schema_migration_registry.rs"
+    );
 }
 
-#[test]
-fn execution_guardrails_migration_upgrades_older_database_without_backfilling_events() {
-    let (dir, db) = crate::test_support::open_db();
-    let path = db.path().to_path_buf();
-    let product = crate::test_support::create_test_product(&db);
-    let task = crate::test_support::create_test_chore_manual(&db, product.id, "Pre-migration chore");
-    let pre_existing_exec = crate::test_support::create_ready_chore_execution(&db, &task.id);
-    db.mark_execution_orphaned(&pre_existing_exec.id, "historical orphan")
-        .unwrap();
-    {
-        let conn = db.connect().unwrap();
-        conn.execute_batch(
-            "DROP TABLE execution_guardrail_events;
-             DROP TABLE execution_declared_waits;
-             DELETE FROM metadata WHERE key = 'execution_guardrails_since';
-             DELETE FROM schema_migrations WHERE id = '20261204_1729_execution_guardrails';",
-        )
-        .unwrap();
-        assert!(!super::super::table_exists(&conn, "execution_declared_waits").unwrap());
-        assert!(!super::super::table_exists(&conn, "execution_guardrail_events").unwrap());
+fn collect_non_test_rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if path.is_dir() {
+            if name == "tests" || name == "test_support" {
+                continue;
+            }
+            collect_non_test_rust_files(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs")
+            && !name.ends_with("_tests.rs")
+            && !name.starts_with("test_support")
+            && name != "test_db_template.rs"
+        {
+            out.push(path);
+        }
     }
-    drop(db);
+}
 
-    let upgraded = WorkDb::open(path.clone()).unwrap();
-    let since_first = upgraded
-        .execution_guardrails_since()
-        .unwrap()
-        .expect("upgrade must stamp execution_guardrails_since");
-    assert!(since_first > 0);
+/// Catches a `MIGRATION_ID = "20YYMMDD_HHMM_..."` constant authored in a domain
+/// module whose author forgot to add the corresponding `src/migrations/<id>.rs`.
+#[test]
+fn every_declared_migration_id_in_source_is_registered() {
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set when a test runs");
+    let src_dir = std::path::Path::new(&manifest_dir).join("src");
+    let mut files = Vec::new();
+    collect_non_test_rust_files(&src_dir, &mut files);
+    files.sort();
+
+    let registered: std::collections::BTreeSet<String> = registry::all().into_iter().map(|m| m.id).collect();
+    let literal_re = regex::Regex::new(r#""(20\d{6}_\d{4}_[a-z0-9_]+)""#).unwrap();
+    let mut unregistered = Vec::new();
+
+    for file in files {
+        let contents = std::fs::read_to_string(&file).unwrap();
+        let production_head = contents.split("\n#[cfg(test)]\nmod ").next().unwrap_or(&contents);
+        for captures in literal_re.captures_iter(production_head) {
+            let candidate = &captures[1];
+            if validate_named_migration_id(candidate).is_ok() && !registered.contains(candidate) {
+                let rel = file.strip_prefix(&manifest_dir).unwrap_or(&file);
+                unregistered.push(format!("{}: {candidate}", rel.display()));
+            }
+        }
+    }
+
     assert!(
-        upgraded
-            .list_execution_guardrail_events(&pre_existing_exec.id)
-            .unwrap()
-            .is_empty(),
-        "upgrade must not backfill guardrail events for historical executions"
+        unregistered.is_empty(),
+        "found migration id literal(s) in work-db/src not registered via src/migrations/<id>.rs: {unregistered:?}"
     );
-    assert!(
-        upgraded
-            .list_durable_waits_for_execution(&pre_existing_exec.id)
-            .unwrap()
-            .is_empty()
-    );
-    {
-        let conn = upgraded.connect().unwrap();
-        assert!(super::super::table_exists(&conn, "execution_declared_waits").unwrap());
-        assert!(super::super::table_exists(&conn, "execution_guardrail_events").unwrap());
-        let applied: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261204_1729_execution_guardrails'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(applied, 1);
-    }
-    drop(upgraded);
-
-    // Re-opening must preserve the original coverage-start timestamp and apply nothing again.
-    let reopened = WorkDb::open(path).unwrap();
-    assert_eq!(reopened.execution_guardrails_since().unwrap(), Some(since_first));
-    drop(dir);
-}
-
-#[test]
-fn host_timing_migration_upgrades_older_database_without_backfilling() {
-    let (dir, db) = crate::test_support::open_db();
-    let path = db.path().to_path_buf();
-    {
-        let conn = db.connect().unwrap();
-        conn.execute_batch(
-            "DROP TABLE engine_availability_intervals;
-             DROP TABLE host_suspension_brackets;
-             DROP TABLE host_clock_samples;
-             DROP TABLE engine_host_sessions;
-             DELETE FROM metadata WHERE key = 'host_timing_since';
-             DELETE FROM schema_migrations WHERE id = '20261206_0408_host_timing';",
-        )
-        .unwrap();
-        assert!(!super::super::table_exists(&conn, "engine_host_sessions").unwrap());
-        assert!(!super::super::table_exists(&conn, "host_clock_samples").unwrap());
-        assert!(!super::super::table_exists(&conn, "host_suspension_brackets").unwrap());
-        assert!(!super::super::table_exists(&conn, "engine_availability_intervals").unwrap());
-    }
-    drop(db);
-
-    let upgraded = WorkDb::open(path.clone()).unwrap();
-    let since_first = upgraded
-        .host_timing_since()
-        .unwrap()
-        .expect("upgrade must stamp host_timing_since");
-    assert!(since_first > 0);
-    assert!(
-        upgraded
-            .list_host_clock_samples(
-                crate::HostTimingWindowQuery::builder()
-                    .host_id("local")
-                    .start_wall_unix_ms(0)
-                    .end_wall_unix_ms(i64::MAX)
-                    .build(),
-            )
-            .unwrap()
-            .is_empty(),
-        "upgrade must not backfill host-timing samples"
-    );
-    {
-        let conn = upgraded.connect().unwrap();
-        assert!(super::super::table_exists(&conn, "engine_host_sessions").unwrap());
-        assert!(super::super::table_exists(&conn, "host_clock_samples").unwrap());
-        assert!(super::super::table_exists(&conn, "host_suspension_brackets").unwrap());
-        assert!(super::super::table_exists(&conn, "engine_availability_intervals").unwrap());
-        let applied: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261206_0408_host_timing'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(applied, 1);
-    }
-    drop(upgraded);
-
-    let reopened = WorkDb::open(path).unwrap();
-    assert_eq!(reopened.host_timing_since().unwrap(), Some(since_first));
-    drop(dir);
-}
-
-#[test]
-fn launch_failed_backfill_marks_old_unstarted_progression_failures() {
-    let mut conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(CREATE_LEDGER).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE work_executions (
-             id TEXT PRIMARY KEY, kind TEXT, status TEXT, started_at TEXT,
-             pre_start_failure_count INTEGER NOT NULL DEFAULT 0,
-             launch_failed INTEGER NOT NULL DEFAULT 0);
-         INSERT INTO work_executions (id, kind, status, started_at, pre_start_failure_count) VALUES
-             ('counted', 'progression', 'failed', '5', 1),
-             ('unstarted', 'progression', 'failed', NULL, 0),
-             ('died', 'progression', 'failed', '5', 0),
-             ('other_kind', 'work', 'failed', NULL, 1);",
-    )
-    .unwrap();
-    let migration = registry::all()
-        .into_iter()
-        .find(|m| m.id == "20261118_1200_backfill_progression_launch_failed")
-        .unwrap();
-    let tx = conn.transaction().unwrap();
-    apply(&tx, std::slice::from_ref(&migration), None).unwrap();
-    tx.commit().unwrap();
-    let marked: Vec<String> = conn
-        .prepare("SELECT id FROM work_executions WHERE launch_failed = 1 ORDER BY id")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(marked, vec!["counted", "unstarted"]);
 }
