@@ -70,6 +70,28 @@ extension EngineClient {
         sendLine(["type": "set_codex_sol_percentage", "percentage": percentage])
     }
 
+    /// Ask the engine for the configured pre-merge two-driver code-review pair
+    /// and eligible review-capable drivers. Replies with `review_drivers_result`.
+    func sendGetReviewDrivers() {
+        sendLine(["type": "get_review_drivers"], queueIfDisconnected: true)
+    }
+
+    /// Persist two distinct eligible review-capable drivers for newly
+    /// dispatched pre-merge batches. Running batches keep their persisted
+    /// members. Replies with `review_drivers_result` and publishes on
+    /// `review.drivers`. Returns the envelope request id, including when
+    /// the write is retained for Retry while disconnected, so a later
+    /// `work_error` can roll the Settings pair back.
+    @discardableResult
+    func sendSetReviewDrivers(_ pair: ReviewDrivers) -> String? {
+        sendLine([
+            "type": "set_review_drivers",
+            "drivers": [
+                "drivers": pair.drivers,
+            ],
+        ], returnRetainedRequestId: true)
+    }
+
     /// Set the driver traffic split. The six shares must sum to exactly
     /// 100; the engine rejects anything else with a `work_error` rather
     /// than repairing it, so callers must send a split built by

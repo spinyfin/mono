@@ -20,8 +20,8 @@ use anyhow::{Context, Result, bail};
 use boss_engine::pr_review::{ReviewFindingConfidence, ReviewerReport, SupervisorVerdict};
 use boss_engine::work::{ReviewScopeStatsFilter, ReviewVerdict, is_informative_gate_outcome};
 use boss_protocol::{
-    FrontendEvent, FrontendRequest, ProposalKind, ReviewBatch, ReviewBatchMember, ReviewReportProposalPayload,
-    ReviewVerdictProposalPayload, WorkerProposal,
+    FrontendEvent, FrontendRequest, ProposalKind, ReviewBatch, ReviewBatchMember, ReviewDrivers,
+    ReviewReportProposalPayload, ReviewVerdictProposalPayload, WorkerProposal,
 };
 use clap::Subcommand;
 
@@ -140,6 +140,28 @@ pub(crate) enum ReviewAction {
         /// Override the Boss state-root directory.
         #[arg(long)]
         state_root: Option<PathBuf>,
+    },
+    /// Read or change the two-driver pre-merge code-review pair.
+    ///
+    /// Changes take effect for newly dispatched two-reviewer pre-merge batches;
+    /// batches already collecting keep their persisted members. Light
+    /// single-reviewer batches always use Claude and ignore the pair.
+    Drivers {
+        #[command(subcommand)]
+        action: Option<ReviewDriversAction>,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub(crate) enum ReviewDriversAction {
+    /// Show the current pre-merge reviewer pair and eligible review drivers.
+    Get,
+    /// Persist two distinct eligible review drivers (e.g. `claude agy`).
+    Set {
+        /// First reviewer driver slug (e.g. `claude`, `codex`, `agy`).
+        first: String,
+        /// Second reviewer driver slug (must differ from `first`).
+        second: String,
     },
 }
 
@@ -1123,6 +1145,70 @@ pub(crate) async fn review_start(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ReviewDriversView {
+    current: ReviewDrivers,
+    eligible: Vec<String>,
+}
+
+fn validate_review_drivers_pair(first: &str, second: &str) -> Result<ReviewDrivers> {
+    let first = first.trim();
+    let second = second.trim();
+    if first.is_empty() || second.is_empty() {
+        bail!("review drivers requires two non-empty driver slugs (e.g. `claude codex`)");
+    }
+    if first == second {
+        bail!("review drivers must be two distinct drivers, got `{first}` twice");
+    }
+    Ok(ReviewDrivers::new(first, second))
+}
+
+async fn request_review_drivers(socket_path: &Option<String>, request: FrontendRequest) -> Result<ReviewDriversView> {
+    let mut client = connect(socket_path).await?;
+    match client
+        .send_request(&request)
+        .await
+        .context("sending review drivers request")?
+    {
+        FrontendEvent::ReviewDriversResult { current, eligible } => Ok(ReviewDriversView { current, eligible }),
+        FrontendEvent::Error { message, .. } | FrontendEvent::WorkError { message } => {
+            bail!("review drivers request failed: {message}")
+        }
+        other => bail!("engine returned unexpected response: {other:?}"),
+    }
+}
+
+fn render_review_drivers(view: &ReviewDriversView, json: bool) -> Result<String> {
+    if json {
+        return Ok(serde_json::to_string(&serde_json::json!({
+            "drivers": view.current.drivers,
+            "eligible": view.eligible,
+        }))?);
+    }
+    Ok(format!(
+        "Pre-merge review drivers: {}, {}\nEligible review drivers: {}",
+        view.current.drivers[0],
+        view.current.drivers[1],
+        view.eligible.join(", "),
+    ))
+}
+
+pub(crate) async fn review_drivers(
+    socket_path: &Option<String>,
+    json: bool,
+    action: Option<ReviewDriversAction>,
+) -> Result<()> {
+    let request = match action.unwrap_or(ReviewDriversAction::Get) {
+        ReviewDriversAction::Get => FrontendRequest::GetReviewDrivers,
+        ReviewDriversAction::Set { first, second } => FrontendRequest::SetReviewDrivers {
+            drivers: validate_review_drivers_pair(&first, &second)?,
+        },
+    };
+    let view = request_review_drivers(socket_path, request).await?;
+    println!("{}", render_review_drivers(&view, json)?);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use boss_engine::work::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN;
@@ -1403,5 +1489,171 @@ mod tests {
         assert_eq!(json["outcomes"][0]["finding_id"], "C1");
         assert_eq!(json["outcomes"][0]["outcome"], "not_fixed");
         assert_eq!(json["outcomes"][0]["reason"], "Needs a decision");
+    }
+
+    #[test]
+    fn review_drivers_cli_parses_default_get_and_set() {
+        use clap::Parser;
+
+        let default_cli = crate::Cli::try_parse_from(["bossctl", "review", "drivers"]).unwrap();
+        assert!(matches!(
+            default_cli.command,
+            crate::Command::Review {
+                action: ReviewAction::Drivers { action: None }
+            }
+        ));
+
+        let get_cli = crate::Cli::try_parse_from(["bossctl", "review", "drivers", "get"]).unwrap();
+        assert!(matches!(
+            get_cli.command,
+            crate::Command::Review {
+                action: ReviewAction::Drivers {
+                    action: Some(ReviewDriversAction::Get)
+                }
+            }
+        ));
+
+        let set_cli = crate::Cli::try_parse_from(["bossctl", "review", "drivers", "set", "claude", "agy"]).unwrap();
+        assert!(matches!(
+            set_cli.command,
+            crate::Command::Review {
+                action: ReviewAction::Drivers {
+                    action: Some(ReviewDriversAction::Set { ref first, ref second })
+                }
+            } if first == "claude" && second == "agy"
+        ));
+    }
+
+    #[test]
+    fn review_drivers_renders_text_and_json() {
+        let view = ReviewDriversView {
+            current: ReviewDrivers::new("claude", "agy"),
+            eligible: vec!["agy".into(), "claude".into(), "codex".into()],
+        };
+        let text = render_review_drivers(&view, false).unwrap();
+        assert_eq!(
+            text,
+            "Pre-merge review drivers: claude, agy\nEligible review drivers: agy, claude, codex"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&render_review_drivers(&view, true).unwrap()).unwrap();
+        assert_eq!(parsed["drivers"], serde_json::json!(["claude", "agy"]));
+        assert_eq!(parsed["eligible"], serde_json::json!(["agy", "claude", "codex"]));
+    }
+
+    #[tokio::test]
+    async fn review_drivers_round_trips_over_socket_and_rejects_invalid_pairs() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        // Duplicate or empty slugs fail client-side before touching any socket.
+        let dir = tempfile::tempdir().unwrap();
+        let missing = Some(dir.path().join("never-connected.sock").to_string_lossy().into_owned());
+        let dup_err = review_drivers(
+            &missing,
+            false,
+            Some(ReviewDriversAction::Set {
+                first: "claude".into(),
+                second: "claude".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(dup_err.to_string().contains("distinct"), "{dup_err}");
+
+        let empty_err = review_drivers(
+            &missing,
+            false,
+            Some(ReviewDriversAction::Set {
+                first: " ".into(),
+                second: "agy".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(empty_err.to_string().contains("non-empty"), "{empty_err}");
+
+        // Get, Set, and WorkError round-trip over a fixture Unix socket.
+        let socket = dir.path().join("review-drivers.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let responses = [
+                (
+                    "get",
+                    FrontendEvent::ReviewDriversResult {
+                        current: ReviewDrivers::default(),
+                        eligible: vec!["agy".into(), "claude".into(), "codex".into()],
+                    },
+                ),
+                (
+                    "set-ok",
+                    FrontendEvent::ReviewDriversResult {
+                        current: ReviewDrivers::new("codex", "agy"),
+                        eligible: vec!["agy".into(), "claude".into(), "codex".into()],
+                    },
+                ),
+                (
+                    "set-err",
+                    FrontendEvent::WorkError {
+                        message: "review_drivers: \"grok\" is not an eligible review driver".into(),
+                    },
+                ),
+            ];
+            for (expected_kind, response) in responses {
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let (reader, mut writer) = stream.into_split();
+                    let Some(line) = BufReader::new(reader).lines().next_line().await.unwrap() else {
+                        continue;
+                    };
+                    let request: boss_protocol::FrontendRequestEnvelope = serde_json::from_str(&line).unwrap();
+                    match (expected_kind, request.payload) {
+                        ("get", FrontendRequest::GetReviewDrivers) => {}
+                        ("set-ok", FrontendRequest::SetReviewDrivers { drivers }) => {
+                            assert_eq!(drivers, ReviewDrivers::new("codex", "agy"));
+                        }
+                        ("set-err", FrontendRequest::SetReviewDrivers { drivers }) => {
+                            assert_eq!(drivers, ReviewDrivers::new("claude", "grok"));
+                        }
+                        (kind, other) => panic!("unexpected payload for {kind}: {other:?}"),
+                    }
+                    let event = boss_protocol::FrontendEventEnvelope::response(request.request_id, response);
+                    let mut bytes = serde_json::to_vec(&event).unwrap();
+                    bytes.push(b'\n');
+                    writer.write_all(&bytes).await.unwrap();
+                    break;
+                }
+            }
+        });
+
+        let sock = Some(socket.to_string_lossy().into_owned());
+        let got = request_review_drivers(&sock, FrontendRequest::GetReviewDrivers)
+            .await
+            .unwrap();
+        assert_eq!(got.current, ReviewDrivers::default());
+        assert_eq!(got.eligible, vec!["agy", "claude", "codex"]);
+
+        review_drivers(
+            &sock,
+            true,
+            Some(ReviewDriversAction::Set {
+                first: "codex".into(),
+                second: "agy".into(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let err = review_drivers(
+            &sock,
+            false,
+            Some(ReviewDriversAction::Set {
+                first: "claude".into(),
+                second: "grok".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not an eligible review driver"), "{err}");
+
+        server.await.unwrap();
     }
 }

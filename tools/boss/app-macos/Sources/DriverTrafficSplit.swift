@@ -168,3 +168,90 @@ struct DriverEffectiveRouting: Equatable, Sendable {
         )
     }
 }
+
+/// Mirror of the engine's `ReviewDrivers`: the two distinct review-capable
+/// drivers that run newly dispatched pre-merge two-reviewer code review
+/// batches. Light single-reviewer batches always use Claude and ignore this
+/// setting.
+struct ReviewDrivers: Equatable, Sendable {
+    enum Slot: Int, CaseIterable, Sendable {
+        case first = 0
+        case second = 1
+    }
+
+    var first: String
+    var second: String
+
+    /// The engine's default pre-merge reviewer pair (`claude` + `codex`).
+    static let engineDefault = ReviewDrivers(first: "claude", second: "codex")
+
+    var drivers: [String] { [first, second] }
+
+    var isValid: Bool {
+        !first.isEmpty && !second.isEmpty && first != second
+    }
+
+    func driver(for slot: Slot) -> String {
+        switch slot {
+        case .first: return first
+        case .second: return second
+        }
+    }
+
+    func otherDriver(for slot: Slot) -> String {
+        switch slot {
+        case .first: return second
+        case .second: return first
+        }
+    }
+
+    /// Eligible drivers that may occupy `slot` without duplicating the other
+    /// slot, preserving the engine's eligible ordering.
+    func availableOptions(for slot: Slot, eligible: [String]) -> [String] {
+        let other = otherDriver(for: slot)
+        return eligible.filter { $0 != other }
+    }
+
+    /// Options rendered inside the SwiftUI `Picker` for `slot`. Includes the
+    /// slot's current value if `eligible` has not loaded yet so the picker
+    /// always has a valid tag while disabled.
+    func pickerOptions(for slot: Slot, eligible: [String]) -> [String] {
+        let options = availableOptions(for: slot, eligible: eligible)
+        let current = driver(for: slot)
+        if options.contains(current) {
+            return options
+        }
+        return [current] + options
+    }
+
+    /// Whether the UI can edit the pair given the engine's `eligible` roster.
+    static func canEdit(eligible: [String]) -> Bool {
+        Set(eligible).count >= 2
+    }
+
+    /// Return an updated pair with `slot` set to `driver`, or `nil` when
+    /// `driver` is ineligible or duplicates the other slot.
+    func setting(_ slot: Slot, to driver: String, eligible: [String]) -> ReviewDrivers? {
+        guard eligible.contains(driver), driver != otherDriver(for: slot) else {
+            return nil
+        }
+        switch slot {
+        case .first: return ReviewDrivers(first: driver, second: second)
+        case .second: return ReviewDrivers(first: first, second: driver)
+        }
+    }
+
+    static func displayName(for slug: String) -> String {
+        DriverSlug(rawValue: slug)?.displayName ?? slug
+    }
+
+    /// Decode the engine's `ReviewDrivers` wire object (`{"drivers": [a, b]}`).
+    /// Returns `nil` when malformed or containing identical/empty entries.
+    static func decode(_ raw: [String: Any]) -> ReviewDrivers? {
+        guard let list = raw["drivers"] as? [String], list.count == 2 else {
+            return nil
+        }
+        let decoded = ReviewDrivers(first: list[0], second: list[1])
+        return decoded.isValid ? decoded : nil
+    }
+}

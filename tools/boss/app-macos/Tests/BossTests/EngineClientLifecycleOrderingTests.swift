@@ -112,6 +112,108 @@ final class EngineClientLifecycleOrderingTests: XCTestCase {
         XCTAssertFalse(decoded[1].1.allUnavailable)
     }
 
+    func testEngineClientSendsAndReceivesReviewDrivers() throws {
+        let path = socketPath()
+        defer { unlink(path) }
+        let server = try TestSocketServer(path: path)
+        let client = EngineClient(socketPath: path)
+        let connected = expectation(description: "connected")
+        let received = expectation(description: "review drivers replies")
+        received.expectedFulfillmentCount = 2
+        let values = OSAllocatedUnfairLock(initialState: [(ReviewDrivers, [String])]())
+        client.onEvent = { event in
+            switch event {
+            case .connected: connected.fulfill()
+            case .reviewDriversResult(let current, let eligible):
+                values.withLock { $0.append((current, eligible)) }
+                received.fulfill()
+            default: break
+            }
+        }
+        client.start()
+        defer { client.stop() }
+        let peer = try XCTUnwrap(server.accept(timeout: 5))
+        defer { peer.close() }
+        wait(for: [connected], timeout: 5)
+
+        client.sendGetReviewDrivers()
+        let getEnvelope = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(peer.readLine(timeout: 5))) as? [String: Any])
+        let getPayload = try XCTUnwrap(getEnvelope["payload"] as? [String: Any])
+        XCTAssertEqual(getPayload["type"] as? String, "get_review_drivers")
+
+        let updated = ReviewDrivers(first: "claude", second: "agy")
+        client.sendSetReviewDrivers(updated)
+        let setEnvelope = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(peer.readLine(timeout: 5))) as? [String: Any])
+        let setPayload = try XCTUnwrap(setEnvelope["payload"] as? [String: Any])
+        XCTAssertEqual(setPayload["type"] as? String, "set_review_drivers")
+        let sentDrivers = (setPayload["drivers"] as? [String: Any])?["drivers"] as? [String]
+        XCTAssertEqual(sentDrivers, ["claude", "agy"])
+
+        let replies: [[String: Any]] = [
+            [
+                "type": "review_drivers_result",
+                "current": ["drivers": ["claude", "agy"]],
+                "eligible": ["agy", "claude", "codex"],
+            ],
+            [
+                "type": "review_drivers_result",
+                "current": ["drivers": ["claude", "claude"]],
+                "eligible": ["agy", "claude", "codex"],
+            ],
+            [
+                "type": "review_drivers_result",
+                "current": ["drivers": ["codex", "agy"]],
+                "eligible": ["agy", "claude", "codex"],
+            ],
+        ]
+        for payload in replies {
+            var data = try JSONSerialization.data(withJSONObject: ["payload": payload])
+            data.append(0x0A)
+            peer.sendBytes(data)
+        }
+        wait(for: [received], timeout: 5)
+        let decoded = values.withLock { $0 }
+        XCTAssertEqual(decoded.count, 2)
+        XCTAssertEqual(decoded[0].0, updated)
+        XCTAssertEqual(decoded[0].1, ["agy", "claude", "codex"])
+        // Malformed duplicate pair is ignored; the next valid payload lands.
+        XCTAssertEqual(decoded[1].0, ReviewDrivers(first: "codex", second: "agy"))
+        XCTAssertEqual(decoded[1].1, ["agy", "claude", "codex"])
+    }
+
+    func testSetReviewDriversIsRetainedWhileDisconnected() {
+        let client = EngineClient(socketPath: "/nonexistent/boss-review-drivers-retain.sock")
+        XCTAssertNotNil(client.sendSetReviewDrivers(ReviewDrivers(first: "claude", second: "agy")))
+        XCTAssertEqual(client.unsentActionCountForTesting, 1)
+        XCTAssertEqual(client.unsentPayloadsForTesting.first?["type"] as? String, "set_review_drivers")
+        let retainedDrivers = (client.unsentPayloadsForTesting.first?["drivers"] as? [String: Any])?["drivers"] as? [String]
+        XCTAssertEqual(retainedDrivers, ["claude", "agy"])
+        XCTAssertTrue(EngineClient.isRetainable([
+            "type": "set_review_drivers",
+            "drivers": ["drivers": ["claude", "agy"]],
+        ]))
+    }
+
+    func testSetReviewDriversUnansweredWriteIsReportedUncertainAndNotReplayed() throws {
+        let path = socketPath()
+        defer { unlink(path) }
+        let server = try TestSocketServer(path: path)
+        let client = EngineClient(socketPath: path)
+        client.start()
+        defer { client.stop() }
+        let first = try XCTUnwrap(server.accept(timeout: 5))
+        XCTAssertTrue(waitUntil(5) { client.isReachable })
+        let id = try XCTUnwrap(client.sendSetReviewDrivers(ReviewDrivers(first: "claude", second: "agy")))
+        XCTAssertNotNil(first.readLine(timeout: 5))
+        XCTAssertEqual(client.awaitingReplyCountForTesting, 1)
+        first.close()
+        XCTAssertTrue(waitUntil(5) { client.uncertainActionsForTesting[id] == "set_review_drivers" })
+        XCTAssertFalse(client.hasUnsentActions, "a written set_review_drivers is never auto-retained for replay")
+        let second = try XCTUnwrap(server.accept(timeout: 10))
+        defer { second.close() }
+        XCTAssertNil(second.readLine(timeout: 0.3), "an uncertain set_review_drivers is not replayed")
+    }
+
     func testAcceptedQueuedWritesReserveCapacityAcrossDisconnect() throws {
         let path = socketPath()
         defer { unlink(path) }

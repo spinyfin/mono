@@ -262,6 +262,10 @@ enum EngineEvent {
     /// holds, using the same allocation math.
     case driverTrafficSplitResult(split: DriverTrafficSplit, routing: DriverEffectiveRouting)
     case codexSolPercentage(percentage: Int)
+    /// Response to `get_review_drivers` / `set_review_drivers` and live
+    /// broadcasts on `review.drivers`. `current` is the persisted pair;
+    /// `eligible` is the engine's sorted list of review-capable driver slugs.
+    case reviewDriversResult(current: ReviewDrivers, eligible: [String])
     /// Response to `get_driver_quota_usage` — one entry per implemented
     /// driver, each either the provider's own reported figure or an explicit
     /// typed failure. Never a blank that could read as headroom.

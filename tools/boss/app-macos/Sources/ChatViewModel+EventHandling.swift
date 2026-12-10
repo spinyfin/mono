@@ -328,6 +328,7 @@ extension ChatViewModel {
             failBoardRead(requestID: requestId)
             if settleOffsiteBackupError(message, requestID: requestId) { return }
             if settleStringSettingWorkError(message: message, requestId: requestId) { return }
+            settleReviewDriversWorkError(requestId: requestId)
             // An error carrying the answer's own request id is not ambiguous:
             // settle it onto that card without blaming any other request.
             if settleOperatorAnswerWorkError(message: message, requestId: requestId) { return }
@@ -561,6 +562,11 @@ extension ChatViewModel {
             driverEffectiveRouting = routing
         case .codexSolPercentage(let percentage):
             codexSolPercentage = percentage
+        case .reviewDriversResult(let current, let eligible):
+            reviewDrivers = current
+            confirmedReviewDrivers = current
+            eligibleReviewDrivers = eligible
+            pendingReviewDriversRequestId = nil
         case .driverQuotaUsageResult(let snapshot):
             driverQuota = snapshot
             // The engine lists the drivers still being probed. The in-flight

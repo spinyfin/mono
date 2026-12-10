@@ -26,6 +26,7 @@ struct SettingsView: View {
                 // current truth, not a snapshot from minutes ago.
                 chatModel.refreshEngineHealth()
                 chatModel.refreshDriverTrafficSplit()
+                chatModel.refreshReviewDrivers()
                 // Cheap: the engine serves its cache unless the TTL has expired,
                 // so this is not a round of provider calls per Settings open. It is
                 // fire-and-forget either way — the window never waits on it.
@@ -168,7 +169,7 @@ private struct EngineConfigPane: View {
                 Text("Driver Traffic")
             } footer: {
                 HStack(alignment: .top) {
-                    Text("Sets the percentage of new work sent to each driver. Quota exhaustion changes effective routing beside the steppers without editing these shares. PR reviews and automation always use their own pinned driver, not this split.")
+                    Text("Sets the percentage of new work sent to each driver. Quota exhaustion changes effective routing beside the steppers without editing these shares. PR reviews use the Code Review Drivers below and automation uses its own pinned driver, not this split.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -176,6 +177,8 @@ private struct EngineConfigPane: View {
                     HelpLink(destination: settingsHelpURL)
                 }
             }
+
+            CodeReviewDriversSection()
 
             DriverQuotaSection()
 
@@ -398,6 +401,79 @@ extension DriverSlug {
         case .agy: return .green
         case .agy3p: return .teal
         case .kiro: return .brown
+        }
+    }
+}
+
+/// Section in the Engine Settings pane for selecting the two pre-merge
+/// code-review drivers.
+///
+/// Each picker is restricted to `eligibleReviewDrivers` minus the driver
+/// occupying the other slot, so duplicate and unavailable choices cannot be
+/// selected. Changing the pair affects newly dispatched pre-merge batches;
+/// batches already collecting keep their persisted members.
+struct CodeReviewDriversSection: View {
+    @EnvironmentObject private var chatModel: ChatViewModel
+
+    private var canEdit: Bool {
+        ReviewDrivers.canEdit(eligible: chatModel.eligibleReviewDrivers)
+    }
+
+    var body: some View {
+        Section {
+            HStack(spacing: 8) {
+                Text("Current pair")
+                Spacer()
+                driverChip(chatModel.reviewDrivers.first)
+                Text("+")
+                    .foregroundStyle(.secondary)
+                driverChip(chatModel.reviewDrivers.second)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Current review drivers pair")
+            .accessibilityValue(
+                "\(ReviewDrivers.displayName(for: chatModel.reviewDrivers.first)) and \(ReviewDrivers.displayName(for: chatModel.reviewDrivers.second))"
+            )
+
+            slotPicker(title: "Reviewer 1", slot: .first)
+            slotPicker(title: "Reviewer 2", slot: .second)
+        } header: {
+            Text("Code Review Drivers")
+        } footer: {
+            Text("Two distinct drivers for pre-merge code reviews, independent of the traffic split. Changing this affects reviews dispatched afterwards; running reviews keep their assigned drivers. Light single-reviewer batches always use Claude.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func slotPicker(title: String, slot: ReviewDrivers.Slot) -> some View {
+        let options = chatModel.reviewDrivers.pickerOptions(
+            for: slot,
+            eligible: chatModel.eligibleReviewDrivers
+        )
+        return Picker(
+            title,
+            selection: Binding(
+                get: { chatModel.reviewDrivers.driver(for: slot) },
+                set: { chatModel.setReviewDriver(slot, to: $0) }
+            )
+        ) {
+            ForEach(options, id: \.self) { slug in
+                Text(ReviewDrivers.displayName(for: slug)).tag(slug)
+            }
+        }
+        .disabled(!canEdit)
+        .accessibilityLabel(title)
+    }
+
+    private func driverChip(_ slug: String) -> some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(DriverSlug(rawValue: slug)?.tint ?? .secondary)
+                .frame(width: 8, height: 8)
+            Text(ReviewDrivers.displayName(for: slug))
+                .font(.body.weight(.medium))
         }
     }
 }
