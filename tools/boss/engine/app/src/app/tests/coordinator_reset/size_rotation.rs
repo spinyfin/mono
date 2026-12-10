@@ -106,7 +106,7 @@ async fn rotation_fixture(enrolled_arms: Option<&str>, initial_context: Option<i
         )
         .unwrap();
     state.work_db.record_coordinator_tmux_session_created(TOKEN).unwrap();
-    *state.tmux_preflight.write().unwrap() = boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready {
+    *state.tmux.preflight.write().unwrap() = boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready {
         program: "/nonexistent/tmux".into(),
         version: boss_tmux::MINIMUM_VERSION,
     };
