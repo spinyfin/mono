@@ -82,7 +82,7 @@ case "${1:-}" in
       buildkite-agent artifact download "nativelink-artifacts/${version}/${target}.tar.gz*" "$repo" --step "$step"
     done
     source "${repo}/.buildkite/steps/boss-signing-env.sh"
-    credentials="$(mktemp -d)"
+    credentials="$(mktemp -d "${TMPDIR:-/tmp}/nativelink-credentials.XXXXXXXX")"
     trap 'rm -rf -- "$credentials"' EXIT
     umask 077
     deploy_key="$(_read_secret NATIVELINK_DEPLOY_SSH_KEY)"
