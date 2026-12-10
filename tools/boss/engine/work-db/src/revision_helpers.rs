@@ -304,7 +304,15 @@ pub(crate) fn assert_parent_revisable_and_insert_as_actor_with_provenance(
     // before the dispatcher can run it. This prevents two workers from
     // committing to the same PR branch simultaneously and ensures a later
     // revision never jumps ahead of an existing one.
-    let has_chain_tail_gate = chain_tail_id.is_some() || is_progression_rebase;
+    let has_root_writer_gate = new_revision.created_via.starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX)
+        && super::revision_sequencing::has_writer(conn, &root_id)?;
+    if has_root_writer_gate {
+        // FIFO orders revisions, but a root writer also owns the same branch.
+        // Preserve its exclusion gate without reordering any queued revision.
+        deps::insert_edge(conn, &new_revision.id, &root_id, RELATION_BLOCKS, &now)?;
+        maybe_engine_block_dependent(pending, conn, &new_revision.id, &now)?;
+    }
+    let has_chain_tail_gate = chain_tail_id.is_some() || is_progression_rebase || has_root_writer_gate;
     if is_progression_rebase {
         super::revision_sequencing::prioritize_progression_rebase(pending, conn, &new_revision.id, &root_id, &now)?;
     }
