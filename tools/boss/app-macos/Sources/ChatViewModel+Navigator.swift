@@ -92,10 +92,7 @@ extension ChatViewModel {
                       projection.rootTaskId == task.id, let root = projection.root else { return nil }
                 return NavigatorRow(task: task, projection: root, matchingAskID: nil)
             }
-            .sorted {
-                if $0.projection.sortKey == $1.projection.sortKey { return $0.id < $1.id }
-                return $0.projection.sortKey.utf8.lexicographicallyPrecedes($1.projection.sortKey.utf8)
-            }
+        let grouped = Dictionary(grouping: roots, by: \.projection.displaySection)
         let query = activeWorkSearchQuery
         let matchingAsks = tasks.filter { task in
             guard let query else { return false }
@@ -104,7 +101,7 @@ extension ChatViewModel {
         }.sorted { $0.id < $1.id }
         let asksByRoot = Dictionary(grouping: matchingAsks, by: { $0.navigator?.rootTaskId ?? $0.id })
         return NavigatorSection.allCases.map { section in
-            let all = roots.filter { $0.projection.displaySection == section }
+            let all = sortNavigatorSectionRows(grouped[section] ?? [], for: section)
             let shown = all.compactMap { row -> NavigatorRow? in
                 guard let query else { return row }
                 if row.task.name.localizedCaseInsensitiveContains(query)
