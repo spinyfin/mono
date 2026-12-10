@@ -288,22 +288,6 @@ fn deciding_member(batch: &YieldBatch) -> Option<&YieldMember> {
         .rfind(|member| member.status == ReviewBatchMemberStatus::Reported && batch.submits_verdict(member.role))
 }
 
-/// The serde name of a category, the label reports group by. Pinned to the
-/// serialized form by a test.
-fn category_label(category: &ReviewFindingCategory) -> &'static str {
-    match category {
-        ReviewFindingCategory::Correctness => "correctness",
-        ReviewFindingCategory::Regression => "regression",
-        ReviewFindingCategory::Architecture => "architecture",
-        ReviewFindingCategory::Readability => "readability",
-        ReviewFindingCategory::Tests => "tests",
-        ReviewFindingCategory::EdgeCase => "edgecase",
-        ReviewFindingCategory::Duplication => "duplication",
-        ReviewFindingCategory::DeferredScope => "deferred_scope",
-        ReviewFindingCategory::AgentIsms => "agent_isms",
-    }
-}
-
 /// Findings counted from a batch's deciding review.
 #[derive(Clone, Copy, Default)]
 struct FindingCounts {
@@ -598,7 +582,7 @@ impl ArmAcc {
                 ReviewFindingSeverity::Medium => role.row.by_severity.medium += 1,
                 ReviewFindingSeverity::Low => role.row.by_severity.low += 1,
             }
-            *role.categories.entry(category_label(&finding.category)).or_default() += 1;
+            *role.categories.entry(finding.category.as_str()).or_default() += 1;
         }
     }
 
@@ -1541,22 +1525,5 @@ mod tests {
                 .is_none()
         );
         assert!(findings_from_report_payload(r#"{"report":{}}"#).is_none());
-    }
-
-    #[test]
-    fn category_labels_are_the_serialized_names() {
-        for category in [
-            ReviewFindingCategory::Correctness,
-            ReviewFindingCategory::Regression,
-            ReviewFindingCategory::Architecture,
-            ReviewFindingCategory::Readability,
-            ReviewFindingCategory::Tests,
-            ReviewFindingCategory::EdgeCase,
-            ReviewFindingCategory::Duplication,
-            ReviewFindingCategory::DeferredScope,
-            ReviewFindingCategory::AgentIsms,
-        ] {
-            assert_eq!(serde_json::to_value(&category).unwrap(), category_label(&category));
-        }
     }
 }

@@ -1,7 +1,4 @@
-//! Text rendering for `boss cost review-yield`.
-//!
-//! Kept as its own module so `cost_cmds` stays under the file-size limit
-//! after the experiment-outcomes report and this command share that file.
+//! Arguments and text rendering for `boss cost review-yield`.
 
 use clap::Args;
 
@@ -19,8 +16,9 @@ pub(crate) struct CostReviewYieldArgs {
     pub(crate) until: Option<String>,
 
     /// Split the report by the arm this experiment recorded on each review's
-    /// executions (`treatment`, `control`, `stopped`, `mixed`, `not_enrolled`,
-    /// `not_recorded`), e.g. `post_merge_review_slim`.
+    /// executions (`treatment`, `control`, `stopped`, `mixed`,
+    /// `not_applicable`, `not_enrolled`, `not_recorded`, `unreadable`), e.g.
+    /// `post_merge_review_slim`.
     #[arg(long, value_name = "KEY")]
     pub(crate) experiment: Option<String>,
 
@@ -43,6 +41,9 @@ pub(crate) fn print_review_yield_report(report: &boss_protocol::ReviewYieldRepor
     );
     if let Some(key) = &report.experiment {
         println!("Split by experiment `{key}`: each review batch is placed by the arm recorded on its executions.");
+        println!(
+            "Reviewer rows follow each execution’s arm; batch outcomes use consensus of recorded sets (mixed on disagreement)."
+        );
     }
     println!(
         "Outcomes are read as of {}.",
@@ -64,11 +65,6 @@ pub(crate) fn print_review_yield_report(report: &boss_protocol::ReviewYieldRepor
 }
 
 fn print_review_yield_arm(arm: &boss_protocol::ReviewYieldArmReport) {
-    if arm.arm.is_some() {
-        println!(
-            "Reviewer rows follow each execution’s arm; batch outcomes use consensus of recorded sets (mixed on disagreement)."
-        );
-    }
     println!();
     match arm.arm {
         Some(arm_name) => println!("=== Arm {arm_name}: {} review batch(es) ===", arm.batches),
