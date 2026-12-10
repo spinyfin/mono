@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use boss_ci_log_reader::failure_detail::parse_job;
+use boss_ci_log_reader::incomplete_build;
 use boss_ci_log_reader::transient::{JobEvidence, LOG_TAIL_LINES, Verdict, classify_job, clean_buildkite_log};
 use boss_ci_log_reader::{BuildkiteBuild, BuildkiteJob, CiLogReader, parse_buildkite_build_id, tail_lines};
 use boss_github::{CiProvider, RequiredCheckFailure, pr_url};
@@ -124,6 +125,7 @@ struct DiscoveredPrCi {
     pr_url: String,
     head_sha: Option<String>,
     failures: Vec<RequiredCheckFailure>,
+    currently_failing: bool,
 }
 
 async fn discover_pr_failures(server_state: &ServerState, work_db: &WorkDb, pr_url: &str) -> Result<DiscoveredPrCi> {
@@ -132,6 +134,9 @@ async fn discover_pr_failures(server_state: &ServerState, work_db: &WorkDb, pr_u
         .map_err(|_| anyhow!("timed out probing PR `{pr_url}`"))?
         .with_context(|| format!("failed to probe PR `{pr_url}`"))?;
     let head_sha = probe.head_ref_oid.clone().filter(|s| !s.trim().is_empty());
+    let currently_failing = matches!(&probe.state,
+        boss_engine_merge_poller::PrLifecycleState::Open(open)
+            if matches!(open.ci, boss_engine_merge_poller::OpenPrCiStatus::Failing { .. }));
     let mut failures = match &probe.state {
         boss_engine_merge_poller::PrLifecycleState::Open(open) => match &open.ci {
             boss_engine_merge_poller::OpenPrCiStatus::Failing { failures } => failures.clone(),
@@ -146,6 +151,7 @@ async fn discover_pr_failures(server_state: &ServerState, work_db: &WorkDb, pr_u
         pr_url: pr_url.to_owned(),
         head_sha,
         failures,
+        currently_failing,
     })
 }
 
@@ -308,6 +314,7 @@ struct ResolvedCiJob {
     build_id: Option<String>,
     job_record: Option<BuildkiteJob>,
     available_jobs: Vec<String>,
+    incomplete_build: Option<BuildkiteBuild>,
 }
 
 async fn resolve_target_job(
@@ -414,6 +421,23 @@ async fn resolve_target_job(
         .map(|b| b.number.to_string())
         .or_else(|| parse_buildkite_build_id(&failure.target_url));
 
+    if let Some(build) = preloaded_build.as_ref()
+        && incomplete_build::evidence(build).is_some()
+    {
+        let key = incomplete_build::key(build);
+        return Ok(ResolvedCiJob {
+            job_name: failure.name.clone(),
+            failure,
+            reader,
+            job_id: key.clone(),
+            job_key: key,
+            build_id,
+            job_record: None,
+            available_jobs,
+            incomplete_build: Some(build.clone()),
+        });
+    }
+
     let (job_id, job_record) = if let Some(bk_job) = matched_bk_job {
         let tip = preloaded_build
             .as_ref()
@@ -479,7 +503,78 @@ async fn resolve_target_job(
         build_id,
         job_record,
         available_jobs,
+        incomplete_build: None,
     })
+}
+
+impl ResolvedCiJob {
+    async fn read_log(&self) -> Result<String> {
+        if let Some(evidence) = self.incomplete_build.as_ref().and_then(incomplete_build::evidence) {
+            return Ok(evidence);
+        }
+        read_job_log_raw(self.reader.as_ref(), &self.job_id).await
+    }
+
+    async fn retry(&self) -> Result<String> {
+        if let Some(build) = &self.incomplete_build {
+            return incomplete_build::retry(self.reader.as_ref(), build).await;
+        }
+        self.reader.retry_job(&self.job_id).await
+    }
+}
+
+async fn resolve_retry_target(server: &ServerState, ci: &DiscoveredPrCi, job: &str) -> Result<ResolvedCiJob> {
+    if !ci.currently_failing {
+        bail!("PR is not currently failing CI; stored failure history does not authorize a retry");
+    }
+    let selector = (!job.trim().is_empty()).then_some(job);
+    if selector.is_none() && ci.failures.len() != 1 {
+        bail!("specify --job to select a unique failing check");
+    }
+    let resolved = resolve_target_job(server, ci, selector).await?;
+    if selector.is_none() && resolved.incomplete_build.is_none() {
+        bail!("--job is required when a build has a failed command");
+    }
+    Ok(resolved)
+}
+
+fn record_incomplete_build(work_db: &WorkDb, ci: &DiscoveredPrCi, resolved: &ResolvedCiJob) -> Result<()> {
+    let Some(build) = resolved.incomplete_build.as_ref() else {
+        return Ok(());
+    };
+    let Some(evidence) = incomplete_build::evidence(build) else {
+        return Ok(());
+    };
+    let (Some(head), Some(number)) = (ci.head_sha.as_deref(), pr_url::pr_number_from_url(&ci.pr_url)) else {
+        return Ok(());
+    };
+    for item in work_db.find_work_items_by_pr(number as i64)? {
+        if item
+            .owner
+            .pr_url
+            .as_deref()
+            .is_some_and(|url| pr_url::same_pr(url, &ci.pr_url))
+        {
+            work_db.record_ci_failure_classification(
+                boss_work_db::CiFailureClassificationInsertInput::builder()
+                    .product_id(&item.owner.product_id)
+                    .work_item_id(&item.owner.id)
+                    .pr_url(&ci.pr_url)
+                    .head_sha(head)
+                    .check_name(&resolved.job_name)
+                    .build_id(build.number.to_string())
+                    .job_id(&resolved.job_id)
+                    .verdict("infra")
+                    .decision("awaiting_infra_retry")
+                    .matched_signature(incomplete_build::SIGNATURE)
+                    .signal_label("Build failed without a failed command")
+                    .log_excerpt(&evidence)
+                    .provider_url(&build.web_url)
+                    .build(),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 async fn read_job_log_raw(reader: &dyn CiLogReader, job_id: &str) -> Result<String> {
@@ -505,7 +600,17 @@ fn classify_resolved_job(
     job_id: &str,
     job_record: Option<&BuildkiteJob>,
     cleaned_tail: Option<&str>,
+    build: Option<&BuildkiteBuild>,
 ) -> CiJobFailureClassification {
+    if let Some(evidence) = build.and_then(incomplete_build::evidence) {
+        return CiJobFailureClassification::builder()
+            .verdict("infra")
+            .source("live")
+            .matched_signature(incomplete_build::SIGNATURE)
+            .signal_label("Build failed without a failed command")
+            .evidence(evidence)
+            .build();
+    }
     if let Some(stored) = find_stored_classification(work_db, pr_url, head_sha, job_id)
         && stored.verdict == "infra"
     {
@@ -586,7 +691,11 @@ pub(super) async fn handle_read_ci_job_log(ctx: Dispatch, req: FrontendRequest) 
             return;
         }
     };
-    let raw_log = match read_job_log_raw(resolved.reader.as_ref(), &resolved.job_id).await {
+    if let Err(err) = record_incomplete_build(&work_db, &ci, &resolved) {
+        send_work_error(&sink, &request_id, &err);
+        return;
+    }
+    let raw_log = match resolved.read_log().await {
         Ok(log) => log,
         Err(err) => {
             send_work_error(&sink, &request_id, &err);
@@ -605,7 +714,8 @@ pub(super) async fn handle_read_ci_job_log(ctx: Dispatch, req: FrontendRequest) 
             .and_then(|j| j.agent_name.clone())
             .filter(|s| !s.is_empty());
     }
-    if (parsed.agent.is_none() || parsed.os.is_none())
+    if resolved.incomplete_build.is_none()
+        && (parsed.agent.is_none() || parsed.os.is_none())
         && let Ok(Ok((agent, os))) =
             tokio::time::timeout(PROVIDER_CALL_TIMEOUT, resolved.reader.read_host(&resolved.job_id)).await
     {
@@ -621,6 +731,7 @@ pub(super) async fn handle_read_ci_job_log(ctx: Dispatch, req: FrontendRequest) 
         &resolved.job_id,
         resolved.job_record.as_ref(),
         (!cleaned_tail.is_empty()).then_some(cleaned_tail.as_str()),
+        resolved.incomplete_build.as_ref(),
     );
 
     let targets = parsed
@@ -666,10 +777,6 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: FrontendRequest) {
         unreachable!()
     };
 
-    if job.trim().is_empty() {
-        send_work_error(&sink, &request_id, anyhow!("--job is required"));
-        return;
-    }
     if reason.trim().is_empty() {
         send_work_error(&sink, &request_id, anyhow!("--reason is required"));
         return;
@@ -689,7 +796,7 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: FrontendRequest) {
             return;
         }
     };
-    let resolved = match resolve_target_job(&server_state, &ci, Some(&job)).await {
+    let resolved = match resolve_retry_target(&server_state, &ci, &job).await {
         Ok(r) => r,
         Err(err) => {
             send_work_error(&sink, &request_id, &err);
@@ -712,7 +819,12 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: FrontendRequest) {
         return;
     }
 
-    let cleaned_tail = read_job_log_raw(resolved.reader.as_ref(), &resolved.job_id)
+    if let Err(err) = record_incomplete_build(&work_db, &ci, &resolved) {
+        send_work_error(&sink, &request_id, &err);
+        return;
+    }
+    let cleaned_tail = resolved
+        .read_log()
         .await
         .ok()
         .map(|raw| tail_lines(&clean_buildkite_log(&raw), LOG_TAIL_LINES));
@@ -723,24 +835,24 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: FrontendRequest) {
         &resolved.job_id,
         resolved.job_record.as_ref(),
         cleaned_tail.as_deref().filter(|s| !s.is_empty()),
+        resolved.incomplete_build.as_ref(),
     );
 
-    let provider_output =
-        match tokio::time::timeout(PROVIDER_CALL_TIMEOUT, resolved.reader.retry_job(&resolved.job_id)).await {
-            Ok(Ok(out)) => out,
-            Ok(Err(err)) => {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
-            Err(_) => {
-                send_work_error(
-                    &sink,
-                    &request_id,
-                    anyhow!("timed out retrying CI job `{}`", resolved.job_id),
-                );
-                return;
-            }
-        };
+    let provider_output = match tokio::time::timeout(PROVIDER_CALL_TIMEOUT, resolved.retry()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) => {
+            send_work_error(&sink, &request_id, &err);
+            return;
+        }
+        Err(_) => {
+            send_work_error(
+                &sink,
+                &request_id,
+                anyhow!("timed out retrying CI job `{}`", resolved.job_id),
+            );
+            return;
+        }
+    };
     let retry_job_id = parse_retry_job_id(&provider_output);
     let evidence = classification
         .evidence
@@ -820,10 +932,6 @@ pub(super) async fn handle_bg_retry_ci_job(
         );
         return;
     }
-    if job.trim().is_empty() {
-        reject(GatekeeperRefusal::InvalidResolution, "--job is required.".to_owned());
-        return;
-    }
     if reason.trim().is_empty() {
         reject(GatekeeperRefusal::InvalidResolution, "--reason is required.".to_owned());
         return;
@@ -843,7 +951,7 @@ pub(super) async fn handle_bg_retry_ci_job(
             return;
         }
     };
-    let resolved = match resolve_target_job(&ctx.server_state, &ci, Some(&job)).await {
+    let resolved = match resolve_retry_target(&ctx.server_state, &ci, &job).await {
         Ok(r) => r,
         Err(err) => {
             reject(GatekeeperRefusal::InvalidResolution, format!("{err:#}"));
@@ -851,11 +959,12 @@ pub(super) async fn handle_bg_retry_ci_job(
         }
     };
 
-    if resolved
-        .job_record
-        .as_ref()
-        .and_then(|job| job.step_key.as_deref())
-        .is_none_or(|key| key.trim().is_empty())
+    if resolved.incomplete_build.is_none()
+        && resolved
+            .job_record
+            .as_ref()
+            .and_then(|job| job.step_key.as_deref())
+            .is_none_or(|key| key.trim().is_empty())
     {
         reject(
             GatekeeperRefusal::InvalidResolution,
@@ -891,7 +1000,11 @@ pub(super) async fn handle_bg_retry_ci_job(
         return;
     }
 
-    let raw_log = read_job_log_raw(resolved.reader.as_ref(), &resolved.job_id).await.ok();
+    if let Err(err) = record_incomplete_build(&ctx.work_db, &ci, &resolved) {
+        send_work_error(&ctx.sink, &ctx.request_id, &err);
+        return;
+    }
+    let raw_log = resolved.read_log().await.ok();
     let cleaned_tail = raw_log
         .as_deref()
         .map(|raw| tail_lines(&clean_buildkite_log(raw), LOG_TAIL_LINES));
@@ -902,6 +1015,7 @@ pub(super) async fn handle_bg_retry_ci_job(
         &resolved.job_id,
         resolved.job_record.as_ref(),
         cleaned_tail.as_deref().filter(|s| !s.is_empty()),
+        resolved.incomplete_build.as_ref(),
     );
 
     if classification.verdict != "infra" {
@@ -947,6 +1061,7 @@ pub(super) async fn handle_bg_retry_ci_job(
         "job_name": resolved.job_name,
         "job_id": resolved.job_id,
         "build_id": resolved.build_id,
+        "build_scope": resolved.incomplete_build.as_ref().map(incomplete_build::scope_key),
         "verdict": classification.verdict,
         "classification_source": classification.source,
         "matched_signature": classification.matched_signature,
@@ -966,34 +1081,34 @@ pub(super) async fn handle_bg_retry_ci_job(
         }
     };
 
-    let provider_output =
-        match tokio::time::timeout(PROVIDER_CALL_TIMEOUT, resolved.reader.retry_job(&resolved.job_id)).await {
-            Ok(Ok(out)) => out,
-            Ok(Err(err)) => {
-                if let Err(audit_err) = ctx.work_db.complete_gatekeeper_ci_retry(
-                    &action_id,
-                    serde_json::json!({"status": "failed", "error": format!("{err:#}")}),
-                ) {
-                    send_work_error(&ctx.sink, &ctx.request_id, &audit_err);
-                    return;
-                }
-                send_work_error(&ctx.sink, &ctx.request_id, &err);
+    let provider_output = match tokio::time::timeout(PROVIDER_CALL_TIMEOUT, resolved.retry()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) => {
+            if let Err(audit_err) = ctx.work_db.complete_gatekeeper_ci_retry(
+                &action_id,
+                serde_json::json!({"status": "failed", "error": format!("{err:#}")}),
+            ) {
+                send_work_error(&ctx.sink, &ctx.request_id, &audit_err);
                 return;
             }
-            Err(_) => {
-                send_work_error(
-                    &ctx.sink,
-                    &ctx.request_id,
-                    anyhow!("timed out retrying CI job `{}`", resolved.job_id),
-                );
-                return;
-            }
-        };
+            send_work_error(&ctx.sink, &ctx.request_id, &err);
+            return;
+        }
+        Err(_) => {
+            send_work_error(
+                &ctx.sink,
+                &ctx.request_id,
+                anyhow!("timed out retrying CI job `{}`", resolved.job_id),
+            );
+            return;
+        }
+    };
 
     let retry_job_id = parse_retry_job_id(&provider_output);
     if let Err(err) = ctx.work_db.complete_gatekeeper_ci_retry(
         &action_id,
-        serde_json::json!({"status": "succeeded", "retry_job_id": retry_job_id}),
+        serde_json::json!({"status": "succeeded", "retry_job_id": retry_job_id,
+            "retry_build_key": incomplete_build::rebuilt_key(&provider_output), "provider_output": provider_output}),
     ) {
         send_work_error(&ctx.sink, &ctx.request_id, &err);
         return;

@@ -33,6 +33,7 @@ use tokio::process::Command;
 
 pub mod bandaid;
 pub mod failure_detail;
+pub mod incomplete_build;
 pub mod transient;
 
 pub use boss_github::CiProvider;
@@ -95,6 +96,11 @@ pub trait CiLogReader: Send + Sync {
     /// retry job URL/id).
     async fn retry_job(&self, _job_id: &str) -> Result<String> {
         Err(anyhow!("per-job retry not supported for this CI provider"))
+    }
+
+    /// Rebuild the exact build represented by this reader.
+    async fn rebuild(&self) -> Result<String> {
+        Err(anyhow!("build rebuild not supported for this CI provider"))
     }
 
     /// Bounded recent failed jobs on this pipeline or repository, excluding
@@ -289,6 +295,17 @@ impl CiLogReader for BuildkiteLogReader {
 
     async fn retry_job(&self, job_id: &str) -> Result<String> {
         retry_buildkite_job(&self.binary, job_id).await
+    }
+
+    async fn rebuild(&self) -> Result<String> {
+        let metadata = self.load_validated_metadata().await?;
+        let endpoint = format!("{}/rebuild", buildkite_build_api_path(&metadata.web_url)?);
+        let output = run_capture(&self.binary, &["api", &endpoint, "--method", "POST"]).await?;
+        let response: serde_json::Value = serde_json::from_str(&output).context("parsing rebuilt Buildkite build")?;
+        response["web_url"]
+            .as_str()
+            .map(str::to_owned)
+            .context("rebuilt build has no web_url")
     }
 
     async fn retrigger(&self, id: &str) -> Result<String> {
@@ -2244,6 +2261,10 @@ if [ "$1" = "api" ] && [ "$2" = "/pipelines/mono/builds/7" ]; then
     printf '%s\n' '{"number":7,"branch":"feature","state":"failed","web_url":"https://buildkite.com/flunge/mono/builds/7","jobs":[{"type":"script","id":"j1","state":"failed","exit_status":3}]}'
     exit 0
 fi
+if [ "$1" = "api" ] && [ "$2" = "/pipelines/mono/builds/7/rebuild" ] && [ "$3" = "--method" ] && [ "$4" = "POST" ]; then
+    echo '{"number":8,"web_url":"https://buildkite.com/flunge/mono/builds/8"}'
+    exit 0
+fi
 if [ "$1" = "job" ] && [ "$2" = "retry" ] && [ "$3" = "--yes" ] && [ "$4" = "--no-input" ] && [ "$5" = "j1" ]; then
     echo "Retried job j1 -> https://buildkite.com/flunge/mono/builds/7#j2"
     exit 0
@@ -2263,6 +2284,13 @@ exit 2
         assert!(out.ends_with("#j2"), "{out}");
         assert!(retry_buildkite_job(binary, "other").await.is_err());
         assert!(retry_buildkite_job(binary, "  ").await.is_err());
+        let reader = reader_for_with_binaries(
+            CiProvider::Buildkite,
+            "https://buildkite.com/flunge/mono/builds/7",
+            binary,
+            "unused-gh",
+        );
+        assert!(reader.rebuild().await.unwrap().contains("builds/8"));
     }
 }
 
