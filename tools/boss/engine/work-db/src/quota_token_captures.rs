@@ -13,6 +13,23 @@ use super::*;
 use boss_engine_storage_values::QuotaRunCounterSnapshot;
 use std::collections::{BTreeMap, HashMap};
 
+/// Ledger id of the migration that adds `work_runs.usage_updated_at` and its
+/// partial index so late post-finish usage updates remain visible to sparse
+/// quota captures.
+pub(super) const USAGE_UPDATED_AT_MIGRATION_ID: &str = "20261210_0241_work_runs_usage_updated_at";
+
+pub(super) fn migrate_usage_updated_at(conn: &Connection) -> Result<()> {
+    if !super::schema_init::table_has_column(conn, "work_runs", "usage_updated_at")? {
+        conn.execute_batch("ALTER TABLE work_runs ADD COLUMN usage_updated_at INTEGER;")?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS work_runs_usage_updated_at_idx
+             ON work_runs(usage_updated_at)
+             WHERE usage_updated_at IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS driver_quota_token_captures (
@@ -203,7 +220,28 @@ impl WorkDb {
                 by_run_id.insert(row.run_id.clone(), row);
             }
 
-            // 3. Runs that were unfinished in the previous capture (covers clock
+            // 3. Runs whose usage counters were updated at or after the previous
+            //    capture (catches late hook or full-replacement writes that arrive
+            //    after a run's first post-finish capture).
+            let mut updated_stmt = conn.prepare_cached(
+                "SELECT wr.id, wr.execution_id, we.driver,
+                        wr.input_tokens, wr.output_tokens,
+                        wr.cache_creation_tokens, wr.cache_creation_5m_tokens, wr.cache_creation_1h_tokens,
+                        wr.cache_read_tokens, wr.agent_active_ms,
+                        wr.usage_unavailable IS NOT NULL,
+                        wr.finished_at IS NOT NULL
+                 FROM work_runs wr INDEXED BY work_runs_usage_updated_at_idx
+                 CROSS JOIN work_executions we ON we.id = wr.execution_id
+                 WHERE wr.usage_updated_at IS NOT NULL
+                   AND wr.usage_updated_at >= ?2
+                   AND (we.driver = ?1 OR we.driver IS NULL)",
+            )?;
+            for row in updated_stmt.query_map(params![driver, finished_since], map_candidate_row)? {
+                let row = row?;
+                by_run_id.insert(row.run_id.clone(), row);
+            }
+
+            // 4. Runs that were unfinished in the previous capture (covers clock
             //    skew where `finished_at` predates `prev_observed_at`), plus the
             //    previous capture's observations so unchanged finished runs are skipped.
             if let Some((prev_id, _)) = prev_sample {
@@ -525,5 +563,59 @@ mod tests {
         assert_eq!(captures.len(), 2);
         assert_eq!(captures[&samples[0].sample_id][0].input_tokens, Some(10));
         assert_eq!(captures[&samples[1].sample_id][0].input_tokens, Some(35));
+    }
+
+    #[test]
+    fn late_counter_update_after_first_post_finish_capture_is_captured() {
+        let db = WorkDb::open_in_memory().unwrap();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        {
+            let conn = db.connect().unwrap();
+            // Run finished before capture 1, then captured once as finished.
+            insert_run(&conn, "run_late", "exec_late", "claude", now - 300, None, Some(10));
+        }
+        // Capture 1: run is unfinished with 10 input tokens.
+        db.driver_quota_insert(&reading("claude", now - 200, 1.0)).unwrap();
+        // Run finishes at now - 150 with 40 input tokens.
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_runs SET input_tokens = 40, finished_at = ?1, status = 'completed'
+                 WHERE id = 'run_late'",
+                [&(now - 150).to_string()],
+            )
+            .unwrap();
+        // Capture 2: first post-finish capture records finished=true, input_tokens=40.
+        db.driver_quota_insert(&reading("claude", now - 100, 2.0)).unwrap();
+        // Capture 3: idle capture omits the unchanged finished run.
+        db.driver_quota_insert(&reading("claude", now - 50, 2.0)).unwrap();
+
+        // Late hook / full-replacement write lands AFTER both the first post-finish
+        // capture and an intervening idle capture.
+        let snapshot = boss_engine_storage_values::RunCostSnapshot {
+            input_tokens: Some(75),
+            output_tokens: Some(25),
+            full_replacement: true,
+            ..Default::default()
+        };
+        assert!(db.set_run_cost_snapshot("exec_late", snapshot).unwrap());
+
+        // Capture 4: must pick up the late counter update via `usage_updated_at`.
+        db.driver_quota_insert(&reading("claude", now + 10, 3.0)).unwrap();
+        // Capture 5: no further updates, so the run is omitted again.
+        db.driver_quota_insert(&reading("claude", now + 100, 3.0)).unwrap();
+
+        let samples = db.driver_quota_samples_with_ids_in_range(now - 250, now + 150).unwrap();
+        assert_eq!(samples.len(), 5);
+        let captures = db.quota_token_captures(now - 250, now + 150).unwrap();
+        assert_eq!(captures[&samples[0].sample_id][0].input_tokens, Some(10));
+        assert_eq!(captures[&samples[1].sample_id][0].input_tokens, Some(40));
+        assert!(captures[&samples[1].sample_id][0].finished);
+        assert!(captures[&samples[2].sample_id].is_empty());
+        assert_eq!(captures[&samples[3].sample_id].len(), 1);
+        assert_eq!(captures[&samples[3].sample_id][0].input_tokens, Some(75));
+        assert_eq!(captures[&samples[3].sample_id][0].output_tokens, Some(25));
+        assert!(captures[&samples[3].sample_id][0].finished);
+        assert!(captures[&samples[4].sample_id].is_empty());
     }
 }

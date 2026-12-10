@@ -2149,4 +2149,66 @@ mod tests {
         assert_eq!(after.intervals[1].end_used_percent, 25.0);
         assert_eq!(after.intervals[1].tokens.total_tokens, 350);
     }
+
+    #[test]
+    fn quota_history_two_window_claude_reading_yields_two_interval_series() {
+        let make_claude = |sample_id: i64, at: i64, session_pct: f64, weekly_pct: f64| QuotaSampleRow {
+            sample_id,
+            entry: DriverQuotaEntry {
+                driver: "claude".to_owned(),
+                observed_at_epoch_s: at,
+                outcome: DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading::from_windows(
+                    vec![
+                        boss_protocol::DriverQuotaLimit::builder()
+                            .id("session")
+                            .label("Current session")
+                            .applies_to_dispatch(true)
+                            .used_percent(session_pct)
+                            .window(DriverQuotaWindow::Other { minutes: 300 })
+                            .resets_at_epoch_s(1_000)
+                            .source("claude -p /usage")
+                            .build(),
+                        boss_protocol::DriverQuotaLimit::builder()
+                            .id("weekly:all")
+                            .label("Current week (all models)")
+                            .applies_to_dispatch(true)
+                            .used_percent(weekly_pct)
+                            .window(DriverQuotaWindow::Weekly)
+                            .resets_at_epoch_s(10_000)
+                            .source("claude -p /usage")
+                            .build(),
+                    ],
+                    1,
+                )),
+            },
+        };
+        let samples = vec![make_claude(1, 100, 12.0, 3.0), make_claude(2, 200, 27.0, 4.0)];
+        let mut run = quota_run("run_c", 120, 400, 100);
+        run.finished = true;
+        let captures = BTreeMap::from([(1, vec![]), (2, vec![run])]);
+        let history = build_quota_history(&samples, &captures);
+        assert_eq!(history.intervals.len(), 2);
+
+        let session = history
+            .intervals
+            .iter()
+            .find(|i| i.limit_id.as_deref() == Some("session"))
+            .expect("session interval");
+        assert_eq!(session.limit_label.as_deref(), Some("Current session"));
+        assert_eq!(session.window, DriverQuotaWindow::Other { minutes: 300 });
+        assert_eq!(session.start_used_percent, 12.0);
+        assert_eq!(session.end_used_percent, 27.0);
+        assert_eq!(session.tokens.total_tokens, 500);
+
+        let weekly = history
+            .intervals
+            .iter()
+            .find(|i| i.limit_id.as_deref() == Some("weekly:all"))
+            .expect("weekly interval");
+        assert_eq!(weekly.limit_label.as_deref(), Some("Current week (all models)"));
+        assert_eq!(weekly.window, DriverQuotaWindow::Weekly);
+        assert_eq!(weekly.start_used_percent, 3.0);
+        assert_eq!(weekly.end_used_percent, 4.0);
+        assert_eq!(weekly.tokens.total_tokens, 500);
+    }
 }

@@ -1,10 +1,78 @@
 //! Quota intervals measured against immutable, sparse boundary counters.
 use super::*;
 use boss_engine_storage_values::{QuotaRunCounterSnapshot, QuotaSampleRow};
-use boss_protocol::DriverQuotaReading;
+use boss_protocol::{DriverQuotaLimit, DriverQuotaReading};
 
-/// Pair consecutive successful quota readings per driver and window, and
-/// subtract immutable per-run counter captures paired by `sample_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum QuotaSeriesKey {
+    /// Per-allowance series from `DriverQuotaReading.windows`. Keyed by both
+    /// `limit_id` and `window` so distinct model-group allowances of the same
+    /// duration stay separate while a duration change does not pair across
+    /// incompatible windows.
+    Limit { id: String, window: DriverQuotaWindow },
+    /// Legacy summary-only snapshot stored before per-window persistence.
+    Summary(DriverQuotaWindow),
+}
+
+#[derive(Clone, Copy)]
+enum WindowPoint<'a> {
+    Limit(&'a DriverQuotaLimit),
+    Summary(&'a DriverQuotaReading),
+}
+
+impl<'a> WindowPoint<'a> {
+    fn used_percent(self) -> f64 {
+        match self {
+            Self::Limit(limit) => limit.used_percent,
+            Self::Summary(reading) => reading.used_percent,
+        }
+    }
+
+    fn window(self) -> DriverQuotaWindow {
+        match self {
+            Self::Limit(limit) => limit.window,
+            Self::Summary(reading) => reading.window,
+        }
+    }
+
+    fn resets_at_epoch_s(self) -> Option<i64> {
+        match self {
+            Self::Limit(limit) => limit.resets_at_epoch_s,
+            Self::Summary(reading) => reading.resets_at_epoch_s,
+        }
+    }
+
+    fn resets_at_text(self) -> Option<&'a str> {
+        match self {
+            Self::Limit(limit) => limit.resets_at_text.as_deref(),
+            Self::Summary(reading) => reading.resets_at_text.as_deref(),
+        }
+    }
+
+    fn limit_id(self) -> Option<&'a str> {
+        match self {
+            Self::Limit(limit) => Some(limit.id.as_str()),
+            Self::Summary(_) => None,
+        }
+    }
+
+    fn limit_label(self) -> Option<&'a str> {
+        match self {
+            Self::Limit(limit) => Some(limit.label.as_str()),
+            Self::Summary(_) => None,
+        }
+    }
+
+    fn model_group(self) -> Option<&'a str> {
+        match self {
+            Self::Limit(limit) => limit.model_group.as_deref(),
+            Self::Summary(_) => None,
+        }
+    }
+}
+
+/// Pair consecutive successful quota readings per driver and allowance window,
+/// and subtract immutable per-run counter captures paired by `sample_id`.
 ///
 /// Failures stay in `samples` and are not interval endpoints; a later
 /// reading of the same window pairs across a failure. Additional readings for
@@ -17,55 +85,78 @@ pub fn build_quota_history(
 ) -> DriverQuotaHistory {
     let deltas = token_deltas(samples, captures);
     let mut intervals = Vec::new();
-    let mut last_reading: HashMap<(String, DriverQuotaWindow), (usize, i64, i64, &DriverQuotaReading)> = HashMap::new();
+    let mut last_reading: HashMap<(String, QuotaSeriesKey), (usize, i64, i64, WindowPoint<'_>)> = HashMap::new();
     for (sample_idx, row) in samples.iter().enumerate() {
         let sample = &row.entry;
         let DriverQuotaOutcome::Reading(reading) = &sample.outcome else {
             continue;
         };
-        let key = (sample.driver.clone(), reading.window);
-        if let Some((start_idx, start_sample_id, start_epoch_s, start_reading)) = last_reading.get(&key).copied() {
-            // Multiple readings in the same second for the same driver and
-            // window keep the first reading as the interval anchor so prior
-            // intervals stay immutable and no subsequent delta is dropped.
-            if sample.observed_at_epoch_s <= start_epoch_s {
-                continue;
-            }
-            let mut fold = RunFold::default();
-            let mut by_model: BTreeMap<String, RunFold> = BTreeMap::new();
-            let baseline = captures.get(&start_sample_id);
-            let endpoint = captures.get(&row.sample_id);
-            let tokens_unknown = baseline.is_none() || endpoint.is_none();
-            let records = deltas
-                .get(sample.driver.as_str())
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let first = records.partition_point(|(idx, _)| *idx <= start_idx);
-            let last = records.partition_point(|(idx, _)| *idx <= sample_idx);
-            for (_, delta) in &records[first..last] {
-                fold_quota_delta(&mut fold, delta, &sample.driver);
-                fold_quota_delta(
-                    by_model.entry(label_or_none(delta.model.as_deref())).or_default(),
-                    delta,
-                    &sample.driver,
+        let points: Vec<(QuotaSeriesKey, WindowPoint<'_>)> = if reading.windows.is_empty() {
+            vec![(QuotaSeriesKey::Summary(reading.window), WindowPoint::Summary(reading))]
+        } else {
+            reading
+                .windows
+                .iter()
+                .map(|limit| {
+                    (
+                        QuotaSeriesKey::Limit {
+                            id: limit.id.clone(),
+                            window: limit.window,
+                        },
+                        WindowPoint::Limit(limit),
+                    )
+                })
+                .collect()
+        };
+
+        for (series_key, point) in points {
+            let key = (sample.driver.clone(), series_key);
+            if let Some((start_idx, start_sample_id, start_epoch_s, start_point)) = last_reading.get(&key).copied() {
+                // Multiple readings in the same second for the same driver and
+                // window keep the first reading as the interval anchor so prior
+                // intervals stay immutable and no subsequent delta is dropped.
+                if sample.observed_at_epoch_s <= start_epoch_s {
+                    continue;
+                }
+                let mut fold = RunFold::default();
+                let mut by_model: BTreeMap<String, RunFold> = BTreeMap::new();
+                let baseline = captures.get(&start_sample_id);
+                let endpoint = captures.get(&row.sample_id);
+                let tokens_unknown = baseline.is_none() || endpoint.is_none();
+                let records = deltas
+                    .get(sample.driver.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let first = records.partition_point(|(idx, _)| *idx <= start_idx);
+                let last = records.partition_point(|(idx, _)| *idx <= sample_idx);
+                for (_, delta) in &records[first..last] {
+                    fold_quota_delta(&mut fold, delta, &sample.driver);
+                    fold_quota_delta(
+                        by_model.entry(label_or_none(delta.model.as_deref())).or_default(),
+                        delta,
+                        &sample.driver,
+                    );
+                }
+                intervals.push(
+                    DriverQuotaHistoryInterval::builder()
+                        .driver(&sample.driver)
+                        .maybe_limit_id(point.limit_id())
+                        .maybe_limit_label(point.limit_label())
+                        .maybe_model_group(point.model_group())
+                        .tokens_unknown(tokens_unknown)
+                        .crossed_reset(crossed_reset(start_point, point, sample.observed_at_epoch_s))
+                        .by_model(finish_buckets(by_model))
+                        .end_epoch_s(sample.observed_at_epoch_s)
+                        .end_used_percent(point.used_percent())
+                        .start_epoch_s(start_epoch_s)
+                        .start_used_percent(start_point.used_percent())
+                        .tokens(fold.finish())
+                        .window(point.window())
+                        .build(),
                 );
             }
-            intervals.push(
-                DriverQuotaHistoryInterval::builder()
-                    .driver(&sample.driver)
-                    .tokens_unknown(tokens_unknown)
-                    .crossed_reset(crossed_reset(start_reading, reading, sample.observed_at_epoch_s))
-                    .by_model(finish_buckets(by_model))
-                    .end_epoch_s(sample.observed_at_epoch_s)
-                    .end_used_percent(reading.used_percent)
-                    .start_epoch_s(start_epoch_s)
-                    .start_used_percent(start_reading.used_percent)
-                    .tokens(fold.finish())
-                    .window(reading.window)
-                    .build(),
-            );
+            last_reading.insert(key, (sample_idx, row.sample_id, sample.observed_at_epoch_s, point));
         }
-        last_reading.insert(key, (sample_idx, row.sample_id, sample.observed_at_epoch_s, reading));
     }
     DriverQuotaHistory {
         intervals,
@@ -73,21 +164,24 @@ pub fn build_quota_history(
     }
 }
 
-fn crossed_reset(start: &DriverQuotaReading, end: &DriverQuotaReading, end_observed_at: i64) -> bool {
-    if start.resets_at_epoch_s.is_some_and(|reset| reset <= end_observed_at) {
+fn crossed_reset(start: WindowPoint<'_>, end: WindowPoint<'_>, end_observed_at: i64) -> bool {
+    if start.resets_at_epoch_s().is_some_and(|reset| reset <= end_observed_at) {
         return true;
     }
-    if let (Some(start_reset), Some(end_reset)) = (start.resets_at_epoch_s, end.resets_at_epoch_s)
+    if let (Some(start_reset), Some(end_reset)) = (start.resets_at_epoch_s(), end.resets_at_epoch_s())
         && start_reset != end_reset
     {
         return true;
     }
-    if let (Some(start_text), Some(end_text)) = (start.resets_at_text.as_deref(), end.resets_at_text.as_deref())
+    if let (Some(start_text), Some(end_text)) = (start.resets_at_text(), end.resets_at_text())
         && start_text != end_text
     {
         return true;
     }
-    if start.resets_at_epoch_s.is_none() && end.resets_at_epoch_s.is_none() && end.used_percent < start.used_percent {
+    if start.resets_at_epoch_s().is_none()
+        && end.resets_at_epoch_s().is_none()
+        && end.used_percent() < start.used_percent()
+    {
         return true;
     }
     false

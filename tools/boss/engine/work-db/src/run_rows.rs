@@ -434,9 +434,11 @@ impl WorkDb {
                  first_call_cache_write_tokens = CASE WHEN ?20 = 1 THEN ?17 ELSE first_call_cache_write_tokens END,
                  peak_context_tokens = CASE WHEN ?20 = 1 THEN ?18 ELSE peak_context_tokens END,
                  compactions = CASE WHEN ?20 = 1 THEN ?19 ELSE compactions END,
-                 tool_calls_json = CASE WHEN ?22 = 1 THEN ?21 ELSE tool_calls_json END
+                 tool_calls_json = CASE WHEN ?22 = 1 THEN ?21 ELSE tool_calls_json END,
+                 usage_updated_at = ?24
              WHERE id = ?1",
         )?;
+        let usage_updated_at = boss_engine_utils::epoch_time::now_epoch_secs();
         let updated = stmt.execute(params![
             run_id,
             snapshot.model,
@@ -461,6 +463,7 @@ impl WorkDb {
             snapshot.tool_calls_json,
             assign_tool_calls,
             boss_protocol::DEFAULT_NO_TOKEN_USAGE_REASON,
+            usage_updated_at,
         ])?;
         Ok(updated > 0 || attempt_updated > 0)
     }
