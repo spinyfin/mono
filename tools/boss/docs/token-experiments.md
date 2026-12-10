@@ -182,7 +182,11 @@ Each channel appends: Claude's flag adds to its own system prompt, Grok's `--rul
 
 <a id="ci_as_build"></a>
 
-### `ci_as_build`
+### `ci_as_build` (success: adopted 2026-12-09)
+
+**Decision:** Success; adoption for every eligible family approved by the repo owner on 2026-12-09 (evening CST). The all-time readout at about 18:45 CST showed estimated cost per merged family −$1.87 and median time to ready −11m 49s, with the guardrail sample reached. The apparent +2h 15m time-to-merge gap is very likely a driver-mix confound; unexplained arm imbalance remains an open measurement question. See the [decision readout and caveats](token-experiments-outcomes.md#ci_as_build).
+
+**Source:** [flag registration](../engine/feature-flags/src/flags/ci_as_build.rs) and [treatment prompt and eligibility](../engine/execution-runner/src/runner/prompt/ci_as_build.rs).
 
 | Property              | Value                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -201,7 +205,7 @@ Each channel appends: Claude's flag adds to its own system prompt, Grok's `--rul
 
 **The CI-watch guard.** The `ci_watch_guard` experiment (mono#4018) refuses `gh pr checks --watch` and `gh run watch` for Claude workers in its treatment arm. Treated `ci_as_build` runs are exempt from that guard, keyed on the recorded treatment-application decision (the same record prompt composition writes), because waiting on CI is their build. A CI-remediation brief is exempt for the same reason. Both experiments can run at once.
 
-To run it: switch `ci_as_build` on (a half-and-half split starts), switch `ci_as_build_ab_split` off to treat every eligible family, switch `ci_as_build` off to stop. To read it: `boss cost experiment ci_as_build`. It ships inert: nothing changes until the flag is switched on.
+The repo owner is turning it on for everyone: `ci_as_build` on and `ci_as_build_ab_split` off treats every eligible family (with `token_experiments` on). The registration still defaults off; this documentation records the adoption decision without changing flags or code. Switch `ci_as_build` off to stop. Historical split arms remain readable with `boss cost experiment ci_as_build`.
 
 <a id="ci_as_checkleft"></a>
 
