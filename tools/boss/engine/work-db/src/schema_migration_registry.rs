@@ -1,9 +1,61 @@
-//! Add independent entries with UTC YYYYMMDD_HHMM_name ids and no legacy version.
-//! Never allocate another integer or edit existing ids. See docs/database-migrations.md.
+//! Closed pre-cutover migration table plus build-generated discovery of
+//! `src/migrations/<YYYYMMDD_HHMM_name>.rs` modules.
+//!
+//! Do NOT add new entries or tests to this file — `frozen_historical` is sealed
+//! by `schema_migration_tests` so concurrent PRs never edit a shared registry
+//! file. To add a migration, create `src/migrations/<YYYYMMDD_HHMM_name>.rs`
+//! exporting `pub(super) const MIGRATION: super::MigrationSpec` along with its
+//! co-located `#[cfg(test)]` upgrade test. See `tools/boss/docs/database-migrations.md`.
 use super::*;
-use migrations::Migration;
+use migrations::{Migration, MigrationSpec};
+
+mod generated {
+    pub(super) use super::MigrationSpec;
+    include!(env!("BOSS_WORK_DB_GENERATED_MIGRATIONS_RS"));
+}
+
+#[cfg(test)]
+pub(super) const fn module_count() -> usize {
+    generated::MODULE_COUNT
+}
+
+pub(super) fn module_migrations() -> &'static [(&'static str, MigrationSpec)] {
+    generated::MODULE_MIGRATIONS
+}
+
+pub(super) fn validate_module_migrations() -> Result<()> {
+    let entries = module_migrations();
+    anyhow::ensure!(
+        generated::MODULE_COUNT == entries.len(),
+        "generated migration count {} disagrees with slice length {}",
+        generated::MODULE_COUNT,
+        entries.len()
+    );
+    for (stem, spec) in entries {
+        anyhow::ensure!(
+            *stem == spec.id,
+            "migration module src/migrations/{stem}.rs declares mismatched MigrationSpec.id {:?}; filename stem and id must match",
+            spec.id
+        );
+        migrations::validate_named_migration_id(spec.id)?;
+    }
+    Ok(())
+}
 
 pub(super) fn all() -> Vec<Migration> {
+    let mut migrations = frozen_historical();
+    migrations.extend(module_migrations().iter().map(|(_, spec)| Migration {
+        id: spec.id.to_owned(),
+        legacy_version: None,
+        apply: spec.apply,
+    }));
+    migrations
+}
+
+/// Pre-cutover migrations frozen when build-generated `src/migrations/*.rs`
+/// discovery took over. Never append new migrations here; extract existing
+/// entries into `src/migrations/<id>.rs` if migrating historical entries.
+pub(super) fn frozen_historical() -> Vec<Migration> {
     // Versions 1..32 were squashed into the compatibility baseline.
     let mut migrations: Vec<_> = (1..=32)
         .map(|version| Migration {
@@ -12,9 +64,6 @@ pub(super) fn all() -> Vec<Migration> {
             apply: |_| Ok(()),
         })
         .collect();
-    // Frozen 00000000_0000_vNNN_* ids stay first in version order; named
-    // entries follow by the suffix after YYYYMMDD_HHMM_. Source order is
-    // only for merge-conflict locality. The runner sorts by id.
     migrations.extend([
         Migration {
             id: "00000000_0000_v033_postmortem_signals".into(),
@@ -289,21 +338,6 @@ pub(super) fn all() -> Vec<Migration> {
             apply: attentions::lifecycle::migrate,
         },
         Migration {
-            id: "20261118_1200_backfill_progression_launch_failed".into(),
-            legacy_version: None,
-            apply: |conn| {
-                // Runs that failed before the marker existed were classified by
-                // their pre-start count or missing start time; record that
-                // classification so the predicate no longer needs the count.
-                conn.execute_batch(
-                    "UPDATE work_executions SET launch_failed = 1
-                     WHERE kind = 'progression' AND status = 'failed' AND launch_failed = 0
-                       AND (pre_start_failure_count > 0 OR started_at IS NULL)",
-                )?;
-                Ok(())
-            },
-        },
-        Migration {
             id: schema_gatekeeper::MIGRATION_ID.into(),
             legacy_version: None,
             apply: schema_gatekeeper::migrate,
@@ -322,16 +356,6 @@ pub(super) fn all() -> Vec<Migration> {
             id: cancel_provenance::MIGRATION_ID.into(),
             legacy_version: None,
             apply: cancel_provenance::migrate,
-        },
-        Migration {
-            id: ci_coordinator_judgement::MIGRATION_ID.into(),
-            legacy_version: None,
-            apply: ci_coordinator_judgement::migrate,
-        },
-        Migration {
-            id: ci_failure_classifications::MIGRATION_ID.into(),
-            legacy_version: None,
-            apply: ci_failure_classifications::migrate,
         },
         Migration {
             id: "20261202_1800_ci_failure_detail".into(),
@@ -374,11 +398,6 @@ pub(super) fn all() -> Vec<Migration> {
             id: conflict_mismatch::MIGRATION_ID.into(),
             legacy_version: None,
             apply: conflict_mismatch::migrate,
-        },
-        Migration {
-            id: conflict_stop::DECLARED_BLOCKER_MIGRATION_ID.into(),
-            legacy_version: None,
-            apply: conflict_stop::migrate_declared_blocker,
         },
         Migration {
             id: "20261112_0001_conflict_ladder_outcomes".into(),
@@ -481,38 +500,9 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
-            id: "20261118_1200_execution_force_launched".into(),
-            legacy_version: None,
-            apply: |conn| {
-                if !table_has_column(conn, "work_executions", "force_launched")? {
-                    conn.execute_batch(
-                        "ALTER TABLE work_executions ADD COLUMN force_launched INTEGER NOT NULL DEFAULT 0",
-                    )?;
-                }
-                Ok(())
-            },
-        },
-        Migration {
-            id: execution_guardrails::MIGRATION_ID.into(),
-            legacy_version: None,
-            apply: execution_guardrails::migrate,
-        },
-        Migration {
             id: "20261203_0643_execution_launch_evidence".into(),
             legacy_version: None,
             apply: launch_evidence::migrate,
-        },
-        Migration {
-            id: "20261118_0258_execution_launch_failed".into(),
-            legacy_version: None,
-            apply: |conn| {
-                if !table_has_column(conn, "work_executions", "launch_failed")? {
-                    conn.execute_batch(
-                        "ALTER TABLE work_executions ADD COLUMN launch_failed INTEGER NOT NULL DEFAULT 0",
-                    )?;
-                }
-                Ok(())
-            },
         },
         Migration {
             id: "20261202_1800_execution_owner_started_at".into(),
@@ -663,16 +653,6 @@ pub(super) fn all() -> Vec<Migration> {
             apply: host_load_db::migrate,
         },
         Migration {
-            id: host_timing::MIGRATION_ID.into(),
-            legacy_version: None,
-            apply: host_timing::migrate,
-        },
-        Migration {
-            id: "20261204_1815_launch_evidence_instructions_and_options".into(),
-            legacy_version: None,
-            apply: launch_evidence::migrate_instructions_and_options,
-        },
-        Migration {
             id: spoke_hub::LEGACY_DESTINATION_MIGRATION_ID.into(),
             legacy_version: None,
             apply: spoke_hub::migrate_legacy_destinations,
@@ -791,22 +771,6 @@ pub(super) fn all() -> Vec<Migration> {
             id: family_outcomes::MIGRATION_ID.into(),
             legacy_version: None,
             apply: family_outcomes::migrate,
-        },
-        Migration {
-            id: "20261203_0721_pr_head_observation_generation".into(),
-            legacy_version: None,
-            apply: |conn| {
-                if !table_has_column(conn, "tasks", "pr_head_observation_generation")? {
-                    conn.execute_batch("ALTER TABLE tasks ADD COLUMN pr_head_observation_generation INTEGER NOT NULL DEFAULT 0")?;
-                }
-                conn.execute_batch("CREATE TRIGGER IF NOT EXISTS tasks_pr_head_observation_generation
-                    AFTER UPDATE OF pr_head_sha, ci_required_state, pr_status_observed_at ON tasks
-                    BEGIN
-                        UPDATE tasks SET pr_head_observation_generation = pr_head_observation_generation + 1
-                        WHERE id = NEW.id;
-                    END;")?;
-                Ok(())
-            },
         },
         Migration {
             id: finding_dispositions::MIGRATION_ID.into(),
@@ -932,16 +896,6 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
-            id: review_batch_quota::MIGRATION_ID.into(),
-            legacy_version: None,
-            apply: review_batch_quota::migrate,
-        },
-        Migration {
-            id: review_batch_solo::REVIEW_BATCH_SINGLE_REVIEWER_MIGRATION_ID.into(),
-            legacy_version: None,
-            apply: review_batch_solo::migrate_review_batch_single_reviewer,
-        },
-        Migration {
             id: review_guide_sources::RETENTION_INDEXES_MIGRATION_ID.into(),
             legacy_version: None,
             apply: review_guide_sources::migrate_retention_indexes,
@@ -957,11 +911,6 @@ pub(super) fn all() -> Vec<Migration> {
             apply: review_scope_gate::migrate_review_scope_decision_pr_links,
         },
         Migration {
-            id: "20261130_1630_review_scope_decisions".into(),
-            legacy_version: None,
-            apply: review_scope_gate::migrate_review_scope_decisions,
-        },
-        Migration {
             id: "20261202_0929_review_scope_unbind_chores".into(),
             legacy_version: None,
             apply: review_scope_gate::migrate_scope_chore_bindings,
@@ -972,19 +921,9 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::github_dequeue_identity::migrate_revision_ci_fix_target,
         },
         Migration {
-            id: run_rows::RUN_CONTEXT_SHAPE_MIGRATION_ID.into(),
-            legacy_version: None,
-            apply: run_rows::migrate_run_context_shape,
-        },
-        Migration {
             id: execution_launch_config::RUN_EXPERIMENT_MATCHES_MIGRATION_ID.into(),
             legacy_version: None,
             apply: execution_launch_config::migrate_run_experiment_matches,
-        },
-        Migration {
-            id: run_rows::RUN_TOOL_CLASSES_MIGRATION_ID.into(),
-            legacy_version: None,
-            apply: run_rows::migrate_run_tool_classes,
         },
         Migration {
             id: "20261120_1630_run_usage_unavailable".into(),
@@ -1116,515 +1055,4 @@ pub(super) fn all() -> Vec<Migration> {
         },
     ]);
     migrations
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn head_observation_generation_upgrades_and_counts_identical_observations() {
-        let (_dir, db) = crate::test_support::open_db();
-        let product = crate::test_support::create_test_product(&db);
-        let task = crate::test_support::create_test_chore_manual(&db, product.id, "PR owner");
-        let path = db.path().to_path_buf();
-        {
-            let conn = db.connect().unwrap();
-            conn.execute_batch(
-                "DROP TRIGGER tasks_pr_head_observation_generation;
-                 ALTER TABLE tasks DROP COLUMN pr_head_observation_generation;
-                 DELETE FROM schema_migrations WHERE id = '20261203_0721_pr_head_observation_generation';",
-            )
-            .unwrap();
-        }
-        drop(db);
-        let db = crate::WorkDb::open(path).unwrap();
-        assert_eq!(db.pr_head_observation_generation(&task.id).unwrap(), 0);
-        for expected in 1..=2 {
-            db.set_pr_status_observation(&task.id, "mergeable", None, Some("head-a"), "123")
-                .unwrap();
-            assert_eq!(db.pr_head_observation_generation(&task.id).unwrap(), expected);
-        }
-    }
-
-    #[test]
-    fn force_launch_migration_preserves_existing_admissions() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE work_executions (id TEXT PRIMARY KEY); INSERT INTO work_executions VALUES ('existing')",
-        )
-        .unwrap();
-        let migration = super::all()
-            .into_iter()
-            .find(|migration| migration.id == "20261118_1200_execution_force_launched")
-            .unwrap();
-        assert_eq!(migration.legacy_version, None);
-        (migration.apply)(&conn).unwrap();
-        let flag = || {
-            conn.query_row(
-                "SELECT force_launched FROM work_executions WHERE id = 'existing'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap()
-        };
-        assert_eq!(flag(), 0, "existing admissions must remain ordinary");
-        conn.execute(
-            "UPDATE work_executions SET force_launched = 1 WHERE id = 'existing'",
-            [],
-        )
-        .unwrap();
-        (migration.apply)(&conn).unwrap();
-        assert_eq!(flag(), 1, "a restored stamp must survive migration replay");
-        conn.execute("INSERT INTO work_executions (id) VALUES ('new')", [])
-            .unwrap();
-        let new_flag: i64 = conn
-            .query_row(
-                "SELECT force_launched FROM work_executions WHERE id = 'new'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(new_flag, 0, "new admissions default to ordinary dispatch");
-    }
-
-    #[test]
-    fn run_context_shape_migration_adds_unknown_columns_without_inventing_values() {
-        let (dir, db) = crate::test_support::open_db();
-        let path = db.path().to_path_buf();
-        const COLUMNS: [&str; 4] = [
-            "first_call_context_tokens",
-            "first_call_cache_write_tokens",
-            "peak_context_tokens",
-            "compactions",
-        ];
-        {
-            let conn = db.connect().unwrap();
-            for column in COLUMNS {
-                assert!(
-                    super::super::table_has_column(&conn, "work_runs", column).unwrap(),
-                    "the current fixture already includes {column}"
-                );
-            }
-            conn.execute_batch(
-                "INSERT INTO products (id, name, slug, status, created_at, updated_at)
-                    VALUES ('p', 'p', 'p', 'active', '1', '1');
-                 INSERT INTO tasks (id, product_id, kind, name, status, created_at, updated_at)
-                    VALUES ('t', 'p', 'chore', 't', 'done', '1', '1');
-                 INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at)
-                    VALUES ('e', 't', 'chore_implementation', 'completed', 'r', '1');
-                 INSERT INTO work_runs (id, execution_id, agent_id, status, created_at)
-                    VALUES ('r', 'e', 'a', 'completed', '1');
-                 ALTER TABLE work_runs DROP COLUMN first_call_context_tokens;
-                 ALTER TABLE work_runs DROP COLUMN first_call_cache_write_tokens;
-                 ALTER TABLE work_runs DROP COLUMN peak_context_tokens;
-                 ALTER TABLE work_runs DROP COLUMN compactions;
-                 DELETE FROM schema_migrations WHERE id = '20261127_2052_run_context_shape';",
-            )
-            .unwrap();
-            for column in COLUMNS {
-                assert!(
-                    !super::super::table_has_column(&conn, "work_runs", column).unwrap(),
-                    "the upgrade fixture must start from main's schema without {column}"
-                );
-            }
-        }
-        drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
-        let conn = upgraded.connect().unwrap();
-        for column in COLUMNS {
-            assert!(
-                super::super::table_has_column(&conn, "work_runs", column).unwrap(),
-                "opening an older database must add {column}"
-            );
-        }
-        let shape: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = conn
-            .query_row(
-                "SELECT first_call_context_tokens, first_call_cache_write_tokens, peak_context_tokens, compactions
-                 FROM work_runs WHERE id = 'r'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .unwrap();
-        assert_eq!(
-            shape,
-            (None, None, None, None),
-            "an existing run is unknown, not zero compactions"
-        );
-        let applied: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261127_2052_run_context_shape'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(applied, 1, "the upgrade must record the named migration");
-        drop(dir);
-    }
-
-    #[test]
-    fn run_tool_classes_migration_adds_nullable_column_without_inventing_values() {
-        let (dir, db) = crate::test_support::open_db();
-        let path = db.path().to_path_buf();
-        {
-            let conn = db.connect().unwrap();
-            assert!(
-                super::super::table_has_column(&conn, "work_runs", "tool_calls_json").unwrap(),
-                "the current fixture already includes tool_calls_json"
-            );
-            conn.execute_batch(
-                "INSERT INTO products (id, name, slug, status, created_at, updated_at)
-                    VALUES ('p', 'p', 'p', 'active', '1', '1');
-                 INSERT INTO tasks (id, product_id, kind, name, status, created_at, updated_at)
-                    VALUES ('t', 'p', 'chore', 't', 'done', '1', '1');
-                 INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at)
-                    VALUES ('e', 't', 'chore_implementation', 'completed', 'r', '1');
-                 INSERT INTO work_runs (id, execution_id, agent_id, status, created_at)
-                    VALUES ('r', 'e', 'a', 'completed', '1');
-                 ALTER TABLE work_runs DROP COLUMN tool_calls_json;
-                 DELETE FROM schema_migrations WHERE id = '20261128_2019_run_tool_classes';",
-            )
-            .unwrap();
-            assert!(
-                !super::super::table_has_column(&conn, "work_runs", "tool_calls_json").unwrap(),
-                "upgrade fixture must start without tool_calls_json"
-            );
-        }
-        drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
-        let conn = upgraded.connect().unwrap();
-        assert!(
-            super::super::table_has_column(&conn, "work_runs", "tool_calls_json").unwrap(),
-            "opening an older database must add tool_calls_json"
-        );
-        let value: Option<String> = conn
-            .query_row("SELECT tool_calls_json FROM work_runs WHERE id = 'r'", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(value, None, "existing rows must remain NULL, never backfilled");
-        let applied: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261128_2019_run_tool_classes'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(applied, 1, "the upgrade must record the named migration");
-        drop(dir);
-    }
-
-    #[test]
-    fn force_launch_migration_upgrades_a_current_database_without_the_column() {
-        let (dir, db) = crate::test_support::open_db();
-        let path = db.path().to_path_buf();
-        {
-            let conn = db.connect().unwrap();
-            assert!(
-                super::super::table_has_column(&conn, "work_executions", "force_launched").unwrap(),
-                "the current fixture already includes force_launched"
-            );
-            conn.execute_batch(
-                "ALTER TABLE work_executions DROP COLUMN force_launched;
-                 DELETE FROM schema_migrations WHERE id = '20261118_1200_execution_force_launched';",
-            )
-            .unwrap();
-            assert!(
-                !super::super::table_has_column(&conn, "work_executions", "force_launched").unwrap(),
-                "the upgrade fixture must start from main's schema without force_launched"
-            );
-        }
-        drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
-        let conn = upgraded.connect().unwrap();
-        assert!(
-            super::super::table_has_column(&conn, "work_executions", "force_launched").unwrap(),
-            "opening a current database that never received force_launched must add the column"
-        );
-        let applied: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261118_1200_execution_force_launched'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(applied, 1, "the upgrade must record the named migration");
-        drop(dir);
-    }
-
-    #[test]
-    fn review_batch_single_reviewer_migration_defaults_existing_batches_to_zero_and_upgrades_cleanly() {
-        let (dir, db) = crate::test_support::open_db();
-        let path = db.path().to_path_buf();
-        {
-            let conn = db.connect().unwrap();
-            assert!(
-                super::super::table_has_column(&conn, "pr_review_batches", "single_reviewer").unwrap(),
-                "fresh schema must include pr_review_batches.single_reviewer"
-            );
-            assert!(
-                super::super::table_has_column(&conn, "pr_review_batches", "delta_rereview_arm").unwrap(),
-                "fresh schema must include pr_review_batches.delta_rereview_arm"
-            );
-            conn.execute_batch(
-                "ALTER TABLE pr_review_batches DROP COLUMN single_reviewer;
-                 ALTER TABLE pr_review_batches DROP COLUMN delta_rereview_arm;
-                 DELETE FROM schema_migrations WHERE id = '20261127_2200_review_batch_single_reviewer';",
-            )
-            .unwrap();
-            assert!(!super::super::table_has_column(&conn, "pr_review_batches", "single_reviewer").unwrap());
-            assert!(!super::super::table_has_column(&conn, "pr_review_batches", "delta_rereview_arm").unwrap());
-        }
-        drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
-        let conn = upgraded.connect().unwrap();
-        assert!(super::super::table_has_column(&conn, "pr_review_batches", "single_reviewer").unwrap());
-        assert!(super::super::table_has_column(&conn, "pr_review_batches", "delta_rereview_arm").unwrap());
-        let applied: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261127_2200_review_batch_single_reviewer'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(applied, 1);
-        drop(dir);
-    }
-
-    #[test]
-    fn review_scope_decisions_migration_creates_table_on_upgrade() {
-        let (dir, db) = crate::test_support::open_db();
-        let path = db.path().to_path_buf();
-        {
-            let conn = db.connect().unwrap();
-            assert!(
-                super::super::table_exists(&conn, "pr_review_scope_decisions").unwrap(),
-                "fresh DB must include pr_review_scope_decisions"
-            );
-            conn.execute_batch(
-                "DROP TABLE pr_review_scope_decisions;
-                 DELETE FROM schema_migrations WHERE id = '20261130_1630_review_scope_decisions';",
-            )
-            .unwrap();
-            assert!(!super::super::table_exists(&conn, "pr_review_scope_decisions").unwrap());
-        }
-        drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
-        let conn = upgraded.connect().unwrap();
-        assert!(
-            super::super::table_exists(&conn, "pr_review_scope_decisions").unwrap(),
-            "opening an older DB must create pr_review_scope_decisions"
-        );
-        let applied: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261130_1630_review_scope_decisions'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(applied, 1, "the upgrade must record the named migration");
-        drop(dir);
-    }
-
-    #[test]
-    fn conflict_declared_blocker_migration_adds_columns_on_upgrade() {
-        let (dir, db) = crate::test_support::open_db();
-        let path = db.path().to_path_buf();
-        {
-            let conn = db.connect().unwrap();
-            assert!(super::super::table_has_column(&conn, "conflict_resolutions", "observed_base_sha").unwrap());
-            assert!(super::super::table_has_column(&conn, "conflict_resolutions", "declared_blocker").unwrap());
-            assert!(super::super::table_has_column(&conn, "work_executions", "last_failed_command").unwrap());
-            conn.execute_batch(
-                "ALTER TABLE conflict_resolutions DROP COLUMN observed_base_sha;
-                 ALTER TABLE conflict_resolutions DROP COLUMN declared_blocker;
-                 ALTER TABLE work_executions DROP COLUMN last_failed_command;
-                 DELETE FROM schema_migrations WHERE id = '20261203_1945_conflict_declared_blocker';",
-            )
-            .unwrap();
-            assert!(!super::super::table_has_column(&conn, "conflict_resolutions", "observed_base_sha").unwrap());
-            assert!(!super::super::table_has_column(&conn, "conflict_resolutions", "declared_blocker").unwrap());
-            assert!(!super::super::table_has_column(&conn, "work_executions", "last_failed_command").unwrap());
-        }
-        drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
-        let conn = upgraded.connect().unwrap();
-        assert!(super::super::table_has_column(&conn, "conflict_resolutions", "observed_base_sha").unwrap());
-        assert!(super::super::table_has_column(&conn, "conflict_resolutions", "declared_blocker").unwrap());
-        assert!(super::super::table_has_column(&conn, "work_executions", "last_failed_command").unwrap());
-        let applied: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261203_1945_conflict_declared_blocker'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(applied, 1);
-        drop(dir);
-    }
-
-    #[test]
-    fn review_batch_driver_park_migration_adds_nullable_columns_on_upgrade() {
-        let (dir, db) = crate::test_support::open_db();
-        let path = db.path().to_path_buf();
-        {
-            let conn = db.connect().unwrap();
-            assert!(
-                super::super::table_has_column(&conn, "pr_review_batches", "quota_parked_reason").unwrap(),
-                "fresh schema must include pr_review_batches.quota_parked_reason"
-            );
-            assert!(
-                super::super::table_has_column(&conn, "pr_review_batches", "quota_parked_until").unwrap(),
-                "fresh schema must include pr_review_batches.quota_parked_until"
-            );
-            conn.execute_batch(
-                "ALTER TABLE pr_review_batches DROP COLUMN quota_parked_reason;
-                 ALTER TABLE pr_review_batches DROP COLUMN quota_parked_until;
-                 DELETE FROM schema_migrations WHERE id = '20261204_2230_review_batch_driver_park';",
-            )
-            .unwrap();
-            assert!(!super::super::table_has_column(&conn, "pr_review_batches", "quota_parked_reason").unwrap());
-            assert!(!super::super::table_has_column(&conn, "pr_review_batches", "quota_parked_until").unwrap());
-        }
-        drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
-        let conn = upgraded.connect().unwrap();
-        assert!(super::super::table_has_column(&conn, "pr_review_batches", "quota_parked_reason").unwrap());
-        assert!(super::super::table_has_column(&conn, "pr_review_batches", "quota_parked_until").unwrap());
-        let applied: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261204_2230_review_batch_driver_park'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(applied, 1, "the upgrade must record the named migration");
-        drop(dir);
-    }
-
-    #[test]
-    fn launch_evidence_instructions_and_options_migration_adds_columns_on_upgrade() {
-        let (dir, db) = crate::test_support::open_db();
-        let path = db.path().to_path_buf();
-        {
-            let conn = db.connect().unwrap();
-            assert!(super::super::table_has_column(&conn, "worker_launch_evidence", "instruction_payload").unwrap());
-            assert!(super::super::table_has_column(&conn, "worker_launch_evidence", "launch_options").unwrap());
-            conn.execute_batch(
-                "ALTER TABLE worker_launch_evidence DROP COLUMN instruction_payload;
-                 ALTER TABLE worker_launch_evidence DROP COLUMN launch_options;
-                 DELETE FROM schema_migrations WHERE id = '20261204_1815_launch_evidence_instructions_and_options';",
-            )
-            .unwrap();
-            assert!(!super::super::table_has_column(&conn, "worker_launch_evidence", "instruction_payload").unwrap());
-            assert!(!super::super::table_has_column(&conn, "worker_launch_evidence", "launch_options").unwrap());
-        }
-        drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
-        let conn = upgraded.connect().unwrap();
-        assert!(super::super::table_has_column(&conn, "worker_launch_evidence", "instruction_payload").unwrap());
-        assert!(super::super::table_has_column(&conn, "worker_launch_evidence", "launch_options").unwrap());
-        let applied: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261204_1815_launch_evidence_instructions_and_options'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(applied, 1);
-        drop(dir);
-    }
-
-    #[test]
-    fn ci_failure_classifications_migration_creates_table_on_upgrade() {
-        let (dir, db) = crate::test_support::open_db();
-        let path = db.path().to_path_buf();
-        {
-            let conn = db.connect().unwrap();
-            let exists: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'ci_failure_classifications'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(exists, 1);
-            conn.execute_batch(
-                "DROP TABLE ci_failure_classifications;
-                 DELETE FROM schema_migrations WHERE id = '20261206_0515_ci_failure_classifications';",
-            )
-            .unwrap();
-        }
-        drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
-        let conn = upgraded.connect().unwrap();
-        let exists: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'ci_failure_classifications'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(exists, 1);
-        let applied: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261206_0515_ci_failure_classifications'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(applied, 1);
-        drop(dir);
-    }
-
-    #[test]
-    fn ci_coordinator_judgement_migration_creates_table_and_enforces_one_grant_per_pr() {
-        let (dir, db) = crate::test_support::open_db();
-        let path = db.path().to_path_buf();
-        {
-            let conn = db.connect().unwrap();
-            let exists: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'ci_coordinator_extra_attempts'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(exists, 1);
-            conn.execute_batch(
-                "DROP TABLE ci_coordinator_extra_attempts;
-                 DELETE FROM schema_migrations WHERE id = '20261207_0045_ci_coordinator_judgement';",
-            )
-            .unwrap();
-        }
-        drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
-        let conn = upgraded.connect().unwrap();
-        let exists: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'ci_coordinator_extra_attempts'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(exists, 1);
-        conn.execute(
-            "INSERT INTO ci_coordinator_extra_attempts (
-                id, product_id, work_item_id, pr_url, head_sha, gatekeeper_event_id,
-                granted, focus, reason, consumed_attempt_id, created_at
-             ) VALUES ('1', 'prod', 'task', 'https://github.com/spinyfin/mono/pull/1', 'sha1', 'gk1', 1, 'focus', 'reason', NULL, '1')",
-            [],
-        )
-        .unwrap();
-        let dup = conn.execute(
-            "INSERT INTO ci_coordinator_extra_attempts (
-                id, product_id, work_item_id, pr_url, head_sha, gatekeeper_event_id,
-                granted, focus, reason, consumed_attempt_id, created_at
-             ) VALUES ('2', 'prod', 'task', 'https://github.com/spinyfin/mono/pull/1', 'sha2', 'gk2', 1, 'focus2', 'reason2', NULL, '2')",
-            [],
-        );
-        assert!(
-            dup.is_err(),
-            "partial unique index must reject a second granted extra attempt on the same PR"
-        );
-        drop(dir);
-    }
 }

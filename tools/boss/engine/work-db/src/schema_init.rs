@@ -83,6 +83,7 @@ impl WorkDb {
         // migration ever runs while they exist; they are created below, after
         // migrations, on every open.
         super::progression_candidates::drop_views(&tx)?;
+        registry::validate_module_migrations()?;
         let known = registry::all();
         migrations::apply(&tx, &known, version)?;
         super::work_dependencies::cycle::rebuild_members(&tx)?;
@@ -330,7 +331,7 @@ mod tests {
         conn.execute_batch(baseline::SQL).unwrap();
         let tx = conn.transaction().unwrap();
         let mut known = registry::all();
-        let after_views = format!("{}~probe", crate::progression_candidates::VIEWS_MIGRATION_ID);
+        let after_views = format!("{}_probe", crate::progression_candidates::VIEWS_MIGRATION_ID);
         known.push(migrations::Migration {
             id: after_views,
             legacy_version: None,
@@ -902,9 +903,9 @@ mod floor_tests {
     #[test]
     fn supported_databases_apply_post_floor_migrations_without_losing_data() {
         // The independent expected schema is identical for every supported version.
-        // Pair each step with its migration id. Write the vec in the same
-        // name order as the registry so concurrent additions insert at
-        // different lines; sort by id at run time for application order.
+        // Pre-cutover schema steps are frozen below; per-file migrations under
+        // `src/migrations/*.rs` are layered onto `steps` automatically from
+        // `registry::module_migrations()` so new migrations never edit this file.
         let expected = Connection::open_in_memory().unwrap();
         seed_released_schema(&expected);
         expected.execute_batch("CREATE TABLE sentinel (value TEXT)").unwrap();
@@ -1120,10 +1121,6 @@ mod floor_tests {
             (
                 super::super::host_load_db::MIGRATION_ID,
                 Box::new(|c| super::super::host_load_db::migrate(c).unwrap()),
-            ),
-            (
-                super::super::host_timing::MIGRATION_ID,
-                Box::new(|c| super::super::host_timing::migrate(c).unwrap()),
             ),
             (
                 super::super::spoke_hub::LEGACY_DESTINATION_MIGRATION_ID,
@@ -1342,22 +1339,8 @@ mod floor_tests {
                 Box::new(|c| pre_start_failure::migrate_dispatch_failure_history(c).unwrap()),
             ),
             (
-                "20261118_1200_execution_force_launched",
-                Box::new(|c| {
-                    c.execute_batch("ALTER TABLE work_executions ADD COLUMN force_launched INTEGER NOT NULL DEFAULT 0")
-                        .unwrap();
-                }),
-            ),
-            (
                 super::super::comment_thread_entries::PROPOSED_EDIT_MIGRATION_ID,
                 Box::new(|c| super::super::comment_thread_entries::migrate_proposed_edits(c).unwrap()),
-            ),
-            (
-                "20261118_0258_execution_launch_failed",
-                Box::new(|c| {
-                    c.execute_batch("ALTER TABLE work_executions ADD COLUMN launch_failed INTEGER NOT NULL DEFAULT 0")
-                        .unwrap();
-                }),
             ),
             (
                 "20261202_1800_execution_owner_started_at",
@@ -1374,279 +1357,225 @@ mod floor_tests {
                 "20261118_0918_board_runtime_epoch_run_finished",
                 Box::new(|c| super::super::queued_display::migrate(c).unwrap()),
             ),
+            (
+                "20261122_0432_execution_allocation_model",
+                Box::new(|c| {
+                    c.execute_batch("ALTER TABLE execution_driver_decisions ADD COLUMN model TEXT")
+                        .unwrap();
+                }),
+            ),
+            (
+                super::super::cost_report_db::USAGE_WINDOW_INDEX_MIGRATION_ID,
+                Box::new(|c| {
+                    super::super::cost_report_db::migrate_usage_window_index(c).unwrap();
+                }),
+            ),
+            (
+                super::super::cost_report_db::DURATION_WINDOW_INDEX_MIGRATION_ID,
+                Box::new(|c| {
+                    super::super::cost_report_db::migrate_duration_window_index(c).unwrap();
+                }),
+            ),
+            (
+                "20261120_1630_run_usage_unavailable",
+                Box::new(|c| {
+                    c.execute_batch(
+                        "ALTER TABLE work_runs ADD COLUMN usage_unavailable TEXT DEFAULT 'No provider token usage observed'",
+                    )
+                    .unwrap();
+                }),
+            ),
+            (
+                "20261122_0615_execution_superseded_by_pr",
+                Box::new(|c| {
+                    c.execute_batch("ALTER TABLE work_executions ADD COLUMN superseded_by_pr TEXT")
+                        .unwrap();
+                }),
+            ),
+            (
+                super::super::cost_report_db::OWNER_TASK_MIGRATION_ID,
+                Box::new(|c| {
+                    super::super::cost_report_db::migrate_execution_owner_task(c).unwrap();
+                }),
+            ),
+            (
+                "20261127_2050_execution_experiment_arms",
+                Box::new(|c| {
+                    c.execute_batch("ALTER TABLE work_executions ADD COLUMN experiment_arms TEXT")
+                        .unwrap();
+                }),
+            ),
+            (
+                "20261203_0643_execution_launch_evidence",
+                Box::new(|c| super::super::launch_evidence::migrate(c).unwrap()),
+            ),
+            (
+                "20261122_0745_operator_question_supersede_close",
+                Box::new(|c| {
+                    c.execute_batch("ALTER TABLE operator_questions ADD COLUMN supersede_close_json TEXT")
+                        .unwrap();
+                }),
+            ),
+            (
+                super::super::coordinator_usage::MIGRATION_ID,
+                Box::new(|c| {
+                    super::super::coordinator_usage::migrate(c).unwrap();
+                }),
+            ),
+            (
+                "20261127_2215_coordinator_usage_facts",
+                Box::new(|c| super::super::coordinator_usage::migrate_facts(c).unwrap()),
+            ),
+            (
+                "20261127_2305_coordinator_usage_capture_state",
+                Box::new(|c| super::super::coordinator_usage::migrate_capture_state(c).unwrap()),
+            ),
+            (
+                super::super::coordinator_usage::FACTS_TYPED_AND_INDEXES_MIGRATION_ID,
+                Box::new(|c| super::super::coordinator_usage::migrate_facts_typed_and_indexes(c).unwrap()),
+            ),
+            (
+                super::super::finding_dispositions::MIGRATION_ID,
+                Box::new(|c| super::super::finding_dispositions::migrate(c).unwrap()),
+            ),
+            (
+                "20261202_0600_execution_provider_limit_cause",
+                Box::new(|c| {
+                    c.execute_batch(
+                        "ALTER TABLE work_executions ADD COLUMN terminal_cause TEXT;
+                        ALTER TABLE work_executions ADD COLUMN provider_resume_id TEXT",
+                    )
+                    .unwrap();
+                }),
+            ),
+            (
+                "20261201_0300_attention_bound_pr_at_raise",
+                Box::new(|c| {
+                    c.execute_batch("ALTER TABLE work_attention_items ADD COLUMN bound_pr_url_at_raise TEXT")
+                        .unwrap();
+                }),
+            ),
+            (
+                "20261202_1800_ci_failure_detail",
+                Box::new(|c| {
+                    c.execute_batch("ALTER TABLE ci_remediations ADD COLUMN failure_detail TEXT")
+                        .unwrap();
+                }),
+            ),
+            (
+                "20261205_1800_ci_granted_attempt",
+                Box::new(|c| {
+                    c.execute_batch("ALTER TABLE ci_remediations ADD COLUMN human_granted INTEGER NOT NULL DEFAULT 0")
+                        .unwrap();
+                }),
+            ),
+            (
+                super::super::review_scope_gate::PR_LINKS_MIGRATION_ID,
+                Box::new(|c| super::super::review_scope_gate::migrate_review_scope_decision_pr_links(c).unwrap()),
+            ),
+            (
+                "20261204_2100_finding_decision_explanations",
+                Box::new(|c| super::super::finding_decision::migrate(c).unwrap()),
+            ),
+            (
+                super::super::finding_confirmation::MIGRATION_ID,
+                Box::new(|c| super::super::finding_confirmation::migrate(c).unwrap()),
+            ),
+            (
+                super::super::coordinator_usage::CONTEXT_EVENTS_MIGRATION_ID,
+                Box::new(|c| super::super::coordinator_usage::migrate_context_events(c).unwrap()),
+            ),
+            (
+                super::super::coordinator_usage::KIND_MIGRATION_ID,
+                Box::new(|c| super::super::coordinator_usage::migrate_kind(c).unwrap()),
+            ),
+            (
+                review_verdicts::HELD_BACK_FINDING_IDS_MIGRATION_ID,
+                Box::new(|c| review_verdicts::migrate_held_back_finding_ids(c).unwrap()),
+            ),
+            (
+                super::super::review_drivers::AGY_REVIEWER_ROLE_MIGRATION_ID,
+                Box::new(|c| super::super::review_drivers::migrate_agy_reviewer_role(c).unwrap()),
+            ),
+            (
+                super::super::question_dedup::MIGRATION_ID,
+                Box::new(|c| super::super::question_dedup::migrate(c).unwrap()),
+            ),
+            (
+                super::super::recurring_read_indexes::WORK_RUNS_CREATED_AT_INDEX_MIGRATION_ID,
+                Box::new(|c| {
+                    super::super::recurring_read_indexes::migrate_work_runs_created_at_index(c).unwrap();
+                }),
+            ),
+            (
+                super::super::execution_launch_config::RUN_EXPERIMENT_MATCHES_MIGRATION_ID,
+                Box::new(|c| super::super::execution_launch_config::migrate_run_experiment_matches(c).unwrap()),
+            ),
+            (
+                "20261203_0516_operator_question_promotion_notifications",
+                Box::new(|c| super::super::question_dedup::migrate_promotion_notifications(c).unwrap()),
+            ),
+            (
+                super::super::schema_provider_credits::MIGRATION_ID,
+                Box::new(|c| super::super::schema_provider_credits::migrate(c).unwrap()),
+            ),
+            (
+                super::super::schema_gatekeeper::MIGRATION_ID,
+                Box::new(|c| super::super::schema_gatekeeper::migrate(c).unwrap()),
+            ),
+            (
+                super::super::schema_gatekeeper::EVALUATION_ATTEMPTS_MIGRATION_ID,
+                Box::new(|c| super::super::schema_gatekeeper::migrate_evaluation_attempts(c).unwrap()),
+            ),
+            (
+                super::super::schema_gatekeeper_guard::MIGRATION_ID,
+                Box::new(|c| super::super::schema_gatekeeper_guard::migrate(c).unwrap()),
+            ),
+            (
+                super::super::attentions::lifecycle::MIGRATION_ID,
+                Box::new(|c| super::super::attentions::lifecycle::migrate(c).unwrap()),
+            ),
+            (
+                super::super::attentions::ANSWER_ACTOR_MIGRATION_ID,
+                Box::new(|c| super::super::attentions::migrate_answer_actor(c).unwrap()),
+            ),
+            (
+                super::super::bg_coordinator::MIGRATION_ID,
+                Box::new(|c| super::super::bg_coordinator::migrate(c).unwrap()),
+            ),
+            (
+                "20261204_2310_preserve_gatekeeper_questions",
+                Box::new(|c| super::super::schema_gatekeeper::migrate_preserve_questions(c).unwrap()),
+            ),
+            (
+                super::super::finding_identity::MIGRATION_ID,
+                Box::new(|c| super::super::finding_identity::migrate(c).unwrap()),
+            ),
+            (
+                super::super::schema_gatekeeper_withdrawal::MIGRATION_ID,
+                Box::new(|c| super::super::schema_gatekeeper_withdrawal::migrate(c).unwrap()),
+            ),
+            (
+                super::super::schema_gatekeeper::FOLLOWUP_PROPOSALS_TRIGGER_MIGRATION_ID,
+                Box::new(|c| super::super::schema_gatekeeper::migrate_followup_proposals_trigger(c).unwrap()),
+            ),
+            (
+                super::super::schema_gatekeeper::FOLLOWUP_MATERIALIZATIONS_MIGRATION_ID,
+                Box::new(|c| super::super::schema_gatekeeper::migrate_followup_materializations(c).unwrap()),
+            ),
         ];
-        steps.push((
-            "20261122_0432_execution_allocation_model",
-            Box::new(|c| {
-                c.execute_batch("ALTER TABLE execution_driver_decisions ADD COLUMN model TEXT")
-                    .unwrap();
-            }),
-        ));
-        steps.push((
-            super::super::cost_report_db::USAGE_WINDOW_INDEX_MIGRATION_ID,
-            Box::new(|c| {
-                super::super::cost_report_db::migrate_usage_window_index(c).unwrap();
-            }),
-        ));
-        steps.push((
-            super::super::cost_report_db::DURATION_WINDOW_INDEX_MIGRATION_ID,
-            Box::new(|c| {
-                super::super::cost_report_db::migrate_duration_window_index(c).unwrap();
-            }),
-        ));
-        steps.push((
-            "20261120_1630_run_usage_unavailable",
-            Box::new(|c| {
-                c.execute_batch("ALTER TABLE work_runs ADD COLUMN usage_unavailable TEXT DEFAULT 'No provider token usage observed'")
-                    .unwrap();
-            }),
-        ));
-        steps.push((
-            "20261122_0615_execution_superseded_by_pr",
-            Box::new(|c| {
-                c.execute_batch("ALTER TABLE work_executions ADD COLUMN superseded_by_pr TEXT")
-                    .unwrap();
-            }),
-        ));
-        steps.push((
-            super::super::cost_report_db::OWNER_TASK_MIGRATION_ID,
-            Box::new(|c| {
-                super::super::cost_report_db::migrate_execution_owner_task(c).unwrap();
-            }),
-        ));
-        steps.push((
-            "20261127_2050_execution_experiment_arms",
-            Box::new(|c| {
-                c.execute_batch("ALTER TABLE work_executions ADD COLUMN experiment_arms TEXT")
-                    .unwrap();
-            }),
-        ));
-        steps.push((
-            "20261203_0643_execution_launch_evidence",
-            Box::new(|c| super::super::launch_evidence::migrate(c).unwrap()),
-        ));
-        steps.push((
-            "20261127_2052_run_context_shape",
-            Box::new(|c| {
-                c.execute_batch(
-                    "ALTER TABLE work_runs ADD COLUMN first_call_context_tokens INTEGER;
-                     ALTER TABLE work_runs ADD COLUMN first_call_cache_write_tokens INTEGER;
-                     ALTER TABLE work_runs ADD COLUMN peak_context_tokens INTEGER;
-                     ALTER TABLE work_runs ADD COLUMN compactions INTEGER;",
-                )
-                .unwrap();
-            }),
-        ));
-        steps.push((
-            super::super::run_rows::RUN_TOOL_CLASSES_MIGRATION_ID,
-            Box::new(|c| {
-                c.execute_batch("ALTER TABLE work_runs ADD COLUMN tool_calls_json TEXT")
-                    .unwrap();
-            }),
-        ));
-        steps.push((
-            "20261127_2200_review_batch_single_reviewer",
-            Box::new(|c| {
-                c.execute_batch(
-                    "ALTER TABLE pr_review_batches ADD COLUMN single_reviewer INTEGER NOT NULL DEFAULT 0;
-                     ALTER TABLE pr_review_batches ADD COLUMN delta_rereview_arm TEXT;",
-                )
-                .unwrap();
-            }),
-        ));
-        steps.push((
-            "20261122_0745_operator_question_supersede_close",
-            Box::new(|c| {
-                c.execute_batch("ALTER TABLE operator_questions ADD COLUMN supersede_close_json TEXT")
-                    .unwrap();
-            }),
-        ));
-        steps.push((
-            super::super::coordinator_usage::MIGRATION_ID,
-            Box::new(|c| {
-                super::super::coordinator_usage::migrate(c).unwrap();
-            }),
-        ));
-        steps.push((
-            "20261127_2215_coordinator_usage_facts",
-            Box::new(|c| super::super::coordinator_usage::migrate_facts(c).unwrap()),
-        ));
-        steps.push((
-            "20261127_2305_coordinator_usage_capture_state",
-            Box::new(|c| super::super::coordinator_usage::migrate_capture_state(c).unwrap()),
-        ));
-        steps.push((
-            super::super::coordinator_usage::FACTS_TYPED_AND_INDEXES_MIGRATION_ID,
-            Box::new(|c| super::super::coordinator_usage::migrate_facts_typed_and_indexes(c).unwrap()),
-        ));
-        steps.push((
-            super::super::finding_dispositions::MIGRATION_ID,
-            Box::new(|c| super::super::finding_dispositions::migrate(c).unwrap()),
-        ));
-        steps.push((
-            "20261202_0600_execution_provider_limit_cause",
-            Box::new(|c| {
-                c.execute_batch(
-                    "ALTER TABLE work_executions ADD COLUMN terminal_cause TEXT;
-                    ALTER TABLE work_executions ADD COLUMN provider_resume_id TEXT",
-                )
-                .unwrap();
-            }),
-        ));
-        steps.push((
-            "20261201_0300_attention_bound_pr_at_raise",
-            Box::new(|c| {
-                c.execute_batch("ALTER TABLE work_attention_items ADD COLUMN bound_pr_url_at_raise TEXT")
-                    .unwrap();
-            }),
-        ));
-        steps.push((
-            "20261202_1800_ci_failure_detail",
-            Box::new(|c| {
-                c.execute_batch("ALTER TABLE ci_remediations ADD COLUMN failure_detail TEXT")
-                    .unwrap();
-            }),
-        ));
-        steps.push((
-            "20261205_1800_ci_granted_attempt",
-            Box::new(|c| {
-                c.execute_batch("ALTER TABLE ci_remediations ADD COLUMN human_granted INTEGER NOT NULL DEFAULT 0")
-                    .unwrap();
-            }),
-        ));
-        steps.push((
-            super::super::review_scope_gate::PR_LINKS_MIGRATION_ID,
-            Box::new(|c| super::super::review_scope_gate::migrate_review_scope_decision_pr_links(c).unwrap()),
-        ));
-        steps.push((
-            "20261130_1630_review_scope_decisions",
-            Box::new(|c| super::super::review_scope_gate::migrate_review_scope_decisions(c).unwrap()),
-        ));
-        steps.push((
-            "20261204_2100_finding_decision_explanations",
-            Box::new(|c| super::super::finding_decision::migrate(c).unwrap()),
-        ));
-        steps.push((
-            super::super::finding_confirmation::MIGRATION_ID,
-            Box::new(|c| super::super::finding_confirmation::migrate(c).unwrap()),
-        ));
-        steps.push((
-            super::super::coordinator_usage::CONTEXT_EVENTS_MIGRATION_ID,
-            Box::new(|c| super::super::coordinator_usage::migrate_context_events(c).unwrap()),
-        ));
-        steps.push((
-            super::super::coordinator_usage::KIND_MIGRATION_ID,
-            Box::new(|c| super::super::coordinator_usage::migrate_kind(c).unwrap()),
-        ));
-        steps.push((
-            review_verdicts::HELD_BACK_FINDING_IDS_MIGRATION_ID,
-            Box::new(|c| review_verdicts::migrate_held_back_finding_ids(c).unwrap()),
-        ));
-        steps.push((
-            super::super::review_drivers::AGY_REVIEWER_ROLE_MIGRATION_ID,
-            Box::new(|c| super::super::review_drivers::migrate_agy_reviewer_role(c).unwrap()),
-        ));
-        steps.push((
-            super::super::question_dedup::MIGRATION_ID,
-            Box::new(|c| super::super::question_dedup::migrate(c).unwrap()),
-        ));
-        steps.push((
-            super::super::recurring_read_indexes::WORK_RUNS_CREATED_AT_INDEX_MIGRATION_ID,
-            Box::new(|c| {
-                super::super::recurring_read_indexes::migrate_work_runs_created_at_index(c).unwrap();
-            }),
-        ));
-        steps.push((
-            "20261203_0721_pr_head_observation_generation",
-            Box::new(|c| {
-                c.execute_batch(
-                    "ALTER TABLE tasks ADD COLUMN pr_head_observation_generation INTEGER NOT NULL DEFAULT 0;
-                    CREATE TRIGGER IF NOT EXISTS tasks_pr_head_observation_generation
-                    AFTER UPDATE OF pr_head_sha, ci_required_state, pr_status_observed_at ON tasks
-                    BEGIN
-                        UPDATE tasks SET pr_head_observation_generation = pr_head_observation_generation + 1
-                        WHERE id = NEW.id;
-                    END;",
-                )
-                .unwrap();
-            }),
-        ));
-        steps.push((
-            super::super::execution_launch_config::RUN_EXPERIMENT_MATCHES_MIGRATION_ID,
-            Box::new(|c| super::super::execution_launch_config::migrate_run_experiment_matches(c).unwrap()),
-        ));
-        steps.push((
-            "20261203_0516_operator_question_promotion_notifications",
-            Box::new(|c| super::super::question_dedup::migrate_promotion_notifications(c).unwrap()),
-        ));
-        steps.push((
-            super::super::schema_provider_credits::MIGRATION_ID,
-            Box::new(|c| super::super::schema_provider_credits::migrate(c).unwrap()),
-        ));
-        steps.push((
-            super::super::schema_gatekeeper::MIGRATION_ID,
-            Box::new(|c| super::super::schema_gatekeeper::migrate(c).unwrap()),
-        ));
-        steps.push((
-            super::super::conflict_stop::DECLARED_BLOCKER_MIGRATION_ID,
-            Box::new(|c| super::super::conflict_stop::migrate_declared_blocker(c).unwrap()),
-        ));
-        steps.push((
-            super::super::schema_gatekeeper::EVALUATION_ATTEMPTS_MIGRATION_ID,
-            Box::new(|c| super::super::schema_gatekeeper::migrate_evaluation_attempts(c).unwrap()),
-        ));
-        steps.push((
-            super::super::schema_gatekeeper_guard::MIGRATION_ID,
-            Box::new(|c| super::super::schema_gatekeeper_guard::migrate(c).unwrap()),
-        ));
-        steps.push((
-            super::super::attentions::lifecycle::MIGRATION_ID,
-            Box::new(|c| super::super::attentions::lifecycle::migrate(c).unwrap()),
-        ));
-        steps.push((
-            super::super::attentions::ANSWER_ACTOR_MIGRATION_ID,
-            Box::new(|c| super::super::attentions::migrate_answer_actor(c).unwrap()),
-        ));
-        steps.push((
-            super::super::review_batch_quota::MIGRATION_ID,
-            Box::new(|c| super::super::review_batch_quota::migrate(c).unwrap()),
-        ));
-        steps.push((
-            super::super::ci_failure_classifications::MIGRATION_ID,
-            Box::new(|c| super::super::ci_failure_classifications::migrate(c).unwrap()),
-        ));
-        steps.push((
-            super::super::ci_coordinator_judgement::MIGRATION_ID,
-            Box::new(|c| super::super::ci_coordinator_judgement::migrate(c).unwrap()),
-        ));
-        steps.push((
-            super::super::bg_coordinator::MIGRATION_ID,
-            Box::new(|c| super::super::bg_coordinator::migrate(c).unwrap()),
-        ));
-        steps.push((
-            "20261204_2310_preserve_gatekeeper_questions",
-            Box::new(|c| super::super::schema_gatekeeper::migrate_preserve_questions(c).unwrap()),
-        ));
-        steps.push((
-            super::super::finding_identity::MIGRATION_ID,
-            Box::new(|c| super::super::finding_identity::migrate(c).unwrap()),
-        ));
-        steps.push((
-            super::super::execution_guardrails::MIGRATION_ID,
-            Box::new(|c| super::super::execution_guardrails::migrate(c).unwrap()),
-        ));
-        steps.push((
-            super::super::schema_gatekeeper_withdrawal::MIGRATION_ID,
-            Box::new(|c| super::super::schema_gatekeeper_withdrawal::migrate(c).unwrap()),
-        ));
-        steps.push((
-            super::super::schema_gatekeeper::FOLLOWUP_PROPOSALS_TRIGGER_MIGRATION_ID,
-            Box::new(|c| super::super::schema_gatekeeper::migrate_followup_proposals_trigger(c).unwrap()),
-        ));
-        steps.push((
-            super::super::schema_gatekeeper::FOLLOWUP_MATERIALIZATIONS_MIGRATION_ID,
-            Box::new(|c| super::super::schema_gatekeeper::migrate_followup_materializations(c).unwrap()),
-        ));
+        // Include every build-collected `src/migrations/*.rs` module automatically;
+        // do not hand-append new migrations to the frozen pre-cutover list above.
+        for (_, spec) in registry::module_migrations() {
+            let apply = spec.apply;
+            steps.push((spec.id, Box::new(move |c| apply(c).unwrap())));
+        }
+        let unique_ids: std::collections::BTreeSet<&str> = steps.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            unique_ids.len(),
+            steps.len(),
+            "duplicate migration id in floor_tests expected steps"
+        );
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);
@@ -1657,6 +1586,13 @@ mod floor_tests {
         super::super::progression_candidates::migrate_views(&expected).unwrap();
         let before = capture(&expected);
         drop(expected);
+
+        let fresh = WorkDb::open_in_memory().unwrap();
+        let fresh_conn = fresh.connect().unwrap();
+        fresh_conn.execute_batch("CREATE TABLE sentinel (value TEXT)").unwrap();
+        assert_eq!(normalize(capture(&fresh_conn)), normalize(before.clone()));
+        drop(fresh_conn);
+        drop(fresh);
         let upgrade = |version: i32| {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("supported.db");

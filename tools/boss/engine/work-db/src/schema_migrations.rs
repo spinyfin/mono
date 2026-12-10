@@ -11,6 +11,57 @@ pub(super) struct Migration {
     pub apply: fn(&Connection) -> Result<()>,
 }
 
+/// Static declaration exported by each `src/migrations/<YYYYMMDD_HHMM_name>.rs`
+/// module. Per-file migrations never carry an integer `legacy_version`.
+#[derive(Clone, Copy)]
+pub(super) struct MigrationSpec {
+    pub id: &'static str,
+    pub apply: fn(&Connection) -> Result<()>,
+}
+
+/// Enforce the `YYYYMMDD_HHMM_short_snake_name` UTC naming rule for every
+/// non-legacy migration id so malformed or legacy-prefixed ids fail loudly.
+pub(super) fn validate_named_migration_id(id: &str) -> Result<()> {
+    ensure!(
+        !id.starts_with("00000000_0000_"),
+        "named database migration id {id:?} must not use the frozen legacy 00000000_0000_ prefix"
+    );
+    let bytes = id.as_bytes();
+    let valid_prefix = bytes.len() > 14
+        && bytes[..8].iter().all(u8::is_ascii_digit)
+        && bytes[8] == b'_'
+        && bytes[9..13].iter().all(u8::is_ascii_digit)
+        && bytes[13] == b'_';
+    ensure!(
+        valid_prefix,
+        "named database migration id {id:?} must use UTC YYYYMMDD_HHMM_short_snake_name format"
+    );
+    let year: u32 = id[0..4].parse().unwrap_or(0);
+    let month: u32 = id[4..6].parse().unwrap_or(0);
+    let day: u32 = id[6..8].parse().unwrap_or(0);
+    let hour: u32 = id[9..11].parse().unwrap_or(0);
+    let minute: u32 = id[11..13].parse().unwrap_or(0);
+    ensure!(
+        year >= 2026 && (1..=12).contains(&month) && (1..=31).contains(&day) && hour <= 23 && minute <= 59,
+        "named database migration id {id:?} has an out-of-range UTC timestamp prefix"
+    );
+    let suffix = &id[14..];
+    let valid_suffix = suffix.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && suffix
+            .as_bytes()
+            .last()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !suffix.contains("__");
+    ensure!(
+        valid_suffix,
+        "named database migration id {id:?} must have a lowercase snake_case suffix after YYYYMMDD_HHMM_"
+    );
+    Ok(())
+}
+
 pub(super) const CREATE_LEDGER: &str = "CREATE TABLE schema_migrations (
     id TEXT PRIMARY KEY NOT NULL,
     applied_at TEXT NOT NULL
@@ -36,6 +87,9 @@ fn record(conn: &Connection, id: &str) -> Result<()> {
 pub(super) fn apply(tx: &Transaction<'_>, migrations: &[Migration], legacy: Option<u32>) -> Result<()> {
     let mut known = BTreeMap::new();
     for migration in migrations {
+        if migration.legacy_version.is_none() {
+            validate_named_migration_id(&migration.id)?;
+        }
         ensure!(
             known.insert(migration.id.as_str(), migration).is_none(),
             "duplicate database migration id: {}",
