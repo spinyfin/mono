@@ -482,3 +482,387 @@ fn proposal_actions_are_ordered_replayable_and_denied_to_agents() {
         assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
     }
 }
+
+// Frozen before splitting the grouped contract arms. Compare each variant's
+// expression, including payload branches, independently of arm order/formatting.
+#[test]
+fn per_variant_contract_matches_the_original_table() {
+    fn compact(source: &str) -> String {
+        source
+            .lines()
+            .map(|line| line.split("//").next().unwrap())
+            .flat_map(str::chars)
+            .filter(|c| !c.is_whitespace() && *c != ',')
+            .collect()
+    }
+    let source = include_str!("request_contract.rs");
+    let table = source.split("    match request {").nth(1).unwrap();
+    let table = table.split("\n    }\n}").next().unwrap();
+    let rows: Vec<_> = table.split("\n        R::").skip(1).collect();
+    let names: Vec<_> = rows
+        .iter()
+        .map(|row| row.split([' ', '{', '(']).next().unwrap())
+        .collect();
+    assert!(!names.is_empty());
+    for pair in names.windows(2) {
+        assert!(pair[0] < pair[1], "contract arms must be unique and sorted: {pair:?}");
+    }
+    let actual: Vec<_> = rows
+        .iter()
+        .map(|row| compact(row.trim().trim_end_matches(',')))
+        .collect();
+    let expected = ORIGINAL_CONTRACT_TABLE
+        .split("\nR::")
+        .skip(1)
+        .map(|row| compact(row.trim().trim_end_matches(',')))
+        .collect::<Vec<_>>();
+    assert_eq!(actual.len(), expected.len(), "request variant inventory changed");
+    for (actual, expected) in actual.iter().zip(&expected) {
+        assert_eq!(actual, expected, "per-variant replay/admission/access contract changed");
+    }
+}
+
+const ORIGINAL_CONTRACT_TABLE: &str = r#"
+R::AbandonCiRemediation { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::AbandonConflictResolution { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::AcceptDeferredScopeAttention { .. } => ordered_unreplayable(
+            WorkerAccess::Redirect(WorkerRedirect::DeferredScope),
+            ProgressionAccess::Deny,
+        ),
+R::ActionAttentionGroup { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::AddDependency { .. } => ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::AddHost { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::AddHostTag { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::AnswerAttention { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::AnswerOperatorQuestion { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::AuditProductEffort { .. } => bulk_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::CancelExecution { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::ClassifyCiRemediation { .. } => ordered_unreplayable(WorkerAccess::Allow, ProgressionAccess::Deny),
+R::ClearPredecessor { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::CommentsApproveEdit { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::CommentsBannerState { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::CommentsCreate { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::CommentsDismiss { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::CommentsDismissEdit { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::CommentsGet { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::CommentsList { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::CommentsPostAnswer { .. } => ordered_unreplayable(WorkerAccess::Allow, ProgressionAccess::Deny),
+R::CommentsPostFollowup { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::CommentsRecordGuideOutcome { .. } => ordered_unreplayable(WorkerAccess::Allow, ProgressionAccess::Deny),
+R::CommentsResolve { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::CommentsReviseDoc { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::CommentsSetIntent { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::CommentsSetStatus { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::CommentsUpdateAnchor { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::CoordinatorChat { operation } => match operation {
+            CoordinatorChatOperation::Fetch { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+            CoordinatorChatOperation::Send { .. }
+            | CoordinatorChatOperation::Cancel
+            | CoordinatorChatOperation::AnswerPermission { .. } => {
+                ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny)
+            }
+        },
+R::CreateAttention { .. } => ordered_unreplayable(
+            WorkerAccess::Redirect(WorkerRedirect::Attention),
+            ProgressionAccess::Deny,
+        ),
+R::CreateAttentionItem { .. } => ordered_unreplayable(
+            WorkerAccess::Redirect(WorkerRedirect::Attention),
+            ProgressionAccess::Deny,
+        ),
+R::CreateAutomation { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::CreateAutomationTask { .. } => ordered_unreplayable(WorkerAccess::Allow, ProgressionAccess::Deny),
+R::CreateChore { input } => guarded_create(
+            input.force_duplicate,
+            WorkerAccess::Redirect(WorkerRedirect::FollowupTask),
+            ProgressionAccess::Deny,
+        ),
+R::CreateDecision { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::CreateExecution { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::CreateIdea { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::CreateInvestigation { input } => guarded_create(
+            input.force_duplicate,
+            WorkerAccess::Redirect(WorkerRedirect::FollowupTask),
+            ProgressionAccess::Deny,
+        ),
+R::CreateManyChores { .. } => ordered_unreplayable(
+            WorkerAccess::Redirect(WorkerRedirect::FollowupTask),
+            ProgressionAccess::Deny,
+        ),
+R::CreateManyTasks { .. } => ordered_unreplayable(
+            WorkerAccess::Redirect(WorkerRedirect::FollowupTask),
+            ProgressionAccess::Deny,
+        ),
+R::CreateProduct { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::CreateProject { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::CreateRevision { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::CreateRun { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::CreateTask { input } => guarded_create(
+            input.force_duplicate,
+            WorkerAccess::Redirect(WorkerRedirect::FollowupTask),
+            ProgressionAccess::Deny,
+        ),
+R::CreateTaskFromDeferredScopeAttention { .. } => ordered_unreplayable(
+            WorkerAccess::Redirect(WorkerRedirect::DeferredScope),
+            ProgressionAccess::Deny,
+        ),
+R::DebugLiveStatusPipeline => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::DeleteAutomation { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::DeleteIdea { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::DeleteWorkItem { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::DisableAutomation { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::DismissAttention { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::DismissOperatorQuestion { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::EnableAutomation { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::EngineResponse { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::EvaluateDispatchAdmission { .. } => bulk_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::EvaluateEditorialRules { .. } => bulk_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ExecutionTranscript { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::FindWorkItemsByPr { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::FocusWorkerPane { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GenerateReviewGuide { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GetAttentionGroup { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::GetAttentionItem { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::GetAutomation { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetAutomationOpenTaskCount { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetAutomationState => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetCiBudget { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetCiRemediation { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetCodexSolPercentage => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GetConditions => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GetConflictHotspots { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetConflictResolution { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetConflictRules { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::GetCoordinatorConversation(_) => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetCoordinatorHandoff { redeliver } => RequestContract::new(
+            if *redeliver {
+                ReplayContract::Never
+            } else {
+                ReplayContract::Always
+            },
+            AdmissionLane::Bulk,
+            WorkerAccess::Coordinator,
+            ProgressionAccess::Deny,
+        ),
+R::GetCostWindowReport { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetDecision { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::GetDispatchConcurrency => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GetDispatchFocus => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GetDispatchState => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GetDriverQuotaUsage { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GetDriverTrafficSplit => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GetEngineHealth => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GetEnginePoolConfig => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GetEngineVersion => live_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::GetExecution { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::GetExecutionLaunchPrompt { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GetExperimentOutcomes { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetFindingDispositionReport { filter } => {
+            if filter.work_item_id.is_some() {
+                bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow)
+            } else {
+                bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny)
+            }
+        }
+R::GetGatekeeperDigest { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetGatekeeperEvent { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetHost { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GetIdea { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetOffsiteBackup => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GetPrBody { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::GetPrStatus { refresh, .. } => RequestContract::new(
+            ReplayContract::Always,
+            if *refresh {
+                AdmissionLane::Ordered
+            } else {
+                AdmissionLane::Bulk
+            },
+            WorkerAccess::Allow,
+            ProgressionAccess::Allow,
+        ),
+R::GetProductDesignDoc { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::GetReviewDrivers => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GetReviewGuideContent { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GetReviewGuideSummary { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GetReviewYieldReport(_) => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetRun { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::GetRunHistory(_) => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetSelectedProduct => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GetSettings => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GetSolComparisonReport { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetStuckReport { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetTaskRuntime { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GetTokenUsageRows(_) => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetTokenUsageSeries(_) => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetTopCostConsumers { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetWorkItem { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::GetWorkItemByShortId { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::GetWorkItemCostReport { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetWorkRuntimePatch { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::GetWorkTree { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::GetWorkerContext { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::GitHubAuthCancel => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GitHubAuthDisconnect => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GitHubAuthStart => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GitHubAuthStatus => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GraduateIdea { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GrantCiFixAttempt(_) => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::HoldRun { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::InterruptWorkerPane { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::KickPrReconcilers => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::LinkWorkItemExternalRef { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::ListAnswerAgentRuns { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::ListAttachments { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::ListAttachmentsForWorkItem { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::ListAttentionGroups { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::ListAttentionItems { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::ListAttentionItemsForWorkItem { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::ListAttentionMerges { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ListAutomationDedupSuppressions { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ListAutomationRuns { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ListAutomationTasks { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ListAutomations { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ListChores { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::ListCiRemediations { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ListConflictResolutions { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ListCoordinatorGuidance { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ListCriticalPriorityRequests => ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::ListDecisions { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::ListDeferredScopeAttentions { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::ListDependencies { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::ListDependenciesDetailed { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::ListEditorialActions { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ListEngineAttempts { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::ListExecutions { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::ListFeatureFlags => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::ListHostedPaneStatuses => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::ListHosts => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::ListIdeas { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ListLiveStatusDisabledSlots => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::ListOperatorQuestions { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::ListPlannerRuns { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ListProductDesignDocs { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::ListProducts => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::ListProjects { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::ListProposals { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::ListRevisions { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::ListRuns { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::ListTaskFieldAudit { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::ListTasks { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::ListTmuxWorkerStatuses => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::ListWorkerLiveStates => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::MarkCiRemediationFailed { .. } => ordered_unreplayable(WorkerAccess::Allow, ProgressionAccess::Deny),
+R::MarkCiRemediationNoop { .. } => ordered_unreplayable(WorkerAccess::Allow, ProgressionAccess::Deny),
+R::MarkCiRemediationRetriggered { .. } => ordered_unreplayable(WorkerAccess::Allow, ProgressionAccess::Deny),
+R::MarkCiRemediationSucceededViaRebase { .. } => {
+            ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny)
+        }
+R::MarkConflictResolutionFailed { .. } => ordered_unreplayable(WorkerAccess::Allow, ProgressionAccess::Deny),
+R::MergeWhenReady { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::MetricsListLive => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::MetricsReset { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::MetricsShowLive { .. } => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::MoveWorkItemOnBoard { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::OpenDocument { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::OpenLiveWorkspaceTerminal { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::OpenReviewTerminal { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::ParkWorkItem { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::PlanProject { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ProbeRun { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::ProbeStatus { .. } => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::QueryExecutions { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ReadCiJobLog { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ReapRun { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::RecheckWorkerLiveness { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::RecordEffortEscalation { .. } => ordered_unreplayable(
+            WorkerAccess::Redirect(WorkerRedirect::EffortEscalation),
+            ProgressionAccess::Deny,
+        ),
+R::RecordProducerSideConflict { .. } => ordered_unreplayable(WorkerAccess::Allow, ProgressionAccess::Deny),
+R::RecreateCoordinator { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::RegisterAppSession => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::RegisterCapabilities { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ReleaseHoldRun { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ReleaseProject { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ReleaseReviewTerminal { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::RemoveDependency { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::RemoveHost { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::RemoveHostTag { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::ReorderProjectTasks { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::ReportCoordinatorDraftState { .. } => {
+            ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny)
+        }
+R::ReportSelectedProduct { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::RequestCriticalPriority { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::RequestExecution { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::RequestWorkerPaneAttach { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ResolveCriticalPriorityRequest { .. } => {
+            ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny)
+        }
+R::ResolveExecutionLabels { .. } => bulk_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ResolveGatekeeperEvent { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ResolveProjectDesignDoc { .. } => bulk_unreplayable(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::RestoreWorkItem { .. } => ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::RetirePane { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::RetryCiJob { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::RetryCiRemediation { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::RetryConflictResolution { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::RetryReviewGuide { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::RevealWorkItem { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::RevokeDecision { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::RunAutomation { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::SendInputToWorker { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::SetAutomationPaused { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::SetCiBudget { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::SetCodexSolPercentage { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::SetCoordinatorHandoff { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::SetDispatchConcurrency { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::SetDispatchPaused { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::SetDriverTrafficSplit { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::SetFeatureFlag { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::SetHostEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::SetLiveStatusEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::SetOffsiteBackup { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::SetProductDefaultDriver { .. } => ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::SetProductDefaultModel { .. } => ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::SetProductEditorialRules { .. } => ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::SetProductExternalTracker { .. } => ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::SetProductMergeMechanism { .. } => ordered_replayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::SetProjectDesignDoc { .. } => ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny),
+R::SetReviewDrivers { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::SetSetting { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::SetTaskDocPointer { .. } => ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny),
+R::Shutdown { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::SpawnCapabilityRestored => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::StartProjectPostmortem { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::StopRun { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::SubmitAttachment { .. } => ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Deny),
+R::SubmitProposal { .. } => ordered_replayable(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::Subscribe { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::SupersedeDecision { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::SyncProductExternalTracker { .. } => {
+            ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny)
+        }
+R::TailRunTranscript { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::TriageFollowupProposal { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::TriggerPrReview { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::TrunkSetToken { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::TrunkStatus => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::UnlinkWorkItemExternalRef { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::UnpopulateProject { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::UnsetFeatureFlag { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::Unsubscribe { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::UpdateAutomation { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::UpdateDispatchFocus { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::UpdateIdea { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::UpdateWorkItem { patch, .. } => RequestContract::new(
+            ReplayContract::Never,
+            AdmissionLane::Ordered,
+            update_work_item_worker_access(patch),
+            ProgressionAccess::Deny,
+        ),
+R::VerifyCoordinatorResetRequest { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::WorkerPoolSummary => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::WorkspacePoolSummary => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::WriteGatekeeperNotes { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+"#;

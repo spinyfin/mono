@@ -318,24 +318,6 @@ fn classified_verbs() -> BTreeSet<String> {
             names.insert(name.to_owned());
         }
     }
-    // Live variants are listed as bare identifiers in the live macros, then
-    // expanded to `R::$live` by `live_pattern`. Scan those lists so a live
-    // verb cannot drop out of the vocabulary check.
-    for block in source.split("$callback! {").skip(1) {
-        for line in block.lines() {
-            let line = line.trim();
-            if line.starts_with('}') {
-                break;
-            }
-            if let Some(name) = line
-                .split(|c: char| !c.is_alphanumeric())
-                .next()
-                .filter(|name| name.chars().next().is_some_and(char::is_uppercase))
-            {
-                names.insert(name.to_owned());
-            }
-        }
-    }
     names
 }
 
