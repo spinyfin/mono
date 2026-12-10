@@ -148,6 +148,7 @@ mod tests {
         );
 
         let preserve = recovery::PreserveOutcome {
+            discarded_missing_workspace: false,
             tip: Some(recovery::PreservedTip {
                 change_id: change.clone(),
                 commit_id: commit.clone(),
@@ -177,6 +178,21 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<recovery::PreserveOutcome>(serde_json::to_value(&preserve).unwrap()).unwrap(),
             preserve
+        );
+
+        let discarded = recovery::PreserveOutcome {
+            discarded_missing_workspace: true,
+            ..Default::default()
+        };
+        let discarded_json = serde_json::json!({
+            "discarded_missing_workspace": true,
+            "tip": null,
+            "inspect": null
+        });
+        assert_eq!(serde_json::to_value(&discarded).unwrap(), discarded_json);
+        assert_eq!(
+            serde_json::from_value::<recovery::PreserveOutcome>(discarded_json).unwrap(),
+            discarded
         );
 
         let restore = recovery::RestoreReport::builder()

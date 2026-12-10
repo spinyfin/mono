@@ -1022,6 +1022,14 @@ enum DoctorAction {
 
 #[derive(Subcommand, Debug)]
 enum WorkAction {
+    /// Preserve an orphaned predecessor and clear its stuck recovery wait.
+    ClearPredecessor {
+        #[arg(value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
+        work_item_id: String,
+        /// Accept loss only when the predecessor workspace or working copy is gone.
+        #[arg(long)]
+        discard_predecessor_work: bool,
+    },
     /// Request the engine schedule a work item for execution.
     Start {
         #[arg(value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
@@ -1437,6 +1445,13 @@ async fn dispatch(cli: Cli) -> Result<()> {
             )
             .await
         }
+        Command::Work {
+            action:
+                WorkAction::ClearPredecessor {
+                    work_item_id,
+                    discard_predecessor_work,
+                },
+        } => agents::clear_predecessor(&cli.socket_path, cli.json, work_item_id, discard_predecessor_work).await,
         Command::Work {
             action: WorkAction::Cancel { execution_id },
         } => agents::work_cancel(&cli.socket_path, cli.json, execution_id).await,

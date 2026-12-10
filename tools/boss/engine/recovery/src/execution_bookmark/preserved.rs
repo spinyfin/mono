@@ -16,6 +16,9 @@ pub struct PreservedTip {
 /// must not hold the lease.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PreserveOutcome {
+    /// An operator explicitly accepted loss of a missing working copy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub discarded_missing_workspace: bool,
     pub tip: Option<PreservedTip>,
     pub inspect: Option<PreserveInspect>,
 }
@@ -69,6 +72,12 @@ pub fn preserved_archive_prefix(execution_id: &str) -> String {
 pub enum WorkspaceTipSource {
     /// The workspace still belongs to this execution. Snapshot live `@`.
     Live,
+    /// Operator recovery requires the working copy; missing work needs explicit consent.
+    Operator {
+        discard_missing: bool,
+        /// Cube no longer lists this workspace; never read an unowned checkout.
+        require_missing: bool,
+    },
     /// The workspace no longer holds this execution's lease and nothing proves
     /// it never had another holder. Resolve the registered tip as of this
     /// execution's last confirmed lease time. Work the boundary tip does not
@@ -259,7 +268,7 @@ async fn historical_workspace_tip(
 ) -> Result<WorkspaceTip> {
     let (boundary, ownership) = match tip_source {
         WorkspaceTipSource::LeaseBoundary { unix_millis, ownership } => (Some(unix_millis), Some(ownership)),
-        WorkspaceTipSource::Live => (None, None),
+        WorkspaceTipSource::Live | WorkspaceTipSource::Operator { .. } => (None, None),
         WorkspaceTipSource::UnknownBoundary => return Ok(WorkspaceTip::default()),
     };
     let name = workspace
@@ -542,6 +551,7 @@ fn inspect(
     reason: impl Into<String>,
 ) -> PreserveOutcome {
     PreserveOutcome {
+        discarded_missing_workspace: false,
         tip: existing.cloned(),
         inspect: Some(PreserveInspect {
             existing_commit_id: existing.map(|tip| tip.commit_id.clone()),
@@ -745,6 +755,31 @@ pub async fn preserve_from(
     since_unix: Option<i64>,
     tip_source: WorkspaceTipSource,
 ) -> Result<PreserveOutcome> {
+    let tip_source = if let WorkspaceTipSource::Operator {
+        discard_missing,
+        require_missing,
+    } = tip_source
+    {
+        if !jj.workspace_exists(&workspace.join(".jj/working_copy")).await? {
+            ensure!(
+                discard_missing,
+                "predecessor workspace or working copy is gone at {}; use --discard-predecessor-work to accept its loss",
+                workspace.display()
+            );
+            return Ok(PreserveOutcome {
+                discarded_missing_workspace: true,
+                tip: recorded.cloned(),
+                inspect: None,
+            });
+        }
+        ensure!(
+            !require_missing,
+            "predecessor working copy still exists but cube cannot confirm its ownership"
+        );
+        WorkspaceTipSource::Live
+    } else {
+        tip_source
+    };
     let resolved = workspace_tip(jj, record, workspace, since_unix, tip_source).await?;
     quarantine(jj, record, &resolved.unsafe_commits).await?;
     let unclaimed = resolved.unclaimed;
@@ -906,6 +941,7 @@ async fn preserve_resolved(
         }
         if count == 0 || contained_variant {
             return Ok(PreserveOutcome {
+                discarded_missing_workspace: false,
                 tip: retained,
                 inspect: None,
             });
@@ -926,6 +962,7 @@ async fn preserve_resolved(
                 "recorded preserved commit is hidden; bookmarking the new workspace tip"
             );
             return Ok(PreserveOutcome {
+                discarded_missing_workspace: false,
                 tip: Some(PreservedTip {
                     change_id: workspace_ids.trim().to_owned(),
                     commit_id: tip.to_owned(),
@@ -946,6 +983,7 @@ async fn preserve_resolved(
         if count > 0 {
             point_bookmark(jj, &record.repo_path, &name, tip, true).await?;
             return Ok(PreserveOutcome {
+                discarded_missing_workspace: false,
                 tip: Some(PreservedTip {
                     change_id: workspace_ids.trim().to_owned(),
                     commit_id: tip.to_owned(),
@@ -961,6 +999,7 @@ async fn preserve_resolved(
             });
         }
         return Ok(PreserveOutcome {
+            discarded_missing_workspace: false,
             tip: None,
             inspect: Some(PreserveInspect {
                 existing_commit_id: Some(recorded.commit_id),
@@ -977,6 +1016,7 @@ async fn preserve_resolved(
                 point_bookmark(jj, &record.repo_path, &name, &kept.commit_id, true).await?;
             }
             return Ok(PreserveOutcome {
+                discarded_missing_workspace: false,
                 tip: retained,
                 inspect: None,
             });
@@ -990,6 +1030,7 @@ async fn preserve_resolved(
         point_bookmark(jj, &record.repo_path, &name, tip, bookmark_missing).await?;
     }
     Ok(PreserveOutcome {
+        discarded_missing_workspace: false,
         tip: Some(PreservedTip {
             change_id: workspace_ids.trim().to_owned(),
             commit_id: tip.to_owned(),

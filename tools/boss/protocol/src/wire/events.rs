@@ -617,6 +617,10 @@ pub enum FrontendEvent {
     /// release, cube workspace release) is asynchronous.
     #[worker(transform = execution_cancelled)]
     ExecutionCancelled { execution: WorkExecution },
+    /// Operator recovery completed; this response is never broadcast to workers.
+    #[worker(passthrough)]
+    PredecessorCleared { message: String },
+
     /// Engine confirms a manual orphan reap. The execution row is now
     /// in the terminal `orphaned` status; its cube workspace lease has
     /// intentionally been left intact so a fresh execution can resume
