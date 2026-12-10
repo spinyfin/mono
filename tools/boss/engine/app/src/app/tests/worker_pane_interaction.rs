@@ -139,7 +139,7 @@ async fn send_input_is_unaffected_by_a_driver_pin_change_after_launch() {
         .register_tmux_run_slot(&run_id, 7, "boss-7");
     register_tmux_identity_for_test(&server_state, &run_id, "boss-7", TEST_SPAWN_TOKEN);
     let runner = Arc::new(RecordingPaneRunner::new("boss-7").echo_last_paste());
-    *server_state.pane_delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
     assert_eq!(
         server_state
             .send_input_to_worker(&run_id, "/help\n".into())
@@ -158,7 +158,7 @@ async fn send_input_to_tmux_worker_pastes_multiline_text_and_confirms_delivery()
         .register_tmux_run_slot(&run_id, 7, "boss-tmux-send");
     register_tmux_identity_for_test(&server_state, &run_id, "boss-tmux-send", TEST_SPAWN_TOKEN);
     let runner = Arc::new(RecordingPaneRunner::alive("claude", "boss-tmux-send"));
-    *server_state.pane_delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
 
     // The runner notification proves the waiter has been registered and the
     // tmux write has started before we emit the hook that makes this a
@@ -305,7 +305,7 @@ async fn send_input_refuses_a_dead_tmux_pane() {
         .register_tmux_run_slot(&run_id, 1, "boss-tmux-driver-exited");
     register_tmux_identity_for_test(&server_state, &run_id, "boss-tmux-driver-exited", TEST_SPAWN_TOKEN);
     let runner = Arc::new(RecordingPaneRunner::session_gone("boss-tmux-driver-exited"));
-    *server_state.pane_delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
 
     let (teardown, _) = super::tmux_stub::fake_tmux([super::tmux_stub::failure("session not found")]);
     server_state.set_tmux_override_for_test(teardown);
@@ -378,7 +378,7 @@ async fn send_input_refuses_a_tmux_pane_reported_dead() {
         .register_tmux_run_slot(&run_id, 1, "boss-tmux-pane-dead");
     register_tmux_identity_for_test(&server_state, &run_id, "boss-tmux-pane-dead", TEST_SPAWN_TOKEN);
     let runner = Arc::new(RecordingPaneRunner::pane_reported_dead("boss-tmux-pane-dead"));
-    *server_state.pane_delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
 
     let err = server_state
         .send_input_to_worker(&run_id, "do not write this to a dead pane".into())
@@ -424,7 +424,7 @@ async fn mid_turn_probe_to_a_tmux_pane_running_a_foreground_child_is_not_orphane
         .register_tmux_run_slot(&run_id, 2, "boss-tmux-foreground-child");
     register_tmux_identity_for_test(&server_state, &run_id, "boss-tmux-foreground-child", TEST_SPAWN_TOKEN);
     let runner = Arc::new(RecordingPaneRunner::alive("bazel", "boss-tmux-foreground-child"));
-    *server_state.pane_delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
 
     let probe_id = server_state.queue_probe(run_id.clone(), "status update".into(), false);
     let post_tool_use = IncomingHookEvent::for_test(
@@ -482,7 +482,7 @@ async fn send_input_refuses_a_tmux_pane_whose_spawn_token_no_longer_matches() {
         .register_tmux_run_slot(&run_id, 1, "boss-tmux-recycled");
     register_tmux_identity_for_test(&server_state, &run_id, "boss-tmux-recycled", TEST_SPAWN_TOKEN);
     let runner = Arc::new(RecordingPaneRunner::spawn_token_mismatch("boss-tmux-recycled"));
-    *server_state.pane_delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
 
     let err = server_state
         .send_input_to_worker(&run_id, "must not reach a foreign agent's pane".into())
@@ -1143,7 +1143,7 @@ async fn resubmit_prompt_presses_enter_not_c_m() {
     let run_id = register_idle_worker_with_driver(&server_state, 7, None);
     register_tmux_identity_for_test(&server_state, &run_id, "boss-resubmit", TEST_SPAWN_TOKEN);
     let runner = Arc::new(RecordingPaneRunner::alive("claude", "boss-resubmit"));
-    *server_state.pane_delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
 
     server_state.resubmit_prompt(&run_id).await.expect("resubmit");
 
@@ -1228,7 +1228,7 @@ async fn declaration_ask_waits_for_stop_without_interrupting_a_tool_or_open_turn
             .count(),
         3
     );
-    let replies = server_state.in_flight_probes.lock().unwrap();
+    let replies = server_state.pane.in_flight_probes.lock().unwrap();
     assert!(
         replies
             .get(&run_id)
@@ -1259,7 +1259,9 @@ async fn declared_wait_cancels_a_queued_completion_ask_but_preserves_human_probe
     let queuer = crate::app::probes::ServerStateProbeQueuer::default();
     queuer.set_server_state(Arc::downgrade(&server_state));
     assert!(queuer.queue_probe_at_turn_boundary(&run_id, "declare completion"));
-    let ask = server_state.pending_probes.lock().unwrap()[&run_id][0].probe_id.clone();
+    let ask = server_state.pane.pending_probes.lock().unwrap()[&run_id][0]
+        .probe_id
+        .clone();
     let human = server_state.queue_probe(run_id.clone(), "status question".into(), false);
     server_state
         .wait_registry

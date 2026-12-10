@@ -445,7 +445,7 @@ pub(super) fn tmux_hosted(server_state: &Arc<ServerState>, run_id: &str, slot_id
     if server_state.work_db.get_execution(run_id).is_ok() {
         register_tmux_identity_for_test(server_state, run_id, session_name, SPAWN_TOKEN);
     }
-    *server_state.pane_delivery_tmux_override.write().unwrap() =
+    *server_state.pane.delivery_tmux_override.write().unwrap() =
         Some(super::tmux_stub::tmux_with_runner(runner.clone()));
     runner
 }
@@ -1323,7 +1323,7 @@ fn pane_showing(server_state: &Arc<ServerState>, run_id: &str, slot_id: u8, pane
     server_state
         .worker_registry
         .register_tmux_run_slot(run_id, slot_id, "boss-probe-interrupt");
-    *server_state.pane_delivery_tmux_override.write().unwrap() = Some(
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(
         Tmux::with_runner_and_socket(
             "/usr/bin/tmux",
             Arc::new(ScriptedCapture(pane_text.to_owned())),
@@ -1596,7 +1596,7 @@ async fn interrupting_probe_does_not_cut_the_turn_when_tmux_identity_is_missing(
     server_state
         .worker_registry
         .register_tmux_run_slot(&run_id, 22, session_name);
-    *server_state.pane_delivery_tmux_override.write().unwrap() =
+    *server_state.pane.delivery_tmux_override.write().unwrap() =
         Some(super::tmux_stub::tmux_with_runner(runner.clone()));
 
     let probe_id = server_state.queue_probe(run_id.clone(), "should never land".into(), false);
@@ -1809,7 +1809,7 @@ async fn buffered_busy_send_is_an_error_and_must_not_be_requeued() {
     let runner = Arc::new(
         RecordingPaneRunner::with_identity("boss-probe-interrupt", "probe-interrupt-test-token").capture_text("❯ \n"),
     );
-    *state.pane_delivery_tmux_override.write().unwrap() = Some(super::tmux_stub::tmux_with_runner(runner.clone()));
+    *state.pane.delivery_tmux_override.write().unwrap() = Some(super::tmux_stub::tmux_with_runner(runner.clone()));
     let err = state
         .send_input_to_worker_with_receipt(&run_id, "busy send".into())
         .await
@@ -1999,7 +1999,7 @@ async fn refused_native_interrupt_keeps_queued_probes() {
         RecordingPaneRunner::with_identity("boss-probe-interrupt", "probe-interrupt-test-token")
             .pause_capture(pause.clone()),
     );
-    *state.pane_delivery_tmux_override.write().unwrap() = Some(super::tmux_stub::tmux_with_runner(runner.clone()));
+    *state.pane.delivery_tmux_override.write().unwrap() = Some(super::tmux_stub::tmux_with_runner(runner.clone()));
     let first = state.queue_probe_resolving_worker_signal(run.clone(), "urgent".into(), false, true);
     let mut probe = state
         .try_reserve_specific_probe_for_delivery(&run, &first, None, 0)
@@ -2034,7 +2034,7 @@ async fn kiro_transport_error_releases_only_its_permit_and_allows_retry() {
         recording: runner.clone(),
         fail: true.into(),
     });
-    *state.pane_delivery_tmux_override.write().unwrap() =
+    *state.pane.delivery_tmux_override.write().unwrap() =
         Some(Tmux::with_runner_and_socket("/usr/bin/tmux", transport, boss_tmux::TEST_SOCKET_PATH).unwrap());
     let text = "first line\nsecond line";
     let error = state.send_pane_text_checked(&run, 3, text).await.unwrap_err();
@@ -2152,7 +2152,7 @@ fn attach_approval_stand_in(
         tool_executed: tool_executed.clone(),
         messages_path: messages_path.to_path_buf(),
     });
-    *state.pane_delivery_tmux_override.write().unwrap() =
+    *state.pane.delivery_tmux_override.write().unwrap() =
         Some(Tmux::with_runner_and_socket("/usr/bin/tmux", stand_in.clone(), boss_tmux::TEST_SOCKET_PATH).unwrap());
     state.set_tmux_override_for_test(
         Tmux::with_runner_and_socket("/usr/bin/tmux", stand_in, boss_tmux::TEST_SOCKET_PATH).unwrap(),

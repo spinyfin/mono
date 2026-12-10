@@ -134,7 +134,7 @@ async fn a_parked_codex_write_that_starts_no_turn_is_a_failed_delivery() {
     let runner = std::sync::Arc::new(
         super::tmux_stub::RecordingPaneRunner::new("boss-6").capture_text("› push your branch\n\n  gpt-6-astra"),
     );
-    *server_state.pane_delivery_tmux_override.write().unwrap() =
+    *server_state.pane.delivery_tmux_override.write().unwrap() =
         Some(super::tmux_stub::tmux_with_runner(runner.clone()));
     let queuer = ServerStateProbeQueuer::default();
     queuer.set_server_state(Arc::downgrade(&server_state));
@@ -250,7 +250,7 @@ async fn a_pane_left_in_a_tmux_mode_is_taken_out_of_it_before_the_write() {
         .register_tmux_run_slot(&run_id, SLOT, "boss-6");
     register_tmux_identity_for_test(&server_state, &run_id, "boss-6", super::tmux_stub::TEST_SPAWN_TOKEN);
     let runner = std::sync::Arc::new(super::tmux_stub::RecordingPaneRunner::in_copy_mode("boss-6"));
-    *server_state.pane_delivery_tmux_override.write().unwrap() =
+    *server_state.pane.delivery_tmux_override.write().unwrap() =
         Some(super::tmux_stub::tmux_with_runner(runner.clone()));
     server_state.queue_probe(run_id.clone(), "push your branch".into(), false);
 
@@ -503,7 +503,7 @@ async fn confirmation_during_capture(confirm_at: u32, expected_returns: usize) {
     let (run, _) = parked_claude_worker(&server);
     let pause = Arc::new(super::tmux_stub::ProbePause::default());
     let runner = Arc::new(super::tmux_stub::RecordingPaneRunner::new("boss-6").pause_capture(pause.clone()));
-    *server.pane_delivery_tmux_override.write().unwrap() = Some(super::tmux_stub::tmux_with_runner(runner.clone()));
+    *server.pane.delivery_tmux_override.write().unwrap() = Some(super::tmux_stub::tmux_with_runner(runner.clone()));
     let probe = server.queue_probe(run.clone(), "push your branch".into(), false);
     server.try_reserve_probe_for_delivery(&run, None, 0).unwrap();
     server.set_probe_lifecycle(&probe, ProbeDeliveryState::Consumed);
@@ -546,7 +546,7 @@ async fn mid_turn_parked_write(capture: &'static str) {
     server.worker_registry.register_tmux_run_slot(&run, SLOT, "boss-6");
     register_tmux_identity_for_test(&server, &run, "boss-6", super::tmux_stub::TEST_SPAWN_TOKEN);
     let runner = Arc::new(super::tmux_stub::RecordingPaneRunner::new("boss-6").capture_text(capture));
-    *server.pane_delivery_tmux_override.write().unwrap() = Some(super::tmux_stub::tmux_with_runner(runner.clone()));
+    *server.pane.delivery_tmux_override.write().unwrap() = Some(super::tmux_stub::tmux_with_runner(runner.clone()));
     let probe = server.queue_probe(run.clone(), "push your branch".into(), false);
     let event = hook(
         WorkerEvent::PostToolUse {
@@ -746,6 +746,7 @@ async fn a_failed_parked_write_leaves_the_attention_open_and_clears_the_tag() {
     assert_eq!(attention_status(&server, &run, &attention), "open");
     assert!(
         !server
+            .pane
             .probe_worker_signal_resolution
             .lock()
             .unwrap()

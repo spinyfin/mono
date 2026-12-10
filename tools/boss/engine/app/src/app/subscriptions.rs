@@ -50,7 +50,7 @@ pub(super) async fn handle_subscribe(ctx: Dispatch, req: FrontendRequest) {
             .iter()
             .filter_map(|topic| boss_protocol::pane_capture_topic_run(topic))
         {
-            server_state.pane_viewers.viewer_joined(&server_state, run_id).await;
+            server_state.pane.viewers.viewer_joined(&server_state, run_id).await;
         }
         send_response(
             &sink,
@@ -80,7 +80,7 @@ pub(super) async fn handle_unsubscribe(ctx: Dispatch, req: FrontendRequest) {
             .iter()
             .any(|topic| boss_protocol::pane_capture_topic_run(topic).is_some())
         {
-            server_state.pane_viewers.viewers_may_have_left().await;
+            server_state.pane.viewers.viewers_may_have_left().await;
         }
         send_response(&sink, &request_id, FrontendEvent::Unsubscribed { topics });
     }

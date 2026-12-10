@@ -1123,7 +1123,7 @@ fn corroborate_slot_tmux_adopted(server_state: &ServerState, execution_id: &str,
         .unwrap();
     let replies = adopted_tmux_replies(&session, &token);
     let (tmux, _) = super::tmux_stub::fake_tmux(replies);
-    *server_state.pane_delivery_tmux_override.write().unwrap() = Some(tmux);
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(tmux);
 }
 
 fn adopted_tmux_replies(session: &str, token: &str) -> Vec<boss_tmux::CommandOutput> {
@@ -1181,7 +1181,7 @@ async fn retire_preserves_replacement_assigned_during_tmux_probe() {
     server.work_db.mark_execution_orphaned(&run, "worker exited").unwrap();
     let (tmux, runner) = super::tmux_stub::fake_tmux(adopted_tmux_replies("boss-1-occupancy", &format!("token-{run}")));
     let pause = runner.pause_next();
-    *server.pane_delivery_tmux_override.write().unwrap() = Some(tmux);
+    *server.pane.delivery_tmux_override.write().unwrap() = Some(tmux);
     let sink = make_session_sink();
     server.register_app_session("session-app".into(), sink.clone()).await;
     let task_server = server.clone();
@@ -1282,7 +1282,7 @@ async fn missing_session_stop_clears_identity_and_allows_retirement() {
     corroborate_slot_tmux_adopted(&server, &run, 1);
     server.work_db.mark_execution_orphaned(&run, "worker exited").unwrap();
     let (tmux, _) = super::tmux_stub::fake_tmux([super::tmux_stub::ok("")]);
-    *server.pane_delivery_tmux_override.write().unwrap() = Some(tmux);
+    *server.pane.delivery_tmux_override.write().unwrap() = Some(tmux);
     let error = server.retire_pane(1).await.unwrap_err().to_string();
     assert!(error.contains(&format!("bossctl agents stop {run}")));
     assert!(error.contains("bossctl agents retire-pane 1"));
@@ -1301,7 +1301,7 @@ fn install_occupancy_tmux(server_state: &ServerState, replies: Vec<boss_tmux::Co
     let second = replies.clone();
     let triple = first.into_iter().chain(second).chain(replies);
     let (tmux, _) = super::tmux_stub::fake_tmux(triple);
-    *server_state.pane_delivery_tmux_override.write().unwrap() = Some(tmux);
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(tmux);
 }
 
 async fn seed_orphaned_slot1_with_identity(

@@ -765,7 +765,7 @@ async fn readoption_registers_the_durable_tmux_session_name() {
     // without calling `register_tmux_run_slot` again — that would hide a
     // regression in the registration readoption just performed.
     let runner = Arc::new(RecordingPaneRunner::with_identity("boss-1-readopt", "tok-readopt").echo_last_paste());
-    *server_state.pane_delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
 
     server_state
         .send_input_to_worker(&execution_id, "readopt-nudge\n".into())

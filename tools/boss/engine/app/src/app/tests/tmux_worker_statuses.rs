@@ -56,7 +56,7 @@ async fn local_missing_identity_is_probe_unavailable() {
     let (server_state, _dir) = test_server_state();
     register_idle_worker(&server_state, "run-local-missing", 2);
     let (tmux, runner) = fake_tmux([ok("")]);
-    *server_state.pane_delivery_tmux_override.write().unwrap() = Some(tmux);
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(tmux);
 
     let statuses = server_state.tmux_worker_statuses().await;
     assert_eq!(statuses.len(), 1);
@@ -78,7 +78,7 @@ async fn local_run_row_without_identity_is_probe_unavailable() {
         .unwrap();
     register_idle_worker(&server_state, &execution_id, 2);
     let (tmux, runner) = fake_tmux([ok("")]);
-    *server_state.pane_delivery_tmux_override.write().unwrap() = Some(tmux);
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(tmux);
 
     let statuses = server_state.tmux_worker_statuses().await;
     assert_eq!(statuses.len(), 1);
@@ -107,7 +107,7 @@ async fn remote_worker_without_tmux_identity_is_not_tmux_hosted() {
     .unwrap();
     register_idle_worker(&server_state, &execution_id, 2);
     let (tmux, runner) = fake_tmux([ok("")]);
-    *server_state.pane_delivery_tmux_override.write().unwrap() = Some(tmux);
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(tmux);
 
     let statuses = server_state.tmux_worker_statuses().await;
     assert_eq!(statuses.len(), 1);
@@ -122,7 +122,7 @@ async fn list_sessions_failure_is_probe_unavailable() {
     let (server_state, _dir) = test_server_state();
     let execution_id = seed_live_tmux_worker(&server_state, "boss-1-example", "tok-ours");
     let (tmux, runner) = fake_tmux([failure("error connecting to server")]);
-    *server_state.pane_delivery_tmux_override.write().unwrap() = Some(tmux);
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(tmux);
 
     let statuses = server_state.tmux_worker_statuses().await;
     assert_eq!(statuses[0].execution_id, execution_id);
@@ -145,7 +145,7 @@ async fn session_missing_issues_only_list_sessions() {
     let (server_state, _dir) = test_server_state();
     let execution_id = seed_live_tmux_worker(&server_state, "boss-1-example", "tok-ours");
     let (tmux, runner) = fake_tmux([ok("other-session\t\n")]);
-    *server_state.pane_delivery_tmux_override.write().unwrap() = Some(tmux);
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(tmux);
 
     let statuses = server_state.tmux_worker_statuses().await;
     assert_eq!(statuses[0].execution_id, execution_id);
@@ -172,7 +172,7 @@ async fn token_mismatch_stops_after_show_environment() {
         ok(&list_sessions_line("boss-1-example")),
         ok("BOSS_SPAWN_TOKEN=tok-someone-elses\n"),
     ]);
-    *server_state.pane_delivery_tmux_override.write().unwrap() = Some(tmux);
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(tmux);
 
     let statuses = server_state.tmux_worker_statuses().await;
     assert_eq!(statuses[0].execution_id, execution_id);
@@ -212,7 +212,7 @@ async fn adopted_live_pane_reads_activity_and_returns_attach_command() {
         ok("1776528000"),
         ok("claude"),
     ]);
-    *server_state.pane_delivery_tmux_override.write().unwrap() = Some(tmux);
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(tmux);
 
     let statuses = server_state.tmux_worker_statuses().await;
     assert_eq!(statuses[0].execution_id, execution_id);
@@ -287,7 +287,7 @@ async fn adopted_dead_pane_still_reports_last_output_at() {
         ok("SIGHUP"),
         ok("1776528000"),
     ]);
-    *server_state.pane_delivery_tmux_override.write().unwrap() = Some(tmux);
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(tmux);
 
     let statuses = server_state.tmux_worker_statuses().await;
     assert_eq!(statuses[0].execution_id, execution_id);
@@ -355,7 +355,7 @@ async fn token_probe_failure_is_probe_unavailable() {
         ok(&list_sessions_line("boss-1-example")),
         failure("error connecting to server"),
     ]);
-    *server_state.pane_delivery_tmux_override.write().unwrap() = Some(tmux);
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(tmux);
 
     let statuses = server_state.tmux_worker_statuses().await;
     assert_eq!(statuses[0].execution_id, execution_id);

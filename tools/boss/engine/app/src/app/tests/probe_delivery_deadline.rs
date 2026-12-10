@@ -221,7 +221,7 @@ async fn deadline_cancels_a_stuck_write_before_releasing_its_claim() {
         RecordingPaneRunner::with_identity("boss-probe-interrupt", "probe-interrupt-test-token")
             .pause_capture(pause.clone()),
     );
-    *server.pane_delivery_tmux_override.write().unwrap() = Some(super::tmux_stub::tmux_with_runner(runner.clone()));
+    *server.pane.delivery_tmux_override.write().unwrap() = Some(super::tmux_stub::tmux_with_runner(runner.clone()));
     let probe = server.queue_probe(run.clone(), "must not write after expiry".into(), false);
     let delivery = {
         let server = server.clone();
@@ -679,7 +679,7 @@ async fn tight_deadline_skips_escape_and_post_escape_write_gets_its_own_budget()
             RecordingPaneRunner::with_identity("boss-probe-interrupt", "probe-interrupt-test-token")
                 .pause_capture(pause.clone()),
         );
-        *server.pane_delivery_tmux_override.write().unwrap() = Some(super::tmux_stub::tmux_with_runner(runner.clone()));
+        *server.pane.delivery_tmux_override.write().unwrap() = Some(super::tmux_stub::tmux_with_runner(runner.clone()));
         let probe_id = server.queue_probe_resolving_worker_signal(run.clone(), "stuck write".into(), false, true);
         let mut probe = server
             .try_reserve_specific_probe_for_delivery(&run, &probe_id, None, 0)
@@ -945,7 +945,7 @@ async fn slow_pre_escape_capture_rechecks_budget_before_sending_a_key() {
         RecordingPaneRunner::with_identity("boss-probe-interrupt", "probe-interrupt-test-token")
             .pause_capture(pause.clone()),
     );
-    *server.pane_delivery_tmux_override.write().unwrap() = Some(super::tmux_stub::tmux_with_runner(runner.clone()));
+    *server.pane.delivery_tmux_override.write().unwrap() = Some(super::tmux_stub::tmux_with_runner(runner.clone()));
     let id = server.queue_probe_resolving_worker_signal(run.clone(), "urgent".into(), false, true);
     let mut probe = server
         .try_reserve_specific_probe_for_delivery(&run, &id, None, 0)
@@ -978,7 +978,7 @@ async fn in_flight_escape_transport_and_confirmation_outlive_acceptance_deadline
         RecordingPaneRunner::with_identity("boss-probe-interrupt", "probe-interrupt-test-token")
             .pause_interrupt(pause.clone()),
     );
-    *server.pane_delivery_tmux_override.write().unwrap() = Some(super::tmux_stub::tmux_with_runner(runner.clone()));
+    *server.pane.delivery_tmux_override.write().unwrap() = Some(super::tmux_stub::tmux_with_runner(runner.clone()));
     let id = server.queue_probe_resolving_worker_signal(run.clone(), "urgent".into(), false, true);
     let mut probe = server
         .try_reserve_specific_probe_for_delivery(&run, &id, None, 0)

@@ -57,7 +57,7 @@ impl ServerState {
     /// Inventory and detach under the same lock as attaches: a stale inventory
     /// must never remove a viewer that a concurrent spawn just installed.
     pub(super) async fn reconcile_worker_viewers(&self) -> Result<WorkerViewerReconcile, String> {
-        let _guard = self.attach_pane_lock.lock().await;
+        let _guard = self.pane.attach_lock.lock().await;
         let mut live = HashSet::new();
         let mut blocked_slots = HashSet::new();
         let mut had_failures = false;
@@ -105,7 +105,7 @@ impl ServerState {
         input: AttachWorkerPaneInput,
         timeout: Duration,
     ) -> Result<EngineToAppResponse, SendToAppError> {
-        let _guard = self.attach_pane_lock.lock().await;
+        let _guard = self.pane.attach_lock.lock().await;
         let request = EngineToAppRequest::AttachWorkerPane(input.clone());
         let response = self.send_to_app(request.clone(), timeout).await?;
         if let EngineToAppResponse::AttachWorkerPane {
@@ -157,7 +157,7 @@ impl boss_engine_runtime::pool_claim_sweep::WorkerViewerDetach for ServerState {
             return Vec::new();
         }
         let wanted: HashSet<&str> = run_ids.iter().map(String::as_str).collect();
-        let _guard = self.attach_pane_lock.lock().await;
+        let _guard = self.pane.attach_lock.lock().await;
         let panes = match self.hosted_worker_viewers().await {
             Ok(Some(panes)) => panes,
             Ok(None) => return run_ids.iter().map(|_| Ok(())).collect(),
