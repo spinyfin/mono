@@ -16,7 +16,7 @@ struct TokenUsageHover: Equatable, Sendable {
 /// show a specific card configuration; the window uses the defaults.
 struct TokenUsageOverTimeInitial: Equatable, Sendable {
     var normalizer: UsageNormalizer = .perRun
-    var usdNormalizer: UsageUsdNormalizer = .total
+    var usdNormalizer: UsageUsdNormalizer = .perRun
     var workMetric: UsageWorkMetric?
     var tokensByClass = true
     var hover: TokenUsageHover?
@@ -304,7 +304,7 @@ struct TokenUsageOverTimeView: View {
     private func usdCard(_ mapper: UsageSeriesMapper) -> some View {
         UsageChartCard(
             row: .estimate,
-            title: usdNormalizer == .perPr ? "Estimated USD per PR" : "Estimated USD",
+            title: usdNormalizer == .total ? "Estimated USD" : "Estimated USD — " + usdNormalizer.title,
             subtitle: usdNormalizer.caption
         ) {
             Picker("USD normalizer", selection: $usdNormalizer) {
@@ -320,8 +320,9 @@ struct TokenUsageOverTimeView: View {
                 card: .usd,
                 bars: mapper.usdBars(usdNormalizer),
                 flags: mapper.usdFlags(usdNormalizer),
-                includeCompletedTaskShade: false,
-                emptyMessage: usdNormalizer == .perPr ? "No bucket has a priced run and a finished PR." : "No bucket has a priced run.",
+                includeCompletedTaskShade: usdNormalizer == .perCompletedTask,
+                emptyMessage: "No bucket has a priced value for this normalizer.",
+                sideBySide: usdNormalizer.sideBySide,
                 dollarAxis: true,
                 readout: { mapper.hoverUsd($0, normalizer: usdNormalizer) }
             )

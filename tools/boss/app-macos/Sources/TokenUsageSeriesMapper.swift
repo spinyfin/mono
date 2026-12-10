@@ -55,29 +55,55 @@ enum UsageNormalizer: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// The Estimated USD card's normalization. The tokens card offers five
-/// normalizers; dollars have an engine ratio only for per-PR, so the card
-/// offers Total and Per PR. Total is the default (the card's existing view).
+/// Independent dollar selection, using the same normalizers as tokens plus Total.
 enum UsageUsdNormalizer: String, CaseIterable, Identifiable, Sendable {
-    case total
+    case perRun
+    case perCompletedExecution
+    case perActiveHour
+    case perCompletedTask
     case perPr
+    case total
 
     var id: String { rawValue }
+    var sideBySide: Bool { self != .total }
 
-    var title: String {
+    var tokenNormalizer: UsageNormalizer? { UsageNormalizer(rawValue: rawValue) }
+
+    var title: String { tokenNormalizer?.title ?? "Total" }
+
+    var unitLabel: String {
         switch self {
-        case .total: return "Total"
-        case .perPr: return "Per PR"
+        case .total: return ""
+        case .perRun: return " / run"
+        case .perCompletedExecution: return " / execution"
+        case .perActiveHour: return " / active hour"
+        case .perCompletedTask: return " / task"
+        case .perPr: return " / PR"
         }
     }
 
     var caption: String {
         let estimate = "ESTIMATE, not billing truth. Includes API-equivalent estimates for subscription drivers. Unpriceable and credit-billed runs are not priced."
+        let rule: String
         switch self {
-        case .total:
-            return estimate
-        case .perPr:
-            return "\(estimate) Per PR: the bucket's estimated USD divided by the distinct PRs of executions that finished in it, the same count as the tokens chart. Buckets with no PR show no value."
+        case .total: rule = "All-in bucket spend, including coordinator slices."
+        case .perRun: rule = "Worker estimated USD divided by measured worker runs; coordinator slices are excluded."
+        case .perCompletedExecution: rule = "Worker estimated USD divided by executions completed in the bucket."
+        case .perActiveHour: rule = "Estimated USD of measured runs with recorded active time divided by those active hours; runs without active time are excluded from both sides."
+        case .perCompletedTask: rule = "Full inclusive chain USD of tasks finished in the bucket, including earlier runs, divided by those tasks."
+        case .perPr: rule = "All-in bucket estimated USD, including Coordinator and Background Coordinator spend, divided by distinct PRs of executions that finished in it. Unlike tokens per PR, coordinator spend is included."
+        }
+        return "\(estimate) \(rule) Zero denominators show no value."
+    }
+
+    func value(_ cell: UsageCell) -> Double? {
+        switch self {
+        case .total: return cell.measurement.estimatedUsd
+        case .perRun: return cell.ratios.usdPerRun
+        case .perCompletedExecution: return cell.ratios.usdPerCompletedExecution
+        case .perActiveHour: return cell.ratios.usdPerActiveHour
+        case .perCompletedTask: return cell.ratios.usdPerCompletedTask
+        case .perPr: return cell.ratios.usdPerPr
         }
     }
 }
@@ -625,21 +651,28 @@ struct UsageSeriesMapper {
     }
 
     private func usdValue(_ cell: UsageCell, _ normalizer: UsageUsdNormalizer) -> Double? {
-        switch normalizer {
-        case .total: return cell.measurement.estimatedUsd
-        case .perPr: return cell.ratios.usdPerPr
-        }
+        normalizer.value(cell)
     }
 
     func usdFlags(_ normalizer: UsageUsdNormalizer = .total) -> [UsageBucketFlag] {
         flags { cell in
-            if cell.measurement.estimatedUsd == nil {
-                return .noData(unmeasured: cell.measurement, noun: "priced runs")
+            // A known zero denominator is a gap, never unknown pricing or a floor.
+            switch normalizer {
+            case .perPr where cell.distinctPrs == 0,
+                 .perCompletedExecution where cell.executionsCompleted == 0,
+                 .perCompletedTask where cell.tasksCompleted == 0:
+                return .excluded
+            case .perRun, .perActiveHour:
+                if normalizer.value(cell) == nil && cell.measurement.estimatedUsd != nil {
+                    return .excluded
+                }
+            default: break
             }
-            if normalizer == .perPr && cell.ratios.usdPerPr == nil {
-                return .noData(unmeasured: cell.measurement, noun: "finished PRs")
+            let measurement = normalizer == .perCompletedTask ? cell.tasksCompletedCost : cell.measurement
+            if normalizer.value(cell) == nil {
+                return .noData(unmeasured: measurement, noun: "priced runs")
             }
-            return cell.measurement.estimatedUsdPartial
+            return measurement.estimatedUsdPartial
                 ? .floor("some runs could not be priced (gross input, unknown model or incomplete tokens)")
                 : .complete
         }
@@ -727,32 +760,26 @@ struct UsageSeriesMapper {
     func hoverUsd(_ index: Int, normalizer: UsageUsdNormalizer = .total) -> UsageHoverReadout {
         readout(index) { cell in
             let label = groupLabel(cell.group)
-            if normalizer == .perPr {
-                guard let perPr = cell.ratios.usdPerPr else {
-                    return UsageHoverRow(label: label, value: "no value (no PR finished or not priced)", seriesKey: cell.group)
-                }
-                let suffix = cell.measurement.estimatedUsdPartial ? " (floor)" : ""
-                return UsageHoverRow(
-                    label: label,
-                    value: TokenUsageFormatter.usdAmount(perPr) + " / PR" + suffix,
-                    seriesKey: cell.group
-                )
+            if normalizer != .total && normalizer.value(cell) == nil {
+                return UsageHoverRow(label: label, value: "no value (zero denominator or not priced)", seriesKey: cell.group)
             }
+            let measurement = normalizer == .perCompletedTask ? cell.tasksCompletedCost : cell.measurement
             let fallbackCause: String?
-            if cell.measurement.runsExcludedCreditBilled > 0 {
+            if measurement.runsExcludedCreditBilled > 0 {
                 fallbackCause = "credit_billed_unpriced"
-            } else if cell.measurement.runsMeasured > 0 && !cell.measurement.estimatedUsdPartial {
+            } else if measurement.runsMeasured > 0 && !measurement.estimatedUsdPartial {
                 fallbackCause = "subscription_unpriced"
             } else {
                 fallbackCause = nil
             }
             let value: String
             if let figure = TokenUsageFormatter.usd(
-                estimated: cell.measurement.estimatedUsd,
-                partial: cell.measurement.estimatedUsdPartial,
+                estimated: normalizer.value(cell),
+                partial: measurement.estimatedUsdPartial,
                 unpriceableCause: fallbackCause,
-                unpricedCauses: cell.measurement.unpricedCauses,
-                subscriptionEstimated: cell.measurement.subscriptionEstimatedUsd
+                unpricedCauses: measurement.unpricedCauses,
+                subscriptionEstimated: measurement.subscriptionEstimatedUsd,
+                unit: normalizer.unitLabel
             ) {
                 value = figure.isUnknown ? (figure.annotation ?? "not priced") : figure.display
             } else {

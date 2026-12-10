@@ -536,18 +536,55 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
         XCTAssertEqual(mapper.usdBars(.total).map(\.value), [6, 4, 3])
         XCTAssertEqual(mapper.usdBars(.perPr).map(\.value), [2, 4], "zero-PR bucket draws no bar, not $0")
         let flags = mapper.usdFlags(.perPr)
-        XCTAssertEqual(flags.map(\.bucketIndex), [1, 2])
-        XCTAssertEqual(flags.map(\.kind), [.floor, .noData])
+        XCTAssertEqual(flags.map(\.bucketIndex), [1])
+        XCTAssertEqual(flags.map(\.kind), [.floor])
         XCTAssertEqual(mapper.hoverUsd(0, normalizer: .perPr).rows.first?.value, "est. $2.00 / PR")
-        XCTAssertEqual(mapper.hoverUsd(1, normalizer: .perPr).rows.first?.value, "est. $4.00 / PR (floor)")
-        XCTAssertEqual(mapper.hoverUsd(2, normalizer: .perPr).rows.first?.value, "no value (no PR finished or not priced)")
+        XCTAssertEqual(mapper.hoverUsd(1, normalizer: .perPr).rows.first?.value, "est. $4.00 / PR (partial)")
+        XCTAssertEqual(mapper.hoverUsd(2, normalizer: .perPr).rows.first?.value, "no value (zero denominator or not priced)")
     }
 
-    func testUsdNormalizerDefaultsToTotalAndCaptionKeepsEstimateWording() {
-        XCTAssertEqual(TokenUsageOverTimeInitial().usdNormalizer, .total)
-        XCTAssertEqual(UsageUsdNormalizer.allCases.map(\.title), ["Total", "Per PR"])
+    func testUsdNormalizerMatchesTokenDefaultAndCaptionKeepsEstimateWording() {
+        XCTAssertEqual(TokenUsageOverTimeInitial().usdNormalizer.rawValue, TokenUsageOverTimeInitial().normalizer.rawValue)
+        XCTAssertEqual(UsageUsdNormalizer.allCases.map(\.title), UsageNormalizer.allCases.map(\.title) + ["Total"])
         XCTAssertTrue(UsageUsdNormalizer.perPr.caption.hasPrefix("ESTIMATE, not billing truth."))
         XCTAssertTrue(UsageUsdNormalizer.perPr.caption.contains("distinct PRs"))
+    }
+
+    func testGroupedUsdRatiosStaySeparateAndZeroPrDoesNotMarkFloor() {
+        let mapper = makeMapper(report(
+            buckets: [(day0, [
+                cell("a", measurement: measurement(usd: 20), ratios: UsageRatios(usdPerPr: 10), prs: 2),
+                cell("b", measurement: measurement(usd: 30), ratios: UsageRatios(usdPerPr: 10), prs: 3),
+                cell("c", measurement: measurement(usd: 5), prs: 0),
+            ])],
+            groups: ["a", "b", "c"],
+            groupBy: .model
+        ))
+        XCTAssertEqual(mapper.usdBars(.perPr).map(\.value), [10, 10])
+        XCTAssertTrue(mapper.usdFlags(.perPr).isEmpty)
+        XCTAssertTrue(UsageUsdNormalizer.allCases.filter { $0 != .total }.allSatisfy(\.sideBySide))
+        XCTAssertFalse(UsageUsdNormalizer.total.sideBySide)
+    }
+
+    func testAllDollarNormalizersReadEngineValues() {
+        let ratios = UsageRatios(usdPerPr: 5, usdPerRun: 1, usdPerCompletedExecution: 2,
+                                usdPerActiveHour: 3, usdPerCompletedTask: 4)
+        let mapper = makeMapper(report(buckets: [(day0, [cell(measurement: measurement(usd: 6), ratios: ratios)])]))
+        XCTAssertEqual(UsageUsdNormalizer.allCases.map { mapper.usdBars($0).first?.value }, [1, 2, 3, 4, 5, 6])
+    }
+
+    func testPerPrHoverRetainsSubscriptionAndCreditQualifiers() {
+        var cost = measurement(usd: 20)
+        cost.subscriptionEstimatedUsd = 10
+        cost.unpricedCauses = [UnpricedCauseCount(cause: "credit_billed_unpriced", runs: 1)]
+        let mapper = makeMapper(report(buckets: [(day0, [
+            cell(measurement: cost, ratios: UsageRatios(usdPerPr: 5), prs: 4),
+        ])]))
+        let hover = mapper.hoverUsd(0, normalizer: .perPr).rows.first?.value ?? ""
+        XCTAssertTrue(hover.contains("est. $5.00 / PR"))
+        XCTAssertTrue(hover.contains("API-equivalent estimates for subscription drivers"))
+        XCTAssertTrue(hover.contains("excl. credit_billed_unpriced ×1"))
+        XCTAssertTrue(UsageUsdNormalizer.perPr.caption.contains("coordinator spend is included"))
     }
 
     func testSubscriptionEstimateCellIsDrawnAndNamedInHover() {

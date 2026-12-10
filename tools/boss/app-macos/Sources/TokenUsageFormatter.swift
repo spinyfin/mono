@@ -311,15 +311,20 @@ enum TokenUsageFormatter {
         partial: Bool,
         unpriceableCause: String? = nil,
         unpricedCauses: [UnpricedCauseCount] = [],
-        subscriptionEstimated: Double? = nil
+        subscriptionEstimated: Double? = nil,
+        unit: String = ""
     ) -> Figure? {
         if let estimated {
-            var text = usdAmount(estimated)
+            var text = usdAmount(estimated) + unit
             if let subscriptionEstimated {
-                text += String(
-                    format: " (of which $%.2f API-equivalent for subscription drivers)",
-                    subscriptionEstimated
-                )
+                if unit.isEmpty {
+                    text += String(
+                        format: " (of which $%.2f API-equivalent for subscription drivers)",
+                        subscriptionEstimated
+                    )
+                } else {
+                    text += " (includes API-equivalent estimates for subscription drivers)"
+                }
             }
             var qualifiers: [String] = []
             if partial {

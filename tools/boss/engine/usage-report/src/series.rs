@@ -406,6 +406,26 @@ pub fn build_usage_series_report(
                         .then(|| derived.tasks_completed_cost.total_tokens as f64 / derived.tasks_completed as f64);
                     let tokens_per_pr = (worker_runs_measured > 0 && derived.distinct_prs > 0)
                         .then(|| worker_tokens as f64 / derived.distinct_prs as f64);
+                    let usd_per_run = derived
+                        .worker_cost
+                        .estimated_usd
+                        .filter(|_| worker_runs_measured > 0)
+                        .map(|usd| usd / worker_runs_measured as f64);
+                    let usd_per_completed_execution = derived
+                        .worker_cost
+                        .estimated_usd
+                        .filter(|_| derived.executions_completed > 0)
+                        .map(|usd| usd / derived.executions_completed as f64);
+                    let usd_per_active_hour = derived
+                        .active_cost
+                        .estimated_usd
+                        .filter(|_| derived.active_ms > 0)
+                        .map(|usd| usd / (derived.active_ms as f64 / MS_PER_HOUR));
+                    let usd_per_completed_task = derived
+                        .tasks_completed_cost
+                        .estimated_usd
+                        .filter(|_| derived.tasks_completed > 0)
+                        .map(|usd| usd / derived.tasks_completed as f64);
                     let usd_per_pr = measurement
                         .estimated_usd
                         .filter(|_| derived.distinct_prs > 0)
@@ -424,6 +444,10 @@ pub fn build_usage_series_report(
                                 .maybe_tokens_per_pr(tokens_per_pr)
                                 .maybe_tokens_per_run(tokens_per_run)
                                 .maybe_usd_per_pr(usd_per_pr)
+                                .maybe_usd_per_run(usd_per_run)
+                                .maybe_usd_per_completed_execution(usd_per_completed_execution)
+                                .maybe_usd_per_active_hour(usd_per_active_hour)
+                                .maybe_usd_per_completed_task(usd_per_completed_task)
                                 .build(),
                         )
                         .tasks_completed(derived.tasks_completed)
@@ -650,6 +674,8 @@ impl<'a> CompletedTaskFact<'a> {
 #[derive(Default, bon::Builder)]
 struct CellAcc<'a> {
     measurement: RunFold,
+    worker_cost: RunFold,
+    active_cost: RunFold,
     active_tokens: i64,
     active_ms: i64,
     active_measured_runs: u32,
@@ -667,6 +693,9 @@ struct CellAcc<'a> {
 impl<'a> CellAcc<'a> {
     fn add_run(&mut self, facts: &'a RunFacts<'a>) {
         self.measurement.add(&facts.sample());
+        if !is_coordinator_usage_kind(&facts.rec.execution_kind) {
+            self.worker_cost.add(&facts.sample());
+        }
         if is_coordinator_usage_kind(&facts.rec.execution_kind) && facts.coverage != RunCoverage::Unmeasured {
             self.coordinator_slices_measured += 1;
             self.coordinator_slice_tokens += known_total(facts.rec, facts.coverage).unwrap_or(0);
@@ -676,6 +705,7 @@ impl<'a> CellAcc<'a> {
         if facts.coverage != RunCoverage::Unmeasured
             && let Some(active_ms) = facts.rec.agent_active_ms
         {
+            self.active_cost.add(&facts.sample());
             self.active_measured_runs += 1;
             self.active_ms += active_ms;
             self.active_tokens += known_total(facts.rec, facts.coverage).unwrap_or(0);
@@ -705,6 +735,8 @@ impl<'a> CellAcc<'a> {
         (
             self.measurement.finish(),
             CellDerived {
+                worker_cost: self.worker_cost.finish(),
+                active_cost: self.active_cost.finish(),
                 active_tokens: self.active_tokens,
                 active_ms: self.active_ms,
                 active_measured_runs: self.active_measured_runs,
@@ -721,6 +753,8 @@ impl<'a> CellAcc<'a> {
 
 #[derive(bon::Builder)]
 struct CellDerived {
+    worker_cost: CostMeasurement,
+    active_cost: CostMeasurement,
     active_tokens: i64,
     active_ms: i64,
     active_measured_runs: u32,
