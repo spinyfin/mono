@@ -5,6 +5,8 @@ import SwiftUI
 final class CoordinatorChatRenderProbe {
     var messageEvaluations = 0
     var panelEvaluations = 0
+    var followStateUpdates = 0
+    var scrollCommands = 0
     var scrollPhase: ScrollPhase = .idle
     var isFollowing: (() -> Bool)?
     var scrollToEdge: ((Edge) -> Void)?

@@ -127,9 +127,144 @@ final class CoordinatorChatFollowTests: XCTestCase {
         follow.phaseChanged(.decelerating, geometry: geometry(625))
         XCTAssertTrue(follow.isFollowing)
         // Content growth coinciding with the final rebound sample must not leave follow paused.
-        follow.phaseChanged(.idle, geometry: geometry(625, height: 1100))
+        follow.phaseChanged(.idle, geometry: geometry(605, height: 1100))
         XCTAssertTrue(follow.isFollowing)
         XCTAssertTrue(follow.shouldFollowLayout)
+    }
+
+    func testScrollUpAcrossLazyHeightChangeUnpinsImmediately() {
+        let follow = CoordinatorChatFollowState()
+        follow.geometryChanged(geometry(17_250, height: 17_970, viewport: 720))
+        follow.phaseChanged(.interacting, geometry: geometry(0, height: 67_050, viewport: 720))
+        XCTAssertFalse(follow.isFollowing)
+        follow.phaseChanged(.idle, geometry: geometry(0, height: 67_050, viewport: 720))
+        XCTAssertFalse(follow.isFollowing)
+        XCTAssertFalse(follow.shouldFollowLayout)
+    }
+
+    func testPrePhaseClipMovementStillUpdatesPinInBothDirections() {
+        let probe = CoordinatorChatRenderProbe()
+        let follow = CoordinatorChatFollowState()
+        follow.renderProbe = probe
+        follow.geometryChanged(geometry(17_250, height: 17_970, viewport: 720))
+        // Discrete wheel moves clip bounds and triggers lazy row measurement
+        // before SwiftUI commits the interacting phase at BeforeWaiting. A
+        // catch-up already queued before the wheel jump must defer past
+        // BeforeWaiting so that phase update cancels it.
+        var queuedScrolls = 0
+        follow.scheduleCatchUpIfNeeded { queuedScrolls += 1 }
+        follow.clipBoundsChanged(geometry(0, height: 17_970, viewport: 720))
+        follow.geometryChanged(geometry(0, height: 67_050, viewport: 720))
+        let observer = CFRunLoopObserverCreateWithHandler(
+            nil, CFRunLoopActivity.beforeWaiting.rawValue, false, 2_000_000
+        ) { _, _ in
+            MainActor.assumeIsolated {
+                follow.phaseChanged(.interacting, geometry: self.geometry(0, height: 67_050, viewport: 720))
+            }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        defer { CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes) }
+        drainFollowActions()
+        let deadline = Date().addingTimeInterval(5)
+        while follow.isFollowing, Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertEqual(queuedScrolls, 0)
+        XCTAssertFalse(follow.isFollowing)
+        follow.phaseChanged(.idle, geometry: geometry(0, height: 67_050, viewport: 720))
+        XCTAssertFalse(follow.shouldFollowLayout)
+        XCTAssertGreaterThanOrEqual(probe.followStateUpdates, 1)
+
+        // Scrolling back to the bottom in one discrete wheel event repins even
+        // if clip bounds reach the bottom before the interacting phase arrives.
+        follow.geometryChanged(geometry(66_330, height: 67_050, viewport: 720))
+        follow.phaseChanged(.interacting, geometry: geometry(66_330, height: 67_050, viewport: 720))
+        follow.phaseChanged(.idle, geometry: geometry(66_330, height: 67_050, viewport: 720))
+        XCTAssertTrue(follow.shouldFollowLayout)
+    }
+
+    func testNativeLiveScrollUnpinsSynchronouslyEvenIfSwiftUIPhaseCoalesces() {
+        let probe = CoordinatorChatRenderProbe()
+        let follow = CoordinatorChatFollowState()
+        follow.renderProbe = probe
+        follow.geometryChanged(geometry(760, height: 1380, viewport: 620))
+        follow.nativeLiveScrolled(geometry(460, height: 1380, viewport: 620))
+        XCTAssertFalse(follow.isFollowing)
+        XCTAssertFalse(follow.shouldFollowLayout)
+        XCTAssertEqual(probe.followStateUpdates, 1)
+
+        // If SwiftUI later delivers the interacting/idle callbacks, the pin
+        // decision is idempotent and does not emit extra follow-state updates.
+        follow.phaseChanged(.interacting, geometry: geometry(460, height: 1380, viewport: 620))
+        follow.phaseChanged(.idle, geometry: geometry(460, height: 1380, viewport: 620))
+        XCTAssertFalse(follow.shouldFollowLayout)
+        XCTAssertGreaterThanOrEqual(probe.followStateUpdates, 1)
+    }
+
+    func testHeightCollapseDuringUpwardGestureDoesNotRepinUnpinnedUser() {
+        let follow = CoordinatorChatFollowState()
+        var scrolls = 0
+        follow.geometryChanged(geometry(600))
+        follow.phaseChanged(.interacting, geometry: geometry(400))
+        XCTAssertFalse(follow.isFollowing)
+        follow.geometryChanged(geometry(300, height: 800))
+        XCTAssertFalse(follow.isFollowing)
+        follow.scheduleCatchUpIfNeeded { scrolls += 1 }
+        follow.phaseChanged(.idle, geometry: geometry(300, height: 800))
+        drainFollowActions()
+        XCTAssertFalse(follow.shouldFollowLayout)
+        XCTAssertEqual(scrolls, 0)
+    }
+
+    func testEndingNativeLiveScrollWhilePinnedRequestsCatchUp() {
+        let follow = CoordinatorChatFollowState()
+        var layoutRequests = 0
+        follow.layoutChanged = { layoutRequests += 1 }
+        follow.setNativeLiveScrolling(true)
+        follow.setNativeLiveScrolling(false)
+        XCTAssertEqual(layoutRequests, 1)
+    }
+
+    func testViewportWidthReflowShrinkingOffsetDoesNotUnpin() {
+        let follow = CoordinatorChatFollowState()
+        let narrow = CoordinatorChatScrollGeometry(
+            offsetY: 49_300,
+            contentSize: CGSize(width: 420, height: 50_000),
+            containerSize: CGSize(width: 420, height: 700)
+        )
+        let wide = CoordinatorChatScrollGeometry(
+            offsetY: 34_441,
+            contentSize: CGSize(width: 640, height: 36_305),
+            containerSize: CGSize(width: 640, height: 700)
+        )
+        follow.geometryChanged(narrow)
+        follow.nativeLiveScrolled(wide)
+        XCTAssertTrue(follow.isFollowing)
+        follow.phaseChanged(.interacting, geometry: wide)
+        follow.phaseChanged(.idle, geometry: wide)
+        XCTAssertTrue(follow.shouldFollowLayout)
+    }
+
+    func testCollapsingLazyEstimateWhileApproachingBottomDoesNotUnpin() {
+        let follow = CoordinatorChatFollowState()
+        follow.geometryChanged(geometry(99_919, height: 120_752, viewport: 720))
+        follow.phaseChanged(.interacting, geometry: geometry(17_327, height: 19_135, viewport: 720))
+        XCTAssertTrue(follow.isFollowing)
+        follow.phaseChanged(.idle, geometry: geometry(17_327, height: 19_135, viewport: 720))
+        XCTAssertTrue(follow.shouldFollowLayout)
+
+        // When unpinned at the top, a collapse of the inflated lazy height
+        // estimate does not re-establish following, including when AppKit
+        // reports the pre-collapse live scroll before SwiftUI delivers the
+        // interacting phase callback after layout. Only reaching the bottom
+        // repins.
+        follow.phaseChanged(.interacting, geometry: geometry(0, height: 120_752, viewport: 720))
+        follow.phaseChanged(.idle, geometry: geometry(0, height: 120_752, viewport: 720))
+        XCTAssertFalse(follow.isFollowing)
+        follow.nativeLiveScrolled(geometry(99_919, height: 120_752, viewport: 720))
+        follow.phaseChanged(.interacting, geometry: geometry(17_327, height: 19_135, viewport: 720))
+        follow.phaseChanged(.idle, geometry: geometry(17_327, height: 19_135, viewport: 720))
+        XCTAssertFalse(follow.shouldFollowLayout)
     }
 
     func testInformationalNoticeCanBeSelectedAndCopied() throws {
@@ -272,6 +407,16 @@ final class CoordinatorChatFollowTests: XCTestCase {
         for delta: Int32 in [100_000, -100_000] {
             let phases = probe.nonIdleScrollPhases
             try CoordinatorChatPerformanceFixture.scroll(scroll, delta: delta)
+            if delta > 0 {
+                // A single oversized wheel event can be clamped before the
+                // clip view reaches the top; keep scrolling until it does.
+                let topDeadline = Date().addingTimeInterval(2)
+                while scroll.documentVisibleRect.minY >= 20, Date() < topDeadline {
+                    try CoordinatorChatPerformanceFixture.scroll(scroll, delta: 2_000)
+                    host.layoutSubtreeIfNeeded()
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+                }
+            }
             let deadline = Date().addingTimeInterval(2)
             repeat { settle(host) }
             while (probe.nonIdleScrollPhases == phases || probe.scrollPhase != .idle) && Date() < deadline
@@ -279,11 +424,50 @@ final class CoordinatorChatFollowTests: XCTestCase {
             XCTAssertEqual(probe.scrollPhase, .idle)
             // Complete the deferred target update and lazy row measurement.
             for _ in 0..<3 { settle(host) }
-            if delta > 0 { XCTAssertLessThan(scroll.documentVisibleRect.minY, 20) }
+            if delta > 0 { assertAtTop(scroll) }
         }
         assertAtBottom(scroll)
         fixture.model.draft = String(repeating: "A longer draft grows the composer.\n", count: 12)
         settle(host)
+        assertAtBottom(scroll)
+    }
+
+    func testLargeScrollAcrossOversizedHandoffStaysAtTopAndRepinsAtTail() throws {
+        let model = CoordinatorChatPerformanceFixture.model()
+        let probe = CoordinatorChatRenderProbe()
+        let host = NSHostingView(rootView: CoordinatorChatPanel(model: model)
+            .environment(\.coordinatorChatRenderProbe, probe)
+            .frame(width: 480, height: 720))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 720),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        settle(host)
+        let scroll = try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
+        assertAtBottom(scroll)
+
+        probe.scrollCommands = 0
+        let phasesBeforeTop = probe.nonIdleScrollPhases
+        try CoordinatorChatPerformanceFixture.scroll(scroll, delta: 100_000)
+        let topDeadline = Date().addingTimeInterval(2)
+        repeat { settle(host) }
+        while (probe.nonIdleScrollPhases == phasesBeforeTop || probe.scrollPhase != .idle)
+            && Date() < topDeadline
+        for _ in 0..<3 { settle(host) }
+        XCTAssertEqual(probe.scrollPhase, .idle)
+        XCTAssertEqual(probe.isFollowing?(), false)
+        XCTAssertEqual(probe.scrollCommands, 0)
+        XCTAssertLessThan(scroll.documentVisibleRect.minY, 20)
+
+        let phasesBeforeTail = probe.nonIdleScrollPhases
+        try CoordinatorChatPerformanceFixture.scroll(scroll, delta: -100_000)
+        let tailDeadline = Date().addingTimeInterval(2)
+        repeat { settle(host) }
+        while (probe.nonIdleScrollPhases == phasesBeforeTail || probe.scrollPhase != .idle)
+            && Date() < tailDeadline
+        for _ in 0..<3 { settle(host) }
+        XCTAssertEqual(probe.scrollPhase, .idle)
+        XCTAssertEqual(probe.isFollowing?(), true)
         assertAtBottom(scroll)
     }
 
@@ -352,7 +536,10 @@ final class CoordinatorChatFollowTests: XCTestCase {
 
     private func checkHostedPanel(scrollUp: Bool) throws {
         let fixture = CoordinatorChatFollowFixture()
-        let host = NSHostingView(rootView: CoordinatorChatPanel(model: fixture.model).frame(width: 420, height: 620))
+        let probe = CoordinatorChatRenderProbe()
+        let host = NSHostingView(rootView: CoordinatorChatPanel(model: fixture.model)
+            .environment(\.coordinatorChatRenderProbe, probe)
+            .frame(width: 420, height: 620))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 620),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.contentView = host
@@ -376,10 +563,12 @@ final class CoordinatorChatFollowTests: XCTestCase {
             XCTAssertLessThan(scroll.documentVisibleRect.maxY, (scroll.documentView?.frame.height ?? 0) - 100)
         }
         let offset = scroll.documentVisibleRect.minY
+        let commandsBeforeReply = probe.scrollCommands
         fixture.stream()
         fixture.finish()
         settle(host)
         if scrollUp {
+            XCTAssertEqual(probe.scrollCommands, commandsBeforeReply)
             XCTAssertEqual(scroll.documentVisibleRect.minY, offset, accuracy: 1)
             fixture.model.draft = "Send again to resume following"
             XCTAssertTrue(fixture.model.submitDraft())
@@ -394,6 +583,59 @@ final class CoordinatorChatFollowTests: XCTestCase {
         assertAtBottom(scroll)
     }
 
+    func testLongStaticTranscriptScrollWorkIsBounded() throws {
+        try checkStaticScroll(trackpad: false)
+    }
+
+    func testLongStaticTranscriptTrackpadMomentumWorkIsBounded() throws {
+        try checkStaticScroll(trackpad: true)
+    }
+
+    private func checkStaticScroll(trackpad: Bool) throws {
+        let fixture = CoordinatorChatFollowFixture(historyCount: 300)
+        let probe = CoordinatorChatRenderProbe()
+        let host = NSHostingView(rootView: CoordinatorChatPanel(model: fixture.model)
+            .environment(\.coordinatorChatRenderProbe, probe)
+            .frame(width: 420, height: 620))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 620),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        for _ in 0..<2 { settle(host) }
+        let scroll = try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
+        assertAtBottom(scroll)
+        probe.panelEvaluations = 0
+        probe.followStateUpdates = 0
+        probe.scrollCommands = 0
+        probe.nonIdleScrollPhases = 0
+        let initialOffset = scroll.documentVisibleRect.minY
+        for index in 0..<60 {
+            if trackpad {
+                // Quartz phase values: began, changed, ended; then momentum
+                // begin, continue, end. Deliver directly to the isolated view.
+                let phase: Int64 = index == 0 ? 1 : (index < 30 ? 2 : (index == 30 ? 4 : 0))
+                let momentum: Int64 = index == 31 ? 1 : (index > 31 ? (index == 59 ? 3 : 2) : 0)
+                try CoordinatorChatFollowFixture.scroll(in: host, pixels: 100, phase: phase, momentum: momentum)
+            } else {
+                try CoordinatorChatFollowFixture.scrollUp(in: host)
+            }
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        let deadline = Date().addingTimeInterval(2)
+        while probe.scrollPhase != .idle, Date() < deadline {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        settle(host)
+        XCTAssertEqual(probe.scrollPhase, .idle)
+        XCTAssertLessThan(scroll.documentVisibleRect.minY, initialOffset - 1000)
+        XCTAssertGreaterThan(probe.nonIdleScrollPhases, 0)
+        XCTAssertEqual(probe.scrollCommands, 0)
+        XCTAssertLessThanOrEqual(probe.followStateUpdates, trackpad ? 6 : 4)
+        XCTAssertLessThanOrEqual(probe.panelEvaluations, 4)
+    }
+
     private func settle(_ host: NSView, legacyScrollers: Bool = false) {
         host.layoutSubtreeIfNeeded()
         if legacyScrollers { setLegacyScrollers(in: host) }
@@ -406,6 +648,26 @@ final class CoordinatorChatFollowTests: XCTestCase {
             scroll.scrollerStyle = .legacy
         }
         for child in view.subviews { setLegacyScrollers(in: child) }
+    }
+
+    private func assertAtTop(_ scroll: NSScrollView, file: StaticString = #filePath, line: UInt = #line) {
+        // A large wheel event can still be settling when the phase reports idle.
+        // Wait for a stable top offset instead of sampling one layout pass.
+        let deadline = Date().addingTimeInterval(2)
+        var stableTurns = 0
+        var previousMinY: CGFloat?
+        while stableTurns < 3, Date() < deadline {
+            scroll.window?.contentView?.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            let minY = scroll.documentVisibleRect.minY
+            if minY < 20, previousMinY == minY {
+                stableTurns += 1
+            } else {
+                stableTurns = 0
+            }
+            previousMinY = minY
+        }
+        XCTAssertLessThan(scroll.documentVisibleRect.minY, 20, file: file, line: line)
     }
 
     private func assertAtBottom(_ scroll: NSScrollView, file: StaticString = #filePath, line: UInt = #line) {

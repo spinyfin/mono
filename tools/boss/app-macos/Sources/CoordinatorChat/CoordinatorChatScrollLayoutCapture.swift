@@ -53,11 +53,13 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         private var observers: [NSObjectProtocol] = []
         private var committed: Layout?
         private var scheduled = false
+        private var isLiveScrolling = false
 
         init(follow: CoordinatorChatFollowState) { self.follow = follow }
 
         func attach(_ scroll: NSScrollView?) {
             if let scroll, self.scroll === scroll, document === scroll.documentView {
+                recordRestingGeometry()
                 scheduleIfChanged()
                 return
             }
@@ -66,6 +68,8 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             self.scroll = scroll
             document = scroll?.documentView
             committed = nil
+            isLiveScrolling = false
+            follow.setNativeLiveScrolling(false)
             guard let scroll, let document else { return }
             for view in [document, scroll.contentView] {
                 view.postsFrameChangedNotifications = true
@@ -75,6 +79,42 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                     MainActor.assumeIsolated { self?.scheduleIfChanged() }
                 })
             }
+            scroll.contentView.postsBoundsChangedNotifications = true
+            observers.append(NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if self.isLiveScrolling {
+                        self.recordLiveScroll()
+                    } else {
+                        self.recordClipBounds()
+                    }
+                }
+            })
+            observers.append(NotificationCenter.default.addObserver(
+                forName: NSScrollView.willStartLiveScrollNotification, object: scroll, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.recordRestingGeometry()
+                    self?.isLiveScrolling = true
+                    self?.follow.setNativeLiveScrolling(true)
+                }
+            })
+            observers.append(NotificationCenter.default.addObserver(
+                forName: NSScrollView.didLiveScrollNotification, object: scroll, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.recordLiveScroll() }
+            })
+            observers.append(NotificationCenter.default.addObserver(
+                forName: NSScrollView.didEndLiveScrollNotification, object: scroll, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.isLiveScrolling = false
+                    self?.follow.setNativeLiveScrolling(false)
+                }
+            })
+            recordRestingGeometry()
             scheduleIfChanged()
         }
 
@@ -83,12 +123,39 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             return Layout(document: document.frame.size, viewport: scroll.contentView.bounds.size)
         }
 
+        private var currentGeometry: CoordinatorChatScrollGeometry? {
+            guard let scroll, let document else { return nil }
+            return CoordinatorChatScrollGeometry(
+                offsetY: scroll.contentView.bounds.origin.y,
+                contentSize: document.frame.size,
+                containerSize: scroll.contentView.bounds.size,
+                bottomInset: scroll.contentInsets.bottom
+            )
+        }
+
+        private func recordRestingGeometry() {
+            guard !follow.isUserScrolling, !isLiveScrolling, let geometry = currentGeometry else { return }
+            follow.geometryChanged(geometry)
+        }
+
+        private func recordClipBounds() {
+            guard !follow.isUserScrolling, !isLiveScrolling, let geometry = currentGeometry else { return }
+            follow.clipBoundsChanged(geometry)
+        }
+
+        private func recordLiveScroll() {
+            guard isLiveScrolling, scroll?.window?.inLiveResize != true,
+                  let geometry = currentGeometry else { return }
+            follow.nativeLiveScrolled(geometry)
+        }
+
         private func scheduleIfChanged() {
             guard layout != committed, !scheduled else { return }
             scheduled = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.scheduled = false
+                self.recordRestingGeometry()
                 guard let layout = self.layout, layout != self.committed else { return }
                 self.committed = layout
                 self.follow.layoutChanged?()
