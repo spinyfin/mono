@@ -186,3 +186,46 @@ fn repeated_toggles_and_rollover_do_not_evict_other_products() {
     assert!(Arc::ptr_eq(&p3_slot, &loads.projection(&BoardViewKey::new("p3", None))));
     assert!(Arc::ptr_eq(&p4_slot, &loads.projection(&BoardViewKey::new("p4", None))));
 }
+
+/// A reconnect burst re-requests the board once per connection. Unchanged
+/// state must not turn each request into a cold rebuild: only the first load
+/// may build the projection from a snapshot, however many clients ask.
+#[test]
+fn a_burst_of_loads_on_unchanged_state_builds_the_board_once() {
+    const BURST: usize = 16;
+    let dir = tempfile::tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("burst.db")).unwrap();
+    let product = db
+        .create_product(boss_protocol::CreateProductInput::builder().name("Burst").build())
+        .unwrap();
+    let loads = WorkTreeLoads::default();
+    let revision = AtomicU64::new(0);
+    let metrics = boss_metrics::Registry::new();
+    std::thread::scope(|scope| {
+        for _ in 0..BURST {
+            scope.spawn(|| {
+                let loaded = loads
+                    .load(
+                        &db,
+                        &revision,
+                        &metrics,
+                        &product.id,
+                        None,
+                        &mut boss_metrics::population_timing::PopulationTrace::disabled(),
+                    )
+                    .unwrap();
+                assert_eq!(loaded.value.as_ref().unwrap().1.product.name, "Burst");
+            });
+        }
+    });
+    let all_snapshots: u64 = metrics
+        .counter_snapshots()
+        .iter()
+        .filter(|c| c.name.starts_with("board.projection.snapshot."))
+        .map(|c| c.value)
+        .sum();
+    assert_eq!(
+        all_snapshots, 1,
+        "exactly one load builds the projection from a snapshot"
+    );
+}

@@ -2,6 +2,10 @@ use super::*;
 use crate::app::{EnqueueOutcome, MAX_SESSION_QUEUE, STUCK_CLIENT_AGE_MS, SessionSink};
 use boss_protocol::{FrontendEvent, FrontendEventEnvelope, TopicEventPayload};
 use std::io::{Error, ErrorKind};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::io::AsyncWrite;
 use tokio::sync::oneshot;
 
 fn sink() -> (SessionSink, oneshot::Receiver<()>) {
@@ -128,4 +132,61 @@ fn peer_identity_names_the_process_and_tier() {
         }),
         "progression"
     );
+}
+
+/// The writer task's exit path races whichever task initiated the shutdown.
+/// A writer that observes the closed queue must already find the initiating
+/// reason recorded, otherwise its `WriterStopped` fallback would win the
+/// first-reason latch.
+#[test]
+fn initiating_reason_is_recorded_before_the_writer_can_observe_closure() {
+    for _ in 0..200 {
+        let (tx, _rx) = oneshot::channel();
+        let sink = Arc::new(SessionSink::new(tx, crate::app::frontend_metrics::test_registry()));
+        let writer_sink = sink.clone();
+        let writer = std::thread::spawn(move || {
+            while !writer_sink.is_closed() {
+                std::hint::spin_loop();
+            }
+            let seen = writer_sink.shutdown_reason();
+            writer_sink.shutdown_with_reason(SessionEndReason::WriterStopped);
+            seen
+        });
+        sink.shutdown_with_reason(SessionEndReason::SlowConsumer);
+        assert_eq!(writer.join().unwrap(), Some(SessionEndReason::SlowConsumer));
+        assert_eq!(sink.shutdown_reason(), Some(SessionEndReason::SlowConsumer));
+    }
+}
+
+/// An `AsyncWrite` whose every write fails with a fixed error kind.
+struct FailingWriter(ErrorKind);
+
+impl AsyncWrite for FailingWriter {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Err(Error::from(self.0)))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn a_timed_out_socket_write_records_write_stalled() {
+    let (sink, mut rx) = sink();
+    let mut writer = FailingWriter(ErrorKind::TimedOut);
+    assert!(sink.write_frame(&mut writer, "{}", "session").await.is_err());
+    assert_eq!(sink.shutdown_reason(), Some(SessionEndReason::WriteStalled));
+    assert!(sink.is_closed());
+    assert!(rx.try_recv().is_ok());
+}
+
+#[tokio::test]
+async fn a_broken_socket_write_records_write_failed() {
+    let (sink, _rx) = sink();
+    let mut writer = FailingWriter(ErrorKind::BrokenPipe);
+    assert!(sink.write_frame(&mut writer, "{}", "session").await.is_err());
+    assert_eq!(sink.shutdown_reason(), Some(SessionEndReason::WriteFailed));
 }

@@ -2925,10 +2925,19 @@ async fn serve_scoped(
                 // shim's quick-close (or any other peer that doesn't linger)
                 // can't race us into ENOTCONN.
                 let peer_pid_value = peer_pid(&stream).ok();
+                // Resolve the process name now too: a short-lived CLI client
+                // that connects, sends and exits is gone by the time the
+                // spawned handler runs.
+                let peer_process_value = super::session_end::peer_process_name(peer_pid_value);
                 let server_state = server_state.clone();
                 boss_task_scope::spawn(async move {
                     if let Err(err) = boss_engine_utils::heap_future::on_heap(|| {
-                        handle_frontend_connection(stream, server_state, peer_pid_value)
+                        super::frontend_connection::handle_frontend_connection_named(
+                            stream,
+                            server_state,
+                            peer_pid_value,
+                            peer_process_value,
+                        )
                     })
                     .await
                     {

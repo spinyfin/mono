@@ -24,12 +24,11 @@ final class EngineClientReconnectBackoffTests: XCTestCase {
 
     /// A session that completes `RegisterAppSession` and is then dropped
     /// straight away (an undecodable frame, an evicted session) must keep
-    /// backing off. The backoff used to reset the moment
-    /// `app_session_registered` arrived, so this loop reconnected every
-    /// 0.5 s forever, re-running the app's start-up reads each time.
+    /// backing off. Resetting the delay on registration would reconnect every
+    /// 0.5 s indefinitely, re-running the app's start-up reads each cycle.
     func testReconnectDelayEscalatesWhenSessionsRegisterThenDropImmediately() throws {
-        // Three accepts (two gaps, ~1.5 s) are enough: the old reset made
-        // both gaps ~0.5 s, which fails the escalation check.
+        // Three accepts (two gaps, ~1.5 s) are enough: a reset on registration
+        // would hold both gaps at ~0.5 s, which fails the escalation check.
         try assertReconnectGapsEscalate(
             greeting: Data("{\"payload\":{\"type\":\"app_session_registered\"}}\n".utf8),
             neededAccepts: 3

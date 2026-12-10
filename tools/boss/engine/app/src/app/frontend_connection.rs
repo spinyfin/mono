@@ -9,17 +9,44 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::oneshot;
 
-use super::session_end::{SessionEndReason, peer_process_name, peer_tier};
+use super::session_end::{SessionEndReason, peer_tier};
 use super::{
     Dispatch, ServerState, SessionSink, board_progress, coordinator_handoff, dispatch, frontend_metrics,
     read_admission, sanitize_event_for_worker, send_push, send_response, variant_name,
 };
 
+#[cfg(test)]
 pub(super) async fn handle_frontend_connection(
     stream: UnixStream,
     server_state: Arc<ServerState>,
     peer_pid: Option<libc::pid_t>,
 ) -> Result<()> {
+    let peer_process = super::session_end::peer_process_name(peer_pid);
+    handle_frontend_connection_named(stream, server_state, peer_pid, peer_process).await
+}
+
+/// Like [`handle_frontend_connection`], with the peer's process name already
+/// resolved by the caller. The accept loop resolves it immediately beside the
+/// pid so a short-lived peer is still attributable.
+pub(super) async fn handle_frontend_connection_named(
+    stream: UnixStream,
+    server_state: Arc<ServerState>,
+    peer_pid: Option<libc::pid_t>,
+    peer_process: Option<String>,
+) -> Result<()> {
+    serve_frontend_connection(stream, server_state, peer_pid, peer_process)
+        .await
+        .1
+}
+
+/// Serve one frontend connection to completion, returning why the session
+/// ended alongside the outcome of the read loop.
+pub(super) async fn serve_frontend_connection(
+    stream: UnixStream,
+    server_state: Arc<ServerState>,
+    peer_pid: Option<libc::pid_t>,
+    peer_process: Option<String>,
+) -> (SessionEndReason, Result<()>) {
     let connected_at = Instant::now();
     let work_db = server_state.work_db.clone();
     let session_id = server_state.allocate_session_id();
@@ -38,7 +65,6 @@ pub(super) async fn handle_frontend_connection(
     // Every frontend client logs here, not just the app: each `boss` CLI
     // invocation is its own connection. The peer's pid, process name and
     // tier are what tell a CLI burst apart from an app reconnect loop.
-    let peer_process = peer_process_name(peer_pid);
     let tier = peer_tier(&peer_class);
     tracing::info!(
         session_id = %session_id,
@@ -178,8 +204,7 @@ pub(super) async fn handle_frontend_connection(
         // Make sure the reader loop wakes if we exited from a write failure
         // rather than an explicit shutdown. A write failure already recorded
         // its own reason; this only names the exit when nothing else did.
-        writer_sink.close();
-        writer_sink.trigger_shutdown(SessionEndReason::WriterStopped);
+        writer_sink.shutdown_with_reason(SessionEndReason::WriterStopped);
     });
 
     // Every exit from the read loop — EOF, peer disconnect, or a genuine
@@ -426,5 +451,5 @@ pub(super) async fn handle_frontend_connection(
     server_state.drop_app_session_if_matches(&session_id).await;
     sink.close();
     let _ = writer_task.await;
-    read_failure.map_or(Ok(()), Err)
+    (end_reason, read_failure.map_or(Ok(()), Err))
 }
