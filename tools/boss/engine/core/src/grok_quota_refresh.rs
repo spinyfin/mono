@@ -66,6 +66,7 @@ pub fn production_probes() -> QuotaProbeSet {
     let auth_path = resolve_grok_auth_source();
     boss_engine_driver_quota::default_probes(
         Arc::new(crate::agy_quota_probe::AgyQuotaProbe),
+        Arc::new(boss_engine_driver::kiro::quota::KiroQuotaProbe),
         auth_path.clone(),
         Arc::new(GrokCliCredentialRefresher::new(auth_path)),
     )

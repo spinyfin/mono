@@ -86,6 +86,7 @@ fn map_sample_row(row: &Row<'_>) -> rusqlite::Result<QuotaSampleRow> {
         match used_percent {
             Some(used_percent) => DriverQuotaOutcome::Reading(DriverQuotaReading {
                 windows: Vec::new(),
+                display_only_reason: None,
                 used_percent,
                 window: window_from_row(window_kind.as_deref(), window_minutes),
                 resets_at_epoch_s,
@@ -250,6 +251,7 @@ mod tests {
             observed_at_epoch_s: at,
             outcome: DriverQuotaOutcome::Reading(DriverQuotaReading {
                 windows: Vec::new(),
+                display_only_reason: None,
                 used_percent: percent,
                 window: DriverQuotaWindow::Weekly,
                 resets_at_epoch_s: Some(at + 3_600),
@@ -306,6 +308,7 @@ mod tests {
             observed_at_epoch_s: 50,
             outcome: DriverQuotaOutcome::Reading(DriverQuotaReading {
                 windows: Vec::new(),
+                display_only_reason: None,
                 used_percent: 40.0,
                 window: DriverQuotaWindow::Other { minutes: 300 },
                 resets_at_epoch_s: None,

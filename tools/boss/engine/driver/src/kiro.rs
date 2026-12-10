@@ -58,6 +58,7 @@ mod pending_input;
 pub mod permissions;
 pub mod profile;
 mod progress;
+pub mod quota;
 mod transcript;
 mod turn_boundary;
 mod turn_end_recovery;

@@ -1,6 +1,6 @@
 //! Per-driver provider quota probes and their cache.
 //!
-//! Boss drives four coding-agent CLIs, and each one's provider meters the
+//! Boss drives five coding-agent CLIs, and each one's provider meters the
 //! maintainer's subscription independently. Antigravity's single `/usage`
 //! read fans out into `agy` and `agy-3p` snapshot entries. This crate obtains
 //! each provider's usage figures out of band and caches them so the engine
@@ -18,6 +18,11 @@
 //! through the driver crate's isolated-home runner. See [`agy`] and the quota
 //! source documentation: Gemini buckets become the `agy` entry, `3p-*` buckets
 //! become `agy-3p`, and an unrecognised group stays display-only under `agy`.
+//!
+//! Kiro uses the explicit V2 headless `/usage` command through the driver
+//! crates scoped runner. V3 treats the same input as a model prompt. Kiro
+//! reports plan credits and a reset date; separately expiring bonus pools
+//! mean that this reading cannot establish dispatch eligibility.
 //!
 //! # What this must never become
 //!
@@ -41,6 +46,7 @@
 
 pub mod agy;
 pub mod cache;
+pub mod kiro;
 mod windows;
 pub mod parse {
     //! Pure parsers turning each driver's raw probe output into a
@@ -582,6 +588,11 @@ pub trait DriverQuotaProbe: Send + Sync {
     /// Driver slug this probe answers for.
     fn driver(&self) -> &'static str;
 
+    /// Override the cache deadline for a CLI with a slower cold start.
+    fn timeout(&self) -> Option<Duration> {
+        None
+    }
+
     /// Run the probe. Must not log, return, or otherwise expose any
     /// credential, token, API key, or session identifier it encounters.
     async fn probe(&self) -> DriverQuotaOutcome;
@@ -631,7 +642,7 @@ pub(crate) fn now_epoch_s() -> i64 {
 
 /// Build the production probe set: one physical probe per CLI.
 /// The Antigravity probe fans out into `agy` and `agy-3p` snapshot entries.
-/// The composition root supplies agy's scoped CLI runner as `agy_probe`.
+/// The composition root supplies the scoped CLI runners for agy and Kiro.
 ///
 /// `grok_auth_path` must come from the driver's own resolution
 /// (`boss_engine_driver::grok::resolve_grok_auth_source`) so the probe reads
@@ -642,6 +653,7 @@ pub(crate) fn now_epoch_s() -> i64 {
 /// composition root so this crate holds no knowledge of how to run `grok`.
 pub fn default_probes(
     agy_probe: std::sync::Arc<dyn DriverQuotaProbe>,
+    kiro_probe: std::sync::Arc<dyn DriverQuotaProbe>,
     grok_auth_path: std::path::PathBuf,
     grok_refresher: std::sync::Arc<dyn GrokCredentialRefresher>,
 ) -> QuotaProbeSet {
@@ -650,6 +662,7 @@ pub fn default_probes(
         std::sync::Arc::new(probes::claude::ClaudeQuotaProbe::default()),
         std::sync::Arc::new(probes::codex::CodexQuotaProbe::default()),
         std::sync::Arc::new(probes::grok::GrokQuotaProbe::new(grok_auth_path, grok_refresher)),
+        kiro_probe,
     ]
 }
 
@@ -658,13 +671,13 @@ mod tests {
     use super::*;
     use boss_protocol::DRIVER_QUOTA_ORDER;
 
-    struct StubAgyProbe;
+    struct StubProbe(&'static str);
     struct NoRefresh;
 
     #[async_trait]
-    impl DriverQuotaProbe for StubAgyProbe {
+    impl DriverQuotaProbe for StubProbe {
         fn driver(&self) -> &'static str {
-            "agy"
+            self.0
         }
         fn spends_model_tokens(&self) -> bool {
             false
@@ -689,12 +702,13 @@ mod tests {
     #[test]
     fn production_probe_set_covers_every_physical_cli() {
         let probes = default_probes(
-            std::sync::Arc::new(StubAgyProbe),
+            std::sync::Arc::new(StubProbe("agy")),
+            std::sync::Arc::new(StubProbe("kiro")),
             std::path::PathBuf::from("/tmp/auth.json"),
             std::sync::Arc::new(NoRefresh),
         );
         let slugs: Vec<&str> = probes.iter().map(|p| p.driver()).collect();
-        assert_eq!(slugs, ["agy", "claude", "codex", "grok"]);
+        assert_eq!(slugs, ["agy", "claude", "codex", "grok", "kiro"]);
         let snapshot: Vec<String> = slugs
             .iter()
             .flat_map(|slug| crate::agy::snapshot_slugs_for_probe(slug))

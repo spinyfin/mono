@@ -77,6 +77,7 @@ struct DriverQuotaReading: Equatable, Sendable {
     /// a provider figure from anything else at a glance.
     var source: String
     var windows: [DriverQuotaLimit] = []
+    var displayOnlyReason: String?
 
     var displayWindows: [DriverQuotaLimit] {
         windows.isEmpty ? [DriverQuotaLimit(id: "current", label: "", reading: self)] : windows
@@ -86,6 +87,7 @@ struct DriverQuotaReading: Equatable, Sendable {
         // Keep the unknown-reset display fallback aligned with
         // DRIVER_REPROBE_SECS in engine/work-db/src/driver_exhaustion.rs.
         // This selects the highlighted reading; failed-request holds live in engine routing.
+        guard displayOnlyReason == nil else { return nil }
         let retry = observedAtEpochS + 15 * 60
         return displayWindows.filter {
             $0.appliesToDispatch && $0.exhausted(now: now)
@@ -249,7 +251,8 @@ extension DriverQuotaOutcome {
                 resetsAtEpochS: (raw["resets_at_epoch_s"] as? NSNumber)?.intValue,
                 resetsAtText: raw["resets_at_text"] as? String,
                 source: raw["source"] as? String ?? "unknown",
-                windows: windows
+                windows: windows,
+                displayOnlyReason: raw["display_only_reason"] as? String
             ))
         case "unavailable":
             let kind = (raw["kind"] as? String).flatMap(DriverQuotaFailureKind.init(rawValue:)) ?? .probeFailed
@@ -522,7 +525,11 @@ struct DriverQuotaRow: View {
             }
             switch entry.outcome {
             case .reading(let reading):
-                if !reading.displayWindows.contains(where: { $0.appliesToDispatch }) {
+                if let reason = reading.displayOnlyReason {
+                    Text(reason).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if reading.displayOnlyReason == nil && !reading.displayWindows.contains(where: { $0.appliesToDispatch }) {
                     Text("Quota not reported for models Boss uses")
                         .font(.caption).foregroundStyle(.orange)
                 }
@@ -537,7 +544,7 @@ struct DriverQuotaRow: View {
                         if window.id == reading.bindingWindow(now: now, observedAtEpochS: entry.observedAtEpochS)?.id {
                             Text("Binding limit · routing paused")
                                 .font(.caption).foregroundStyle(.orange)
-                        } else if window.exhausted(now: now) {
+                        } else if reading.displayOnlyReason == nil && window.exhausted(now: now) {
                             Text(window.appliesToDispatch ? "Exhausted · awaiting recheck" : "Group exhausted · not used by Boss")
                                 .font(.caption).foregroundStyle(.orange)
                         }
@@ -609,7 +616,8 @@ struct DriverQuotaRow: View {
         case .reading(let reading):
             let windows = reading.displayWindows.map { "\($0.title): \($0.reading.usedPercentText) used, \($0.reading.resetsText(now: now) ?? "reset not reported")" }.joined(separator: "; ")
             let blocked = reading.bindingWindow(now: now, observedAtEpochS: entry.observedAtEpochS).map { "Blocked by \($0.title). " } ?? ""
-            return "\(blocked)\(windows), read \(observedText)"
+            let note = reading.displayOnlyReason.map { "\($0) " } ?? ""
+            return "\(note)\(blocked)\(windows), read \(observedText)"
         case .unavailable(let kind, let reason):
             return "unavailable: \(kind.shortLabel), \(reason)"
         case .pending:

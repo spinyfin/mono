@@ -49,6 +49,15 @@ enum BossDriverQuotaCapture {
                 usedPercent: 0, window: .weekly, resetsAtEpochS: now + 604800,
                 source: "agy --print /usage", windows: thirdParty
             ))),
+            DriverQuotaEntry(driver: "kiro", observedAtEpochS: now, outcome: .reading(DriverQuotaReading(
+                usedPercent: 0.2, window: .other(minutes: 0), resetsAtText: "2027-01-01",
+                source: "kiro-cli chat --v2 --no-interactive /usage",
+                windows: [DriverQuotaLimit(id: "plan-credits", label: "Plan credits (20.07 of 9326)",
+                    appliesToDispatch: false, reading: DriverQuotaReading(usedPercent: 0.2,
+                        window: .other(minutes: 0), resetsAtText: "2027-01-01",
+                        source: "kiro-cli chat --v2 --no-interactive /usage"))],
+                displayOnlyReason: "Plan credits only; trial and add-on credits may extend usage."
+            ))),
         ], generatedAtEpochS: now, pendingDrivers: ["claude", "codex", "grok"])
     }
 
