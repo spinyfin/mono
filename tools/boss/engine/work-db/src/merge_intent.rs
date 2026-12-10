@@ -205,6 +205,19 @@ pub(super) fn migrate_rearm(conn: &Connection) -> Result<()> {
     install_journal_triggers(conn)
 }
 
+/// Preserve the causing revision's name on new endings without changing the
+/// shipped trigger body. Existing endings remain readable through projection.
+pub(super) fn migrate_revision_cause(conn: &Connection) -> Result<()> {
+    let trigger = lasting_revision_trigger().replace(
+        " Review the result, then merge again.'",
+        " The revision that ended this request was “' || NEW.name || '”. Review the result, then merge again.'",
+    );
+    conn.execute_batch(&format!(
+        "DROP TRIGGER IF EXISTS merge_intents_end_on_revision; {trigger}"
+    ))?;
+    Ok(())
+}
+
 /// A card that leaves review, changes PR, is parked, is asked for changes or
 /// is blocked on something else no longer carries the request it was given.
 /// The second statement takes any intent off a card it no longer describes.

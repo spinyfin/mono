@@ -805,6 +805,10 @@ pub struct Task {
     #[builder(default)]
     pub has_in_progress_revision: bool,
 
+    /// Current queued and running revision work, authored by the engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_revision_work: Option<String>,
+
     /// `true` when `has_in_progress_revision` is set and every open
     /// descendant revision is `blocked` (none is `todo` or `active`). Lets the
     /// card render the badge as "blocked" rather than as running work.

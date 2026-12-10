@@ -723,6 +723,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: merge_intent::migrate_rearm,
         },
         Migration {
+            id: "20261209_0251_merge_intent_revision_cause".into(),
+            legacy_version: None,
+            apply: merge_intent::migrate_revision_cause,
+        },
+        Migration {
             id: merge_intent::MIGRATION_ID.into(),
             legacy_version: None,
             apply: merge_intent::migrate,

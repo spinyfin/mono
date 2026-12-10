@@ -155,7 +155,27 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
             "progress",
         );
     }
+    let revision_in_flight =
+        task.merge_revision_work.is_some() || (task.has_in_progress_revision && !task.in_revision_blocked_only);
+    let stopped_conflict = matches!(kind, Some("conflict" | "queue_rejected_conflict"))
+        && (task.pr_mergeable_state.as_deref() == Some("conflicting")
+            || task.blocked_reason.as_deref() == Some("merge_conflict"))
+        && blocking.is_some_and(|b| b.next_actor.as_deref() == Some("human"));
+    if revision_in_flight
+        && !stopped_conflict
+        && let Some(intent) = ended_intent
+    {
+        return ended_intent_with_in_flight_revision(task, intent);
+    }
+    let rereview_pending = task.ai_reviewing
+        || matches!(task.ai_review_state.as_deref(), Some("reviewing" | "review_queued"))
+        || task.review_blocked_category.as_deref() == Some("review_readmission_pending");
+    // Only a pending review decision outranks the current pull request state.
+    // Invalidated and lapsed requests are reported further down, once nothing
+    // more specific applies.
     if !task.has_in_progress_revision
+        && !stopped_conflict
+        && !rereview_pending
         && let Some(intent) = ended_intent.filter(|i| i.status == MERGE_INTENT_NEEDS_REVIEW)
     {
         return resolve_ended_intent(task, intent, blocking.map(|b| b.status_line.as_str()), "attention");
@@ -163,6 +183,7 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
     if matches!(field("source"), Some("conflict_resolution" | "ci_merge_rebase"))
         && field("paused_label").is_some()
         && !task.has_in_progress_revision
+        && ended_intent.is_none()
     {
         let detail = if field("source") == Some("ci_merge_rebase") {
             "Boss updated the branch, but required checks still failed. Review the failing checks, then request the merge again.".to_owned()
@@ -284,7 +305,7 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
             "attention",
         );
     }
-    if (requested || kind == Some("merge_paused"))
+    if (requested || ended_intent.is_some() || kind == Some("merge_paused"))
         && !task.ai_reviewing
         && matches!(
             task.ai_review_state.as_deref(),
@@ -318,8 +339,22 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
             "attention",
         );
     }
+    // A queue rejection says more than the ended request, unless it is what
+    // automatic repair paused on.
+    let queue_rejection = matches!(
+        kind,
+        Some("queue_rejected" | "queue_rejected_ci" | "queue_rejected_conflict")
+    ) && !(matches!(field("source"), Some("conflict_resolution" | "ci_merge_rebase"))
+        && field("paused_label").is_some());
+    if !revision_in_flight
+        && let Some(intent) = ended_intent.filter(|i| {
+            i.status == MERGE_INTENT_NEEDS_REVIEW || (i.reason.is_some() && !rereview_pending && !queue_rejection)
+        })
+    {
+        return resolve_ended_intent(task, intent, blocking.map(|b| b.status_line.as_str()), "attention");
+    }
     match task.ai_review_state.as_deref() {
-        Some("reviewing" | "review_queued") if requested || kind == Some("merge_paused") => {
+        Some("reviewing" | "review_queued") if requested || ended_intent.is_some() || kind == Some("merge_paused") => {
             return status(
                 "Merge: waiting for AI review",
                 if task.ai_review_state.as_deref() == Some("review_queued") {
@@ -408,7 +443,33 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
     )
 }
 
-fn resolve_ended_intent(
+fn ended_intent_with_in_flight_revision(task: &Task, intent: &MergeIntent) -> MergePopoverStatus {
+    let ended = resolve_ended_intent(task, intent, None, "attention");
+    let cause = ended.detail.lines().next().unwrap_or("The merge request ended.");
+    let work = task.merge_revision_work.as_deref().unwrap_or("A revision is running");
+    // A queue rejection can be repaired by the running revision. Other recorded
+    // reasons (for example parking) still require the person's next step.
+    let action = if matches!(
+        intent.reason.as_deref(),
+        Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION)
+    ) {
+        "Wait for the updated pull request and its review, then request the merge again."
+    } else {
+        ended
+            .detail
+            .split_once('\n')
+            .map(|(_, action)| action)
+            .unwrap_or("Check the pull request, then request the merge again.")
+    };
+    MergePopoverStatus {
+        repair_review: None,
+        summary: "Merge: request ended".into(),
+        detail: format!("{cause}\n{work}. {action}"),
+        tone: "progress".into(),
+    }
+}
+
+pub(crate) fn resolve_ended_intent(
     task: &Task,
     intent: &MergeIntent,
     fallback_cause: Option<&str>,
@@ -503,16 +564,24 @@ fn resolve_ended_intent(
             );
         }
         Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION) => {
-            let cause = if task.ai_review_state.as_deref() == Some("reviewed_with_findings")
-                || raw.contains("automatic review")
-            {
+            let cause = if raw.contains("the automatic review asked for changes") {
                 "The merge request ended because the automatic review asked for changes."
             } else {
                 "The merge request ended because a revision ran after the merge was requested."
             };
             return status(
                 "Merge: request ended",
-                format!("{cause}\nReview the updated pull request, then request the merge again."),
+                format!(
+                    "{cause}{}\nReview the updated pull request, then request the merge again.",
+                    raw.split_once(" The revision that ended this request was ")
+                        .map(|(_, name)| {
+                            let name = name
+                                .strip_suffix(" Review the result, then merge again.")
+                                .unwrap_or(name);
+                            format!(" The revision that ended this request was {name}")
+                        })
+                        .unwrap_or_default()
+                ),
                 "attention",
             );
         }

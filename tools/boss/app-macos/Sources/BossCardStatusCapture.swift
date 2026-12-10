@@ -323,6 +323,62 @@ enum BossCardStatusCapture {
             showsTerminalButton: true, showsMergeWhenReady: true
         )
 
+        // 7. Ended merge request while a review-findings revision is still running.
+        var endedInFlight = baseTask(id: "mp-7", name: "Ended merge; review revision running", number: 4361)
+        endedInFlight.aiReviewState = "reviewed_with_findings"
+        endedInFlight.hasInProgressRevision = true
+        endedInFlight.mergeIntent = WorkMergeIntent(
+            status: "invalidated",
+            reason: "non_remediation_revision",
+            detail: "Merge request ended: the automatic review asked for changes after the merge was requested. Review the result, then merge again."
+        )
+        endedInFlight.mergePopoverStatus = WorkMergePopoverStatus(
+            summary: "Merge: request ended",
+            detail: "The merge request ended because the automatic review asked for changes.\nNothing for you to do yet: PR #4361 review: 2 finding(s) is running; it will be re-reviewed, then request the merge again.",
+            tone: "progress"
+        )
+        endedInFlight.mergeBlockingState = WorkMergeBlockingState(
+            kind: MergeBlockingKind.mergePaused,
+            badgeLabel: "Merge paused",
+            statusLine: "Merge request paused: the automatic review asked for changes after the merge was requested.",
+            tooltip: "Merge request paused: the automatic review asked for changes after the merge was requested.\nNothing for you to do yet: PR #4361 review: 2 finding(s) is running.",
+            nextActor: "boss",
+            nextStep: "Nothing for you to do yet: PR #4361 review: 2 finding(s) is running; it will be re-reviewed, then request the merge again.",
+            popoverTitle: "Merge paused: revision in progress"
+        )
+        let endedInFlightContext = WorkCardSnapshotContext(
+            column: .review, projectName: "Boss",
+            inReviewRevisions: [
+                WorkCardRevisionRollup(
+                    id: "rev-4361", revisionSeq: 1, name: "PR #4361 review: 2 finding(s)",
+                    revisionParentPrUrl: endedInFlight.prURL
+                ),
+            ],
+            showsTerminalButton: true, showsMergeWhenReady: true
+        )
+
+        // 8. Ended merge request with no running revision: human re-request.
+        var endedIdle = baseTask(id: "mp-8", name: "Ended merge; no revision running", number: 4362)
+        endedIdle.mergeIntent = WorkMergeIntent(
+            status: "invalidated",
+            reason: "non_remediation_revision",
+            detail: "Merge request ended: the automatic review asked for changes after the merge was requested. Review the result, then merge again."
+        )
+        endedIdle.mergePopoverStatus = WorkMergePopoverStatus(
+            summary: "Merge: request ended",
+            detail: "The merge request ended because the automatic review asked for changes.\nReview the updated pull request, then request the merge again.",
+            tone: "attention"
+        )
+        endedIdle.mergeBlockingState = WorkMergeBlockingState(
+            kind: MergeBlockingKind.mergeBlocked,
+            badgeLabel: "Merge blocked",
+            statusLine: "Merge request ended: the automatic review asked for changes after the merge was requested.",
+            tooltip: "Merge request ended: the automatic review asked for changes after the merge was requested.\nYour action: review the result, then merge again.",
+            nextActor: "human",
+            nextStep: "Your action: review the result, then merge again.",
+            popoverTitle: "Merge blocked"
+        )
+
         let defaultContext = WorkCardSnapshotContext(
             column: .review, projectName: "Boss", showsTerminalButton: true, showsMergeWhenReady: true
         )
@@ -334,6 +390,8 @@ enum BossCardStatusCapture {
             ("4. No review signal (unknown)", WorkCardSnapshot.build(task: unknown, context: defaultContext)),
             ("5. Conflict cleared; waiting for AI review reservation", WorkCardSnapshot.build(task: waitingReview, context: waitingContext)),
             ("6. Long merge-gate finding (collapsed & expanded)", WorkCardSnapshot.build(task: longGate, context: longGateContext)),
+            ("7. Ended merge; review revision running (not red)", WorkCardSnapshot.build(task: endedInFlight, context: endedInFlightContext)),
+            ("8. Ended merge; no revision running (your move)", WorkCardSnapshot.build(task: endedIdle, context: defaultContext)),
         ]
     }
 

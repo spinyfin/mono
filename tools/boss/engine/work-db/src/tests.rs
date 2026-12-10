@@ -1,4 +1,5 @@
 use super::*;
+mod merge_ended_revision_tests;
 mod merge_evidence_tests;
 
 use crate::test_support::*;
@@ -532,6 +533,7 @@ fn make_bare_task(id: &str, kind: &str, parent: Option<&str>, pr: Option<&str>, 
         revision_seq: None,
         revision_parent_pr_url: None,
         has_in_progress_revision: false,
+        merge_revision_work: None,
         in_revision_blocked_only: false,
         in_progress_revision_status: None,
         blocked_status_summary: None,
