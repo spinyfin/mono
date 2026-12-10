@@ -36,7 +36,7 @@ fn work_tree_read_budget_revision_plan() {
     let (_dir, db) = open_seeded("tree-revision-reads");
     let ids: Vec<_> = (3563..3760).step_by(4).map(|n| format!("task_ws{n:05}")).collect();
     let ids = serde_json::to_string(&ids).unwrap();
-    // Reproduce the old statement without keeping a second copy of its SQL.
+    // The comparison query leaves join order and index selection to SQLite.
     let old = REVISION_CHAIN_CONTEXT_SQL
         .replace(" INDEXED BY idx_tasks_parent_kind_id", "")
         .replace(" INDEXED BY sqlite_autoindex_tasks_1", "")
@@ -44,6 +44,9 @@ fn work_tree_read_budget_revision_plan() {
             "FROM (SELECT DISTINCT id FROM family) f\n           CROSS JOIN tasks t ON t.id = f.id",
             "FROM tasks t\n           JOIN (SELECT DISTINCT id FROM family) f ON f.id = t.id",
         );
+    assert_ne!(old, REVISION_CHAIN_CONTEXT_SQL);
+    assert!(!old.contains("INDEXED BY"));
+    assert!(old.contains("FROM tasks t\n           JOIN (SELECT DISTINCT id FROM family) f ON f.id = t.id"));
     for stats in ["none", "fresh", "averages"] {
         {
             let conn = db.connect().unwrap();
@@ -53,7 +56,16 @@ fn work_tree_read_budget_revision_plan() {
                 _ => "DELETE FROM sqlite_stat4; ANALYZE sqlite_schema",
             })
             .unwrap();
-            println!("revision old plan ({stats}):\n{}", plan(&conn, &old, &ids));
+            let old_plan = plan(&conn, &old, &ids);
+            println!("revision old plan ({stats}):\n{old_plan}");
+            // Without statistics the comparison must expose the product-wide probe.
+            // Fresh statistics can independently select the parent index.
+            if stats == "none" {
+                assert!(
+                    !old_plan.contains("idx_tasks_parent_kind_id (parent_task_id=?"),
+                    "{old_plan}"
+                );
+            }
             let fixed_plan = plan(&conn, REVISION_CHAIN_CONTEXT_SQL, &ids);
             println!("revision indexed plan ({stats}):\n{fixed_plan}");
             assert!(
@@ -143,8 +155,8 @@ fn work_tree_read_budget_refresh() {
                 assert_eq!(&actual, expected);
             }
             expected = Some(actual);
-            // The pre-fix incremental read fetched over 430,000 pages. Cold
-            // assembly legitimately reads every requested card and its inputs.
+            // Repeated refreshes must read fewer than 2,000 pages. Cold assembly
+            // reads every requested card and its inputs, so it has a larger budget.
             let budget = if pass == 0 { 80_000 } else { 2_000 };
             assert!(reads.pages < budget, "{reads:?}");
         }
