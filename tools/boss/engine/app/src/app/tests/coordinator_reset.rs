@@ -274,7 +274,7 @@ async fn fixture(timeout: Duration) -> Fixture {
             .build(),
     )
     .unwrap();
-    // These tests exercise the terminal backend, which is no longer the default.
+    // These tests exercise the terminal backend, so pin the native chat flag off.
     state
         .feature_flags
         .set(boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG, false)
