@@ -262,6 +262,7 @@ pub(crate) fn accept(
         post_commit_audit_line: None,
         review_batch_quorum_outcome: None,
         pending_events: crate::event_publish::PendingEvents::new(),
+        ..proposal_apply::ApplyOutcome::default()
     }))
 }
 

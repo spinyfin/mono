@@ -1911,31 +1911,6 @@ async fn a_refused_submission_stores_nothing() {
     assert!(proposals.is_empty(), "a rejected submission must not persist a row");
 }
 
-/// Fix-and-retry is the documented remediation, so it has to actually work
-/// within the same run.
-#[tokio::test]
-async fn a_worker_can_fix_and_retry_after_a_validation_error() {
-    let fx = WorkerFixture::new();
-    rejected(
-        submit(
-            &fx,
-            ProposalKind::EffortEscalation,
-            json!({"requested_level": "enormous", "reason": "R"}),
-        )
-        .await,
-    );
-
-    let (proposal, _) = submitted(
-        submit(
-            &fx,
-            ProposalKind::EffortEscalation,
-            json!({"requested_level": "large", "reason": "R"}),
-        )
-        .await,
-    );
-    assert_eq!(proposal.kind, ProposalKind::EffortEscalation);
-}
-
 // ── Idempotency ──────────────────────────────────────────────────────────────
 
 /// Resubmitting identical content returns the existing row with

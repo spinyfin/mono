@@ -524,3 +524,42 @@ fn auto_apply_effort_escalation_on_product_design_files_attention() {
         "product design has no tasks.effort_level to update",
     );
 }
+
+/// Flag-off `effort_escalation` files a `worker_escalation`-kind
+/// attention item (the prior behaviour). That row, while unresolved, is
+/// the entire auto-nudge-pause mechanism
+/// (`unresolved_worker_signal_reason` in completion re-derives it
+/// reactively), so asserting the row exists open with the right kind is
+/// asserting the pause takes effect.
+#[test]
+fn auto_apply_effort_escalation_files_a_worker_escalation_attention() {
+    let (_dir, db) = open_db();
+    let (execution_id, chore_id) = execution_for_new_chore(&db, "Cleanup");
+
+    let outcome = submit(
+        &db,
+        &execution_id,
+        &chore_id,
+        ProposalKind::EffortEscalation,
+        r#"{"requested_level":"large","reason":"multi-subsystem race"}"#,
+        "key-1",
+    )
+    .unwrap();
+
+    assert_eq!(outcome.proposal.state, ProposalState::Applied);
+    assert_eq!(
+        outcome.proposal.decided_by,
+        Some(boss_protocol::ProposalDecider::Policy)
+    );
+    let applied_ref = outcome.proposal.applied_ref.unwrap();
+
+    let items = db.list_attention_items(&execution_id).unwrap();
+    let item = items.iter().find(|i| i.id == applied_ref).unwrap();
+    assert_eq!(
+        item.kind,
+        boss_engine_storage_values::attention_kinds::WORKER_ESCALATION_ATTENTION_KIND
+    );
+    assert_eq!(item.status, "open");
+    assert!(item.body_markdown.contains("multi-subsystem race"));
+    assert!(item.body_markdown.contains("large"));
+}

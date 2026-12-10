@@ -308,3 +308,28 @@ async fn effort_escalation_flag_on_apply_then_flag_off_rederive_still_releases()
         ExecutionStatus::Cancelled
     );
 }
+
+/// Fix-and-retry is the documented remediation, so it has to actually work
+/// within the same run.
+#[tokio::test]
+async fn a_worker_can_fix_and_retry_after_a_validation_error() {
+    let fx = WorkerFixture::new();
+    rejected(
+        submit(
+            &fx,
+            ProposalKind::EffortEscalation,
+            json!({"requested_level": "enormous", "reason": "R"}),
+        )
+        .await,
+    );
+
+    let (proposal, _) = submitted(
+        submit(
+            &fx,
+            ProposalKind::EffortEscalation,
+            json!({"requested_level": "large", "reason": "R"}),
+        )
+        .await,
+    );
+    assert_eq!(proposal.kind, ProposalKind::EffortEscalation);
+}
