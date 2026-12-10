@@ -23,7 +23,7 @@ fn workers(state: &ServerState) -> Vec<String> {
     let product = create_test_product_with_repo(db, "broadcast budget", Some("git@example.com:board.git"));
     (1..=WORKERS)
         .map(|slot| {
-            let chore = create_test_chore_manual(db, product.id.clone(), &format!("worker {slot}"));
+            let chore = create_test_chore_manual(db, product.id.clone(), format!("worker {slot}"));
             let execution = db
                 .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
                 .unwrap();
