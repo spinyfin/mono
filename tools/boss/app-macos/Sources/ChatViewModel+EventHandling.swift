@@ -247,7 +247,7 @@ extension ChatViewModel {
             }
             updateBoardLoad { $0.noteSnapshot(product.id) }
             applyDoneMetadata(doneMetadata, productID: product.id)
-            workErrorMessage = nil
+            if workErrorMessage != nil { workErrorMessage = nil }
             if doneMetadata.countsOnly {
                 finishDoneRevealLoad(productID: product.id)
                 finishPendingDoneReveal(productID: product.id)
@@ -479,10 +479,12 @@ extension ChatViewModel {
             liveWorkerStates.update(states: states)
             liveWorkerStates.finishCheck(requestID: requestID)
             if doingSectionsByID != doingSections {
+                cachedBoardLayout = nil
                 cachedSectionsByColumn[.doing] = nil
                 doingSectionsByID = doingSections
             }
             if queuedDispatchByID != queuedDispatch {
+                cachedBoardLayout = nil
                 cachedSectionsByColumn[.doing] = nil
                 queuedDispatchByID = queuedDispatch
             }

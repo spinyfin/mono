@@ -43,14 +43,14 @@ extension ChatViewModel {
                 if let latest, let granted = Int(latest.extra["attempts_granted"] ?? "") {
                     badge.attemptsGranted = granted
                 }
-                ciFailureBadges[prURL] = badge
+                if ciFailureBadges[prURL] != badge { ciFailureBadges[prURL] = badge }
                 if latest?.status == "pending" || latest?.status == "running" || !blocked.isEmpty {
-                    recentlyClearedCIPRs.removeValue(forKey: prURL)
+                    if recentlyClearedCIPRs[prURL] != nil { recentlyClearedCIPRs.removeValue(forKey: prURL) }
                 }
             } else {
-                ciFailureBadges.removeValue(forKey: prURL)
+                if ciFailureBadges[prURL] != nil { ciFailureBadges.removeValue(forKey: prURL) }
                 if let succeededAt, Date().timeIntervalSince(succeededAt) < badgeFreshnessWindow {
-                    recentlyClearedCIPRs[prURL] = succeededAt
+                    if recentlyClearedCIPRs[prURL] != succeededAt { recentlyClearedCIPRs[prURL] = succeededAt }
                 }
             }
         }

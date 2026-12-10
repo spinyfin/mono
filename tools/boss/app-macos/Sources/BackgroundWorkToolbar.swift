@@ -120,10 +120,16 @@ enum BackgroundWorkElapsed {
 /// count 0; otherwise a compact glyph plus capped numeric badge.
 /// Clicking opens the read-only reveal popover.
 struct BackgroundWorkToolbarButton: View {
-    @ObservedObject var model: ChatViewModel
+    let model: ChatViewModel
+    @StateObject private var presentation: WorkPresentationValue<Int>
+
+    init(model: ChatViewModel) {
+        self.model = model
+        _presentation = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) { model.backgroundWorkVisibleCount })
+    }
     @State private var isPopoverPresented = false
 
-    private var count: Int { model.backgroundWorkVisibleCount }
+    private var count: Int { presentation.value }
 
     var body: some View {
         Group {

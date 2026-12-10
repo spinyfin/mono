@@ -2,6 +2,16 @@ import Foundation
 
 /// Layout equality intentionally excludes row payloads. A renamed card or a
 /// worker tick belongs to the row, not the column's membership/layout.
+///
+/// INVARIANT: `patchWorkPayloads` updates `cachedSectionsByColumn` and
+/// `cachedItemsByColumn` in place without rebuilding `cachedBoardLayout`, so
+/// `section.items` payloads inside a cached `WorkBoardSectionLayout` may be
+/// stale after a presentation-only patch. Consumers of `WorkBoardLayout` must
+/// read only section metadata (`id`, `title`, `isCollapsible`,
+/// `defaultExpanded`, `projectID`, `groupKey`, `queueBannerText`, `countLabel`)
+/// and item ordering/IDs (`itemIDs` / `section.items.map(\.id)`). Live task
+/// payloads must be read by ID through `WorkCardRenderState` or
+/// `model.task(withID:)`.
 struct WorkBoardSectionLayout: Equatable {
     let section: WorkBoardSection
     let itemIDs: [String]
@@ -36,7 +46,14 @@ struct WorkBoardLayout: Equatable {
 
     @MainActor
     init(model: ChatViewModel) {
+        if let cached = model.cachedBoardLayout,
+           cached.revealTarget == model.revealScrollTarget,
+           cached.revealGeneration == model.revealGeneration {
+            self = cached
+            return
+        }
         NavigatorWorkCounters.shared.record(.boardLayoutBuild)
+        UIUpdateCounters.shared.recordBoardLayoutBuild()
         columns = Dictionary(uniqueKeysWithValues: WorkBoardColumnKey.allCases.map {
             ($0, model.workSections(in: $0).map(WorkBoardSectionLayout.init))
         })
@@ -45,6 +62,7 @@ struct WorkBoardLayout: Equatable {
         projects = Dictionary(model.projectsForSelectedProduct.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
         revealTarget = model.revealScrollTarget
         revealGeneration = model.revealGeneration
+        model.cachedBoardLayout = self
     }
 }
 

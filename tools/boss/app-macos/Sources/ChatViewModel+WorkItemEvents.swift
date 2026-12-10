@@ -39,57 +39,15 @@ extension ChatViewModel {
         }
         applyPlannerRunSummaries(plannerRuns, forProductID: product.id, projects: projects)
         selectionHistory.pruneProjects(productID: product.id, validIDs: Set(projects.filter { $0.status != "archived" }.map(\.id)))
-        projectsByProductID[product.id] = projects.sorted(by: projectSort)
+        let sortedProjects = projects.sorted(by: projectSort)
+        if projectsByProductID[product.id] != sortedProjects { projectsByProductID[product.id] = sortedProjects }
         let popBucketStartNanos = PopulationTiming.now()
-        // Evict exactly this product's previous buckets (tracked
-        // incrementally in [[trackedProjectIDsByProductID]]) instead of
-        // filtering the whole dictionary — `tasksByProjectID` accumulates
-        // every product ever viewed this session, so the naive
-        // `tasksByProjectID.filter { ... }` scan cost O(every product's
-        // tasks) on every single refresh, not O(this product's tasks).
-        if let staleProjectIDs = trackedProjectIDsByProductID[product.id] {
-            for projectID in staleProjectIDs {
-                tasksByProjectID.removeValue(forKey: projectID)
-            }
-        }
-        var productLevelRevisions: [WorkTask] = []
-        var productLevelTasks: [WorkTask] = []
-        var freshProjectIDs: Set<String> = []
-        for task in tasks {
-            guard let projectID = task.projectID else {
-                // Product-level rows (`project_id IS NULL`) have no project
-                // lane to live under. Route every one of them into a bucket
-                // rather than dropping the ones we don't special-case — a
-                // chore-parented revision rolls up under its parent (issue
-                // #789), and everything else (investigations, any future
-                // product-level kind) renders as a first-class card (issue
-                // #886). The `else` is a catch-all on purpose: nothing the
-                // engine sends should silently disappear here.
-                if task.kind == "revision" {
-                    productLevelRevisions.append(task)
-                } else {
-                    productLevelTasks.append(task)
-                }
-                continue
-            }
-            tasksByProjectID[projectID, default: []].append(task)
-            freshProjectIDs.insert(projectID)
-        }
-        trackedProjectIDsByProductID[product.id] = freshProjectIDs
-        let popBucketEndNanos = PopulationTiming.now()
-        for projectID in freshProjectIDs {
-            if let projectTasks = tasksByProjectID[projectID] {
-                tasksByProjectID[projectID] = projectTasks.sorted(by: taskSort)
-            }
-        }
-        choresByProductID[product.id] = chores.sorted(by: taskSort)
-        productLevelRevisionsByProductID[product.id] = productLevelRevisions.sorted(by: taskSort)
-        productLevelTasksByProductID[product.id] = productLevelTasks.sorted(by: taskSort)
-        let popSortEndNanos = PopulationTiming.now()
+        let (popBucketEndNanos, popSortEndNanos) = applyWorkTreeBuckets(
+            productID: product.id, tasks: tasks, chores: chores)
         mergeTaskRuntimes(taskRuntimes, for: product.id, tasks: tasks, chores: chores)
-        dependenciesByProductID[product.id] = dependencies
-        ideasByProductID[product.id] = ideas
-        attentionItemsByWorkItemID[product.id] = attentionItems
+        if dependenciesByProductID[product.id] != dependencies { dependenciesByProductID[product.id] = dependencies }
+        if ideasByProductID[product.id] != ideas { ideasByProductID[product.id] = ideas }
+        if attentionItemsByWorkItemID[product.id] != attentionItems { attentionItemsByWorkItemID[product.id] = attentionItems }
         applyAttentionGroupsList(productID: product.id, groups: attentionGroups, members: attentionMembers)
         seedReviewTaskIDs(tasks: tasks, chores: chores, productID: product.id)
         // After tasksByProjectID reflects real engine state, clear optimistic
@@ -102,7 +60,7 @@ extension ChatViewModel {
         reconcileWorkSelection()
         reconcileNavigatorSelection()
         refreshWorkSubscriptions()
-        workErrorMessage = nil
+        if workErrorMessage != nil { workErrorMessage = nil }
         finishPendingDoneReveal(productID: product.id)
         recordPopulationApplyBurst(
             context: popCtx,
@@ -116,7 +74,7 @@ extension ChatViewModel {
     func upsertProduct(_ product: WorkProduct) {
         if product.status == "archived" { selectionHistory.forgetProduct(product.id) }
         if let index = products.firstIndex(where: { $0.id == product.id }) {
-            products[index] = product
+            if products[index] != product { products[index] = product }
         } else {
             products.append(product)
             products.sort(by: { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending })
@@ -140,7 +98,7 @@ extension ChatViewModel {
     }
 
     func handleCreatedWorkItem(_ item: WorkItemPayload) {
-        workErrorMessage = nil
+        if workErrorMessage != nil { workErrorMessage = nil }
         switch item {
         case .product(let product):
             upsertProduct(product)
@@ -246,9 +204,9 @@ extension ChatViewModel {
             // Unrelated updates do not settle an answer to the same open question.
             if updatedTask.operatorQuestion == nil ||
                 updatedTask.operatorQuestion?.id != task(withID: updatedTask.id)?.operatorQuestion?.id {
-                operatorAnswerInFlightByTaskID.removeValue(forKey: updatedTask.id)
-                operatorAnswerErrorByTaskID.removeValue(forKey: updatedTask.id)
-                operatorAnswerErrorQuestionIDByTaskID.removeValue(forKey: updatedTask.id)
+                if operatorAnswerInFlightByTaskID[updatedTask.id] != nil { operatorAnswerInFlightByTaskID.removeValue(forKey: updatedTask.id) }
+                if operatorAnswerErrorByTaskID[updatedTask.id] != nil { operatorAnswerErrorByTaskID.removeValue(forKey: updatedTask.id) }
+                if operatorAnswerErrorQuestionIDByTaskID[updatedTask.id] != nil { operatorAnswerErrorQuestionIDByTaskID.removeValue(forKey: updatedTask.id) }
             }
             // Apply the update directly to the in-memory store instead of
             // fetching the full work tree. The payload already carries the
@@ -267,7 +225,7 @@ extension ChatViewModel {
             // status, so the real column matches the optimistic target.
             reconcileOptimisticOverrides(from: [updatedTask])
         }
-        workErrorMessage = nil
+        if workErrorMessage != nil { workErrorMessage = nil }
     }
 
     /// Apply a single task or chore update to the in-memory store without
@@ -290,6 +248,26 @@ extension ChatViewModel {
         // Mutation acknowledgements need not contain family projections. Keep
         // the last authoritative placement until the coherent tree arrives.
         if updatedTask.navigator == nil { updatedTask.navigator = previous?.navigator }
+        guard previous != updatedTask else { return }
+        if let previous, canPatchWorkPayload(previous: previous, updated: updatedTask),
+           !Self.incrementalUpdateRequiresFullInvalidation(previous: previous, updated: updatedTask, isChore: isChore) {
+            withSuppressedWorkCacheInvalidation {
+                if let projectID = updatedTask.projectID,
+                   let index = tasksByProjectID[projectID]?.firstIndex(where: { $0.id == updatedTask.id }) {
+                    tasksByProjectID[projectID]?[index] = updatedTask
+                } else if isChore,
+                          let index = choresByProductID[updatedTask.productID]?.firstIndex(where: { $0.id == updatedTask.id }) {
+                    choresByProductID[updatedTask.productID]?[index] = updatedTask
+                } else if updatedTask.kind == "revision",
+                          let index = productLevelRevisionsByProductID[updatedTask.productID]?.firstIndex(where: { $0.id == updatedTask.id }) {
+                    productLevelRevisionsByProductID[updatedTask.productID]?[index] = updatedTask
+                } else if let index = productLevelTasksByProductID[updatedTask.productID]?.firstIndex(where: { $0.id == updatedTask.id }) {
+                    productLevelTasksByProductID[updatedTask.productID]?[index] = updatedTask
+                }
+            }
+            patchWorkPayloads([updatedTask])
+            return
+        }
         let requiresFullInvalidation = Self.incrementalUpdateRequiresFullInvalidation(
             previous: previous,
             updated: updatedTask,

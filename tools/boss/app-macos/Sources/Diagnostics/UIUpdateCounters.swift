@@ -27,7 +27,12 @@ struct UIUpdateCounterSample: Codable, Sendable, Equatable {
     let cardSnapshotBuilds: UInt64
     let cardBodyEvaluations: UInt64
 
+    var workSectionBuilds: UInt64 = 0
+    var boardLayoutBuilds: UInt64 = 0
+
     enum CodingKeys: String, CodingKey {
+        case workSectionBuilds = "work_section_builds"
+        case boardLayoutBuilds = "board_layout_builds"
         case tsEpochMs = "ts_epoch_ms"
         case intervalMs = "interval_ms"
         case applyWorkTreePerSec = "apply_work_tree_per_sec"
@@ -76,8 +81,15 @@ final class UIUpdateCounters: @unchecked Sendable {
         var cardSnapshotBuilds: UInt64 = 0
         var cardBodyEvaluations: UInt64 = 0
 
+        var workSectionBuilds: UInt64 = 0
+        var boardLayoutBuilds: UInt64 = 0
+        var windowBodyEvaluations: UInt64 = 0
+
         var isEmpty: Bool {
-            applyWorkTree == 0
+            workSectionBuilds == 0
+                && boardLayoutBuilds == 0
+                && windowBodyEvaluations == 0
+                && applyWorkTree == 0
                 && incrementalTaskUpdates == 0
                 && engineEventsMainActor == 0
                 && cardSnapshotBuilds == 0
@@ -141,6 +153,18 @@ final class UIUpdateCounters: @unchecked Sendable {
         counts.withLock { $0.cardBodyEvaluations &+= 1 }
     }
 
+    func recordWorkSectionBuild() {
+        counts.withLock { $0.workSectionBuilds &+= 1 }
+    }
+
+    func recordBoardLayoutBuild() {
+        counts.withLock { $0.boardLayoutBuilds &+= 1 }
+    }
+
+    func recordWindowBodyEvaluation() {
+        counts.withLock { $0.windowBodyEvaluations &+= 1 }
+    }
+
     // MARK: - Accumulation / flush (testable without a timer)
 
     /// Current accumulated counts without clearing. Test / debug helper.
@@ -179,7 +203,9 @@ final class UIUpdateCounters: @unchecked Sendable {
             incrementalTaskUpdates: snapped.incrementalTaskUpdates,
             engineEventsMainActor: snapped.engineEventsMainActor,
             cardSnapshotBuilds: snapped.cardSnapshotBuilds,
-            cardBodyEvaluations: snapped.cardBodyEvaluations
+            cardBodyEvaluations: snapped.cardBodyEvaluations,
+            workSectionBuilds: snapped.workSectionBuilds,
+            boardLayoutBuilds: snapped.boardLayoutBuilds
         )
     }
 

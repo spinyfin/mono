@@ -555,10 +555,23 @@ enum AutomationPauseControl {
 /// bezel, so it survives cacheDisplay under FB20272917). The running
 /// state is a quiet outline of the same size so the two cannot be
 /// confused at a glance.
-struct AutomationPauseToolbarButton: View {
-    @ObservedObject var model: ChatViewModel
+private struct AutomationPausePresentation: Equatable {
+    let paused: Bool
+    let connected: Bool
+}
 
-    private var isPaused: Bool { model.isAutomationPaused }
+struct AutomationPauseToolbarButton: View {
+    let model: ChatViewModel
+    @StateObject private var presentation: WorkPresentationValue<AutomationPausePresentation>
+
+    init(model: ChatViewModel) {
+        self.model = model
+        _presentation = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) {
+            AutomationPausePresentation(paused: model.isAutomationPaused, connected: model.isConnected)
+        })
+    }
+
+    private var isPaused: Bool { presentation.value.paused }
 
     var body: some View {
         Button {
@@ -578,7 +591,7 @@ struct AutomationPauseToolbarButton: View {
             .overlay(labelOverlay)
         }
         .buttonStyle(.plain)
-        .disabled(!model.isConnected)
+        .disabled(!presentation.value.connected)
         .help(isPaused
               ? "Automations are paused. Click to resume (same as `bossctl automation resume`)."
               : "Automations are running. Click to pause (same as `bossctl automation pause`).")
@@ -693,10 +706,14 @@ extension View {
 }
 
 struct NotificationsToolbarButton: View {
-    @ObservedObject var model: ChatViewModel
+    @StateObject private var presentation: WorkPresentationValue<Int>
+
+    init(model: ChatViewModel) {
+        _presentation = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) { model.openAttentionGroupCount })
+    }
     @Environment(\.openWindow) private var openWindow
 
-    private var count: Int { model.openAttentionGroupCount }
+    private var count: Int { presentation.value }
 
     var body: some View {
         let badge = BackgroundWorkToolbarChrome.badgeText(count: count)

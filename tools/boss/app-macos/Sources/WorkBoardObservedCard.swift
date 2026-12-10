@@ -37,26 +37,34 @@ final class WorkCardRenderState: ObservableObject {
 
     init(model: ChatViewModel, id: String, column: WorkBoardColumnKey, style: KanbanBoardStyle) {
         self.style = style
-        refresh(model: model, id: id, column: column, liveOnly: false)
-        subscription = model.presentationUpdates.cards.sink { [weak self, weak model] liveOnly in
+        refresh(model: model, id: id, column: column, mode: .data)
+        subscription = model.presentationUpdates.cards.sink { [weak self, weak model] mode in
             guard let model else { return }
-            self?.refresh(model: model, id: id, column: column, liveOnly: liveOnly)
+            if mode == .data, let changed = model.presentationUpdates.changedCardIDs, !changed.contains(id) { return }
+            self?.refresh(model: model, id: id, column: column, mode: mode)
         }
     }
 
     func updateStyle(_ style: KanbanBoardStyle, model: ChatViewModel, id: String, column: WorkBoardColumnKey) {
         self.style = style
-        refresh(model: model, id: id, column: column, liveOnly: false)
+        refresh(model: model, id: id, column: column, mode: .data)
     }
 
-    private func refresh(model: ChatViewModel, id: String, column: WorkBoardColumnKey, liveOnly: Bool) {
-        if liveOnly && column != .doing && column != .review { return }
+    private func refresh(model: ChatViewModel, id: String, column: WorkBoardColumnKey, mode: WorkPresentationUpdates.CardRefreshMode) {
+        if mode == .liveOnly && column != .doing && column != .review { return }
         let isHidden = model.navigator.mode != .kanban
         if isHidden && settledWhileHidden { return }
-        if !liveOnly { settledWhileHidden = isHidden }
+        if mode != .liveOnly { settledWhileHidden = isHidden }
         NavigatorWorkCounters.shared.record(.cardRefresh)
         guard let task = model.task(withID: id) else {
             if value != nil { value = nil }
+            return
+        }
+        if mode == .clockTick && column == .done
+            && task.parkedAt == nil
+            && value?.snapshot.parked == nil
+            && model.recentlyClearedCIPRs.isEmpty
+            && model.recentlyClearedConflictPRs.isEmpty {
             return
         }
         let live = (column == .doing || column == .review) ? model.workerLiveState(forTaskID: id) : nil
@@ -69,7 +77,7 @@ final class WorkCardRenderState: ObservableObject {
             liveState: live, reviewers: reviewers, revisionWorkers: revisionWorkers)
         let checkTarget = attached.first(where: \.needsAttention) ?? attached.first ?? live
         let check = checkTarget.flatMap { model.liveWorkerStates.checksByRunID[$0.runId] }
-        if liveOnly && live == lastLiveState && attached == lastAttached && check == lastWorkerCheck { return }
+        if mode == .liveOnly && live == lastLiveState && attached == lastAttached && check == lastWorkerCheck { return }
         lastWorkerCheck = check
         lastLiveState = live
         lastAttached = attached

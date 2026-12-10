@@ -140,9 +140,10 @@ final class EngineClient: @unchecked Sendable {
     /// already scheduled. See [[emit]] / [[drainPendingEvents]].
     private struct EventDrainState {
         var pending: [EngineEvent] = []
+        var nextIndex = 0
         var drainScheduled = false
-        /// Completed drain turns (one main-actor Task hop each). Tests
-        /// assert a burst of enqueues collapses to a single turn.
+        /// Completed queue drains. A large drain yields between bounded
+        /// main-actor turns; small bursts still share one scheduled hop.
         var completedDrainTurns: UInt64 = 0
     }
     private let eventDrain = OSAllocatedUnfairLock(initialState: EventDrainState())
@@ -2059,27 +2060,34 @@ final class EngineClient: @unchecked Sendable {
     /// preserves `UIUpdateCounters.recordEngineEventMainActor` semantics.
     @MainActor
     private func drainPendingEvents() {
+        let deadline = ContinuousClock.now + .milliseconds(4)
+        var delivered = 0
         while true {
-            let batch: [EngineEvent] = eventDrain.withLock { state in
-                if state.pending.isEmpty {
+            let event: EngineEvent? = eventDrain.withLock { state in
+                guard state.nextIndex < state.pending.count else {
+                    state.pending.removeAll(keepingCapacity: true)
+                    state.nextIndex = 0
                     state.drainScheduled = false
-                    return []
+                    state.completedDrainTurns &+= 1
+                    return nil
                 }
-                let taken = state.pending
-                state.pending.removeAll(keepingCapacity: true)
-                return taken
+                let event = state.pending[state.nextIndex]
+                state.nextIndex += 1
+                return event
             }
-            if batch.isEmpty {
-                eventDrain.withLock { $0.completedDrainTurns &+= 1 }
+            guard let event else { return }
+            UIUpdateCounters.shared.recordEngineEventMainActor()
+            onEvent?(event)
+            delivered += 1
+            if delivered >= 256 || ContinuousClock.now >= deadline {
+                eventDrain.withLock { state in
+                    state.pending.removeFirst(state.nextIndex)
+                    state.nextIndex = 0
+                }
+                // Keep the scheduled flag set: concurrent arrivals join this
+                // FIFO behind the existing tail. Let input/render work run.
+                DispatchQueue.main.async { self.drainPendingEvents() }
                 return
-            }
-            for event in batch {
-                // Fan-out regression counter (design entry 2): one engine
-                // event delivered onto the main actor. Recorded on delivery
-                // so the rate tracks deliveries, not enqueue attempts from
-                // the client queue.
-                UIUpdateCounters.shared.recordEngineEventMainActor()
-                self.onEvent?(event)
             }
         }
     }

@@ -59,6 +59,10 @@ enum BossRevealCapture {
 
     static func start(updateModel: UpdateModel) {
         guard let state, let path = BossCaptureArgs.shared.captureTo else { return }
+        if state == "board-load" {
+            BossBoardLoadCapture.start(path: path, updateModel: updateModel)
+            return
+        }
         if state == "tooltip-churn" {
             BossTooltipCapture.start(path: path, updateModel: updateModel)
             return

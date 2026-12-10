@@ -184,7 +184,7 @@ extension ChatViewModel {
         guard let root else { return }
         let hasAttention = !WorkNavigatorAttention.entries(model: self, root: root).isEmpty
         if hasAttention {
-            navigator.tabs.insert(.attention)
+            if !navigator.tabs.contains(.attention) { navigator.tabs.insert(.attention) }
         } else if resetWhenEmpty {
             navigator.tabs.remove(.attention)
             if navigator.tab == .attention {
@@ -217,23 +217,23 @@ extension ChatViewModel {
             navigator.retainedTask = nil
         }
         if let id = navigator.selectedRootID, let selected = task(withID: id) {
-            navigator.retainedTask = selected
-            if selected.prURL != nil { navigator.tabs.insert(.review) }
+            if navigator.retainedTask != selected { navigator.retainedTask = selected }
+            if selected.prURL != nil && !navigator.tabs.contains(.review) { navigator.tabs.insert(.review) }
             syncNavigatorAttention(for: selected)
             if let current = selected.navigator?.root?.revisions.currentTaskId {
                 if task(withID: current) != nil {
                     if let previous = navigator.askID, previous != current {
                         keepNavigatorAskDraft(rootID: selected.id, previous: previous)
                     }
-                    navigator.askID = current
+                    if navigator.askID != current { navigator.askID = current }
                 } else if navigator.askID.flatMap({ task(withID: $0) }) == nil {
-                    navigator.askID = nil
+                    if navigator.askID != nil { navigator.askID = nil }
                 }
                 // Keep the previous ask while a non-nil current revision
                 // has not loaded into the store yet.
             } else {
                 retireNavigatorAsk(rootID: selected.id)
-                navigator.askID = nil
+                if navigator.askID != nil { navigator.askID = nil }
             }
             retainNavigatorActivity(for: selected)
         } else if navigator.selectedRootID == nil,

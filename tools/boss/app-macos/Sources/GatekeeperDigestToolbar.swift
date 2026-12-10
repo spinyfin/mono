@@ -6,20 +6,28 @@ import SwiftUI
 /// orange when degraded passthrough events occurred or `bg_coordinator_unhealthy`
 /// is active. Clicking opens the read-only summary popover.
 struct GatekeeperDigestToolbarButton: View {
-    @ObservedObject var model: ChatViewModel
+    let model: ChatViewModel
+    @StateObject private var presentation: WorkPresentationValue<GatekeeperToolbarPresentation>
+
+    init(model: ChatViewModel, now: Date? = nil) {
+        self.model = model
+        self.now = now
+        _presentation = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) {
+            GatekeeperToolbarPresentation(summary: model.gatekeeperDigest24hSummary(now: now ?? Date()),
+                unhealthy: model.hasBgCoordinatorHealthIssue)
+        })
+    }
     @Environment(\.openWindow) private var openWindow
     @State private var isPopoverPresented = false
     /// Injectable clock for deterministic renders and capture fixtures.
     var now: Date? = nil
 
-    private var currentDate: Date { now ?? Date() }
-
     private var summary24h: GatekeeperDigestSummary {
-        model.gatekeeperDigest24hSummary(now: currentDate)
+        presentation.value.summary
     }
 
     private var isUnhealthy: Bool {
-        model.hasBgCoordinatorHealthIssue
+        presentation.value.unhealthy
     }
 
     private var isVisible: Bool {
@@ -71,6 +79,11 @@ struct GatekeeperDigestToolbarButton: View {
             }
         }
     }
+}
+
+private struct GatekeeperToolbarPresentation: Equatable {
+    let summary: GatekeeperDigestSummary
+    let unhealthy: Bool
 }
 
 /// Read-only 24-hour Gatekeeper Digest popover anchored to the toolbar button.

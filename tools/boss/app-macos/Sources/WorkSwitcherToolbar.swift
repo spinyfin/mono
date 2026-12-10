@@ -2,7 +2,13 @@ import AppKit
 import SwiftUI
 
 struct WorkSwitcherToolbar: View {
-    @ObservedObject var model: ChatViewModel
+    let model: ChatViewModel
+    @StateObject private var label: WorkPresentationValue<String>
+
+    init(model: ChatViewModel) {
+        self.model = model
+        _label = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) { model.workSwitcherLabel })
+    }
     @State private var isPresented = false
 
     static func isVisible(model: ChatViewModel) -> Bool {
@@ -12,14 +18,14 @@ struct WorkSwitcherToolbar: View {
     var body: some View {
         Button { isPresented.toggle() } label: {
             HStack(spacing: 5) {
-                Text(model.workSwitcherLabel).lineLimit(1).truncationMode(.middle)
+                Text(label.value).lineLimit(1).truncationMode(.middle)
                 Image(systemName: "chevron.down").font(.caption2)
             }
             .frame(maxWidth: 240)
         }
         .keyboardShortcut("p", modifiers: [.command, .shift])
         .help("Switch product or project (⌘⇧P)")
-        .accessibilityLabel("Switch product or project: \(model.workSwitcherLabel)")
+        .accessibilityLabel("Switch product or project: \(label.value)")
         .accessibilityIdentifier("work.recentSwitcher")
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
             WorkSwitcherMenu(model: model) { isPresented = false }

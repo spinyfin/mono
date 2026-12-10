@@ -239,6 +239,7 @@ extension ChatViewModel {
         if let cached = cachedSectionsByColumn[column] {
             return cached
         }
+        UIUpdateCounters.shared.recordWorkSectionBuild()
         let sections = computeWorkSections(in: column)
         cachedSectionsByColumn[column] = sections
         return sections
@@ -326,7 +327,7 @@ extension ChatViewModel {
             merged[runtime.workItemID] = runtime
         }
         runtimeIDsByProductID[productID] = freshRuntimeIDs
-        taskRuntimesByID = merged
+        if taskRuntimesByID != merged { taskRuntimesByID = merged }
     }
 
     func taskRuntime(for taskID: String) -> WorkTaskRuntime? {
@@ -398,13 +399,18 @@ extension ChatViewModel {
     }
 
     func applyDoneMetadata(_ metadata: WorkDoneMetadata, productID: String) {
-        let referencesChanged = doneMetadataByProductID[productID]?.references != metadata.references
+        let previous = doneMetadataByProductID[productID]
+        let referencesChanged = previous?.references != metadata.references
+        let layoutChanged = referencesChanged || previous?.selection != metadata.selection
+            || previous?.summaries != metadata.summaries
         doneMetadataByProductID[productID] = metadata
         if referencesChanged {
             doneReferencesByProductID[productID] = Dictionary(metadata.references.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
         }
-        // The references also resolve revision chains through hidden Done rows.
-        invalidateWorkCache(referencesChanged ? [.boardLayout, .dependencies, .revisions] : .boardLayout)
+        if layoutChanged {
+            // The references also resolve revision chains through hidden Done rows.
+            invalidateWorkCache(referencesChanged ? [.boardLayout, .dependencies, .revisions] : .boardLayout)
+        }
     }
 
     func doneExpansionChanged(sectionID: String, expanded: Bool) {

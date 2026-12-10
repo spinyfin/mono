@@ -13,15 +13,22 @@ import SwiftUI
 /// a stale click in a second window cannot confirm or cancel a different
 /// queued task.
 struct MergeRevisionConfirmationAlert: ViewModifier {
-    @ObservedObject var model: ChatViewModel
-    let surface: ChatViewModel.MergeRevisionConfirmationOrigin
+    let model: ChatViewModel
+    @StateObject private var presentation: WorkPresentationValue<ChatViewModel.MergeRevisionConfirmation?>
+
+    init(model: ChatViewModel, surface: ChatViewModel.MergeRevisionConfirmationOrigin) {
+        self.model = model
+        _presentation = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) {
+            model.mergeRevisionConfirmation(for: surface)
+        })
+    }
 
     func body(content: Content) -> some View {
-        let presented = model.mergeRevisionConfirmation(for: surface)
+        let presented = presentation.value
         content.alert(
             "Merge while revisions are open?",
             isPresented: Binding(
-                get: { model.shouldPresentMergeRevisionConfirmation(on: surface) },
+                get: { presentation.value != nil },
                 set: { newValue in
                     if !newValue, let presented {
                         model.cancelMergeRevisionConfirmation(workItemID: presented.workItemID, confirmationID: presented.id)

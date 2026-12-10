@@ -1273,6 +1273,14 @@ final class ChatViewModel: ObservableObject {
     /// or has exhausted its bounded retry policy.
     @Published private(set) var engineSupervisionState: EngineSupervisionState = .running
 
+    func setIsRestartingEngineForTest(_ value: Bool) {
+        isRestartingEngine = value
+    }
+
+    func setEngineSupervisionStateForTest(_ state: EngineSupervisionState) {
+        engineSupervisionState = state
+    }
+
     /// User-initiated recovery from the unreachable banner. Discovers the
     /// reachable engine by socket (token-auth shutdown RPC first, then a
     /// validated peer/pid-file SIGTERM/SIGKILL fallback) and
@@ -1414,6 +1422,7 @@ final class ChatViewModel: ObservableObject {
     var cachedNavigatorCompatibility: (message: String?, computed: Bool)?
     var cachedSidebarCounts: WorkSidebarCounts?
     var cachedParkedProjects: [String: WorkProject]?
+    var cachedBoardLayout: WorkBoardLayout?
     var cachedVisibleItems: [WorkTask]?
     var cachedItemsByColumn: [WorkBoardColumnKey: [WorkTask]] = [:]
     let boardDiagnostics = BoardDiagnostics()
@@ -1498,6 +1507,7 @@ final class ChatViewModel: ObservableObject {
         presentationUpdateStore?.workDataChanged()
         boardDiagnostics.record("invalidate", ["keys": String(keys.rawValue)])
         if keys.contains(.boardLayout) {
+            cachedBoardLayout = nil
             cachedSidebarCounts = nil
             cachedParkedProjects = nil
             cachedNavigatorSnapshot = nil
