@@ -5,8 +5,8 @@ use super::{
 };
 use crate::driver::LaunchOptions;
 use crate::feature_flags::{
-    BLOCKING_WAITS_EXPERIMENT, CI_AS_BUILD_EXPERIMENT, CI_WATCH_GUARD_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
-    ExperimentArm, ExperimentArmSet, RANGED_READS_EXPERIMENT, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
+    BLOCKING_WAITS_EXPERIMENT, CI_WATCH_GUARD_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm,
+    ExperimentArmSet, RANGED_READS_EXPERIMENT, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
 };
 use crate::runner::worker_spawn::application;
 use crate::work::{TreatmentApplication, TreatmentApplications};
@@ -712,28 +712,7 @@ fn tool_guard_application_records_ci_remediation_brief_only_for_the_ci_watch_gua
     );
     assert_eq!(
         applications[CI_WATCH_GUARD_EXPERIMENT],
-        TreatmentApplication::not_applied("ci_remediation_brief")
-    );
-}
-
-#[test]
-fn tool_guard_application_records_ci_as_build_exemption_from_the_recorded_decision() {
-    let mut arms = treated_tool_guards();
-    arms.insert(CI_AS_BUILD_EXPERIMENT, ExperimentArm::Treatment);
-    let mut applications = application::initial(&arms);
-    applications.insert(
-        CI_AS_BUILD_EXPERIMENT.to_owned(),
-        TreatmentApplication::applied(Some("prompt")),
-    );
-    let options = apply_guards("claude", true, false, &mut applications);
-    assert!(options.ranged_reads && !options.ci_watch_guard);
-    assert_eq!(
-        applications[RANGED_READS_EXPERIMENT],
-        TreatmentApplication::applied(Some("launch_option"))
-    );
-    assert_eq!(
-        applications[CI_WATCH_GUARD_EXPERIMENT],
-        TreatmentApplication::not_applied("ci_as_build")
+        TreatmentApplication::not_applied("ci_wait_brief")
     );
 }
 
@@ -766,8 +745,7 @@ fn ci_as_build_exemption_is_keyed_on_composition_not_a_second_probe() {
     use crate::work::WorkItem;
     use boss_protocol::{ExecutionStatus, Task, TaskKind, TaskStatus, WorkExecution};
 
-    let mut treated = treated_tool_guards();
-    treated.insert(CI_AS_BUILD_EXPERIMENT, ExperimentArm::Treatment);
+    let treated = treated_tool_guards();
     let eligible = tempfile::tempdir().unwrap();
     std::fs::write(eligible.path().join("MODULE.bazel"), "").unwrap();
     std::fs::create_dir(eligible.path().join(".buildkite")).unwrap();
@@ -790,6 +768,7 @@ fn ci_as_build_exemption_is_keyed_on_composition_not_a_second_probe() {
         .created_at("2026-01-01T00:00:00Z")
         .build();
     let mut applications = application::initial(&treated);
+    let mut ci_build = false;
     let _prompt = compose_execution_prompt_with_evidence(
         ExecutionPromptParams::builder()
             .review_signal_checks(|_| &[])
@@ -797,24 +776,21 @@ fn ci_as_build_exemption_is_keyed_on_composition_not_a_second_probe() {
             .work_item(&WorkItem::Task(task))
             .workspace_path(eligible.path())
             .pr_template_set(&PrTemplateSet::default())
-            .ci_as_build(true)
+            .ci_build_decision(&mut ci_build)
             .bazel_workspace(true)
             .build(),
         &mut applications,
     );
-    assert_eq!(
-        applications.get(CI_AS_BUILD_EXPERIMENT),
-        Some(&TreatmentApplication::applied(Some("prompt")))
-    );
+    assert!(ci_build);
     // Removing the Buildkite marker after composition must not re-arm the
     // guard: spawn reads the recorded decision, not the disk.
     std::fs::remove_dir(eligible.path().join(".buildkite")).unwrap();
-    let options = apply_guards("claude", true, false, &mut applications);
+    let options = apply_guards("claude", true, ci_build, &mut applications);
     assert!(!options.ci_watch_guard);
     assert!(options.ranged_reads);
     assert_eq!(
         applications[CI_WATCH_GUARD_EXPERIMENT],
-        TreatmentApplication::not_applied("ci_as_build")
+        TreatmentApplication::not_applied("ci_wait_brief")
     );
 }
 

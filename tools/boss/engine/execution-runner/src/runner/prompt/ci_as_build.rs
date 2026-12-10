@@ -1,22 +1,16 @@
-//! Treatment prompt text for the `ci_as_build` experiment.
+//! Default CI build workflow for eligible local Bazel workspaces.
 //!
-//! Control workers run a clean local `bazel build` and `bazel test` of
-//! everything they touched before pushing. A treated worker skips that
-//! full pass: it pushes, then waits for the PR's CI run the way it would
-//! wait for a local build, fixes failures in the same session and pushes
-//! again until CI is green. Everything else — the lint gate, the rules for
-//! what counts as done — is unchanged.
+//! Workers push, wait for CI, and fix failures in the same session. The
+//! local lint gate remains unchanged.
 
 use std::path::Path;
 
-use crate::work::{TreatmentApplication, TreatmentApplications};
-
-/// The one command a treated worker waits on CI with. This is the wait
-/// method the CI-remediation brief already teaches, so the experiment does
+/// The one command a worker waits on CI with. This is the wait
+/// method the CI-remediation brief already teaches, so the workflow does
 /// not depend on any other command that a separate experiment may block.
 pub(super) const CI_WAIT_COMMAND: &str = "gh pr checks <pr-number> --watch";
 
-/// Whether this launch's repository is one the treatment applies to: a
+/// Whether this launch's repository is one the CI workflow applies to: a
 /// Bazel workspace whose PRs run Buildkite CI, composed on the local
 /// filesystem. A remote workspace cannot be probed for the Buildkite marker
 /// from here, so it keeps today's gate.
@@ -24,38 +18,28 @@ pub(super) fn eligible(workspace_path: &Path, bazel_workspace: Option<bool>, rem
     bazel_workspace == Some(true) && !remote_workspace && workspace_path.join(".buildkite").is_dir()
 }
 
-/// Whether prompt composition applied the `ci_as_build` treatment to this run.
-/// Reading the recorded decision instead of re-probing the workspace at pane
-/// spawn keeps the prompt's "wait on CI" section and the CI-watch guard
-/// exemption on the same fact.
-pub(crate) fn applied(applications: &TreatmentApplications) -> bool {
-    applications
-        .get(crate::feature_flags::CI_AS_BUILD_EXPERIMENT)
-        .is_some_and(TreatmentApplication::is_applied)
-}
-
 /// The sentence of the workspace rules file that tells a worker not to wait on
-/// CI. The rules file is the same for both arms, so the treated section quotes
+/// CI. The rules file is shared across repositories, so the CI section quotes
 /// it to name exactly what it overrides.
 pub(crate) const RULES_FILE_NO_CI_WAIT_PHRASE: &str = "Do not babysit CI with `gh pr checks` or `gh pr view` loops";
 
-/// The post-rebase sentence of the workspace rules file the treated section
+/// The post-rebase sentence of the workspace rules file the CI section
 /// overrides, quoted for the same reason.
 pub(crate) const RULES_FILE_AFTER_REBASE_PHRASE: &str = "After a rebase, re-run the builds and tests affected by the upstream changes and conflict resolutions before pushing";
 
-/// Heading of the treated build section. Combined with `ci_as_checkleft` uses
+/// Heading of the CI build section. Combined with `ci_as_checkleft` uses
 /// [`COMBINED_HEADING`] instead.
 pub(crate) const HEADING: &str = "## CI is your build";
 
-/// Heading of the combined build-and-checkleft section when both treatments
-/// apply to the same run.
+/// Heading of the combined build-and-checkleft section when the checkleft treatment
+/// applies alongside the default CI build workflow.
 pub(crate) const COMBINED_HEADING: &str = "## CI is your build and checkleft gate";
 
 /// The "CI is your build" section that replaces the pre-push build gate.
 /// `conflict_resolution` selects the wording for a conflict-resolution
-/// revision, whose control gate is the merge-correctness build.
+/// revision, whose local gate is the merge-correctness build.
 /// `run_done_seam_enabled` selects the same blocked-escalation wording
-/// the control gate uses.
+/// the local gate uses.
 pub(super) fn gate_text(conflict_resolution: bool, run_done_seam_enabled: bool) -> String {
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
     let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
@@ -93,7 +77,7 @@ pub(super) fn gate_text(conflict_resolution: bool, run_done_seam_enabled: bool) 
     )
 }
 
-/// One combined gate when both `ci_as_build` and `ci_as_checkleft` treat the
+/// One combined gate when the CI build workflow and `ci_as_checkleft` apply to the
 /// same run: no local full build/test, no pre-push `checkleft run`, wait on
 /// CI. Cube's checkleft push gate and the pre-push checkleft hook are off
 /// for the run. Individual local builds/tests and individual checkleft

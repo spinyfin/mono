@@ -384,9 +384,9 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 ### `ci_as_build` (success: adopted 2026-12-09)
 
-- **Lane:** `worker_prompt` (registered after `blocking_waits` and `terse_worker_output_instructions`; treating every family does not hold the lane).
-- **What it is:** treated Standard implementation and conflict-resolution workers in local Bazel workspaces with a `.buildkite` directory skip the full local build/test pass before pushing and after a rebase. They push, wait with `gh pr checks <pr-number> --watch` in the same session, read failing logs, and fix and push until CI is green. Individual local targets remain allowed; the pre-push lint gate is unchanged. Source: [flag registration](../engine/feature-flags/src/flags/ci_as_build.rs) and [treatment prompt and eligibility](../engine/execution-runner/src/runner/prompt/ci_as_build.rs). See also [the experiment reference](token-experiments.md#ci_as_build).
-- **Status:** adopted for every eligible family; the repo owner is turning it on for everyone (`ci_as_build` on, `ci_as_build_ab_split` off, with `token_experiments` on). The flag remains registered with an off default; this is an adoption decision, not removal of the experiment or a code change.
+- **Historical lane:** `worker_prompt` (formerly registered after `blocking_waits` and `terse_worker_output_instructions`; the adopted workflow no longer holds the lane).
+- **What it is:** treated Standard implementation and conflict-resolution workers in local Bazel workspaces with a `.buildkite` directory skip the full local build/test pass before pushing and after a rebase. They push, wait with `gh pr checks <pr-number> --watch` in the same session, read failing logs, and fix and push until CI is green. Individual local targets remain allowed; the pre-push lint gate is unchanged. Source: [historical experiment key](../engine/feature-flags/src/flags/ci_as_build.rs) and [default prompt and eligibility](../engine/execution-runner/src/runner/prompt/ci_as_build.rs). See also [the experiment reference](token-experiments.md#ci_as_build).
+- **Status:** adopted as the default for eligible workspaces, approved by the repo owner on 2026-12-09. The flag and split are retired; historical results remain available through `boss cost experiment ci_as_build`.
 - **Outcome at the decision:** `boss cost experiment ci_as_build`, all-time, taken 2026-12-09 at about 18:45 CST. Estimated cost is API list price, not billing. Deltas are treatment minus control.
 
 | Metric                                  | Treatment            | Control               | Delta                                       |
@@ -424,7 +424,7 @@ Reweighting to a common driver mix puts the gap at about −0.2h to +0.6h. These
 
 ### `ci_as_checkleft`
 
-- **Lane:** `worker_prompt` (registered after `blocking_waits`, `terse_worker_output_instructions`, `ci_as_build`, and `ci_fix_detailed_brief`, so it is held while any of them is splitting). An earlier experiment treating every family does not hold the lane, so this one can run at the same time as `ci_as_build` when that experiment is on for every family.
+- **Lane:** `worker_prompt` (registered after `blocking_waits`, `terse_worker_output_instructions`, and `ci_fix_detailed_brief`, so it is held while any of them is splitting). The default CI build workflow does not hold the lane.
 - **What it is:** in local repositories with Buildkite CI and `CHECKS.yaml`/`CHECKS.toml`, treated Standard workers skip the pre-push `checkleft run` gate (cube push gate, PreToolUse push guard, and rules/prompt requirements) and wait on CI in the same run, treating CI's checkleft findings like local lint output until green. See [`token-experiments.md`](token-experiments.md#ci_as_checkleft).
 - **Status:** registered, `off` (ships inert). The owner switches `ci_as_checkleft` on to start a split.
 - **Outcome so far:** none.

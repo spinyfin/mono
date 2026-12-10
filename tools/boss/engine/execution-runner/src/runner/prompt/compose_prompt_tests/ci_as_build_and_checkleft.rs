@@ -30,13 +30,7 @@ fn workspace() -> tempfile::TempDir {
     dir
 }
 
-fn compose(
-    execution: &WorkExecution,
-    work_item: &WorkItem,
-    workspace_path: &Path,
-    ci_as_build: bool,
-    ci_as_checkleft: bool,
-) -> String {
+fn compose(execution: &WorkExecution, work_item: &WorkItem, workspace_path: &Path, ci_as_checkleft: bool) -> String {
     let conflict = crate::work::ConflictResolution {
         ..sample_conflict_attempt()
     };
@@ -51,7 +45,6 @@ fn compose(
         .bazel_workspace(true)
         .run_done_proposals_seam_enabled(true)
         .pr_template_set(&templates)
-        .ci_as_build(ci_as_build)
         .ci_as_checkleft(ci_as_checkleft);
     compose_execution_prompt(if is_conflict {
         builder.conflict_attempt(&conflict).build()
@@ -128,7 +121,7 @@ fn assert_combined_gate(label: &str, prompt: &str) {
 fn both_treatments_compose_one_combined_gate_for_implementation_and_revision_runs() {
     let dir = workspace();
     for (execution, work_item) in implementation_cases() {
-        let prompt = compose(&execution, &work_item, dir.path(), true, true);
+        let prompt = compose(&execution, &work_item, dir.path(), true);
         let kind = execution.kind.clone();
         assert_combined_gate(&format!("{kind:?}"), &prompt);
         assert!(
@@ -146,7 +139,7 @@ fn both_treatments_compose_one_combined_gate_for_implementation_and_revision_run
 fn both_treatments_compose_one_combined_gate_for_conflict_resolution() {
     let dir = workspace();
     let (execution, work_item) = conflict_case();
-    let prompt = compose(&execution, &work_item, dir.path(), true, true);
+    let prompt = compose(&execution, &work_item, dir.path(), true);
     assert_combined_gate("conflict", &prompt);
     assert!(
         !prompt.contains(CONTROL_CONFLICT_GATE),
@@ -177,7 +170,7 @@ fn design_runs_keep_the_checkleft_section_when_both_flags_are_on() {
     let dir = workspace();
     let mut design = base_execution();
     design.kind = ExecutionKind::ProjectDesign;
-    let prompt = compose(&design, &design_task(), dir.path(), true, true);
+    let prompt = compose(&design, &design_task(), dir.path(), true);
     assert!(
         !prompt.contains(COMBINED_HEADING),
         "design never receives the build treatment section"

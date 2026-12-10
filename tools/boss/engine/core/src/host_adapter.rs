@@ -1093,6 +1093,7 @@ impl HostAdapter for SshHostAdapter {
             self.repo_guidance.clone(),
         );
         let ComposedWorkerSpawn {
+            ci_build: _, // Remote workspaces retain local build/test instructions.
             prompt_text,
             mut applications,
             evidence_arms,

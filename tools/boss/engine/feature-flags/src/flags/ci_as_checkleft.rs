@@ -16,14 +16,14 @@ pub const AB_SPLIT_FLAG: &str = "ci_as_checkleft_ab_split";
 pub const RANK: u32 = 1000;
 
 /// Lane priority in `ExperimentLane::WorkerPrompt`, after `blocking_waits`
-/// (120), `terse_worker_output_instructions` (130), `ci_as_build` (140), and
+/// (120), `terse_worker_output_instructions` (130), and
 /// `ci_fix_detailed_brief` (150).
 pub const EXPERIMENT_PRIORITY: u32 = 160;
 
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: KEY,
     description: "Experiment `ci_as_checkleft` (lane `worker_prompt`, held while `blocking_waits`, \
-        `terse_worker_output_instructions`, `ci_as_build`, or `ci_fix_detailed_brief` is splitting). In local \
+        `terse_worker_output_instructions`, or `ci_fix_detailed_brief` is splitting). In local \
         repositories with Buildkite CI and a root `CHECKS.yaml`/`CHECKS.toml`, treated Standard \
         workers skip the pre-push `checkleft run` gate (both cube's push gate and the PreToolUse \
         push hook, plus the pre-push checkleft rules/prompt instructions), push directly, wait on \

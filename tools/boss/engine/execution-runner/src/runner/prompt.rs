@@ -110,13 +110,8 @@ pub(super) struct ExecutionPromptParams<'a> {
     bazel_workspace: Option<bool>,
     #[builder(default)]
     remote_workspace: bool,
-    /// Whether this run is in the `ci_as_build` treatment arm: instead of a
-    /// full local build and test before pushing, push and wait for the PR's
-    /// CI as the build. Applies to Standard implementation and revision runs
-    /// (conflict resolutions included) in a locally composed Bazel workspace
-    /// that runs Buildkite CI; anywhere else it is ignored.
-    #[builder(default)]
-    ci_as_build: bool,
+    /// Records the build workflow selected during composition for launch guards.
+    ci_build_decision: Option<&'a mut bool>,
     /// Whether this run is in the `ci_as_checkleft` treatment arm: instead of
     /// running a pre-push `checkleft run`, push and wait for CI's checkleft
     /// step in the same run, fixing findings until green. Applies to Standard
@@ -253,7 +248,7 @@ fn compose_execution_prompt_body(
         merge_order_preservation,
         bazel_workspace,
         remote_workspace,
-        ci_as_build,
+        ci_build_decision,
         ci_as_checkleft,
         ci_fix_detailed_brief,
         slim_worker_brief,
@@ -287,14 +282,16 @@ fn compose_execution_prompt_body(
     }
     let standard_worker = worker_kind_for_execution(&execution.kind) == WorkerKind::Standard;
     let repo_eligible = ci_as_build::eligible(workspace_path, bazel_workspace, remote_workspace);
-    let ci_as_build = ci_as_build && standard_worker && repo_eligible;
-    super::worker_spawn::application::decision(
-        applications,
-        crate::feature_flags::CI_AS_BUILD_EXPERIMENT,
-        ci_as_build,
-        Some("prompt"),
-        if !standard_worker { "worker_kind" } else { "repository" },
-    );
+    let ci_as_build = standard_worker && repo_eligible;
+    if let Some(decision) = ci_build_decision {
+        *decision = ci_as_build
+            && matches!(
+                execution.kind,
+                ExecutionKind::TaskImplementation
+                    | ExecutionKind::ChoreImplementation
+                    | ExecutionKind::RevisionImplementation
+            );
+    }
     let ci_as_checkleft = ci_as_checkleft
         && ci_as_checkleft::applies_to_execution(&execution.kind)
         && ci_as_checkleft::eligible(workspace_path, remote_workspace);
@@ -535,10 +532,10 @@ fn compose_execution_prompt_body(
             slim_worker_brief,
         ));
     }
-    // Task, chore, and revision prompts that receive both treatments get one
+    // Task, chore, and revision prompts that receive the CI build workflow and checkleft treatment get one
     // combined gate from `prepush_gate_text`. Other Standard kinds that can
     // still be treated by `ci_as_checkleft` (design, investigation) keep the
-    // checkleft-only section; they never receive the build treatment section.
+    // checkleft-only section; they never receive the CI build section.
     let combined_ci_gate = ci_as_build
         && ci_as_checkleft
         && matches!(
@@ -766,7 +763,7 @@ fn bazel_no_shell_timeout_clause(run_done_seam_enabled: bool) -> &'static str {
 }
 
 /// The escalation sentence a gate gives a worker whose build or CI failure it
-/// cannot fix. Shared by the control gate and the `ci_as_build` treatment so
+/// cannot fix. Shared by the local and CI build gates so
 /// both name the same exit.
 pub(super) fn prepush_blocked_action(run_done_seam_enabled: bool) -> String {
     let action = if run_done_seam_enabled {

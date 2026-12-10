@@ -1311,7 +1311,6 @@ mod tests {
             [
                 "blocking_waits",
                 "terse_worker_output_instructions",
-                "ci_as_build",
                 "ci_fix_detailed_brief",
                 "ci_as_checkleft",
                 "slim_worker_brief",
@@ -1520,6 +1519,7 @@ mod tests {
     #[tokio::test]
     async fn experiment_outcomes_still_reads_retired_adopted_arms() {
         for (key, on) in [
+            ("ci_as_build", "2026-12-09"),
             ("worker_autocompact", "2026-12-01"),
             ("supervisor_standard_tier", "2026-12-08"),
         ] {

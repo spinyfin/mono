@@ -381,6 +381,13 @@ pub const RETIRED_EXPERIMENTS: &[RetiredExperiment] = &[
         outcome: RetiredExperimentOutcome::Restarted,
         successor: Some(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
     },
+    RetiredExperiment {
+        key: CI_AS_BUILD_EXPERIMENT,
+        applicable_drivers: ApplicableDrivers::All,
+        on: "2026-12-09",
+        outcome: RetiredExperimentOutcome::Adopted,
+        successor: None,
+    },
 ];
 
 /// The retired-experiment record for `key`, if its window closed.
@@ -1538,7 +1545,6 @@ mod tests {
             [
                 BLOCKING_WAITS_EXPERIMENT,
                 TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
-                CI_AS_BUILD_EXPERIMENT,
                 CI_FIX_DETAILED_BRIEF_EXPERIMENT,
                 crate::flags::ci_as_checkleft::KEY,
                 SLIM_WORKER_BRIEF_EXPERIMENT,
@@ -2239,6 +2245,7 @@ mod tests {
     #[test]
     fn every_registered_experiment_uses_its_declared_applicable_drivers() {
         let retired_expected = [
+            (CI_AS_BUILD_EXPERIMENT, ApplicableDrivers::All),
             (SUPERVISOR_STANDARD_TIER_EXPERIMENT, ApplicableDrivers::All),
             (DELTA_REREVIEW_EXPERIMENT, ApplicableDrivers::All),
             (CODEX_REVIEW_SOL_EXPERIMENT, ApplicableDrivers::All),
@@ -2410,50 +2417,14 @@ mod tests {
     }
 
     #[test]
-    fn ci_as_build_ships_off_and_queues_behind_every_other_worker_prompt_experiment() {
-        let position = |key: &str| EXPERIMENTS.iter().position(|spec| spec.key == key).unwrap();
-        assert!(position(BLOCKING_WAITS_EXPERIMENT) < position(CI_AS_BUILD_EXPERIMENT));
-        assert!(position(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT) < position(CI_AS_BUILD_EXPERIMENT));
-        let spec = EXPERIMENTS
-            .iter()
-            .find(|spec| spec.key == CI_AS_BUILD_EXPERIMENT)
-            .expect("ci_as_build is registered");
-        assert_eq!(spec.lane, Some(ExperimentLane::WorkerPrompt));
-        assert!(spec.requires.is_empty());
-        assert!(spec.splits);
-        assert_eq!(ab_split_flag_name(spec.key), CI_AS_BUILD_AB_SPLIT_FLAG);
-
-        // Default off: nothing is assigned until the repo owner switches it on.
-        let (_tmp, store) = store();
-        assert_eq!(store.experiment_state(CI_AS_BUILD_EXPERIMENT), ExperimentState::Off);
-        assert!(!store.resolve_experiment_arms(|_| 10).is_treated(CI_AS_BUILD_EXPERIMENT));
-
-        // Alone in the lane it runs its split.
-        store.set(CI_AS_BUILD_EXPERIMENT, true).unwrap();
-        assert_eq!(store.experiment_state(CI_AS_BUILD_EXPERIMENT), ExperimentState::Split);
-
-        // Each earlier worker-prompt experiment holds the lane against it, and a
-        // held experiment resolves to no arm at all.
-        for holder in [TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, BLOCKING_WAITS_EXPERIMENT] {
-            store.set(holder, true).unwrap();
-            assert_eq!(
-                store.experiment_state(CI_AS_BUILD_EXPERIMENT),
-                ExperimentState::Held { holder }
-            );
-            assert_eq!(store.resolve_experiment_arms(|_| 10).get(CI_AS_BUILD_EXPERIMENT), None);
-        }
-        store.set(BLOCKING_WAITS_EXPERIMENT, false).unwrap();
-        store.set(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, false).unwrap();
-
-        // The split flag defaults on; turning it off treats every family.
-        assert_eq!(
-            store.resolve_experiment_arms(|_| 90).get(CI_AS_BUILD_EXPERIMENT),
-            Some(ExperimentArm::Control)
-        );
-        store.set(CI_AS_BUILD_AB_SPLIT_FLAG, false).unwrap();
-        assert_eq!(store.experiment_state(CI_AS_BUILD_EXPERIMENT), ExperimentState::All);
-        store.set(CI_AS_BUILD_EXPERIMENT, false).unwrap();
-        assert_eq!(store.experiment_state(CI_AS_BUILD_EXPERIMENT), ExperimentState::Off);
+    fn ci_as_build_is_retired_as_adopted() {
+        let retired = retired_experiment(CI_AS_BUILD_EXPERIMENT).expect("historical experiment");
+        assert_eq!(retired.outcome, RetiredExperimentOutcome::Adopted);
+        assert_eq!(retired.on, "2026-12-09");
+        assert!(experiment_spec(CI_AS_BUILD_EXPERIMENT).is_none());
+        assert!(crate::REGISTRY.iter().all(|flag| !flag.name.starts_with("ci_as_build")));
+        let arms = ExperimentArmSet::decode(r#"{"ci_as_build":"treatment"}"#).unwrap();
+        assert!(arms.is_treated(CI_AS_BUILD_EXPERIMENT));
     }
 
     #[test]
@@ -2500,7 +2471,6 @@ mod tests {
         for earlier in [
             BLOCKING_WAITS_EXPERIMENT,
             TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
-            CI_AS_BUILD_EXPERIMENT,
             CI_FIX_DETAILED_BRIEF_EXPERIMENT,
         ] {
             assert!(
@@ -2528,11 +2498,10 @@ mod tests {
         store.set(key, true).unwrap();
         assert_eq!(store.experiment_state(key), ExperimentState::Split);
 
-        // Every earlier worker-prompt experiment (including ci_as_build) holds
+        // Every earlier worker-prompt experiment holds
         // the lane against it so they cannot run simultaneously.
         for holder in [
             CI_FIX_DETAILED_BRIEF_EXPERIMENT,
-            CI_AS_BUILD_EXPERIMENT,
             TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
             BLOCKING_WAITS_EXPERIMENT,
         ] {
@@ -2543,7 +2512,6 @@ mod tests {
         for holder in [
             BLOCKING_WAITS_EXPERIMENT,
             TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
-            CI_AS_BUILD_EXPERIMENT,
             CI_FIX_DETAILED_BRIEF_EXPERIMENT,
         ] {
             store.set(holder, false).unwrap();
@@ -2572,7 +2540,6 @@ mod tests {
         let position = |key: &str| EXPERIMENTS.iter().position(|spec| spec.key == key).unwrap();
         assert!(position(BLOCKING_WAITS_EXPERIMENT) < position(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT));
         assert!(position(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT) < position(SLIM_WORKER_BRIEF_EXPERIMENT));
-        assert!(position(CI_AS_BUILD_EXPERIMENT) < position(SLIM_WORKER_BRIEF_EXPERIMENT));
         assert!(position(CI_FIX_DETAILED_BRIEF_EXPERIMENT) < position(SLIM_WORKER_BRIEF_EXPERIMENT));
         assert!(position(crate::flags::ci_as_checkleft::KEY) < position(SLIM_WORKER_BRIEF_EXPERIMENT));
         let spec = EXPERIMENTS
@@ -2618,7 +2585,7 @@ mod tests {
         assert_eq!(both.get(SLIM_WORKER_BRIEF_EXPERIMENT), None);
         store.set(BLOCKING_WAITS_EXPERIMENT, false).unwrap();
 
-        // terse_worker_output_instructions and ci_as_build are registered before slim_worker_brief, so each holds slim.
+        // terse_worker_output_instructions is registered before slim_worker_brief and holds its lane.
         store.set(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, true).unwrap();
         assert_eq!(
             store.experiment_state(SLIM_WORKER_BRIEF_EXPERIMENT),

@@ -6,7 +6,7 @@ use crate::{
 pub const RANK: u32 = 320;
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: "containing_project_slim",
-    description: "Slim project context in worker briefs and review guides: retain declared dependencies and summarize other items. Ships inert. Held behind blocking_waits, terse_worker_output_instructions, ci_as_build, ci_fix_detailed_brief, ci_as_checkleft and slim_worker_brief in worker_prompt; switching off restores subsequent launches.",
+    description: "Slim project context in worker briefs and review guides: retain declared dependencies and summarize other items. Ships inert. Held behind blocking_waits, terse_worker_output_instructions, ci_fix_detailed_brief, ci_as_checkleft and slim_worker_brief in worker_prompt; switching off restores subsequent launches.",
     category: "experiments",
     default_enabled: false,
     capability_id: None,
@@ -60,7 +60,6 @@ mod tests {
         for holder in [
             "blocking_waits",
             "terse_worker_output_instructions",
-            "ci_as_build",
             "ci_fix_detailed_brief",
             "ci_as_checkleft",
             "slim_worker_brief",

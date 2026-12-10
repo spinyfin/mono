@@ -47,7 +47,7 @@ fn compose(
         .execution(execution)
         .work_item(work_item)
         .workspace_path(workspace_path)
-        .maybe_bazel_workspace(Some(true))
+        .bazel_workspace(workspace_path.join("MODULE.bazel").exists())
         .remote_workspace(remote_workspace)
         .run_done_proposals_seam_enabled(true)
         .pr_template_set(&templates)
@@ -79,7 +79,7 @@ fn control_arm_omits_ci_as_checkleft_section_and_keeps_footprint_recheck() {
 }
 
 #[test]
-fn treated_standard_runs_receive_ci_as_checkleft_section_and_keep_local_build_gate() {
+fn treated_standard_runs_combine_checkleft_with_the_default_ci_build_workflow() {
     for checks_file in ["CHECKS.yaml", "CHECKS.toml"] {
         let ws = workspace(true, Some(checks_file));
         let mut task_exec = base_execution();
@@ -90,16 +90,22 @@ fn treated_standard_runs_receive_ci_as_checkleft_section_and_keep_local_build_ga
         let mut design_exec = base_execution();
         design_exec.kind = ExecutionKind::ProjectDesign;
 
-        for (label, exec, item, expects_build_gate) in [
+        for (label, exec, item, expects_ci_build) in [
             ("task", task_exec, chore_without_pr(), true),
             ("chore", chore_exec, chore_without_pr(), true),
             ("revision", revision_exec.clone(), chore_with_pr(PR), true),
-            ("conflict", revision_exec, conflict_item, false),
+            ("conflict", revision_exec, conflict_item, true),
             ("design", design_exec, design_task(), false),
         ] {
             let prompt = compose(&exec, &item, ws.path(), true, false);
             assert_eq!(
-                prompt.matches(HEADING).count(),
+                prompt
+                    .matches(if expects_ci_build {
+                        "## CI is your build and checkleft gate"
+                    } else {
+                        HEADING
+                    })
+                    .count(),
                 1,
                 "{label} ({checks_file}): treated prompt must include heading once"
             );
@@ -108,7 +114,9 @@ fn treated_standard_runs_receive_ci_as_checkleft_section_and_keep_local_build_ga
                 "{label}: treated prompt must instruct waiting on CI in the same run"
             );
             assert!(
-                prompt.contains("Treat CI's checkleft results like local lint output"),
+                prompt
+                    .to_lowercase()
+                    .contains("treat ci's checkleft results like local lint output"),
                 "{label}: treated prompt must instruct treating CI checkleft output as lint"
             );
             assert!(
@@ -127,15 +135,25 @@ fn treated_standard_runs_receive_ci_as_checkleft_section_and_keep_local_build_ga
                 !prompt.contains(CONTROL_FOOTPRINT_RECHECK),
                 "{label}: treated prompt must not keep contradictory pre-push checkleft footprint sentence"
             );
-            if expects_build_gate {
+            if expects_ci_build {
                 assert!(
-                    prompt.contains(CONTROL_BAZEL_GATE),
-                    "{label}: ci_as_checkleft must keep the pre-push build gate unchanged"
+                    !prompt.contains(CONTROL_BAZEL_GATE),
+                    "{label}: eligible CI-build workers must not receive the local build gate"
                 );
             }
             assert_no_forbidden_prose(label, &prompt);
         }
     }
+}
+
+#[test]
+fn non_bazel_repositories_keep_the_checkleft_only_workflow() {
+    let ws = workspace(true, Some("CHECKS.yaml"));
+    std::fs::remove_file(ws.path().join("MODULE.bazel")).unwrap();
+    let prompt = compose(&base_execution(), &chore_without_pr(), ws.path(), true, false);
+    assert_eq!(prompt.matches(HEADING).count(), 1);
+    assert!(!prompt.contains("## CI is your build"));
+    assert!(prompt.contains("The pre-push build and test gate is unchanged"));
 }
 
 #[test]
