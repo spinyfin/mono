@@ -1122,6 +1122,13 @@ pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
                Working in isolation does not justify duplication; a necessary exception must be explicitly justified in \
                the PR description. A missing justification is itself grounds for a `category: \"duplication\"` finding. \
                Every confirmed duplication finding forces a revision regardless of the severity.\n\
+              - **Mirror tests** *(first-class, explicit check)* — flag every newly added test that restates production data or structure in a \
+                second, hand-maintained copy and asserts the two agree: a hand-written list of constants compared against a registry, a count \
+                assertion (especially with an offset such as `len() + 1`), or a re-listing of enum variants, flag names, routes or config keys. \
+                Such tests fail on correct changes until the copy is also updated, and pass silently when something is added but never \
+                registered. Require one source of truth (a macro or table generating both the items and the list of all items), a compile-time \
+                invariant such as an exhaustive match, or a behavioural test. If a mirror is truly unavoidable, the expected set must be derived \
+                from the same source, never written out by hand. (`category: \\\"tests\\\"`)\n\
              - **Deferred-scope hygiene** *(first-class, explicit check)* — use the Brief conformance comparison against **Task description**, or \
                **Chain-root brief** + **Revision ask**. Check (1) **Undeclared deferral**: requested scope absent from \
                the diff without an engine-recorded deferred-scope declaration. Authors record deferrals with `propose deferred-scope --summary ... --reason ...`; do not file one yourself; (2) **Misdeclared \
