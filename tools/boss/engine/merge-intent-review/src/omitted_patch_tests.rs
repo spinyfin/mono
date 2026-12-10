@@ -233,7 +233,11 @@ async fn a_changed_large_source_file_still_reaches_the_review() {
             reply: Reply {
                 decision: Verdict::NeedsReview,
                 verdict: "The repair replaced a lesson step with a skipped step.".into(),
-                differences: vec![],
+                differences: vec![Difference {
+                    file: LARGE.into(),
+                    kind: DifferenceKind::BehaviorChange,
+                    detail: "The repair replaced a lesson step with a skipped step.".into(),
+                }],
                 primary_concern: "`step20` no longer adds its first step.".into(),
                 files: vec![LARGE.into()],
             },
@@ -243,7 +247,12 @@ async fn a_changed_large_source_file_still_reaches_the_review() {
         let verdict = run_gate(flag_enabled, &fetcher, None, &model).await.unwrap();
 
         assert!(
-            matches!(&verdict, Decision::NeedsReview(detail) if detail.contains("skipped step")),
+            matches!(&verdict, Decision::StructuredNeedsReview(review)
+            if review.summary.contains("skipped step")
+                && review.items == vec![MergeRepairReviewItem {
+                    file: LARGE.into(),
+                    description: "The repair replaced a lesson step with a skipped step.".into(),
+                }]),
             "flag_enabled={flag_enabled}: {verdict:?}"
         );
         let prompts = model.prompts.lock().unwrap();
