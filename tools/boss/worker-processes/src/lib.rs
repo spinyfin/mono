@@ -163,6 +163,38 @@ class OwnershipTests(unittest.TestCase):
             self.assertEqual(unknown, [])
             self.assertEqual(owners, {})
 
+    def test_owned_descendant_resident_bazel_is_excluded_but_sibling_is_owned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = os.path.realpath(directory)
+            (Path(directory) / "server").mkdir()
+            (Path(directory) / "server/server.pid.txt").write_text("42\n")
+            args = [b"bazel(workspace)", b"-jar", b"/install/A-server.jar",
+                    os.fsencode("--workspace_directory=" + workspace),
+                    os.fsencode("--output_base=" + directory)]
+            facts = {41: ((1, 0), workspace, [b"sh"], [b"BOSS_RUN_ID=owner"], 1),
+                     42: ((2, 0), "/outside", args, [], 41),
+                     43: ((3, 0), "/outside", [b"sleep", b"60"], [], 41)}
+            with patch(__name__ + ".pids", return_value=[42, 43, 41]), patch(__name__ + ".inspect", side_effect=facts.__getitem__), patch(__name__ + ".birth_and_parent", side_effect=lambda pid: (facts[pid][0], facts[pid][4])), patch(__name__ + ".record_identity"):
+                owned, _, unknown, _ = snapshot("BOSS_RUN_ID", "owner", workspace)
+            self.assertEqual(owned, {41: (1, 0), 43: (3, 0)})
+            self.assertEqual(unknown, [])
+
+    def test_unproven_descendant_never_touches_external_output_base(self):
+        args = [b"bazel(mono)", b"-jar", b"/install/A-server.jar",
+                b"--workspace_directory=/ci/mono",
+                b"--output_base=/Volumes/build-storage/ci-output-bases/foreign"]
+        facts = {41: ((1, 0), "/outside", [b"sh"], [b"BOSS_RUN_ID=owner"], 1),
+                 42: ((2, 0), "/ci/mono", args, [], 41)}
+        for identities in ({41: ((3, 0), 1), 42: ((2, 0), 41)},
+                           {41: ((1, 0), 1), 42: ((2, 0), 99)}):
+            with self.subTest(identities=identities), \
+                    patch(__name__ + ".pids", return_value=[42, 41]), \
+                    patch(__name__ + ".inspect", side_effect=facts.__getitem__), \
+                    patch(__name__ + ".birth_and_parent", side_effect=identities.__getitem__), \
+                    patch.object(Path, "read_text", side_effect=AssertionError("unproven output_base touched")):
+                owned, occupants, unknown, _ = snapshot("BOSS_RUN_ID", "owner", None)
+                self.assertEqual((owned, occupants, unknown), ({41: (1, 0)}, [], []))
+
     def test_registered_shell_survives_parent_exit_and_loses_no_ownership(self):
         for shell in ("/bin/bash", "/bin/zsh") if sys.platform == "darwin" else ("/bin/bash",):
             with self.subTest(shell=shell), tempfile.TemporaryDirectory() as directory:
@@ -318,6 +350,20 @@ class OwnershipTests(unittest.TestCase):
             self.assertFalse(resident_bazel(args, "/workspace", 43))
             self.assertFalse(resident_bazel(args, "/workspace-other", 42))
             self.assertFalse(resident_bazel([b"bazel", b"test", b"//..."], "/workspace", 42))
+
+    def test_unowned_foreign_bazel_server_never_touches_external_output_base(self):
+        args = [b"bazel(mono)", b"-jar", b"/install/A-server.jar",
+                b"--workspace_directory=/ci/mono",
+                b"--output_base=/Volumes/build-storage/ci-output-bases/foreign"]
+        facts = {86164: ((1, 0), "/ci/mono", args, [b"PATH=/usr/bin"], 1)}
+        for workspace in (None, "/tmp/mono-test/workspace"):
+            with self.subTest(workspace=workspace), \
+                    patch(__name__ + ".pids", return_value=[86164]), \
+                    patch(__name__ + ".inspect", side_effect=facts.__getitem__), \
+                    patch.object(Path, "read_text", side_effect=AssertionError("foreign output_base touched")):
+                owned, occupants, unknown, owners = snapshot("BOSS_SPAWN_TOKEN", "tok-test", workspace)
+                self.assertEqual((owned, occupants, unknown, owners), ({}, [], [], {}))
+
 
     def test_unowned_occupant_is_reported_and_never_killed(self):
         with tempfile.TemporaryDirectory() as directory:

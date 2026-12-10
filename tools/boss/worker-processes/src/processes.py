@@ -235,12 +235,17 @@ def snapshot(key, value, workspace):
                 unknown.append(pid)
             continue
         root = os.path.realpath(cwd)
-        inside = workspace and (root == workspace or root.startswith(workspace + os.sep))
+        inside = bool(workspace and (root == workspace or root.startswith(workspace + os.sep)))
+        has_needle = bool(needle and needle in environment)
         bazel_root = workspace or root
-        if resident_bazel(argv, bazel_root, pid):
+        # Probe --output_base/server/server.pid.txt only when this scan would
+        # otherwise claim the server as an occupant or owned process. Unrelated
+        # resident Bazel servers on the same host (for example a CI daemon with
+        # an output base on an external SSD) must never be opened.
+        if (inside or has_needle) and resident_bazel(argv, bazel_root, pid):
             continue
-        lineage[pid] = (parent, birth)
-        if needle and needle in environment:
+        lineage[pid] = (parent, birth, argv, bazel_root)
+        if has_needle:
             owned[pid] = birth
         if inside:
             occupants.append(pid)
@@ -252,12 +257,15 @@ def snapshot(key, value, workspace):
     changed = True
     while changed:
         changed = False
-        for pid, (parent, birth) in lineage.items():
+        for pid, (parent, birth, argv, bazel_root) in list(lineage.items()):
             if pid not in owned and parent in owned:
                 try:
                     if birth_and_parent(parent)[0] != owned[parent] or birth_and_parent(pid) != (birth, parent):
                         continue
                 except OSError:
+                    continue
+                if resident_bazel(argv, bazel_root, pid):
+                    del lineage[pid]
                     continue
                 owned[pid] = birth
                 record_identity(pid, birth, {key: value})
