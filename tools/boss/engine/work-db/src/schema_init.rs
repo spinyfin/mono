@@ -1679,6 +1679,16 @@ mod floor_tests {
             "20261209_2320_prerequisite_decision_state",
             Box::new(|c| super::super::prerequisite_decisions::migrate(c).unwrap()),
         ));
+        steps.push((
+            "20261210_0817_board_doc_pointer_index",
+            Box::new(|c| {
+                c.execute_batch(
+                    "CREATE INDEX idx_tasks_board_doc_pointer ON tasks(product_id, id)
+                     WHERE doc_path IS NOT NULL",
+                )
+                .unwrap();
+            }),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);
