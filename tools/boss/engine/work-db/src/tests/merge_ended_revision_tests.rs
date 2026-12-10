@@ -4,8 +4,8 @@ use crate::{FakePrStateChecker, PrOpenState, WorkDb};
 use boss_protocol::{
     CreateRevisionInput, MERGE_BLOCKING_KIND_MERGE_BLOCKED, MERGE_BLOCKING_KIND_MERGE_PAUSED,
     MERGE_BLOCKING_KIND_RESOLVING_CONFLICT, MERGE_INTENT_INVALIDATED, MERGE_INTENT_NEEDS_REVIEW,
-    MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_NEXT_ACTOR_BOSS, MERGE_NEXT_ACTOR_HUMAN, MergeIntent, Task,
-    TaskKind, TaskStatus, WorkItemPatch,
+    MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MergeIntent, NEXT_ACTOR_BOSS, NEXT_ACTOR_HUMAN, Task, TaskKind,
+    TaskStatus, WorkItemPatch,
 };
 use std::path::PathBuf;
 
@@ -63,7 +63,7 @@ fn ended_merge_plus_running_review_revision_is_paused_not_red() {
     };
     let state = resolve(&t, Some(&signals)).expect("paused");
     assert_eq!(state.kind, MERGE_BLOCKING_KIND_MERGE_PAUSED);
-    assert_eq!(state.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_BOSS));
+    assert_eq!(state.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
     assert!(
         state
             .next_step
@@ -93,7 +93,7 @@ fn needs_review_plus_in_flight_revision_from_engine_signal_is_paused() {
     };
     let state = resolve(&t, Some(&signals)).expect("paused");
     assert_eq!(state.kind, MERGE_BLOCKING_KIND_MERGE_PAUSED);
-    assert_eq!(state.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_BOSS));
+    assert_eq!(state.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
     assert!(state.next_step.as_deref().unwrap().contains("Rebase onto main"));
 }
 
@@ -107,7 +107,7 @@ fn ended_merge_without_running_revision_stays_actionable() {
     ));
     let state = resolve(&t, None).expect("blocked");
     assert_eq!(state.kind, MERGE_BLOCKING_KIND_MERGE_BLOCKED);
-    assert_eq!(state.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_HUMAN));
+    assert_eq!(state.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
     assert!(state.next_step.as_deref().unwrap().starts_with("Your action:"));
 }
 
