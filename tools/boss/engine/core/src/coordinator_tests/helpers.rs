@@ -757,13 +757,12 @@ impl ExecutionRunner for FakeExecutionRunner {
             return Err(anyhow::Error::new(root).context(format!("spawning worker pane for run {}", execution.id)));
         }
         if self.fail_driver_wait {
-            return Err(anyhow::Error::new(boss_work_db::DriverAllocationWait {
-                credentials: false,
-                drivers: vec!["claude".to_owned()],
-                until_epoch_s: boss_engine_utils::epoch_time::now_epoch_secs() + 3600,
-                split: None,
-                admission: None,
-            }));
+            return Err(anyhow::Error::new(
+                boss_work_db::DriverAllocationWait::builder()
+                    .drivers(vec!["claude".to_owned()])
+                    .until_epoch_s(boss_engine_utils::epoch_time::now_epoch_secs() + 3600)
+                    .build(),
+            ));
         }
         if self.fail {
             let err = anyhow!("{}", self.fail_message.as_deref().unwrap_or("worker prompt failed"));

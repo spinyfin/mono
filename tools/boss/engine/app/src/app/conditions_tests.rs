@@ -154,13 +154,9 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
         t0 + 15,
     );
     assert_ne!(first[0].evidence, later[0].evidence);
-    let availability = boss_work_db::DriverAvailability {
-        configured: DriverTrafficSplit::default(),
-        effective: None,
-        all_unavailable: false,
-        exclusions: vec![],
-        blocked: vec![],
-    };
+    let availability = boss_work_db::DriverAvailability::builder()
+        .configured(DriverTrafficSplit::default())
+        .build();
     use super::super::driver_availability::AvailabilityFingerprint;
     assert_eq!(
         AvailabilityFingerprint::of(&availability, &first, t0 + 10),
@@ -470,20 +466,21 @@ fn availability_fingerprint_tracks_quota_health_countdown_buckets() {
     use super::super::driver_availability::AvailabilityFingerprint;
 
     let t0 = 1_796_590_000;
-    let availability = boss_work_db::DriverAvailability {
-        configured: DriverTrafficSplit::default(),
-        effective: None,
-        all_unavailable: true,
-        exclusions: vec!["claude".into()],
-        blocked: vec![boss_work_db::ActiveDriverBlock {
-            driver: "claude".into(),
-            provider_message: "Usage limit reached".into(),
-            until_epoch_s: t0 + 300,
-            probing: false,
-            credentials: false,
-            reset_reported: true,
-        }],
-    };
+    let availability = boss_work_db::DriverAvailability::builder()
+        .configured(DriverTrafficSplit::default())
+        .all_unavailable(true)
+        .exclusions(vec!["claude".into()])
+        .blocked(vec![
+            boss_work_db::ActiveDriverBlock::builder()
+                .driver("claude")
+                .provider_message("Usage limit reached")
+                .until_epoch_s(t0 + 300)
+                .probing(false)
+                .credentials(false)
+                .reset_reported(true)
+                .build(),
+        ])
+        .build();
 
     // Both timestamps render "in about 5 minutes" in due_phrase.
     assert_eq!(
@@ -504,13 +501,9 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
     let tracker = ConditionSinceTracker::default();
     let empty_map = BTreeMap::new();
     let t0 = 1_796_590_000;
-    let availability = boss_work_db::DriverAvailability {
-        configured: DriverTrafficSplit::default(),
-        effective: None,
-        all_unavailable: false,
-        exclusions: vec![],
-        blocked: vec![],
-    };
+    let availability = boss_work_db::DriverAvailability::builder()
+        .configured(DriverTrafficSplit::default())
+        .build();
 
     let snapshot = DriverQuotaSnapshot {
         entries: vec![DriverQuotaEntry {

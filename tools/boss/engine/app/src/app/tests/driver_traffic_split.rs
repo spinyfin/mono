@@ -463,12 +463,10 @@ async fn broadcaster_pushes_exhaustion_expiry_probe_and_clear_to_subscribers() {
 #[test]
 fn quota_issue_without_a_reported_reset_says_it_will_be_checked_again() {
     let now = 1_000;
-    let availability = boss_work_db::DriverAvailability {
-        configured: boss_protocol::DriverTrafficSplit::new(25, 25, 25, 25),
-        effective: Some(boss_protocol::DriverTrafficSplit::new(34, 33, 33, 0)),
-        all_unavailable: false,
-        exclusions: Vec::new(),
-        blocked: vec![
+    let availability = boss_work_db::DriverAvailability::builder()
+        .configured(boss_protocol::DriverTrafficSplit::new(25, 25, 25, 25))
+        .effective(boss_protocol::DriverTrafficSplit::new(34, 33, 33, 0))
+        .blocked(vec![
             boss_work_db::ActiveDriverBlock::builder()
                 .driver("agy")
                 .provider_message("429")
@@ -477,8 +475,8 @@ fn quota_issue_without_a_reported_reset_says_it_will_be_checked_again() {
                 .credentials(false)
                 .reset_reported(false)
                 .build(),
-        ],
-    };
+        ])
+        .build();
     let issues = super::super::driver_availability::quota_health_issues(&availability, now);
     assert_eq!(issues.len(), 1);
     assert!(

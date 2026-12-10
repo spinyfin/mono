@@ -205,13 +205,11 @@ impl WorkDb {
     /// Close the failed launch but retain the same execution and its tracking
     /// records. Allocation either selects another allowed driver or keeps it ready.
     pub fn defer_credential_launch(&self, execution_id: &str, driver: &str) -> Result<()> {
-        let wait = DriverAllocationWait {
-            drivers: vec![driver.to_owned()],
-            until_epoch_s: boss_engine_utils::epoch_time::now_epoch_secs(),
-            split: None,
-            credentials: true,
-            admission: None,
-        };
+        let wait = DriverAllocationWait::builder()
+            .drivers(vec![driver.to_owned()])
+            .until_epoch_s(boss_engine_utils::epoch_time::now_epoch_secs())
+            .credentials(true)
+            .build();
         self.defer_provider_launch(execution_id, &wait)?;
         match self.refresh_execution_driver_decision(execution_id) {
             Ok(_) => Ok(()),
