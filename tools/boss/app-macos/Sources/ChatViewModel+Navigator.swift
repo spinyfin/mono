@@ -193,7 +193,52 @@ extension ChatViewModel {
         }
     }
 
+    func beginNavigatorReadyMerge(for taskID: String) {
+        guard navigator.mode == .navigator, navigator.selectedRootID == taskID,
+              task(withID: taskID)?.navigator?.root?.displaySection == .ready else { return }
+        navigator.pendingReadyMerge = .init(taskID: taskID, scope: navigatorScopeKey, readyIDs: [])
+        captureNavigatorReadyMergeOrder()
+    }
+
+    /// Capture the existing section order immediately before an engine mutation.
+    /// Ordinary updates pay only the optional-state guard.
+    func captureNavigatorReadyMergeOrder() {
+        guard let pending = navigator.pendingReadyMerge else { return }
+        guard navigator.mode == .navigator, navigatorScopeKey == pending.scope,
+              navigator.selectedRootID == pending.taskID else {
+            navigator.pendingReadyMerge = nil
+            return
+        }
+        navigator.pendingReadyMerge?.readyIDs = navigatorSections.first { $0.section == .ready }?.rows.map(\.id) ?? []
+    }
+
+    func cancelNavigatorReadyMerge(for taskID: String) {
+        if navigator.pendingReadyMerge?.taskID == taskID { navigator.pendingReadyMerge = nil }
+    }
+
+    private func advanceNavigatorAfterReadyMerge() {
+        guard let pending = navigator.pendingReadyMerge else { return }
+        guard navigator.mode == .navigator, navigatorScopeKey == pending.scope,
+              navigator.selectedRootID == pending.taskID else {
+            navigator.pendingReadyMerge = nil
+            return
+        }
+        guard let section = task(withID: pending.taskID)?.navigator?.root?.displaySection,
+              section != .ready else { return }
+        navigator.pendingReadyMerge = nil
+        guard let index = pending.readyIDs.firstIndex(of: pending.taskID) else { return }
+        let ready = navigatorSections.first { $0.section == .ready }?.rows ?? []
+        let remaining = Set(ready.map(\.id))
+        let candidates = Array(pending.readyIDs.dropFirst(index + 1)) + pending.readyIDs.prefix(index).reversed()
+        guard let next = candidates.first(where: remaining.contains) else { return }
+        selectWorkCard(next)
+        selectNavigatorRoot(next)
+        setNavigatorSection(.ready, expanded: true)
+        navigator.revealGeneration = UUID()
+    }
+
     func reconcileNavigatorSelection() {
+        advanceNavigatorAfterReadyMerge()
         for (rootID, documentID) in navigator.draftDocumentByRoot {
             guard navigatorBriefIsEditing(documentID) else {
                 releaseNavigatorDraftPin(documentID)

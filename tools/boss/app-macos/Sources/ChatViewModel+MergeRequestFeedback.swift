@@ -14,6 +14,7 @@ enum MergeRequestDiagnostics {
 
 extension ChatViewModel {
     func failOutstandingMergeRequests(message: String) {
+        navigator.pendingReadyMerge = nil
         var affected = mergingWhenReadyIDs.union(queuedMergeRevisionConfirmations.map(\.workItemID))
         if let pending = pendingMergeRevisionConfirmation { affected.insert(pending.workItemID) }
         for taskID in affected {
@@ -32,6 +33,7 @@ extension ChatViewModel {
     func settleMergeRequestError(message: String, requestID: String?) -> Bool {
         guard let requestID,
               let taskID = mergeRequestIDsByTaskID.first(where: { $0.value == requestID })?.key else { return false }
+        cancelNavigatorReadyMerge(for: taskID)
         mergingWhenReadyIDs.remove(taskID)
         mergeRequestStartedAt.removeValue(forKey: taskID)
         mergeRequestIDsByTaskID.removeValue(forKey: taskID)
@@ -61,6 +63,7 @@ extension ChatViewModel {
 
     func expireMergeRequest(for taskID: String, startedAt: ContinuousClock.Instant) {
         guard mergingWhenReadyIDs.contains(taskID), mergeRequestStartedAt[taskID] == startedAt else { return }
+        cancelNavigatorReadyMerge(for: taskID)
         mergingWhenReadyIDs.remove(taskID)
         mergeRequestStartedAt.removeValue(forKey: taskID)
         mergeRequestIDsByTaskID.removeValue(forKey: taskID)

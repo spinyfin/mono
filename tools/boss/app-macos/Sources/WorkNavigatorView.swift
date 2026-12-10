@@ -114,6 +114,7 @@ struct WorkNavigatorView: View, @MainActor Equatable {
                     }
                     .onChange(of: value.revealGeneration) { _, _ in
                         if let id = model.navigator.selectedRootID {
+                            focus = .row(id)
                             proxy.scrollTo(id)
                             model.confirmNavigatorReveal(rootID: id)
                         }
