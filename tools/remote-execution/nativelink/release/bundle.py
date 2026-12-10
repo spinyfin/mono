@@ -70,7 +70,7 @@ def unpack(archive, checksum, destination):
         root.rename(destination)
 
 
-def pack(repo, binaries, output, version, platform):
+def pack(repo, binaries, output, version, platform, mode="binary"):
     from config import hub_config, inventory, render, render_hub_env
 
     source = repo / "tools/remote-execution/nativelink"
@@ -78,24 +78,25 @@ def pack(repo, binaries, output, version, platform):
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as temp:
         root = Path(temp)
-        for name in ("nativelink", "release-probe"):
-            shutil.copy2(binaries / name, root / name)
-        if platform == "linux-x86_64":
-            # The hub is deployed by its own gated release step, independent of
-            # the worker rollout. Keep its binary, config, rendered hub.env,
-            # exporter, and Grafana alert rules in the checksummed bundle.
-            hub_json5_text = (source / "hub.json5").read_text()
-            hub_cfg = hub_config(source / "release/hub.json", hub_json5_text=hub_json5_text)
-            (root / "hub").mkdir()
-            shutil.copy2(binaries / "hub/nativelink", root / "hub/nativelink")
-            for name in ("hub.json5", "worker-slots-exporter.py"):
-                shutil.copy2(source / name, root / "hub" / name)
-            (root / "hub/hub.env").write_bytes(render_hub_env(hub_cfg, hub_json5_text=hub_json5_text))
-            alerts_src = repo / "tools/remote-execution/grafana/alerting/nativelink-hub.yaml"
-            shutil.copy2(alerts_src, root / "hub/nativelink-hub-alerts.yaml")
-            shutil.copy2(source / "release/hub.json", root / "hub.json")
-        # Preserve the pinned upstream's license with the binary.
-        shutil.copy2(binaries / "LICENSE", root / "LICENSE")
+        if mode == "binary":
+            for name in ("nativelink", "release-probe"):
+                shutil.copy2(binaries / name, root / name)
+            if platform == "linux-x86_64":
+                # The hub is deployed by its own gated release step, independent of
+                # the worker rollout. Keep its binary, config, rendered hub.env,
+                # exporter, and Grafana alert rules in the checksummed bundle.
+                hub_json5_text = (source / "hub.json5").read_text()
+                hub_cfg = hub_config(source / "release/hub.json", hub_json5_text=hub_json5_text)
+                (root / "hub").mkdir()
+                shutil.copy2(binaries / "hub/nativelink", root / "hub/nativelink")
+                for name in ("hub.json5", "worker-slots-exporter.py"):
+                    shutil.copy2(source / name, root / "hub" / name)
+                (root / "hub/hub.env").write_bytes(render_hub_env(hub_cfg, hub_json5_text=hub_json5_text))
+                alerts_src = repo / "tools/remote-execution/grafana/alerting/nativelink-hub.yaml"
+                shutil.copy2(alerts_src, root / "hub/nativelink-hub-alerts.yaml")
+                shutil.copy2(source / "release/hub.json", root / "hub.json")
+            # Preserve the pinned upstream's license with the binary.
+            shutil.copy2(binaries / "LICENSE", root / "LICENSE")
         for path in (source / "release").glob("*.py"):
             (root / "runtime").mkdir(exist_ok=True)
             shutil.copy2(path, root / "runtime" / path.name)
@@ -111,7 +112,7 @@ def pack(repo, binaries, output, version, platform):
                     (directory / name).write_bytes(data)
         files = {str(p.relative_to(root)): digest(p) for p in sorted(root.rglob("*")) if p.is_file()}
         (root / "manifest.json").write_text(json.dumps({
-            "version": version, "platform": platform, "files": files,
+            "version": version, "platform": platform, "files": files, "mode": mode,
         }, indent=2) + "\n")
         verify(root)
         archive = output / f"{platform}.tar.gz"
@@ -211,8 +212,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     create = commands.add_parser("pack")
-    for flag in ("repo", "binaries", "output"):
+    for flag in ("repo", "output"):
         create.add_argument(f"--{flag}", required=True, type=Path)
+    create.add_argument("--binaries", type=Path)
+    create.add_argument("--mode", choices=("binary", "config"), default="binary")
     create.add_argument("--version", required=True)
     create.add_argument("--platform", required=True)
     extract = commands.add_parser("unpack")

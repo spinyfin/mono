@@ -1,0 +1,226 @@
+"""Config-only selection and transactions, using isolated files and mocked services."""
+
+import copy
+import json
+from pathlib import Path
+import shutil
+import sys
+from unittest.mock import Mock, patch
+
+import bundle
+import config
+import config_release
+import controller
+import install
+import selection
+
+
+class ConfigReleaseMixin:
+    def config_candidate(self, instance, slots=None):
+        source = Path(config.__file__).parent.parent
+        repo = source.parents[2]
+        if not instance.state:
+            # Use a proper installed release path, just like the controller.
+            baseline = instance.root / "releases" / bundle.verify(instance.release)["version"]
+            baseline.parent.mkdir(parents=True)
+            shutil.move(instance.release, baseline)
+            instance.release = baseline
+            instance.deploy()
+        host = copy.deepcopy(instance.host)
+        host["slots"] = slots if slots is not None else host["slots"]
+        version = "456-" + "f" * 40
+        output = self.root / "config-artifacts"
+        bundle.pack(repo, None, output, version, host["platform"], mode="config")
+        payload = instance.root / "releases" / (version + "-config-input")
+        archive = output / f"{host['platform']}.tar.gz"
+        bundle.unpack(archive, bundle.digest(archive), payload)
+        self.assertFalse((payload / "nativelink").exists())
+        self.assertFalse((payload / "release-probe").exists())
+        for name, data in config.render(host, source).items():
+            (payload / "hosts" / host["name"] / name).write_bytes(data)
+        manifest = bundle.verify(instance.release)
+        candidate_manifest = json.loads((payload / "manifest.json").read_text())
+        candidate_manifest["files"] = {
+            name: bundle.digest(payload / name) for name in candidate_manifest["files"]}
+        (payload / "manifest.json").write_text(json.dumps(candidate_manifest))
+        candidate = install.Installation(payload, host, instance.team, instance.scheduler)
+        candidate.signature = Mock()
+        candidate.active_binary = Mock(return_value=candidate.root / "nativelink")
+        candidate.stop = Mock()
+        candidate.start = Mock()
+        candidate._ensure_logger_started = Mock()
+        instance.scheduler.reset_mock()
+        candidate.release = config_release.prepare(candidate)
+        if candidate.release is None:
+            self.assertFalse(payload.exists())
+            return None
+        prepared = bundle.verify(candidate.release)
+        for name in ("nativelink", "release-probe", "LICENSE"):
+            self.assertEqual(prepared["files"][name], manifest["files"][name])
+        return candidate
+
+    def test_slots_only_selects_config_and_only_changed_host(self):
+        self.assertEqual(selection.select([selection.PREFIX + "release/hosts.json"]), "config")
+        source = Path(config.__file__).parent.parent
+        hosts = copy.deepcopy(self.fleet["hosts"])
+        instances = {}
+        for host in hosts:
+            host["home"] = str(self.root / host["name"])
+            release = self.root / "rendered" / host["name"]
+            instance = install.Installation(release, host, "ABCDE12345", Mock())
+            for name, data in config.render(host, source).items():
+                path = instance.installed_path(name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            if host["name"] == "headcrash":
+                host["slots"] += 1
+            files = release / "hosts" / host["name"]
+            files.mkdir(parents=True)
+            for name, data in config.render(host, source).items():
+                (files / name).write_bytes(data)
+            instances[host["name"]] = instance
+        transport = Mock()
+        transport.config_changed.side_effect = lambda host, *_: not config_release.matches(instances[host["name"]])
+        releases = {name: i.release for name, i in instances.items()}
+        with patch.object(controller, "fleet_ready") as ready:
+            controller.rollout(hosts, releases, transport, Mock(), "ABCDE12345",
+                               self.root / "pending.json", "config")
+        self.assertEqual([(c.args[0]["name"], c.args[1]) for c in transport.install.call_args_list],
+                         [("headcrash", "preflight"), ("headcrash", "deploy")])
+        self.assertTrue(all(c.args[1] == hosts for c in ready.call_args_list))
+        # A binary recipe change still preflights and deploys the entire fleet.
+        mode = selection.select([selection.PREFIX + "release/hosts.json",
+                                 selection.PREFIX + "build-worker.sh"])
+        self.assertEqual(mode, "binary")
+        transport.reset_mock()
+        with patch.object(controller, "fleet_ready"):
+            controller.rollout(hosts, releases, transport, Mock(), "ABCDE12345",
+                               self.root / "pending.json", mode)
+        transport.config_changed.assert_not_called()
+        self.assertEqual(len(transport.install.call_args_list), len(hosts) * 2)
+
+    def check_config_transaction(self, instance):
+        candidate = self.config_candidate(instance, instance.host["slots"] + 1)
+        binary = candidate.root / "nativelink"
+        before = binary.stat()
+        binary_version = instance.state["version"]
+        candidate.deploy()
+        self.assertEqual(binary.stat().st_ino, before.st_ino)
+        self.assertEqual(binary.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertEqual(candidate.state["binary_version"], binary_version)
+        self.assertEqual(candidate.state["binary_sha256"], bundle.digest(binary))
+        self.assertEqual(candidate.state["config_version"], bundle.verify(candidate.release)["version"])
+        candidate.scheduler.drain.assert_called_once()
+        candidate.start.assert_called_once()
+        candidate.scheduler.healthy.assert_called_once_with(
+            candidate.host, candidate.release / "release-probe", "old")
+        self.assertTrue(config_release.matches(candidate))
+        candidate.scheduler.reset_mock()
+        candidate.stop.reset_mock()
+        candidate.deploy()
+        candidate.scheduler.drain.assert_not_called()
+        candidate.stop.assert_not_called()
+        candidate.rollback()
+        self.assertEqual(candidate._live_slots(), instance.host["slots"])
+        self.assertEqual(candidate.state["binary_version"], binary_version)
+        self.assertEqual(candidate.state["config_version"], binary_version)
+
+    def test_linux_config_preserves_binary_and_rollback_identity(self):
+        self.check_config_transaction(self.linux_transaction())
+
+    def test_mac_config_preserves_binary_and_rollback_identity(self):
+        self.check_config_transaction(self.transaction())
+
+    def test_config_failure_restores_previous_config_and_state(self):
+        instance = self.linux_transaction()
+        candidate = self.config_candidate(instance, instance.host["slots"] + 1)
+        old_state = copy.deepcopy(candidate.state)
+        candidate.scheduler.healthy.side_effect = [RuntimeError("probe failed"), None]
+        with self.assertRaisesRegex(install.RestoredAfterFailure, "probe failed"):
+            candidate.deploy()
+        self.assertEqual(candidate._live_slots(), instance.host["slots"])
+        for field in ("version", "binary_version", "binary_sha256", "config_version", "release"):
+            self.assertEqual(candidate.state[field], old_state[field])
+        self.assertNotIn("pending", candidate.state)
+        self.assertEqual(candidate.scheduler.healthy.call_count, 2)
+
+    def test_config_rejects_binary_drift_before_drain(self):
+        candidate = self.config_candidate(self.linux_transaction(), 5)
+        (candidate.root / "nativelink").write_text("unexpected binary")
+        with self.assertRaisesRegex(RuntimeError, "binary changed"):
+            candidate.deploy()
+        candidate.scheduler.drain.assert_not_called()
+
+    def test_unchanged_config_does_not_drain_or_restart(self):
+        instance = self.linux_transaction()
+        candidate = self.config_candidate(instance)
+        self.assertIsNone(candidate)
+        instance.scheduler.drain.assert_not_called()
+        self.assertEqual(len(list((instance.root / "releases").iterdir())), 1)
+
+    def test_config_requires_managed_baseline(self):
+        instance = self.linux_transaction()
+        with patch.object(config_release, "verify", return_value={"mode": "config", "files": {}}):
+            with self.assertRaisesRegex(RuntimeError, "completed managed binary release"):
+                config_release.prepare(instance)
+
+    def test_config_preflight_failure_stops_before_any_drain(self):
+        candidate = self.config_candidate(self.linux_transaction(), 5)
+        candidate.signature.side_effect = RuntimeError("signature verification failed")
+        with self.assertRaisesRegex(RuntimeError, "signature verification failed"):
+            candidate.deploy()
+        candidate.scheduler.drain.assert_not_called()
+        candidate.stop.assert_not_called()
+
+    def test_config_pipeline_keeps_gate_and_has_no_binary_build(self):
+        repo = Path(config.__file__).parents[4]
+        pipeline = (repo / ".buildkite/pipeline-nativelink-config-release.yml").read_text()
+        self.assertIn('block: "Roll out NativeLink config', pipeline)
+        self.assertIn('depends_on:\n      - "nativelink-approve"', pipeline)
+        self.assertIn('nativelink-release.sh deploy config', pipeline)
+        self.assertIn('concurrency_group: "mono-nativelink-workers"', pipeline)
+        self.assertNotIn('nativelink-release.sh build', pipeline)
+
+    def test_signature_diagnostics_do_not_pollute_config_prepare_json(self):
+        instance = self.transaction()
+        with patch.object(install.subprocess, "run") as run:
+            install.Installation.signature(instance, instance.root / "nativelink")
+        self.assertIs(run.call_args.kwargs["stdout"], sys.stderr)
+
+    def test_config_rendered_file_change_without_slot_change_is_detected(self):
+        instance = self.linux_transaction()
+        candidate = self.config_candidate(instance, instance.host["slots"] + 1)
+        candidate.deploy()
+        self.assertTrue(config_release.matches(candidate))
+        candidate.service.write_text(candidate.service.read_text() + "# local drift\n")
+        self.assertFalse(config_release.matches(candidate))
+
+    def test_config_retry_after_success_does_not_prepare_another_release(self):
+        instance = self.linux_transaction()
+        candidate = self.config_candidate(instance, instance.host["slots"] + 1)
+        candidate.deploy()
+        releases = set((instance.root / "releases").iterdir())
+        self.assertIsNone(self.config_candidate(candidate))
+        self.assertEqual(set((instance.root / "releases").iterdir()), releases)
+
+    def test_config_prepare_accepts_legacy_state_without_split_versions(self):
+        instance = self.linux_transaction()
+        candidate = self.config_candidate(instance, instance.host["slots"] + 1)
+        # Previously deployed binary releases only recorded version/release.
+        for field in ("binary_version", "binary_sha256", "config_version"):
+            instance.state.pop(field)
+        install.save(instance.state_path, instance.state)
+        retry = self.config_candidate(instance, candidate.host["slots"])
+        retry.deploy()
+        self.assertEqual(retry.state["binary_version"], instance.state["version"])
+
+    def test_binary_after_config_updates_both_versions(self):
+        instance = self.linux_transaction()
+        candidate = self.config_candidate(instance, instance.host["slots"] + 1)
+        candidate.deploy()
+        next_release = self.staged_release(candidate.host, "789-" + "a" * 40, "new binary")
+        candidate.release = next_release
+        candidate.deploy()
+        self.assertEqual(candidate.state["binary_version"], next_release.name)
+        self.assertEqual(candidate.state["config_version"], next_release.name)
+        self.assertEqual((candidate.root / "nativelink").read_text(), "new binary")

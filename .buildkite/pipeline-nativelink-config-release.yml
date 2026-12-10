@@ -1,0 +1,19 @@
+# Config-only releases reuse each host's installed binary and health probe.
+steps:
+  - block: "Roll out NativeLink config ${NATIVELINK_RELEASE_VERSION}?"
+    key: "nativelink-approve"
+    prompt: "Apply rendered config only to workers whose installed files differ. Keep each host's binary; preflight, drain, restart and probe changed hosts serially, restoring the previous installation on failure."
+
+  - label: ":gear: roll out NativeLink config"
+    key: "nativelink-deploy"
+    command: "bash .buildkite/steps/nativelink-release.sh deploy config"
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+    depends_on:
+      - "nativelink-approve"
+    agents:
+      queue: "nativelink-grafana"
+    concurrency: 1
+    concurrency_group: "mono-nativelink-workers"
+    retry:
+      automatic: false
