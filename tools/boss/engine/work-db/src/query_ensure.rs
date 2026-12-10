@@ -217,3 +217,16 @@ pub(crate) fn ensure_project_belongs_to_product(conn: &Connection, project_id: &
     }
     Ok(())
 }
+
+pub(crate) fn parse_epoch_opt(raw: Option<&str>) -> Option<i64> {
+    raw.and_then(|value| value.trim().parse::<i64>().ok())
+}
+
+pub(crate) fn read_metadata_epoch(conn: &Connection, key: &str) -> Result<Option<i64>> {
+    let raw: Option<String> = conn
+        .query_row("SELECT value FROM metadata WHERE key = ?1", params![key], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    Ok(parse_epoch_opt(raw.as_deref()))
+}

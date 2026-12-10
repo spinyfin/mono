@@ -119,291 +119,17 @@ pub const REVIEW_GUIDE_LATEST_TERMINAL_ERROR_SQL: &str = "CASE WHEN s.guide_life
                     ORDER BY a.finished_at DESC, a.id DESC LIMIT 1
                 ) ELSE NULL END";
 
-/// Sliding window for the merge-conflict churn-guard heuristic
-/// (`merge-conflict-handling-in-review.md` Q6 / Phase 6 #16): the
-/// 4th `conflict_resolutions` row for a given work item inside one
-/// hour is created as `abandoned` instead of `pending`.
-pub const CHURN_GUARD_WINDOW_SECS: i64 = 60 * 60;
-/// Trailing-window count at which the next attempt is pre-abandoned.
-/// The first 3 attempts inside `CHURN_GUARD_WINDOW_SECS` go live; the
-/// 4th trips the guard.
-pub const CHURN_GUARD_THRESHOLD: i64 = 3;
-/// `failure_reason` stamped on the pre-abandoned row.
-pub const CHURN_GUARD_REASON: &str = "churn_threshold_exceeded";
-/// An inline ladder attempt interrupted by process restart, not a failed resolution.
-pub const CONFLICT_RESTART_ORPHAN_REASON: &str = "engine_restart_orphaned_ladder_attempt";
-/// `conflict_resolutions.event_source` stamped on mechanical-rebase rows
-/// created by a Merge click on a CI-blocked card whose branch is behind base.
-/// Excluded from conflict churn-guard budgets, conflict-ladder outcome
-/// telemetry, and conflict remediation lists unless the rebase actually hits
-/// a conflict and is promoted to `review_watch`.
-pub const CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE: &str = "ci_merge_rebase";
-/// `conflict_resolutions.event_source` stamped on attempts opened because the
-/// merge queue evicted the PR for a merge conflict. The evidence is the
-/// queue's, not GitHub's: the PR head can read `MERGEABLE` for the whole
-/// episode, so a clean mergeability probe does not retire such an attempt
-/// until its revision has come to rest (see `signal_retirement`). Counts
-/// toward the conflict churn guard like any other conflict attempt.
-pub const CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION: &str = "trunk_queue_eviction";
-
-/// `failure_reason` prefix on a conflict attempt abandoned because the
-/// revision gate refused to create its revision (the chain root has no PR, is
-/// already merged or closed, or no longer exists). The refusal is durable:
-/// retrying cannot change it, so the attempt counts toward the churn guard.
-pub const REVISION_CREATE_FAILED_REASON: &str = "revision_create_failed";
-/// `failure_reason` prefix on a conflict attempt abandoned because creating
-/// its revision failed for a reason that can clear on its own (a database
-/// error, a failed PR-state probe). No fix was attempted, so such a queue
-/// eviction attempt is left out of the churn budget and its `(base, head)`
-/// key is released for the retry.
-pub const REVISION_CREATE_TRANSIENT_REASON: &str = "revision_create_transient";
-
-/// Sliding window for the orphan-active redispatch churn guard: the
-/// 4th orphan-redispatch for a given work item inside one hour is
-/// skipped and a warning is logged instead.
-pub const ORPHAN_REDISPATCH_CHURN_GUARD_WINDOW_SECS: i64 = 60 * 60;
-/// Trailing-window terminal-execution count at which the next
-/// orphan-redispatch is skipped. The first 3 cycles inside the window
-/// go live; the 4th trips the guard.
-pub const ORPHAN_REDISPATCH_CHURN_GUARD_THRESHOLD: i64 = 3;
-
-/// Time-independent half of the orphan-active redispatch churn guard: the
-/// number of *consecutive* unproductive terminal executions
-/// (`orphaned`/`abandoned`/`failed`/`cancelled`, counted back from the
-/// newest and stopped by the first `completed` run) after which the next
-/// orphan-redispatch is skipped, **regardless of how long the cycle took**.
-///
-/// [`ORPHAN_REDISPATCH_CHURN_GUARD_WINDOW_SECS`] alone cannot catch a slow
-/// loop: a redispatch cycle that takes longer than
-/// `WINDOW_SECS / THRESHOLD` ages its own oldest evidence out of the
-/// trailing window before the next failure lands inside it, so the count
-/// never reaches the threshold no matter how many times the row burns a
-/// worker. That is not a tuning problem — a longer window is outrun by a
-/// slower loop — so the guard needs a second half that does not reference
-/// wall-clock time at all. A 40-50 minute cycle (observed 2026-09-13) sat
-/// permanently at two-in-the-window and redispatched indefinitely.
-///
-/// Deliberately the same strike count as the windowed half: the contract
-/// is still "three unproductive runs and the row is parked for a human",
-/// with the window only deciding how *fast* churn also trips it. A
-/// `completed` execution resets the chain, so a row that works, then later
-/// dies once, starts over from zero rather than carrying stale strikes.
-pub const ORPHAN_REDISPATCH_CHURN_GUARD_CONSECUTIVE_THRESHOLD: i64 = 3;
-
-/// Which half of the orphan-redispatch churn guard tripped. Carried into
-/// the park text so the operator reading the bounced card is told which
-/// contract stopped the row, and what will un-stop it — the two halves
-/// clear on different events.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChurnTrip {
-    /// [`ORPHAN_REDISPATCH_CHURN_GUARD_THRESHOLD`] unproductive terminal
-    /// executions inside the trailing
-    /// [`ORPHAN_REDISPATCH_CHURN_GUARD_WINDOW_SECS`]: fast churn. Clears on
-    /// its own as the window drains.
-    Window,
-    /// [`ORPHAN_REDISPATCH_CHURN_GUARD_CONSECUTIVE_THRESHOLD`] consecutive
-    /// unproductive terminal executions with no successful run in between,
-    /// however long they took: slow churn, which no trailing window catches.
-    /// Does NOT clear with the passage of time — only a successful run or an
-    /// explicit operator start resets it.
-    Consecutive,
-}
-
-pub use boss_engine_storage_values::attention_kinds::CHURN_GUARD_PARKED_ATTENTION_KIND;
-pub use boss_engine_storage_values::attention_kinds::DRIVER_ALLOCATION_REFUSED_ATTENTION_KIND;
-pub use boss_engine_storage_values::attention_kinds::WORKSPACE_POSITIONING_REFUSED;
-
-pub use boss_engine_storage_values::attention_kinds::LOCKFILE_REGENERATION_FAILED_ATTENTION_KIND;
-
-/// `tasks.dispatch_failed_reason` value stamped by
-/// [`crate::WorkDb::bounce_churn_guard_parked_to_backlog`] when
-/// `boss_engine::orphan_sweep` trips the churn guard on an `active` work item.
-/// Distinct from [`CHURN_GUARD_PARKED_ATTENTION_KIND`]: that kind remains
-/// in use by `boss_engine::pr_review_recovery` (whose target task stays
-/// `in_review`, so it cannot bounce to Backlog), but the `active`-task case
-/// now goes through the same `dispatch_failed_reason` representation a
-/// pre-spawn dispatch failure uses, so the kanban board reflects the park
-/// without ever reading `work_attention_items` — see
-/// `docs/designs/dispatch-halt-state-vs-attention-items.md`.
-pub const CHURN_GUARD_DISPATCH_FAILED_REASON: &str = "churn_guard";
-
-/// `tasks.dispatch_failed_reason` value stamped by
-/// [`crate::WorkDb::bounce_deliberate_park_to_backlog`] when
-/// `boss_engine::orphan_sweep` finds an `active` work item whose run ended in a
-/// deliberate engine park (`run_done_declared_blocked` / `nudge_breaker_tripped`
-/// — see `DELIBERATE_PARK_ATTENTION_KINDS` in that module) with its attention
-/// item still open. The board reads the typed halt fields independently
-/// of the attention item, so a parked row visibly waits in Backlog (see
-/// `docs/designs/dispatch-halt-state-vs-attention-items.md`). This reuses
-/// the exact `dispatch_failed_reason` / `dispatch_failed_error` / `dispatch_failed_at`
-/// / Backlog-status representation [`CHURN_GUARD_DISPATCH_FAILED_REASON`]
-/// established, under its own reason, for one deliberate purpose: a park is a
-/// human decision, not a transient dispatch failure, so
-/// `boss_engine::dispatch_failure_recovery_sweep` must NEVER treat a row carrying
-/// this reason as eligible for its own automatic retry the way it does for
-/// [`CHURN_GUARD_DISPATCH_FAILED_REASON`] — only an explicit `bossctl work
-/// start` (or kanban drag-to-Doing) may clear a deliberate park, exactly the
-/// contract the attention item it is layered over already carries.
-///
-/// A row can be *both* deliberately parked and churn-tripped at once (the
-/// worker declared itself blocked after several unproductive runs). This
-/// reason wins over [`CHURN_GUARD_DISPATCH_FAILED_REASON`] in that case —
-/// see `bounce_deliberate_park_to_backlog`'s `churn_context` parameter — since
-/// the park is the stronger, human-only-clearable condition; the churn detail
-/// is folded into the body text instead so the card names both.
-pub const DELIBERATE_PARK_DISPATCH_FAILED_REASON: &str = "deliberate_park";
-
-/// One-line CLI headline for a `tasks.dispatch_failed_reason` value.
-/// A deliberate park is a wait, not a failure, so it must not share the
-/// "Dispatch failed" prefix every other reason uses. `print_task_details`
-/// (`cli/src/output.rs`) and `bossctl agents status` (`bossctl/src/agents.rs`)
-/// both print this, so a third reason added later cannot regress the same
-/// "failed" mislabel. Mirrors `WorkDispatchFailureBanner.headline` on the
-/// kanban card (colon here, em dash there).
-pub fn dispatch_halt_headline(reason: &str) -> String {
-    if reason == DELIBERATE_PARK_DISPATCH_FAILED_REASON {
-        "Waiting on you: deliberate park".to_owned()
-    } else {
-        format!("Dispatch failed: {reason}")
-    }
-}
-
-/// Verbatim substring [`WorkDb::deliberate_park_text`] writes into the
-/// `dispatch_failed_error` body when a deliberately parked row has ALSO
-/// tripped the churn guard. `tools/boss/app-macos/Sources/WorkBoardBanners.swift`
-/// (`WorkDispatchFailureBanner.reasonLabel`) matches on this exact string to
-/// decide whether to render the combined "deliberate park + churn guard"
-/// headline instead of the plain park one — see the `/// Mirrors` comment
-/// there. The unit test `combined_park_churn_marker_matches_swift_banner`
-/// `include_str!`s that Swift file and asserts this constant appears in it,
-/// so a wording change on either side fails the test instead of silently
-/// dropping the churn half of the card headline. The bounce-path assertion
-/// that the generated body *contains* this constant only proves the churn
-/// branch ran; it does not pin the value.
-pub const DELIBERATE_PARK_CHURN_COMBINED_MARKER: &str = "tripping the churn guard on top of the park";
-
-#[cfg(test)]
-mod combined_park_churn_marker_pin {
-    /// Byte-identity pin: `WorkDispatchFailureBanner.combinedParkChurnMarker`
-    /// in the live Swift source must contain this crate's
-    /// [`super::DELIBERATE_PARK_CHURN_COMBINED_MARKER`] verbatim. A bounce-path
-    /// `contains(CONSTANT)` check cannot do this job — that body is produced
-    /// by interpolating the same constant, so expected and actual move
-    /// together. Reading the Swift file is the same pattern
-    /// `boss_construct_scan` uses for `CHECKS.yaml`.
-    #[test]
-    fn combined_park_churn_marker_matches_swift_banner() {
-        let swift = include_str!(env!("BOSS_WORK_BOARD_BANNERS_SWIFT"));
-        assert!(
-            swift.contains(super::DELIBERATE_PARK_CHURN_COMBINED_MARKER),
-            "WorkBoardBanners.swift must contain DELIBERATE_PARK_CHURN_COMBINED_MARKER \
-             verbatim so reasonLabel can match the engine body; changing the Rust \
-             constant without the Swift literal (or vice versa) silently drops the \
-             churn half of the card headline"
-        );
-    }
-}
-
-#[cfg(test)]
-mod dispatch_halt_headline_tests {
-    #[test]
-    fn does_not_label_a_park_as_failed() {
-        assert_eq!(
-            super::dispatch_halt_headline(super::DELIBERATE_PARK_DISPATCH_FAILED_REASON),
-            "Waiting on you: deliberate park",
-        );
-        assert_eq!(
-            super::dispatch_halt_headline(super::CHURN_GUARD_DISPATCH_FAILED_REASON),
-            "Dispatch failed: churn_guard",
-        );
-        assert_eq!(
-            super::dispatch_halt_headline("spawn_timeout"),
-            "Dispatch failed: spawn_timeout",
-        );
-    }
-}
-
-pub use boss_engine_storage_values::attention_kinds::DISPATCH_STAGE_STALLED_ATTENTION_KIND;
-
-/// Outcome of [`WorkDb::classify_dispatch_stall`] — whether a persistently
-/// stalled execution the escalation sweep detected should actually be
-/// escalated onto the work-item attention surface, and if not, why.
-///
-/// The sweep's detector (`boss_engine::dispatch_reader::persistently_stalled`)
-/// is a pure scan of the per-execution `dispatch.jsonl` mirrors with no
-/// view of the DB — deliberately, so it still works when the engine RPC is
-/// wedged. That blind spot is exactly why it over-reports: a mirror can
-/// outlive its execution row, describe an already-terminal execution, or
-/// belong to an execution whose `work_item_id` is not a product/project/task
-/// at all. An `automation_triage` execution carries the `automations.id`
-/// (an `auto_…` id) as its `work_item_id`
-/// (`WorkDb::create_automation_triage_execution`), and
-/// [`crate::WorkDb::file_dispatch_stage_stalled_attention`] cannot
-/// target that — `product_id_for_work_item` rejects the id with
-/// `unknown work item id format: auto_…`. Only [`Self::Escalate`] is safe to
-/// file; the other variants are the sweep's cue to skip (and count) the
-/// stall rather than hammer the trace with a per-item failure every 60s.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StallEscalation {
-    /// The execution is live (non-terminal) and bound to a real work item.
-    /// Carries the row's authoritative `work_item_id` to file/refresh the
-    /// attention item against.
-    Escalate { work_item_id: String },
-    /// The execution's `work_item_id` is not a product/project/task — e.g.
-    /// an `automation_triage` execution whose id is an `auto_…` automation
-    /// id. Such executions have no kanban card to surface a stall on; their
-    /// stalls remain visible via the `stage_stalled` dispatch event and
-    /// `bossctl dispatch ghost-active --include-stalled`.
-    NotWorkItem,
-    /// The execution row is already terminal
-    /// (`completed`/`failed`/`abandoned`/`cancelled`/`orphaned`) — a dead
-    /// timeline whose mirror simply stopped, not a live stall.
-    Terminal,
-    /// No execution row exists for the mirror's id — retention-swept, or an
-    /// on-disk mirror that outlived its DB row. Nothing live to escalate.
-    Missing,
-}
-
-pub use boss_engine_storage_values::attention_kinds::ATTENTION_KIND_RECOVERY_EXHAUSTED;
-pub use boss_engine_storage_values::attention_kinds::ATTENTION_KIND_RECOVERY_PERMANENT;
-
-/// Cooldown after a pre-spawn dispatch failure exhausts
-/// `PRE_START_RETRY_DELAYS` and `bounce_dispatch_failed_to_backlog` parks
-/// the work item in Backlog (`autostart = 0`, `dispatch_failed_reason`
-/// set) before `boss_engine::dispatch_failure_recovery_sweep` gives it
-/// another shot. Long relative to the ~65s in-process retry window —
-/// the point of the bounce was to stop hammering a broken host/repo
-/// immediately, so the recovery sweep's cadence is "try again later, in
-/// case the world changed," not a tighter retry.
-pub const DISPATCH_FAILURE_RECOVERY_MIN_AGE_SECS: i64 = 10 * 60;
-/// Sliding window for the dispatch-failure-recovery churn guard: once a
-/// work item has produced this many terminal executions inside the
-/// window, the recovery sweep stops re-enqueueing it and leaves it
-/// parked for a human. The attention item `record_pre_start_failure`
-/// raised at the original bounce is the escalation; the sweep does not
-/// raise a second one on every skip.
-pub const DISPATCH_FAILURE_RECOVERY_CHURN_GUARD_WINDOW_SECS: i64 = 24 * 60 * 60;
-/// Trailing-window terminal-execution count at which the recovery sweep
-/// stops auto-re-enqueueing a work item.
-pub const DISPATCH_FAILURE_RECOVERY_CHURN_GUARD_THRESHOLD: i64 = 5;
-
-/// Sliding window for the duplicate-create guard: a non-deleted task/chore
-/// in the same product with the same name created within this many seconds
-/// of the attempted insert causes a `DuplicateTaskError` unless
-/// `force_duplicate` is set on the input.
-pub const DUPLICATE_GUARD_WINDOW_SECS: i64 = 60;
-
-/// Phase 12 #40 — sliding window for the CI-retry churn guard. The
-/// engine counts `ci_remediations` created in the last
-/// `CI_CHURN_WINDOW_SECS` for the work item; once the count crosses
-/// [`CI_CHURN_LIMIT`], the next manual `boss engine ci retry`
-/// invocation is rate-limited and requires `--force` to proceed.
-pub const CI_CHURN_WINDOW_SECS: i64 = 60 * 60;
-/// Threshold for [`CI_CHURN_WINDOW_SECS`]. Set well above the default
-/// 3-attempt budget so the natural failure → fix → green cycle never
-/// triggers; the only realistic path to 5 within an hour is repeated
-/// manual retries against a flaky / fundamentally-broken PR.
-pub const CI_CHURN_LIMIT: i64 = 5;
+pub use boss_engine_storage_values::attention_kinds::{
+    ATTENTION_KIND_RECOVERY_EXHAUSTED, ATTENTION_KIND_RECOVERY_PERMANENT, CHURN_GUARD_PARKED_ATTENTION_KIND,
+    CONFLICT_REMEDIATION_STOPPED_ATTENTION_KIND, DISPATCH_STAGE_STALLED_ATTENTION_KIND,
+    DRIVER_ALLOCATION_REFUSED_ATTENTION_KIND, LOCKFILE_REGENERATION_FAILED_ATTENTION_KIND,
+    WORKSPACE_POSITIONING_REFUSED,
+};
+// Metrics vocabulary, owned by the metrics framework rather than by
+// `work`. Re-exported here so the `WorkDb::metrics_*` signatures read
+// the same as every other row type in this module.
+pub use boss_metrics::{MetricsCounterRow, MetricsGaugeRow};
+pub use boss_write_batch::Receipt as IngressReceipt;
 
 pub use boss_protocol::ADMISSION_BLOCKER_AUTOSTART_DISABLED;
 pub use boss_protocol::ADMISSION_BLOCKER_CHURN_GUARD_PARKED;
@@ -886,483 +612,6 @@ impl WorkDb {
     }
 }
 
-// ---- module tree (see PR description for the split rationale) ----
-
-mod answer_actions;
-mod answer_agent_runs;
-mod attachments;
-mod attention_filing;
-mod attention_reconcile;
-mod attentions;
-mod audit_misc;
-mod auto_stop_notice;
-mod automations;
-mod blocked_workspace;
-mod blocking;
-mod ci_remediation_insert;
-mod prerequisite_decisions;
-mod signal_retirement;
-pub use signal_retirement::{ClearResolvedSignal, SignalRetirement};
-pub use trunk_merge_intents::{
-    TRUNK_INTENT_AWAITING_RESUBMIT, TRUNK_INTENT_SUBMIT_FAILED, TRUNK_INTENT_SUPERSEDED_BY_CONFLICT,
-    TRUNK_INTENT_WITHDRAW,
-};
-pub mod board_caches;
-mod board_notifications;
-mod board_patch;
-pub mod board_projection;
-pub mod board_projection_schema;
-pub mod board_review_cache;
-pub mod board_runtime_cache;
-mod boothby;
-mod cached_task_runtimes;
-mod chain_helpers;
-mod ci_coordinator_judgement;
-pub use ci_coordinator_judgement::{CiCoordinatorExtraAttempt, CiJudgementLookup, ResolvedAmbiguousClassification};
-mod ci_failure_classifications;
-pub use ci_failure_classifications::{CiFailureClassificationInsertInput, CiFailureClassificationPatch};
-mod ci_failure_identity;
-mod ci_merge_rebase;
-mod ci_repair_outcomes;
-mod done_sections;
-pub use ci_repair_outcomes::{
-    CiRepairBandaid, CiRepairCiResult, CiRepairExclusion, CiRepairOutcome, CiRepairOutcomeTotals, CiRepairPush,
-};
-mod comment_thread_entries;
-mod comments;
-mod conflict_deferral;
-pub use conflict_deferral::{
-    CONFLICT_DEFERRAL_ARM_DEFERRED, CONFLICT_STATUS_DEFERRAL_ENDED, CONFLICT_STATUS_DEFERRED, ConflictDeferralEnd,
-    ConflictDeferralRecord, ConflictDeferralState,
-};
-mod conflict_ladder_telemetry;
-mod conflict_mismatch;
-mod conflict_res;
-mod conflict_stop;
-pub use boss_engine_storage_values::attention_kinds::CONFLICT_REMEDIATION_STOPPED_ATTENTION_KIND;
-pub use conflict_stop::{
-    CONFLICT_WORKSPACE_FAILURE, DeadConflictRevisionVerdict, MAX_RUNG1_LEASE_FAILURES,
-    REPEATED_DECLARED_BLOCKER_REASON, conflict_workspace_failed,
-};
-mod coordinator_guidance_cache;
-mod coordinator_handoff_store;
-mod coordinator_tmux;
-pub mod coordinator_usage;
-mod cost_report_db;
-pub use cost_report_db::RunQueryFilter;
-mod create_entities;
-mod critical_priority;
-mod critical_requests;
-mod decision_terminal;
-mod decisions;
-pub mod deferred_scope;
-mod dep_helpers;
-mod design_postmortem;
-mod dispatch;
-mod dispatch_admission;
-mod dispatch_claim;
-mod dispatch_class;
-mod dispatch_focus;
-mod dispatch_helpers;
-mod dispatch_review_recovery;
-#[cfg(test)]
-mod dispatch_review_recovery_tests;
-mod driver_allocation;
-mod driver_credentials;
-#[cfg(test)]
-mod driver_credentials_tests;
-mod driver_exhaustion;
-pub use driver_credentials::*;
-#[cfg(test)]
-mod driver_exhaustion_tests;
-mod driver_lookup;
-mod editorial;
-mod effort_escalation_release;
-mod engine_rebase_hold;
-pub mod event_publish;
-mod exec_status_helpers;
-mod exec_tail;
-mod execution_bookmarks;
-mod execution_experiments;
-mod execution_guardrails;
-#[cfg(test)]
-mod execution_guardrails_tests;
-mod execution_launch_config;
-mod review_quota_policy;
-mod review_skip_policy;
-pub use execution_experiments::LaunchPromptView;
-pub use execution_guardrails::{
-    DeclareDurableWaitInput, DurableWaitRow, DurableWaitState, EXECUTION_GUARDRAILS_SINCE_METADATA_KEY,
-    ExecutionGuardrailEvent, ExecutionGuardrailEventKind, ExecutionGuardrailSummary, GuardrailWaitReconcileOutcome,
-    RecordedDurableWait, StaleReapCleanupFailureInput, StaleReapCleanupStage, StaleReapGuardrailInput, StaleReapPath,
-    WaitExpiryTransition, WaitSettleOutcome, stale_reap_cleanup_failed_event_key, stale_reap_event_key,
-    wait_expired_event_key,
-};
-mod launch_evidence;
-pub use launch_evidence::{
-    LAUNCH_PROMPT_RETENTION_SECS, LaunchEvidenceInput, LaunchEvidenceSummary, LaunchPrompt, StoredLaunchEvidence,
-    TreatmentApplication, TreatmentApplications,
-};
-pub mod bg_coordinator;
-mod execution_query;
-mod execution_recovery_rearm;
-mod execution_retention;
-mod executions_runs;
-mod family_outcomes;
-mod feedback_target;
-pub mod gatekeeper;
-pub mod gatekeeper_guard;
-mod gatekeeper_mutations;
-pub use gatekeeper_mutations::GatekeeperMutationResult;
-mod gatekeeper_resolution;
-pub use gatekeeper_resolution::{BG_COORDINATOR_NOTES_KEY, MAX_GATEKEEPER_NOTES_BYTES};
-mod github_api_usage_db;
-mod github_merge_intents;
-pub mod merge_conflict_handoff;
-mod merge_conflict_merging;
-mod schema_automation_provenance;
-mod schema_gatekeeper;
-mod schema_gatekeeper_guard;
-mod schema_gatekeeper_withdrawal;
-pub use merge_conflict_merging::human_reason as human_conflict_stop_reason;
-mod merge_intent;
-mod merge_intent_audit;
-mod merge_intent_continuation;
-mod operator_answer_outcome;
-mod operator_disposition;
-pub mod parking;
-pub mod parking_reconcile;
-pub mod personas;
-mod pre_start_failure;
-mod provider_credits;
-mod recurring_read_indexes;
-pub use pre_start_failure::PositioningHold;
-mod progression_candidates;
-mod progression_done;
-mod progression_events;
-mod progression_ladder;
-mod progression_network;
-mod progression_scope;
-mod progression_verbs;
-mod project_postmortem;
-#[cfg(test)]
-use boss_prose_vocabulary as prose_vocabulary;
-mod queued_display;
-pub use queued_display::QueuedDisplaySnapshot;
-#[cfg(test)]
-mod answer_proposed_edit_tests;
-mod queued_wait;
-pub use queued_wait::DispatchWaitSnapshot;
-#[cfg(test)]
-mod read_only_tests;
-mod remediation_state;
-pub mod remote_input_cleanup;
-mod revision_ai_review;
-mod status_reason;
-pub mod sweep_handles;
-mod unscheduled_wait;
-mod wait_diagnostics;
-mod wait_root;
-pub mod work_dependencies;
-pub use feedback_target::FeedbackTarget;
-mod connection_wait;
-pub mod db_diagnostics;
-mod description_guard;
-mod driver_quota_history;
-mod guide_comments;
-mod guide_feedback;
-mod held_revision_release;
-mod quota_token_captures;
-pub use driver_quota_history::{DRIVER_QUOTA_RETENTION_DAYS, DRIVER_QUOTA_SAMPLE_INTERVAL};
-mod host_load_db;
-mod host_timing;
-pub use host_timing::{
-    BeginEngineHostSessionOutcome, EngineAvailabilityInterval, EngineAvailabilityKind, EngineHostSession,
-    EngineHostSessionExitKind, HOST_TIMING_SINCE_METADATA_KEY, HOST_TIMING_WINDOW_QUERY_MAX, HostClockSampleTrigger,
-    HostTimingWindowQuery, OpenEngineHostSession, PersistHostTimingStep, PersistedHostTimingStep,
-    RecordOrderlyEngineShutdown, RecoveredEngineGap, StoredHostClockSample, StoredHostTimingBracket,
-    StoredHostTimingBracketOutcome,
-};
-
-pub(crate) fn parse_epoch_opt(raw: Option<&str>) -> Option<i64> {
-    raw.and_then(|value| value.trim().parse::<i64>().ok())
-}
-
-pub(crate) fn read_metadata_epoch(conn: &Connection, key: &str) -> Result<Option<i64>> {
-    let raw: Option<String> = conn
-        .query_row("SELECT value FROM metadata WHERE key = ?1", params![key], |row| {
-            row.get(0)
-        })
-        .optional()?;
-    Ok(parse_epoch_opt(raw.as_deref()))
-}
-mod host_reconcile_queries;
-mod host_storage;
-mod unverified_local_workers;
-pub use host_storage::{HOST_HEALTH_FAILURE_THRESHOLD, Host, HostCapability, HostHealthOutcome};
-pub use unverified_local_workers::INTERRUPTED_SPAWN_REASON;
-mod ideas;
-mod insert_helpers;
-mod list_filter;
-pub mod lock_stats;
-mod mappers;
-pub mod merge_evidence;
-mod metrics_db;
-mod navigator_projection;
-mod output_types;
-mod planner_runs;
-mod pr_binding;
-pub use merge_evidence::{MergeEvidence, MergeObservation};
-mod pr_flow;
-mod pr_state;
-mod pr_terminal_watch;
-mod question_dedup;
-pub use pr_terminal_watch::{
-    ORPHANED_REVISION_PR_CLOSED_UNMERGED_BASIS, ORPHANED_REVISION_PR_MERGED_BASIS, OrphanedRevisionChain, PrClose,
-};
-mod prerequisite_edge_resolution;
-mod prerequisite_link;
-mod prerequisite_question;
-mod prerequisite_wait;
-pub use dispatch_claim::PrerequisiteDispatchHold;
-mod products_design;
-mod proposal_apply;
-mod proposals;
-mod query_ensure;
-pub mod queue_ci_evidence;
-pub mod queue_ci_success;
-mod review_badge;
-mod review_batch_member_lookup;
-mod review_batch_quota;
-mod review_batch_solo;
-mod review_batches;
-mod review_drivers;
-mod review_findings_followup;
-mod review_guide_context;
-mod review_guide_findings;
-mod review_guide_jobs;
-mod review_guide_recovery;
-mod review_outcomes;
-mod review_recovery_eligibility;
-pub use review_guide_recovery::OrphanedGuideSubmission;
-pub use review_outcomes::ReviewRemediationIncomplete;
-mod review_guide_sources;
-mod review_guide_submission;
-mod review_guide_when_ready;
-mod review_scope_gate;
-mod review_section;
-mod review_verdict_apply;
-mod review_verdicts;
-mod review_yield_db;
-mod revise_doc;
-mod revision_helpers;
-pub mod revision_sequencing;
-mod run_rows;
-mod schema_provider_credits;
-pub use run_rows::REDISPATCH_PID_TRUST_SECS;
-mod schema_init;
-pub use schema_init::table_exists;
-#[cfg(test)]
-use schema_init::table_has_column;
-mod execution_wait_history;
-mod explicit_start_queue;
-mod progression_brief_reads;
-mod progression_calibration;
-mod progression_calibration_data;
-mod prompt_confirmation;
-mod semantic_progress;
-mod spoke_custody;
-mod spoke_hub;
-mod spoke_ingress;
-mod spoke_probe;
-mod spoke_projection;
-mod stuck_activity;
-mod stuck_report;
-mod stuck_snapshot;
-pub use progression_brief_reads::{ExecutionDiagnosis, ProductPrCiSnapshot, ProgressionCreateBudget, StatusAuditRow};
-mod conflict_resume;
-mod github_dequeue_identity;
-mod merge_blocking;
-mod reconcile_history;
-#[cfg(test)]
-mod reconcile_history_tests;
-
-mod merge_popover;
-mod sweep_reads;
-mod task_insert;
-mod task_status_audit;
-mod task_status_backfill;
-mod task_targets;
-#[cfg(test)]
-mod tests;
-mod trunk_merge_intents;
-mod updates;
-mod workitems;
-
-// Private on purpose: only the create-path gate that needs to file an
-// attention item inside its own transaction (`WorkDb::create_automation_task`)
-// reaches for the in-tx variant; every other caller uses the public,
-// tx-owning `WorkDb::create_attention`.
-pub use attention_filing::reraise_open_work_item_attention;
-pub use coordinator_guidance_cache::{
-    COORDINATOR_GUIDANCE_CACHE_NAMESPACE, CachedGuidance, REPO_BOSS_GUIDANCE_CACHE_NAMESPACE,
-};
-pub use coordinator_handoff_store::HANDOFF_METADATA_KEY;
-pub use coordinator_tmux::CoordinatorTmuxRecord;
-pub use coordinator_usage::{
-    COORDINATOR_EXECUTION_ID_PREFIX, COORDINATOR_UNREADABLE_SPAWN_PREFIX, CoordinatorSessionSnapshot,
-    CoordinatorUsageSlice, coordinator_slice_id,
-};
-// Exported for core's attention_lifecycle; its references to this helper
-// use plain code spans rather than intra-doc links.
-pub use attention_filing::warn_if_lifecycle_undeclared;
-pub use attention_reconcile::AttentionReconcileOutcome;
-use attentions::create_attention_in_tx;
-pub use audit_misc::*;
-use board_notifications::stage_task_board_change;
-use cached_task_runtimes::*;
-pub use chain_helpers::*;
-use create_entities::create_project_in_tx;
-pub use dep_helpers::*;
-pub use dispatch::{BoardExecutionPreparation, BoardExecutionRollback, ReviewBatchDispatchFailure};
-pub use dispatch_class::DispatchClass;
-pub use dispatch_helpers::*;
-pub use driver_allocation::*;
-pub use driver_exhaustion::*;
-pub use engine_rebase_hold::{EngineRebaseBlocker, EngineRebaseHold};
-pub use exec_status_helpers::*;
-pub use exec_tail::content_checksum;
-pub use execution_launch_config::{ExecutionLaunchRecord, StoredExperimentArms};
-use ideas::list_ideas_in_tx;
-pub use insert_helpers::*;
-pub use sweep_reads::{TaskWaitLabel, TerminalExecutionRef};
-// Private on purpose: only the list-read submodules in this crate build
-// these queries.
-use list_filter::ListFilterQuery;
-pub use mappers::*;
-pub use pr_state::stored_pr_number;
-pub use products_design::{
-    attach_task_doc_link_state, attach_task_doc_link_states, attach_task_doc_link_states_for_groups,
-    parse_pr_doc_artifact_id, project_for_work_item_updated,
-};
-pub use review_guide_jobs::{
-    GuideRunner, PrReviewGuideAttempt, PrReviewGuideVersion, PublishReviewGuideOutcome, RetryReviewGuideOutcome,
-    ReviewGuideReenqueueReport, to_wire_review_guide_summary,
-};
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub mod test_support;
-pub use review_guide_sources::{PrReviewGuideSourceCapture, PrSourceCapturePersistOutcome, PrSourceCaptureTrigger};
-// Only the unit-test suite (and the resolver itself) call this directly;
-// production attach sites go through `attach_task_doc_link_state`.
-pub use pr_binding::{BLOCKED_REASON_PR_BINDING_UNRESOLVED, PrBindingRepairCandidate, PrBindingSuspicion};
-pub use pr_flow::DeferredReviewAdmissionCandidate;
-pub use pr_flow::OperatorAnswerOutcome;
-pub use pr_flow::WorkerFailureBasis;
-#[cfg(any(test, feature = "test-support"))]
-pub use pr_flow::insert_question;
-#[cfg(test)]
-pub use products_design::resolve_task_doc_pointer;
-pub use progression_candidates::{ProgressionCandidate, ProgressionClauses, ProgressionLaunchBackoff, ProgressionMint};
-pub use progression_ladder::{
-    ARCHIVE_IT, KEEP_TRYING, LADDER_ATTEMPT_CAP, LadderQuestion, LadderReason, LadderRun, LadderState,
-    NO_ACTION_STREAK_CAP, PARK_IT, QUESTION_TEXT, compute_stuck_fingerprint,
-};
-pub use progression_network::{
-    CREATED_VIA_NETWORK_RETRY, NetworkCandidate, NetworkFailureEvidence, NetworkItemRecord, NetworkObservation,
-    NetworkRetryOutcome, NetworkSignal, NetworkSignalKind, NetworkVerdict, StoredNetworkProbe,
-};
-pub use progression_verbs::ProgressionVerbRefusal;
-pub use proposal_apply::*;
-pub use query_ensure::*;
-pub use review_batch_quota::ReviewBatchQuotaReconcileOutcome;
-pub use review_batch_solo::SOLO_PRE_MERGE_BATCH_RESERVATION_UNITS;
-pub use review_batches::{
-    MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS, PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
-    PR_REVIEW_BATCH_STALE_ATTENTION_KIND, PR_REVIEW_REPORTED_MEMBER_LIVE_ATTENTION_KIND,
-    PRE_MERGE_BATCH_RESERVATION_UNITS, REVIEW_BATCH_REPORTED_MEMBER_GRACE_SECS, REVIEW_BATCH_STALE_SECS,
-    RetryDeadReviewBatchMember, ReviewBatchCreateInput, ReviewBatchDispatch, ReviewBatchMemberCreateInput,
-    ReviewBatchQuorumOutcome, ReviewHoldSettlement,
-};
-pub use review_drivers::eligible_review_drivers;
-pub use review_findings_followup::ReviewFindingsFollowupInsert;
-pub use review_findings_followup::*;
-pub use review_scope_gate::{
-    CHOICE_FOLLOW_UP, CHOICE_IN_SCOPE, CHOICE_OUT_OF_SCOPE, CREATED_VIA_ACCEPTED_PREFIX, CREATED_VIA_FOLLOWUP_PREFIX,
-    CREATED_VIA_PREFIX, ReviewScopeAnswerCounts, ReviewScopeProductStats, ReviewScopeStatsBucket,
-    ReviewScopeStatsFilter, ReviewScopeStatsReport, ReviewScopeTriggerCounts,
-};
-pub use review_section::*;
-pub use review_verdict_apply::ReviewVerdictApplyStats;
-pub use review_verdict_apply::*;
-pub use revision_helpers::*;
-pub use task_status_audit::RECONCILIATION_PROPERTY;
-pub use task_targets::*;
-
-pub use attachments::{SubmitAttachmentInput, SubmitAttachmentOutcome, check_attachment_caps};
-pub use attentions::ActionedAttentionGroup;
-pub use audit_misc::AUDIT_ACTOR_DESIGN_DETECTOR;
-pub use audit_misc::AUDIT_ACTOR_HUMAN;
-pub use audit_misc::ProjectPropertyAuditEntry;
-pub use audit_misc::canonicalize_repo_remote_url;
-pub use audit_misc::canonicalize_worker_branch_prefix;
-pub use automations::AutomationFireRecord;
-pub use board_patch::WorkRuntimePatch;
-pub use boothby::{BoothbyActionContext, BoothbyActionGuard};
-pub use ci_merge_rebase::CiMergeRebase;
-pub use decision_terminal::DecisionAuditContext;
-pub(crate) use decision_terminal::{DoomedExecution, stage_decision_terminal, stage_doomed_audit_only};
-pub use effort_escalation_release::EffortEscalationRelease;
-pub use event_publish::set_engine_audit_sink;
-pub use exec_tail::ClearedExecutionWorkspace;
-pub use execution_retention::{
-    DEFAULT_RETENTION_KEEP_PER_WORK_ITEM, DEFAULT_RETENTION_MAX_AGE_SECS, ExecutionPruneOutcome,
-    ExecutionRetentionPolicy,
-};
-pub use executions_runs::{CancelExecutionOpts, ProviderLimitRequeue};
-pub use github_api_usage_db::{GithubApiCallRow, GithubApiUsageBucket};
-pub use github_merge_intents::{GithubMergeIntent, GithubMergeIntentInsertInput, GithubMergeIntentRecordOutcome};
-pub use mappers::CiInFlightObservation;
-pub use mappers::CiRemediationInsertInput;
-pub use mappers::ConflictResolutionInsertInput;
-pub use mappers::ProducerConflictInsertInput;
-pub use mappers::SpeculativeConflictInsertInput;
-pub use merge_intent::{
-    MERGE_INTENT_CLAIMED_REASON, MergeIntentCiFixDecline, MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation,
-    MergeIntentReviewClearance, MergeQueueDeparture,
-};
-// Metrics vocabulary, owned by the metrics framework rather than by
-// `work`. Re-exported here so the `WorkDb::metrics_*` signatures read
-// the same as every other row type in this module.
-pub use boss_metrics::MetricsCounterRow;
-pub use boss_metrics::MetricsGaugeRow;
-pub use critical_priority::{
-    PRIORITY_CRITICAL, authorize_priority_write, critical_refusal, inherited_priority, is_critical,
-    refuse_worker_critical_raise,
-};
-pub use execution_bookmarks::RecoverySource;
-pub use output_types::AutomationDedupSuppression;
-pub use output_types::AutomationSiblingTask;
-pub use output_types::HostBoundExecution;
-pub use output_types::LatePrCandidate;
-pub use output_types::LiveRunCostSnapshot;
-pub use output_types::PendingMergeCheck;
-pub use output_types::RemoteRunHandle;
-pub use output_types::SetRunTranscriptPathOutcome;
-pub use output_types::StoredExternalRef;
-pub use output_types::StrandedCiRemediationAttempt;
-pub use output_types::TmuxIdentity;
-pub use output_types::TmuxPaneObservationKind;
-pub use output_types::TmuxPaneObservationRecord;
-pub use output_types::TmuxPaneObservationWrite;
-pub use output_types::TmuxRunHandle;
-pub use output_types::WorkerPrCompletion;
-pub use output_types::WorkerPrCompletionTarget;
-pub use output_types::{ProgressionCompletion, WorkerFailureCompletion};
-pub use planner_runs::ClaimPlannerRunInput;
-pub use planner_runs::PLANNER_RUN_ENGINE_RESTART_SUMMARY;
-pub use planner_runs::PlannerRunPatch;
-pub use planner_runs::RunningPlannerRun;
 /// Argument bundle for [`crate::WorkDb::update_task_pr_poll_state`] — grouped to
 /// keep the method under clippy's `too_many_arguments` threshold rather than
 /// passing six positional `Option<&str>`/`&str` params.
@@ -1445,56 +694,6 @@ pub struct PrPollStateOutcome {
     /// from the probe, or a preserved lane reads as a change on every poll.
     pub merge_queue_state: Option<String>,
 }
-pub use gatekeeper::{
-    GATEKEEPER_EVALUATION_DEADLINE_SECS, GATEKEEPER_QUEUED_DEADLINE_SECS, GatekeeperIngressOutcome,
-    GatekeeperPromotionSummary, GatekeeperSessionEndOutcome, GatekeeperStartupReconciliation,
-    MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS, MAX_GATEKEEPER_EVALUATION_ATTEMPTS, MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR,
-    MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION,
-};
-pub use pr_flow::QueuedMergeQueueMember;
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub use pr_state::FakePrStateChecker;
-pub use pr_state::GhPrStateChecker;
-pub use pr_state::PR_QUERY_TIMEOUT;
-pub use pr_state::PrBaseVerdict;
-pub use pr_state::PrInspect;
-pub use pr_state::PrMergeClass;
-pub use pr_state::PrOpenState;
-pub use pr_state::PrStateChecker;
-pub use pr_state::RevisionGateError;
-pub use pr_state::StaticPrStateChecker;
-pub use pr_state::bounded_base_verdict;
-pub use pr_state::classify_pr_merge_state;
-pub use preserved_cleanup::{CLOSED_CHAIN_RETENTION_SECS, PreservedCleanup, PreservedCleanupReason};
-pub use proposals::AppliedEffortEscalation;
-pub use proposals::ProposalApplyFlags;
-pub use proposals::SubmitWorkerProposalInput;
-pub use proposals::SubmitWorkerProposalOutcome;
-pub use review_verdicts::{
-    REVIEW_GATE_OUTCOME_COMPLETED_CLEAN, REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
-    REVIEW_GATE_OUTCOME_DROPPED_DUPLICATE_HEAD, REVIEW_GATE_OUTCOME_GAVE_UP,
-    REVIEW_GATE_OUTCOME_REVISION_CREATION_FAILED, REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
-    REVIEW_GATE_OUTCOME_SKIPPED_NOOP, REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN, REVIEW_GATE_OUTCOME_STALE_HEAD,
-    ReviewVerdict, ReviewVerdictInput, is_informative_gate_outcome,
-};
-pub use revision_helpers::normalize_priority;
-pub use spoke_custody::{CustodyState, SpokeCustody};
-pub use spoke_hub::{
-    AmbiguousSpokeAssignment, HOST_COMMAND_LEASE_PREFIX, HOST_COMMAND_SPAWN_PREFIX, HOST_COMMAND_STOP_PREFIX,
-    HostOutboxFault, HostTransport, LegacyDestinationHeld, MAX_UNSETTLED_HOST_COMMAND_BYTES,
-    MAX_UNSETTLED_HOST_COMMANDS, MIN_RETAINED_SETTLED_HOST_COMMANDS, RunAdmission, SETTLED_HOST_COMMAND_RETENTION_MS,
-    SpokeAssignment, SpokeHeldByOtherHost, SpokeHostInUse, SpokeRelease, SpokeRunKey, StoredHostCommand,
-    StoredLeaseCommand, host_command_lease_id, host_command_spawn_id, host_command_stop_id,
-};
-pub use spoke_ingress::{
-    MAX_HOST_INGRESS_BYTES, MAX_HOST_INGRESS_RECORDS, SpokeIngressCommit, SpokeIngressResult, SpokeJournalAdmission,
-};
-pub use spoke_projection::{
-    NewSpokeEffect, SpokeAdvance, SpokeAppliedWrite, SpokeEffect, SpokeEffectOutcome, SpokeEffectState,
-    SpokeIngressRow, SpokePaneObservation, SpokeProjectionFault, SpokeProjectionPosition, SpokeProjectionStatus,
-    SpokeTurnState,
-};
 
 /// True when a work-database error should be retried rather than treated as a
 /// durable refusal. Busy, locked, and I/O faults are transient; domain
@@ -1552,23 +751,529 @@ pub struct SpokeWriteApplication<'a> {
     pub host_id: &'a str,
     pub contract: &'a str,
 }
-pub use trunk_merge_intents::{ActiveTrunkMergeIntent, TrunkMergeIntent, TrunkMergeIntentInsertInput};
 
-mod legacy_store_cleanup;
-pub use legacy_store_cleanup::{LegacyStoreCleanup, LegacyStoreCleanupStatus};
+// ---- module tree ----
+
+mod answer_actions;
+mod answer_agent_runs;
+mod attachments;
+mod attention_filing;
+mod attention_reconcile;
+mod attentions;
+mod audit_misc;
+mod auto_stop_notice;
+mod automations;
+pub mod bg_coordinator;
+mod blocked_workspace;
+mod blocking;
+pub mod board_caches;
+mod board_notifications;
+mod board_patch;
+pub mod board_projection;
+pub mod board_projection_schema;
+pub mod board_review_cache;
+pub mod board_runtime_cache;
+mod boothby;
+mod cached_task_runtimes;
+mod chain_helpers;
+mod ci_coordinator_judgement;
+mod ci_failure_classifications;
+mod ci_failure_identity;
+mod ci_merge_rebase;
+mod ci_remediation_insert;
+mod ci_repair_outcomes;
+mod comment_thread_entries;
+mod comments;
+mod conflict_deferral;
+mod conflict_ladder_telemetry;
+mod conflict_mismatch;
+mod conflict_res;
+mod conflict_resume;
+mod conflict_stop;
+mod connection_wait;
+mod coordinator_guidance_cache;
+mod coordinator_handoff_store;
+mod coordinator_tmux;
+pub mod coordinator_usage;
+mod cost_report_db;
+mod create_entities;
+mod critical_priority;
+mod critical_requests;
+pub mod db_diagnostics;
+mod decision_terminal;
+mod decisions;
+pub mod deferred_scope;
+mod dep_helpers;
+mod description_guard;
+mod design_postmortem;
+mod dispatch;
+mod dispatch_admission;
+mod dispatch_claim;
+mod dispatch_class;
+mod dispatch_focus;
+mod dispatch_helpers;
+mod dispatch_review_recovery;
+mod done_sections;
+mod driver_allocation;
+mod driver_cli_admission;
+mod driver_credentials;
+mod driver_exhaustion;
+mod driver_lookup;
+mod driver_quota_history;
+mod editorial;
+mod effort_escalation_release;
+mod engine_rebase_hold;
+pub mod event_publish;
+mod exec_status_helpers;
+mod exec_tail;
+mod execution_bookmarks;
+mod execution_experiments;
+mod execution_guardrails;
+mod execution_launch_config;
+mod execution_query;
+mod execution_recovery_rearm;
+mod execution_retention;
+mod execution_wait_history;
+mod executions_runs;
+mod explicit_start_queue;
+mod family_outcomes;
+mod feedback_target;
 mod finding_confirmation;
 pub mod finding_decision;
 mod finding_decision_reconcile;
 mod finding_disposition_report;
 mod finding_dispositions;
 mod finding_identity;
-pub use finding_confirmation::{ANSWER_CONFIRMED, ANSWER_OVERTURNED, CONFIRM_REJECTIONS, OVERTURN_REJECTIONS};
-pub use finding_dispositions::FindingDispositionRecord;
+pub mod gatekeeper;
+pub mod gatekeeper_guard;
+mod gatekeeper_mutations;
+mod gatekeeper_resolution;
+mod github_api_usage_db;
+mod github_dequeue_identity;
+mod github_merge_intents;
+mod guard_reasons;
+mod guide_comments;
+mod guide_feedback;
+mod held_revision_release;
+mod host_load_db;
+mod host_reconcile_queries;
+mod host_storage;
+mod host_timing;
+mod ideas;
+mod ingress_writer;
+mod insert_helpers;
+mod launch_evidence;
+mod legacy_store_cleanup;
+mod list_filter;
+pub mod lock_stats;
+mod mappers;
+mod merge_blocking;
+pub mod merge_conflict_handoff;
+mod merge_conflict_merging;
+pub mod merge_evidence;
+mod merge_intent;
+mod merge_intent_audit;
+mod merge_intent_continuation;
+mod merge_popover;
+mod metrics_db;
+mod navigator_projection;
+mod operator_answer_outcome;
+mod operator_disposition;
+mod output_types;
+pub mod parking;
+pub mod parking_reconcile;
+pub mod personas;
+mod planner_runs;
+mod pr_binding;
+mod pr_flow;
+mod pr_state;
+mod pr_terminal_watch;
+mod pre_start_failure;
+mod prerequisite_decisions;
+mod prerequisite_edge_resolution;
+mod prerequisite_link;
+mod prerequisite_question;
+mod prerequisite_wait;
 mod preserved_cleanup;
 mod preserved_work;
+mod products_design;
+mod progression_brief_reads;
+mod progression_calibration;
+mod progression_calibration_data;
+mod progression_candidates;
+mod progression_done;
+mod progression_events;
+mod progression_ladder;
+mod progression_network;
+mod progression_scope;
+mod progression_verbs;
+mod project_postmortem;
+mod prompt_confirmation;
+mod proposal_apply;
+mod proposals;
+mod provider_credits;
+mod query_ensure;
+mod question_dedup;
+pub mod queue_ci_evidence;
+pub mod queue_ci_success;
+mod queued_display;
+mod queued_wait;
+mod quota_token_captures;
+mod reconcile_history;
+mod recurring_read_indexes;
+mod remediation_state;
+pub mod remote_input_cleanup;
+mod review_badge;
+mod review_batch_member_lookup;
+mod review_batch_quota;
+mod review_batch_solo;
+mod review_batches;
+mod review_drivers;
+mod review_findings_followup;
+mod review_guide_context;
+mod review_guide_findings;
+mod review_guide_jobs;
+mod review_guide_recovery;
+mod review_guide_sources;
+mod review_guide_submission;
+mod review_guide_when_ready;
+mod review_outcomes;
+mod review_quota_policy;
+mod review_recovery_eligibility;
+mod review_scope_gate;
+mod review_section;
+mod review_skip_policy;
+mod review_verdict_apply;
+mod review_verdicts;
+mod review_yield_db;
+mod revise_doc;
+mod revision_ai_review;
+mod revision_helpers;
+pub mod revision_sequencing;
+mod run_rows;
+mod schema_automation_provenance;
+mod schema_gatekeeper;
+mod schema_gatekeeper_guard;
+mod schema_gatekeeper_withdrawal;
+mod schema_init;
+mod schema_provider_credits;
+mod semantic_progress;
+mod signal_retirement;
+mod spoke_custody;
+mod spoke_hub;
+mod spoke_ingress;
+mod spoke_probe;
+mod spoke_projection;
+mod status_reason;
+mod stuck_activity;
+mod stuck_report;
+mod stuck_snapshot;
+pub mod sweep_handles;
+mod sweep_reads;
+mod task_insert;
+mod task_status_audit;
+mod task_status_backfill;
+mod task_targets;
 mod teardown_preservation_attention;
+mod trunk_merge_intents;
+mod unscheduled_wait;
+mod unverified_local_workers;
+mod updates;
+mod wait_diagnostics;
+mod wait_root;
+pub mod work_dependencies;
+mod workitems;
 
-mod ingress_writer;
-pub use boss_write_batch::Receipt as IngressReceipt;
+// ---- local re-exports ----
 
-mod driver_cli_admission;
+pub use attachments::{SubmitAttachmentInput, SubmitAttachmentOutcome, check_attachment_caps};
+pub use attention_filing::reraise_open_work_item_attention;
+pub use attention_filing::warn_if_lifecycle_undeclared;
+pub use attention_reconcile::AttentionReconcileOutcome;
+pub use attentions::ActionedAttentionGroup;
+pub use audit_misc::AUDIT_ACTOR_DESIGN_DETECTOR;
+pub use audit_misc::AUDIT_ACTOR_HUMAN;
+pub use audit_misc::ProjectPropertyAuditEntry;
+pub use audit_misc::canonicalize_repo_remote_url;
+pub use audit_misc::canonicalize_worker_branch_prefix;
+pub use audit_misc::*;
+pub use automations::AutomationFireRecord;
+pub use board_patch::WorkRuntimePatch;
+pub use boothby::{BoothbyActionContext, BoothbyActionGuard};
+pub use chain_helpers::*;
+pub use ci_coordinator_judgement::{CiCoordinatorExtraAttempt, CiJudgementLookup, ResolvedAmbiguousClassification};
+pub use ci_failure_classifications::{CiFailureClassificationInsertInput, CiFailureClassificationPatch};
+pub use ci_merge_rebase::CiMergeRebase;
+pub use ci_repair_outcomes::{
+    CiRepairBandaid, CiRepairCiResult, CiRepairExclusion, CiRepairOutcome, CiRepairOutcomeTotals, CiRepairPush,
+};
+pub use conflict_deferral::{
+    CONFLICT_DEFERRAL_ARM_DEFERRED, CONFLICT_STATUS_DEFERRAL_ENDED, CONFLICT_STATUS_DEFERRED, ConflictDeferralEnd,
+    ConflictDeferralRecord, ConflictDeferralState,
+};
+pub use conflict_stop::{
+    CONFLICT_WORKSPACE_FAILURE, DeadConflictRevisionVerdict, MAX_RUNG1_LEASE_FAILURES,
+    REPEATED_DECLARED_BLOCKER_REASON, conflict_workspace_failed,
+};
+pub use coordinator_guidance_cache::{
+    COORDINATOR_GUIDANCE_CACHE_NAMESPACE, CachedGuidance, REPO_BOSS_GUIDANCE_CACHE_NAMESPACE,
+};
+pub use coordinator_handoff_store::HANDOFF_METADATA_KEY;
+pub use coordinator_tmux::CoordinatorTmuxRecord;
+pub use coordinator_usage::{
+    COORDINATOR_EXECUTION_ID_PREFIX, COORDINATOR_UNREADABLE_SPAWN_PREFIX, CoordinatorSessionSnapshot,
+    CoordinatorUsageSlice, coordinator_slice_id,
+};
+pub use cost_report_db::RunQueryFilter;
+pub use critical_priority::{
+    PRIORITY_CRITICAL, authorize_priority_write, critical_refusal, inherited_priority, is_critical,
+    refuse_worker_critical_raise,
+};
+pub use decision_terminal::DecisionAuditContext;
+pub use dep_helpers::*;
+pub use dispatch::{BoardExecutionPreparation, BoardExecutionRollback, ReviewBatchDispatchFailure};
+pub use dispatch_claim::PrerequisiteDispatchHold;
+pub use dispatch_class::DispatchClass;
+pub use dispatch_helpers::*;
+pub use driver_allocation::*;
+pub use driver_credentials::*;
+pub use driver_exhaustion::*;
+pub use driver_quota_history::{DRIVER_QUOTA_RETENTION_DAYS, DRIVER_QUOTA_SAMPLE_INTERVAL};
+pub use effort_escalation_release::EffortEscalationRelease;
+pub use engine_rebase_hold::{EngineRebaseBlocker, EngineRebaseHold};
+pub use event_publish::set_engine_audit_sink;
+pub use exec_status_helpers::*;
+pub use exec_tail::ClearedExecutionWorkspace;
+pub use exec_tail::content_checksum;
+pub use execution_bookmarks::RecoverySource;
+pub use execution_experiments::LaunchPromptView;
+pub use execution_guardrails::{
+    DeclareDurableWaitInput, DurableWaitRow, DurableWaitState, EXECUTION_GUARDRAILS_SINCE_METADATA_KEY,
+    ExecutionGuardrailEvent, ExecutionGuardrailEventKind, ExecutionGuardrailSummary, GuardrailWaitReconcileOutcome,
+    RecordedDurableWait, StaleReapCleanupFailureInput, StaleReapCleanupStage, StaleReapGuardrailInput, StaleReapPath,
+    WaitExpiryTransition, WaitSettleOutcome, stale_reap_cleanup_failed_event_key, stale_reap_event_key,
+    wait_expired_event_key,
+};
+pub use execution_launch_config::{ExecutionLaunchRecord, StoredExperimentArms};
+pub use execution_retention::{
+    DEFAULT_RETENTION_KEEP_PER_WORK_ITEM, DEFAULT_RETENTION_MAX_AGE_SECS, ExecutionPruneOutcome,
+    ExecutionRetentionPolicy,
+};
+pub use executions_runs::{CancelExecutionOpts, ProviderLimitRequeue};
+pub use feedback_target::FeedbackTarget;
+pub use finding_confirmation::{ANSWER_CONFIRMED, ANSWER_OVERTURNED, CONFIRM_REJECTIONS, OVERTURN_REJECTIONS};
+pub use finding_dispositions::FindingDispositionRecord;
+pub use gatekeeper::{
+    GATEKEEPER_EVALUATION_DEADLINE_SECS, GATEKEEPER_QUEUED_DEADLINE_SECS, GatekeeperIngressOutcome,
+    GatekeeperPromotionSummary, GatekeeperSessionEndOutcome, GatekeeperStartupReconciliation,
+    MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS, MAX_GATEKEEPER_EVALUATION_ATTEMPTS, MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR,
+    MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION,
+};
+pub use gatekeeper_mutations::GatekeeperMutationResult;
+pub use gatekeeper_resolution::{BG_COORDINATOR_NOTES_KEY, MAX_GATEKEEPER_NOTES_BYTES};
+pub use github_api_usage_db::{GithubApiCallRow, GithubApiUsageBucket};
+pub use github_merge_intents::{GithubMergeIntent, GithubMergeIntentInsertInput, GithubMergeIntentRecordOutcome};
+pub use guard_reasons::*;
+pub use host_storage::{HOST_HEALTH_FAILURE_THRESHOLD, Host, HostCapability, HostHealthOutcome};
+pub use host_timing::{
+    BeginEngineHostSessionOutcome, EngineAvailabilityInterval, EngineAvailabilityKind, EngineHostSession,
+    EngineHostSessionExitKind, HOST_TIMING_SINCE_METADATA_KEY, HOST_TIMING_WINDOW_QUERY_MAX, HostClockSampleTrigger,
+    HostTimingWindowQuery, OpenEngineHostSession, PersistHostTimingStep, PersistedHostTimingStep,
+    RecordOrderlyEngineShutdown, RecoveredEngineGap, StoredHostClockSample, StoredHostTimingBracket,
+    StoredHostTimingBracketOutcome,
+};
+pub use insert_helpers::*;
+pub use launch_evidence::{
+    LAUNCH_PROMPT_RETENTION_SECS, LaunchEvidenceInput, LaunchEvidenceSummary, LaunchPrompt, StoredLaunchEvidence,
+    TreatmentApplication, TreatmentApplications,
+};
+pub use legacy_store_cleanup::{LegacyStoreCleanup, LegacyStoreCleanupStatus};
+pub use mappers::CiInFlightObservation;
+pub use mappers::CiRemediationInsertInput;
+pub use mappers::ConflictResolutionInsertInput;
+pub use mappers::ProducerConflictInsertInput;
+pub use mappers::SpeculativeConflictInsertInput;
+pub use mappers::*;
+pub use merge_conflict_merging::human_reason as human_conflict_stop_reason;
+pub use merge_evidence::{MergeEvidence, MergeObservation};
+pub use merge_intent::{
+    MERGE_INTENT_CLAIMED_REASON, MergeIntentCiFixDecline, MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation,
+    MergeIntentReviewClearance, MergeQueueDeparture,
+};
+pub use output_types::AutomationDedupSuppression;
+pub use output_types::AutomationSiblingTask;
+pub use output_types::HostBoundExecution;
+pub use output_types::LatePrCandidate;
+pub use output_types::LiveRunCostSnapshot;
+pub use output_types::PendingMergeCheck;
+pub use output_types::RemoteRunHandle;
+pub use output_types::SetRunTranscriptPathOutcome;
+pub use output_types::StoredExternalRef;
+pub use output_types::StrandedCiRemediationAttempt;
+pub use output_types::TmuxIdentity;
+pub use output_types::TmuxPaneObservationKind;
+pub use output_types::TmuxPaneObservationRecord;
+pub use output_types::TmuxPaneObservationWrite;
+pub use output_types::TmuxRunHandle;
+pub use output_types::WorkerPrCompletion;
+pub use output_types::WorkerPrCompletionTarget;
+pub use output_types::{ProgressionCompletion, WorkerFailureCompletion};
+pub use planner_runs::ClaimPlannerRunInput;
+pub use planner_runs::PLANNER_RUN_ENGINE_RESTART_SUMMARY;
+pub use planner_runs::PlannerRunPatch;
+pub use planner_runs::RunningPlannerRun;
+pub use pr_binding::{BLOCKED_REASON_PR_BINDING_UNRESOLVED, PrBindingRepairCandidate, PrBindingSuspicion};
+pub use pr_flow::DeferredReviewAdmissionCandidate;
+pub use pr_flow::OperatorAnswerOutcome;
+pub use pr_flow::QueuedMergeQueueMember;
+pub use pr_flow::WorkerFailureBasis;
+pub use pr_state::GhPrStateChecker;
+pub use pr_state::PR_QUERY_TIMEOUT;
+pub use pr_state::PrBaseVerdict;
+pub use pr_state::PrInspect;
+pub use pr_state::PrMergeClass;
+pub use pr_state::PrOpenState;
+pub use pr_state::PrStateChecker;
+pub use pr_state::RevisionGateError;
+pub use pr_state::StaticPrStateChecker;
+pub use pr_state::bounded_base_verdict;
+pub use pr_state::classify_pr_merge_state;
+pub use pr_state::stored_pr_number;
+pub use pr_terminal_watch::{
+    ORPHANED_REVISION_PR_CLOSED_UNMERGED_BASIS, ORPHANED_REVISION_PR_MERGED_BASIS, OrphanedRevisionChain, PrClose,
+};
+pub use pre_start_failure::PositioningHold;
+pub use preserved_cleanup::{CLOSED_CHAIN_RETENTION_SECS, PreservedCleanup, PreservedCleanupReason};
+pub use products_design::{
+    attach_task_doc_link_state, attach_task_doc_link_states, attach_task_doc_link_states_for_groups,
+    parse_pr_doc_artifact_id, project_for_work_item_updated,
+};
+pub use progression_brief_reads::{ExecutionDiagnosis, ProductPrCiSnapshot, ProgressionCreateBudget, StatusAuditRow};
+pub use progression_candidates::{ProgressionCandidate, ProgressionClauses, ProgressionLaunchBackoff, ProgressionMint};
+pub use progression_ladder::{
+    ARCHIVE_IT, KEEP_TRYING, LADDER_ATTEMPT_CAP, LadderQuestion, LadderReason, LadderRun, LadderState,
+    NO_ACTION_STREAK_CAP, PARK_IT, QUESTION_TEXT, compute_stuck_fingerprint,
+};
+pub use progression_network::{
+    CREATED_VIA_NETWORK_RETRY, NetworkCandidate, NetworkFailureEvidence, NetworkItemRecord, NetworkObservation,
+    NetworkRetryOutcome, NetworkSignal, NetworkSignalKind, NetworkVerdict, StoredNetworkProbe,
+};
+pub use progression_verbs::ProgressionVerbRefusal;
+pub use proposal_apply::*;
+pub use proposals::AppliedEffortEscalation;
+pub use proposals::ProposalApplyFlags;
+pub use proposals::SubmitWorkerProposalInput;
+pub use proposals::SubmitWorkerProposalOutcome;
+pub use query_ensure::*;
+pub use queued_display::QueuedDisplaySnapshot;
+pub use queued_wait::DispatchWaitSnapshot;
+pub use review_batch_quota::ReviewBatchQuotaReconcileOutcome;
+pub use review_batch_solo::SOLO_PRE_MERGE_BATCH_RESERVATION_UNITS;
+pub use review_batches::{
+    MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS, PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
+    PR_REVIEW_BATCH_STALE_ATTENTION_KIND, PR_REVIEW_REPORTED_MEMBER_LIVE_ATTENTION_KIND,
+    PRE_MERGE_BATCH_RESERVATION_UNITS, REVIEW_BATCH_REPORTED_MEMBER_GRACE_SECS, REVIEW_BATCH_STALE_SECS,
+    RetryDeadReviewBatchMember, ReviewBatchCreateInput, ReviewBatchDispatch, ReviewBatchMemberCreateInput,
+    ReviewBatchQuorumOutcome, ReviewHoldSettlement,
+};
+pub use review_drivers::eligible_review_drivers;
+pub use review_findings_followup::ReviewFindingsFollowupInsert;
+pub use review_findings_followup::*;
+pub use review_guide_jobs::{
+    GuideRunner, PrReviewGuideAttempt, PrReviewGuideVersion, PublishReviewGuideOutcome, RetryReviewGuideOutcome,
+    ReviewGuideReenqueueReport, to_wire_review_guide_summary,
+};
+pub use review_guide_recovery::OrphanedGuideSubmission;
+pub use review_guide_sources::{PrReviewGuideSourceCapture, PrSourceCapturePersistOutcome, PrSourceCaptureTrigger};
+pub use review_outcomes::ReviewRemediationIncomplete;
+pub use review_scope_gate::{
+    CHOICE_FOLLOW_UP, CHOICE_IN_SCOPE, CHOICE_OUT_OF_SCOPE, CREATED_VIA_ACCEPTED_PREFIX, CREATED_VIA_FOLLOWUP_PREFIX,
+    CREATED_VIA_PREFIX, ReviewScopeAnswerCounts, ReviewScopeProductStats, ReviewScopeStatsBucket,
+    ReviewScopeStatsFilter, ReviewScopeStatsReport, ReviewScopeTriggerCounts,
+};
+pub use review_section::*;
+pub use review_verdict_apply::ReviewVerdictApplyStats;
+pub use review_verdict_apply::*;
+pub use review_verdicts::{
+    REVIEW_GATE_OUTCOME_COMPLETED_CLEAN, REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
+    REVIEW_GATE_OUTCOME_DROPPED_DUPLICATE_HEAD, REVIEW_GATE_OUTCOME_GAVE_UP,
+    REVIEW_GATE_OUTCOME_REVISION_CREATION_FAILED, REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+    REVIEW_GATE_OUTCOME_SKIPPED_NOOP, REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN, REVIEW_GATE_OUTCOME_STALE_HEAD,
+    ReviewVerdict, ReviewVerdictInput, is_informative_gate_outcome,
+};
+pub use revision_helpers::normalize_priority;
+pub use revision_helpers::*;
+pub use run_rows::REDISPATCH_PID_TRUST_SECS;
+pub use schema_init::table_exists;
+pub use signal_retirement::{ClearResolvedSignal, SignalRetirement};
+pub use spoke_custody::{CustodyState, SpokeCustody};
+pub use spoke_hub::{
+    AmbiguousSpokeAssignment, HOST_COMMAND_LEASE_PREFIX, HOST_COMMAND_SPAWN_PREFIX, HOST_COMMAND_STOP_PREFIX,
+    HostOutboxFault, HostTransport, LegacyDestinationHeld, MAX_UNSETTLED_HOST_COMMAND_BYTES,
+    MAX_UNSETTLED_HOST_COMMANDS, MIN_RETAINED_SETTLED_HOST_COMMANDS, RunAdmission, SETTLED_HOST_COMMAND_RETENTION_MS,
+    SpokeAssignment, SpokeHeldByOtherHost, SpokeHostInUse, SpokeRelease, SpokeRunKey, StoredHostCommand,
+    StoredLeaseCommand, host_command_lease_id, host_command_spawn_id, host_command_stop_id,
+};
+pub use spoke_ingress::{
+    MAX_HOST_INGRESS_BYTES, MAX_HOST_INGRESS_RECORDS, SpokeIngressCommit, SpokeIngressResult, SpokeJournalAdmission,
+};
+pub use spoke_projection::{
+    NewSpokeEffect, SpokeAdvance, SpokeAppliedWrite, SpokeEffect, SpokeEffectOutcome, SpokeEffectState,
+    SpokeIngressRow, SpokePaneObservation, SpokeProjectionFault, SpokeProjectionPosition, SpokeProjectionStatus,
+    SpokeTurnState,
+};
+pub use sweep_reads::{TaskWaitLabel, TerminalExecutionRef};
+pub use task_status_audit::RECONCILIATION_PROPERTY;
+pub use task_targets::*;
+pub use trunk_merge_intents::{ActiveTrunkMergeIntent, TrunkMergeIntent, TrunkMergeIntentInsertInput};
+pub use trunk_merge_intents::{
+    TRUNK_INTENT_AWAITING_RESUBMIT, TRUNK_INTENT_SUBMIT_FAILED, TRUNK_INTENT_SUPERSEDED_BY_CONFLICT,
+    TRUNK_INTENT_WITHDRAW,
+};
+pub use unverified_local_workers::INTERRUPTED_SPAWN_REASON;
+
+// ---- crate-internal re-exports ----
+
+use attentions::create_attention_in_tx;
+use board_notifications::stage_task_board_change;
+use cached_task_runtimes::*;
+use create_entities::create_project_in_tx;
+pub(crate) use decision_terminal::{DoomedExecution, stage_decision_terminal, stage_doomed_audit_only};
+use ideas::list_ideas_in_tx;
+use list_filter::ListFilterQuery;
+pub(crate) use query_ensure::{parse_epoch_opt, read_metadata_epoch};
+
+// ---- test support and unit tests ----
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
+#[cfg(test)]
+use boss_prose_vocabulary as prose_vocabulary;
+#[cfg(any(test, feature = "test-support"))]
+pub use pr_flow::insert_question;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use pr_state::FakePrStateChecker;
+#[cfg(test)]
+pub use products_design::resolve_task_doc_pointer;
+#[cfg(test)]
+use schema_init::table_has_column;
+#[cfg(test)]
+mod answer_proposed_edit_tests;
+#[cfg(test)]
+mod dispatch_review_recovery_tests;
+#[cfg(test)]
+mod driver_credentials_tests;
+#[cfg(test)]
+mod driver_exhaustion_tests;
+#[cfg(test)]
+mod execution_guardrails_tests;
+#[cfg(test)]
+mod read_only_tests;
+#[cfg(test)]
+mod reconcile_history_tests;
+#[cfg(test)]
+mod sorted_lib_blocks_test;
+#[cfg(test)]
+mod tests;
