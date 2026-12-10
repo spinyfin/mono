@@ -217,7 +217,12 @@ pub(super) fn compose_execution_prompt_with_evidence(
     params: ExecutionPromptParams<'_>,
     applications: &mut crate::work::TreatmentApplications,
 ) -> String {
-    with_bazel_caching_rule(compose_execution_prompt_body(params, applications))
+    let mut prompt = with_bazel_caching_rule(compose_execution_prompt_body(params, applications));
+    let directive = crate::worker_setup::effort_escalation_directive(boss_engine_worker_bin::WORKER_BOSS_INVOCATION);
+    if !prompt.contains(&directive) {
+        prompt.push_str(&directive);
+    }
+    prompt
 }
 
 fn compose_execution_prompt_body(

@@ -89,7 +89,7 @@ fn execution_prompts_include_bazel_caching_rule_once() {
     }
 }
 
-fn base_execution() -> WorkExecution {
+pub(super) fn base_execution() -> WorkExecution {
     WorkExecution::builder()
         .id("exec_abc123_01")
         .work_item_id("task-1")
@@ -101,7 +101,7 @@ fn base_execution() -> WorkExecution {
         .build()
 }
 
-fn chore_without_pr() -> WorkItem {
+pub(super) fn chore_without_pr() -> WorkItem {
     WorkItem::Chore(
         Task::builder()
             .id("task-1")
@@ -117,7 +117,7 @@ fn chore_without_pr() -> WorkItem {
     )
 }
 
-fn chore_with_pr(pr_url: &str) -> WorkItem {
+pub(super) fn chore_with_pr(pr_url: &str) -> WorkItem {
     match chore_without_pr() {
         WorkItem::Chore(mut task) => {
             task.pr_url = Some(pr_url.into());
@@ -790,7 +790,7 @@ pub(super) fn revision_execution(pr_url: &str) -> WorkExecution {
 
 /// Lay down a `MODULE.bazel` marker so `is_bazel_workspace` treats
 /// the tempdir as a Bazel workspace (issue #804).
-fn bazel_workspace() -> tempfile::TempDir {
+pub(super) fn bazel_workspace() -> tempfile::TempDir {
     let dir = tempfile::TempDir::new().unwrap();
     std::fs::write(dir.path().join("MODULE.bazel"), "module(name = \"x\")\n").unwrap();
     dir

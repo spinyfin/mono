@@ -154,8 +154,12 @@ pub(crate) fn effort_escalation_directive(boss: &str) -> String {
          \n\
          Call `{boss} propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\"` \
          when the assigned work needs a higher effort tier than it was classified at. \
-         Submission is synchronous and validated immediately. Read the returned decision to learn whether effort changed or the run was released. \
-         Attention-only decisions require acknowledgement and pause auto-nudges until acknowledged. Never print a text marker for effort escalation.\n"
+         Submission is synchronous and validated immediately: the response states whether effort was applied or attention was filed. \
+         Read the returned decision to learn whether effort changed or the run was released. \
+         Attention-only outcome: Submission does not change effort or release the run. \
+         Attention-only decisions require acknowledgement and pause auto-nudges until acknowledged. \
+         Unless the response explicitly says effort was changed, treat the submission as attention-only and continue the work. \
+         Follow that response for what to do next. Never print a text marker for effort escalation.\n"
     )
 }
 
