@@ -261,7 +261,7 @@ fn unparkable_question_is_withdrawn_and_preserved_in_attention_immediately() {
 }
 
 #[test]
-fn bare_declared_blocked_routes_through_gatekeeper_and_falls_back_to_worker_failed_on_timeout() {
+fn bare_declared_blocked_routes_through_gatekeeper_and_materializes_card_on_passthrough() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id, "Bare declared blocked");
@@ -280,7 +280,18 @@ fn bare_declared_blocked_routes_through_gatekeeper_and_falls_back_to_worker_fail
     let promoted = db.promote_all_active_gatekeeper_events_unavailable().unwrap();
     assert_eq!(promoted.len(), 1);
     let after = load_task(&db, &chore.id);
-    assert_eq!(after.blocked_reason.as_deref(), Some("worker_failed"));
+    assert_eq!(after.status, TaskStatus::Blocked);
+    assert_eq!(after.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    let card = after
+        .operator_question
+        .expect("declared_blocked passthrough must yield a visible card");
+    assert!(card.explanation.contains("missing fixture"), "{}", card.explanation);
+    assert_eq!(
+        card.provenance.as_deref().map(|p| p.origin),
+        Some(OperatorQuestionProvenanceOrigin::PassthroughUnavailable)
+    );
+    let ev_after = db.get_gatekeeper_event(&event.id).unwrap().unwrap();
+    assert_eq!(ev_after.result_question_id.as_deref(), Some(card.id.as_str()));
 }
 
 #[test]
@@ -1492,10 +1503,16 @@ fn engine_reason_change_preserves_pending_question_until_attention_fallback() {
     );
     let promoted = db.promote_all_active_gatekeeper_events_unavailable().unwrap();
     assert_eq!(promoted.len(), 1);
-    assert!(promoted[0].question_attention.is_some());
+    assert!(
+        promoted[0].question_attention.is_none(),
+        "passthrough must materialize a card instead of an attention-only fallback"
+    );
+    let after = load_task(&db, &chore.id);
+    assert_eq!(after.status, TaskStatus::Blocked);
+    assert_eq!(after.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
     assert_eq!(
-        load_task(&db, &chore.id).blocked_reason.as_deref(),
-        Some("worker_failed")
+        after.operator_question.as_ref().map(|card| card.text.as_str()),
+        Some(q.text.as_str())
     );
 }
 
@@ -1746,6 +1763,7 @@ fn terminal_item_skips_question_fallback_attention() {
         db.list_gatekeeper_events_for_item(&chore.id).unwrap()[0].disposition,
         Some(GatekeeperDisposition::QuestionWithdrawn)
     );
+    assert!(load_task(&db, &chore.id).operator_question.is_none());
 }
 
 #[test]
@@ -2856,3 +2874,6 @@ fn enqueue_pending_followup_batches_picks_up_existing_open_groups_and_does_not_r
 
 #[path = "gatekeeper_withdrawal_tests.rs"]
 mod withdrawal;
+
+#[path = "gatekeeper_passthrough_tests.rs"]
+mod passthrough_regressions;

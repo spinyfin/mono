@@ -113,6 +113,10 @@ struct OperatorQuestionContent: View {
 
     private var isSummary: Bool { style == .summary }
 
+    @State private var guidanceText = ""
+    @State private var linkingPrerequisiteChoice: String? = nil
+    @State private var prerequisiteText = ""
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let subject = question.subject {
@@ -275,21 +279,65 @@ struct OperatorQuestionContent: View {
             .controlSize(.small)
             .disabled(question.answerInFlight)
         } else {
-            // One button per option, in the worker's order. The label is the
-            // string the engine records, so the click is the answer.
+            // One button per option, in the worker's order. Cards offering
+            // guided passthrough resolution also accept optional guidance text
+            // and an inline prerequisite selector for `link_prerequisite`.
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     detailsButton
                     dismissButton
                 }
+                if question.supportsGuidedResolution {
+                    TextField("Guidance for next run (optional)", text: $guidanceText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                        .accessibilityIdentifier("operator-question-guidance")
+                }
                 ForEach(Array(question.choices.enumerated()), id: \.offset) { index, choice in
-                    Button {
-                        onAnswer?(.multipleChoice(choice))
-                    } label: {
-                        FindingRecommendationLabel(choice: choice, recommendedChoice: recommendedChoice)
+                    let disposition = question.choiceDispositions[choice]
+                    if disposition == "link_prerequisite" {
+                        Button {
+                            linkingPrerequisiteChoice = (linkingPrerequisiteChoice == choice) ? nil : choice
+                        } label: {
+                            FindingRecommendationLabel(choice: choice, recommendedChoice: recommendedChoice)
+                        }
+                        .help(choice)
+                        .accessibilityIdentifier("operator-question-choice-\(index)")
+                        if linkingPrerequisiteChoice == choice {
+                            HStack(spacing: 6) {
+                                TextField("Task ID or PR # (e.g. #4357)", text: $prerequisiteText)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.caption)
+                                    .accessibilityIdentifier("operator-question-prerequisite")
+                                Button("Link") {
+                                    let trimmedGuidance = guidanceText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    let trimmedPrereq = prerequisiteText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    onAnswer?(.guidedChoice(
+                                        choice,
+                                        guidance: trimmedGuidance.isEmpty ? nil : trimmedGuidance,
+                                        prerequisite: trimmedPrereq
+                                    ))
+                                }
+                                .disabled(prerequisiteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                .accessibilityIdentifier("operator-question-link-submit")
+                            }
+                        }
+                    } else {
+                        Button {
+                            let trimmedGuidance = guidanceText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if question.supportsGuidedResolution,
+                               (disposition == "resume" || disposition == "park"),
+                               !trimmedGuidance.isEmpty {
+                                onAnswer?(.guidedChoice(choice, guidance: trimmedGuidance))
+                            } else {
+                                onAnswer?(.multipleChoice(choice))
+                            }
+                        } label: {
+                            FindingRecommendationLabel(choice: choice, recommendedChoice: recommendedChoice)
+                        }
+                        .help(choice)
+                        .accessibilityIdentifier("operator-question-choice-\(index)")
                     }
-                    .help(choice)
-                    .accessibilityIdentifier("operator-question-choice-\(index)")
                 }
             }
             .controlSize(.small)

@@ -800,10 +800,14 @@ async fn question_completion_preserves_flag_off_cap_and_timeout_paths() {
                 promoted[0].disposition,
                 boss_protocol::GatekeeperDisposition::PassthroughTimeout
             );
+            assert!(
+                promoted[0].question_attention.is_none(),
+                "passthrough must produce a card instead of an attention-only fallback"
+            );
         }
         if unparkable {
             assert_eq!(task_row(&db, &chore_id).status, boss_protocol::TaskStatus::InReview);
-            let grouping_key = if enabled {
+            if enabled {
                 let event = db.list_gatekeeper_events_for_item(&chore_id).unwrap().pop().unwrap();
                 assert_eq!(event.state, boss_protocol::GatekeeperEventState::Resolved);
                 assert_eq!(
@@ -816,18 +820,12 @@ async fn question_completion_preserves_flag_off_cap_and_timeout_paths() {
                 );
                 assert!(db.get_active_gatekeeper_event_for_item(&chore_id).unwrap().is_none());
                 assert_eq!(applied.preserved_attentions.len(), 1);
-                format!("worker_question|{execution_id}|{}", event.operator_question_id.unwrap())
-            } else {
-                format!("worker_question|{execution_id}")
-            };
+                assert!(event.operator_question_id.is_some());
+            }
             let count: i64 = db
                 .connect()
                 .unwrap()
-                .query_row(
-                    "SELECT COUNT(*) FROM attention_groups WHERE grouping_key = ?1",
-                    [grouping_key],
-                    |row| row.get(0),
-                )
+                .query_row("SELECT COUNT(*) FROM attention_groups", [], |row| row.get(0))
                 .unwrap();
             assert_eq!(count, 1);
             assert_eq!(
@@ -842,6 +840,7 @@ async fn question_completion_preserves_flag_off_cap_and_timeout_paths() {
             );
         } else {
             let task = task_row(&db, &chore_id);
+            assert_eq!(task.status, boss_protocol::TaskStatus::Blocked);
             assert_eq!(task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
             assert_eq!(task.operator_question.unwrap().text, question.text);
             assert!(

@@ -22,6 +22,15 @@ pub(crate) struct TaskAnswerArgs {
     /// questions whose two answers are named actions.
     #[arg(long, value_name = "OPTION")]
     pub choice: Option<String>,
+    /// Optional guidance to record in the work item's brief alongside a
+    /// multiple-choice answer (for example when unblocking a passed-through
+    /// blocked card).
+    #[arg(long, value_name = "TEXT")]
+    pub guidance: Option<String>,
+    /// Prerequisite task id or PR reference (`#123`, `owner/repo#123`, or URL)
+    /// when choosing a link-prerequisite option on a multiple-choice card.
+    #[arg(long, value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
+    pub prerequisite: Option<String>,
 }
 
 #[derive(Debug, Args)]

@@ -268,7 +268,7 @@ pub(crate) fn present_choice_label(label: &str) -> &str {
 }
 
 fn present_choice_labels(answer_type: &mut OperatorAnswerType, text: &mut String, explanation: &mut String) {
-    let OperatorAnswerType::MultipleChoice { choices, options } = answer_type else {
+    let OperatorAnswerType::MultipleChoice { choices, options, .. } = answer_type else {
         return;
     };
     // Mixed labels are prefixes of the shorter scope labels. Replace the

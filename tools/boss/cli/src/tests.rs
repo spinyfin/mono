@@ -2864,7 +2864,29 @@ fn answer_args(yes: bool, choice: Option<&str>) -> crate::commands::TaskAnswerAr
         yes,
         no: !yes && choice.is_none(),
         choice: choice.map(str::to_owned),
+        guidance: None,
+        prerequisite: None,
     }
+}
+
+#[test]
+fn task_answer_request_carries_guidance_and_prerequisite_as_guided_choice() {
+    let mut args = answer_args(false, Some("Link a prerequisite"));
+    args.guidance = Some("Land #4357 first".into());
+    args.prerequisite = Some("#4357".into());
+    let boss_protocol::FrontendRequest::AnswerOperatorQuestion { answer, .. } =
+        crate::work_cmds::answer_request(args, false)
+    else {
+        panic!("expected an answer request");
+    };
+    assert_eq!(
+        answer,
+        boss_protocol::OperatorAnswer::GuidedChoice {
+            value: "Link a prerequisite".into(),
+            guidance: Some("Land #4357 first".into()),
+            prerequisite: Some("#4357".into()),
+        }
+    );
 }
 
 #[test]

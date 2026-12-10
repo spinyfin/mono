@@ -1173,6 +1173,7 @@ mod followup_triage_tests {
                 boss_protocol::OperatorChoiceOption::resume("First"),
                 boss_protocol::OperatorChoiceOption::new("Second", boss_protocol::ChoiceDisposition::Archive),
             ],
+            subject: None,
         };
         question.explanation = "Context:\nChoose an approach.\nFirst:\nUse the first approach.\nSecond:\nArchive the proposal.\nRecommendation:\nUse the first approach.".to_owned();
         let err = db

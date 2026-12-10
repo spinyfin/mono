@@ -1246,7 +1246,7 @@ impl OperatorQuestion {
         let decision_explanation = explanation_before_details(&self.explanation);
         Self::reject_owner_facing_leak(decision_explanation)?;
         match &self.answer_type {
-            OperatorAnswerType::MultipleChoice { choices, options } => {
+            OperatorAnswerType::MultipleChoice { choices, options, .. } => {
                 for choice in choices {
                     Self::reject_owner_facing_leak(choice)?;
                 }
@@ -1628,7 +1628,9 @@ pub enum OperatorAnswerType {
         pr_url: Option<String>,
     },
     /// One of `choices` is selected; the answer is
-    /// [`OperatorAnswer::MultipleChoice`] carrying the chosen string verbatim.
+    /// [`OperatorAnswer::MultipleChoice`] (or [`OperatorAnswer::GuidedChoice`]
+    /// when carrying optional guidance or a prerequisite selector) carrying the
+    /// chosen string verbatim.
     /// The card renders one button per choice, and the engine executes the
     /// chosen option's structured [`ChoiceDisposition`] rather than matching
     /// button wording. `choices` mirrors `options` labels on the wire and lets
@@ -1637,6 +1639,10 @@ pub enum OperatorAnswerType {
         choices: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         options: Vec<OperatorChoiceOption>,
+        /// The PR and work item this card concerns, when the engine recorded
+        /// them (for example on passed-through gatekeeper cards).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subject: Option<OperatorQuestionSubject>,
     },
     /// One decision card listing multiple items that each independently select
     /// one of `choices`. The answer is [`OperatorAnswer::PerItemChoice`]
@@ -1755,6 +1761,11 @@ pub enum ChoiceDisposition {
     /// port-sized revision on the same PR. Only the engine's
     /// architectural-mismatch card carries it; workers cannot request it.
     RewriteOntoBase,
+    /// Engine-reserved: link an existing work item or PR (supplied via
+    /// [`OperatorAnswer::GuidedChoice::prerequisite`]) as a blocking
+    /// prerequisite and park the asking item behind it. Only engine-built
+    /// cards carry it; workers cannot request it.
+    LinkPrerequisite,
 }
 
 impl ChoiceDisposition {
@@ -1780,6 +1791,7 @@ impl ChoiceDisposition {
             Self::RetryCi => "retry_ci",
             Self::ForceMerge => "force_merge",
             Self::RewriteOntoBase => "rewrite_onto_base",
+            Self::LinkPrerequisite => "link_prerequisite",
         }
     }
 
@@ -1901,6 +1913,10 @@ impl OperatorChoiceOption {
     pub fn retry_ci(label: impl Into<String>) -> Self {
         Self::new(label, ChoiceDisposition::RetryCi)
     }
+
+    pub fn link_prerequisite(label: impl Into<String>) -> Self {
+        Self::new(label, ChoiceDisposition::LinkPrerequisite)
+    }
 }
 
 impl OperatorAnswerType {
@@ -1917,8 +1933,20 @@ impl OperatorAnswerType {
 
     /// Construct a validated-shape multiple-choice answer type from structured options.
     pub fn multiple_choice(options: Vec<OperatorChoiceOption>) -> Self {
+        Self::multiple_choice_with_subject(options, None)
+    }
+
+    /// Multiple-choice answer type with an optional work item / PR subject header.
+    pub fn multiple_choice_with_subject(
+        options: Vec<OperatorChoiceOption>,
+        subject: Option<OperatorQuestionSubject>,
+    ) -> Self {
         let choices = options.iter().map(|option| option.label.clone()).collect();
-        Self::MultipleChoice { choices, options }
+        Self::MultipleChoice {
+            choices,
+            options,
+            subject,
+        }
     }
 
     /// Look up the structured option matching `choice`, when present.
@@ -2005,7 +2033,7 @@ impl OperatorAnswerType {
     /// per-item choice question must list at least one unique item and valid choices.
     pub fn validate_for_creation(&self) -> Result<(), String> {
         match self {
-            Self::MultipleChoice { choices, options } => {
+            Self::MultipleChoice { choices, options, .. } => {
                 if options.is_empty() {
                     return Err("every multiple-choice option must declare an explicit executable disposition".into());
                 }
@@ -2114,13 +2142,17 @@ impl OperatorAnswerType {
                 Self::YesNo | Self::CreatePrerequisiteTask { .. } | Self::LinkPrerequisiteTask { .. },
                 OperatorAnswer::YesNo { .. },
             ) => Ok(()),
-            (Self::MultipleChoice { choices, .. }, OperatorAnswer::MultipleChoice { value }) => {
-                if choices.contains(value) {
-                    Ok(())
-                } else {
-                    Err(format!("`{value}` is not one of the offered choices"))
-                }
+            (Self::MultipleChoice { .. }, OperatorAnswer::MultipleChoice { value }) => {
+                self.check_guided_choice(value, None, None)
             }
+            (
+                Self::MultipleChoice { .. },
+                OperatorAnswer::GuidedChoice {
+                    value,
+                    guidance,
+                    prerequisite,
+                },
+            ) => self.check_guided_choice(value, guidance.as_deref(), prerequisite.as_deref()),
             (Self::PerItemChoice { items, choices, .. }, OperatorAnswer::PerItemChoice { choices: selected }) => {
                 for item in items {
                     let Some(value) = selected.get(&item.id) else {
@@ -2147,9 +2179,10 @@ impl OperatorAnswerType {
             (Self::MultipleChoice { .. }, OperatorAnswer::YesNo { .. }) => {
                 Err("this question is answered by choosing one of its options, not Yes/No".into())
             }
-            (Self::CreatePrerequisiteTask { .. }, OperatorAnswer::MultipleChoice { .. })
-                if self.option_labels().is_some() =>
-            {
+            (
+                Self::CreatePrerequisiteTask { .. },
+                OperatorAnswer::MultipleChoice { .. } | OperatorAnswer::GuidedChoice { .. },
+            ) if self.option_labels().is_some() => {
                 let labels = self.option_labels().expect("guarded by is_some");
                 Err(format!(
                     "this question is answered by choosing `{}` or `{}`",
@@ -2158,7 +2191,7 @@ impl OperatorAnswerType {
             }
             (
                 Self::YesNo | Self::CreatePrerequisiteTask { .. } | Self::LinkPrerequisiteTask { .. },
-                OperatorAnswer::MultipleChoice { .. },
+                OperatorAnswer::MultipleChoice { .. } | OperatorAnswer::GuidedChoice { .. },
             ) => Err("this question is answered Yes or No, not by choosing an option".into()),
         }
     }
@@ -2324,6 +2357,16 @@ pub enum OperatorAnswer {
     MultipleChoice {
         value: String,
     },
+    /// A multiple-choice answer that also carries optional operator guidance
+    /// (recorded in the item's brief) and/or a prerequisite selector (task id
+    /// or PR reference) for [`ChoiceDisposition::LinkPrerequisite`].
+    GuidedChoice {
+        value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guidance: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prerequisite: Option<String>,
+    },
     /// One chosen option per item id, verbatim from the question's
     /// [`OperatorAnswerType::PerItemChoice`] `choices`.
     PerItemChoice {
@@ -2432,6 +2475,12 @@ impl std::fmt::Display for OperatorQuestionError {
                         write!(f, ", recorded answer: {}", if *value { "yes" } else { "no" })?;
                     }
                     Some(OperatorAnswer::MultipleChoice { value }) => write!(f, ", recorded answer: {value}")?,
+                    Some(OperatorAnswer::GuidedChoice {
+                        value, prerequisite, ..
+                    }) => match prerequisite.as_deref().filter(|s| !s.trim().is_empty()) {
+                        Some(prereq) => write!(f, ", recorded answer: {value} ({prereq})")?,
+                        None => write!(f, ", recorded answer: {value}")?,
+                    },
                     Some(OperatorAnswer::PerItemChoice { choices }) => {
                         let summary = choices
                             .iter()

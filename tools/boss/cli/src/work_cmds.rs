@@ -2449,9 +2449,18 @@ pub(crate) fn answer_for_questions(
 /// The wire request for `boss task answer`. `--no-autostart` records the answer
 /// but asks the engine not to request an explicit start for the task.
 pub(crate) fn answer_request(args: TaskAnswerArgs, no_autostart: bool) -> FrontendRequest {
+    let guidance = args.guidance.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let prerequisite = args.prerequisite.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     FrontendRequest::AnswerOperatorQuestion {
         id: args.id,
         answer: match args.choice {
+            Some(value) if guidance.is_some() || prerequisite.is_some() => {
+                boss_protocol::OperatorAnswer::GuidedChoice {
+                    value,
+                    guidance,
+                    prerequisite,
+                }
+            }
             Some(value) => boss_protocol::OperatorAnswer::MultipleChoice { value },
             None => boss_protocol::OperatorAnswer::YesNo { value: args.yes },
         },
@@ -2567,6 +2576,7 @@ mod scope_choice_tests {
         OperatorAnswerType::MultipleChoice {
             choices: vec!["mode=fast".into(), "mode=safe".into()],
             options: Vec::new(),
+            subject: None,
         }
     }
 
@@ -2576,6 +2586,8 @@ mod scope_choice_tests {
             yes: false,
             no: false,
             choice: Some(choice.into()),
+            guidance: None,
+            prerequisite: None,
         }
     }
 

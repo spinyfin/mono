@@ -26,6 +26,28 @@ final class DoingSectionTests: XCTestCase {
         XCTAssertEqual(ChatViewModel.doingSections(items: [item("code")], membership: ["code": .coding]).map(\.title), ["Coding"])
     }
 
+    func testAwaitingOperatorAnswerRoutesToNeedsAttentionEvenWhenExecutionIsLive() {
+        var liveBlocked = item("live-blocked")
+        liveBlocked.status = "blocked"
+        liveBlocked.blockedReason = "awaiting_operator_answer"
+        liveBlocked.operatorQuestion = OperatorQuestion(
+            id: "oq_live",
+            text: "Worker blocked: need input",
+            answerType: .multipleChoice,
+            explanation: "Context:\nNeed input",
+            askedAt: "1790000100",
+            executionID: "exec_live",
+            choices: ["Unblock with guidance", "Cancel"]
+        )
+        let sections = ChatViewModel.doingSections(
+            items: [liveBlocked, item("other")],
+            membership: ["live-blocked": .coding, "other": .coding]
+        )
+        XCTAssertEqual(sections.map(\.title), ["Needs Attention", "Coding"])
+        XCTAssertEqual(sections[0].items.map(\.id), ["live-blocked"])
+        XCTAssertEqual(sections[1].items.map(\.id), ["other"])
+    }
+
     func testLiveSnapshotMovesCachedCardsAndOnlyPublishesMembershipChanges() {
         let model = ChatViewModel(socketPath: "/tmp/doing-test-\(UUID().uuidString).sock")
         model.selectedWorkProductID = "product"

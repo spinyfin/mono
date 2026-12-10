@@ -45,6 +45,9 @@ struct OperatorQuestion: Hashable {
     /// The options of a `.multipleChoice` or `.perItemChoice` question, in
     /// the engine's order; empty for every other answer type.
     var choices: [String] = []
+    /// Structured choice dispositions keyed by option label (for example
+    /// `"resume"`, `"link_prerequisite"`, `"park"`, `"archive"`).
+    var choiceDispositions: [String: String] = [:]
     /// Items on a `.perItemChoice` question, each independently choosing one
     /// of `choices`; empty for every other answer type.
     var choiceItems: [OperatorChoiceItem] = []
@@ -107,6 +110,7 @@ struct OperatorQuestion: Hashable {
             optionLabels = AnswerOptionLabels.parse(answerTypeDict["option_labels"])
         }
         var choices: [String] = []
+        var choiceDispositions: [String: String] = [:]
         var choiceItems: [OperatorChoiceItem] = []
         var bulkLabels: [String] = []
         if answerType == .multipleChoice || answerType == .perItemChoice {
@@ -121,6 +125,15 @@ struct OperatorQuestion: Hashable {
                   !wireChoices.contains(where: { $0.isEmpty })
             else { return nil }
             choices = wireChoices
+            if let wireOptions = answerTypeDict["options"] as? [[String: Any]] {
+                for option in wireOptions {
+                    if let label = option["label"] as? String,
+                       let disposition = option["disposition"] as? String,
+                       !label.isEmpty, !disposition.isEmpty {
+                        choiceDispositions[label] = disposition
+                    }
+                }
+            }
         }
         if answerType == .perItemChoice {
             guard let wireItems = answerTypeDict["items"] as? [[String: Any]], !wireItems.isEmpty else {
@@ -169,6 +182,7 @@ struct OperatorQuestion: Hashable {
             runSummary: dict["run_summary"] as? String,
             prerequisiteTask: prerequisiteTask,
             choices: choices,
+            choiceDispositions: choiceDispositions,
             choiceItems: choiceItems,
             bulkLabels: bulkLabels,
             optionLabels: optionLabels,
@@ -294,6 +308,9 @@ enum OperatorAnswer: Equatable {
     case yesNo(Bool)
     /// The chosen option of a multiple-choice question, exactly as offered.
     case multipleChoice(String)
+    /// A multiple-choice answer carrying optional operator guidance and/or a
+    /// prerequisite selector (task id or PR reference).
+    case guidedChoice(String, guidance: String? = nil, prerequisite: String? = nil)
     /// One chosen option per item id on a per-item choice question.
     case perItemChoice([String: String])
 
@@ -303,6 +320,15 @@ enum OperatorAnswer: Equatable {
             return ["kind": "yes_no", "value": value]
         case .multipleChoice(let value):
             return ["kind": "multiple_choice", "value": value]
+        case .guidedChoice(let value, let guidance, let prerequisite):
+            var payload: [String: Any] = ["kind": "guided_choice", "value": value]
+            if let guidance = guidance?.trimmingCharacters(in: .whitespacesAndNewlines), !guidance.isEmpty {
+                payload["guidance"] = guidance
+            }
+            if let prerequisite = prerequisite?.trimmingCharacters(in: .whitespacesAndNewlines), !prerequisite.isEmpty {
+                payload["prerequisite"] = prerequisite
+            }
+            return payload
         case .perItemChoice(let choices):
             return ["kind": "per_item_choice", "choices": choices]
         }
@@ -331,10 +357,17 @@ struct OperatorQuestionPresentation: Equatable {
     /// The options of a multiple-choice or per-item choice question; empty for
     /// a Yes/No question, which keeps its Yes / No buttons.
     var choices: [String] = []
+    /// Structured dispositions keyed by choice label.
+    var choiceDispositions: [String: String] = [:]
     /// Items on a per-item choice question; empty for other question types.
     var choiceItems: [OperatorChoiceItem] = []
     /// Optional one-click bulk labels aligned with `choices` for multi-item cards.
     var bulkLabels: [String] = []
+    /// True when this card offers guided passthrough actions (optional guidance
+    /// text and/or inline prerequisite linking).
+    var supportsGuidedResolution: Bool {
+        choiceDispositions.values.contains("link_prerequisite")
+    }
     /// Names for the two buttons of a prerequisite question whose answers are
     /// distinct actions; `nil` keeps Yes / No.
     var optionLabels: AnswerOptionLabels? = nil
@@ -362,6 +395,7 @@ extension OperatorQuestionPresentation {
             runSummary: question.runSummary,
             prerequisiteTask: question.prerequisiteTask,
             choices: question.choices,
+            choiceDispositions: question.choiceDispositions,
             choiceItems: question.choiceItems,
             bulkLabels: question.bulkLabels,
             optionLabels: question.optionLabels,

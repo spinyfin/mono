@@ -408,7 +408,7 @@ fn offers_item_disposition(question: &OperatorQuestion) -> bool {
 
 /// Whether `answer_type` is a multiple-choice card with exactly one
 /// `ChoiceDisposition::Resume` option and every other option being an
-/// item-local terminal/park disposition (`Park` or `Archive`).
+/// item-local hold or terminal disposition (`Park`, `Archive`, or `LinkPrerequisite`).
 fn has_single_resume_with_terminal_alternatives(answer_type: &OperatorAnswerType) -> bool {
     let OperatorAnswerType::MultipleChoice { options, .. } = answer_type else {
         return false;
@@ -418,7 +418,9 @@ fn has_single_resume_with_terminal_alternatives(answer_type: &OperatorAnswerType
     for opt in options {
         match opt.disposition {
             ChoiceDisposition::Resume => resume_count += 1,
-            ChoiceDisposition::Archive | ChoiceDisposition::Park => non_resume_count += 1,
+            ChoiceDisposition::Archive | ChoiceDisposition::Park | ChoiceDisposition::LinkPrerequisite => {
+                non_resume_count += 1
+            }
             ChoiceDisposition::RemoveDependency
             | ChoiceDisposition::Restart
             | ChoiceDisposition::ArchiveRevision
@@ -438,7 +440,7 @@ fn has_single_resume_with_terminal_alternatives(answer_type: &OperatorAnswerType
 /// Applies only when:
 /// - the owner chose `ChoiceDisposition::Resume`,
 /// - the card has the unambiguous "resume now vs. park/archive" shape (exactly
-///   one `Resume` option and at least one `Park`/`Archive` alternative, so
+///   one `Resume` option and at least one `Park`/`Archive`/`LinkPrerequisite` alternative, so
 ///   multi-`Resume` cards with "keep waiting" alternatives stay on the
 ///   restore-to-progression path),
 /// - the card binds no `--on-answer` board actions, and

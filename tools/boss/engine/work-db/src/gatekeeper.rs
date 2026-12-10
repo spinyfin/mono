@@ -631,8 +631,8 @@ fn promote_pending_question_to_open_in_tx(
              updated_at = ?3
          WHERE id = ?1
            AND deleted_at IS NULL
-           AND (status IN ('active', 'todo')
-                OR (status = 'blocked' AND blocked_reason IN (?4, 'awaiting_operator_answer')))",
+           AND (status IN ('active', 'todo', 'in_review')
+                OR (status = 'blocked' AND blocked_reason IN (?4, 'awaiting_operator_answer', 'dependency')))",
         params![work_item_id, question_text, now, BLOCKED_REASON_AWAITING_GATEKEEPER,],
     )?;
     Ok(true)
@@ -937,7 +937,9 @@ pub(crate) fn ingress_operator_question_in_tx(
         .validate_for_creation()
         .map_err(anyhow::Error::msg)?;
     let execution = query_execution(conn, execution_id).require("execution", execution_id)?;
-    let Some(task) = query_task(conn, &execution.work_item_id)?.filter(|task| task.deleted_at.is_none()) else {
+    let Some(task) = query_task(conn, &execution.work_item_id)?
+        .filter(|task| task.deleted_at.is_none() && !task.status.is_terminal())
+    else {
         return Ok(GatekeeperIngressOutcome::TaskMissing);
     };
     let parkable = super::pr_flow::question_parkable(&task, execution.kind);
@@ -958,7 +960,6 @@ pub(crate) fn ingress_operator_question_in_tx(
     let event_id = next_id("gk");
 
     if !parkable {
-        // Keep the typed answer contract even when the task itself cannot park.
         let question_id = next_id("oq");
         let preserved = insert_question_row(
             conn,
@@ -1023,19 +1024,6 @@ pub(crate) fn ingress_operator_question_in_tx(
                 sinks.preserved_attentions,
             )?;
         }
-        let has_open_card: bool = conn.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM operator_questions
-                 WHERE work_item_id = ?1 AND status = 'open'
-             )",
-            [&task.id],
-            |row| row.get(0),
-        )?;
-        let (row_status, result_question_id) = if has_open_card {
-            ("pending_gatekeeper", None)
-        } else {
-            ("open", Some(question_id.clone()))
-        };
         let event = GatekeeperEvent::builder()
             .id(event_id.clone())
             .work_item_id(task.id.clone())
@@ -1049,7 +1037,6 @@ pub(crate) fn ingress_operator_question_in_tx(
             .task_description_sha256(desc_sha)
             .state(GatekeeperEventState::Passthrough)
             .disposition(disposition)
-            .maybe_result_question_id(result_question_id)
             .created_at(now.clone())
             .resolved_at(now.clone())
             .build();
@@ -1060,13 +1047,15 @@ pub(crate) fn ingress_operator_question_in_tx(
             (execution_id, proposal_id, &question_id),
             question,
             worker,
-            (row_status, Some(&event_id)),
+            ("pending_gatekeeper", Some(&event_id)),
         )?;
         sinks.preserved_attentions.extend(preserved);
+        let materialized =
+            crate::gatekeeper_passthrough::materialize_passthrough_card_in_tx(conn, sinks.pending, &event, &now)?;
         return Ok(GatekeeperIngressOutcome::Passthrough {
             event_id,
             disposition,
-            operator_question_id: Some(question_id),
+            operator_question_id: Some(materialized.question_id),
         });
     }
 
@@ -1119,7 +1108,8 @@ pub(crate) fn ingress_declared_blocked_in_tx(
     diagnostic: &str,
     sinks: &mut GatekeeperTxSinks<'_>,
 ) -> Result<GatekeeperIngressOutcome> {
-    let Some(task) = query_task(conn, work_item_id)?.filter(|t| t.deleted_at.is_none()) else {
+    let Some(task) = query_task(conn, work_item_id)?.filter(|t| t.deleted_at.is_none() && !t.status.is_terminal())
+    else {
         return Ok(GatekeeperIngressOutcome::TaskMissing);
     };
     let proposal_id: Option<String> = conn
@@ -1142,6 +1132,15 @@ pub(crate) fn ingress_declared_blocked_in_tx(
     let event_id = next_id("gk");
 
     if let Some(disposition) = ingress_cap_passthrough_disposition(conn, &task.id, now_epoch)? {
+        supersede_active_events_for_item_in_tx(
+            conn,
+            sinks.pending,
+            &task.id,
+            execution_id,
+            false,
+            &now,
+            sinks.preserved_attentions,
+        )?;
         let event = GatekeeperEvent::builder()
             .id(event_id.clone())
             .work_item_id(task.id.clone())
@@ -1155,13 +1154,15 @@ pub(crate) fn ingress_declared_blocked_in_tx(
             .state(GatekeeperEventState::Passthrough)
             .disposition(disposition)
             .created_at(now.clone())
-            .resolved_at(now)
+            .resolved_at(now.clone())
             .build();
         insert_gatekeeper_event_row(conn, &event)?;
+        let materialized =
+            crate::gatekeeper_passthrough::materialize_passthrough_card_in_tx(conn, sinks.pending, &event, &now)?;
         return Ok(GatekeeperIngressOutcome::Passthrough {
             event_id,
             disposition,
-            operator_question_id: None,
+            operator_question_id: Some(materialized.question_id),
         });
     }
 
@@ -1201,6 +1202,7 @@ pub(crate) fn ingress_declared_blocked_in_tx(
 /// has an active `queued` / `evaluating` event.
 pub(crate) fn ingress_live_signal_in_tx(
     conn: &Connection,
+    pending: &mut PendingEvents,
     execution_id: &str,
     proposal_id: Option<&str>,
     trigger_kind: GatekeeperTriggerKind,
@@ -1211,7 +1213,9 @@ pub(crate) fn ingress_live_signal_in_tx(
         "ingress_live_signal_in_tx only accepts live_blocked or effort_escalation, got {trigger_kind}"
     );
     let execution = query_execution(conn, execution_id).require("execution", execution_id)?;
-    let Some(task) = query_task(conn, &execution.work_item_id)?.filter(|t| t.deleted_at.is_none()) else {
+    let Some(task) =
+        query_task(conn, &execution.work_item_id)?.filter(|t| t.deleted_at.is_none() && !t.status.is_terminal())
+    else {
         return Ok(GatekeeperIngressOutcome::TaskMissing);
     };
 
@@ -1251,13 +1255,15 @@ pub(crate) fn ingress_live_signal_in_tx(
             .state(GatekeeperEventState::Passthrough)
             .disposition(disposition)
             .created_at(now.clone())
-            .resolved_at(now)
+            .resolved_at(now.clone())
             .build();
         insert_gatekeeper_event_row(conn, &event)?;
+        let materialized =
+            crate::gatekeeper_passthrough::materialize_passthrough_card_in_tx(conn, pending, &event, &now)?;
         return Ok(GatekeeperIngressOutcome::Passthrough {
             event_id,
             disposition,
-            operator_question_id: None,
+            operator_question_id: Some(materialized.question_id),
         });
     }
 
@@ -1460,16 +1466,12 @@ pub(crate) fn ingress_followup_proposals_in_tx(
 /// Atomically promote one active (`queued` / `evaluating`) gatekeeper event to
 /// `passthrough` inside an existing `Immediate` transaction.
 ///
-/// Order of writes matters for SQLite triggers:
-/// 1. Mark `gatekeeper_events.state = 'passthrough'` (so
-///    `gatekeeper_events_task_override` does not overwrite the disposition as
-///    `superseded_by_operator` when `tasks` updates).
-/// 2. Promote `operator_questions.status = 'open'` restoring `question_json`
-///    from `original_question_json` (so `operator_questions_task_override`
-///    sees `status = 'open'` when `tasks.blocked_reason` flips to
-///    `'awaiting_operator_answer'`).
-/// 3. Update `tasks.blocked_reason` (`awaiting_operator_answer` or
-///    `worker_failed`) and stage board invalidation.
+/// Every passed-through event kind goes through
+/// [`crate::gatekeeper_passthrough::materialize_passthrough_card_in_tx`] so
+/// every passthrough yields an actionable user card (or queues behind an
+/// existing open card on the same work item) and enforces the post-condition
+/// invariant. If the target work item is already deleted or terminal, the
+/// active event is closed as `resolved / superseded_by_operator` instead.
 fn promote_gatekeeper_event_passthrough_in_tx(
     tx: &Transaction<'_>,
     pending: &mut PendingEvents,
@@ -1482,7 +1484,7 @@ fn promote_gatekeeper_event_passthrough_in_tx(
         disposition.is_passthrough(),
         "promote_gatekeeper_event_passthrough_in_tx requires a passthrough disposition, got {disposition}"
     );
-    let Some(event) = tx
+    let Some(mut event) = tx
         .query_row(
             &format!("{GATEKEEPER_EVENT_SELECT} WHERE id = ?1"),
             [event_id],
@@ -1496,6 +1498,29 @@ fn promote_gatekeeper_event_passthrough_in_tx(
         return Ok(None);
     }
 
+    let target_live = query_task(tx, &event.work_item_id)?
+        .is_some_and(|task| task.deleted_at.is_none() && !task.status.is_terminal());
+    if !target_live {
+        tx.execute(
+            "UPDATE gatekeeper_events
+             SET state = 'resolved',
+                 disposition = 'superseded_by_operator',
+                 resolved_at = ?2
+             WHERE id = ?1 AND state IN ('queued', 'evaluating')",
+            params![event.id, now],
+        )?;
+        if let Some(oq_id) = event.operator_question_id.as_deref() {
+            tx.execute(
+                "UPDATE operator_questions
+                 SET status = 'withdrawn', withdrawn_reason = 'task_not_parkable'
+                 WHERE id = ?1 AND status = 'pending_gatekeeper'",
+                [oq_id],
+            )?;
+        }
+        return Ok(None);
+    }
+
+    let prior_state = event.state;
     let changed = tx.execute(
         "UPDATE gatekeeper_events
          SET state = 'passthrough',
@@ -1516,97 +1541,89 @@ fn promote_gatekeeper_event_passthrough_in_tx(
         reason = reason.unwrap_or(disposition.as_str()),
         "promoted gatekeeper event to fail-open passthrough"
     );
+    event.state = GatekeeperEventState::Passthrough;
+    event.disposition = Some(disposition);
+    event.resolved_at = Some(now.to_owned());
 
-    let mut question_attention = None;
-    match event.trigger_kind {
-        GatekeeperTriggerKind::OperatorQuestion => {
-            if let Some(oq_id) = event.operator_question_id.as_deref() {
-                let can_hold = query_task(tx, &event.work_item_id)?.is_some_and(|task| {
-                    task.deleted_at.is_none()
-                        && (matches!(
-                            task.status,
-                            boss_protocol::TaskStatus::Active | boss_protocol::TaskStatus::Todo
-                        ) || (task.status == boss_protocol::TaskStatus::Blocked
-                            && matches!(
-                                task.blocked_reason.as_deref(),
-                                Some(BLOCKED_REASON_AWAITING_GATEKEEPER | "awaiting_operator_answer")
-                            )))
-                });
-                if !can_hold {
-                    question_attention = create_question_fallback(tx, &event)?;
-                    tx.execute(
-                        "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'task_not_parkable'
-                         WHERE id = ?1 AND status = 'pending_gatekeeper'",
-                        [oq_id],
-                    )?;
-                } else {
-                    let has_open_card: bool = tx.query_row(
-                        "SELECT EXISTS(
-                             SELECT 1 FROM operator_questions
-                             WHERE work_item_id = ?1 AND status = 'open'
-                         )",
-                        [&event.work_item_id],
-                        |row| row.get(0),
-                    )?;
-                    if !has_open_card
-                        && promote_pending_question_to_open_in_tx(tx, Some(&event.id), &event.work_item_id, oq_id, now)?
-                    {
-                        stage_task_board_change(pending, tx, &event.work_item_id)?;
-                    }
-                    // When another execution's open card already occupies the item's
-                    // card slot, keep `oq_id` as `pending_gatekeeper` (with its
-                    // gatekeeper event now `passthrough`) so it promotes onto the
-                    // Kanban card surface once the occupying card is resolved.
-                }
-            }
-        }
-        GatekeeperTriggerKind::DeclaredBlocked => {
-            crate::task_status_audit::execute(
-                tx,
-                "gatekeeper_passthrough",
-                "engine",
-                "UPDATE tasks
-                 SET blocked_reason = 'worker_failed',
-                     updated_at = ?2,
-                     progression_grace_waived_at = strftime('%s', 'now')
-                 WHERE id = ?1
-                   AND deleted_at IS NULL
-                   AND status = 'blocked'
-                   AND blocked_reason = ?3",
-                params![event.work_item_id, now, BLOCKED_REASON_AWAITING_GATEKEEPER],
+    let can_hold = query_task(tx, &event.work_item_id)?.is_some_and(|task| {
+        task.deleted_at.is_none()
+            && (matches!(
+                task.status,
+                boss_protocol::TaskStatus::Active | boss_protocol::TaskStatus::Todo
+            ) || (task.status == boss_protocol::TaskStatus::Blocked
+                && matches!(
+                    task.blocked_reason.as_deref(),
+                    Some(BLOCKED_REASON_AWAITING_GATEKEEPER | "awaiting_operator_answer" | "worker_failed")
+                )))
+    });
+    if event.trigger_kind == GatekeeperTriggerKind::OperatorQuestion && !can_hold {
+        let question_attention = create_question_fallback(tx, &event)?;
+        if let Some(oq_id) = event.operator_question_id.as_deref() {
+            tx.execute(
+                "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'task_not_parkable'
+                 WHERE id = ?1 AND status = 'pending_gatekeeper'",
+                [oq_id],
             )?;
-            crate::pr_flow::cascade_dependents_if_worker_failed(pending, tx, &event.work_item_id, now)?;
-            stage_task_board_change(pending, tx, &event.work_item_id)?;
         }
-        GatekeeperTriggerKind::UnparkableQuestion => {
-            question_attention = create_question_fallback(tx, &event)?;
-        }
-        GatekeeperTriggerKind::LiveBlocked | GatekeeperTriggerKind::EffortEscalation => {
-            // The `work_attention_items` row pausing auto-nudges is already filed.
-        }
-        GatekeeperTriggerKind::CiAmbiguousClassification
-        | GatekeeperTriggerKind::CiFairTestJudgement
-        | GatekeeperTriggerKind::CiExhaustedBudget => {
-            if let Some(pr_url) = crate::ci_coordinator_judgement::ci_judgement_pr_url(&event) {
-                pending.push(boss_event_bus::Event::PrReconcileRequested { pr_url });
-            }
-        }
-        GatekeeperTriggerKind::FollowupProposals => {
-            // The pending proposals remain `open` in the originating task's
-            // `followup` attention group for human review.
-        }
+        return Ok(Some(GatekeeperPromotionSummary {
+            event_id: event.id,
+            work_item_id: event.work_item_id,
+            product_id: event.product_id,
+            trigger_kind: event.trigger_kind,
+            prior_state,
+            disposition,
+            operator_question_id: event.operator_question_id,
+            coordinator_spawn_token: event.coordinator_spawn_token,
+            question_attention,
+        }));
     }
+    if event.trigger_kind == GatekeeperTriggerKind::FollowupProposals {
+        // Follow-up batches stay in the origin's `followup` attention group
+        // for human review. Do not park the origin behind a blocker card.
+        return Ok(Some(GatekeeperPromotionSummary {
+            event_id: event.id,
+            work_item_id: event.work_item_id,
+            product_id: event.product_id,
+            trigger_kind: event.trigger_kind,
+            prior_state,
+            disposition,
+            operator_question_id: event.operator_question_id,
+            coordinator_spawn_token: event.coordinator_spawn_token,
+            question_attention: None,
+        }));
+    }
+
+    // CI judgement events are not worker blockers: passthrough falls back to the
+    // deterministic CI path by requesting a PR reconcile instead of raising a card.
+    if event.trigger_kind.is_ci_judgement() {
+        if let Some(pr_url) = crate::ci_coordinator_judgement::ci_judgement_pr_url(&event) {
+            pending.push(boss_event_bus::Event::PrReconcileRequested { pr_url });
+        }
+        return Ok(Some(GatekeeperPromotionSummary {
+            event_id: event.id,
+            work_item_id: event.work_item_id,
+            product_id: event.product_id,
+            trigger_kind: event.trigger_kind,
+            prior_state,
+            disposition,
+            operator_question_id: event.operator_question_id,
+            coordinator_spawn_token: event.coordinator_spawn_token,
+            question_attention: None,
+        }));
+    }
+
+    let materialized = crate::gatekeeper_passthrough::materialize_passthrough_card_in_tx(tx, pending, &event, now)?;
 
     Ok(Some(GatekeeperPromotionSummary {
         event_id: event.id,
         work_item_id: event.work_item_id,
         product_id: event.product_id,
         trigger_kind: event.trigger_kind,
-        prior_state: event.state,
+        prior_state,
         disposition,
-        operator_question_id: event.operator_question_id,
+        operator_question_id: Some(materialized.question_id),
         coordinator_spawn_token: event.coordinator_spawn_token,
-        question_attention,
+        question_attention: None,
     }))
 }
 
@@ -1900,8 +1917,9 @@ impl WorkDb {
     ) -> Result<GatekeeperIngressOutcome> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let outcome = ingress_live_signal_in_tx(&tx, execution_id, None, trigger_kind, payload_json)?;
-        tx.commit()?;
+        let mut pending = PendingEvents::new();
+        let outcome = ingress_live_signal_in_tx(&tx, &mut pending, execution_id, None, trigger_kind, payload_json)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
         Ok(outcome)
     }
 
@@ -1997,14 +2015,18 @@ impl WorkDb {
         let mut pending = PendingEvents::new();
         let mut promoted = Vec::with_capacity(overdue_ids.len());
         for event_id in overdue_ids {
-            if let Some(summary) = promote_gatekeeper_event_passthrough_in_tx(
-                &tx,
-                &mut pending,
-                &event_id,
-                GatekeeperDisposition::PassthroughTimeout,
-                &now,
-                Some("evaluation or queue deadline elapsed"),
-            )? {
+            if let Some(Some(summary)) =
+                crate::gatekeeper_passthrough::isolate_card_event(&tx, &mut pending, &event_id, |event_pending| {
+                    promote_gatekeeper_event_passthrough_in_tx(
+                        &tx,
+                        event_pending,
+                        &event_id,
+                        GatekeeperDisposition::PassthroughTimeout,
+                        &now,
+                        Some("evaluation or queue deadline elapsed"),
+                    )
+                })?
+            {
                 promoted.push(summary);
             }
         }
@@ -2066,14 +2088,18 @@ impl WorkDb {
         let mut pending = PendingEvents::new();
         let mut promoted = Vec::with_capacity(active_ids.len());
         for event_id in active_ids {
-            if let Some(summary) = promote_gatekeeper_event_passthrough_in_tx(
-                &tx,
-                &mut pending,
-                &event_id,
-                GatekeeperDisposition::PassthroughUnavailable,
-                &now,
-                Some("background coordinator unavailable"),
-            )? {
+            if let Some(Some(summary)) =
+                crate::gatekeeper_passthrough::isolate_card_event(&tx, &mut pending, &event_id, |event_pending| {
+                    promote_gatekeeper_event_passthrough_in_tx(
+                        &tx,
+                        event_pending,
+                        &event_id,
+                        GatekeeperDisposition::PassthroughUnavailable,
+                        &now,
+                        Some("background coordinator unavailable"),
+                    )
+                })?
+            {
                 promoted.push(summary);
             }
         }

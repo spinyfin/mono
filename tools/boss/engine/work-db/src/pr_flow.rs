@@ -964,36 +964,43 @@ impl WorkDb {
                 } else {
                     None
                 };
+                let mut already_parked_by_passthrough = false;
                 if question.is_none()
                     && route_bare_blocked_to_gatekeeper
                     && query_task(&tx, &work_item_id)?.is_some_and(|task| {
                         task.deleted_at.is_none() && matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
                     })
-                    && matches!(
-                        crate::gatekeeper::ingress_declared_blocked_in_tx(
-                            &tx,
-                            execution_id,
-                            &work_item_id,
-                            trimmed,
-                            &mut crate::gatekeeper::GatekeeperTxSinks {
-                                pending: &mut pending,
-                                preserved_attentions: &mut preserved_attentions,
-                            },
-                        )?,
-                        crate::gatekeeper::GatekeeperIngressOutcome::Queued { .. }
-                    )
                 {
-                    blocked_reason_override = Some(boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER);
+                    match crate::gatekeeper::ingress_declared_blocked_in_tx(
+                        &tx,
+                        execution_id,
+                        &work_item_id,
+                        trimmed,
+                        &mut crate::gatekeeper::GatekeeperTxSinks {
+                            pending: &mut pending,
+                            preserved_attentions: &mut preserved_attentions,
+                        },
+                    )? {
+                        crate::gatekeeper::GatekeeperIngressOutcome::Queued { .. } => {
+                            blocked_reason_override = Some(boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER);
+                        }
+                        crate::gatekeeper::GatekeeperIngressOutcome::Passthrough { .. } => {
+                            already_parked_by_passthrough = true;
+                        }
+                        _ => {}
+                    }
                 }
-                park_task_for_worker_failure_basis_with_reason(
-                    &tx,
-                    &work_item_id,
-                    trimmed,
-                    basis,
-                    &now,
-                    question,
-                    blocked_reason_override,
-                )?;
+                if !already_parked_by_passthrough {
+                    park_task_for_worker_failure_basis_with_reason(
+                        &tx,
+                        &work_item_id,
+                        trimmed,
+                        basis,
+                        &now,
+                        question,
+                        blocked_reason_override,
+                    )?;
+                }
             }
             attentions.extend(preserved_attentions);
 
@@ -2888,7 +2895,7 @@ impl WorkDb {
         )?;
         anyhow::ensure!(changed == 1, "question transition lost inside its transaction");
         match &answer {
-            OperatorAnswer::MultipleChoice { value } => {
+            OperatorAnswer::MultipleChoice { value } | OperatorAnswer::GuidedChoice { value, .. } => {
                 super::finding_confirmation::record_answer(&tx, &question.question.id, value, &now)?;
             }
             OperatorAnswer::PerItemChoice { choices } => {
@@ -2908,12 +2915,9 @@ impl WorkDb {
         // Only the owner's choice of a structured item-local disposition acts on
         // the item; non-owner answerers and `resume` options resume as normal,
         // and label wording never affects which branch runs.
-        let disposition = match &answer {
-            OperatorAnswer::MultipleChoice { value } => {
-                crate::operator_disposition::owner_choice_disposition(actor, &question.question, value)
-            }
-            _ => None,
-        };
+        let disposition = answer.choice_parts().and_then(|(value, _, _)| {
+            crate::operator_disposition::owner_choice_disposition(actor, &question.question, value)
+        });
         let ctx = crate::question_dedup::ItemAnswerContext::builder()
             .pr_checker(pr_checker)
             .chosen(&answer)
