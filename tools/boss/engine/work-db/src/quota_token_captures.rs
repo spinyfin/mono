@@ -363,6 +363,7 @@ mod tests {
             observed_at_epoch_s: at,
             outcome: DriverQuotaOutcome::Reading(DriverQuotaReading {
                 windows: Vec::new(),
+                display_only_reason: None,
                 used_percent: percent,
                 window: DriverQuotaWindow::Weekly,
                 resets_at_epoch_s: None,

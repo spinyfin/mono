@@ -429,6 +429,7 @@ mod tests {
                     resets_at_text: None,
                     source: "probe".to_owned(),
                     windows: vec![],
+                    display_only_reason: None,
                 }),
             }],
             intervals: vec![

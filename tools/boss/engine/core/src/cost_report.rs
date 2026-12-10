@@ -1914,6 +1914,7 @@ mod tests {
                 observed_at_epoch_s: at,
                 outcome: DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading {
                     windows: Vec::new(),
+                    display_only_reason: None,
                     used_percent: percent,
                     window,
                     resets_at_epoch_s: None,
