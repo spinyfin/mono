@@ -1,0 +1,8 @@
+[package]
+name = "boss-cost-pricing"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+boss-usage-report = { path = "../usage-report" }

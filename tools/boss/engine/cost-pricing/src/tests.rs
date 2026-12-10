@@ -161,7 +161,7 @@ fn subscription_estimates_and_build_proxy_are_labelled() {
 
 #[test]
 fn pricing_table_as_of_is_at_least_every_retrieved_date_comment() {
-    let src = include_str!("cost_pricing_table.rs");
+    let src = include_str!("table.rs");
     let mut checked = 0usize;
     for line in src.lines() {
         let trimmed = line.trim_start();

@@ -3,13 +3,11 @@
 
 use boss_usage_report::{PricedTokens, PricingNotes, UsdEstimateResult, UsdEstimator};
 
-#[path = "cost_pricing_table.rs"]
 mod table;
 pub use table::MODEL_PRICING;
 use table::model_pricing;
 
 #[cfg(test)]
-#[path = "cost_pricing_tests.rs"]
 mod tests;
 
 pub struct RateTableUsdEstimator;
