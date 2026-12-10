@@ -482,7 +482,7 @@ async fn second_revision_during_hold_handles_both_review_fix_and_human_revision(
         vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()]
     );
 
-    // 2. A non-review (operator) revision created during the hold immediately invalidates the hold.
+    // 2. A human-requested revision created during the hold immediately invalidates it.
     let human_scene = ReviewFixScene::new();
     let _rev1 = human_scene.create_review_revision("prop_h1", "PR #4330 review: 1 finding(s)", "src/a.rs", true);
     human_scene
@@ -594,4 +594,112 @@ async fn human_cancellation_during_hold_never_reapplies_merge() {
     .unwrap();
     assert!(settled.is_none());
     assert!(park_scene.executor.merges().is_empty());
+}
+
+struct NewRevisionDuringAssessment<'a>(&'a ReviewFixScene);
+
+#[async_trait::async_trait]
+impl RepairReview for NewRevisionDuringAssessment<'_> {
+    async fn assess(&self, _: &str, _: &str, _: &str) -> Result<Decision, TransientFailure> {
+        panic!("unexpected conflict assessment")
+    }
+
+    async fn assess_review_fix(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &ReviewFixContext,
+    ) -> Result<Decision, TransientFailure> {
+        self.0
+            .create_review_revision("prop_race", "Second review finding", "src/b.rs", true);
+        Ok(Decision::Equivalent("Clarified the wording.".into()))
+    }
+}
+
+#[tokio::test]
+async fn stale_assessment_preserves_new_revision_hold_without_merging() {
+    let scene = ReviewFixScene::new();
+    let revision = scene.create_review_revision("prop_first", "First review finding", "src/a.rs", true);
+    scene.finish_revision_and_green_pr(&revision.id, FIXED_1);
+    let generation = scene
+        .db
+        .merge_intent_revision_generation(&scene.candidate.work_item_id)
+        .unwrap();
+    let result = settle_with_options(
+        &scene.db,
+        &scene.candidate,
+        &scene.executor,
+        &NewRevisionDuringAssessment(&scene),
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Some(Settled::ReviewProgress)));
+    assert!(scene.executor.merges().is_empty());
+    assert!(
+        !scene
+            .db
+            .record_merge_intent_review_fix_continued(
+                &scene
+                    .db
+                    .active_merge_intent(&scene.candidate.work_item_id, PR)
+                    .unwrap()
+                    .unwrap()
+                    .id,
+                FIXED_1,
+                "Stale classification.",
+                generation,
+            )
+            .unwrap(),
+        "the database must independently refuse to clear a newer hold"
+    );
+
+    let held = scene
+        .db
+        .active_merge_intent(&scene.candidate.work_item_id, PR)
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.reason.as_deref(), Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX));
+}
+
+#[tokio::test]
+async fn disabling_flag_after_continuation_preserves_the_reviewed_request() {
+    let scene = ReviewFixScene::new();
+    let revision = scene.create_review_revision("prop_flag", "Review finding", "src/a.rs", true);
+    scene.finish_revision_and_green_pr(&revision.id, FIXED_1);
+    let reviewer = RecordingReviewFixReviewer::returning(Ok(Decision::Equivalent("Clarified the wording.".into())));
+    settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true)
+        .await
+        .unwrap();
+    // Simulate a later queue eviction. The live submission must no longer
+    // short-circuit settlement before it evaluates the standing request.
+    scene
+        .db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE github_merge_intents SET status = 'cancelled' WHERE work_item_id = ?1",
+            [&scene.candidate.work_item_id],
+        )
+        .unwrap();
+    scene
+        .db
+        .set_task_merge_queue_state(&scene.candidate.work_item_id, None, None)
+        .unwrap();
+    // Settlement on a later clean probe must honor the already recorded decision.
+    let result = settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, false)
+        .await
+        .unwrap();
+    assert!(matches!(result, Some(Settled::Remerged { .. })), "{result:?}");
+    let active = scene
+        .db
+        .active_merge_intent(&scene.candidate.work_item_id, PR)
+        .unwrap()
+        .unwrap();
+    assert_eq!(active.decided_head_sha.as_deref(), Some(FIXED_1));
+    assert_ne!(
+        active.reason.as_deref(),
+        Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION)
+    );
 }

@@ -227,7 +227,15 @@ pub(super) const REVIEW_FIX_HOLD_MIGRATION_ID: &str = "20261210_0545_merge_inten
 /// revisions, post-merge follow-ups, and human-requested revisions) ending the
 /// request immediately.
 pub(super) fn migrate_review_fix_hold(conn: &Connection) -> Result<()> {
-    let trigger = lasting_revision_trigger()
+    let original = lasting_revision_trigger();
+    let cause_needle = " Review the result, then merge again.'";
+    let hold_needle = format!("WHERE work_item_id = NEW.parent_task_id AND status = '{MERGE_INTENT_ACTIVE}';");
+    anyhow::ensure!(
+        original.matches(cause_needle).count() == 2,
+        "revision cause SQL changed"
+    );
+    anyhow::ensure!(original.matches(&hold_needle).count() == 1, "revision hold SQL changed");
+    let trigger = original
         .replace(
             " Review the result, then merge again.'",
             " The revision that ended this request was “' || NEW.name || '”. Review the result, then merge again.'",

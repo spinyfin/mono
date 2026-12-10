@@ -238,7 +238,7 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Out
     };
     let has_review_fix = remediation.review_fix_revisions > 0
         || intent.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX);
-    if has_review_fix && !facts.keep_minor_review_fix {
+    if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX) && !facts.keep_minor_review_fix {
         return Outcome::Return(MergeIntentEnd {
             status: MERGE_INTENT_INVALIDATED,
             reason: MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
@@ -617,12 +617,13 @@ async fn settle_with_options(
     if db.merge_intent_repair_pending(&intent)? {
         return Ok(None);
     }
+    let revision_generation = db.merge_intent_revision_generation(&intent.work_item_id)?;
     let facts = Facts {
         remediation: db.merge_intent_remediation(&intent)?,
         head_accounted_for: match current_head.as_deref() {
             Some(head) => {
                 db.merge_intent_repaired_head(&intent, head)?
-                    || (keep_minor_review_fix && db.merge_intent_review_fix_head_accounted(&intent, head)?)
+                    || db.merge_intent_review_fix_head_accounted(&intent, head)?
             }
             None => false,
         },
@@ -665,11 +666,25 @@ async fn settle_with_options(
                     return Ok(Some(Settled::ReviewProgress));
                 }
             } else if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX) {
-                db.record_merge_intent_review_fix_continued(
+                if !db.record_merge_intent_review_fix_continued(
                     &intent.id,
                     &head,
                     "No authored changes were introduced after the approved head.",
-                )?;
+                    revision_generation,
+                )? {
+                    return Ok(Some(Settled::ReviewProgress));
+                }
+            }
+            // Assessment awaits external work. Recheck authorization and pending
+            // revisions immediately before handing the checked head to merging.
+            let Some(current) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
+                return Ok(Some(Settled::ReviewProgress));
+            };
+            if current.id != intent.id
+                || current.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX)
+                || db.merge_intent_repair_pending(&current)?
+            {
+                return Ok(Some(Settled::ReviewProgress));
             }
             if !facts.can_remerge {
                 if let Some(trunk) = parked_trunk.as_ref() {

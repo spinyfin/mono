@@ -90,21 +90,30 @@ pub(super) async fn assess_review_fix(
         return Ok(false);
     }
     let approved = intent.approved_head_sha.as_deref().expect("approved head checked");
+    let revision_count = db.merge_intent_revision_generation(&intent.work_item_id)?;
     let stored_ctx = db.merge_intent_review_fix_context(intent)?;
     let context = ReviewFixContext {
         finding_files: stored_ctx.finding_files,
         finding_summaries: stored_ctx.finding_summaries,
     };
-    let detail = match review.assess_review_fix(&intent.pr_url, approved, head, &context).await {
+    let result = review.assess_review_fix(&intent.pr_url, approved, head, &context).await;
+    if db.merge_intent_revision_generation(&intent.work_item_id)? != revision_count
+        || db.merge_intent_repair_pending(intent)?
+    {
+        return Ok(false);
+    }
+    let detail = match result {
         Ok(Decision::Equivalent(summary)) => {
-            return db.record_merge_intent_review_fix_continued(&intent.id, head, &summary);
+            return db.record_merge_intent_review_fix_continued(&intent.id, head, &summary, revision_count);
         }
         Ok(Decision::StructuredNeedsReview(review)) => {
-            db.end_merge_intent_after_structured_review(&intent.id, head, &review)?;
+            db.end_merge_intent_after_structured_review_fix(&intent.id, head, &review)?;
             return Ok(false);
         }
         Ok(Decision::NeedsReview(detail)) => {
-            db.end_merge_intent_after_review(&intent.id, head, &detail)?;
+            let mut fallback = boss_protocol::MergeRepairReview::fallback(detail);
+            fallback.summary = "The review fix needs your review before merging.".into();
+            db.end_merge_intent_after_structured_review_fix(&intent.id, head, &fallback)?;
             return Ok(false);
         }
         Err(err) => {

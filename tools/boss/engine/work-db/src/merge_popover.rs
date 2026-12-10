@@ -28,7 +28,15 @@ pub(crate) fn attach(
             if status.repair_review.is_some()
                 && let Some(review) = card.merge_intent.as_ref().and_then(|i| reviews.get(&i.id))
             {
-                status = review_status(review.clone());
+                status = review_status_for_kind(
+                    review.clone(),
+                    card.merge_intent
+                        .as_ref()
+                        .and_then(|intent| intent.detail.as_deref())
+                        .is_some_and(|detail| {
+                            detail.starts_with(crate::merge_intent_continuation::REVIEW_FIX_REVIEW_PREFIX)
+                        }),
+                );
             }
             status
         });
@@ -80,8 +88,12 @@ fn repair_review_status(raw: &str) -> MergePopoverStatus {
 }
 
 fn review_status(review: boss_protocol::MergeRepairReview) -> MergePopoverStatus {
+    review_status_for_kind(review, false)
+}
+
+fn review_status_for_kind(review: boss_protocol::MergeRepairReview, review_fix: bool) -> MergePopoverStatus {
     let inspect = if review.items.is_empty() {
-        if review.summary.to_ascii_lowercase().contains("review fix") {
+        if review_fix {
             "Compare the updated commits with the approved changes."
         } else {
             "Compare the conflict-fix commits with the approved changes."
@@ -819,6 +831,11 @@ fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
         let mut review = boss_protocol::MergeRepairReview::fallback(rest.trim());
         review.summary = "The latest changes need your review before merging.".into();
         return review_status(review);
+    }
+    if let Some(rest) = text.strip_prefix(crate::merge_intent_continuation::REVIEW_FIX_REVIEW_PREFIX) {
+        let mut fallback = boss_protocol::MergeRepairReview::fallback(rest.trim());
+        fallback.summary = "The review fix needs your review before merging.".into();
+        return review_status_for_kind(fallback, true);
     }
     if let Some(rest) = text.strip_prefix("Review before merging:") {
         let lower = rest.to_ascii_lowercase();

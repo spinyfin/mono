@@ -3,6 +3,8 @@
 use super::*;
 use boss_protocol::MergeIntent;
 
+pub(crate) const REVIEW_FIX_REVIEW_PREFIX: &str = "Review updated commits before merging:";
+
 pub(crate) fn migrate_review_attempts(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS merge_intent_review_attempts (
@@ -385,6 +387,25 @@ impl WorkDb {
         head: &str,
         review: &boss_protocol::MergeRepairReview,
     ) -> Result<()> {
+        self.end_merge_intent_after_structured_review_kind(intent_id, head, review, "Review before merging:")
+    }
+
+    pub fn end_merge_intent_after_structured_review_fix(
+        &self,
+        intent_id: &str,
+        head: &str,
+        review: &boss_protocol::MergeRepairReview,
+    ) -> Result<()> {
+        self.end_merge_intent_after_structured_review_kind(intent_id, head, review, REVIEW_FIX_REVIEW_PREFIX)
+    }
+
+    fn end_merge_intent_after_structured_review_kind(
+        &self,
+        intent_id: &str,
+        head: &str,
+        review: &boss_protocol::MergeRepairReview,
+        prefix: &str,
+    ) -> Result<()> {
         anyhow::ensure!(review.is_valid(), "invalid compact repair review");
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -400,7 +421,7 @@ impl WorkDb {
             &MergeIntentEnd {
                 status: boss_protocol::MERGE_INTENT_NEEDS_REVIEW,
                 reason: boss_protocol::MERGE_INTENT_REASON_NO_DECISION,
-                detail: Some(format!("Review before merging: {}", review.summary)),
+                detail: Some(format!("{prefix} {}", review.summary)),
                 decided_head_sha: Some(head.to_owned()),
             },
         )?;
@@ -704,17 +725,36 @@ impl WorkDb {
         )? > 0)
     }
 
+    /// All revision insertions advance this generation, including subsequently
+    /// archived/deleted revisions, so one revision cannot replace another in
+    /// an in-flight significance assessment.
+    pub fn merge_intent_revision_generation(&self, parent_id: &str) -> Result<usize> {
+        Ok(self.connect()?.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE parent_task_id = ?1 AND kind = 'revision'",
+            [parent_id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Record that a held human merge request passed minor-change significance
     /// review after an automatic PR review-finding revision and is continuing
     /// on `head`, recording the one-line summary on the card.
-    pub fn record_merge_intent_review_fix_continued(&self, intent_id: &str, head: &str, summary: &str) -> Result<bool> {
+    pub fn record_merge_intent_review_fix_continued(
+        &self,
+        intent_id: &str,
+        head: &str,
+        summary: &str,
+        revision_count: usize,
+    ) -> Result<bool> {
         let cleaned = summary.trim().replace(['\n', '\r'], " ");
         let detail = format!("{}{cleaned}", boss_protocol::MERGE_INTENT_CONTINUED_REVIEW_FIX_PREFIX);
         Ok(self.connect()?.execute(
             "UPDATE merge_intents SET automatic_merges = CASE WHEN decided_head_sha = ?2
                 THEN automatic_merges ELSE 0 END, decided_head_sha = ?2, reason = NULL, detail = ?3
-             WHERE id = ?1 AND status = 'active'",
-            params![intent_id, head, detail],
+             WHERE id = ?1 AND status = 'active'
+               AND (SELECT COUNT(*) FROM tasks t
+                    WHERE t.parent_task_id = merge_intents.work_item_id AND t.kind = 'revision') = ?4",
+            params![intent_id, head, detail, revision_count],
         )? > 0)
     }
 }

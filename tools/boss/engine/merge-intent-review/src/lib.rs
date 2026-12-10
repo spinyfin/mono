@@ -343,30 +343,83 @@ async fn assess_comparison(
         return Ok(Decision::Equivalent(detail));
     }
     let changed_files = authored_file_changes(comparison);
-    let serialized = match serde_json::to_string(comparison) {
+    run_comparison(
+        comparison,
+        reviewer,
+        serde_json::to_string(comparison),
+        &changed_files,
+        ComparisonKind::Repair,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ComparisonKind {
+    Repair,
+    ReviewFix,
+}
+
+impl ComparisonKind {
+    fn parse(self, reply: &Reply, comparison: &RangeDiff) -> Result<Decision, String> {
+        match self {
+            Self::Repair => parse_decision(reply, comparison),
+            Self::ReviewFix => parse_decision_with_fallback(
+                reply,
+                comparison,
+                |count| {
+                    format!(
+                        "The review fix made significant changes in {count} files, so it needs your review before merging."
+                    )
+                },
+                true,
+            ),
+        }
+    }
+
+    fn item_description(self) -> &'static str {
+        match self {
+            Self::Repair => HOLD_ITEM_DESCRIPTION,
+            Self::ReviewFix => "Changed by the automatic review fix; inspect against the approved changes",
+        }
+    }
+}
+
+pub(crate) async fn run_comparison(
+    comparison: &RangeDiff,
+    reviewer: &dyn SemanticReviewer,
+    serialized: Result<String, serde_json::Error>,
+    changed_files: &[String],
+    kind: ComparisonKind,
+) -> Result<Decision, TransientFailure> {
+    let serialized = match serialized {
         Ok(json) => json,
         Err(err) => {
-            return Ok(held_for_review(
+            return Ok(held_for_review_with(
+                kind,
                 &format!("Could not serialize the PR comparison: {err}"),
-                &changed_files,
+                changed_files,
             ));
         }
     };
     if serialized.len() > MAX_COMPARISON_BYTES {
-        return Ok(held_for_review(
+        return Ok(held_for_review_with(
+            kind,
             &format!(
                 "The approved and repaired patches are too large to compare automatically ({} bytes).",
                 serialized.len()
             ),
-            &changed_files,
+            changed_files,
         ));
     }
-    let original_prompt = review_prompt(&serialized);
+    let original_prompt = match kind {
+        ComparisonKind::Repair => review_prompt(&serialized),
+        ComparisonKind::ReviewFix => review_fix::review_fix_prompt(&serialized),
+    };
     let mut prompt = original_prompt.clone();
     let mut last_reply: Option<Reply> = None;
     for attempt in 0..=MALFORMED_REPLY_RETRIES {
         let error = match reviewer.review(prompt).await {
-            StructuredCallOutcome::Success(reply) => match parse_decision(&reply, comparison) {
+            StructuredCallOutcome::Success(reply) => match kind.parse(&reply, comparison) {
                 Ok(decision) => return Ok(decision),
                 Err(error) => {
                     last_reply = Some(reply);
@@ -376,11 +429,11 @@ async fn assess_comparison(
             StructuredCallOutcome::InvalidOutput(error) => error,
             other if other.is_transient() => return Err(TransientFailure(other.detail())),
             other => {
-                return Ok(held_for_review(&other.detail(), &changed_files));
+                return Ok(held_for_review_with(kind, &other.detail(), changed_files));
             }
         };
         if attempt == MALFORMED_REPLY_RETRIES {
-            return Ok(terminal_hold(last_reply.as_ref(), comparison, &changed_files));
+            return Ok(terminal_hold_with(kind, last_reply.as_ref(), comparison, changed_files));
         }
         prompt = format!(
             "{original_prompt}\n\nThe previous reply failed validation. Correct it and call {TOOL_NAME} again. \
@@ -402,9 +455,16 @@ pub(crate) struct AuthoredFile {
 }
 
 pub(crate) fn reviewable_authored_files(files: &[source::FilePatch]) -> Vec<AuthoredFile> {
+    authored_files_excluding(files, |path| patch::is_generated_lockfile(path))
+}
+
+pub(crate) fn authored_files_excluding(
+    files: &[source::FilePatch],
+    excluded: impl Fn(&str) -> bool,
+) -> Vec<AuthoredFile> {
     files
         .iter()
-        .filter(|file| !patch::is_generated_lockfile(&file.path))
+        .filter(|file| !excluded(&file.path))
         .map(|file| AuthoredFile {
             path: file.path.clone(),
             previous_path: file.previous_path.clone(),
@@ -420,15 +480,19 @@ pub(crate) fn reviewable_authored_files(files: &[source::FilePatch]) -> Vec<Auth
 pub(crate) fn authored_file_changes(comparison: &RangeDiff) -> Vec<String> {
     let before = reviewable_authored_files(&comparison.before.files);
     let after = reviewable_authored_files(&comparison.after.files);
+    changed_authored_files(&before, &after)
+}
+
+pub(crate) fn changed_authored_files(before: &[AuthoredFile], after: &[AuthoredFile]) -> Vec<String> {
     let after_by_path: HashMap<&str, &AuthoredFile> = after.iter().map(|file| (file.path.as_str(), file)).collect();
     let before_paths: HashSet<&str> = before.iter().map(|file| file.path.as_str()).collect();
     let mut names = BTreeSet::new();
-    for file in &before {
+    for file in before {
         if after_by_path.get(file.path.as_str()) != Some(&file) {
             names.insert(file.path.clone());
         }
     }
-    for file in &after {
+    for file in after {
         if !before_paths.contains(file.path.as_str()) {
             names.insert(file.path.clone());
         }
@@ -439,29 +503,43 @@ pub(crate) fn authored_file_changes(comparison: &RangeDiff) -> Vec<String> {
 const HOLD_ITEM_DESCRIPTION: &str = "Changed since approval; compare the conflict fix with the approved behavior";
 
 /// A needs-review hold that lists each changed file so the human gets a linked entry per file.
-fn held_for_review(reason: &str, changed_files: &[String]) -> Decision {
+fn held_for_review_with(kind: ComparisonKind, reason: &str, changed_files: &[String]) -> Decision {
+    let (summary, concern, instruction) = match kind {
+        ComparisonKind::Repair => (
+            "Automatic review could not produce a usable result.",
+            "Merging is paused because the conflict fix has not been verified.",
+            "Inspect the listed changes against the approved behavior, then accept the fix and request the merge or request a revision.",
+        ),
+        ComparisonKind::ReviewFix => (
+            "Automatic significance review could not classify the review fix.",
+            "Merging stopped because the review fix could not be verified as minor.",
+            "Inspect the listed changes against the approved pull request, then request the merge again if they look right.",
+        ),
+    };
     Decision::StructuredNeedsReview(MergeRepairReview {
-        summary: "Automatic review could not produce a usable result.".into(),
-        primary_concern: Some(format!(
-            "{reason} Merging is paused because the conflict fix has not been verified."
-        )),
+        summary: summary.into(),
+        primary_concern: Some(format!("{reason} {concern}")),
         items: changed_files
             .iter()
             .map(|file| MergeRepairReviewItem {
                 file: file.clone(),
-                description: HOLD_ITEM_DESCRIPTION.into(),
+                description: kind.item_description().into(),
             })
             .collect(),
-        detail: format!(
-            "{reason} Inspect the listed changes against the approved behavior, then accept the fix and request the merge or request a revision."
-        ),
+        detail: format!("{reason} {instruction}"),
     })
 }
 
 /// After the bounded retries, keep whatever model evidence validates (the concern and each
 /// named file) and substitute a placeholder only for descriptions that do not.
-fn terminal_hold(last_reply: Option<&Reply>, comparison: &RangeDiff, changed_files: &[String]) -> Decision {
-    let mut decision = held_for_review(
+fn terminal_hold_with(
+    kind: ComparisonKind,
+    last_reply: Option<&Reply>,
+    comparison: &RangeDiff,
+    changed_files: &[String],
+) -> Decision {
+    let mut decision = held_for_review_with(
+        kind,
         "The automatic reviewer repeatedly returned an unusable explanation.",
         changed_files,
     );
@@ -492,7 +570,7 @@ fn terminal_hold(last_reply: Option<&Reply>, comparison: &RangeDiff, changed_fil
             description: difference.detail.trim().into(),
         };
         if item.validation_error().is_some() {
-            item.description = HOLD_ITEM_DESCRIPTION.into();
+            item.description = kind.item_description().into();
         }
         match review.items.iter_mut().find(|existing| existing.file == item.file) {
             Some(existing) => *existing = item,
