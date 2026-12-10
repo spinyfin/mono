@@ -228,6 +228,7 @@ _NAVIGATOR_SHARD_SRCS = [
     "Tests/BossTests/NavigatorLayoutTests.swift",
     "Tests/BossTests/NavigatorLifecycleTests.swift",
     "Tests/BossTests/NavigatorReviewTests.swift",
+    "Tests/BossTests/NavigatorReviewAttachedDocTests.swift",
 ]
 
 # Attention snapshot captures take ~50s of XCTest wall on their own, which

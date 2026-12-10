@@ -15,16 +15,37 @@ enum BossNavigatorReviewCapture {
         let product = WorkProduct(id: "review-capture", name: "Navigator review", slug: "navigator-review",
                                   description: "", repoRemoteURL: nil, status: "active",
                                   createdAt: "", updatedAt: "")
+        let isInvestigationDoc = kind == "investigation-doc"
         var root = WorkTask(
-            id: "root", productID: product.id, projectID: nil, kind: "task",
-            name: "Keep keyboard focus while work progresses", description: "Preserve selection and the current revision ask.",
+            id: "root", productID: product.id, projectID: nil,
+            kind: isInvestigationDoc ? "investigation" : "task",
+            name: isInvestigationDoc
+                ? "Investigate building an intelligent merge queue"
+                : "Keep keyboard focus while work progresses",
+            description: isInvestigationDoc
+                ? "Write up Bazel-aware batching, auto-resolution and parallel lanes."
+                : "Preserve selection and the current revision ask.",
             status: kind == "landed" ? "done" : "in_review", priority: "medium", ordinal: 0,
             prURL: "https://github.com/spinyfin/mono/pull/3629", deletedAt: nil,
             createdAt: "2026-11-16T12:00:00Z", updatedAt: "2026-11-17T12:00:00Z"
         )
-        root.reviewGuideLifecycle = kind == "compact" ? "generating" : "ready"
-        root.reviewGuideReadableVersionId = "guide-current"
-        root.reviewGuideSelectedComparisonId = "comparison-current"
+        if isInvestigationDoc {
+            root.docLinkState = .resolved(
+                resolved: ResolvedDesignDoc(
+                    repoRemoteURL: "git@github.com:spinyfin/mono.git",
+                    branch: "boss/exec_capture",
+                    path: "docs/investigations/intelligent-merge-queue.md",
+                    kind: .sameProduct(productID: product.id)
+                ),
+                workspacePath: nil,
+                webURL: "https://github.com/spinyfin/mono/blob/boss/exec_capture/docs/investigations/intelligent-merge-queue.md",
+                rawContentURL: "https://raw.githubusercontent.com/spinyfin/mono/docs/investigations/intelligent-merge-queue.md?ref=boss%2Fexec_capture"
+            )
+        } else {
+            root.reviewGuideLifecycle = kind == "compact" ? "generating" : "ready"
+            root.reviewGuideReadableVersionId = "guide-current"
+            root.reviewGuideSelectedComparisonId = "comparison-current"
+        }
         root.ciRequiredState = "success"
         if kind == "merging" { root.mergeQueueState = "queued" }
         let section = kind == "merging" ? "backlog"
@@ -62,27 +83,47 @@ enum BossNavigatorReviewCapture {
             exit(1)
         }
         if kind == "compact" { model.attachmentsByTaskID[root.id] = [] }
-        let stale = kind == "working" || kind == "compact"
-        let version = ReviewGuideVersionContent(
-            id: stale ? "guide-earlier" : "guide-current", seriesId: "series", comparisonId: stale ? "comparison-earlier" : "comparison-current",
-            attemptId: "attempt", markdown: """
-            # Keep keyboard focus while work progresses
+        if isInvestigationDoc {
+            model.applyProductDesignDocContent(
+                ref: DesignDocRef(
+                    repoRemoteURL: "git@github.com:spinyfin/mono.git",
+                    path: "docs/investigations/intelligent-merge-queue.md",
+                    gitRef: "boss/exec_capture"
+                ),
+                content: .loaded(markdown: """
+                # Investigate building an intelligent merge queue
 
-            ## What changed
-            The Work navigator keeps the original task selected while revisions run, questions arrive and the pull request merges.
+                ## Goal
+                Batch independent Bazel targets, auto-resolve mechanical conflicts, and run parallel lanes.
 
-            ## Review steps
-            1. Open a working revision and check the Current ask.
-            2. Read the guide without leaving the agent activity behind.
-            3. Answer the question and verify the selected task stays in place.
+                ## Recommendation
+                Start with a write-up of queue admission, not an implementation.
+                """)
+            )
+        }
+        if !isInvestigationDoc {
+            let stale = kind == "working" || kind == "compact"
+            let version = ReviewGuideVersionContent(
+                id: stale ? "guide-earlier" : "guide-current", seriesId: "series", comparisonId: stale ? "comparison-earlier" : "comparison-current",
+                attemptId: "attempt", markdown: """
+                # Keep keyboard focus while work progresses
 
-            ## Validation
-            The guide explains the change. CI, review and merge readiness are shown separately.
-            """, contentHash: "capture", promptVersion: "1", generatedAt: "2026-11-17T11:30:00Z"
-        )
-        model.navigatorReviewGuides.load(root: root, versionID: version.id) { _ in "capture" }
-        model.navigatorReviewGuides.receive(versionID: version.id, content: version, requestID: "capture")
-        model.reviewGuideFindingsBySeriesID["series"] = ReviewGuideFindings(statusText: "No open findings", addendumMarkdown: "")
+                ## What changed
+                The Work navigator keeps the original task selected while revisions run, questions arrive and the pull request merges.
+
+                ## Review steps
+                1. Open a working revision and check the Current ask.
+                2. Read the guide without leaving the agent activity behind.
+                3. Answer the question and verify the selected task stays in place.
+
+                ## Validation
+                The guide explains the change. CI, review and merge readiness are shown separately.
+                """, contentHash: "capture", promptVersion: "1", generatedAt: "2026-11-17T11:30:00Z"
+            )
+            model.navigatorReviewGuides.load(root: root, versionID: version.id) { _ in "capture" }
+            model.navigatorReviewGuides.receive(versionID: version.id, content: version, requestID: "capture")
+            model.reviewGuideFindingsBySeriesID["series"] = ReviewGuideFindings(statusText: "No open findings", addendumMarkdown: "")
+        }
         let width = CommandLine.arguments.first { $0.hasPrefix("--capture-review-width=") }
             .flatMap { Double($0.dropFirst("--capture-review-width=".count)) } ?? 1440
         let captureWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 900),

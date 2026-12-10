@@ -7,6 +7,8 @@ struct WorkNavigatorReview: View {
     private let model: ChatViewModel
     @StateObject private var activeState: WorkPresentationValue<Bool>
     @StateObject private var guideState: WorkPresentationValue<NavigatorReviewGuideStore.Reader?>
+    @StateObject private var docState: WorkPresentationValue<NavigatorReviewDocValue>
+    @State private var selectedSurface: NavigatorReviewSurface = .guide
 
     init(context: NavigatorDetailContext) {
         self.context = context
@@ -19,6 +21,10 @@ struct WorkNavigatorReview: View {
         _guideState = StateObject(wrappedValue: WorkPresentationValue(
             initial: store.readers[id], publisher: store.$readers.map { $0[id] }
         ))
+        let fallback = context.root
+        _docState = StateObject(wrappedValue: WorkPresentationValue(updates: context.model.presentationUpdates) {
+            NavigatorReviewDocValue(model: context.model, rootID: id, fallback: fallback)
+        })
     }
 
     static func register(in registry: inout NavigatorDetailRegistry) {
@@ -34,6 +40,10 @@ struct WorkNavigatorReview: View {
     private var content: ReviewGuideVersionContent? { reader?.content }
     private var artifact: CommentArtifactRef? {
         content.map { .reviewGuide(seriesID: $0.seriesId, versionID: $0.id) }
+    }
+    private var pane: NavigatorReviewPanePresentation { docState.value.pane }
+    private var surface: NavigatorReviewSurface {
+        pane.showsSurfacePicker ? selectedSurface : pane.defaultSurface
     }
 
     var body: some View {
@@ -57,6 +67,10 @@ struct WorkNavigatorReview: View {
             // One visit to the tab is one open, however often these inputs change.
             let opened = model.reviewGuideSurfaceOpened(root: root)
             model.loadNavigatorReviewGuide(for: root, onOpen: opened)
+        }
+        .task(id: "\(root.id)|\(pane.attached?.ref.path ?? "")|\(pane.attached?.ref.gitRef ?? "")|\(isActive)") {
+            guard isActive, pane.attached != nil else { return }
+            model.loadNavigatorAttachedDoc(for: root)
         }
         .task(id: "\(root.id)|\(isActive)") {
             guard isActive else { return }
@@ -109,6 +123,19 @@ struct WorkNavigatorReview: View {
 
     private var guide: some View {
         VStack(spacing: 0) {
+            if pane.showsSurfacePicker {
+                NativeSegmentedPicker(
+                    "Review detail",
+                    selection: Binding(get: { surface }, set: { selectedSurface = $0 }),
+                    options: [
+                        .init(value: .guide, title: "Review guide"),
+                        .init(value: .attachedDoc, title: pane.attached?.title ?? "Attached doc"),
+                    ]
+                )
+                .frame(maxWidth: 360)
+                .padding(.bottom, 4)
+                .accessibilityIdentifier("navigator-review-surface")
+            }
             ReviewGuideViewerHeader(
                 chatModel: model, rootTaskId: root.id, generatedAt: content?.generatedAt,
                 inlineGuide: InlineReviewGuideHeader(
@@ -118,7 +145,93 @@ struct WorkNavigatorReview: View {
                 ),
                 isReadOnly: context.isReadOnly, isActive: isActive
             )
-            guideBody
+            if surface == .attachedDoc {
+                attachedDocBody
+            } else {
+                guideBody
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var attachedDocBody: some View {
+        switch NavigatorReviewDocBody.from(pane: pane, content: docState.value.content) {
+        case .loaded(let markdown, let staleReason, let retryable)?:
+            VStack(spacing: 0) {
+                if let staleReason {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                        Text(staleReason).font(.caption).foregroundStyle(.secondary)
+                        Spacer(minLength: 8)
+                        if retryable {
+                            Button("Retry") { model.loadNavigatorAttachedDoc(for: root, refresh: true) }
+                                .controlSize(.small)
+                                .disabled(actionsDisabled)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                }
+                if let attached = pane.attached {
+                    MarkdownDocumentChrome(
+                        title: attached.title,
+                        subtitle: "\(attached.ref.path) @ \(attached.ref.gitRef)",
+                        webURL: attached.webURL,
+                        source: markdown,
+                        artifact: attached.artifact
+                    )
+                    .environment(\.markdownCompactHeadings, true)
+                    .modifier(RepositoryMarkdownNavigation(ref: attached.ref))
+                    .id(attached.ref)
+                    .accessibilityIdentifier("navigator-review-attached-doc")
+                }
+            }
+        case .failed(let reason, let retryable, let webURL)?:
+            attachedDocMessage(
+                title: "Couldn't load the attached document.",
+                detail: reason,
+                webURL: webURL,
+                retry: retryable
+            )
+        case .broken(let reason, let webURL)?:
+            attachedDocMessage(
+                title: "The attached document pointer is broken.",
+                detail: reason,
+                webURL: webURL,
+                retry: false
+            )
+        case .loading(let webURL)?:
+            VStack(spacing: 10) {
+                ProgressView("Loading attached document…")
+                attachedDocGitHubLink(webURL)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityIdentifier("navigator-review-attached-doc-loading")
+        case nil:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private func attachedDocMessage(title: String, detail: String, webURL: String?, retry: Bool) -> some View {
+        VStack(spacing: 10) {
+            Text(title).foregroundStyle(.secondary)
+            Text(detail).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            attachedDocGitHubLink(webURL)
+            if retry {
+                Button("Retry loading") { model.loadNavigatorAttachedDoc(for: root, refresh: true) }
+                    .disabled(actionsDisabled)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityIdentifier("navigator-review-attached-doc-error")
+    }
+
+    @ViewBuilder
+    private func attachedDocGitHubLink(_ webURL: String?) -> some View {
+        if let webURL, let url = URL(string: webURL) {
+            Link("Open the document on GitHub", destination: url)
+                .font(.caption)
         }
     }
 
