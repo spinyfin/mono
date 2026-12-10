@@ -185,6 +185,17 @@ struct WorkCardStatus: Equatable, Identifiable {
     var grantCiFixPending: Bool = false
     /// Engine or send failure for the last Try again press; shown inline.
     var grantCiFixError: String? = nil
+    struct StartAIReviewTarget: Equatable {
+        let workItemID: String
+        let prNumber: Int
+        let repo: String
+    }
+    /// Non-nil when the AI review popover offers a "Start review" action.
+    var startAIReviewTarget: StartAIReviewTarget? = nil
+    /// True while the start-review request is in flight.
+    var startAIReviewPending: Bool = false
+    /// Plain-language error for the last start-review attempt; shown inline.
+    var startAIReviewError: String? = nil
 
     private struct ResolvedReview {
         let status: WorkCardStatus
@@ -192,12 +203,15 @@ struct WorkCardStatus: Equatable, Identifiable {
     }
 
     static func build(task: WorkTask, context: WorkCardSnapshotContext) -> [Self] {
-        let pr = [task.prURL, task.revisionParentPrUrl].compactMap { raw -> URL? in
+        let prIdentity = [task.prURL, task.revisionParentPrUrl].compactMap { raw -> (org: String, repo: String, number: String)? in
             guard let raw, let identity = parseGitHubPRURL(raw) else { return nil }
-            return URL(string: "https://github.com/\(identity.org)/\(identity.repo)/pull/\(identity.number)")
+            return identity
         }.first
+        let pr = prIdentity.flatMap {
+            URL(string: "https://github.com/\($0.org)/\($0.repo)/pull/\($0.number)")
+        }
         let checks = ci(task, context: context, pr: pr)
-        let aiReview = resolveReview(task, context: context, pr: pr)
+        let aiReview = resolveReview(task, context: context, pr: pr, prIdentity: prIdentity)
         var merging = merge(task, context: context, pr: pr, aiReview: aiReview)
         if task.mergeQueueState != nil {
             if task.mergePopoverStatus == nil {
@@ -335,7 +349,12 @@ struct WorkCardStatus: Equatable, Identifiable {
         return (tone, "clock", "AI review: \(label)", extra)
     }
 
-    private static func resolveReview(_ task: WorkTask, context: WorkCardSnapshotContext, pr: URL?) -> ResolvedReview {
+    private static func resolveReview(
+        _ task: WorkTask,
+        context: WorkCardSnapshotContext,
+        pr: URL?,
+        prIdentity: (org: String, repo: String, number: String)?
+    ) -> ResolvedReview {
         var result = Self(id: .aiReview, tone: .neutral, symbol: "checkmark.shield", summary: "AI review: not started")
         var hasSignal = false
         var waitDetailLines: [String] = []
@@ -345,6 +364,19 @@ struct WorkCardStatus: Equatable, Identifiable {
         }
         let finishedRevisions = finishedRevisionSummary(task: task, context: context)
         let waitOverride = reviewWaitStatus(runtime: context.runtime, lastReviewedShort: lastReviewedShort)
+        let reviewActive = task.aiReviewing
+            || ["reviewing", "review_queued"].contains(task.aiReviewState ?? "")
+            || task.reviewBlockedCategory == "review_readmission_pending"
+            || ["review_batch", "review_reservation"].contains(context.runtime?.dispatchWaitReason ?? "")
+        let reviewCompleted = ["reviewed_all_clear", "reviewed_clean_pending", "reviewed_with_findings"]
+            .contains(task.aiReviewState ?? "")
+        if pr != nil && context.aiReviewStartQueued && !reviewActive && !reviewCompleted {
+            hasSignal = true
+            result = Self(id: .aiReview, tone: .progress, symbol: "clock", summary: "AI review: queued")
+            result.detail = "Review queued for the current head."
+            result.link = pr
+            return ResolvedReview(status: result, hasSignal: hasSignal)
+        }
         if pr != nil {
             switch task.aiReviewState {
             case "reviewed_all_clear", "reviewed_clean_pending":
@@ -458,7 +490,11 @@ struct WorkCardStatus: Equatable, Identifiable {
         }
         // Tone and freshness come strictly from `aiReviewState` and `lastReviewedSha`;
         // structured finding counts and severity breakdowns come from `aiReviewBadge`.
-        var detailLines = (waitDetailLines + [task.reviewBlockedReason, task.aiReviewBadge?.tooltip].compactMap { $0 })
+        let tooltipText = trimmedAIReviewTooltip(
+            task.aiReviewBadge?.tooltip,
+            outcome: task.aiReviewBadge?.skipGateOutcome
+        )
+        var detailLines = (waitDetailLines + [task.reviewBlockedReason, tooltipText].compactMap { $0 })
             .filter { !$0.isEmpty && $0 != result.summary }
         if task.aiReviewState == "reviewed_with_findings" {
             let revisionSuffix = findingsRevisionSuffix(task)
@@ -473,7 +509,34 @@ struct WorkCardStatus: Equatable, Identifiable {
         }
         result.detail = detailLines.uniquedLines().joined(separator: "\n")
         result.link = pr
+        let isExplicitStartRequired = pr != nil
+            && task.status != "done"
+            && task.status != "cancelled"
+            && !reviewActive
+            && ["skipped_cycle_cap", "skipped_noop"].contains(task.aiReviewBadge?.skipGateOutcome ?? "")
+            && (task.aiReviewState == "review_not_required"
+                || (task.aiReviewState == "not_reviewed" && waitOverride == nil))
+        if isExplicitStartRequired, let prIdentity, let prNumber = Int(prIdentity.number) {
+            result.startAIReviewTarget = StartAIReviewTarget(
+                workItemID: task.id,
+                prNumber: prNumber,
+                repo: "\(prIdentity.org)/\(prIdentity.repo)"
+            )
+            result.startAIReviewPending = context.aiReviewStartInFlight
+            result.startAIReviewError = context.aiReviewStartError
+        }
         return ResolvedReview(status: result, hasSignal: hasSignal)
+    }
+
+    private static func trimmedAIReviewTooltip(_ tooltip: String?, outcome: String?) -> String? {
+        guard let tooltip, !tooltip.isEmpty else { return nil }
+        guard outcome == "skipped_cycle_cap" else { return tooltip }
+        let verboseCycleLimit = "Automatic review stopped at the cycle limit. This head is not cleared by AI review. Start a review explicitly to review this head; no automatic review is queued."
+        let trimmedCycleLimit = "Automatic review stopped at the cycle limit. The current head has not been reviewed. Start a review to review it."
+        if tooltip.contains(verboseCycleLimit) {
+            return tooltip.replacingOccurrences(of: verboseCycleLimit, with: trimmedCycleLimit)
+        }
+        return tooltip
     }
 
     /// Open-revision suffix for the findings popover. Prefers the engine's

@@ -32,6 +32,8 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
     var onRevisionHover: ((Bool) -> Void)? = nil
     /// Grant one extra CI-fix attempt from the exhausted popover.
     var onGrantCiFixAttempt: ((String) -> Void)? = nil
+    /// Start an explicit AI review for a PR from the cycle-limit/unreviewed popover.
+    var onStartAIReview: ((WorkCardStatus.StartAIReviewTarget) -> Void)? = nil
     /// Optional counter for tooltip-bearing button body evaluations.
     var didEvaluateStatus: ((WorkCardStatus.Kind) -> Void)? = nil
     @State private var presented: WorkCardStatus.Kind?
@@ -51,6 +53,7 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
                     onCheckWorker: onCheckWorker, onFocusAgent: onFocusAgent, onRevealFindings: onRevealFindings,
                     onRevealRevision: onRevealRevision, onRevisionHover: onRevisionHover,
                     onGrantCiFixAttempt: onGrantCiFixAttempt,
+                    onStartAIReview: onStartAIReview,
                     didEvaluateStatus: didEvaluateStatus
                 )
                 .equatable()
@@ -150,6 +153,7 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
     let onRevealRevision: (() -> Void)?
     let onRevisionHover: ((Bool) -> Void)?
     let onGrantCiFixAttempt: ((String) -> Void)?
+    let onStartAIReview: ((WorkCardStatus.StartAIReviewTarget) -> Void)?
     let didEvaluateStatus: ((WorkCardStatus.Kind) -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -196,7 +200,8 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
                 onFocusAgent: onFocusAgent.map { action in { runId in presented = nil; action(runId) } },
                 onRevealFindings: onRevealFindings.map { action in { presented = nil; action() } },
                 onRevealRevision: onRevealRevision.map { action in { presented = nil; action() } },
-                onGrantCiFixAttempt: onGrantCiFixAttempt
+                onGrantCiFixAttempt: onGrantCiFixAttempt,
+                onStartAIReview: onStartAIReview
             )
         }
         .onHover { hovering in
@@ -213,6 +218,7 @@ struct WorkCardStatusPopoverContent: View {
     var onRevealFindings: (() -> Void)? = nil
     var onRevealRevision: (() -> Void)? = nil
     var onGrantCiFixAttempt: ((String) -> Void)? = nil
+    var onStartAIReview: ((WorkCardStatus.StartAIReviewTarget) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -251,6 +257,22 @@ struct WorkCardStatusPopoverContent: View {
             }
             if status.id == .aiReview, let onRevealFindings {
                 Button("Read findings", action: onRevealFindings)
+            }
+            if status.id == .aiReview, let target = status.startAIReviewTarget {
+                if let error = status.startAIReviewError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if status.startAIReviewPending {
+                    Button("Starting review…") {}
+                        .disabled(true)
+                } else {
+                    Button("Start review") {
+                        onStartAIReview?(target)
+                    }
+                }
             }
             if status.id == .revision, status.tone != .neutral, let onRevealRevision {
                 Button("Show revisions", action: onRevealRevision)

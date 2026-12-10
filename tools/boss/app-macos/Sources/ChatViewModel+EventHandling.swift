@@ -135,6 +135,7 @@ extension ChatViewModel {
             deferredScopeActionInFlightIDs.removeAll()
             operatorAnswerInFlightByTaskID.removeAll()
             failPendingGrantCiFixAttempts(message: "Lost connection while starting the extra CI-fix attempt.")
+            failPendingStartAIReviewRequests(message: "Lost connection while starting the review. Reconnect to Boss and try again.")
             operatorAnswerTimingByTaskID.removeAll()
             attentionRequestGroupByRequestID.removeAll()
             // An archive in flight gets no reply either; drop its pending
@@ -297,6 +298,8 @@ extension ChatViewModel {
             if let productID = deletedTask?.productID ?? currentSelectedProductID {
                 scheduleWorkTreeRefetch(productID: productID, flow: .itemRefetch)
             }
+        case .prReviewTriggered(let workItemId, _, _, let requestId):
+            settlePrReviewTriggered(workItemId: workItemId, requestId: requestId)
         case .operatorQuestionError(let message, let requestId):
             handleOperatorQuestionError(message: message, requestId: requestId)
         case .boardReadFailed(let requestId):
@@ -309,6 +312,7 @@ extension ChatViewModel {
                 return
             }
             if settleGrantCiFixWorkError(message: message, requestId: requestId) { return }
+            if settleStartAIReviewWorkError(message: message, requestId: requestId) { return }
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
             if settleMergeRequestError(message: message, requestID: requestId) { return }
             if let requestId, reviewGuideOpenRequests.remove(requestId) != nil {
@@ -416,6 +420,9 @@ extension ChatViewModel {
         case .notConnected(let requestKind):
             if requestKind == "grant_ci_fix_attempt" {
                 failPendingGrantCiFixAttempts(message: "Not connected to the engine; the extra CI-fix attempt was not sent.")
+            }
+            if requestKind == "trigger_pr_review" {
+                failPendingStartAIReviewRequests(message: "Not connected to the engine; the start-review request was not sent.")
             }
             if requestKind == "merge_when_ready" {
                 failOutstandingMergeRequests(message: "This PR’s merge request could not be sent; reconnect to Boss and try again.")
@@ -1104,6 +1111,7 @@ extension ChatViewModel {
         if !deferredScopeActionInFlightIDs.isEmpty { return true }
         if !operatorAnswerInFlightByTaskID.isEmpty { return true }
         if hasPendingGrantCiFixAttempt() { return true }
+        if !aiReviewStartInFlightByTaskID.isEmpty { return true }
         if !pendingMoveOriginByTaskID.isEmpty { return true }
         if !pendingDragAdmissionChecks.isEmpty { return true }
         if !pendingStringSettingRequests.isEmpty { return true }

@@ -202,6 +202,7 @@ extension ChatViewModel {
                 )
             }
             maybeFireReviewNotification(for: updatedTask)
+            clearQueuedStartAIReviewIfUpdated(updatedTask)
             // Unrelated updates do not settle an answer to the same open question.
             if updatedTask.operatorQuestion == nil ||
                 updatedTask.operatorQuestion?.id != task(withID: updatedTask.id)?.operatorQuestion?.id {

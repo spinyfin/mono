@@ -797,4 +797,110 @@ enum BossCardStatusCapture {
             }
         }
     }
+
+    /// Quiet, isolated fixture for `--capture-reveal-state=ai-review-cycle-limit-popover --capture-to`.
+    /// Shows the Start review button, in-flight disabled state, plain-language error, and queued state.
+    static func startAIReviewCycleLimitPopover(path: String) {
+        func cycleLimitTask(id: String, name: String) -> WorkTask {
+            var task = WorkTask(
+                id: id, productID: "fixture", projectID: "project", kind: "task",
+                name: name, description: "", status: "in_review",
+                priority: "medium", ordinal: 0,
+                prURL: "https://github.com/spinyfin/mono/pull/4483",
+                deletedAt: nil, createdAt: "2026-12-09T12:00:00Z", updatedAt: "2026-12-09T12:00:00Z"
+            )
+            task.shortID = 4483
+            task.ciRequiredState = "success"
+            task.prMergeableState = "mergeable"
+            task.aiReviewState = "review_not_required"
+            task.aiReviewBadge = AIReviewBadgePresentation(
+                label: "AI review: cycle limit reached",
+                systemImage: "exclamationmark.circle",
+                tooltip: "Automatic review stopped at the cycle limit. This head is not cleared by AI review. Start a review explicitly to review this head; no automatic review is queued.\nLast reviewed 1a2b3c4 on 2026-12-09 18:00 UTC: 2 findings.\nCurrent head 9f8e7d6 differs from the reviewed commit.\nFindings revision: R2 (Review).",
+                skipGateOutcome: "skipped_cycle_cap"
+            )
+            return task
+        }
+
+        let ready = WorkCardSnapshot.build(
+            task: cycleLimitTask(id: "ai-rev-ready", name: "Cycle limit reached"),
+            context: WorkCardSnapshotContext(column: .review, projectName: "Boss", showsTerminalButton: true)
+        )
+        let pending = WorkCardSnapshot.build(
+            task: cycleLimitTask(id: "ai-rev-pending", name: "Starting review"),
+            context: WorkCardSnapshotContext(
+                column: .review, projectName: "Boss",
+                aiReviewStartInFlight: true, showsTerminalButton: true
+            )
+        )
+        let errored = WorkCardSnapshot.build(
+            task: cycleLimitTask(id: "ai-rev-error", name: "Closed PR error"),
+            context: WorkCardSnapshotContext(
+                column: .review, projectName: "Boss",
+                aiReviewStartError: "Could not start review: this pull request is closed. Reopen the pull request if you still want it reviewed.",
+                showsTerminalButton: true
+            )
+        )
+        let queued = WorkCardSnapshot.build(
+            task: cycleLimitTask(id: "ai-rev-queued", name: "Review queued"),
+            context: WorkCardSnapshotContext(
+                column: .review, projectName: "Boss",
+                aiReviewStartQueued: true, showsTerminalButton: true
+            )
+        )
+
+        func popoverBox(_ status: WorkCardStatus) -> some View {
+            WorkCardStatusPopoverContent(status: status)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                        )
+                )
+        }
+
+        let items: [(String, WorkCardSnapshot)] = [
+            ("1. Cycle limit reached — Start review button + trimmed text", ready),
+            ("2. In flight — Starting review… disabled", pending),
+            ("3. Failure — plain-language error", errored),
+            ("4. Queued — Start review replaced by queued state", queued),
+        ]
+        let view = VStack(alignment: .leading, spacing: 18) {
+            Text("AI review cycle-limit popover — Start review action").font(.title2.bold())
+            ForEach(Array(items.enumerated()), id: \.offset) { _, pair in
+                let (heading, snap) = pair
+                let reviewStatus = snap.statuses.first { $0.id == .aiReview }!
+                HStack(alignment: .top, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(heading).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        WorkBoardCardView(snapshot: snap, onOpenTerminal: {})
+                            .frame(width: 310)
+                    }
+                    popoverBox(reviewStatus)
+                        .padding(.top, 20)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(24)
+        .frame(width: 1140, height: 1180, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
+        let captureWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1140, height: 1180),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        captureWindow.contentView = NSHostingView(rootView: view)
+        window = captureWindow
+        DispatchQueue.main.asyncAfter(deadline: .now() + BossCaptureArgs.shared.captureAfter) {
+            do {
+                try BossWindowCapture.captureWindow(captureWindow, to: path)
+                NSApp.terminate(nil)
+            } catch {
+                fputs("AI review cycle-limit popover capture failed: \(error)\n", stderr)
+                exit(1)
+            }
+        }
+    }
 }

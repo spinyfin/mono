@@ -952,6 +952,20 @@ extension EngineClient {
         ])
     }
 
+    /// Re-enqueue the automated AI review pipeline for an open PR
+    /// (`trigger_pr_review`), matching `bossctl review start`.
+    @discardableResult
+    func sendTriggerPrReview(prNumber: Int, repo: String?) -> String? {
+        var payload: [String: Any] = [
+            "type": "trigger_pr_review",
+            "pr_number": prNumber,
+        ]
+        if let repo, !repo.isEmpty {
+            payload["repo"] = repo
+        }
+        return sendLine(payload)
+    }
+
     func sendRegisterAppSession() {
         sendLine([
             "type": "register_app_session",

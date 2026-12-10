@@ -205,6 +205,15 @@ final class ChatViewModel: ObservableObject {
     @Published var operatorAnswerErrorByTaskID: [String: String] = [:]
     /// The question id each `operatorAnswerErrorByTaskID` entry was recorded for.
     var operatorAnswerErrorQuestionIDByTaskID: [String: String] = [:]
+    /// Task id -> envelope id of an in-flight `trigger_pr_review` request.
+    @Published var aiReviewStartInFlightByTaskID: [String: String] = [:]
+    /// Plain-language error for a failed `trigger_pr_review` request, keyed
+    /// by task id and shown inline in the AI review popover.
+    @Published var aiReviewStartErrorByTaskID: [String: String] = [:]
+    /// Task ids whose explicit review start was admitted by the engine
+    /// (`pr_review_triggered`) and are waiting for the board refresh to flip
+    /// `aiReviewState` to queued/running.
+    @Published var aiReviewStartQueuedTaskIDs: Set<String> = []
     /// Attention *groups* keyed by product id — the agent-authored
     /// notification feature (attentions.md), distinct from the operational
     /// `attentionItemsByWorkItemID` store above. Loaded on product selection /
