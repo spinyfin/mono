@@ -22,14 +22,49 @@ def conversation_scratch_base(root, conversation):
     return base if os.path.realpath(base) == base else None
 
 
+def conversation_scratch_roots(base):
+    return (os.path.join(base, "scratch"),
+            os.path.join(base, ".system_generated", "steps"),
+            os.path.join(base, ".system_generated", "tasks"))
+
+
 def conversation_scratch_contains(resolved, base):
     if base is None:
         return False
     # Keep ancestors and transcripts protected; never resolve allow roots.
     return any(resolved == allowed or resolved.startswith(allowed + os.sep)
-               for allowed in (os.path.join(base, "scratch"),
-                               os.path.join(base, ".system_generated", "steps"),
-                               os.path.join(base, ".system_generated", "tasks")))
+               for allowed in conversation_scratch_roots(base))
+
+
+SCRATCH_WALK_LIMIT = 20000
+
+
+def scratch_walk_escape(base, link_is_dangerous):
+    # What a body or a link-following reader can reach inside scratch is
+    # bounded by what scratch holds, so walk it: any entry that is a link for
+    # which `link_is_dangerous(realpath)` holds, or a tree too large to walk,
+    # means the allowance cannot be granted. Returns ("link", entry),
+    # ("limit", root) or None; bounded and fails closed.
+    if base is None:
+        return None
+    seen = 0
+    for top in conversation_scratch_roots(base):
+        if not os.path.lexists(top):
+            continue
+        try:
+            if not conversation_scratch_contains(os.path.realpath(top), base):
+                return ("link", top)
+            for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
+                for name in dirnames + filenames:
+                    seen += 1
+                    if seen > SCRATCH_WALK_LIMIT:
+                        return ("limit", top)
+                    entry = os.path.join(dirpath, name)
+                    if os.path.islink(entry) and link_is_dangerous(os.path.realpath(entry)):
+                        return ("link", entry)
+        except Exception:
+            return ("link", top)
+    return None
 
 
 def glob_wildcard_uses_unmodeled_brackets(wildcard):
@@ -346,7 +381,18 @@ def sed_is_scratch_safe(args):
 
 
 ENV_INERT_FLAGS = {"-i", "--ignore-environment", "-", "-0", "--null", "-v", "--debug", "--"}
-COMMAND_STRING_WRAPPERS = ("flock", "script", "su")
+COMMAND_STRING_WRAPPERS = ("flock", "script", "su", "watch")
+
+
+def printf_assigns_variable(rest):
+    # `printf -v NAME` (or the attached -vNAME) assigns a shell variable, PATH
+    # included, so it can change what every later bare name resolves to.
+    for arg in rest[1:]:
+        if arg == "--" or not arg.startswith("-") or arg == "-":
+            return False
+        if arg.startswith("-v"):
+            return True
+    return False
 
 
 def wrapper_prefix_is_inert(prefix):
@@ -405,6 +451,8 @@ def group_is_scratch_safe(group):
     if "/" in rest[0]:
         return False
     program = rest[0]
+    if program == "printf" and printf_assigns_variable(rest):
+        return False
     if program in SCRATCH_SAFE_PROGRAMS:
         return True
     if program == "rg" and program_runs_helper_command(rest):
@@ -517,10 +565,17 @@ def cp_preserves_links(rest):
 
 
 def tar_extracts(rest):
-    for arg in rest[1:]:
+    for position, arg in enumerate(rest[1:]):
         if arg in ("--extract", "--get", "--list-extract"):
             return True
-        if not arg.startswith("--") and (arg.startswith("-") or arg is rest[1]) and "x" in arg.lstrip("-").split("=")[0]:
+        if arg.startswith("--"):
+            continue
+        if arg.startswith("-"):
+            if "x" in arg.lstrip("-").split("=")[0]:
+                return True
+        elif position == 0 and "/" not in arg and "." not in arg and "x" in arg:
+            # Old-style bundled first word (`tar xf a.tar`), never a path
+            # or file name that merely contains an x.
             return True
     return False
 
@@ -606,8 +661,11 @@ def strip_launchers(rest):
 
 PLACEMENT_PROGRAMS = {
     "mv", "cp", "rsync", "tar", "bsdtar", "gtar", "unzip", "ditto", "pax", "cpio",
-    "7z", "7za", "ln",
+    "7z", "7za", "ln", "git",
 }
+# Programs whose operands are data (patterns, text, paths they only read), so a
+# placement word among them (`grep tar f`, `echo cpio`) is not a command.
+DATA_OPERAND_PROGRAMS = {"grep", "egrep", "fgrep", "rg", "sed", "awk", "gawk", "jj"}
 
 
 def peel_launchers(group):
@@ -623,12 +681,16 @@ def peel_launchers(group):
 def placement_views(group):
     """Every command line a group may really run as a placement or link program.
 
-    The first view is the fully peeled group. Each token naming a placement or
-    link program adds a view that starts there, so a launcher no model knows
-    cannot hide `mv`, `cp`, `tar` or `ln` behind itself.
+    The first view is the fully peeled group. Unless that program is known to
+    treat its operands as data, each token naming a placement or link program
+    adds a view that starts there, so a launcher no model knows cannot hide
+    `mv`, `cp`, `tar` or `ln` behind itself.
     """
     tokens = without_redirections(list(group))
     views = [peel_launchers(tokens)]
+    head = os.path.basename(views[0][0].lstrip("({")) if views[0] else ""
+    if head in SCRATCH_SAFE_PROGRAMS or head in DATA_OPERAND_PROGRAMS:
+        return views
     for index, token in enumerate(tokens):
         if os.path.basename(token.lstrip("({")) in PLACEMENT_PROGRAMS:
             views.append(peel_launchers(tokens[index:]))
@@ -697,6 +759,161 @@ def belt_tokens(args, operands=True, skip=()):
         else:
             found.append(arg)
     return found
+
+
+GIT_WRITING_SUBCOMMANDS = {
+    "clone", "worktree", "checkout", "switch", "restore", "reset", "pull", "merge", "rebase",
+    "apply", "am", "stash", "checkout-index", "read-tree", "submodule",
+}
+GIT_CLONE_VALUE_SHORTS = "bocuj"
+GIT_CLONE_VALUE_LONGS = (
+    "branch", "origin", "config", "upload-pack", "depth", "reference", "reference-if-able",
+    "template", "jobs", "separate-git-dir", "filter", "server-option", "shallow-since",
+    "shallow-exclude", "bundle-uri",
+)
+
+
+def parse_git_placement(args):
+    """A git subcommand that writes a working tree somewhere else.
+
+    Global `-C`, `--git-dir` and `--work-tree` values are destinations too.
+    Every write is modelled as an extraction: files land in the named
+    directory, or in the cwd when none is named.
+    """
+    dirs, index, subcommand = [], 0, None
+    while index < len(args):
+        arg = args[index]
+        if arg in ("-C", "--git-dir", "--work-tree"):
+            if index + 1 < len(args):
+                dirs.append(args[index + 1])
+            index += 2
+        elif arg in ("-c", "--namespace", "--exec-path", "--super-prefix"):
+            index += 2
+        elif arg.startswith(("--git-dir=", "--work-tree=")):
+            dirs.append(arg.split("=", 1)[1])
+            index += 1
+        elif arg.startswith("-"):
+            index += 1
+        else:
+            subcommand = arg
+            index += 1
+            break
+    if subcommand not in GIT_WRITING_SUBCOMMANDS:
+        return None
+    sub_args = args[index:]
+    if subcommand == "clone":
+        operands = option_operands(sub_args, GIT_CLONE_VALUE_SHORTS, GIT_CLONE_VALUE_LONGS)
+        explicit = operands[1:2]
+        return {"kind": "extract", "sources": [],
+                "dest_tokens": dirs + explicit + belt_tokens(sub_args, operands=False),
+                "uses_cwd": not explicit and not dirs}
+    if subcommand == "worktree":
+        operands = option_operands(sub_args, "bB", ("reason",))
+        if not operands or operands[0] != "add":
+            return None
+        return {"kind": "extract", "sources": [],
+                "dest_tokens": dirs + operands[1:2] + belt_tokens(sub_args, operands=False),
+                "uses_cwd": False}
+    return {"kind": "extract", "sources": [],
+            "dest_tokens": dirs + belt_tokens(sub_args, operands=False),
+            "uses_cwd": not dirs}
+
+
+def placement_plants_link(info, dest_in_scratch, lexical):
+    """The one placement verdict shared by both guards.
+
+    True when the placement can bring a link (or a directory that can hold
+    one) into the conversation scratch, which every later reader would only
+    check at its own time. `dest_in_scratch(token)` says whether a
+    destination spelling lands in scratch; `lexical(token)` is the path as
+    written (links unresolved). A regular-file move or link-preserving copy
+    into scratch, and an extraction that stays outside it, are no plant.
+    """
+    dest_tokens = list(info["dest_tokens"])
+    if info["uses_cwd"]:
+        dest_tokens.append(".")
+    if not any(dest_in_scratch(token) for token in dest_tokens):
+        return False
+    if info["kind"] in ("extract", "rsync"):
+        return True
+    for source in info["sources"]:
+        path = lexical(source)
+        if os.path.islink(path) or os.path.isdir(path) or not os.path.lexists(path):
+            return True
+    return False
+
+
+def _cluster_has(args, letters):
+    for arg in args:
+        if arg == "--":
+            return False
+        if arg.startswith("-") and not arg.startswith("--") and arg != "-":
+            if any(char in letters for char in arg[1:]):
+                return True
+    return False
+
+
+def _long_in(args, names):
+    for arg in args:
+        if arg == "--":
+            return False
+        if arg.split("=", 1)[0] in names:
+            return True
+    return False
+
+
+def program_follows_links(rest):
+    """Whether a read-style command follows symlinks while it recurses."""
+    program = os.path.basename(rest[0]) if rest else ""
+    args = rest[1:]
+    if program in ("rg", "fd", "fdfind"):
+        return _cluster_has(args, "L") or _long_in(args, ("--follow",))
+    if program in ("ag", "ack"):
+        return _cluster_has(args, "f") or _long_in(args, ("--follow",))
+    if program in ("grep", "egrep", "fgrep"):
+        return _cluster_has(args, "RSO") or _long_in(args, ("--dereference-recursive",))
+    if program == "find":
+        return any(re.fullmatch(r"-[HLPO0-3]*[HL][HLPO0-3]*|-follow", arg) for arg in args)
+    if program == "cp":
+        return _cluster_has(args, "LHk") or _long_in(args, ("--dereference", "--copy-links"))
+    if program == "rsync":
+        return _cluster_has(args, "LkK") or _long_in(
+            args, ("--copy-links", "--copy-dirlinks", "--copy-unsafe-links", "--keep-dirlinks"))
+    if program in ("tar", "bsdtar", "gtar"):
+        bundled = bool(args) and not args[0].startswith("-") and "/" not in args[0] and "." not in args[0]
+        return (_cluster_has(args, "hLH") or _long_in(args, ("--dereference",))
+                or (bundled and any(char in "hLH" for char in args[0])))
+    if program == "zip":
+        return not (_cluster_has(args, "y") or _long_in(args, ("--symlinks",)))
+    if program == "du":
+        return _cluster_has(args, "LH") or _long_in(args, ("--dereference", "--dereference-args"))
+    if program == "ls":
+        return _cluster_has(args, "LH") or _long_in(
+            args, ("--dereference", "--dereference-command-line", "--dereference-command-line-symlink-to-dir"))
+    if program == "tree":
+        return _cluster_has(args, "l")
+    if program == "diff":
+        return _cluster_has(args, "rR") or _long_in(args, ("--recursive",))
+    return False
+
+
+def link_following_reads_scratch(group, in_allowance, cwd_in_allowance):
+    """A link-following recursive reader whose operand or cwd reaches scratch.
+
+    The caller then walks scratch for links that leave the allowance: a link a
+    sibling or an earlier call planted is followed by the reader at run time.
+    """
+    for view in placement_views(group):
+        if not view or not program_follows_links(view):
+            continue
+        if cwd_in_allowance:
+            return True
+        for token in view[1:]:
+            if token == "--" or (token.startswith("-") and token != "-"):
+                continue
+            if in_allowance(token):
+                return True
+    return False
 
 
 def parse_placement(rest):
@@ -775,12 +992,20 @@ def parse_placement(rest):
         if not operands:
             return {"kind": "rsync", "sources": [], "dest_tokens": [], "uses_cwd": True}
         return {"kind": "rsync", "sources": operands[:1], "dest_tokens": operands[1:] + belt_tokens(args, operands=False), "uses_cwd": False}
+    if program == "git":
+        return parse_git_placement(args)
     if program in ("cpio", "pax"):
-        dests, index = [], 0
+        dests, archives, index = [], [], 0
         while index < len(args):
             value, nxt = consume_flag_value(args, index, "D", ("directory",))
             if value is not None:
                 dests.append(value)
+                index = nxt
+                continue
+            # The archive (cpio -F/-I/-O, pax -f) is read, never a destination.
+            value, nxt = consume_flag_value(args, index, "FIOf", ("file",))
+            if value is not None:
+                archives.append(value)
                 index = nxt
                 continue
             index += 1
@@ -793,10 +1018,13 @@ def parse_placement(rest):
             for arg in args)
         if program == "pax" and not extracts:
             return None
+        if program == "cpio" and not extracts:
+            return None
         operands = _positional_after_options(args)
         if (pass_through or copies) and operands:
             dests.append(operands[-1])
-        return {"kind": "extract", "sources": [], "dest_tokens": dests + belt_tokens(args), "uses_cwd": not dests}
+        return {"kind": "extract", "sources": [],
+                "dest_tokens": dests + belt_tokens(args, skip=archives), "uses_cwd": not dests}
     return None
 "#
     };
@@ -856,6 +1084,19 @@ def wrapper_command_strings(group):
         body, _ = _command_option_body(tokens, index)
         if body is not None:
             bodies.append(body)
+    # procps `watch` joins its remaining arguments with spaces and runs them
+    # through `sh -c` unless -x/--exec is given.
+    for index in range(end):
+        if wrapper_basename(tokens[index]) != "watch":
+            continue
+        after = consume_wrapper(tokens, index, "watch")
+        options = tokens[index + 1:after]
+        executes_directly = any(
+            option == "--exec" or (option.startswith("-") and not option.startswith("--") and "x" in option[1:])
+            for option in options)
+        if not executes_directly and after < len(tokens):
+            bodies.append(" ".join(tokens[after:]))
+        break
     # flock's documented `flock FILE -c CMD` leaves -c after the positional
     # the prefix scan consumed, so keep reading the trailing options.
     index = end
@@ -2286,6 +2527,76 @@ info = parse_placement(['unzip', 'a.zip', '-d/scratch'])
 assert info is not None and '/scratch' in info['dest_tokens'], info
 info = parse_placement(['cp', '-a', '/tmp/tree', '/scratch/'])
 assert info is not None and info['kind'] == 'cp' and info['dest_tokens'] == ['/scratch/'], info
+# printf -v assigns a shell variable (PATH included), so it is never read-only.
+assert group_is_scratch_safe(['printf', '%s\\n', 'x'])
+assert not group_is_scratch_safe(['printf', '-v', 'PATH', '%s', '/tmp/bin'])
+assert not group_is_scratch_safe(['printf', '-vPATH', '%s', '/tmp/bin'])
+assert group_is_scratch_safe(['printf', '--', '-v'])
+# watch runs its arguments through `sh -c` unless given -x/--exec.
+assert shell_nested_bodies(['watch', '-n', '1', 'sh', 'm.sh'])[0] == ['sh m.sh']
+assert shell_nested_bodies(['watch', 'mv x y'])[0] == ['mv x y']
+assert shell_nested_bodies(['watch', '-x', 'ls'])[0] == []
+assert shell_nested_bodies(['watch', '--exec', 'ls'])[0] == []
+assert not group_is_scratch_safe(['watch', '-n', '1', 'mv a b'])
+# Placement words that are data are not commands; a launcher still hides nothing.
+assert placement_views(['grep', 'tar', 'notes.txt']) == [['grep', 'tar', 'notes.txt']]
+assert placement_views(['echo', 'cpio', 'unzip']) == [['echo', 'cpio', 'unzip']]
+assert ['tar', 'xf', 'a.tar'] in placement_views(['zzz', 'tar', 'xf', 'a.tar'])
+assert parse_placement(['cpio', '-t']) is None
+assert parse_placement(['cpio', '-o']) is None
+assert parse_placement(['cpio', '-i']) is not None
+assert not tar_extracts(['tar', 'tf', 'a.tar'])
+assert not tar_extracts(['tar', '-tf', 'a.tar', 'x.txt'])
+assert not tar_extracts(['tar', 'cf', 'a.tar', 'x.txt'])
+assert tar_extracts(['tar', 'xf', 'a.tar'])
+assert tar_extracts(['tar', '-xzf', 'a.tgz'])
+assert tar_extracts(['tar', '--extract', '-f', 'a.tar'])
+# git writes are placements, not just the program name.
+info = parse_placement(['git', 'clone', 'https://x/y.git', '/scratch/y'])
+assert info is not None and '/scratch/y' in info['dest_tokens'] and not info['uses_cwd'], info
+info = parse_placement(['git', 'clone', 'https://x/y.git'])
+assert info is not None and info['uses_cwd'], info
+info = parse_placement(['git', '-C', '/scratch', 'checkout', 'main'])
+assert info is not None and '/scratch' in info['dest_tokens'], info
+info = parse_placement(['git', 'worktree', 'add', '/scratch/w', 'main'])
+assert info is not None and '/scratch/w' in info['dest_tokens'], info
+assert parse_placement(['git', 'status']) is None
+assert parse_placement(['git', 'log', '-p']) is None
+# Link-following recursive readers.
+assert program_follows_links(['rg', '-L', 'x', '.'])
+assert program_follows_links(['rg', '--follow', 'x'])
+assert program_follows_links(['grep', '-R', 'x', '.'])
+assert program_follows_links(['grep', '-rS', 'x', '.'])
+assert program_follows_links(['find', '-L', '.'])
+assert program_follows_links(['cp', '-RL', 'a', 'b'])
+assert program_follows_links(['du', '-L', '.'])
+assert not program_follows_links(['rg', 'x', '.'])
+assert not program_follows_links(['grep', '-r', 'x', '.'])
+assert not program_follows_links(['cat', 'x'])
+assert link_following_reads_scratch(['rg', '-L', 'x', '/scratch'], lambda t: t.startswith('/scratch'), False)
+assert link_following_reads_scratch(['rg', '-L', 'x'], lambda t: False, True)
+assert not link_following_reads_scratch(['rg', '-L', 'x', '/elsewhere'], lambda t: t.startswith('/scratch'), False)
+assert not link_following_reads_scratch(['rg', 'x', '/scratch'], lambda t: t.startswith('/scratch'), False)
+assert link_following_reads_scratch(['env', 'rg', '-L', 'x', '/scratch'], lambda t: t.startswith('/scratch'), False)
+# One placement verdict: a regular-file move is no plant; a link, directory,
+# missing source or extraction into scratch is.
+import tempfile
+with tempfile.TemporaryDirectory() as td:
+    regular = os.path.join(td, 'f')
+    open(regular, 'w').close()
+    link = os.path.join(td, 'l')
+    os.symlink(td, link)
+    in_scratch = lambda t: t.startswith('/scratch')
+    lexical = lambda t: t
+    moved = lambda src: {'kind': 'mv', 'sources': [src], 'dest_tokens': ['/scratch/x'], 'uses_cwd': False}
+    assert not placement_plants_link(moved(regular), in_scratch, lexical)
+    assert placement_plants_link(moved(link), in_scratch, lexical)
+    assert placement_plants_link(moved(td), in_scratch, lexical)
+    assert placement_plants_link(moved(os.path.join(td, 'missing')), in_scratch, lexical)
+    assert not placement_plants_link(
+        {'kind': 'extract', 'sources': [], 'dest_tokens': ['/tmp/out'], 'uses_cwd': False}, in_scratch, lexical)
+    assert placement_plants_link(
+        {'kind': 'extract', 'sources': [], 'dest_tokens': ['/scratch/out'], 'uses_cwd': False}, in_scratch, lexical)
 "#,
         );
         let output = std::process::Command::new("python3")
