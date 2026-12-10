@@ -827,7 +827,13 @@ fn assert_working_directory_pre_trusted(source: &str, trusted: &[String], worksp
 pub(crate) enum AgyModelsProbeOutcome {
     Authenticated,
     Unauthenticated(crate::DriverAuthFailure),
-    ExecutionFailure { message: String },
+    ExecutionFailure {
+        message: String,
+        /// The probe ran and exited non-zero without a recognised sign-in
+        /// failure; callers that provision a home still treat it as unusable
+        /// credentials.
+        credentials_unavailable: bool,
+    },
 }
 
 pub(crate) fn probe_agy_models_outcome(environment: &AgyProcessEnvironment) -> AgyModelsProbeOutcome {
@@ -840,6 +846,7 @@ pub(crate) fn probe_agy_models_outcome(environment: &AgyProcessEnvironment) -> A
         Ok(env) => env,
         Err(err) => {
             return AgyModelsProbeOutcome::ExecutionFailure {
+                credentials_unavailable: false,
                 message: format!("resolving agy models probe environment: {err:#}"),
             };
         }
@@ -850,6 +857,7 @@ pub(crate) fn probe_agy_models_outcome(environment: &AgyProcessEnvironment) -> A
         .and_then(|()| crate::initial_prompt::write_private(environment.log_file(), b""))
     {
         return AgyModelsProbeOutcome::ExecutionFailure {
+            credentials_unavailable: false,
             message: format!("preparing agy models probe log: {err:#}"),
         };
     }
@@ -860,6 +868,7 @@ pub(crate) fn probe_agy_models_outcome(environment: &AgyProcessEnvironment) -> A
         Ok(output) => output,
         Err(err) => {
             return AgyModelsProbeOutcome::ExecutionFailure {
+                credentials_unavailable: false,
                 message: format!("agy models probe did not complete: {err:#}"),
             };
         }
@@ -868,6 +877,7 @@ pub(crate) fn probe_agy_models_outcome(environment: &AgyProcessEnvironment) -> A
         && let Err(err) = super::probe_capture::write_output(evidence_dir, "models", &output)
     {
         return AgyModelsProbeOutcome::ExecutionFailure {
+            credentials_unavailable: false,
             message: format!("writing agy models probe evidence: {err:#}"),
         };
     }
@@ -891,6 +901,7 @@ pub(crate) fn probe_agy_models_outcome(environment: &AgyProcessEnvironment) -> A
             } else {
                 AgyModelsProbeOutcome::ExecutionFailure {
                     message: err.to_string(),
+                    credentials_unavailable: err.is::<crate::DriverCredentialsUnavailable>(),
                 }
             }
         }
@@ -900,8 +911,14 @@ pub(crate) fn probe_agy_models_outcome(environment: &AgyProcessEnvironment) -> A
 pub(super) fn probe_agy_models(environment: &AgyProcessEnvironment) -> anyhow::Result<()> {
     match probe_agy_models_outcome(environment) {
         AgyModelsProbeOutcome::Authenticated => Ok(()),
-        AgyModelsProbeOutcome::Unauthenticated(failure) => bail!("{}", failure.reason),
-        AgyModelsProbeOutcome::ExecutionFailure { message } => bail!("{message}"),
+        AgyModelsProbeOutcome::Unauthenticated(failure) => {
+            bail!(crate::DriverCredentialsUnavailable::new("agy", failure.reason))
+        }
+        AgyModelsProbeOutcome::ExecutionFailure {
+            message,
+            credentials_unavailable: true,
+        } => bail!(crate::DriverCredentialsUnavailable::new("agy", message)),
+        AgyModelsProbeOutcome::ExecutionFailure { message, .. } => bail!("{message}"),
     }
 }
 

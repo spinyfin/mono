@@ -346,7 +346,7 @@ pub(crate) fn check_agy_auth(program: &Path, login_keychain: Option<&Path>) -> D
     match probe_agy_models_outcome(&env) {
         AgyModelsProbeOutcome::Authenticated => DriverAuthCheckOutcome::Authenticated,
         AgyModelsProbeOutcome::Unauthenticated(failure) => DriverAuthCheckOutcome::Unauthenticated(failure),
-        AgyModelsProbeOutcome::ExecutionFailure { message } => {
+        AgyModelsProbeOutcome::ExecutionFailure { message, .. } => {
             DriverAuthCheckOutcome::Inconclusive(sanitize_auth_reason(&message))
         }
     }
