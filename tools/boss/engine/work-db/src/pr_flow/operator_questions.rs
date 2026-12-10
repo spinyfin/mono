@@ -1,12 +1,10 @@
 //! Operator-question storage: the `operator_questions` table migrations,
-//! question insertion/withdrawal, and the `WorkDb` read/answer APIs.
+//! question insertion/withdrawal, and related re-exports. Read and answer
+//! APIs live in `crate::question_lookup`.
 
 use super::*;
 use crate::prerequisite_question::RestartOptions;
-use boss_protocol::{
-    OperatorAnswer, OperatorQuestion, OperatorQuestionError, OperatorQuestionRecord, OperatorQuestionStatus,
-    OperatorQuestionView,
-};
+use boss_protocol::{OperatorQuestion, OperatorQuestionError, OperatorQuestionStatus, OperatorQuestionView};
 
 #[path = "../question_dismissal.rs"]
 pub(crate) mod question_dismissal;
