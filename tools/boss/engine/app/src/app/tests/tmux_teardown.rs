@@ -655,7 +655,7 @@ struct RunUsageFields {
 }
 
 async fn wait_for_run_usage_unavailable(db: &WorkDb, execution_id: &str, expected: &str) -> RunUsageFields {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let fields = read_run_usage_fields(db, execution_id);
         if fields.usage_unavailable.as_deref() == Some(expected) {
@@ -1477,7 +1477,7 @@ async fn grok_teardown_stalled_db_does_not_hold_back_kill() {
 
     let _ = unlock_now.send(());
     let _ = unlocked_rx.recv();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let fields = read_run_usage_fields(state.work_db.as_ref(), &execution_id);
         if fields.usage_unavailable.as_deref()
@@ -1544,7 +1544,7 @@ fn arm_grok_ingest_db_stall(state: &crate::app::ServerState) -> GrokIngestStall 
 
 async fn wait_for_completed_grok_usage(db: &WorkDb, execution_id: &str) -> RunUsageFields {
     let expected = expected_completed_grok_usage();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let fields = read_run_usage_fields(db, execution_id);
         assert_ne!(

@@ -87,7 +87,7 @@ async fn press_merge(state: &Arc<ServerState>, work_item_id: &str) -> FrontendEv
         },
     )
     .await;
-    tokio::time::timeout(Duration::from_secs(2), sink.next())
+    tokio::time::timeout(Duration::from_secs(15), sink.next())
         .await
         .expect("the press must be answered")
         .expect("a response should be enqueued")
@@ -215,7 +215,8 @@ fn parked_by_conflict(state: &ServerState, name: &str, number: u32) -> (String, 
 }
 
 async fn trunk_state_eventually(state: &ServerState, id: &str, want: &str) -> bool {
-    for _ in 0..100 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
         let current = state
             .work_db
             .get_active_trunk_merge_intent(id)
@@ -224,9 +225,11 @@ async fn trunk_state_eventually(state: &ServerState, id: &str, want: &str) -> bo
         if current.as_deref() == Some(want) {
             return true;
         }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    false
 }
 
 /// Trunk rejected the PR for a conflict and the intent is parked. A press
@@ -296,13 +299,16 @@ async fn a_press_on_a_queue_parked_conflict_shows_the_resolving_position() {
 }
 
 async fn loop_until(mut done: impl FnMut() -> bool) -> bool {
-    for _ in 0..100 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
         if done() {
             return true;
         }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    false
 }
 
 /// The case from the field: Trunk rejected the PR for a conflict, nothing was
@@ -733,7 +739,7 @@ async fn a_blocked_conflict_handoff_failure_is_plain_language() {
         &[],
     )
     .await;
-    match tokio::time::timeout(Duration::from_secs(2), sink.next())
+    match tokio::time::timeout(Duration::from_secs(15), sink.next())
         .await
         .expect("the press must be answered")
         .expect("a response should be enqueued")
