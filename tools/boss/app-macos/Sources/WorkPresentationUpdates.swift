@@ -37,6 +37,8 @@ final class WorkPresentationUpdates {
             self?.liveDirty = true
             self?.schedule()
         }.store(in: &subscriptions)
+        observe(model.$automationsByProductID)
+        observe(model.$automationsFetchStateByProductID)
         observe(model.$products)
         observe(model.$projectsByProductID)
         observe(model.$tasksByProjectID)

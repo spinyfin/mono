@@ -516,6 +516,7 @@ extension ChatViewModel {
             context: WorkCardSnapshotContext(
                 column: column,
                 reviewGuideRequestInFlight: retryingReviewGuideRootTaskIDs.contains(task.id),
+                automationBadge: automationProvenance(for: task),
                 projectName: cardProjectBadge(for: task),
                 isSelected: isSelected,
                 runtime: runtime,

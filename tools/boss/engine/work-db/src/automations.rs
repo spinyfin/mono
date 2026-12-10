@@ -227,7 +227,7 @@ impl WorkDb {
         query_automation(&conn, id)?.with_context(|| format!("missing automation after disable: {id}"))
     }
 
-    /// Hard-delete an automation row. Also removes any `automation_runs` rows
+    /// Hard-delete an automation row and its runs and deduplication history.
     /// (ON DELETE CASCADE would handle this, but the FK is not `ON DELETE`
     /// constrained in the schema; we delete explicitly for safety).
     /// Tasks that were produced by this automation keep their
@@ -237,6 +237,10 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let _existing = query_automation(&tx, id).require("automation", id)?;
+        tx.execute(
+            "DELETE FROM automation_dedup_suppressions WHERE automation_id = ?1",
+            [id],
+        )?;
         tx.execute("DELETE FROM automation_runs WHERE automation_id = ?1", [id])?;
         tx.execute("DELETE FROM automations WHERE id = ?1", [id])?;
         tx.commit()?;

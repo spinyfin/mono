@@ -232,6 +232,7 @@ extension ChatViewModel {
             }
             guard acceptWorkTree(productID: product.id, requestID: requestID, revision: revision) else { return }
             guard acceptDoneSelection(doneMetadata, productID: product.id) else { return }
+            refreshAutomationProvenance(for: tasks + chores, productID: product.id)
             if doneMetadata.countsOnly,
                let base = doneMetadata.deltaBaseSequence,
                appliedWorkTreeSequenceByProductID[product.id] != base {

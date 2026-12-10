@@ -51,6 +51,7 @@ struct WorkCardRevisionRollup: Equatable, Identifiable {
 struct WorkCardSnapshotContext: Equatable {
     var column: WorkBoardColumnKey
     var reviewGuideRequestInFlight: Bool = false
+    var automationBadge: AutomationProvenancePresentation? = nil
     var projectName: String?
     var isSelected: Bool = false
     var runtime: WorkTaskRuntime? = nil
@@ -141,6 +142,7 @@ struct WorkCardSnapshot: Equatable {
     let hasInProgressCiFixRevision: Bool
     let hasAttachments: Bool
     let sourceAutomationId: String?
+    let automationBadge: AutomationProvenancePresentation?
     /// Engine-origin badge for revision cards (`nil` when operator-driven).
     let engineRevisionOrigin: EngineRevisionOrigin?
 
@@ -430,6 +432,7 @@ struct WorkCardSnapshot: Equatable {
             hasInProgressCiFixRevision: task.hasInProgressCiFixRevision,
             hasAttachments: task.hasAttachments,
             sourceAutomationId: task.sourceAutomationId,
+            automationBadge: context.automationBadge,
             engineRevisionOrigin: EngineRevisionOrigin(createdVia: task.createdVia),
             projectName: context.projectName,
             isSelected: context.isSelected,

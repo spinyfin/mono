@@ -912,6 +912,10 @@ mod floor_tests {
         type ExpectedStep = (&'static str, Box<dyn FnOnce(&Connection)>);
         let mut steps: Vec<ExpectedStep> = vec![
             (
+                super::super::schema_automation_provenance::MIGRATION_ID,
+                Box::new(|c| super::super::schema_automation_provenance::migrate(c).unwrap()),
+            ),
+            (
                 "00000000_0000_v033_postmortem_signals",
                 Box::new(|c| project_postmortem::migrate_project_postmortem_signals(c).unwrap()),
             ),

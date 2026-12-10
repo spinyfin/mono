@@ -87,6 +87,22 @@ impl WorkDb {
                 format!("review guide orientation needs the originating task, but task {root_task_id} does not exist")
             })?;
 
+        let source_automation = root
+            .source_automation_id
+            .as_deref()
+            .map(|id| {
+                automations::query_automation(&conn, id).map(|automation| match automation {
+                    Some(automation) => boss_review_guide::SourceAutomation::Present {
+                        label: automation.short_id.map(|id| format!("A{id}")).unwrap_or(automation.id),
+                        name: automation.name,
+                        standing_instruction: automation.standing_instruction,
+                    },
+                    None => boss_review_guide::SourceAutomation::Deleted,
+                })
+            })
+            .transpose()
+            .context("loading the creating automation for the review guide")?;
+
         let head_revision: Option<String> = conn
             .query_row(
                 "SELECT revision_task_id FROM pr_review_guide_revision_heads
@@ -159,6 +175,7 @@ impl WorkDb {
 
         Ok(GuideContext::builder()
             .slim_project(slim)
+            .maybe_source_automation(source_automation)
             .root(
                 RootTask::builder()
                     .name(root.name)
@@ -616,6 +633,77 @@ fn context_description(description: String, slim: bool) -> String {
 mod tests {
     use super::*;
     use crate::test_support::{create_product, open_db};
+
+    #[test]
+    fn automation_context_reads_current_record_and_preserves_deleted_provenance() {
+        let (_dir, db) = open_db();
+        let product = create_product(&db);
+        let task = db
+            .create_chore(
+                CreateChoreInput::builder()
+                    .product_id(&product)
+                    .name("Add tests")
+                    .build(),
+            )
+            .unwrap();
+        let render = || {
+            boss_review_guide::render_guide_context(
+                &db.review_guide_task_context(&task.id, "https://github.com/acme/widget/pull/4", "head")
+                    .unwrap(),
+            )
+        };
+        assert!(!render().contains("Creating automation"));
+        let automation = db
+            .create_automation(
+                CreateAutomationInput::builder()
+                    .product_id(&product)
+                    .name("Improve test coverage")
+                    .standing_instruction("Test missing behavior without changing product behavior.")
+                    .trigger(AutomationTrigger::Schedule {
+                        cron: "0 9 * * *".into(),
+                        timezone: "UTC".into(),
+                    })
+                    .build(),
+            )
+            .unwrap();
+        db.stamp_task_source_automation_for_test(&task.id, &automation.id, "todo")
+            .unwrap();
+        let text = render();
+        assert!(text.contains(&format!(
+            "Created by A{} · Improve test coverage.",
+            automation.short_id.unwrap()
+        )));
+        assert!(text.contains("Test missing behavior without changing product behavior."));
+        db.update_automation(
+            &automation.id,
+            AutomationPatch {
+                name: Some("Cover regressions".into()),
+                standing_instruction: Some("Cover regressions only.".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let text = render();
+        assert!(text.contains("Cover regressions"));
+        assert!(text.contains("Cover regressions only."));
+        assert!(!text.contains("Improve test coverage"));
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO automation_dedup_suppressions
+             (id, automation_id, surviving_task_id, attempted_name, matched_on, match_key, created_at)
+             VALUES ('suppression', ?1, ?2, 'Duplicate tests', 'name', 'tests', '0')",
+                params![automation.id, task.id],
+            )
+            .unwrap();
+        db.delete_automation(&automation.id).unwrap();
+        assert!(
+            db.list_automation_dedup_suppressions(&automation.id)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(render().contains("Created by a deleted automation."));
+    }
 
     #[test]
     fn slim_context_counts_beyond_the_control_cap_and_strips_only_treated_notes() {

@@ -294,6 +294,67 @@ final class AutomationHistoryTests: XCTestCase {
         await fulfillment(of: [received], timeout: 3)
     }
 
+    func testCardProvenanceTracksRenameDeletionAndNavigation() throws {
+        let (model, recorder) = makeModel()
+        var task = WorkTask(id: "card", productID: "prod", projectID: nil, kind: "chore",
+                            name: "Add tests", description: "", status: "todo", priority: "medium",
+                            ordinal: 0, prURL: nil, deletedAt: nil, createdAt: "0", updatedAt: "0")
+        task.sourceAutomationId = "a"
+        model.choresByProductID["prod"] = [task]
+        var source = automation("a")
+        source.shortID = 2
+        source.name = "Improve test coverage"
+        model.applyEventForTest(.automationsList(productID: "prod", automations: [source], openTaskCounts: [:]))
+        model.navigator.mode = .kanban
+        let row = WorkCardRenderState(model: model, id: task.id, column: .backlog, style: .classic)
+        let original = try XCTUnwrap(row.value?.snapshot.automationBadge)
+        XCTAssertEqual(original.label, "A2 · Improve test coverage")
+        XCTAssertEqual(original.automationID, "a")
+        XCTAssertTrue(original.tooltip.contains("Open on the Automations page"))
+        model.openSourceAutomation(for: task)
+        XCTAssertEqual(model.navigationMode, .automations)
+        XCTAssertEqual(model.selectedAutomationID, "a")
+        XCTAssertEqual(model.currentSelectedProductID, "prod")
+        source.name = "Cover regressions"
+        model.applyEventForTest(.automationUpdated(automation: source))
+        model.presentationUpdates.flush()
+        XCTAssertEqual(row.value?.snapshot.automationBadge?.label, "A2 · Cover regressions")
+        XCTAssertNotEqual(row.value?.snapshot.automationBadge, original)
+        model.applyEventForTest(.automationDeleted(automationID: "a"))
+        model.presentationUpdates.flush()
+        XCTAssertEqual(row.value?.snapshot.automationBadge?.label, "Created by a deleted automation")
+        XCTAssertNil(row.value?.snapshot.automationBadge?.automationID)
+        recorder.sent.removeAll()
+        model.openSourceAutomation(for: task)
+        XCTAssertTrue(recorder.sent.isEmpty)
+    }
+
+    func testCardProvenanceLoadingAndFailureAreNotReportedAsDeletion() {
+        let resolve = { (state: AutomationsFetchState?) in
+            AutomationProvenancePresentation.resolve(sourceID: "missing", automations: [], fetchState: state)
+        }
+        XCTAssertEqual(resolve(nil)?.label, "Loading automation…")
+        XCTAssertEqual(resolve(.loading)?.label, "Loading automation…")
+        XCTAssertEqual(resolve(.failed("Disconnected"))?.label, "Automation unavailable")
+        XCTAssertEqual(resolve(.loaded)?.label, "Created by a deleted automation")
+        XCTAssertNil(AutomationProvenancePresentation.resolve(sourceID: nil, automations: [], fetchState: .loaded))
+    }
+
+    func testWorkTreeLoadsCardAutomationWithoutOpeningItsPage() {
+        let (model, recorder) = makeModel()
+        var task = WorkTask(id: "card", productID: "prod", projectID: nil, kind: "chore",
+                            name: "Add tests", description: "", status: "todo", priority: "medium",
+                            ordinal: 0, prURL: nil, deletedAt: nil, createdAt: "0", updatedAt: "0")
+        task.sourceAutomationId = "a"
+        model.applyEventForTest(.workTree(product: model.products[0], projects: [], tasks: [], chores: [task],
+                                        taskRuntimes: [], dependencies: [], ideas: []))
+        XCTAssertEqual(recorder.sent.filter { $0["type"] as? String == "list_automations" }.count, 1)
+        XCTAssertTrue(recorder.historyIDs.isEmpty)
+        model.refreshAutomationProvenance(for: [task], productID: "prod")
+        XCTAssertEqual(recorder.sent.filter { $0["type"] as? String == "list_automations" }.count, 1,
+                       "Coalesce requests while the list is loading")
+    }
+
     private func resync(_ model: ChatViewModel) async {
         model.applyEventForTest(.resyncRequired)
         let settled = await model.waitForRefetchBurstsForTest()

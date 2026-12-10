@@ -18,6 +18,8 @@ use std::fmt;
 
 use boss_pr_template::{HeadingToken, parse_all_headings};
 
+mod automation;
+pub use automation::SourceAutomation;
 mod composition;
 mod context;
 mod slim_context;

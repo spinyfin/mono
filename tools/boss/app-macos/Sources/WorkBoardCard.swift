@@ -164,6 +164,7 @@ struct WorkBoardCardItem: View {
                 onDepBadgeHover: { hovering in
                     model.setDepBadgeHover(hovering ? task.id : nil)
                 },
+                onOpenAutomation: { model.openSourceAutomation(for: task) },
                 onRevisionBadgeHover: { hovering in
                     model.setRevisionBadgeHover(hovering ? task.id : nil)
                 },
@@ -474,6 +475,7 @@ struct WorkBoardCardView: View, @MainActor Equatable {
     /// Called with `true` when the pointer enters a Dependency badge
     /// (the text badge or the chain link icon); `false` on exit.
     var onDepBadgeHover: ((Bool) -> Void)? = nil
+    var onOpenAutomation: (() -> Void)? = nil
     /// Called with `true` when the pointer enters the "In revision" badge;
     /// `false` on exit.
     var onRevisionBadgeHover: ((Bool) -> Void)? = nil
@@ -587,7 +589,8 @@ struct WorkBoardCardView: View, @MainActor Equatable {
             }
             WorkBoardCardBadgeStrip(
                 slice: WorkBoardCardBadgeStripSlice(snapshot: snap),
-                onDepBadgeHover: onDepBadgeHover
+                onDepBadgeHover: onDepBadgeHover,
+                onOpenAutomation: onOpenAutomation
             )
             .equatable()
             WorkBoardCardStatusRow(

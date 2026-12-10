@@ -11,6 +11,8 @@
 
 use std::fmt::Write as _;
 
+use crate::SourceAutomation;
+
 /// Longest task description rendered verbatim. Descriptions longer than this
 /// are cut with an explicit marker so the prompt stays bounded.
 const MAX_DESCRIPTION_CHARS: usize = 8_000;
@@ -165,6 +167,8 @@ pub struct PostMergeReviewFollowup {
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 pub struct GuideContext {
     pub root: RootTask,
+    /// Resolved from the current automation record when generating the guide.
+    pub source_automation: Option<SourceAutomation>,
     #[builder(default)]
     pub slim_project: bool,
     /// Oldest first. Empty for a primary change with no revisions.
@@ -197,6 +201,10 @@ pub fn render_guide_context(context: &GuideContext) -> String {
         out.push_str("- Task description:\n\n");
         out.push_str(&quote_description(context.root.description.as_deref()));
         out.push('\n');
+    }
+
+    if let Some(automation) = &context.source_automation {
+        automation.render(&mut out);
     }
 
     if let Some(followup) = &context.post_merge_review_followup {
