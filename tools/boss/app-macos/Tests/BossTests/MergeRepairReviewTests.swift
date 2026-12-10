@@ -118,4 +118,68 @@ final class MergeRepairReviewTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(model.workErrorMessage).contains("Reopen the merge details"))
     }
 
+    func testLegacyRecoveredAndMissingDetailPopoversRenderActionableExplanationWithoutReferringToUnshownChanges() throws {
+        let legacy = BossMergeRepairCapture.legacyRecoveredStatus()
+        XCTAssertEqual(legacy.summary, "Merge: review needed")
+        XCTAssertTrue(legacy.detail.contains("too large to compare automatically"))
+        XCTAssertFalse(legacy.detail.localizedCaseInsensitiveContains("changes above"))
+        XCTAssertEqual(legacy.repairReview?.items.count, 2)
+
+        let missing = BossMergeRepairCapture.missingDetailStatus()
+        XCTAssertEqual(missing.summary, "Merge: review needed")
+        XCTAssertTrue(missing.detail.contains("before per-file difference details were recorded"))
+        XCTAssertFalse(missing.detail.contains("Inspect the file differences below."))
+        XCTAssertFalse(missing.detail.localizedCaseInsensitiveContains("changes above"))
+        XCTAssertEqual(missing.repairReview?.items.count, 0)
+        XCTAssertEqual(
+            WorkMergeRepairReview.filesURL(prURL: missing.link)?.absoluteString,
+            "https://github.com/spinyfin/mono/pull/4494/files"
+        )
+
+        for variant in [legacy, missing] {
+            let host = NSHostingView(rootView: WorkCardStatusPopoverContent(status: variant))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 340, height: 420),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            let size = host.fittingSize
+            XCTAssertGreaterThan(size.height, 80)
+            XCTAssertLessThanOrEqual(size.height, 420)
+            host.frame.size = size
+            host.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+        }
+
+        let missingDetailWindow = MergeRepairReviewWindow.makeWindow(
+            review: try XCTUnwrap(missing.repairReview),
+            prURL: missing.link,
+            actions: MergeRepairReviewActions(workItemID: "missing", presentConfirmation: {}, merge: {}, requestRevision: {})
+        )
+        defer { missingDetailWindow.close() }
+        let detailView = try XCTUnwrap(missingDetailWindow.contentView)
+        detailView.layoutSubtreeIfNeeded()
+        let detailBitmap = try XCTUnwrap(detailView.bitmapImageRepForCachingDisplay(in: detailView.bounds))
+        detailView.cacheDisplay(in: detailView.bounds, to: detailBitmap)
+        XCTAssertGreaterThan(detailBitmap.pixelsWide, 600)
+    }
+
+    func testCompatibilityFallbackNeverReferencesChangesAboveWhenNoChangesAreShown() {
+        var task = WorkTask(id: "compat", productID: "product", projectID: nil,
+                            kind: "chore", name: "Compat review", description: "", status: "in_review",
+                            priority: "medium", ordinal: nil, prURL: "https://github.com/example/repo/pull/4494",
+                            deletedAt: nil, createdAt: "", updatedAt: "")
+        task.mergeBlockingState = WorkMergeBlockingState(
+            kind: MergeBlockingKind.mergeBlocked,
+            badgeLabel: "Merge blocked",
+            statusLine: "Review before merging: The conflict fix needs your review before merging.",
+            tooltip: "Review before merging",
+            nextActor: "human",
+            nextStep: "Your action: review the changes above, then merge again.",
+            popoverTitle: "Merge blocked: review needed"
+        )
+        let merge = WorkCardStatus.build(task: task, context: WorkCardSnapshotContext(column: .review)).first { $0.id == .merge }!
+        XCTAssertFalse(merge.detail.localizedCaseInsensitiveContains("changes above"), merge.detail)
+        XCTAssertTrue(merge.detail.contains("changed files"), merge.detail)
+    }
 }

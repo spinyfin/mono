@@ -105,21 +105,149 @@ pub struct MergeRepairReviewItem {
     pub description: String,
 }
 
+pub const GENERIC_CONFLICT_REVIEW_SUMMARY: &str = "The conflict fix needs your review before merging.";
+pub const GENERIC_LATEST_REVIEW_SUMMARY: &str = "The latest changes need your review before merging.";
+pub const MISSING_REVIEW_DETAIL_SUMMARY: &str = "Automatic merge review paused without recorded file details.";
+pub const MISSING_REVIEW_DETAIL_CONCERN: &str = "Automatic merge review paused this pull request before per-file difference details were recorded, so no file list is available for this earlier result.";
+const UNUSABLE_REVIEW_SUMMARY: &str = "Automatic review could not produce a usable result.";
+const UNUSABLE_REVIEW_CONCERN: &str =
+    "Automatic review could not produce a usable result. Merging is paused because the changes have not been verified.";
+pub const HOLD_REVIEW_ITEM_DESCRIPTION: &str =
+    "Changed since approval; compare the conflict fix with the approved behavior";
+
 impl MergeRepairReview {
     pub fn fallback(detail: impl Into<String>) -> Self {
-        let detail = sanitize_review_text(detail.into());
-        Self {
-            summary: "The conflict fix needs your review before merging.".into(),
-            primary_concern: (!detail.trim().is_empty()).then(|| detail.clone()),
-            items: Vec::new(),
-            detail,
+        let raw = detail.into();
+        let trimmed = raw.trim();
+        if contains_raw_model_marker(trimmed) {
+            return recover_from_unvalidated_legacy(trimmed);
         }
+        if let Some(parsed) = parse_legacy_formatted_explanation(trimmed) {
+            return parsed;
+        }
+        let (reason, files) = extract_trailing_file_list(trimmed);
+        if !files.is_empty() && !reason.is_empty() {
+            return hold_from_reason_and_files(reason, files, trimmed);
+        }
+        if is_generic_review_placeholder(trimmed) {
+            return Self::missing_detail();
+        }
+        Self {
+            summary: GENERIC_CONFLICT_REVIEW_SUMMARY.into(),
+            primary_concern: Some(trimmed.to_owned()),
+            items: Vec::new(),
+            detail: trimmed.to_owned(),
+        }
+    }
+
+    pub fn missing_detail() -> Self {
+        Self {
+            summary: MISSING_REVIEW_DETAIL_SUMMARY.into(),
+            primary_concern: Some(MISSING_REVIEW_DETAIL_CONCERN.into()),
+            items: Vec::new(),
+            detail: format!(
+                "{MISSING_REVIEW_DETAIL_CONCERN} Compare the conflict-fix commits on the pull request with the approved changes, then accept the fix and request the merge or request a revision."
+            ),
+        }
+    }
+
+    /// Decode and normalize any persisted `merge_intent_review_attempts.detail` payload,
+    /// including pre-structured plain-text rows and legacy fallback JSON rows.
+    pub fn from_persisted(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(parsed) = serde_json::from_str::<Self>(trimmed) {
+            return Some(parsed.normalized());
+        }
+        if trimmed.starts_with('{') {
+            return Some(recover_from_unvalidated_legacy(trimmed));
+        }
+        Some(Self::fallback(trimmed).normalized())
+    }
+
+    /// Upgrade legacy persisted fields, strip rejected model output, and ensure valid summary/items.
+    pub fn normalized(mut self) -> Self {
+        if self.items.is_empty() {
+            let source = if contains_raw_model_marker(&self.detail) {
+                Some(self.detail.as_str())
+            } else {
+                self.primary_concern
+                    .as_deref()
+                    .filter(|concern| contains_raw_model_marker(concern))
+            };
+            if let Some(raw_unvalidated) = source {
+                return recover_from_unvalidated_legacy(raw_unvalidated);
+            }
+            if let Some(parsed) = parse_legacy_formatted_explanation(&self.detail) {
+                return parsed;
+            }
+            let (reason, files) = extract_trailing_file_list(self.detail.trim());
+            if !files.is_empty() && !reason.is_empty() {
+                return hold_from_reason_and_files(reason, files, self.detail.trim());
+            }
+        }
+        self = self.sanitized();
+        if self.primary_concern.as_ref().is_none_or(|c| c.trim().is_empty()) {
+            self.primary_concern = extract_primary_concern_section(&self.detail);
+        }
+        self.items.retain_mut(|item| {
+            let valid_file =
+                !item.file.is_empty() && item.file.chars().count() <= 512 && !item.file.contains(['\n', '\r', '`']);
+            if !valid_file {
+                return false;
+            }
+            if item.validation_error().is_some() || contains_raw_model_marker(&item.description) {
+                item.description = HOLD_REVIEW_ITEM_DESCRIPTION.into();
+            }
+            true
+        });
+        if self.items.is_empty() {
+            let detail_is_generic = is_generic_review_placeholder(&self.detail);
+            let concern_is_generic = self
+                .primary_concern
+                .as_deref()
+                .is_none_or(is_generic_review_placeholder);
+            if detail_is_generic && concern_is_generic && is_generic_review_placeholder(&self.summary) {
+                return Self::missing_detail();
+            }
+            if concern_is_generic && !detail_is_generic {
+                let first_line = self
+                    .detail
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty() && !is_generic_review_placeholder(line))
+                    .map(str::to_owned);
+                self.primary_concern = first_line;
+            }
+        }
+        if !self.is_valid() {
+            self.summary = if self.items.is_empty() {
+                GENERIC_CONFLICT_REVIEW_SUMMARY.into()
+            } else {
+                let unique_files = self
+                    .items
+                    .iter()
+                    .map(|item| item.file.as_str())
+                    .collect::<std::collections::HashSet<_>>()
+                    .len();
+                format!(
+                    "The conflict fix also changed behaviour in {unique_files} {}, so it needs your review before merging.",
+                    if unique_files == 1 { "file" } else { "files" }
+                )
+            };
+        }
+        self
     }
 
     /// Replace any rejected model output embedded in the explanation text with a plain explanation, so a card or detail window never shows it.
     pub fn sanitized(mut self) -> Self {
         self.detail = sanitize_review_text(self.detail);
         self.primary_concern = self.primary_concern.map(sanitize_review_text);
+        if contains_raw_model_marker(&self.summary) {
+            self.summary = UNUSABLE_REVIEW_SUMMARY.into();
+        }
         self
     }
 
@@ -149,15 +277,335 @@ impl MergeRepairReviewItem {
     }
 }
 
-fn sanitize_review_text(text: String) -> String {
-    if text.contains("Unvalidated model reply:")
+fn contains_raw_model_marker(text: &str) -> bool {
+    text.contains("Unvalidated model reply:")
         || text.contains("Unvalidated model output:")
         || text.trim_start().starts_with('{')
-    {
-        "Automatic review could not produce a usable result. Merging is paused because the changes have not been verified. Compare the latest changes with the approved changes, then accept them and request the merge or request a revision.".into()
+}
+
+fn sanitize_review_text(text: String) -> String {
+    if contains_raw_model_marker(&text) {
+        format!(
+            "{UNUSABLE_REVIEW_CONCERN} Compare the latest changes with the approved changes, then accept them and request the merge or request a revision."
+        )
     } else {
         text
     }
+}
+
+pub fn is_generic_review_placeholder(text: &str) -> bool {
+    let normalized = text.trim().trim_end_matches('.').to_ascii_lowercase();
+    normalized.is_empty()
+        || matches!(
+            normalized.as_str(),
+            "review before merging"
+                | "review before merging again"
+                | "the conflict fix needs your review before merging"
+                | "the latest changes need your review before merging"
+                | "merge request needs attention"
+        )
+}
+
+fn is_plausible_repo_path(candidate: &str) -> bool {
+    let trimmed = candidate.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().count() <= 512
+        && !trimmed.contains(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '\n' | '\r' | '`' | ':' | ';' | '(' | ')' | '{' | '}' | '"' | '\'')
+        })
+        && (trimmed.contains('/')
+            || trimmed.split_once('.').is_some_and(|(stem, ext)| {
+                !stem.is_empty() && !ext.is_empty() && ext.chars().all(|ch| ch.is_ascii_alphanumeric())
+            }))
+}
+
+fn extract_trailing_file_list(text: &str) -> (&str, Vec<String>) {
+    let trimmed = text.trim();
+    let Some(without_close) = trimmed.strip_suffix(')') else {
+        return (trimmed, Vec::new());
+    };
+    let last_brace = without_close.rfind('}');
+    let search_start = last_brace.map_or(0, |idx| idx + 1);
+    let Some(rel_open) = without_close[search_start..].rfind(" (") else {
+        return (trimmed, Vec::new());
+    };
+    let open_idx = search_start + rel_open;
+    let list_part = &without_close[open_idx + 2..];
+    let parts: Vec<&str> = list_part.split(", ").map(str::trim).collect();
+    if parts.is_empty() || !parts.iter().all(|part| is_plausible_repo_path(part)) {
+        return (trimmed, Vec::new());
+    }
+    (
+        without_close[..open_idx].trim(),
+        parts.into_iter().map(str::to_owned).collect(),
+    )
+}
+
+fn hold_from_reason_and_files(reason: &str, files: Vec<String>, original_detail: &str) -> MergeRepairReview {
+    let clean_reason = reason.trim();
+    MergeRepairReview {
+        summary: GENERIC_CONFLICT_REVIEW_SUMMARY.into(),
+        primary_concern: Some(clean_reason.to_owned()),
+        items: files
+            .into_iter()
+            .map(|file| MergeRepairReviewItem {
+                file,
+                description: HOLD_REVIEW_ITEM_DESCRIPTION.into(),
+            })
+            .collect(),
+        detail: original_detail.trim().to_owned(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LegacyUnvalidatedReply {
+    #[serde(default)]
+    decision: String,
+    #[serde(default)]
+    differences: Vec<LegacyUnvalidatedDifference>,
+    #[serde(default)]
+    primary_concern: String,
+    #[serde(default)]
+    files: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct LegacyUnvalidatedDifference {
+    #[serde(default)]
+    file: String,
+    #[serde(default)]
+    detail: String,
+}
+
+fn recover_from_unvalidated_legacy(raw: &str) -> MergeRepairReview {
+    let (before_files, trailing_files) = extract_trailing_file_list(raw);
+    let json_region = before_files
+        .find("Unvalidated model reply:")
+        .or_else(|| before_files.find("Unvalidated model output:"))
+        .map_or(before_files, |idx| &before_files[idx..]);
+    let parsed_reply = match (json_region.find('{'), json_region.rfind('}')) {
+        (Some(start), Some(end)) if start < end => {
+            serde_json::from_str::<LegacyUnvalidatedReply>(&json_region[start..=end]).ok()
+        }
+        _ => None,
+    };
+
+    let mut allowed_files = trailing_files;
+    let mut recovered_concern: Option<String> = None;
+    if let Some(reply) = parsed_reply.as_ref().filter(|r| r.decision == "needs_review") {
+        if allowed_files.is_empty() {
+            for file in &reply.files {
+                let trimmed = file.trim();
+                if is_plausible_repo_path(trimmed) && !allowed_files.iter().any(|existing| existing == trimmed) {
+                    allowed_files.push(trimmed.to_owned());
+                }
+            }
+        }
+        let concern = reply.primary_concern.trim();
+        if !concern.is_empty() && compact_review_text(concern, 300) && !contains_raw_model_marker(concern) {
+            recovered_concern = Some(concern.to_owned());
+        }
+    }
+
+    let mut items: Vec<MergeRepairReviewItem> = allowed_files
+        .iter()
+        .map(|file| MergeRepairReviewItem {
+            file: file.clone(),
+            description: HOLD_REVIEW_ITEM_DESCRIPTION.into(),
+        })
+        .collect();
+
+    if let Some(reply) = parsed_reply.as_ref().filter(|r| r.decision == "needs_review") {
+        for diff in &reply.differences {
+            let file = diff.file.trim();
+            if !allowed_files.iter().any(|allowed| allowed == file) {
+                continue;
+            }
+            let candidate = MergeRepairReviewItem {
+                file: file.to_owned(),
+                description: diff.detail.trim().to_owned(),
+            };
+            if candidate.validation_error().is_none()
+                && !contains_raw_model_marker(&candidate.description)
+                && let Some(existing) = items.iter_mut().find(|item| item.file == file)
+            {
+                *existing = candidate;
+            }
+        }
+    }
+
+    let detail = if items.is_empty() {
+        format!(
+            "{UNUSABLE_REVIEW_CONCERN} Compare the latest changes with the approved changes, then accept them and request the merge or request a revision."
+        )
+    } else {
+        format!(
+            "{UNUSABLE_REVIEW_CONCERN} Inspect the listed changes against the approved behavior, then accept the fix and request the merge or request a revision."
+        )
+    };
+    MergeRepairReview {
+        summary: UNUSABLE_REVIEW_SUMMARY.into(),
+        primary_concern: Some(recovered_concern.unwrap_or_else(|| UNUSABLE_REVIEW_CONCERN.into())),
+        items,
+        detail,
+    }
+}
+
+fn extract_primary_concern_section(detail: &str) -> Option<String> {
+    let mut in_concern = false;
+    for line in detail.lines() {
+        let trimmed = line.trim();
+        if trimmed == "Primary concern:" {
+            in_concern = true;
+            continue;
+        }
+        if in_concern {
+            if trimmed.is_empty() || matches!(trimmed, "Differences:" | "Files:") {
+                break;
+            }
+            if !contains_raw_model_marker(trimmed) {
+                return Some(trimmed.to_owned());
+            }
+            break;
+        }
+    }
+    None
+}
+
+fn strip_difference_kind_prefix(text: &str) -> &str {
+    for prefix in [
+        "Removed tests: ",
+        "Changed tests: ",
+        "Reverted docs: ",
+        "Behavior change: ",
+        "Other: ",
+    ] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            return rest.trim();
+        }
+    }
+    text.trim()
+}
+
+fn parse_legacy_formatted_explanation(text: &str) -> Option<MergeRepairReview> {
+    if !text.contains("\nDifferences:\n") && !text.contains("\nPrimary concern:\n") && !text.contains("\nFiles:\n") {
+        return None;
+    }
+    let mut section = "verdict";
+    let mut verdict = String::new();
+    let mut concern = String::new();
+    let mut scoped_diffs: Vec<(String, String)> = Vec::new();
+    let mut unscoped_diffs: Vec<String> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match line {
+            "Differences:" => {
+                section = "differences";
+                continue;
+            }
+            "Primary concern:" => {
+                section = "concern";
+                continue;
+            }
+            "Files:" => {
+                section = "files";
+                continue;
+            }
+            _ => {}
+        }
+        match section {
+            "verdict" if verdict.is_empty() && !contains_raw_model_marker(line) => {
+                verdict = line.to_owned();
+            }
+            "differences" => {
+                if let Some(bullet) = line.strip_prefix("- ") {
+                    if let Some(after_tick) = bullet.strip_prefix('`')
+                        && let Some((path, rest)) = after_tick.split_once('`')
+                        && is_plausible_repo_path(path)
+                    {
+                        let desc = rest
+                            .trim_start()
+                            .strip_prefix("— ")
+                            .or_else(|| rest.trim_start().strip_prefix("- "))
+                            .unwrap_or(rest.trim());
+                        let desc = strip_difference_kind_prefix(desc);
+                        scoped_diffs.push((path.to_owned(), desc.to_owned()));
+                    } else {
+                        unscoped_diffs.push(strip_difference_kind_prefix(bullet).to_owned());
+                    }
+                }
+            }
+            "concern" if concern.is_empty() && !contains_raw_model_marker(line) => {
+                concern = line.to_owned();
+            }
+            "files" => {
+                if let Some(bullet) = line.strip_prefix("- ") {
+                    let path = bullet.trim_matches('`').trim();
+                    if is_plausible_repo_path(path) && !files.iter().any(|existing| existing == path) {
+                        files.push(path.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut items: Vec<MergeRepairReviewItem> = Vec::new();
+    for (file, desc) in scoped_diffs {
+        let mut item = MergeRepairReviewItem {
+            file,
+            description: desc,
+        };
+        if item.validation_error().is_some() || contains_raw_model_marker(&item.description) {
+            item.description = HOLD_REVIEW_ITEM_DESCRIPTION.into();
+        }
+        items.push(item);
+    }
+    let single_unscoped = if files.len() == 1 && unscoped_diffs.len() == 1 {
+        Some(unscoped_diffs[0].as_str())
+    } else {
+        None
+    };
+    for file in files {
+        if items.iter().any(|existing| existing.file == file) {
+            continue;
+        }
+        let mut item = MergeRepairReviewItem {
+            file,
+            description: single_unscoped.unwrap_or(HOLD_REVIEW_ITEM_DESCRIPTION).to_owned(),
+        };
+        if item.validation_error().is_some() || contains_raw_model_marker(&item.description) {
+            item.description = HOLD_REVIEW_ITEM_DESCRIPTION.into();
+        }
+        items.push(item);
+    }
+
+    let primary_concern = if !concern.is_empty() {
+        Some(concern)
+    } else if !verdict.is_empty() && !is_generic_review_placeholder(&verdict) {
+        Some(verdict.clone())
+    } else {
+        None
+    };
+    let summary = if !verdict.is_empty() {
+        verdict
+    } else {
+        GENERIC_CONFLICT_REVIEW_SUMMARY.into()
+    };
+    Some(
+        MergeRepairReview {
+            summary,
+            primary_concern,
+            items,
+            detail: sanitize_review_text(text.to_owned()),
+        }
+        .normalized(),
+    )
 }
 
 fn summary_sentence_count(text: &str) -> usize {
@@ -405,5 +853,61 @@ mod tests {
             "Review before merging: src/lib.rs changes public behavior.",
         );
         assert!(!semantic_review.is_ci_budget_exhausted());
+    }
+
+    #[test]
+    fn from_persisted_upgrades_legacy_fallback_rows_and_recovers_validated_evidence() {
+        let oversize = serde_json::json!({
+            "summary": GENERIC_CONFLICT_REVIEW_SUMMARY,
+            "items": [],
+            "detail": "The approved and repaired patches are too large to compare automatically (1340112 bytes). (tools/boss/a.rs, tools/boss/b.rs)"
+        });
+        let parsed = MergeRepairReview::from_persisted(&oversize.to_string()).unwrap();
+        assert!(parsed.is_valid());
+        assert_eq!(
+            parsed.primary_concern.as_deref(),
+            Some("The approved and repaired patches are too large to compare automatically (1340112 bytes).")
+        );
+        assert_eq!(parsed.items.len(), 2);
+        assert_eq!(parsed.items[0].file, "tools/boss/a.rs");
+        assert_eq!(parsed.items[1].file, "tools/boss/b.rs");
+
+        let unvalidated_with_evidence = serde_json::json!({
+            "summary": GENERIC_CONFLICT_REVIEW_SUMMARY,
+            "items": [],
+            "detail": r#"Repair review must use short per-file descriptions and valid file paths. Unvalidated model reply: decision=needs_review, {"decision":"needs_review","verdict":"raw verdict","differences":[{"file":"tools/boss/a.rs","kind":"behavior_change","detail":"Drops retry bound"},{"file":"tools/boss/b.rs","kind":"other","detail":"Overlong before patch jargon that fails validation"}],"primary_concern":"The conflict fix drops the retry bound.","files":["tools/boss/a.rs","tools/boss/b.rs"]} (tools/boss/a.rs, tools/boss/b.rs)"#
+        });
+        let recovered = MergeRepairReview::from_persisted(&unvalidated_with_evidence.to_string()).unwrap();
+        assert!(recovered.is_valid());
+        assert_eq!(
+            recovered.primary_concern.as_deref(),
+            Some("The conflict fix drops the retry bound.")
+        );
+        assert_eq!(recovered.items.len(), 2);
+        assert_eq!(recovered.items[0].file, "tools/boss/a.rs");
+        assert_eq!(recovered.items[0].description, "Drops retry bound");
+        assert_eq!(recovered.items[1].file, "tools/boss/b.rs");
+        assert_eq!(recovered.items[1].description, HOLD_REVIEW_ITEM_DESCRIPTION);
+        let wire = serde_json::to_string(&recovered).unwrap();
+        assert!(!wire.contains("Unvalidated model"));
+        assert!(!wire.contains("raw verdict"));
+
+        let legacy_markdown = "The conflict fix alters queue retry admission.\n\nDifferences:\n- `tools/boss/queue.rs` — Behavior change: Skips the retry cooldown\n\nPrimary concern:\nQueue retries can fire immediately after rejection.\n\nFiles:\n- `tools/boss/queue.rs`\n- `tools/boss/tests.rs`";
+        let from_markdown = MergeRepairReview::from_persisted(legacy_markdown).unwrap();
+        assert!(from_markdown.is_valid());
+        assert_eq!(
+            from_markdown.primary_concern.as_deref(),
+            Some("Queue retries can fire immediately after rejection.")
+        );
+        assert_eq!(from_markdown.items.len(), 2);
+        assert_eq!(from_markdown.items[0].file, "tools/boss/queue.rs");
+        assert_eq!(from_markdown.items[0].description, "Skips the retry cooldown");
+        assert_eq!(from_markdown.items[1].file, "tools/boss/tests.rs");
+
+        let missing = MergeRepairReview::fallback(GENERIC_CONFLICT_REVIEW_SUMMARY);
+        assert!(missing.is_valid());
+        assert_eq!(missing.summary, MISSING_REVIEW_DETAIL_SUMMARY);
+        assert_eq!(missing.primary_concern.as_deref(), Some(MISSING_REVIEW_DETAIL_CONCERN));
+        assert!(missing.items.is_empty());
     }
 }

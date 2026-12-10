@@ -15,16 +15,25 @@ pub(crate) fn attach(
     chores: &mut [Task],
     runtimes: &HashMap<&str, &TaskRuntime>,
 ) {
+    let heads = load_current_heads(conn, tasks, chores).unwrap_or_else(|error| {
+        tracing::warn!(?error, "could not load pr heads for merge popovers");
+        HashMap::new()
+    });
     let reviews = load_reviews(conn, tasks, chores).unwrap_or_else(|error| {
         tracing::warn!(?error, "could not load compact repair reviews");
         HashMap::new()
     });
+    let conflict_files = load_conflict_files(conn, tasks, chores).unwrap_or_else(|error| {
+        tracing::warn!(?error, "could not load conflict files for merge popovers");
+        HashMap::new()
+    });
     for card in tasks.iter_mut().chain(chores.iter_mut()) {
         let hold = runtimes.get(card.id.as_str()).copied();
+        let current_head = heads.get(card.id.as_str()).map(String::as_str);
         card.merge_popover_status = ((card.pr_url.is_some() || card.revision_parent_pr_url.is_some())
             && !card.status.is_terminal())
         .then(|| {
-            let mut status = resolve(card, hold);
+            let mut status = resolve_with_head(card, hold, current_head);
             if status.repair_review.is_some()
                 && let Some(review) = card.merge_intent.as_ref().and_then(|i| reviews.get(&i.id))
             {
@@ -38,9 +47,72 @@ pub(crate) fn attach(
                         }),
                 );
             }
+            if let Some(mut review) = status.repair_review.clone()
+                && review.items.is_empty()
+                && let Some(files) = conflict_files.get(card.id.as_str())
+                && !files.is_empty()
+            {
+                review.items = files
+                    .iter()
+                    .map(|file| boss_protocol::MergeRepairReviewItem {
+                        file: file.clone(),
+                        description:
+                            "Conflicted during automatic rebase; compare the resolved file with the approved changes"
+                                .into(),
+                    })
+                    .collect();
+                if review.summary == boss_protocol::MISSING_REVIEW_DETAIL_SUMMARY {
+                    review.primary_concern = Some(
+                        "Automatic merge review paused this pull request before per-file review notes were recorded. These files had merge conflicts during the automatic repair."
+                            .into(),
+                    );
+                }
+                status = review_status(review);
+            }
             status
         });
     }
+}
+
+fn load_current_heads(
+    conn: &rusqlite::Connection,
+    tasks: &[Task],
+    chores: &[Task],
+) -> anyhow::Result<HashMap<String, String>> {
+    if !crate::schema_init::table_exists(conn, "tasks")?
+        || !crate::schema_init::table_has_column(conn, "tasks", "pr_head_sha")?
+    {
+        return Ok(HashMap::new());
+    }
+    let ids: Vec<&str> = tasks
+        .iter()
+        .chain(chores)
+        .filter(|t| {
+            (t.pr_url.is_some() || t.revision_parent_pr_url.is_some())
+                && !t.status.is_terminal()
+                && t.merge_intent.as_ref().is_some_and(|i| !i.is_active())
+        })
+        .map(|t| t.id.as_str())
+        .collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut statement = conn.prepare(
+        "SELECT t.id, NULLIF(TRIM(t.pr_head_sha), '')
+         FROM json_each(?1) wanted
+         JOIN tasks t ON t.id = wanted.value",
+    )?;
+    let rows = statement.query_map([serde_json::to_string(&ids)?], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
+    let mut result = HashMap::new();
+    for row in rows {
+        let (id, head) = row?;
+        if let Some(head) = head {
+            result.insert(id, head);
+        }
+    }
+    Ok(result)
 }
 
 /// One indexed batch read, bound to the exact intent and reviewed head.
@@ -49,6 +121,11 @@ fn load_reviews(
     tasks: &[Task],
     chores: &[Task],
 ) -> anyhow::Result<HashMap<String, boss_protocol::MergeRepairReview>> {
+    if !crate::schema_init::table_exists(conn, "merge_intent_review_attempts")?
+        || !crate::schema_init::table_exists(conn, "merge_intents")?
+    {
+        return Ok(HashMap::new());
+    }
     let ids: Vec<serde_json::Value> = tasks
         .iter()
         .chain(chores)
@@ -73,11 +150,84 @@ fn load_reviews(
     for row in rows {
         let (id, raw) = row?;
         if let Some(review) = raw
-            .and_then(|raw| serde_json::from_str::<boss_protocol::MergeRepairReview>(&raw).ok())
-            .filter(|review| review.is_valid())
-            .map(boss_protocol::MergeRepairReview::sanitized)
+            .as_deref()
+            .and_then(boss_protocol::MergeRepairReview::from_persisted)
         {
             result.insert(id, review);
+        }
+    }
+    Ok(result)
+}
+
+/// Fallback conflicted-file lookup from `conflict_resolutions` when an older or
+/// timed-out repair review row recorded no per-file breakdown of its own.
+fn load_conflict_files(
+    conn: &rusqlite::Connection,
+    tasks: &[Task],
+    chores: &[Task],
+) -> anyhow::Result<HashMap<String, Vec<String>>> {
+    if !crate::schema_init::table_exists(conn, "conflict_resolutions")?
+        || !crate::schema_init::table_has_column(conn, "conflict_resolutions", "conflict_diagnosis")?
+    {
+        return Ok(HashMap::new());
+    }
+    let wanted: Vec<serde_json::Value> = tasks
+        .iter()
+        .chain(chores)
+        .filter_map(|t| {
+            let intent = t.merge_intent.as_ref()?;
+            (intent.status == MERGE_INTENT_NEEDS_REVIEW).then(|| {
+                serde_json::json!({
+                    "work_item_id": t.id,
+                    "pr_url": intent.pr_url,
+                    "head": intent.decided_head_sha,
+                    "requested_at": intent.requested_at,
+                })
+            })
+        })
+        .collect();
+    if wanted.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut statement = conn.prepare(
+        "SELECT cr.work_item_id, cr.conflict_diagnosis
+         FROM json_each(?1) wanted
+         JOIN conflict_resolutions cr
+           ON cr.work_item_id = json_extract(wanted.value, '$.work_item_id')
+          AND cr.pr_url = json_extract(wanted.value, '$.pr_url')
+         WHERE cr.conflict_diagnosis IS NOT NULL
+           AND (
+               (json_extract(wanted.value, '$.head') IS NOT NULL
+                AND cr.head_sha_after = json_extract(wanted.value, '$.head'))
+               OR CAST(cr.created_at AS INTEGER) >= CAST(json_extract(wanted.value, '$.requested_at') AS INTEGER)
+           )
+         ORDER BY CAST(cr.created_at AS INTEGER) DESC, cr.rowid DESC",
+    )?;
+    let rows = statement.query_map([serde_json::to_string(&wanted)?], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut result: HashMap<String, Vec<String>> = HashMap::new();
+    for row in rows {
+        let (work_item_id, raw_json) = row?;
+        if result.contains_key(&work_item_id) {
+            continue;
+        }
+        let Ok(diagnosis) = serde_json::from_str::<boss_conflict_diagnosis::ConflictDiagnosis>(&raw_json) else {
+            continue;
+        };
+        let mut files = Vec::new();
+        for entry in diagnosis.files {
+            let path = entry.path.trim();
+            if !path.is_empty()
+                && path.chars().count() <= 512
+                && !path.contains(['\n', '\r', '`'])
+                && !files.iter().any(|existing| existing == path)
+            {
+                files.push(path.to_owned());
+            }
+        }
+        if !files.is_empty() {
+            result.insert(work_item_id, files);
         }
     }
     Ok(result)
@@ -112,7 +262,12 @@ fn review_status_for_kind(review: boss_protocol::MergeRepairReview, review_fix: 
     }
 }
 
+#[cfg(test)]
 pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePopoverStatus {
+    resolve_with_head(task, review_hold, None)
+}
+
+fn resolve_with_head(task: &Task, review_hold: Option<&TaskRuntime>, current_head: Option<&str>) -> MergePopoverStatus {
     let status = |summary: &str, detail: &str, tone: &str| MergePopoverStatus {
         repair_review: None,
         summary: summary.into(),
@@ -175,7 +330,7 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
     let ended_intent = task
         .merge_intent
         .as_ref()
-        .filter(|i| !i.is_active() && !crate::merge_blocking::ended_intent_suppressed(task, i, None));
+        .filter(|i| !i.is_active() && !crate::merge_blocking::ended_intent_suppressed(task, i, current_head));
     if kind == Some("resolving_conflict") || queue == Some("resolving_conflicts") {
         return status(
             "Merge: resolving conflicts",
@@ -446,10 +601,15 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
                 "progress",
             );
         }
-        if blocking.kind == "merge_blocked"
-            && let Some(intent) = ended_intent.filter(|i| i.reason.is_some() || i.detail.is_some())
-        {
-            return resolve_ended_intent(task, intent, Some(&blocking.status_line), "attention");
+        if blocking.kind == "merge_blocked" {
+            if let Some(intent) = ended_intent.filter(|i| i.reason.is_some() || i.detail.is_some()) {
+                return resolve_ended_intent(task, intent, Some(&blocking.status_line), "attention");
+            }
+            if blocking.popover_title.as_deref() == Some("Merge blocked: review needed")
+                || blocking.status_line.starts_with("Review before merging")
+            {
+                return resolve_needs_review_detail(task, &blocking.status_line);
+            }
         }
         let action = blocking
             .next_step
@@ -711,10 +871,21 @@ fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
         tone: "attention".into(),
     };
     let mut text = raw.trim();
+    let normalized_older_head;
     if text.starts_with("For older head ")
         && let Some((_, rest)) = text.split_once(':')
     {
         text = rest.trim();
+    } else if let Some(rest) = text.strip_prefix("Review before merging again (older head ")
+        && let Some((_, detail)) = rest.split_once("):")
+    {
+        normalized_older_head = format!("Review before merging again: {}", detail.trim());
+        text = &normalized_older_head;
+    } else if let Some(rest) = text.strip_prefix("Review before merging (older head ")
+        && let Some((_, detail)) = rest.split_once("):")
+    {
+        normalized_older_head = format!("Review before merging: {}", detail.trim());
+        text = &normalized_older_head;
     }
     if let Some(rest) = text.strip_prefix("Merge cancelled:") {
         let cause = sanitize_cause(rest);
@@ -842,7 +1013,9 @@ fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
             );
         }
         let mut review = boss_protocol::MergeRepairReview::fallback(rest.trim());
-        review.summary = "The latest changes need your review before merging.".into();
+        if review.summary != boss_protocol::MISSING_REVIEW_DETAIL_SUMMARY {
+            review.summary = boss_protocol::GENERIC_LATEST_REVIEW_SUMMARY.into();
+        }
         return review_status(review);
     }
     if let Some(rest) = text.strip_prefix(crate::merge_intent_continuation::REVIEW_FIX_REVIEW_PREFIX) {
@@ -867,22 +1040,33 @@ fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
             );
         }
         if lower.contains("repair review did not finish") {
-            return status(
-                "Merge: review needed",
-                "Automatic review of the repair did not finish, so the conflict fix has not been verified.\nCompare the conflict-fix commits with the approved behavior. Accept the fix and request the merge, or request a revision."
-                    .into(),
-            );
+            let concern = "Automatic review of the repair did not finish, so the conflict fix has not been verified.";
+            return review_status(boss_protocol::MergeRepairReview {
+                summary: "Automatic review of the repair did not finish.".into(),
+                primary_concern: Some(concern.into()),
+                items: Vec::new(),
+                detail: format!(
+                    "{concern} Compare the conflict-fix commits with the approved behavior, then accept the fix and request the merge or request a revision."
+                ),
+            });
         }
         if lower.contains("repair review failed three times") {
-            return status(
-                "Merge: review needed",
-                "Automatic review of the repair failed after three attempts, so the conflict fix has not been verified.\nCompare the conflict-fix commits with the approved behavior. Accept the fix and request the merge, or request a revision.".into(),
-            );
+            let concern = "Automatic review of the repair failed after three attempts, so the conflict fix has not been verified.";
+            return review_status(boss_protocol::MergeRepairReview {
+                summary: "Automatic review of the repair failed after three attempts.".into(),
+                primary_concern: Some(concern.into()),
+                items: Vec::new(),
+                detail: format!(
+                    "{concern} Compare the conflict-fix commits with the approved behavior, then accept the fix and request the merge or request a revision."
+                ),
+            });
         }
         return repair_review_status(rest);
     }
     let mut review = boss_protocol::MergeRepairReview::fallback(text.trim());
-    review.summary = "The latest changes need your review before merging.".into();
+    if review.summary != boss_protocol::MISSING_REVIEW_DETAIL_SUMMARY {
+        review.summary = boss_protocol::GENERIC_LATEST_REVIEW_SUMMARY.into();
+    }
     review_status(review)
 }
 
@@ -997,7 +1181,13 @@ fn sanitize_cause(cause: &str) -> String {
 // comparisons added by the merge gate for older clients.
 fn with_action(cause: &str, action: &str) -> String {
     let cause = sanitize_cause(cause);
-    let action = capitalize_first(action.trim().strip_prefix("Your action: ").unwrap_or(action.trim()));
+    let stripped = action.trim().strip_prefix("Your action: ").unwrap_or(action.trim());
+    let sanitized = if stripped.to_ascii_lowercase().contains("review the changes above") {
+        "Open the pull request to inspect the changes, then request the merge again."
+    } else {
+        stripped
+    };
+    let action = capitalize_first(sanitized);
     format!("{cause}\n{action}")
 }
 
