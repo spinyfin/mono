@@ -120,7 +120,8 @@ pub struct LiveCoordinatorContextReading {
 }
 
 /// Output of one [`CoordinatorUsageSource::collect`] pass.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, bon::Builder)]
+#[builder(on(String, into))]
 pub struct CoordinatorUsageCollection {
     /// Sessions whose slices changed (or were newly discovered) and should be
     /// persisted to `WorkDb`.

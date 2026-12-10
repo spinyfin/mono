@@ -75,7 +75,8 @@ pub(super) struct CoordinatorState {
     pub(super) reset_in_flight: Arc<AtomicBool>,
     /// Threshold and cooldown for automatic context-size rotation.
     #[builder(default)]
-    pub(super) size_rotation_gate: Arc<StdMutex<boss_engine_runtime::coordinator_tmux::size_rotation::CoordinatorSizeRotationGate>>,
+    pub(super) size_rotation_gate:
+        Arc<StdMutex<boss_engine_runtime::coordinator_tmux::size_rotation::CoordinatorSizeRotationGate>>,
     /// The handoff credential delivery to the coordinator's main inbox that
     /// awaits confirmation, keyed to the session it targets, so adoption and
     /// `boss handoff show --redeliver` do not queue the same credential twice for one

@@ -221,7 +221,8 @@ async fn manual_reset_applies_coordinator_autocompact_window_and_clears_it_when_
     );
     wait_until("first reset finishes", || {
         !f.state
-            .coordinator.reset_in_flight
+            .coordinator
+            .reset_in_flight
             .load(std::sync::atomic::Ordering::Acquire)
     })
     .await;
@@ -394,7 +395,8 @@ async fn size_rotation_applies_at_next_session_honors_kill_switch_and_backs_off_
     let attached_enrolled = await_recreate_and_ack_attach(&f.state, &f.sink, "enroll-reset").await;
     wait_until("enroll reset finishes", || {
         !f.state
-            .coordinator.reset_in_flight
+            .coordinator
+            .reset_in_flight
             .load(std::sync::atomic::Ordering::Acquire)
     })
     .await;

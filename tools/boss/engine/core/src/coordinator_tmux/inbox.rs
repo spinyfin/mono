@@ -129,7 +129,12 @@ pub const COORDINATOR_AUTO_COMPACT_WINDOW: &str = "150k";
 
 /// Shared production command. The brief is never part of it: the terminal
 /// relay delivers it from a private file (see [`relay_launch_command`]).
-fn coordinator_launch_command(executable: &str, model: &str, effort: Option<&str>, auto_compact_window: Option<&str>) -> String {
+fn coordinator_launch_command(
+    executable: &str,
+    model: &str,
+    effort: Option<&str>,
+    auto_compact_window: Option<&str>,
+) -> String {
     let effort_arg = non_default_effort(effort)
         .map(|level| format!(" --effort {}", boss_ssh_transport::shell_quote(level)))
         .unwrap_or_default();
@@ -154,17 +159,33 @@ pub fn relay_launch_command(input_dir: &Path, executable: &str, model: &str) -> 
 }
 
 /// Launch with an explicit effort setting.
-pub fn relay_launch_command_with_effort(input_dir: &Path, executable: &str, model: &str, effort: Option<&str>) -> String {
+pub fn relay_launch_command_with_effort(
+    input_dir: &Path,
+    executable: &str,
+    model: &str,
+    effort: Option<&str>,
+) -> String {
     relay_launch_command_with_effort_and_autocompact(input_dir, executable, model, effort, None)
 }
 
 /// Launch with an auto-compact window override.
-pub fn relay_launch_command_with_autocompact(input_dir: &Path, executable: &str, model: &str, auto_compact_window: Option<&str>) -> String {
+pub fn relay_launch_command_with_autocompact(
+    input_dir: &Path,
+    executable: &str,
+    model: &str,
+    auto_compact_window: Option<&str>,
+) -> String {
     relay_launch_command_with_effort_and_autocompact(input_dir, executable, model, None, auto_compact_window)
 }
 
 /// Launch with both effort and auto-compact settings.
-pub fn relay_launch_command_with_effort_and_autocompact(input_dir: &Path, executable: &str, model: &str, effort: Option<&str>, auto_compact_window: Option<&str>) -> String {
+pub fn relay_launch_command_with_effort_and_autocompact(
+    input_dir: &Path,
+    executable: &str,
+    model: &str,
+    effort: Option<&str>,
+    auto_compact_window: Option<&str>,
+) -> String {
     let driver_command = coordinator_launch_command(executable, model, effort, auto_compact_window);
     format!(
         "exec {}",

@@ -1,4 +1,7 @@
-use crate::{ApplicableDrivers, EXPERIMENT_FLAG_CATEGORY, ExperimentFocus, ExperimentLane, ExperimentSpec, FeatureFlagSpec, QualificationSource};
+use crate::{
+    ApplicableDrivers, EXPERIMENT_FLAG_CATEGORY, ExperimentFocus, ExperimentLane, ExperimentSpec, FeatureFlagSpec,
+    QualificationSource,
+};
 
 pub const COORDINATOR_AUTOCOMPACT_EXPERIMENT: &str = "coordinator_autocompact";
 pub const RANK: u32 = 455;

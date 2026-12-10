@@ -59,8 +59,8 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
                         .clone();
                 let launch_experiments =
                     crate::app::sessions::coordinator_launch_experiments(&coordinator_supervisor_state.feature_flags);
-        let desired_model = coordinator_supervisor_state.effective_coordinator_model();
-        let desired_effort = coordinator_supervisor_state.effective_coordinator_effort();
+                let desired_model = coordinator_supervisor_state.effective_coordinator_model();
+                let desired_effort = coordinator_supervisor_state.effective_coordinator_effort();
                 let restart = match working_directory {
                     Some(working_directory) => Some(
                         boss_engine_runtime::coordinator_tmux::restart_if_dead_with_chat(
