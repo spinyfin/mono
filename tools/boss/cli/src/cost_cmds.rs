@@ -2,6 +2,7 @@
 //! token spend. See `boss cost --help` and `Commands::Cost`'s doc
 //! comment for the token-vs-USD contract.
 
+use crate::cost_quota_cmds::{CostQuotaArgs, run_cost_quota_command};
 use crate::cost_review_yield::CostReviewYieldArgs;
 use crate::*;
 
@@ -9,12 +10,18 @@ use crate::*;
 pub(crate) enum CostCommand {
     /// Compare Sol-eligible PRs by Sol/Astra arm, including revisions and retries.
     Sol,
-    /// PR-family outcomes per arm of one token experiment, plus each experiment's
-    /// standing. Omit the key to treat every family as one arm.
+    /// PR-family outcomes per arm of one token experiment, and every
+    /// registered experiment with where it stands: off, split, all, held by
+    /// its lane, or waiting on a required flag. Without a key, the outcomes of
+    /// every PR family as a single arm.
     Experiment(CostExperimentArgs),
-    /// Token cost for one work item across every execution and run it has had.
+    /// Token cost for one work item, aggregated across every execution
+    /// and run it has ever had. The natural companion to `boss task
+    /// show` / `boss chore show`.
     Task(CostTaskArgs),
-    /// Token cost in a time window, grouped by execution kind, model, reasoning, and effort.
+    /// Token cost recorded in a time window, broken down by execution
+    /// kind, model, reasoning mode, and effort level — the groupings
+    /// that answer "where did the budget go."
     Window(CostWindowArgs),
     /// Provider quota change over a window beside engine token totals for the same intervals.
     Quota(CostQuotaArgs),
@@ -23,9 +30,16 @@ pub(crate) enum CostCommand {
     /// run-history listing (including unmeasured/zero-token runs and
     /// driver/status/kind filters), use `boss runs list`.
     Top(CostTopArgs),
-    /// Run-grain token usage as a task → execution → run tree. Unrecorded tokens print as unknown, never zero.
+    /// Run-grain token usage in a time window as a task → execution → run
+    /// tree with the driver and model each execution and run used. Every
+    /// figure is computed by the engine; runs with no recorded tokens are
+    /// shown as unknown, never as zero. A task's revisions roll up under its
+    /// chain root: the root shows its own tokens and the chain's inclusive
+    /// total, and list totals count each run once.
     Rows(CostRowsArgs),
-    /// Bucketed token usage with engine-computed normalizer ratios and range coverage notes.
+    /// Bucketed token usage over time with engine-computed normalizer ratios
+    /// (tokens per run, per completed execution, per active hour, per
+    /// completed task, per distinct PR) and range coverage notes.
     Series(CostSeriesArgs),
     /// What automated reviews found in a time window and what came of it:
     /// per review round and reviewer role, the findings by severity and
@@ -76,15 +90,21 @@ pub(crate) fn parse_usage_filter(input: &str) -> Result<boss_protocol::UsageFilt
 
 #[derive(Debug, Clone, Args)]
 pub(crate) struct CostExperimentArgs {
-    /// Experiment key (for example `worker_autocompact`). Retired keys still read recorded executions. Omit to list experiments.
+    /// The experiment to read, by key (for example `worker_autocompact`). A
+    /// key that is no longer registered, including a retired one such as
+    /// `batched_search`, still reads from what its executions recorded. Omit
+    /// it to list the experiments and read every PR family as one arm.
     #[arg(value_name = "EXPERIMENT")]
     pub(crate) key: Option<String>,
 
-    /// First-launch lower bound: RFC3339 or relative (`24h`, `7d`, `2w`). Omitted: all-time.
+    /// Include only PR families whose first launch is at or after this bound:
+    /// an RFC3339 timestamp (e.g. `2026-07-01T00:00:00Z`) or a relative
+    /// duration ago (`24h`, `7d`, `2w`). Omitted: all-time.
     #[arg(long)]
     pub(crate) since: Option<String>,
 
-    /// First-launch upper bound, same formats as `--since`. Omitted: no upper bound.
+    /// Include only PR families whose first launch is before this bound, same
+    /// accepted formats as `--since`. Omitted: no upper bound.
     #[arg(long)]
     pub(crate) until: Option<String>,
 
@@ -101,15 +121,24 @@ pub(crate) struct CostExperimentArgs {
 
 #[derive(Debug, Clone, Args)]
 pub(crate) struct CostTaskArgs {
-    /// Task/chore id: primary (`task_…`), friendly (`42`, `#42`), or cross-product (`boss/42`).
+    /// Task/chore id. Accepts: primary id (`task_…`), friendly short id
+    /// (case-insensitive `t`-prefixed form, `42`, or `#42`), or
+    /// cross-product form (`boss/42` or `boss/#42`). Globally unique
+    /// short ids resolve without `--product`.
     #[arg(value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
     pub(crate) id: String,
 
-    /// Product slug or id for a short id that is not globally unique.
+    /// Resolve a friendly short id (`42` or `#42`) against this product
+    /// (slug or id). Optional when the short id is globally unique.
+    /// Ignored when the selector already embeds a product slug or is a
+    /// primary id.
     #[arg(long)]
     pub(crate) product: Option<String>,
 
-    /// Estimated USD from the engine pricing table. Never billing truth.
+    /// Include an estimated USD figure alongside the token totals,
+    /// priced from `boss-engine`'s human-maintained pricing table
+    /// (`tools/boss/engine/core/src/cost_pricing.rs`). Always labelled
+    /// as an estimate in the output — never billing truth.
     #[arg(long)]
     pub(crate) usd: bool,
 
@@ -120,11 +149,14 @@ pub(crate) struct CostTaskArgs {
 
 #[derive(Debug, Clone, Args)]
 pub(crate) struct CostWindowArgs {
-    /// Window start: RFC3339 or relative (`24h`, `7d`, `2w`).
+    /// Start of the window: an RFC3339 timestamp (e.g.
+    /// `2026-07-01T00:00:00Z`) or a relative duration ago (`24h`, `7d`,
+    /// `2w`).
     #[arg(long)]
     pub(crate) since: String,
 
-    /// Window end, same formats as `--since`. Defaults to now.
+    /// End of the window, same accepted formats as `--since`. Defaults
+    /// to now.
     #[arg(long)]
     pub(crate) until: Option<String>,
 
@@ -139,30 +171,15 @@ pub(crate) struct CostWindowArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub(crate) struct CostQuotaArgs {
-    /// Window start: RFC3339 or relative (`24h`, `7d`, `2w`).
-    #[arg(long)]
-    pub(crate) since: String,
-
-    /// Window end, same formats as `--since`. Defaults to now.
-    #[arg(long)]
-    pub(crate) until: Option<String>,
-
-    /// Print report timestamps in UTC instead of this host's local time.
-    #[arg(long)]
-    pub(crate) utc: bool,
-    /// Show per-model token details for each interval.
-    #[arg(long)]
-    pub(crate) by_model: bool,
-}
-
-#[derive(Debug, Clone, Args)]
 pub(crate) struct CostTopArgs {
-    /// Window start: RFC3339 or relative (`24h`, `7d`, `2w`).
+    /// Start of the window: an RFC3339 timestamp (e.g.
+    /// `2026-07-01T00:00:00Z`) or a relative duration ago (`24h`, `7d`,
+    /// `2w`).
     #[arg(long)]
     pub(crate) since: String,
 
-    /// Window end, same formats as `--since`. Defaults to now.
+    /// End of the window, same accepted formats as `--since`. Defaults
+    /// to now.
     #[arg(long)]
     pub(crate) until: Option<String>,
 
@@ -182,24 +199,38 @@ pub(crate) struct CostTopArgs {
 
 #[derive(Debug, Clone, Args)]
 pub(crate) struct CostRowsArgs {
-    /// Experiment for `experiment_arm` grouping. Omit to use the whole recorded arm set.
-    /// Values: treatment, control, stopped, not_applicable, not_enrolled, not_recorded.
+    /// Select the experiment for experiment_arm grouping and filters. Without
+    /// this option the dimension is the whole recorded arm set. Selected values:
+    /// treatment, control, stopped, not_applicable, not_enrolled, not_recorded.
     #[arg(long, value_name = "KEY")]
     pub(crate) experiment: Option<String>,
 
-    /// Window start: RFC3339 or relative (`24h`, `7d`, `2w`).
+    /// Start of the window: an RFC3339 timestamp (e.g.
+    /// `2026-07-01T00:00:00Z`) or a relative duration ago (`24h`, `7d`,
+    /// `2w`).
     #[arg(long)]
     pub(crate) since: String,
 
-    /// Window end, same formats as `--since`. Defaults to now.
+    /// End of the window, same accepted formats as `--since`. Defaults
+    /// to now.
     #[arg(long)]
     pub(crate) until: Option<String>,
 
-    /// Group by up to two dimensions, outermost first (e.g. `driver,model`).
+    /// Group runs by up to two dimensions, outermost first (e.g.
+    /// `driver,model`). Dimensions: product, project, task_kind,
+    /// execution_kind, spend_class, driver, model, effort, reasoning,
+    /// task_status, execution_status, end_reason, coverage, host,
+    /// experiment_arm, pipeline_stage. Reasoning is the task's current
+    /// setting; the launch tuple does not record it.
     #[arg(long, value_delimiter = ',', value_name = "DIMENSION")]
     pub(crate) group_by: Vec<boss_protocol::UsageDimension>,
 
-    /// Keep runs matching DIMENSION=VALUE[,VALUE…]. Repeat to AND dimensions.
+    /// Keep runs whose value for DIMENSION is one of the listed values, e.g.
+    /// `--filter driver=claude,codex`. Repeat to filter on several
+    /// dimensions: filters AND across dimensions and OR within one.
+    /// Repeating the same dimension unions its values, so
+    /// `--filter driver=claude --filter driver=codex` equals
+    /// `--filter driver=claude,codex`.
     #[arg(long = "filter", value_name = "DIMENSION=VALUE[,VALUE…]", value_parser = parse_usage_filter)]
     pub(crate) filters: Vec<boss_protocol::UsageFilter>,
 
@@ -225,20 +256,26 @@ pub(crate) struct CostRowsArgs {
 
 #[derive(Debug, Clone, Args)]
 pub(crate) struct CostSeriesArgs {
-    /// Experiment for `experiment_arm` grouping. Omit to use the whole recorded arm set.
-    /// Values: treatment, control, stopped, not_applicable, not_enrolled, not_recorded.
+    /// Select the experiment for experiment_arm grouping and filters. Without
+    /// this option the dimension is the whole recorded arm set. Selected values:
+    /// treatment, control, stopped, not_applicable, not_enrolled, not_recorded.
     #[arg(long, value_name = "KEY")]
     pub(crate) experiment: Option<String>,
 
-    /// Window start: RFC3339 or relative (`24h`, `7d`, `90d`).
+    /// Start of the window: an RFC3339 timestamp (e.g.
+    /// `2026-07-01T00:00:00Z`) or a relative duration ago (`24h`, `7d`,
+    /// `90d`).
     #[arg(long)]
     pub(crate) since: String,
 
-    /// Window end, same formats as `--since`. Defaults to now.
+    /// End of the window, same accepted formats as `--since`. Defaults
+    /// to now.
     #[arg(long)]
     pub(crate) until: Option<String>,
 
-    /// Bucket width: `hour`, `day`, `week`, or `month`. Omitted: engine chooses.
+    /// Bucket width: `hour`, `day`, `week`, or `month` (UTC calendar months).
+    /// Omitted lets the engine choose from the window span and coarsen at the
+    /// 5,000-cell cap. All bucket starts are UTC-aligned (week = Monday).
     #[arg(long, value_name = "WIDTH")]
     pub(crate) bucket: Option<boss_protocol::UsageBucketWidth>,
 
@@ -247,7 +284,9 @@ pub(crate) struct CostSeriesArgs {
     #[arg(long, value_name = "DIMENSION")]
     pub(crate) group_by: Option<boss_protocol::UsageDimension>,
 
-    /// Keep facts matching DIMENSION=VALUE[,VALUE…]. Repeat to AND dimensions.
+    /// Keep facts whose value for DIMENSION is one of the listed values, e.g.
+    /// `--filter driver=claude,codex`. Repeat to filter on several dimensions
+    /// (AND across dimensions, OR within one).
     #[arg(long = "filter", value_name = "DIMENSION=VALUE[,VALUE…]", value_parser = parse_usage_filter)]
     pub(crate) filters: Vec<boss_protocol::UsageFilter>,
 
@@ -371,28 +410,7 @@ pub(crate) async fn run_cost_command(command: CostCommand, ctx: &RunContext) -> 
                 print_window_cost_report(&report, &tz)
             })
         }
-        CostCommand::Quota(args) => {
-            let (since_epoch_s, until_epoch_s) = resolve_window(&args.since, args.until.as_deref())?;
-            let response = client
-                .send_request(&FrontendRequest::GetDriverQuotaUsage {
-                    refresh: false,
-                    since_epoch_s: Some(since_epoch_s),
-                    until_epoch_s: Some(until_epoch_s),
-                })
-                .await
-                .map_err(CliError::internal)?;
-            let snapshot = match response {
-                FrontendEvent::DriverQuotaUsageResult { snapshot } => snapshot,
-                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
-                    return Err(CliError::application(message));
-                }
-                other => return Err(unexpected_event("cost quota", &other)),
-            };
-            let tz = resolve_display_tz(args.utc);
-            print_entity(ctx, &serde_json::json!({ "snapshot": snapshot }), || {
-                print_quota_history(&snapshot, since_epoch_s, until_epoch_s, &tz, args.by_model)
-            })
-        }
+        CostCommand::Quota(args) => run_cost_quota_command(&mut client, args, ctx).await,
         CostCommand::Rows(args) => {
             let (since_epoch_s, until_epoch_s) = resolve_window(&args.since, args.until.as_deref())?;
             let response = client
@@ -620,7 +638,7 @@ fn resolve_window_bounds(
     Ok((since_epoch_s, until_epoch_s))
 }
 
-fn resolve_window(since: &str, until: Option<&str>) -> Result<(i64, i64), CliError> {
+pub(crate) fn resolve_window(since: &str, until: Option<&str>) -> Result<(i64, i64), CliError> {
     let (since_epoch_s, until_epoch_s) = resolve_window_bounds(Some(since), until, true)?;
     Ok((
         since_epoch_s.expect("since was Some"),
@@ -691,107 +709,8 @@ fn print_pricing_gaps(gaps: &[String]) {
     );
 }
 
-fn quota_window_label(window: DriverQuotaWindow) -> String {
-    match window {
-        DriverQuotaWindow::Weekly => "weekly".to_owned(),
-        DriverQuotaWindow::Other { minutes } => format!("{minutes}m"),
-    }
-}
-
-fn quota_token_count(value: Option<i64>) -> String {
-    value
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| "unknown".to_owned())
-}
-
-fn print_quota_history(
-    snapshot: &DriverQuotaSnapshot,
-    since_epoch_s: i64,
-    until_epoch_s: i64,
-    tz: &DisplayTz,
-    by_model: bool,
-) {
-    println!(
-        "Provider quota from {} to {} ({})",
-        format_epoch(since_epoch_s, tz),
-        format_epoch(until_epoch_s, tz),
-        tz.label
-    );
-    let Some(history) = &snapshot.history else {
-        println!();
-        println!("  No retained quota history in this window.");
-        return;
-    };
-    if history.intervals.is_empty() {
-        println!();
-        println!("  No consecutive quota readings in this window yet.");
-    }
-    let mut groups = std::collections::BTreeMap::new();
-    for interval in &history.intervals {
-        groups
-            .entry((interval.driver.as_str(), quota_window_label(interval.window)))
-            .or_insert_with(Vec::new)
-            .push(interval);
-    }
-    for ((driver, window), intervals) in groups {
-        println!("\n{driver} {window}");
-        for interval in intervals {
-            let quota = if interval.crossed_reset {
-                "reset crossed; delta unknown".to_owned()
-            } else {
-                format!("{:+.1}%", interval.end_used_percent - interval.start_used_percent)
-            };
-            let tokens = if interval.tokens_unknown {
-                "tokens unknown (missing boundary capture)".to_owned()
-            } else {
-                format!(
-                    "{} tokens (input {}, output {}, cache write {}, cache read {}); {} unmeasured runs{}",
-                    interval.tokens.total_tokens,
-                    quota_token_count(interval.tokens.input_tokens),
-                    quota_token_count(interval.tokens.output_tokens),
-                    quota_token_count(interval.tokens.cache_creation_tokens),
-                    quota_token_count(interval.tokens.cache_read_tokens),
-                    interval.tokens.runs_unmeasured,
-                    if interval.tokens.tokens_partial {
-                        "; partial"
-                    } else {
-                        ""
-                    }
-                )
-            };
-            println!(
-                "  {} → {}  {:.1}% → {:.1}% ({quota}); {tokens}",
-                format_epoch(interval.start_epoch_s, tz),
-                format_epoch(interval.end_epoch_s, tz),
-                interval.start_used_percent,
-                interval.end_used_percent
-            );
-            if by_model && !interval.tokens_unknown {
-                print_cost_buckets("  By model", &interval.by_model, None);
-            }
-        }
-    }
-    let failures: Vec<_> = history
-        .samples
-        .iter()
-        .filter_map(|sample| match &sample.outcome {
-            DriverQuotaOutcome::Unavailable { kind, reason } => Some((sample, kind, reason)),
-            DriverQuotaOutcome::Reading(_) => None,
-        })
-        .collect();
-    if !failures.is_empty() {
-        println!();
-        println!("Failures (not used as interval endpoints):");
-        for (sample, kind, reason) in failures {
-            println!(
-                "  {} at {}: {} — {}",
-                sample.driver,
-                format_epoch(sample.observed_at_epoch_s, tz),
-                kind.as_str(),
-                reason
-            );
-        }
-    }
+pub(crate) fn print_quota_cost_buckets(title: &str, buckets: &[CostBucket]) {
+    print_cost_buckets(title, buckets, None);
 }
 
 fn format_unmeasured_coordinators(report: &TopCostReport) -> String {
@@ -1578,7 +1497,9 @@ fn coordinator_figure_cells(
     [peak, format!("{compactions}, {inbound} {}", inbound_unit(kind))]
 }
 
-/// Task/execution call columns. A dash means no run recorded the figure.
+/// The three call columns of a task or execution row: the average rounds per
+/// run, the largest peak context, and how many runs compacted out of the runs
+/// that record compactions. A dash means no run recorded the figure.
 fn node_call_cells(calls: &boss_protocol::CallStats) -> [String; 3] {
     [
         calls
@@ -1595,7 +1516,9 @@ fn node_call_cells(calls: &boss_protocol::CallStats) -> [String; 3] {
     ]
 }
 
-/// Call statistics for a total or group. Unrecorded parts print as `unknown`.
+/// One line of call statistics for a total or a group. Every part names how
+/// many runs it is over, and a part no run recorded says `unknown` instead of
+/// printing a zero.
 fn format_call_stats(calls: &boss_protocol::CallStats) -> String {
     let runs = |count: u32| format!("{count} run{}", if count == 1 { "" } else { "s" });
     let rounds = if calls.runs_with_rounds == 0 {
@@ -1693,7 +1616,10 @@ fn format_ms_as_secs(ms: f64) -> String {
     format!("{:.1}s", ms / 1_000.0)
 }
 
-/// Tool-call class statistics for a total or group.
+/// One line of tool-call class statistics for a total or a group: per-run call
+/// averages and first-written result byte averages for every class, poll
+/// requested yield and wall-clock gap averages when observed, and an explicit
+/// approximate marker whenever shell commands contributed.
 fn format_tool_call_stats(stats: &boss_protocol::ToolCallStats) -> String {
     if stats.runs_with_tool_calls == 0 {
         return "unknown".to_owned();

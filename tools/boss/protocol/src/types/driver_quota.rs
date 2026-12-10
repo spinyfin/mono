@@ -270,6 +270,17 @@ pub struct DriverQuotaHistory {
 pub struct DriverQuotaHistoryInterval {
     /// Driver slug — same vocabulary as [`DriverQuotaEntry::driver`].
     pub driver: String,
+    /// Provider allowance id from [`DriverQuotaLimit::id`], when the
+    /// underlying readings carried per-window limits. `None` for legacy
+    /// summary-only snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_id: Option<String>,
+    /// Human-readable allowance label from [`DriverQuotaLimit::label`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_label: Option<String>,
+    /// Optional model group from [`DriverQuotaLimit::model_group`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_group: Option<String>,
     /// The provider window reset between the two readings; no delta is meaningful.
     #[serde(default)]
     #[builder(default)]

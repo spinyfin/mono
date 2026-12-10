@@ -1069,7 +1069,7 @@ mod guide_comments;
 mod guide_feedback;
 mod held_revision_release;
 mod quota_token_captures;
-pub use driver_quota_history::DRIVER_QUOTA_RETENTION_DAYS;
+pub use driver_quota_history::{DRIVER_QUOTA_RETENTION_DAYS, DRIVER_QUOTA_SAMPLE_INTERVAL};
 mod host_load_db;
 mod host_timing;
 pub use host_timing::{

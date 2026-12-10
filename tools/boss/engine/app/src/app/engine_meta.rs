@@ -958,8 +958,8 @@ pub(super) fn start_driver_quota_history(server_state: &Arc<ServerState>) -> tok
 pub(super) fn spawn_driver_quota_sampler(server_state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
     boss_task_scope::spawn(async move {
         let mut interval = tokio::time::interval_at(
-            tokio::time::Instant::now() + boss_engine_driver_quota::DEFAULT_TTL,
-            boss_engine_driver_quota::DEFAULT_TTL,
+            tokio::time::Instant::now() + boss_work_db::DRIVER_QUOTA_SAMPLE_INTERVAL,
+            boss_work_db::DRIVER_QUOTA_SAMPLE_INTERVAL,
         );
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut previous = None;

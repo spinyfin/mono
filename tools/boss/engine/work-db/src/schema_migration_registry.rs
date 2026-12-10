@@ -441,6 +441,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: pre_start_failure::migrate_dispatch_failure_history,
         },
         Migration {
+            id: driver_quota_history::WINDOWS_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: driver_quota_history::migrate_windows,
+        },
+        Migration {
             id: driver_quota_history::MIGRATION_ID.into(),
             legacy_version: None,
             apply: driver_quota_history::migrate,
@@ -1123,6 +1128,11 @@ pub(super) fn all() -> Vec<Migration> {
             id: recurring_read_indexes::WORK_RUNS_CREATED_AT_INDEX_MIGRATION_ID.into(),
             legacy_version: None,
             apply: recurring_read_indexes::migrate_work_runs_created_at_index,
+        },
+        Migration {
+            id: quota_token_captures::USAGE_UPDATED_AT_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: quota_token_captures::migrate_usage_updated_at,
         },
         Migration {
             id: "20261104_1700_workspace_lease_boundary".into(),

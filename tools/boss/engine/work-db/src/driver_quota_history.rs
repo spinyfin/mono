@@ -6,9 +6,13 @@
 //! percentage is `NULL`, never zero. Writes are one small `INSERT` per
 //! outcome and one indexed range `DELETE` per pruning pass.
 
+use std::collections::HashMap;
+use std::time::Duration;
+
 use boss_engine_storage_values::QuotaSampleRow;
 use boss_protocol::{
-    DriverQuotaEntry, DriverQuotaFailureKind, DriverQuotaOutcome, DriverQuotaReading, DriverQuotaWindow,
+    DriverQuotaEntry, DriverQuotaFailureKind, DriverQuotaLimit, DriverQuotaOutcome, DriverQuotaReading,
+    DriverQuotaWindow,
 };
 
 use super::*;
@@ -16,10 +20,19 @@ use super::*;
 /// Ledger id of the migration that creates `driver_quota_snapshots`.
 pub(super) const MIGRATION_ID: &str = "20261127_2052_driver_quota_snapshots";
 
+/// Ledger id of the migration that creates `driver_quota_snapshot_windows`.
+pub(super) const WINDOWS_MIGRATION_ID: &str = "20261210_0240_driver_quota_snapshot_windows";
+
 /// How long retained snapshots are kept. The background sampler prunes
 /// older rows on every tick, including when the sample flag is off, so
 /// app-driven probes cannot grow the table without bound.
 pub const DRIVER_QUOTA_RETENTION_DAYS: i64 = 30;
+
+/// Cadence of the background quota sampler: fine enough to capture movement
+/// in 5-hour session windows while keeping provider probe frequency low, and
+/// decoupled from the Preferences cache TTL so retuning cache freshness does
+/// not alter history granularity or request rate.
+pub const DRIVER_QUOTA_SAMPLE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 /// Idempotent: a database restored from a backup that already carries the
 /// table replays this step safely.
@@ -43,6 +56,28 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
              ON driver_quota_snapshots (observed_at_epoch_s, driver);
          CREATE INDEX IF NOT EXISTS idx_driver_quota_snapshots_driver_id
              ON driver_quota_snapshots (driver, id);",
+    )?;
+    Ok(())
+}
+
+/// Idempotent: creates the per-allowance child table keyed by snapshot id.
+pub(super) fn migrate_windows(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS driver_quota_snapshot_windows (
+             sample_id           INTEGER NOT NULL REFERENCES driver_quota_snapshots(id) ON DELETE CASCADE,
+             ordinal             INTEGER NOT NULL,
+             limit_id            TEXT    NOT NULL,
+             label               TEXT    NOT NULL,
+             model_group         TEXT,
+             applies_to_dispatch INTEGER NOT NULL,
+             used_percent        REAL    NOT NULL,
+             window_kind         TEXT    NOT NULL,
+             window_minutes      INTEGER,
+             resets_at_epoch_s   INTEGER,
+             resets_at_text      TEXT,
+             source              TEXT    NOT NULL,
+             PRIMARY KEY (sample_id, ordinal)
+         ) WITHOUT ROWID;",
     )?;
     Ok(())
 }
@@ -187,6 +222,33 @@ impl WorkDb {
             ],
         )?;
         let sample_id = conn.last_insert_rowid();
+        if let DriverQuotaOutcome::Reading(reading) = &entry.outcome
+            && !reading.windows.is_empty()
+        {
+            let mut stmt = conn.prepare_cached(
+                "INSERT INTO driver_quota_snapshot_windows (
+                     sample_id, ordinal, limit_id, label, model_group, applies_to_dispatch,
+                     used_percent, window_kind, window_minutes, resets_at_epoch_s, resets_at_text, source
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )?;
+            for (ordinal, limit) in reading.windows.iter().enumerate() {
+                let (kind, minutes) = window_columns(limit.window);
+                stmt.execute(params![
+                    sample_id,
+                    i64::try_from(ordinal).unwrap_or(i64::MAX),
+                    limit.id,
+                    limit.label,
+                    limit.model_group,
+                    i64::from(limit.applies_to_dispatch),
+                    limit.used_percent,
+                    kind.unwrap_or("other"),
+                    minutes,
+                    limit.resets_at_epoch_s,
+                    limit.resets_at_text,
+                    limit.source,
+                ])?;
+            }
+        }
         if let Some(rows) = capture_rows {
             quota_token_captures::insert_capture(&conn, sample_id, &rows)?;
         }
@@ -200,6 +262,11 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
         quota_token_captures::prune_captures(&tx, older_than_epoch_s)?;
+        tx.execute(
+            "DELETE FROM driver_quota_snapshot_windows
+             WHERE sample_id IN (SELECT id FROM driver_quota_snapshots WHERE observed_at_epoch_s < ?1)",
+            [older_than_epoch_s],
+        )?;
         let deleted = tx.execute(
             "DELETE FROM driver_quota_snapshots WHERE observed_at_epoch_s < ?1",
             [older_than_epoch_s],
@@ -215,15 +282,60 @@ impl WorkDb {
         since_epoch_s: i64,
         until_epoch_s: i64,
     ) -> Result<Vec<QuotaSampleRow>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT id, {COLUMNS} FROM driver_quota_snapshots
-             WHERE observed_at_epoch_s >= ?1 AND observed_at_epoch_s <= ?2
-             ORDER BY observed_at_epoch_s ASC, id ASC"
-        ))?;
-        let rows = stmt
-            .query_map(params![since_epoch_s, until_epoch_s], map_sample_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        let mut rows = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id, {COLUMNS} FROM driver_quota_snapshots
+                 WHERE observed_at_epoch_s >= ?1 AND observed_at_epoch_s <= ?2
+                 ORDER BY observed_at_epoch_s ASC, id ASC"
+            ))?;
+            stmt.query_map(params![since_epoch_s, until_epoch_s], map_sample_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if !rows.is_empty() {
+            let mut windows_by_sample: HashMap<i64, Vec<DriverQuotaLimit>> = HashMap::new();
+            let mut stmt = tx.prepare_cached(
+                "SELECT w.sample_id, w.limit_id, w.label, w.model_group, w.applies_to_dispatch,
+                        w.used_percent, w.window_kind, w.window_minutes,
+                        w.resets_at_epoch_s, w.resets_at_text, w.source
+                 FROM driver_quota_snapshots s
+                 JOIN driver_quota_snapshot_windows w ON w.sample_id = s.id
+                 WHERE s.observed_at_epoch_s >= ?1 AND s.observed_at_epoch_s <= ?2
+                 ORDER BY w.sample_id ASC, w.ordinal ASC",
+            )?;
+            let window_rows = stmt.query_map(params![since_epoch_s, until_epoch_s], |row| {
+                let sample_id: i64 = row.get(0)?;
+                let kind: Option<String> = row.get(6)?;
+                let minutes: Option<i64> = row.get(7)?;
+                Ok((
+                    sample_id,
+                    DriverQuotaLimit {
+                        id: row.get(1)?,
+                        label: row.get(2)?,
+                        model_group: row.get(3)?,
+                        applies_to_dispatch: row.get::<_, i64>(4)? != 0,
+                        used_percent: row.get(5)?,
+                        window: window_from_row(kind.as_deref(), minutes),
+                        resets_at_epoch_s: row.get(8)?,
+                        resets_at_text: row.get(9)?,
+                        source: row.get(10)?,
+                    },
+                ))
+            })?;
+            for row in window_rows {
+                let (sample_id, limit) = row?;
+                windows_by_sample.entry(sample_id).or_default().push(limit);
+            }
+            for row in &mut rows {
+                if let DriverQuotaOutcome::Reading(reading) = &mut row.entry.outcome
+                    && let Some(windows) = windows_by_sample.remove(&row.sample_id)
+                {
+                    reading.windows = windows;
+                }
+            }
+        }
+        tx.commit()?;
         Ok(rows)
     }
 
@@ -366,5 +478,57 @@ mod tests {
             DriverQuotaOutcome::Reading(r) => assert_eq!(r.used_percent, 0.0),
             other => panic!("expected a reading, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn round_trips_multi_window_reading_and_prunes_child_windows() {
+        let db = WorkDb::open_in_memory().unwrap();
+        let windows = vec![
+            DriverQuotaLimit::builder()
+                .id("session")
+                .label("Current session")
+                .applies_to_dispatch(true)
+                .used_percent(14.5)
+                .window(DriverQuotaWindow::Other { minutes: 300 })
+                .resets_at_epoch_s(1_500)
+                .source("claude -p /usage")
+                .build(),
+            DriverQuotaLimit::builder()
+                .id("weekly:all")
+                .label("Current week (all models)")
+                .applies_to_dispatch(true)
+                .used_percent(3.0)
+                .window(DriverQuotaWindow::Weekly)
+                .resets_at_text("Aug 25 at 7pm (America/Chicago)")
+                .source("claude -p /usage")
+                .build(),
+            DriverQuotaLimit::builder()
+                .id("weekly:sonnet")
+                .label("Current week (Sonnet)")
+                .model_group("Sonnet")
+                .applies_to_dispatch(false)
+                .used_percent(1.0)
+                .window(DriverQuotaWindow::Weekly)
+                .source("claude -p /usage")
+                .build(),
+        ];
+        let entry = DriverQuotaEntry {
+            driver: "claude".to_owned(),
+            observed_at_epoch_s: 1_000,
+            outcome: DriverQuotaOutcome::Reading(DriverQuotaReading::from_windows(windows, 1)),
+        };
+        db.driver_quota_insert(&entry).unwrap();
+        let back = db.driver_quota_samples_in_range(1_000, 1_000).unwrap();
+        assert_eq!(back, vec![entry]);
+
+        assert_eq!(db.driver_quota_prune(1_001).unwrap(), 1);
+        let remaining_windows: i64 = db
+            .connect()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM driver_quota_snapshot_windows", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining_windows, 0, "pruning snapshots must remove child windows");
     }
 }
