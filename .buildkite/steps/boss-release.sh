@@ -79,8 +79,8 @@ ci_boss_release_build_setup
 load_signing_settings
 
 # This runs before `prepare` on purpose. `prepare` pushes the tag and creates
-# the draft release, and a scheduled run does not resume a draft, so a run
-# that cannot sign or cannot reach Apple's notary service has to stop here,
+# the draft release. Avoid consuming a bounded scheduled recovery attempt:
+# a run that cannot sign or reach Apple's notary service has to stop here,
 # with nothing published and nothing to clean up. The check imports the
 # identity the same way the release does and proves the certificate is a
 # Developer ID Application certificate of the configured team, that its

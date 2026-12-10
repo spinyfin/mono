@@ -24,9 +24,6 @@ pub const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct Command {
     pub program: String,
     pub args: Vec<String>,
-    /// Longest the command may run before the runner kills it and reports a
-    /// failure. `None` waits for as long as the command takes.
-    pub timeout: Option<Duration>,
 }
 
 impl Command {
@@ -35,16 +32,7 @@ impl Command {
         Self {
             program: program.into(),
             args: args.into_iter().map(Into::into).collect(),
-            timeout: None,
         }
-    }
-
-    /// Bounds how long the command may run. Meant for network transfers, where
-    /// a stalled connection would otherwise hold the release open indefinitely.
-    #[must_use]
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
-        self
     }
 }
 
@@ -136,8 +124,7 @@ pub struct ProcessCommandRunner;
 
 impl CommandRunner for ProcessCommandRunner {
     fn run(&self, command: &Command) -> std::result::Result<CommandOutput, RunnerError> {
-        let timeout = command.timeout.unwrap_or(Duration::from_secs(60));
-        self.run_with_timeouts(command, timeout, None)
+        self.run_with_timeouts(command, Duration::from_secs(60), None)
     }
 
     fn run_with_timeout(
