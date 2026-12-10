@@ -323,7 +323,7 @@ pub(super) fn all() -> Vec<Migration> {
             legacy_version: None,
             apply: |conn| {
                 conn.execute_batch(
-                    "CREATE INDEX idx_tasks_board_doc_pointer ON tasks(product_id, id)
+                    "CREATE INDEX IF NOT EXISTS idx_tasks_board_doc_pointer ON tasks(product_id, id)
                      WHERE doc_path IS NOT NULL",
                 )?;
                 Ok(())
