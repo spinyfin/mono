@@ -268,6 +268,7 @@ impl QuotaCache {
     pub async fn sample_token_free(&self) -> usize {
         let probes: Vec<Arc<dyn DriverQuotaProbe>> = self
             .probes
+            .quota
             .iter()
             .filter(|probe| !probe.spends_model_tokens())
             .cloned()
@@ -295,7 +296,7 @@ impl QuotaCache {
                 Err(err) => tracing::error!(?err, "driver_quota: background probe task failed"),
             }
         }
-        let sampled_all = probes.len() == self.probes.len();
+        let sampled_all = probes.len() == self.probes.quota.len();
         let mut state = self.locks.state.lock().expect("quota cache mutex poisoned");
         state.pending.clear();
         if sampled_all {
