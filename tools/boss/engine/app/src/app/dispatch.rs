@@ -207,6 +207,9 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::GetProductDesignDoc { .. } => {
             on_heap(|| design_docs::handle_get_product_design_doc(ctx, r))
         }
+        r @ FrontendRequest::GetQuotaCalibration { .. } => {
+            on_heap(|| quota_calibration::handle_get_quota_calibration(ctx, r))
+        }
         r @ FrontendRequest::GetReviewDrivers => on_heap(|| engine_meta::handle_get_review_drivers(ctx, r)),
         r @ FrontendRequest::GetReviewGuideContent { .. } => {
             on_heap(|| review_guide::handle_get_review_guide_content(ctx, r))

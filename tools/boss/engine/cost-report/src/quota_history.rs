@@ -195,12 +195,16 @@ struct QuotaCounterDelta {
 }
 
 fn fold_quota_delta(fold: &mut RunFold, delta: &QuotaCounterDelta, driver: &str) {
+    // Captures hold the stored counters, so a Codex delta's `input` still
+    // contains its cache reads. The subtraction commutes with taking the
+    // difference of two captures, so normalising the delta is exact.
+    let tokens = normalise_run_tokens(Some(driver), delta.tokens);
     fold.add(&RunSample {
-        tokens: delta.tokens,
+        tokens,
         agent_active_ms: delta.agent_active_ms,
         usage_unavailable: delta.usage_unavailable.then_some("usage unavailable"),
         usd: UsdOutcome::NotRequested,
-        credit_billed: is_credit_billed_run(Some(driver), delta.tokens, false),
+        credit_billed: is_credit_billed_run(Some(driver), tokens, false),
         provider_credits: None,
         convention: input_convention(Some(driver).filter(|slug| !slug.is_empty())),
     });
@@ -277,5 +281,85 @@ fn quota_counter_delta(
             new_run,
         ),
         usage_unavailable: current.usage_unavailable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boss_protocol::DriverQuotaEntry;
+
+    fn weekly_reading(sample_id: i64, driver: &str, at: i64, percent: f64) -> QuotaSampleRow {
+        QuotaSampleRow {
+            sample_id,
+            entry: DriverQuotaEntry {
+                driver: driver.to_owned(),
+                observed_at_epoch_s: at,
+                outcome: DriverQuotaOutcome::Reading(
+                    DriverQuotaReading::builder()
+                        .used_percent(percent)
+                        .window(DriverQuotaWindow::Weekly)
+                        .source("test")
+                        .build(),
+                ),
+            },
+        }
+    }
+
+    /// One run's counters as stored at a reading.
+    fn stored_counters(run_id: &str, input: i64, cache_read: i64, finished: bool) -> QuotaRunCounterSnapshot {
+        QuotaRunCounterSnapshot::builder()
+            .run_id(run_id)
+            .created_at_epoch_s(150)
+            .input_tokens(input)
+            .output_tokens(10)
+            .cache_creation_tokens(0)
+            .cache_read_tokens(cache_read)
+            .finished(finished)
+            .build()
+    }
+
+    #[test]
+    fn codex_cache_reads_are_counted_once() {
+        let samples = vec![
+            weekly_reading(1, "claude", 100, 3.0),
+            weekly_reading(2, "codex", 100, 10.0),
+            weekly_reading(3, "claude", 200, 4.5),
+            weekly_reading(4, "codex", 200, 11.0),
+            weekly_reading(5, "codex", 300, 12.0),
+        ];
+        // Both runs store input 100 and cache reads 80. Codex's stored input
+        // includes those reads; Claude's does not.
+        let captures = BTreeMap::from([
+            (1, vec![]),
+            (2, vec![]),
+            (3, vec![stored_counters("run_c", 100, 80, true)]),
+            (4, vec![stored_counters("run_x", 100, 80, false)]),
+            // The same Codex run later: 50 more input, 30 of it cached.
+            (5, vec![stored_counters("run_x", 150, 110, true)]),
+        ]);
+        let history = build_quota_history(&samples, &captures);
+        let interval = |driver: &str, start: i64| {
+            history
+                .intervals
+                .iter()
+                .find(|i| i.driver == driver && i.start_epoch_s == start)
+                .expect("interval")
+        };
+        let claude = interval("claude", 100);
+        assert_eq!(claude.tokens.input_tokens, Some(100));
+        assert_eq!(claude.tokens.cache_read_tokens, Some(80));
+        assert_eq!(claude.tokens.total_tokens, 190);
+        let codex = interval("codex", 100);
+        assert_eq!(codex.tokens.input_tokens, Some(20));
+        assert_eq!(codex.tokens.cache_read_tokens, Some(80));
+        assert_eq!(codex.tokens.total_tokens, 110);
+        assert!(!codex.tokens.contains_gross);
+        // A later step of the same run is the difference of two stored
+        // captures, normalised the same way.
+        let codex_later = interval("codex", 200);
+        assert_eq!(codex_later.tokens.input_tokens, Some(20));
+        assert_eq!(codex_later.tokens.cache_read_tokens, Some(30));
+        assert_eq!(codex_later.tokens.total_tokens, 50);
     }
 }

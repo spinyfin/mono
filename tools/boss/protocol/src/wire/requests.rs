@@ -944,6 +944,18 @@ remaining_requests! {
         refresh: bool,
     },
 
+    /// Read the estimated quota weights the engine fits per driver and quota
+    /// window from its recorded quota readings and token counts, with the
+    /// sample counts and fit quality behind them, plus Kiro's credit pool.
+    /// Read-only; backs `boss cost quota-weights`. Replies with
+    /// [`FrontendEvent::QuotaCalibrationResult`].
+    GetQuotaCalibration {
+        /// Fit the engine's current recorded history for this reply instead
+        /// of returning the fit it stored on its schedule. Stores nothing.
+        #[serde(default)]
+        recompute: bool,
+    },
+
     /// Read the pre-merge reviewer pair. Replies with [`FrontendEvent::ReviewDriversResult`].
     GetReviewDrivers,
 

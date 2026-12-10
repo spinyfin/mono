@@ -1501,6 +1501,10 @@ pub enum FrontendEvent {
     /// budget available, a fresh on-demand probe).
     #[worker(passthrough)]
     PrStatusResult { status: PrStatusView },
+    /// Response to [`FrontendRequest::GetQuotaCalibration`]. Every weight in
+    /// it is an engine estimate, never a provider figure.
+    #[worker(passthrough)]
+    QuotaCalibrationResult { report: crate::QuotaCalibrationReport },
     /// Response to [`FrontendRequest::ReleaseProject`].
     #[worker(passthrough)]
     ReleaseProjectResult {

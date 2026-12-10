@@ -152,6 +152,7 @@ mod project_postmortem_ops;
 mod projects;
 pub(crate) mod proposals;
 mod queued_dispatch;
+mod quota_calibration;
 mod read_admission;
 mod read_freshness;
 pub(crate) mod readoption;

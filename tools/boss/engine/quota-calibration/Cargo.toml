@@ -1,0 +1,9 @@
+[package]
+name = "boss-engine-quota-calibration"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+bon = { workspace = true }
+boss-protocol = { path = "../../protocol" }

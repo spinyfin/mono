@@ -59,12 +59,18 @@ fn quota_window_label(window: DriverQuotaWindow) -> String {
     }
 }
 
-fn quota_interval_heading(interval: &boss_protocol::DriverQuotaHistoryInterval) -> String {
-    let duration = quota_window_label(interval.window);
-    match interval.limit_label.as_deref() {
+/// Names one provider allowance: its label when the provider gives one,
+/// then the window length.
+pub(crate) fn quota_allowance_heading(window: DriverQuotaWindow, limit_label: Option<&str>) -> String {
+    let duration = quota_window_label(window);
+    match limit_label {
         Some(label) if !label.is_empty() => format!("{label} ({duration})"),
         _ => duration,
     }
+}
+
+fn quota_interval_heading(interval: &boss_protocol::DriverQuotaHistoryInterval) -> String {
+    quota_allowance_heading(interval.window, interval.limit_label.as_deref())
 }
 
 fn quota_token_count(value: Option<i64>) -> String {
