@@ -976,6 +976,7 @@ mod task_status_backfill;
 mod task_targets;
 mod teardown_preservation_attention;
 mod trunk_merge_intents;
+mod turn_timing;
 mod unscheduled_wait;
 mod unverified_local_workers;
 mod updates;
@@ -1233,6 +1234,10 @@ pub use trunk_merge_intents::{ActiveTrunkMergeIntent, TrunkMergeIntent, TrunkMer
 pub use trunk_merge_intents::{
     TRUNK_INTENT_AWAITING_RESUBMIT, TRUNK_INTENT_SUBMIT_FAILED, TRUNK_INTENT_SUPERSEDED_BY_CONFLICT,
     TRUNK_INTENT_WITHDRAW,
+};
+pub use turn_timing::{
+    RunTurnTimingCapture, RunTurnTimingRecord, StoredRunTurnTiming, TURN_TIMING_SINCE_METADATA_KEY, TurnDurationSource,
+    TurnTimingProvider, TurnTimingStatus,
 };
 pub use unverified_local_workers::INTERRUPTED_SPAWN_REASON;
 

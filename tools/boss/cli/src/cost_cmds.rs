@@ -930,6 +930,21 @@ pub(crate) fn format_duration_report(report: &boss_protocol::ExecutionDurationRe
         "    {}\n",
         format_duration_coverage(&report.complete_active.coverage)
     ));
+    match &report.sleep_clean_active {
+        Some(stat) => {
+            out.push_str(&format!(
+                "  Sleep-clean active (complete, unflagged): {}\n",
+                format_duration_stat(stat)
+            ));
+            out.push_str(&format!("    {}\n", format_duration_coverage(&stat.coverage)));
+        }
+        None => {
+            out.push_str("  Sleep-clean active (complete, unflagged): not reported (no turn-timing evidence)\n");
+        }
+    }
+    if let Some(summary) = &report.active_timing {
+        format_active_timing_summary(&mut out, "  ", summary);
+    }
     if report.wall.coverage.censored > 0 || report.censored_age.coverage.eligible > 0 {
         out.push_str(&format!(
             "  Censored age (still running): {} ({} measured / {} running, {} invalid)\n",
@@ -987,6 +1002,16 @@ pub(crate) fn format_duration_report(report: &boss_protocol::ExecutionDurationRe
                 format_duration_stat(&group.complete_active),
                 format_duration_coverage(&group.complete_active.coverage),
             ));
+            if let Some(sleep_clean) = &group.sleep_clean_active {
+                out.push_str(&format!(
+                    "      sleep-clean active: {} ({})\n",
+                    format_duration_stat(sleep_clean),
+                    format_duration_coverage(&sleep_clean.coverage),
+                ));
+            }
+            if let Some(summary) = &group.active_timing {
+                format_active_timing_summary(&mut out, "      ", summary);
+            }
             format_corrected_stats(
                 &mut out,
                 "      ",
@@ -1019,6 +1044,12 @@ pub(crate) fn format_duration_report(report: &boss_protocol::ExecutionDurationRe
                 format_correction(&t.wall_excl_sleep), format_correction(&t.wall_excl_sleep_and_engine_down),
                 format_timing_bounds(t.engine_unavailable_min_ms, t.engine_unavailable_max_ms),
             ));
+            if let Some(at) = &row.active_timing {
+                out.push_str(&format!(
+                    "      active timing: {}\n",
+                    format_execution_active_timing(at),
+                ));
+            }
         }
         if let Some(omitted) = report.timing.len().checked_sub(limit).filter(|&n| n > 0) {
             out.push_str(&format!(
@@ -1084,11 +1115,93 @@ fn format_duration_stat(stat: &boss_protocol::DurationStatistic) -> String {
     }
 }
 
+fn format_active_timing_summary(out: &mut String, indent: &str, summary: &boss_protocol::ActiveTimingSummary) {
+    let mut parts = vec![
+        format!("{} sleep-clean", summary.executions_sleep_clean),
+        format!(
+            "{} sleep-overlap confirmed (excluded from sleep-clean)",
+            summary.executions_sleep_overlap_confirmed
+        ),
+        format!("{} sleep-overlap unknown", summary.executions_sleep_overlap_unknown),
+    ];
+    if summary.executions_incomplete_turns > 0 {
+        parts.push(format!(
+            "{} incomplete turns ({} turn(s))",
+            summary.executions_incomplete_turns, summary.turns_incomplete
+        ));
+    }
+    let mut turn_details = Vec::new();
+    if summary.turns_absent_bounds > 0 {
+        turn_details.push(format!("{} absent bounds", summary.turns_absent_bounds));
+    }
+    if summary.turns_partial_sleep_bracket > 0 {
+        turn_details.push(format!("{} partial sleep bracket", summary.turns_partial_sleep_bracket));
+    }
+    if summary.turns_nested > 0 {
+        turn_details.push(format!("{} nested", summary.turns_nested));
+    }
+    if turn_details.is_empty() {
+        out.push_str(&format!("{indent}Active timing: {}\n", parts.join(", ")));
+    } else {
+        out.push_str(&format!(
+            "{indent}Active timing: {} (turns: {})\n",
+            parts.join(", "),
+            turn_details.join(", ")
+        ));
+    }
+}
+
+fn format_execution_active_timing(at: &boss_protocol::ExecutionActiveTiming) -> String {
+    let raw = at
+        .raw_active_ms
+        .map_or_else(|| "unknown".into(), |ms| format!("{ms} ms"));
+    let completeness = if at.complete {
+        "complete".to_owned()
+    } else if at.turns_incomplete > 0 {
+        format!("incomplete ({} incomplete turn(s))", at.turns_incomplete)
+    } else {
+        "incomplete".to_owned()
+    };
+    let mut parts = vec![
+        format!("raw {raw}"),
+        completeness,
+        format!("sleep_overlap {}", at.sleep_overlap.as_str()),
+    ];
+    if at.subagents_incomplete {
+        parts.push("subagents incomplete".to_owned());
+    }
+    let mut turn_parts = vec![format!(
+        "{} measured ({} clean, {} sleep, {} unknown)",
+        at.turns_measured, at.turns_sleep_clean, at.turns_sleep_overlap_confirmed, at.turns_sleep_overlap_unknown,
+    )];
+    if at.turns_nested > 0 {
+        turn_parts.push(format!("{} nested", at.turns_nested));
+    }
+    if at.turns_absent_bounds > 0 {
+        turn_parts.push(format!("{} absent bounds", at.turns_absent_bounds));
+    }
+    if at.turns_partial_sleep_bracket > 0 {
+        turn_parts.push(format!("{} partial sleep bracket", at.turns_partial_sleep_bracket));
+    }
+    parts.push(format!("turns: {}", turn_parts.join(", ")));
+    if !at.unknown_reasons.is_empty() {
+        let reasons: Vec<&str> = at.unknown_reasons.iter().map(|r| r.as_str()).collect();
+        parts.push(format!("reasons: {}", reasons.join(", ")));
+    }
+    parts.join("; ")
+}
+
 fn format_duration_coverage(coverage: &boss_protocol::DurationCoverage) -> String {
+    let excluded = if coverage.excluded > 0 {
+        format!(", {} excluded (sleep overlap)", coverage.excluded)
+    } else {
+        String::new()
+    };
     format!(
-        "{} measured / {} eligible; {} missing, {} partial, {} unsupported, {} invalid; {} censored, {} never started, {} pending",
+        "{} measured / {} eligible{}; {} missing, {} partial, {} unsupported, {} invalid; {} censored, {} never started, {} pending",
         coverage.measured,
         coverage.eligible,
+        excluded,
         coverage.missing,
         coverage.partial,
         coverage.unsupported,

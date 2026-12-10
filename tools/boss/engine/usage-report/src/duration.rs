@@ -8,13 +8,14 @@
 //! Driver is the recorded launch tuple. A slug filled from current routing is
 //! unknown for duration, distinct from a launch-tuple slug.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use boss_protocol::{
-    DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_GROK, DriverSource, DurationCaveatCount, DurationCorrection,
-    DurationCoverage, DurationMetric, DurationSampleUnit, DurationStatistic, DurationWindowBasis,
-    ExecutionDurationGroup, ExecutionDurationOutcome, ExecutionDurationReport, ExecutionDurationTimingRow,
-    ExecutionStatus, TimingQuality, UsageDimension, UsageFilter, UsageNote,
+    ActiveSleepOverlap, ActiveTimingSummary, ActiveTimingUnknownReason, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P,
+    DRIVER_SLUG_GROK, DriverSource, DurationCaveatCount, DurationCorrection, DurationCoverage, DurationMetric,
+    DurationSampleUnit, DurationStatistic, DurationWindowBasis, ExecutionActiveTiming, ExecutionDurationGroup,
+    ExecutionDurationOutcome, ExecutionDurationReport, ExecutionDurationTimingRow, ExecutionStatus, TimingQuality,
+    UsageDimension, UsageFilter, UsageNote,
 };
 
 use crate::classify::{DimensionSource, NONE_VALUE, dimension_value_of, spend_class};
@@ -34,6 +35,12 @@ pub mod note {
     pub const ACTIVE_COMPLETENESS_UNPROVEN: &str = "active_completeness_unproven";
     /// Driver filter excluded executions whose driver came only from current-routing inference.
     pub const DRIVER_FILTER_EXCLUDED_INFERRED: &str = "driver_filter_excluded_inferred";
+    /// One or more executions had measured turns confirmed to overlap host sleep.
+    pub const ACTIVE_SLEEP_OVERLAP: &str = "active_sleep_overlap";
+    /// One or more executions had measured active time whose host-sleep overlap is unknown.
+    pub const ACTIVE_SLEEP_UNKNOWN: &str = "active_sleep_unknown";
+    /// One or more executions had open/untimed turns or unreadable subagent transcripts.
+    pub const ACTIVE_TURNS_INCOMPLETE: &str = "active_turns_incomplete";
 }
 
 /// Executions whose driver was filled from current routing rather than the
@@ -43,6 +50,15 @@ pub const CAVEAT_DRIVER_INFERRED: &str = "driver_inferred";
 /// Executions excluded by a `driver` filter because their slug came only from
 /// current-routing inference rather than a recorded launch tuple.
 pub const CAVEAT_DRIVER_INFERRED_EXCLUDED: &str = "driver_inferred_excluded";
+
+/// Executions with at least one measured turn confirmed to overlap host sleep.
+pub const CAVEAT_ACTIVE_SLEEP_OVERLAP: &str = "active_sleep_overlap";
+
+/// Executions with measured active time whose turn sleep overlap is unknown.
+pub const CAVEAT_ACTIVE_SLEEP_UNKNOWN: &str = "active_sleep_unknown";
+
+/// Executions with open/untimed turns or unreadable subagent transcripts.
+pub const CAVEAT_ACTIVE_TURNS_INCOMPLETE: &str = "active_turns_incomplete";
 
 /// Why a model or coverage filter cannot select an execution cohort.
 pub fn duration_unavailable_reason(filters: &[UsageFilter]) -> Option<&'static str> {
@@ -102,6 +118,7 @@ pub fn build_execution_duration_report(
     let mut inferred_driver = 0_u32;
     let mut inferred_driver_excluded = 0_u32;
     let mut unproven_active_executions = 0_u32;
+    let mut any_turn_timing_evidence = false;
     let mut timing = Vec::new();
 
     for exec in &records.duration_executions {
@@ -117,17 +134,20 @@ pub fn build_execution_duration_report(
             inferred_driver += 1;
         }
         let classified = sample.classify(query.generated_at_epoch_s);
-        if matches!(
-            classified,
-            Classified::Eligible {
-                active_completeness_unproven: true,
-                ..
+        if let Classified::Eligible {
+            active_completeness_unproven,
+            active_eval,
+            ..
+        } = &classified
+        {
+            if *active_completeness_unproven {
+                unproven_active_executions += 1;
             }
-        ) {
-            unproven_active_executions += 1;
+            any_turn_timing_evidence |= active_eval.has_active_timing_evidence;
         }
         if let Classified::Eligible {
             wall: WallClass::Measured(ms),
+            active_eval,
             ..
         } = &classified
             && let Some(evidence) = &exec.timing
@@ -136,6 +156,7 @@ pub fn build_execution_duration_report(
                 execution_id: exec.execution_id.clone(),
                 execution_wall_ms: *ms,
                 timing: evidence.clone(),
+                active_timing: active_eval.diagnostics.clone(),
             });
         }
         overall.add(
@@ -171,6 +192,74 @@ pub fn build_execution_duration_report(
             ),
         });
     }
+    let summary = &overall.active_timing;
+    if summary.executions_sleep_overlap_confirmed > 0 {
+        caveats.push(DurationCaveatCount {
+            code: CAVEAT_ACTIVE_SLEEP_OVERLAP.to_owned(),
+            executions: summary.executions_sleep_overlap_confirmed,
+        });
+        notes.push(UsageNote {
+            code: note::ACTIVE_SLEEP_OVERLAP.to_owned(),
+            detail: format!(
+                "{} execution(s) ({} of {} measured turn(s)) had confirmed host-sleep overlap; raw complete-active totals stay unchanged and these executions are excluded from sleep-clean active.",
+                summary.executions_sleep_overlap_confirmed,
+                summary.turns_sleep_overlap_confirmed,
+                summary.turns_measured,
+            ),
+        });
+    }
+    let report_sleep_unknown_caveat = summary.executions_sleep_overlap_unknown > 0
+        && (any_turn_timing_evidence || records.host_timing_since_epoch_s.is_some());
+    if report_sleep_unknown_caveat {
+        caveats.push(DurationCaveatCount {
+            code: CAVEAT_ACTIVE_SLEEP_UNKNOWN.to_owned(),
+            executions: summary.executions_sleep_overlap_unknown,
+        });
+        let mut detail_parts = Vec::new();
+        if summary.turns_absent_bounds > 0 {
+            detail_parts.push(format!(
+                "{} turn(s) without genuine start/end bounds",
+                summary.turns_absent_bounds
+            ));
+        }
+        if summary.turns_partial_sleep_bracket > 0 {
+            detail_parts.push(format!(
+                "{} turn(s) overlapping partial sleep brackets",
+                summary.turns_partial_sleep_bracket
+            ));
+        }
+        if summary.executions_unproven_completeness > 0 {
+            detail_parts.push(format!(
+                "{} execution(s) without turn-boundary capture",
+                summary.executions_unproven_completeness
+            ));
+        }
+        let breakdown = if detail_parts.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", detail_parts.join("; "))
+        };
+        notes.push(UsageNote {
+            code: note::ACTIVE_SLEEP_UNKNOWN.to_owned(),
+            detail: format!(
+                "{} execution(s) have unknown active-turn sleep overlap{breakdown}; they are excluded from sleep-clean active.",
+                summary.executions_sleep_overlap_unknown,
+            ),
+        });
+    }
+    if summary.executions_incomplete_turns > 0 {
+        caveats.push(DurationCaveatCount {
+            code: CAVEAT_ACTIVE_TURNS_INCOMPLETE.to_owned(),
+            executions: summary.executions_incomplete_turns,
+        });
+        notes.push(UsageNote {
+            code: note::ACTIVE_TURNS_INCOMPLETE.to_owned(),
+            detail: format!(
+                "{} execution(s) ({} open/untimed turn(s)) have incomplete turn timing or unreadable subagents; recorded active totals are classified as partial lower bounds rather than complete-active.",
+                summary.executions_incomplete_turns, summary.turns_incomplete,
+            ),
+        });
+    }
     if unproven_active_executions > 0 {
         notes.push(UsageNote {
             code: note::ACTIVE_COMPLETENESS_UNPROVEN.to_owned(),
@@ -183,6 +272,8 @@ pub fn build_execution_duration_report(
     ExecutionDurationReport::builder()
         .as_of_epoch_s(query.generated_at_epoch_s)
         .complete_active(overall.complete_active.finish(DurationMetric::CompleteActive))
+        .sleep_clean_active(overall.sleep_clean_active.finish(DurationMetric::SleepCleanActive))
+        .active_timing(overall.active_timing)
         .sample_unit(DurationSampleUnit::Execution)
         .wall(overall.wall.finish(DurationMetric::RawWall))
         .wall_excl_sleep(overall.wall_excl_sleep.finish(DurationMetric::WallExclSleep))
@@ -270,7 +361,7 @@ struct Sample<'a> {
     launch_slug: Option<&'a str>,
     driver_source: DriverSource,
     end_reason: EndReason,
-    run_active: Vec<(Option<i64>, Option<bool>)>,
+    runs: Vec<&'a UsageDurationRunRecord>,
 }
 
 impl<'a> Sample<'a> {
@@ -281,13 +372,9 @@ impl<'a> Sample<'a> {
         runs_by_execution: &HashMap<&str, Vec<&'a UsageDurationRunRecord>>,
     ) -> Self {
         let (launch_slug, driver_source) = launch_driver(&exec.driver);
-        let run_active = runs_by_execution
+        let runs = runs_by_execution
             .get(exec.execution_id.as_str())
-            .map(|runs| {
-                runs.iter()
-                    .map(|run| (run.agent_active_ms, run.active_time_complete))
-                    .collect()
-            })
+            .cloned()
             .unwrap_or_default();
         Self {
             pipeline_stage: pipeline_stage(&exec.execution_kind, exec.review_member_role.as_deref(), task),
@@ -304,7 +391,7 @@ impl<'a> Sample<'a> {
             task,
             launch_slug,
             driver_source,
-            run_active,
+            runs,
         }
     }
 
@@ -401,9 +488,9 @@ impl<'a> Sample<'a> {
                         None => WallClass::Invalid,
                     },
                 };
-                let (active, active_completeness_unproven) =
-                    classify_complete_active(self.launch_slug, &self.run_active);
-                Classified::eligible(wall, active, active_completeness_unproven)
+                let (active, active_completeness_unproven) = classify_complete_active(self.launch_slug, &self.runs);
+                let active_eval = evaluate_active_timing(&active, active_completeness_unproven, &self.runs);
+                Classified::eligible(wall, active, active_completeness_unproven, active_eval)
             }
         }
     }
@@ -423,24 +510,51 @@ enum ActiveClass {
     Invalid,
 }
 
-fn classify_complete_active(driver: Option<&str>, runs: &[(Option<i64>, Option<bool>)]) -> (ActiveClass, bool) {
-    if runs.iter().any(|(value, _)| matches!(value, Some(ms) if *ms < 0)) {
+enum SleepCleanClass {
+    Measured(i64),
+    ExcludedSleepOverlap,
+    Missing,
+    Partial,
+    Unsupported,
+    Invalid,
+}
+
+#[derive(bon::Builder)]
+struct ActiveEval {
+    sleep_clean: SleepCleanClass,
+    sleep_overlap: ActiveSleepOverlap,
+    has_active_timing_evidence: bool,
+    incomplete_turns_observed: bool,
+    turns_measured: u32,
+    turns_sleep_clean: u32,
+    turns_sleep_overlap_confirmed: u32,
+    turns_sleep_overlap_unknown: u32,
+    turns_absent_bounds: u32,
+    turns_partial_sleep_bracket: u32,
+    turns_incomplete: u32,
+    turns_nested: u32,
+    diagnostics: Option<ExecutionActiveTiming>,
+}
+
+fn classify_complete_active(driver: Option<&str>, runs: &[&UsageDurationRunRecord]) -> (ActiveClass, bool) {
+    if runs.iter().any(|run| matches!(run.agent_active_ms, Some(ms) if ms < 0)) {
         return (ActiveClass::Invalid, false);
     }
     let measured_sum: i64 = runs
         .iter()
-        .filter_map(|(value, _)| *value)
+        .filter_map(|run| run.agent_active_ms)
         .fold(0_i64, i64::saturating_add);
-    let measured_count = runs.iter().filter(|(value, _)| value.is_some()).count();
-    let all_proven_complete =
-        !runs.is_empty() && measured_count == runs.len() && runs.iter().all(|(_, complete)| *complete == Some(true));
+    let measured_count = runs.iter().filter(|run| run.agent_active_ms.is_some()).count();
+    let all_proven_complete = !runs.is_empty()
+        && measured_count == runs.len()
+        && runs.iter().all(|run| run.active_time_complete == Some(true));
     if all_proven_complete {
         return (ActiveClass::Measured(measured_sum), false);
     }
     if measured_count > 0 {
         let unproven = runs
             .iter()
-            .any(|(value, complete)| value.is_some() && complete.is_none());
+            .any(|run| run.agent_active_ms.is_some() && run.active_time_complete.is_none());
         return (ActiveClass::Partial(measured_sum), unproven);
     }
     let class = if active_unsupported(driver) {
@@ -449,6 +563,144 @@ fn classify_complete_active(driver: Option<&str>, runs: &[(Option<i64>, Option<b
         ActiveClass::Missing
     };
     (class, false)
+}
+
+fn evaluate_active_timing(
+    active: &ActiveClass,
+    active_completeness_unproven: bool,
+    runs: &[&UsageDurationRunRecord],
+) -> ActiveEval {
+    let mut turns_measured = 0_u32;
+    let mut turns_sleep_clean = 0_u32;
+    let mut turns_sleep_overlap_confirmed = 0_u32;
+    let mut turns_sleep_overlap_unknown = 0_u32;
+    let mut turns_absent_bounds = 0_u32;
+    let mut turns_partial_sleep_bracket = 0_u32;
+    let mut turns_incomplete = 0_u32;
+    let mut turns_nested = 0_u32;
+    let mut subagents_incomplete = false;
+    let mut has_active_timing_evidence = false;
+    let mut unknown_reasons: BTreeSet<ActiveTimingUnknownReason> = BTreeSet::new();
+
+    for run in runs {
+        if let Some(timing) = &run.active_timing {
+            has_active_timing_evidence = true;
+            turns_measured = turns_measured.saturating_add(timing.turns_measured);
+            turns_sleep_clean = turns_sleep_clean.saturating_add(timing.turns_sleep_clean);
+            turns_sleep_overlap_confirmed =
+                turns_sleep_overlap_confirmed.saturating_add(timing.turns_sleep_overlap_confirmed);
+            turns_sleep_overlap_unknown =
+                turns_sleep_overlap_unknown.saturating_add(timing.turns_sleep_overlap_unknown);
+            turns_absent_bounds = turns_absent_bounds.saturating_add(timing.turns_absent_bounds);
+            turns_partial_sleep_bracket =
+                turns_partial_sleep_bracket.saturating_add(timing.turns_partial_sleep_bracket);
+            turns_incomplete = turns_incomplete.saturating_add(timing.turns_incomplete);
+            turns_nested = turns_nested.saturating_add(timing.turns_nested);
+            subagents_incomplete |= timing.subagents_incomplete;
+            unknown_reasons.extend(timing.unknown_reasons.iter().copied());
+        } else if run.agent_active_ms.is_some() {
+            unknown_reasons.insert(ActiveTimingUnknownReason::UnprovenLegacy);
+        }
+    }
+
+    let incomplete_turns_observed =
+        turns_incomplete > 0 || subagents_incomplete || runs.iter().any(|run| run.active_time_complete == Some(false));
+
+    let sleep_overlap = if runs.iter().any(|run| {
+        run.active_timing
+            .as_ref()
+            .is_some_and(|t| t.sleep_overlap == ActiveSleepOverlap::Confirmed)
+    }) {
+        ActiveSleepOverlap::Confirmed
+    } else if !runs.is_empty()
+        && runs.iter().all(|run| {
+            run.active_timing
+                .as_ref()
+                .is_some_and(|t| t.sleep_overlap == ActiveSleepOverlap::Clean)
+        })
+    {
+        ActiveSleepOverlap::Clean
+    } else {
+        ActiveSleepOverlap::Unknown
+    };
+
+    let sleep_clean = match active {
+        ActiveClass::Invalid => SleepCleanClass::Invalid,
+        ActiveClass::Unsupported => SleepCleanClass::Unsupported,
+        ActiveClass::Missing => SleepCleanClass::Missing,
+        ActiveClass::Partial(_) => SleepCleanClass::Partial,
+        ActiveClass::Measured(ms) => match sleep_overlap {
+            ActiveSleepOverlap::Clean => SleepCleanClass::Measured(*ms),
+            ActiveSleepOverlap::Confirmed => SleepCleanClass::ExcludedSleepOverlap,
+            ActiveSleepOverlap::Unknown => {
+                if unknown_reasons.iter().any(|reason| {
+                    matches!(
+                        reason,
+                        ActiveTimingUnknownReason::Discontinuity | ActiveTimingUnknownReason::InvalidBounds
+                    )
+                }) {
+                    SleepCleanClass::Invalid
+                } else if unknown_reasons.iter().any(|reason| {
+                    matches!(
+                        reason,
+                        ActiveTimingUnknownReason::PartialSleepBracket
+                            | ActiveTimingUnknownReason::PartialCoverage
+                            | ActiveTimingUnknownReason::QueryLimit
+                            | ActiveTimingUnknownReason::SumMismatch
+                    )
+                }) {
+                    SleepCleanClass::Partial
+                } else {
+                    SleepCleanClass::Missing
+                }
+            }
+        },
+    };
+
+    let raw_active_ms = match active {
+        ActiveClass::Measured(ms) | ActiveClass::Partial(ms) => Some(*ms),
+        ActiveClass::Missing | ActiveClass::Unsupported | ActiveClass::Invalid => None,
+    };
+    let complete = matches!(active, ActiveClass::Measured(_));
+    let is_sleep_clean = matches!(sleep_clean, SleepCleanClass::Measured(_));
+    let emit_diagnostics = has_active_timing_evidence
+        || raw_active_ms.is_some()
+        || incomplete_turns_observed
+        || active_completeness_unproven;
+    let diagnostics = emit_diagnostics.then(|| {
+        ExecutionActiveTiming::builder()
+            .complete(complete)
+            .sleep_clean(is_sleep_clean)
+            .sleep_overlap(sleep_overlap)
+            .subagents_incomplete(subagents_incomplete)
+            .turns_absent_bounds(turns_absent_bounds)
+            .turns_incomplete(turns_incomplete)
+            .turns_measured(turns_measured)
+            .turns_nested(turns_nested)
+            .turns_partial_sleep_bracket(turns_partial_sleep_bracket)
+            .turns_sleep_clean(turns_sleep_clean)
+            .turns_sleep_overlap_confirmed(turns_sleep_overlap_confirmed)
+            .turns_sleep_overlap_unknown(turns_sleep_overlap_unknown)
+            .unknown_reasons(unknown_reasons.into_iter().collect())
+            .maybe_raw_active_ms(raw_active_ms)
+            .build()
+    });
+
+    ActiveEval {
+        sleep_clean,
+        sleep_overlap,
+        has_active_timing_evidence,
+        incomplete_turns_observed,
+        turns_measured,
+        turns_sleep_clean,
+        turns_sleep_overlap_confirmed,
+        turns_sleep_overlap_unknown,
+        turns_absent_bounds,
+        turns_partial_sleep_bracket,
+        turns_incomplete,
+        turns_nested,
+        diagnostics,
+    }
 }
 
 enum Classified {
@@ -461,6 +713,7 @@ enum Classified {
         wall: WallClass,
         active: ActiveClass,
         active_completeness_unproven: bool,
+        active_eval: ActiveEval,
     },
 }
 
@@ -479,11 +732,17 @@ impl Classified {
         }
     }
 
-    fn eligible(wall: WallClass, active: ActiveClass, active_completeness_unproven: bool) -> Self {
+    fn eligible(
+        wall: WallClass,
+        active: ActiveClass,
+        active_completeness_unproven: bool,
+        active_eval: ActiveEval,
+    ) -> Self {
         Self::Eligible {
             wall,
             active,
             active_completeness_unproven,
+            active_eval,
         }
     }
 }
@@ -492,6 +751,7 @@ impl Classified {
 struct MetricAcc {
     samples: Vec<i64>,
     eligible: u32,
+    excluded: u32,
     measured: u32,
     missing: u32,
     partial: u32,
@@ -569,6 +829,7 @@ impl MetricAcc {
                 DurationCoverage::builder()
                     .censored(self.censored)
                     .eligible(self.eligible)
+                    .excluded(self.excluded)
                     .invalid(self.invalid)
                     .measured(self.measured)
                     .missing(self.missing)
@@ -635,6 +896,8 @@ struct Acc {
     wall_excl_sleep: MetricAcc,
     wall_excl_sleep_and_engine_down: MetricAcc,
     complete_active: MetricAcc,
+    sleep_clean_active: MetricAcc,
+    active_timing: ActiveTimingSummary,
     censored_age: MetricAcc,
     outcomes: BTreeMap<OutcomeKey, OutcomeAcc>,
 }
@@ -666,12 +929,15 @@ impl Acc {
         match classified {
             Classified::NeverStarted => {
                 self.complete_active.never_started += 1;
+                self.sleep_clean_active.never_started += 1;
             }
             Classified::Pending => {
                 self.complete_active.pending += 1;
+                self.sleep_clean_active.pending += 1;
             }
             Classified::Censored { age_ms } => {
                 self.complete_active.censored += 1;
+                self.sleep_clean_active.censored += 1;
                 self.censored_age.eligible += 1;
                 self.censored_age.censored += 1;
                 match age_ms {
@@ -682,7 +948,12 @@ impl Acc {
                     None => self.censored_age.invalid += 1,
                 }
             }
-            Classified::Eligible { active, .. } => {
+            Classified::Eligible {
+                active,
+                active_completeness_unproven,
+                active_eval,
+                ..
+            } => {
                 self.complete_active.eligible += 1;
                 match active {
                     ActiveClass::Measured(ms) => {
@@ -697,6 +968,65 @@ impl Acc {
                     ActiveClass::Missing => self.complete_active.missing += 1,
                     ActiveClass::Unsupported => self.complete_active.unsupported += 1,
                     ActiveClass::Invalid => self.complete_active.invalid += 1,
+                }
+
+                self.sleep_clean_active.eligible += 1;
+                match active_eval.sleep_clean {
+                    SleepCleanClass::Measured(ms) => {
+                        self.sleep_clean_active.measured += 1;
+                        self.sleep_clean_active.samples.push(ms);
+                    }
+                    SleepCleanClass::ExcludedSleepOverlap => self.sleep_clean_active.excluded += 1,
+                    SleepCleanClass::Missing => self.sleep_clean_active.missing += 1,
+                    SleepCleanClass::Partial => self.sleep_clean_active.partial += 1,
+                    SleepCleanClass::Unsupported => self.sleep_clean_active.unsupported += 1,
+                    SleepCleanClass::Invalid => self.sleep_clean_active.invalid += 1,
+                }
+
+                let summary = &mut self.active_timing;
+                summary.turns_measured = summary.turns_measured.saturating_add(active_eval.turns_measured);
+                summary.turns_sleep_clean = summary.turns_sleep_clean.saturating_add(active_eval.turns_sleep_clean);
+                summary.turns_sleep_overlap_confirmed = summary
+                    .turns_sleep_overlap_confirmed
+                    .saturating_add(active_eval.turns_sleep_overlap_confirmed);
+                summary.turns_sleep_overlap_unknown = summary
+                    .turns_sleep_overlap_unknown
+                    .saturating_add(active_eval.turns_sleep_overlap_unknown);
+                summary.turns_absent_bounds = summary
+                    .turns_absent_bounds
+                    .saturating_add(active_eval.turns_absent_bounds);
+                summary.turns_partial_sleep_bracket = summary
+                    .turns_partial_sleep_bracket
+                    .saturating_add(active_eval.turns_partial_sleep_bracket);
+                summary.turns_incomplete = summary.turns_incomplete.saturating_add(active_eval.turns_incomplete);
+                summary.turns_nested = summary.turns_nested.saturating_add(active_eval.turns_nested);
+                if active_eval.turns_nested > 0 {
+                    summary.executions_with_nested_turns += 1;
+                }
+                if active_eval.incomplete_turns_observed {
+                    summary.executions_incomplete_turns += 1;
+                }
+                if *active_completeness_unproven {
+                    summary.executions_unproven_completeness += 1;
+                }
+                match active {
+                    ActiveClass::Measured(_) => match active_eval.sleep_overlap {
+                        ActiveSleepOverlap::Clean => summary.executions_sleep_clean += 1,
+                        ActiveSleepOverlap::Confirmed => {
+                            summary.executions_sleep_overlap_confirmed += 1;
+                            summary.complete_active_excluded_from_sleep_clean += 1;
+                        }
+                        ActiveSleepOverlap::Unknown => {
+                            summary.executions_sleep_overlap_unknown += 1;
+                            summary.complete_active_excluded_from_sleep_clean += 1;
+                        }
+                    },
+                    ActiveClass::Partial(_) => match active_eval.sleep_overlap {
+                        ActiveSleepOverlap::Confirmed => summary.executions_sleep_overlap_confirmed += 1,
+                        ActiveSleepOverlap::Unknown => summary.executions_sleep_overlap_unknown += 1,
+                        ActiveSleepOverlap::Clean => {}
+                    },
+                    ActiveClass::Missing | ActiveClass::Unsupported | ActiveClass::Invalid => {}
                 }
             }
         }
@@ -723,6 +1053,8 @@ impl GroupKey {
         };
         ExecutionDurationGroup::builder()
             .complete_active(acc.complete_active.finish(DurationMetric::CompleteActive))
+            .sleep_clean_active(acc.sleep_clean_active.finish(DurationMetric::SleepCleanActive))
+            .active_timing(acc.active_timing)
             .driver(&self.driver)
             .driver_source(driver_source)
             .execution_kind(&self.execution_kind)

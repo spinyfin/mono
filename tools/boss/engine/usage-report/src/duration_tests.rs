@@ -890,3 +890,347 @@ fn rows_report_carries_duration_and_older_json_decodes_without_it() {
     let decoded: boss_protocol::TokenUsageRowsReport = serde_json::from_value(json).unwrap();
     assert!(decoded.duration.is_none());
 }
+
+fn run_with_timing(
+    execution_id: &str,
+    run_id: &str,
+    active: Option<i64>,
+    timing: boss_protocol::RunActiveTiming,
+) -> UsageDurationRunRecord {
+    UsageDurationRunRecord::builder()
+        .execution_id(execution_id)
+        .run_id(run_id)
+        .maybe_agent_active_ms(active)
+        .active_time_complete(timing.complete)
+        .active_timing(timing)
+        .build()
+}
+
+#[test]
+fn sleep_clean_active_keeps_raw_totals_unchanged_and_separates_sleep_overlap_unknown_and_incomplete() {
+    use boss_protocol::{ActiveSleepOverlap, ActiveTimingUnknownReason, RunActiveTiming};
+
+    let clean_timing = RunActiveTiming::builder()
+        .complete(true)
+        .sleep_overlap(ActiveSleepOverlap::Clean)
+        .turns_measured(2)
+        .turns_sleep_clean(2)
+        .turns_nested(1)
+        .build();
+    let overlap_timing = RunActiveTiming::builder()
+        .complete(true)
+        .sleep_overlap(ActiveSleepOverlap::Confirmed)
+        .turns_measured(1)
+        .turns_sleep_overlap_confirmed(1)
+        .turn_suspended_min_ms(60_000)
+        .turn_suspended_max_ms(60_000)
+        .build();
+    let absent_bounds_timing = RunActiveTiming::builder()
+        .complete(true)
+        .sleep_overlap(ActiveSleepOverlap::Unknown)
+        .turns_measured(1)
+        .turns_sleep_overlap_unknown(1)
+        .turns_absent_bounds(1)
+        .unknown_reasons(vec![ActiveTimingUnknownReason::AbsentBounds])
+        .build();
+    let partial_bracket_timing = RunActiveTiming::builder()
+        .complete(true)
+        .sleep_overlap(ActiveSleepOverlap::Unknown)
+        .turns_measured(1)
+        .turns_sleep_overlap_unknown(1)
+        .turns_partial_sleep_bracket(1)
+        .unknown_reasons(vec![ActiveTimingUnknownReason::PartialSleepBracket])
+        .build();
+    let discontinuity_timing = RunActiveTiming::builder()
+        .complete(true)
+        .sleep_overlap(ActiveSleepOverlap::Unknown)
+        .turns_measured(1)
+        .turns_sleep_overlap_unknown(1)
+        .unknown_reasons(vec![ActiveTimingUnknownReason::Discontinuity])
+        .build();
+    let incomplete_timing = RunActiveTiming::builder()
+        .complete(false)
+        .sleep_overlap(ActiveSleepOverlap::Clean)
+        .turns_measured(1)
+        .turns_sleep_clean(1)
+        .turns_incomplete(1)
+        .build();
+
+    let executions = vec![
+        exec(
+            "clean",
+            "task_implementation",
+            "completed",
+            Some(1_100),
+            Some(1_200),
+            launch("claude"),
+        ),
+        exec(
+            "overlap",
+            "task_implementation",
+            "completed",
+            Some(1_100),
+            Some(1_300),
+            launch("claude"),
+        ),
+        exec(
+            "absent",
+            "task_implementation",
+            "completed",
+            Some(1_100),
+            Some(1_200),
+            launch("claude"),
+        ),
+        exec(
+            "partial_b",
+            "task_implementation",
+            "completed",
+            Some(1_100),
+            Some(1_200),
+            launch("claude"),
+        ),
+        exec(
+            "disc",
+            "task_implementation",
+            "completed",
+            Some(1_100),
+            Some(1_200),
+            launch("claude"),
+        ),
+        exec(
+            "incomplete",
+            "task_implementation",
+            "completed",
+            Some(1_100),
+            Some(1_200),
+            launch("claude"),
+        ),
+        exec(
+            "grok",
+            "task_implementation",
+            "completed",
+            Some(1_100),
+            Some(1_200),
+            launch("grok"),
+        ),
+    ];
+    // Notice `clean` has summed active 120_000ms > 100_000ms wall (nested subagent workload): never capped.
+    let duration_runs = vec![
+        run_with_timing("clean", "r_clean", Some(120_000), clean_timing),
+        run_with_timing("overlap", "r_overlap", Some(180_000), overlap_timing),
+        run_with_timing("absent", "r_absent", Some(10_000), absent_bounds_timing),
+        run_with_timing("partial_b", "r_pb", Some(20_000), partial_bracket_timing),
+        run_with_timing("disc", "r_disc", Some(30_000), discontinuity_timing),
+        run_with_timing("incomplete", "r_inc", Some(5_000), incomplete_timing),
+        run_with_completeness("grok", "r_grok", None, None),
+    ];
+
+    let mut recs = records(executions, duration_runs);
+    recs.host_timing_since_epoch_s = Some(1_000);
+    let report = build_execution_duration_report(&query(), &recs);
+
+    // Raw complete_active preserves all 5 complete provider totals unchanged.
+    assert_eq!(report.complete_active.coverage.eligible, 7);
+    assert_eq!(report.complete_active.coverage.measured, 5);
+    assert_eq!(report.complete_active.coverage.partial, 1);
+    assert_eq!(report.complete_active.coverage.unsupported, 1);
+    assert_eq!(report.complete_active.coverage.excluded, 0);
+    assert_eq!(report.complete_active.sum_ms, Some(360_000));
+    assert_eq!(report.complete_active.partial_sum_ms, Some(5_000));
+
+    // Sleep-clean active accepts only `clean` (120_000ms) and accounts for every eligible execution.
+    let sleep_clean = report.sleep_clean_active.as_ref().expect("sleep_clean_active");
+    assert_eq!(sleep_clean.metric, DurationMetric::SleepCleanActive);
+    assert_eq!(sleep_clean.median_ms, Some(120_000.0));
+    assert_eq!(sleep_clean.sum_ms, Some(120_000));
+    let cov = &sleep_clean.coverage;
+    assert_eq!(cov.eligible, 7);
+    assert_eq!(cov.measured, 1);
+    assert_eq!(cov.excluded, 1, "confirmed sleep overlap counted in excluded");
+    assert_eq!(cov.missing, 1, "absent bounds counted in missing");
+    assert_eq!(
+        cov.partial, 2,
+        "partial sleep bracket + incomplete turns counted in partial"
+    );
+    assert_eq!(cov.invalid, 1, "clock discontinuity counted in invalid");
+    assert_eq!(cov.unsupported, 1, "grok counted in unsupported");
+    assert_eq!(
+        cov.measured + cov.excluded + cov.missing + cov.partial + cov.unsupported + cov.invalid,
+        cov.eligible
+    );
+
+    let summary = report.active_timing.as_ref().expect("active_timing summary");
+    assert_eq!(summary.executions_sleep_clean, 1);
+    assert_eq!(summary.executions_sleep_overlap_confirmed, 1);
+    assert_eq!(summary.executions_sleep_overlap_unknown, 3);
+    assert_eq!(summary.executions_incomplete_turns, 1);
+    assert_eq!(summary.executions_with_nested_turns, 1);
+    assert_eq!(summary.complete_active_excluded_from_sleep_clean, 4);
+    assert_eq!(summary.turns_measured, 7);
+    assert_eq!(summary.turns_sleep_clean, 3);
+    assert_eq!(summary.turns_sleep_overlap_confirmed, 1);
+    assert_eq!(summary.turns_sleep_overlap_unknown, 3);
+    assert_eq!(summary.turns_absent_bounds, 1);
+    assert_eq!(summary.turns_partial_sleep_bracket, 1);
+    assert_eq!(summary.turns_incomplete, 1);
+    assert_eq!(summary.turns_nested, 1);
+
+    // Caveats and notes surface overlap, unknown timing, and incomplete turns.
+    assert!(
+        report
+            .caveats
+            .iter()
+            .any(|c| c.code == crate::duration::CAVEAT_ACTIVE_SLEEP_OVERLAP && c.executions == 1)
+    );
+    assert!(
+        report
+            .caveats
+            .iter()
+            .any(|c| c.code == crate::duration::CAVEAT_ACTIVE_SLEEP_UNKNOWN && c.executions == 3)
+    );
+    assert!(
+        report
+            .caveats
+            .iter()
+            .any(|c| c.code == crate::duration::CAVEAT_ACTIVE_TURNS_INCOMPLETE && c.executions == 1)
+    );
+    assert!(report.notes.iter().any(|n| n.code == note::ACTIVE_SLEEP_OVERLAP));
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.code == note::ACTIVE_SLEEP_UNKNOWN && n.detail.contains("absent")
+                || n.code == note::ACTIVE_SLEEP_UNKNOWN && n.detail.contains("without genuine start/end bounds"))
+    );
+    assert!(report.notes.iter().any(|n| n.code == note::ACTIVE_TURNS_INCOMPLETE));
+}
+
+#[test]
+fn multi_run_execution_requires_every_run_clean_to_enter_sleep_clean_active() {
+    use boss_protocol::{ActiveSleepOverlap, ActiveTimingUnknownReason, RunActiveTiming};
+
+    let clean = RunActiveTiming::builder()
+        .complete(true)
+        .sleep_overlap(ActiveSleepOverlap::Clean)
+        .turns_measured(1)
+        .turns_sleep_clean(1)
+        .build();
+    let overlap = RunActiveTiming::builder()
+        .complete(true)
+        .sleep_overlap(ActiveSleepOverlap::Confirmed)
+        .turns_measured(1)
+        .turns_sleep_overlap_confirmed(1)
+        .build();
+    let unknown = RunActiveTiming::builder()
+        .complete(true)
+        .sleep_overlap(ActiveSleepOverlap::Unknown)
+        .turns_measured(1)
+        .turns_sleep_overlap_unknown(1)
+        .turns_absent_bounds(1)
+        .unknown_reasons(vec![ActiveTimingUnknownReason::AbsentBounds])
+        .build();
+
+    let mut recs = records(
+        vec![
+            exec(
+                "both_clean",
+                "task_implementation",
+                "completed",
+                Some(1_100),
+                Some(1_200),
+                launch("claude"),
+            ),
+            exec(
+                "one_overlap",
+                "task_implementation",
+                "completed",
+                Some(1_100),
+                Some(1_200),
+                launch("claude"),
+            ),
+            exec(
+                "one_unknown",
+                "task_implementation",
+                "completed",
+                Some(1_100),
+                Some(1_200),
+                launch("claude"),
+            ),
+        ],
+        vec![
+            run_with_timing("both_clean", "r1", Some(1_000), clean.clone()),
+            run_with_timing("both_clean", "r2", Some(2_000), clean.clone()),
+            run_with_timing("one_overlap", "r3", Some(1_000), clean.clone()),
+            run_with_timing("one_overlap", "r4", Some(9_000), overlap),
+            run_with_timing("one_unknown", "r5", Some(1_000), clean),
+            run_with_timing("one_unknown", "r6", Some(3_000), unknown),
+        ],
+    );
+    recs.host_timing_since_epoch_s = Some(1_000);
+    let report = build_execution_duration_report(&query(), &recs);
+
+    assert_eq!(report.complete_active.coverage.measured, 3);
+    assert_eq!(report.complete_active.sum_ms, Some(17_000));
+    let clean_stat = report.sleep_clean_active.as_ref().unwrap();
+    assert_eq!(clean_stat.coverage.measured, 1);
+    assert_eq!(clean_stat.coverage.excluded, 1);
+    assert_eq!(clean_stat.coverage.missing, 1);
+    assert_eq!(clean_stat.median_ms, Some(3_000.0));
+}
+
+#[test]
+fn run_usage_rows_expose_active_sleep_and_incomplete_turn_caveats() {
+    use boss_protocol::{ActiveSleepOverlap, ActiveTimingUnknownReason, RunActiveTiming};
+
+    let run = UsageRunRecord::builder()
+        .run_id("r1")
+        .run_status("completed")
+        .run_created_at_epoch_s(1_100)
+        .run_host_id("local")
+        .execution_id("e1")
+        .work_item_id("t1")
+        .execution_kind("task_implementation")
+        .execution_status("completed")
+        .execution_created_at_epoch_s(1_100)
+        .agent_active_ms(4_000)
+        .input_tokens(10)
+        .output_tokens(5)
+        .cache_creation_tokens(0)
+        .cache_read_tokens(0)
+        .driver(launch("claude"))
+        .active_timing(
+            RunActiveTiming::builder()
+                .complete(false)
+                .sleep_overlap(ActiveSleepOverlap::Confirmed)
+                .turns_measured(2)
+                .turns_sleep_overlap_confirmed(1)
+                .turns_sleep_overlap_unknown(1)
+                .turns_absent_bounds(1)
+                .turns_incomplete(1)
+                .unknown_reasons(vec![ActiveTimingUnknownReason::AbsentBounds])
+                .build(),
+        )
+        .build();
+    let mut recs = records(Vec::new(), Vec::new());
+    recs.runs = vec![run];
+    let report = build_usage_rows_report(&query(), &recs, None);
+    let row = &report.tasks[0].executions[0].runs[0];
+    assert!(row.active_timing.is_some());
+    assert!(
+        row.caveats
+            .iter()
+            .any(|c| c.code == crate::classify::caveat::ACTIVE_SLEEP_OVERLAP)
+    );
+    assert!(
+        row.caveats
+            .iter()
+            .any(|c| c.code == crate::classify::caveat::ACTIVE_TURNS_INCOMPLETE)
+    );
+    assert!(
+        report
+            .coverage
+            .by_caveat
+            .iter()
+            .any(|c| c.code == crate::classify::caveat::ACTIVE_SLEEP_OVERLAP && c.runs == 1)
+    );
+}

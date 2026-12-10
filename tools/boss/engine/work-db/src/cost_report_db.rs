@@ -325,6 +325,7 @@ fn map_usage_run_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
         inbound_turns: None,
         tool_calls_json: row.get(35)?,
         provider_credits: None,
+        active_timing: None,
         experiment_arms: row.get(32)?,
         review_member_role: row.get(33)?,
         owning_task_id: row.get(34)?,
@@ -525,6 +526,7 @@ fn map_duration_run_record(row: &Row) -> rusqlite::Result<UsageDurationRunRecord
         run_id: row.get(1)?,
         agent_active_ms: row.get(2)?,
         active_time_complete: None,
+        active_timing: None,
     })
 }
 
@@ -795,7 +797,7 @@ impl WorkDb {
     pub fn usage_records_for_window(&self, since_epoch_s: i64, until_epoch_s: i64) -> Result<UsageWindowRecords> {
         let mut runs;
         let mut duration_executions;
-        let duration_runs;
+        let mut duration_runs;
         let timing_since;
         let tasks;
         {
@@ -862,6 +864,69 @@ impl WorkDb {
                 .query_map([query_ensure::id_array(&duration_ids)], map_duration_run_record)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
             };
+
+            let exec_host_by_id: HashMap<&str, &str> = duration_executions
+                .iter()
+                .map(|e| {
+                    (
+                        e.execution_id.as_str(),
+                        e.execution_host_id
+                            .as_deref()
+                            .filter(|h| !h.is_empty())
+                            .unwrap_or(boss_protocol::LOCAL_HOST_ID),
+                    )
+                })
+                .collect();
+            let mut active_targets: Vec<crate::turn_timing::RunActiveTimingTarget<'_>> = Vec::new();
+            let mut seen_active_runs: HashSet<&str> = HashSet::new();
+            for run in &duration_runs {
+                if seen_active_runs.insert(run.run_id.as_str()) {
+                    let host_id = exec_host_by_id
+                        .get(run.execution_id.as_str())
+                        .copied()
+                        .unwrap_or(boss_protocol::LOCAL_HOST_ID);
+                    active_targets.push(crate::turn_timing::RunActiveTimingTarget {
+                        run_id: run.run_id.as_str(),
+                        host_id,
+                        recorded_agent_active_ms: run.agent_active_ms,
+                    });
+                }
+            }
+            for run in &runs {
+                if !boss_protocol::is_coordinator_usage_kind(&run.execution_kind)
+                    && seen_active_runs.insert(run.run_id.as_str())
+                {
+                    let fallback_host = if run.run_host_id.is_empty() {
+                        boss_protocol::LOCAL_HOST_ID
+                    } else {
+                        run.run_host_id.as_str()
+                    };
+                    let host_id = run
+                        .execution_host_id
+                        .as_deref()
+                        .filter(|h| !h.is_empty())
+                        .unwrap_or(fallback_host);
+                    active_targets.push(crate::turn_timing::RunActiveTimingTarget {
+                        run_id: run.run_id.as_str(),
+                        host_id,
+                        recorded_agent_active_ms: run.agent_active_ms,
+                    });
+                }
+            }
+            let projected_active = crate::turn_timing::project_run_active_timings(&tx, &active_targets, timing_since)?;
+            if !projected_active.is_empty() {
+                for run in &mut duration_runs {
+                    if let Some(timing) = projected_active.get(run.run_id.as_str()) {
+                        run.active_time_complete = Some(timing.complete);
+                        run.active_timing = Some(timing.clone());
+                    }
+                }
+                for run in &mut runs {
+                    if let Some(timing) = projected_active.get(run.run_id.as_str()) {
+                        run.active_timing = Some(timing.clone());
+                    }
+                }
+            }
 
             let mut work_item_ids: Vec<&str> = runs
                 .iter()

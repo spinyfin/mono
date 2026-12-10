@@ -1043,6 +1043,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: run_rows::migrate_run_tool_classes,
         },
         Migration {
+            id: turn_timing::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: turn_timing::migrate,
+        },
+        Migration {
             id: "20261120_1630_run_usage_unavailable".into(),
             legacy_version: None,
             apply: |conn| {

@@ -760,5 +760,6 @@ fn run_row(facts: &RunFacts<'_>) -> RunUsageRow {
         .maybe_unpriceable_cause(unpriceable_cause)
         .maybe_tool_calls(facts.tool_calls.clone())
         .maybe_provider_credits(rec.provider_credits.clone())
+        .maybe_active_timing(rec.active_timing.clone())
         .build()
 }

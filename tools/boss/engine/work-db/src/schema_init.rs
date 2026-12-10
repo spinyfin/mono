@@ -627,6 +627,34 @@ mod tests {
             "expected unique index preventing a second availability interval for one previous session"
         );
 
+        let turn_timing_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name IN (
+                     'run_turn_timing_captures',
+                     'run_turn_timings'
+                 )",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            turn_timing_tables, 2,
+            "expected turn-timing capture and turn tables on fresh DB"
+        );
+
+        let turn_timing_since_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = ?1)",
+                rusqlite::params![super::super::turn_timing::TURN_TIMING_SINCE_METADATA_KEY],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            turn_timing_since_exists,
+            "expected turn_timing_since metadata stamp on fresh DB"
+        );
+
         let run_cost_columns: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('work_runs')
@@ -1694,6 +1722,10 @@ mod floor_tests {
             Box::new(|c| {
                 super::super::execution_launch_config::migrate_execution_and_coordinator_effort(c).unwrap();
             }),
+        ));
+        steps.push((
+            super::super::turn_timing::MIGRATION_ID,
+            Box::new(|c| super::super::turn_timing::migrate(c).unwrap()),
         ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {

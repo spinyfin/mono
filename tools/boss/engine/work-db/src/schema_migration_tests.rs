@@ -434,3 +434,63 @@ fn launch_failed_backfill_marks_old_unstarted_progression_failures() {
         .unwrap();
     assert_eq!(marked, vec!["counted", "unstarted"]);
 }
+
+#[test]
+fn run_turn_timing_migration_upgrades_older_database_without_backfilling() {
+    let (dir, db) = crate::test_support::open_db();
+    let path = db.path().to_path_buf();
+    let product = crate::test_support::create_test_product(&db);
+    let task = crate::test_support::create_test_chore_manual(&db, product.id, "Pre-migration turn run");
+    let execution = crate::test_support::create_ready_chore_execution(&db, &task.id);
+    let (_exec, run) = db
+        .start_execution_run(&execution.id, "worker", "repo-1", "lease-1", "ws-1", "/tmp/ws-1")
+        .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute("UPDATE work_runs SET agent_active_ms = 5000 WHERE id = ?1", [&run.id])
+            .unwrap();
+        conn.execute_batch(
+            "DROP TABLE run_turn_timings;
+             DROP TABLE run_turn_timing_captures;
+             DELETE FROM metadata WHERE key = 'turn_timing_since';
+             DELETE FROM schema_migrations WHERE id = '20261210_0025_run_turn_timing';",
+        )
+        .unwrap();
+        assert!(!super::super::table_exists(&conn, "run_turn_timings").unwrap());
+        assert!(!super::super::table_exists(&conn, "run_turn_timing_captures").unwrap());
+    }
+    drop(db);
+
+    let upgraded = WorkDb::open(path.clone()).unwrap();
+    let since_first = upgraded
+        .turn_timing_since()
+        .unwrap()
+        .expect("upgrade must stamp turn_timing_since");
+    assert!(since_first > 0);
+    assert!(
+        upgraded.run_turn_timing_capture(&run.id).unwrap().is_none(),
+        "upgrade must not backfill turn-timing captures for historical runs"
+    );
+    assert!(
+        upgraded.run_turn_timings(&run.id).unwrap().is_empty(),
+        "upgrade must not fabricate turn rows for historical runs"
+    );
+    {
+        let conn = upgraded.connect().unwrap();
+        assert!(super::super::table_exists(&conn, "run_turn_timing_captures").unwrap());
+        assert!(super::super::table_exists(&conn, "run_turn_timings").unwrap());
+        let applied: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261210_0025_run_turn_timing'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(applied, 1);
+    }
+    drop(upgraded);
+
+    let reopened = WorkDb::open(path).unwrap();
+    assert_eq!(reopened.turn_timing_since().unwrap(), Some(since_first));
+    drop(dir);
+}

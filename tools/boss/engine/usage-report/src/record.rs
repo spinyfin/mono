@@ -111,6 +111,9 @@ pub struct UsageRunRecord {
     /// Provider credits recorded for this run in a non-token unit (for example
     /// Kiro credits). `None` when no credits were recorded.
     pub provider_credits: Option<RunProviderCredits>,
+    /// Projected turn-boundary completeness and host-sleep overlap evidence.
+    /// `None` for runs predating turn-timing capture or drivers without turn timing.
+    pub active_timing: Option<boss_protocol::RunActiveTiming>,
     pub execution_started_at_epoch_s: Option<i64>,
     pub execution_finished_at_epoch_s: Option<i64>,
     pub execution_pr_url: Option<String>,
@@ -247,6 +250,9 @@ pub struct UsageDurationRunRecord {
     /// does not record per-run turn completeness; non-null totals without
     /// `Some(true)` are treated as lower bounds (`Partial`).
     pub active_time_complete: Option<bool>,
+    /// Projected turn-boundary completeness and host-sleep overlap evidence.
+    /// `None` when the run predates turn-timing capture.
+    pub active_timing: Option<boss_protocol::RunActiveTiming>,
 }
 
 /// Everything the rows builder needs for one window.

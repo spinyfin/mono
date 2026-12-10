@@ -16,7 +16,7 @@ pub(crate) struct ExecutionTimingWindow<'a> {
     pub end_wall_unix_ms: i64,
 }
 
-struct IndexedWindows<T> {
+pub(crate) struct IndexedWindows<T> {
     items: Vec<T>,
     starts: Vec<i64>,
     ends: Vec<i64>,
@@ -24,7 +24,7 @@ struct IndexedWindows<T> {
 }
 
 impl<T> IndexedWindows<T> {
-    fn new(items: Vec<T>, bounds: impl Fn(&T) -> (i64, i64)) -> Self {
+    pub(crate) fn new(items: Vec<T>, bounds: impl Fn(&T) -> (i64, i64)) -> Self {
         let mut starts = Vec::with_capacity(items.len());
         let mut ends = Vec::with_capacity(items.len());
         let mut prefix_max_end = Vec::with_capacity(items.len());
@@ -46,7 +46,7 @@ impl<T> IndexedWindows<T> {
         }
     }
 
-    fn overlapping(&self, start: i64, end: i64, cap: usize) -> Vec<&T> {
+    pub(crate) fn overlapping(&self, start: i64, end: i64, cap: usize) -> Vec<&T> {
         let upper = self.starts.partition_point(|&lo| lo <= end);
         let lower = self.prefix_max_end[..upper].partition_point(|&hi| hi < start);
         (lower..upper)
@@ -128,7 +128,7 @@ pub(crate) fn project_execution_timing(
     Ok(projected.pop().expect("single window projected"))
 }
 
-fn touches(start: i64, end: i64, lo: i64, hi: i64) -> bool {
+pub(crate) fn touches(start: i64, end: i64, lo: i64, hi: i64) -> bool {
     if start == end || lo == hi {
         lo <= end && hi >= start
     } else {
