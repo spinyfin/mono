@@ -138,10 +138,10 @@ struct ReviewGuideViewerHeader: View {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 if let (org, repo, number) = parseGitHubPRURL(task.prURL ?? "") {
                     if let url = task.prURL.flatMap(URL.init(string:)) {
-                        Link("\(org)/\(repo) #\(number)", destination: url)
+                        Link("\(org)/\(repo) \(ShortIDLabel.pullRequest(number))", destination: url)
                             .font(.caption)
                     } else {
-                        Text("\(org)/\(repo) #\(number)")
+                        Text("\(org)/\(repo) \(ShortIDLabel.pullRequest(number))")
                             .font(.caption)
                     }
                 }

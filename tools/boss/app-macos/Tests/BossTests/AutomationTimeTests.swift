@@ -10,6 +10,36 @@ import XCTest
 /// `WorkerStalenessTests`).
 final class AutomationTimeTests: XCTestCase {
 
+    func testIdentifierLabelsDoNotGroupDigitsInLocalizedText() {
+        for locale in [Locale(identifier: "en_US"), Locale(identifier: "de_DE")] {
+            for number in [1000, 11517] {
+                let digits = String(number)
+                XCTAssertEqual(String(localized: "\(ShortIDLabel.task(number))", locale: locale), "T" + digits)
+                XCTAssertEqual(String(localized: "\(ShortIDLabel.project(number))", locale: locale), "P" + digits)
+                XCTAssertEqual(String(localized: "\(ShortIDLabel.automation(number))", locale: locale), "A" + digits)
+                XCTAssertEqual(String(localized: "\(ShortIDLabel.revision(number))", locale: locale), "R" + digits)
+                XCTAssertEqual(String(localized: "\(ShortIDLabel.pullRequest(number))", locale: locale), "#" + digits)
+            }
+        }
+    }
+
+    func testHistoricalCatchUpReasonUsesHumanDurations() {
+        var run = AppAutomationRun(
+            id: "run", automationID: "automation", scheduledFor: "0", startedAt: "0",
+            outcome: "skipped",
+            detail: "stale catch-up: occurrence was 2317s late (> catch-up window 900s); advanced to next"
+        )
+        XCTAssertEqual(run.displayDetail, "38m late (catch-up window 15m); skipped to the next run")
+        run.detail = "stale catch-up: occurrence was 7200s late (> catch-up window 3600s); advanced to next"
+        XCTAssertEqual(run.displayDetail, "2h late (catch-up window 1h); skipped to the next run")
+        run.detail = "No maintenance needed"
+        XCTAssertEqual(run.displayDetail, run.detail)
+        run.detail = "stale catch-up: occurrence was invalid"
+        XCTAssertEqual(run.displayDetail, run.detail)
+        run.detail = nil
+        XCTAssertNil(run.displayDetail)
+    }
+
     func testParsesEpochSecondsString() {
         // 2026-06-01T12:00:00Z.
         let date = AutomationTime.parse("1780315200")

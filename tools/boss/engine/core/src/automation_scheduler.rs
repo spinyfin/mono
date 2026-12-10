@@ -105,6 +105,25 @@ pub const AUTOMATION_SCHEDULER_MAX_SLEEP_SECS: u64 = 3600;
 /// current sleep expires.
 pub const AUTOMATION_SCHEDULER_UNINITIALIZED_POLL_SECS: u64 = 5;
 
+/// Retain second-level audit precision while making scheduler reasons readable.
+fn catch_up_duration(seconds: i64) -> String {
+    let minutes = seconds / 60;
+    let seconds = seconds % 60;
+    let hours = minutes / 60;
+    let minutes = minutes % 60;
+    let mut parts = Vec::new();
+    if hours > 0 {
+        parts.push(format!("{hours} hr"));
+    }
+    if minutes > 0 {
+        parts.push(format!("{minutes} min"));
+    }
+    if seconds > 0 || parts.is_empty() {
+        parts.push(format!("{seconds} sec"));
+    }
+    parts.join(" ")
+}
+
 /// Default catch-up window: an occurrence missed by more than this is
 /// considered stale and skipped. 15 minutes per the design — long enough
 /// that a brief sleep/wake doesn't lose a daily job, short enough that a
@@ -596,7 +615,9 @@ async fn evaluate_one(
                 .outcome(AUTOMATION_OUTCOME_SKIPPED)
                 .finished_at(now)
                 .detail(format!(
-                    "stale catch-up: occurrence was {staleness}s late (> catch-up window {catch_up_window}s); advanced to next"
+                    "{} late (catch-up window {}); skipped to the next run",
+                    catch_up_duration(staleness),
+                    catch_up_duration(catch_up_window),
                 ))
                 .next_due_at(advance_to)
                 .build(),
@@ -1327,6 +1348,14 @@ mod tests {
             reloaded.next_due_at.unwrap().parse::<i64>().unwrap(),
             utc_epoch(2026, 5, 29, 14, 0)
         );
+    }
+
+    #[test]
+    fn catch_up_durations_are_readable_and_precise() {
+        assert_eq!(catch_up_duration(2317), "38 min 37 sec");
+        assert_eq!(catch_up_duration(900), "15 min");
+        assert_eq!(catch_up_duration(7201), "2 hr 1 sec");
+        assert_eq!(catch_up_duration(0), "0 sec");
     }
 
     #[tokio::test]
