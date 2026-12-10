@@ -1037,6 +1037,10 @@ final class ChatViewModel: ObservableObject {
     @Published var isWorkSidebarHidden = false {
         didSet { defaults.set(isWorkSidebarHidden, forKey: "boss.work.sidebarHidden") }
     }
+    /// Whether the Automations list is collapsed. Driven by the single
+    /// toolbar sidebar toggle shown on the Automations page.
+    @Published var isAutomationsSidebarHidden = false
+    func toggleAutomationsSidebar() { isAutomationsSidebarHidden.toggle() }
     let defaults: UserDefaults
 
     /// Notification manager for Review-lane transitions. Fires a system
