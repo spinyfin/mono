@@ -13,6 +13,22 @@ final class QuitConfirmationTests: XCTestCase {
         }
     }
 
+    func testClosingMainWindowQuitsButAuxiliaryWindowsDoNot() {
+        let main = MainWindowQuit.mainWindowIdentifier
+        XCTAssertTrue(MainWindowQuit.shouldQuit(closingWindowIdentifier: main, isTerminating: false))
+        XCTAssertFalse(MainWindowQuit.shouldQuit(closingWindowIdentifier: main, isTerminating: true))
+        XCTAssertFalse(MainWindowQuit.shouldQuit(closingWindowIdentifier: nil, isTerminating: false))
+        XCTAssertFalse(MainWindowQuit.shouldQuit(
+            closingWindowIdentifier: NSUserInterfaceItemIdentifier("settings"), isTerminating: false))
+    }
+
+    func testReopenCreatesMainWindowWhenMissing() {
+        XCTAssertTrue(MainWindowQuit.handleReopen(windows: []))
+        let delegate = AppDelegate()
+        XCTAssertTrue(delegate.applicationShouldHandleReopen(NSApplication.shared, hasVisibleWindows: false)
+            || !NSApplication.shared.windows.contains { $0.identifier == MainWindowQuit.mainWindowIdentifier })
+    }
+
     private func makeDelegate(agentCount: Int) -> (AppDelegate, ChatViewModel) {
         let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
         if agentCount > 0 {

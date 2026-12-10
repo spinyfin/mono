@@ -17,6 +17,7 @@ struct BossMacApp: App {
         let _ = BossTooltipCapture.recordSceneBody()
         WindowGroup {
             ContentView()
+                .background(MainWindowTagger())
                 .task {
                     appDelegate.liveWorkerStates = chatModel.liveWorkerStates
                     appDelegate.chatModel = chatModel
@@ -509,6 +510,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         UpdateLifecycle.recordStartup("did-finish-launching")
+        mainWindowCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let identifier = (note.object as? NSWindow)?.identifier
+            MainActor.assumeIsolated {
+                guard let self,
+                      MainWindowQuit.shouldQuit(
+                          closingWindowIdentifier: identifier,
+                          isTerminating: self.isTerminating
+                      )
+                else { return }
+                // Same path as Cmd-Q (applicationShouldTerminate / WillTerminate).
+                DispatchQueue.main.async { NSApp.terminate(nil) }
+            }
+        }
         // Keep this assertion for the complete process lifetime. A
         // `worker.live_states` snapshot reaches the main actor through the
         // same path as a spawn request, so it cannot safely be used to
@@ -612,7 +628,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private var mainWindowCloseObserver: NSObjectProtocol?
+    private var isTerminating = false
+
+    /// Dock click with no main window must bring one back.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        MainWindowQuit.handleReopen(windows: sender.windows)
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        isTerminating = true
         UpdateLifecycle.recordStartup("should-terminate", stage: "quit")
         UpdateLifecycle.recordStartup("reply", stage: "quit", detail: ["reply": "terminate-now"])
         return .terminateNow
