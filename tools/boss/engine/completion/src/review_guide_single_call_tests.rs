@@ -278,9 +278,11 @@ fn a_treated_family_starts_its_guide_as_a_single_call() {
     install_fake_provider();
     let f = Fixture::new();
     f.treat();
+    // The fixture treats by turning the split off, so the family is treated
+    // without being in either comparison arm.
     assert_eq!(
         review_guide_single_call_arm(&f.db, &f.flags, &f.root),
-        Some(ExperimentArm::Treatment)
+        Some(ExperimentArm::Unsplit)
     );
 
     assert!(admit(&f.db, &f.flags, &f.root, &f.series, &f.comparison));

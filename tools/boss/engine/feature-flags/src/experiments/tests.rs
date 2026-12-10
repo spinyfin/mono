@@ -326,6 +326,28 @@ fn the_listing_tells_off_split_and_all_apart() {
 }
 
 #[test]
+fn a_readout_holds_the_comparison_arms_to_the_split_share_with_the_split_off() {
+    let share = |on: &[&str], key: &str| {
+        list_experiments(SPECS, &|name| on.contains(&name))
+            .into_iter()
+            .find(|listing| listing.spec.key == key)
+            .unwrap_or_else(|| panic!("{key} is listed"))
+            .expected_treatment_share()
+    };
+    let split = [TOKEN_EXPERIMENTS_FLAG, "alpha", "alpha_ab_split", "delta"];
+    let split_off = [TOKEN_EXPERIMENTS_FLAG, "alpha", "delta"];
+    assert_eq!(listed(&split_off, "alpha"), ExperimentListState::All);
+    // Every arm alpha recorded was drawn under a split, so the arms are tested
+    // against it whether or not the split is still on.
+    assert_eq!(share(&split, "alpha"), 0.5);
+    assert_eq!(share(&split_off, "alpha"), 0.5);
+    assert_eq!(share(&[], "alpha"), 0.5);
+    // Delta never splits: every family is treated and there is no control arm.
+    assert_eq!(share(&split, "delta"), 1.0);
+    assert!(ALPHA.has_comparison_arms() && !DELTA.has_comparison_arms());
+}
+
+#[test]
 fn the_listing_names_the_experiment_holding_a_lane() {
     let on = [
         TOKEN_EXPERIMENTS_FLAG,
@@ -457,8 +479,17 @@ fn inserting_a_key_that_would_need_escaping_is_a_programming_error() {
 
 #[test]
 fn every_arm_round_trips_through_its_stored_value() {
-    for arm in [ExperimentArm::Control, ExperimentArm::Treatment, ExperimentArm::Stopped] {
+    for arm in [
+        ExperimentArm::Control,
+        ExperimentArm::Treatment,
+        ExperimentArm::Stopped,
+        ExperimentArm::NotApplicable,
+        ExperimentArm::Unsplit,
+        ExperimentArm::NotEligible,
+    ] {
         assert_eq!(ExperimentArm::parse(arm.as_str()), Some(arm));
+        let set: ExperimentArmSet = [("alpha", arm)].into_iter().collect();
+        assert_eq!(ExperimentArmSet::decode(&set.encode()).unwrap(), set);
     }
     assert_eq!(ExperimentArm::parse(""), None);
 }
@@ -1060,4 +1091,232 @@ fn every_token_experiment_records_kiro_as_not_applicable() {
             assert_eq!(ExperimentArmSet::decode(&arms.encode()).unwrap(), arms);
         }
     }
+}
+
+const SPLIT_ON: [&str; 3] = [TOKEN_EXPERIMENTS_FLAG, "alpha", "alpha_ab_split"];
+const SPLIT_OFF: [&str; 2] = [TOKEN_EXPERIMENTS_FLAG, "alpha"];
+
+/// What one launch of a family that holds `held` in every experiment records.
+fn launch(on: &[&str], held: Option<ExperimentArm>, bucket: u8) -> ExperimentArmSet {
+    resolve_family_arms(
+        SPECS,
+        &|name| on.contains(&name),
+        &FamilyAtLaunch {
+            first_driver: "claude",
+            recorded: &|_| held,
+            eligible: &|_| true,
+            bucket_for_key: &|_| bucket,
+        },
+    )
+}
+
+#[test]
+fn a_family_keeps_the_arm_it_holds_while_the_split_is_turned_off_and_on() {
+    for bucket in [0, 49, 50, 99] {
+        let drawn = launch(&SPLIT_ON, None, bucket).get("alpha");
+        assert_eq!(drawn, assign_arm(ExperimentState::Split, bucket), "{bucket}");
+        for flags in [&SPLIT_OFF[..], &SPLIT_ON[..]] {
+            assert_eq!(launch(flags, drawn, bucket).get("alpha"), drawn, "{bucket}");
+            // Nor does a different bucket move it: the arm is read, not redrawn.
+            assert_eq!(launch(flags, drawn, 99 - bucket).get("alpha"), drawn, "{bucket}");
+        }
+    }
+}
+
+#[test]
+fn a_family_first_assigned_while_the_split_is_off_is_treated_and_in_neither_arm() {
+    for bucket in [0, 49, 50, 99] {
+        let arms = launch(&SPLIT_OFF, None, bucket);
+        assert_eq!(arms.get("alpha"), Some(ExperimentArm::Unsplit), "{bucket}");
+        assert!(arms.is_treated("alpha"), "the split being off treats every family");
+        // Turning the split back on does not draft it into an arm.
+        assert_eq!(
+            launch(&SPLIT_ON, arms.get("alpha"), bucket).get("alpha"),
+            Some(ExperimentArm::Unsplit),
+            "{bucket}"
+        );
+    }
+}
+
+#[test]
+fn an_experiment_that_never_splits_has_no_comparison_and_records_treatment() {
+    let on = [TOKEN_EXPERIMENTS_FLAG, "delta"];
+    assert_eq!(launch(&on, None, 99).get("delta"), Some(ExperimentArm::Treatment));
+}
+
+#[test]
+fn a_stopped_record_is_not_an_arm_the_family_holds() {
+    let stopped = Some(ExperimentArm::Stopped);
+    assert_eq!(
+        launch(&SPLIT_ON, stopped, 10).get("alpha"),
+        Some(ExperimentArm::Treatment)
+    );
+    assert_eq!(
+        launch(&SPLIT_ON, stopped, 90).get("alpha"),
+        Some(ExperimentArm::Control)
+    );
+}
+
+#[test]
+fn a_held_arm_is_not_recorded_for_an_experiment_that_is_not_running() {
+    let on = [TOKEN_EXPERIMENTS_FLAG];
+    assert!(launch(&on, Some(ExperimentArm::Treatment), 0).is_empty());
+    assert_eq!(
+        family_arm(
+            SPECS,
+            "alpha",
+            &|name| on.contains(&name),
+            Some(ExperimentArm::Treatment),
+            0
+        ),
+        None
+    );
+}
+
+#[test]
+fn applicability_and_eligibility_are_decided_before_the_draw_and_never_read_the_bucket() {
+    let scoped = ExperimentSpec {
+        key: "scoped",
+        focus: ExperimentFocus {
+            applicable_drivers: ApplicableDrivers::Only(&["claude"]),
+            ..ALPHA.focus
+        },
+        ..ALPHA
+    };
+    let specs = [scoped];
+    let no_draw = |_: &str| -> u8 { panic!("a family left out before the draw must not read its bucket") };
+    for split in [true, false] {
+        let flag = |name: &str| split || name != "scoped_ab_split";
+        let resolve = |first_driver: &str, eligible: bool| {
+            resolve_family_arms(
+                &specs,
+                &flag,
+                &FamilyAtLaunch {
+                    first_driver,
+                    recorded: &|_| None,
+                    eligible: &|_| eligible,
+                    bucket_for_key: &no_draw,
+                },
+            )
+            .get("scoped")
+        };
+        assert_eq!(resolve("claude", false), Some(ExperimentArm::NotEligible));
+        // The driver is checked first, so one family has one reason.
+        assert_eq!(resolve("codex", false), Some(ExperimentArm::NotApplicable));
+        assert_eq!(resolve("codex", true), Some(ExperimentArm::NotApplicable));
+    }
+    // Neither value is treated, and a later launch inherits it even after the
+    // family would have become eligible.
+    for held in [ExperimentArm::NotEligible, ExperimentArm::NotApplicable] {
+        assert!(!held.is_treated());
+        assert_eq!(launch(&SPLIT_ON, Some(held), 0).get("alpha"), Some(held));
+    }
+}
+
+#[test]
+fn eligibility_removes_the_same_families_from_both_arms() {
+    // Every third family cannot run the treatment, whatever its bucket.
+    let arm = |family: u32| {
+        let bucket = (family * 37 % 100) as u8;
+        let arms = resolve_family_arms(
+            SPECS,
+            &|name| SPLIT_ON.contains(&name),
+            &FamilyAtLaunch {
+                first_driver: "claude",
+                recorded: &|_| None,
+                eligible: &|_| !family.is_multiple_of(3),
+                bucket_for_key: &|_| bucket,
+            },
+        );
+        (bucket, arms.get("alpha").unwrap())
+    };
+    let (mut treatment, mut control, mut ineligible_low, mut ineligible_high) = (0, 0, 0, 0);
+    for family in 0..3000 {
+        match arm(family) {
+            (bucket, ExperimentArm::NotEligible) if bucket < TREATMENT_BUCKET_LIMIT => ineligible_low += 1,
+            (_, ExperimentArm::NotEligible) => ineligible_high += 1,
+            (bucket, ExperimentArm::Treatment) => {
+                assert!(bucket < TREATMENT_BUCKET_LIMIT);
+                treatment += 1;
+            }
+            (bucket, ExperimentArm::Control) => {
+                assert!(bucket >= TREATMENT_BUCKET_LIMIT);
+                control += 1;
+            }
+            (_, other) => panic!("unexpected arm {other:?}"),
+        }
+    }
+    assert_eq!((treatment, control), (1000, 1000));
+    assert_eq!((ineligible_low, ineligible_high), (500, 500));
+}
+
+#[test]
+fn a_decision_made_away_from_a_launch_agrees_with_the_arm_the_family_holds() {
+    let flag = |on: &'static [&'static str]| move |name: &str| on.contains(&name);
+    for bucket in [10, 90] {
+        // Nothing recorded yet: the arm the first launch would record.
+        for on in [&SPLIT_ON[..], &SPLIT_OFF[..]] {
+            assert_eq!(
+                family_arm(SPECS, "alpha", &|name| on.contains(&name), None, bucket),
+                launch(on, None, bucket).get("alpha"),
+            );
+        }
+        // Recorded: that arm, whatever the split says now.
+        for held in [
+            ExperimentArm::Control,
+            ExperimentArm::Treatment,
+            ExperimentArm::Unsplit,
+            ExperimentArm::NotEligible,
+        ] {
+            assert_eq!(
+                family_arm(SPECS, "alpha", &flag(&SPLIT_OFF), Some(held), bucket),
+                Some(held)
+            );
+            assert_eq!(
+                family_arm(SPECS, "alpha", &flag(&SPLIT_ON), Some(held), bucket),
+                Some(held)
+            );
+        }
+    }
+    assert_eq!(family_arm(SPECS, "unregistered", &|_| true, None, 0), None);
+}
+
+#[test]
+fn the_store_keeps_a_control_family_untreated_when_the_split_is_turned_off() {
+    let (_tmp, store) = store();
+    store.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
+    let key = CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT;
+    let launch = |held: Option<ExperimentArm>, bucket: u8| {
+        store
+            .resolve_family_experiment_arms("claude", |_| held, |_| true, |_| bucket)
+            .get(key)
+    };
+    assert_eq!(launch(None, 90), Some(ExperimentArm::Control));
+    assert_eq!(launch(None, 10), Some(ExperimentArm::Treatment));
+    store.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
+    assert_eq!(launch(Some(ExperimentArm::Control), 90), Some(ExperimentArm::Control));
+    assert_eq!(
+        store.family_experiment_arm(key, Some(ExperimentArm::Control), 90),
+        Some(ExperimentArm::Control)
+    );
+    assert_eq!(launch(None, 90), Some(ExperimentArm::Unsplit));
+    assert!(
+        store.is_experiment_treated(key, 90),
+        "a family that holds no arm is treated"
+    );
+}
+
+#[test]
+fn stopping_keeps_not_eligible_and_rewrites_unsplit() {
+    let mut arms: ExperimentArmSet = [("alpha", ExperimentArm::NotEligible), ("beta", ExperimentArm::Unsplit)]
+        .into_iter()
+        .collect();
+    arms.stop_where_not_running(|_| false);
+    assert_eq!(
+        arms.get("alpha"),
+        Some(ExperimentArm::NotEligible),
+        "a family that was never enrolled must not turn into a stopped family"
+    );
+    assert_eq!(arms.get("beta"), Some(ExperimentArm::Stopped));
+    assert!(!arms.is_treated("beta"), "stopping withdraws the treatment");
 }

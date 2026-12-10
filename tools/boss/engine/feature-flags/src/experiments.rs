@@ -146,6 +146,15 @@ pub struct ExperimentSpec {
     pub focus: ExperimentFocus,
 }
 
+impl ExperimentSpec {
+    /// Whether the experiment compares a treatment arm against a control arm:
+    /// it has a `<key>_ab_split` flag to draw them with. The coordinator lane
+    /// never does, whatever `splits` says.
+    pub fn has_comparison_arms(&self) -> bool {
+        self.splits && self.lane != Some(ExperimentLane::CoordinatorContext)
+    }
+}
+
 /// Run-level predicate narrowing which runs within an experiment's
 /// [`ExperimentFocus::primary_stage`] the treatment actually changes.
 ///
@@ -441,6 +450,15 @@ pub enum ExperimentArm {
     /// experiment's [`ApplicableDrivers`]. Never treated and never counted as
     /// control.
     NotApplicable,
+    /// The family was first assigned while the experiment was treating every
+    /// family (its split was off). It runs the treatment, but it was never
+    /// drawn against a control, so it is in neither comparison arm.
+    Unsplit,
+    /// The experiment was running at the family's first assignment, but the
+    /// family cannot run its treatment (for example its repository lacks what
+    /// the treatment needs). Decided before an arm is drawn, so the family is
+    /// never treated and never counted as control, whatever its bucket.
+    NotEligible,
 }
 
 impl ExperimentArm {
@@ -451,6 +469,8 @@ impl ExperimentArm {
             Self::Treatment => "treatment",
             Self::Stopped => "stopped",
             Self::NotApplicable => "not_applicable",
+            Self::Unsplit => "unsplit",
+            Self::NotEligible => "not_eligible",
         }
     }
 
@@ -461,8 +481,17 @@ impl ExperimentArm {
             "treatment" => Some(Self::Treatment),
             "stopped" => Some(Self::Stopped),
             "not_applicable" => Some(Self::NotApplicable),
+            "unsplit" => Some(Self::Unsplit),
+            "not_eligible" => Some(Self::NotEligible),
             _ => None,
         }
+    }
+
+    /// Whether a launch under this arm runs the experiment's treatment:
+    /// [`Self::Treatment`], and [`Self::Unsplit`], which is the same change
+    /// applied outside the comparison.
+    pub fn is_treated(self) -> bool {
+        matches!(self, Self::Treatment | Self::Unsplit)
     }
 }
 
@@ -554,6 +583,26 @@ pub struct ExperimentListing {
     pub state: ExperimentListState,
 }
 
+impl ExperimentListing {
+    /// The share of the experiment's two comparison arms the treatment arm
+    /// should hold, which a readout tests the recorded arms against.
+    ///
+    /// The arms of a splitting experiment only ever hold families drawn while
+    /// it was splitting: a family first assigned with the split off records
+    /// [`ExperimentArm::Unsplit`] and is in neither arm. So the arms are held
+    /// to the split's share in every state, including with the split off,
+    /// which is exactly when a family wrongly counted as treatment would
+    /// otherwise go untested. Only an experiment that never splits, running on
+    /// every family, has no control arm and nothing to test.
+    pub fn expected_treatment_share(&self) -> f64 {
+        if self.state == ExperimentListState::All && !self.spec.has_comparison_arms() {
+            1.0
+        } else {
+            f64::from(TREATMENT_BUCKET_LIMIT) / 100.0
+        }
+    }
+}
+
 /// Every experiment in `specs`, in registration order, with its state under
 /// the flag values `flag` reports.
 pub fn list_experiments(specs: &[ExperimentSpec], flag: &dyn Fn(&str) -> bool) -> Vec<ExperimentListing> {
@@ -582,6 +631,10 @@ pub fn list_experiments(specs: &[ExperimentSpec], flag: &dyn Fn(&str) -> bool) -
 
 /// The arm a family with `bucket` (in `[0, 100)`) is assigned in an
 /// experiment in `state`, or `None` when it is not running.
+///
+/// This is the draw alone. It knows nothing about the family, so a launch
+/// resolves its arms through [`resolve_family_arms`], which keeps the arm the
+/// family already holds and decides applicability and eligibility first.
 pub fn assign_arm(state: ExperimentState, bucket: u8) -> Option<ExperimentArm> {
     match state {
         ExperimentState::Off | ExperimentState::Held { .. } => None,
@@ -589,6 +642,111 @@ pub fn assign_arm(state: ExperimentState, bucket: u8) -> Option<ExperimentArm> {
         ExperimentState::Split if bucket < TREATMENT_BUCKET_LIMIT => Some(ExperimentArm::Treatment),
         ExperimentState::Split => Some(ExperimentArm::Control),
     }
+}
+
+/// The arm a family that holds none yet is first assigned in `spec` while it
+/// is in `state`, from the family's `bucket` alone.
+///
+/// A splitting experiment whose split is off treats every family, so there is
+/// no control to compare against: the family records [`ExperimentArm::Unsplit`]
+/// rather than joining the treatment arm of a comparison it was never drawn
+/// in. Counting those families as treatment would make the arms depend on when
+/// a family launched, and so on whatever drivers and products were busy then.
+/// An experiment that never splits has no comparison arms and keeps recording
+/// `treatment`.
+fn first_assignment(spec: &ExperimentSpec, state: ExperimentState, bucket: u8) -> Option<ExperimentArm> {
+    match state {
+        ExperimentState::All if spec.has_comparison_arms() => Some(ExperimentArm::Unsplit),
+        _ => assign_arm(state, bucket),
+    }
+}
+
+/// The arm a family keeps from what its earlier launches `recorded`.
+///
+/// An arm is assigned once per family, at its first launch under the
+/// experiment, and a later change to the split flag does not move the family.
+/// `stopped` is not an assignment, so a family whose only record is `stopped`
+/// is assigned afresh.
+fn kept_arm(recorded: Option<ExperimentArm>) -> Option<ExperimentArm> {
+    recorded.filter(|arm| *arm != ExperimentArm::Stopped)
+}
+
+/// The arm a family holds in `key` for a decision made away from a launch, or
+/// `None` when the experiment is not running.
+///
+/// `recorded` is the arm the family's launches recorded, which the family
+/// keeps; a family that holds none yet gets the arm its first launch would
+/// draw from `bucket`. A decision made this way and the arm the family's
+/// launches record therefore agree.
+fn family_arm(
+    specs: &[ExperimentSpec],
+    key: &str,
+    flag: &dyn Fn(&str) -> bool,
+    recorded: Option<ExperimentArm>,
+    bucket: u8,
+) -> Option<ExperimentArm> {
+    let spec = specs.iter().find(|spec| spec.key == key)?;
+    let state = experiment_state(specs, key, flag);
+    if !state.is_running() {
+        return None;
+    }
+    kept_arm(recorded).or_else(|| first_assignment(spec, state, bucket))
+}
+
+/// What a launch knows about its PR family when it resolves the family's arms.
+pub(crate) struct FamilyAtLaunch<'a> {
+    /// The driver of the family's first launched execution.
+    pub(crate) first_driver: &'a str,
+    /// The arm the family's earlier launches recorded for an experiment key,
+    /// or `None` when it holds none yet.
+    pub(crate) recorded: &'a dyn Fn(&str) -> Option<ExperimentArm>,
+    /// Whether the family can run an experiment's treatment at all.
+    pub(crate) eligible: &'a dyn Fn(&str) -> bool,
+    /// The family's bucket for an experiment key.
+    pub(crate) bucket_for_key: &'a dyn Fn(&str) -> u8,
+}
+
+/// The arm set one launch of `family` records: an entry for every running
+/// experiment in `specs` and none for the rest.
+///
+/// For each running experiment, in this order:
+///
+/// 1. A family that already holds an arm keeps it.
+/// 2. A family whose first launch ran on a driver outside the experiment's
+///    [`ExperimentFocus::applicable_drivers`] records
+///    [`ExperimentArm::NotApplicable`].
+/// 3. A family that cannot run the treatment records
+///    [`ExperimentArm::NotEligible`].
+/// 4. Otherwise the arm is drawn from the family's bucket (see
+///    [`first_assignment`]).
+///
+/// Steps 2 and 3 come before the draw and do not look at the bucket, so they
+/// remove the same families from both arms. The draw itself reads only the
+/// experiment key and the family, never the driver, product or effort.
+pub(crate) fn resolve_family_arms(
+    specs: &[ExperimentSpec],
+    flag: &dyn Fn(&str) -> bool,
+    family: &FamilyAtLaunch<'_>,
+) -> ExperimentArmSet {
+    specs
+        .iter()
+        .filter_map(|spec| {
+            let state = experiment_state(specs, spec.key, flag);
+            if !state.is_running() {
+                return None;
+            }
+            let arm = if let Some(kept) = kept_arm((family.recorded)(spec.key)) {
+                kept
+            } else if !spec.focus.applicable_drivers.includes(family.first_driver) {
+                ExperimentArm::NotApplicable
+            } else if !(family.eligible)(spec.key) {
+                ExperimentArm::NotEligible
+            } else {
+                first_assignment(spec, state, (family.bucket_for_key)(spec.key))?
+            };
+            Some((spec.key, arm))
+        })
+        .collect()
 }
 
 /// The arm set a family launches under: an entry for every running experiment
@@ -698,10 +856,11 @@ impl ExperimentArmSet {
         self.0.remove(key)
     }
 
-    /// Whether the execution runs `key`'s treatment. A stopped experiment is
-    /// not treated: stopping withdraws the change for later runs.
+    /// Whether the execution runs `key`'s treatment (see
+    /// [`ExperimentArm::is_treated`]). A stopped experiment is not treated:
+    /// stopping withdraws the change for later runs.
     pub fn is_treated(&self, key: &str) -> bool {
-        self.get(key) == Some(ExperimentArm::Treatment)
+        self.get(key).is_some_and(ExperimentArm::is_treated)
     }
 
     /// Number of experiments recorded.
@@ -730,18 +889,19 @@ impl ExperimentArmSet {
     /// that arm is history, not a stopped experiment:
     /// [`FeatureFlagsStore::stop_experiments_not_running`] treats those keys
     /// as still running. A key recorded as [`ExperimentArm::NotApplicable`]
-    /// stays `not_applicable`, because the family was never enrolled in the
-    /// experiment.
+    /// or [`ExperimentArm::NotEligible`] keeps that value, because the family
+    /// was never enrolled in the experiment.
     pub fn stop_where_not_running(&mut self, mut is_running: impl FnMut(&str) -> bool) {
         for (key, arm) in &mut self.0 {
-            if !matches!(*arm, ExperimentArm::Stopped | ExperimentArm::NotApplicable) && !is_running(key) {
+            let never_enrolled = matches!(*arm, ExperimentArm::NotApplicable | ExperimentArm::NotEligible);
+            if *arm != ExperimentArm::Stopped && !never_enrolled && !is_running(key) {
                 *arm = ExperimentArm::Stopped;
             }
         }
     }
 
-    /// Canonical text: a JSON object from key to `control`, `treatment`,
-    /// `stopped` or `not_applicable`, keys sorted, no whitespace. `{}` for the
+    /// Canonical text: a JSON object from key to an arm value
+    /// ([`ExperimentArm::as_str`]), keys sorted, no whitespace. `{}` for the
     /// empty set.
     pub fn encode(&self) -> String {
         let members: Vec<String> = self
@@ -847,25 +1007,83 @@ impl FeatureFlagsStore {
         list_experiments(&EXPERIMENT_REGISTRY, &|name| self.is_enabled(name))
     }
 
-    /// Whether a family whose bucket for `key` is `bucket` is treated by `key`
-    /// right now, from the live flags. For a policy decision made away from a
-    /// launch, such as the reasoning a revision is minted with, where no arm
-    /// set is resolved. It reads the same flags and the same bucket a launch
-    /// does, so the decision and the arm the family's launches record agree.
+    /// Whether a family whose bucket for `key` is `bucket` would be treated by
+    /// `key` right now if it held no arm yet, from the live flags alone.
+    ///
+    /// A family that has launched keeps the arm it recorded, which this cannot
+    /// see. Decide for a real family with [`Self::family_experiment_arm`].
     pub fn is_experiment_treated(&self, key: &str, bucket: u8) -> bool {
-        assign_arm(self.experiment_state(key), bucket) == Some(ExperimentArm::Treatment)
+        self.family_experiment_arm(key, None, bucket)
+            .is_some_and(ExperimentArm::is_treated)
     }
 
-    /// The arm set a family launches under right now, without filtering by
-    /// driver. `bucket_for_key` is the family's bucket for one experiment key.
+    /// The arm a family holds in `key` right now, or `None` when `key` is not
+    /// running. For a policy decision made away from a launch, such as the
+    /// reasoning a revision is minted with, where no arm set is resolved.
+    ///
+    /// `recorded` is the arm the family's launches recorded for `key`, which
+    /// the family keeps for as long as the experiment runs. A family that
+    /// holds none yet gets the arm its first launch would draw from `bucket`,
+    /// so the decision and the arm the family's launches record agree.
+    pub fn family_experiment_arm(
+        &self,
+        key: &str,
+        recorded: Option<ExperimentArm>,
+        bucket: u8,
+    ) -> Option<ExperimentArm> {
+        family_arm(
+            &EXPERIMENT_REGISTRY,
+            key,
+            &|name| self.is_enabled(name),
+            recorded,
+            bucket,
+        )
+    }
+
+    /// The draw alone, without filtering by driver (see
+    /// [`Self::resolve_experiment_arms_for_driver`]). `bucket_for_key` is the
+    /// family's bucket for one experiment key.
     pub fn resolve_experiment_arms(&self, bucket_for_key: impl Fn(&str) -> u8) -> ExperimentArmSet {
         resolve_arms(&EXPERIMENT_REGISTRY, &|name| self.is_enabled(name), &bucket_for_key)
     }
 
-    /// The arm set a family whose first launch runs on `driver` launches under
-    /// right now. Running experiments whose [`ApplicableDrivers`] exclude
-    /// `driver` record [`ExperimentArm::NotApplicable`] instead of drawing an
-    /// arm.
+    /// The arm set one launch of a PR family records right now.
+    ///
+    /// `first_driver` is the driver of the family's first launched execution,
+    /// `recorded` the arm the family's earlier launches recorded for a key,
+    /// `eligible` whether the family can run a key's treatment at all, and
+    /// `bucket_for_key` the family's bucket for a key. A family keeps the arm
+    /// it already holds; otherwise applicability and eligibility are decided
+    /// before the arm is drawn. See [`resolve_family_arms`].
+    pub fn resolve_family_experiment_arms(
+        &self,
+        first_driver: &str,
+        recorded: impl Fn(&str) -> Option<ExperimentArm>,
+        eligible: impl Fn(&str) -> bool,
+        bucket_for_key: impl Fn(&str) -> u8,
+    ) -> ExperimentArmSet {
+        resolve_family_arms(
+            &EXPERIMENT_REGISTRY,
+            &|name| self.is_enabled(name),
+            &FamilyAtLaunch {
+                first_driver,
+                recorded: &recorded,
+                eligible: &eligible,
+                bucket_for_key: &bucket_for_key,
+            },
+        )
+    }
+
+    /// The draw alone for a family whose first launch runs on `driver`: which
+    /// experiments are running, and `treatment` wherever the treatment runs.
+    /// Running experiments whose [`ApplicableDrivers`] exclude `driver` are
+    /// [`ExperimentArm::NotApplicable`] instead of drawing an arm.
+    ///
+    /// A launch records its arms with
+    /// [`Self::resolve_family_experiment_arms`] instead, which also keeps the
+    /// arm the family already holds, decides eligibility, and records
+    /// [`ExperimentArm::Unsplit`] for a family first assigned while the split
+    /// is off.
     pub fn resolve_experiment_arms_for_driver(
         &self,
         driver: &str,

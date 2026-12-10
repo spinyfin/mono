@@ -458,13 +458,19 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
     let expected_treatment_share = listing
         .iter()
         .find(|entry| Some(entry.spec.key) == experiment.as_deref())
-        .map(|entry| {
-            if matches!(entry.state, boss_feature_flags::ExperimentListState::All) {
-                1.0
-            } else {
-                f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0
+        .map(boss_feature_flags::ExperimentListing::expected_treatment_share);
+    // One experiment's arms are also tested for balance within each driver and
+    // product, which needs the product of every family in the readout.
+    let family_products = match experiment.as_deref() {
+        Some(_) => {
+            let roots: Vec<&str> = records.iter().map(|record| record.family_root.as_str()).collect();
+            match work_db.experiment_family_products(&roots) {
+                Ok(products) => Some(products),
+                Err(err) => return send_work_error(&sink, &request_id, &err),
             }
-        });
+        }
+        None => None,
+    };
     let mut outcomes = boss_engine_runtime::cost_report::outcomes::build_experiment_outcomes_with_options(
         &records,
         &boss_engine_runtime::cost_report::outcomes::ExperimentOutcomesOptions {
@@ -481,6 +487,7 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             applicable_drivers,
             since_epoch_s,
             until_epoch_s,
+            family_products: family_products.as_ref(),
         },
     );
     if expected_treatment_share.is_some_and(|p| p == 0.0 || p == 1.0) {

@@ -75,13 +75,14 @@ fn review_result_json(pr_url: &str, severity: &str, category: &str) -> String {
 #[test]
 fn the_bar_is_raised_only_for_a_treated_family() {
     let dir = tempdir().unwrap();
+    let (_db_dir, db) = open_db();
     let flags = bar_flags(dir.path());
     assert_eq!(
-        revision_gate_bar_for_family(&flags, &id_in_arm(REVISION_GATE_BAR_EXPERIMENT, true)),
+        revision_gate_bar_for_family(&db, &flags, &id_in_arm(REVISION_GATE_BAR_EXPERIMENT, true)),
         AlwaysOnCategoryBar::MediumOrAbove
     );
     assert_eq!(
-        revision_gate_bar_for_family(&flags, &id_in_arm(REVISION_GATE_BAR_EXPERIMENT, false)),
+        revision_gate_bar_for_family(&db, &flags, &id_in_arm(REVISION_GATE_BAR_EXPERIMENT, false)),
         AlwaysOnCategoryBar::Any
     );
 }
@@ -89,26 +90,72 @@ fn the_bar_is_raised_only_for_a_treated_family() {
 #[test]
 fn the_bar_stays_at_todays_gate_when_the_experiment_is_off() {
     let dir = tempdir().unwrap();
+    let (_db_dir, db) = open_db();
     let flags = flags_in(dir.path(), None);
     assert_eq!(
-        revision_gate_bar_for_family(&flags, &id_in_arm(REVISION_GATE_BAR_EXPERIMENT, true)),
+        revision_gate_bar_for_family(&db, &flags, &id_in_arm(REVISION_GATE_BAR_EXPERIMENT, true)),
         AlwaysOnCategoryBar::Any
     );
+}
+
+/// The bar for a family whose first launch recorded `arm`, read while the split is off (when a
+/// family that holds no arm is treated).
+fn bar_with_the_split_off_for_a_family_that_recorded(arm: Option<&str>) -> AlwaysOnCategoryBar {
+    let workspace = tempdir().unwrap();
+    let (dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    let flags = bar_flags(dir.path());
+    if let Some(arm) = arm {
+        let arms = serde_json::json!({ REVISION_GATE_BAR_EXPERIMENT: arm }).to_string();
+        db.record_execution_launch(&boss_work_db::ExecutionLaunchRecord {
+            execution_id: &execution_id,
+            driver: "claude",
+            model: "opus",
+            effort_level: None,
+            experiment_arms: Some(&arms),
+        })
+        .unwrap();
+    }
+    flags.set(REVISION_GATE_BAR_AB_SPLIT_FLAG, false).unwrap();
+    revision_gate_bar_for_family(&db, &flags, &chore_id)
+}
+
+/// Turning the split off must not start treating a family its launches count as control: the
+/// gate reads the arm the family holds, not the flags of the moment.
+#[test]
+fn the_bar_follows_the_arm_the_family_holds_when_the_split_is_turned_off() {
+    for (recorded, bar) in [
+        (Some("control"), AlwaysOnCategoryBar::Any),
+        (Some("treatment"), AlwaysOnCategoryBar::MediumOrAbove),
+        (Some("unsplit"), AlwaysOnCategoryBar::MediumOrAbove),
+        (Some("not_applicable"), AlwaysOnCategoryBar::Any),
+        (Some("not_eligible"), AlwaysOnCategoryBar::Any),
+        // A stopped record is not a held arm, and a family that recorded nothing holds none:
+        // both resolve as a first assignment would.
+        (Some("stopped"), AlwaysOnCategoryBar::MediumOrAbove),
+        (None, AlwaysOnCategoryBar::MediumOrAbove),
+    ] {
+        assert_eq!(
+            bar_with_the_split_off_for_a_family_that_recorded(recorded),
+            bar,
+            "recorded {recorded:?}"
+        );
+    }
 }
 
 #[test]
 fn the_changed_lines_threshold_is_raised_only_for_a_treated_family() {
     let dir = tempdir().unwrap();
+    let (_db_dir, db) = open_db();
     let flags = skip_flags(dir.path());
     let treated = id_in_arm(MIN_REVIEW_CHANGED_LINES_EXPERIMENT, true);
     let control = id_in_arm(MIN_REVIEW_CHANGED_LINES_EXPERIMENT, false);
     assert_eq!(
-        effective_min_review_changed_lines(&flags, &treated, 0),
+        effective_min_review_changed_lines(&db, &flags, &treated, 0),
         MIN_REVIEW_CHANGED_LINES_TREATMENT
     );
-    assert_eq!(effective_min_review_changed_lines(&flags, &control, 0), 0);
+    assert_eq!(effective_min_review_changed_lines(&db, &flags, &control, 0), 0);
     assert_eq!(
-        effective_min_review_changed_lines(&flags, &control, 25),
+        effective_min_review_changed_lines(&db, &flags, &control, 25),
         25,
         "control keeps the operator setting"
     );
@@ -117,18 +164,20 @@ fn the_changed_lines_threshold_is_raised_only_for_a_treated_family() {
 #[test]
 fn a_larger_configured_threshold_still_applies_to_a_treated_family() {
     let dir = tempdir().unwrap();
+    let (_db_dir, db) = open_db();
     let flags = skip_flags(dir.path());
     let treated = id_in_arm(MIN_REVIEW_CHANGED_LINES_EXPERIMENT, true);
-    assert_eq!(effective_min_review_changed_lines(&flags, &treated, 40), 40);
+    assert_eq!(effective_min_review_changed_lines(&db, &flags, &treated, 40), 40);
 }
 
 #[test]
 fn the_changed_lines_threshold_is_the_configured_one_when_the_experiment_is_off() {
     let dir = tempdir().unwrap();
+    let (_db_dir, db) = open_db();
     let flags = flags_in(dir.path(), None);
     let id = id_in_arm(MIN_REVIEW_CHANGED_LINES_EXPERIMENT, true);
-    assert_eq!(effective_min_review_changed_lines(&flags, &id, 0), 0);
-    assert_eq!(effective_min_review_changed_lines(&flags, &id, 7), 7);
+    assert_eq!(effective_min_review_changed_lines(&db, &flags, &id, 0), 0);
+    assert_eq!(effective_min_review_changed_lines(&db, &flags, &id, 7), 7);
 }
 
 // ---- legacy single-reviewer severity bar ---------------------------------------------------

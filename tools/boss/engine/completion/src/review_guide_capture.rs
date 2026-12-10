@@ -21,10 +21,10 @@ use boss_pr_review_sources::{
 };
 use boss_protocol::{ExecutionKind, ExecutionStatus};
 
-use crate::feature_flags::{ExperimentArm, FeatureFlagsStore, assign_arm};
+use crate::feature_flags::{ExperimentArm, FeatureFlagsStore};
 #[cfg(test)]
 use crate::work::PrReviewGuideSourceCapture;
-use crate::work::{PrSourceCapturePersistOutcome, PrSourceCaptureTrigger, WorkDb, experiment_bucket};
+use crate::work::{PrSourceCapturePersistOutcome, PrSourceCaptureTrigger, WorkDb};
 
 type SourcePacketFuture = Pin<Box<dyn Future<Output = Result<SourcePacket>> + Send>>;
 pub type PacketCollectFn = Arc<
@@ -629,7 +629,7 @@ pub fn reconcile_review_guide_source_with_collector(
     }))
 }
 
-/// The arm `root_task_id`'s PR family draws in the experiment `key`, or `None`
+/// The arm `root_task_id`'s PR family holds in the experiment `key`, or `None`
 /// when it is not running or the family cannot be resolved. Every
 /// review-guide experiment buckets on the same family root, so a family's
 /// treatment is one coherent population per experiment.
@@ -639,8 +639,7 @@ pub(crate) fn family_arm(
     root_task_id: &str,
     key: &str,
 ) -> Option<ExperimentArm> {
-    let state = feature_flags.experiment_state(key);
-    if !state.is_running() {
+    if !feature_flags.experiment_state(key).is_running() {
         return None;
     }
     let family = match work_db
@@ -658,7 +657,7 @@ pub(crate) fn family_arm(
             return None;
         }
     };
-    assign_arm(state, experiment_bucket(&family, key))
+    crate::pr_transition::family_experiment_arm(work_db, feature_flags, &family, key)
 }
 
 /// Generate the guide for a PR the merge poller has just observed ready for a

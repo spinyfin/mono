@@ -51,9 +51,9 @@ impl ReviewVerdictExperiments {
         self
     }
 
-    fn revision_gate_bar(&self, cycle_root_id: &str) -> AlwaysOnCategoryBar {
+    fn revision_gate_bar(&self, db: &WorkDb, cycle_root_id: &str) -> AlwaysOnCategoryBar {
         self.feature_flags.as_ref().map_or(AlwaysOnCategoryBar::Any, |flags| {
-            boss_engine_completion::revision_gate_bar_for_family(flags, cycle_root_id)
+            boss_engine_completion::revision_gate_bar_for_family(db, flags, cycle_root_id)
         })
     }
 
@@ -114,7 +114,7 @@ pub fn apply_review_verdict_proposal_with(
     } else {
         None
     };
-    let revision_gate_bar = experiments.revision_gate_bar(&inputs.cycle_root_id);
+    let revision_gate_bar = experiments.revision_gate_bar(db, &inputs.cycle_root_id);
     let applied = db.apply_observed_review_verdict_proposal_reporting(
         proposal_id,
         pr_checker,
