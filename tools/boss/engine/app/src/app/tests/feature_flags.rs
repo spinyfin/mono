@@ -384,35 +384,35 @@ async fn flag_cleanup_split_pair_requires_choice_and_deduplicates_both_names() {
     let (state, _dir) = test_server_state();
     let product = cleanup_product(&state);
     state.feature_flags.set("token_experiments", true).unwrap();
-    state.feature_flags.set("ci_as_build", true).unwrap();
+    state.feature_flags.set("containing_project_slim", true).unwrap();
     // Remove lane holds so this fixture exercises a live split.
     for spec in boss_feature_flags::EXPERIMENT_REGISTRY.iter() {
-        if spec.key != "ci_as_build" {
+        if spec.key != "containing_project_slim" {
             state.feature_flags.set(spec.key, false).unwrap();
         }
     }
-    let event = flag_cleanup(&state, "ci_as_build_ab_split", None).await;
+    let event = flag_cleanup(&state, "containing_project_slim_ab_split", None).await;
     assert!(matches!(event, FrontendEvent::FeatureFlagCleanup {
         ref name, ref current_state, suggested_enabled: None, task_id: None, ..
-    } if name == "ci_as_build" && current_state.contains("Split")));
-    let first = flag_cleanup(&state, "ci_as_build_ab_split", Some(false)).await;
+    } if name == "containing_project_slim" && current_state.contains("Split")));
+    let first = flag_cleanup(&state, "containing_project_slim_ab_split", Some(false)).await;
     let FrontendEvent::FeatureFlagCleanup {
         task_id: Some(first), ..
     } = first
     else {
         panic!("{first:?}")
     };
-    let second = flag_cleanup(&state, "ci_as_build", Some(true)).await;
+    let second = flag_cleanup(&state, "containing_project_slim", Some(true)).await;
     assert!(matches!(second, FrontendEvent::FeatureFlagCleanup { task_id: Some(id), .. } if id == first));
-    let preview = flag_cleanup(&state, "ci_as_build", None).await;
+    let preview = flag_cleanup(&state, "containing_project_slim", None).await;
     assert!(matches!(preview, FrontendEvent::FeatureFlagCleanup { task_id: Some(id), .. } if id == first));
     let task = state
         .work_db
-        .flag_cleanup_task(&product, "ci_as_build", None)
+        .flag_cleanup_task(&product, "containing_project_slim", None)
         .unwrap()
         .unwrap();
     for required in [
-        "ci_as_build_ab_split",
+        "containing_project_slim_ab_split",
         "RETIRED_EXPERIMENTS",
         "Dropped",
         "historical outcome readouts",
