@@ -27,9 +27,11 @@ sys.path.insert(0, str(SOURCE / "release"))
 import bundle
 import config
 import controller
+import developer_tools
 import health
 import install
 import macos_metadata
+from developer_tools_test import JudgeTests, MeasureTests, ParsingTests, VerifyTests
 from local_network_test import IdentityTests, LocalNetworkTests
 from local_network_scan_test import LocalNetworkScanTests
 from log_rotation_test import LogReleaseMixin, LogWriterTests
@@ -142,6 +144,105 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
                     controller.main(["grant-local-network", "--host", host, "--release", release,
                                      "--identity", "/key", "--known-hosts", "/hosts", "--team", "6ZYE3S7J62"])
                 command.assert_not_called()
+
+    def test_check_developer_tools_command_runs_on_the_hub_through_the_tunnel(self):
+        release = "/Users/brianduff/nativelink/releases/candidate"
+        arguments = ["--identity", "/key", "--known-hosts", "/hosts", "--team", "6ZYE3S7J62"]
+        with patch.object(controller, "controller_state_dir") as state, \
+                patch.object(controller.Transport, "command") as command:
+            controller.main(["check-developer-tools", "--host", "anaplian", "--release", release,
+                             *arguments])
+        state.assert_called_once()
+        self.assertEqual(command.call_args.kwargs, {"tunnel": True})
+        self.assertEqual(command.call_args.args[1][3], "check_developer_tools")
+        linux = next(h for h in self.fleet["hosts"] if not h["platform"].startswith("darwin"))
+        with patch.object(controller.Transport, "command") as command:
+            with self.assertRaisesRegex(ValueError, "only to Mac workers"):
+                controller.main(["check-developer-tools", "--host", linux["name"], "--release",
+                                 f"{linux['home']}/nativelink/releases/candidate", *arguments])
+            command.assert_not_called()
+
+    def test_transport_maps_only_the_grant_exit_code_of_a_deploy(self):
+        transport = controller.Transport(Path("/key"), Path("/known-hosts"))
+        host = self.fleet["hosts"][0]
+        grant = subprocess.CalledProcessError(install.DEVELOPER_TOOLS_EXIT_CODE, "ssh")
+        with patch.object(transport, "command", side_effect=grant):
+            with self.assertRaises(controller.DeveloperToolsGrantProblem):
+                transport.install(host, "deploy", Path("/release"), "ABCDE12345")
+            with self.assertRaises(subprocess.CalledProcessError):
+                transport.install(host, "preflight", Path("/release"), "ABCDE12345")
+        with patch.object(transport, "command", side_effect=subprocess.CalledProcessError(1, "ssh")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                transport.install(host, "deploy", Path("/release"), "ABCDE12345")
+
+    def test_missing_developer_tools_grant_finishes_the_fleet_then_fails_by_name(self):
+        hosts = self.fleet["hosts"][:3]
+        transport = Mock()
+        events = []
+        def command(host, phase, *_):
+            events.append((host["name"], phase))
+            if phase == "deploy" and host == hosts[1]:
+                raise controller.DeveloperToolsGrantProblem(host["name"])
+        transport.install.side_effect = command
+        paths = {h["name"]: Path("/release") for h in hosts}
+        state = self.root / "pending.json"
+        output = io.StringIO()
+        with patch.object(controller, "fleet_ready"), contextlib.redirect_stdout(output), \
+                patch.dict(os.environ, {"BUILDKITE": "true"}), \
+                patch.object(controller.shutil, "which", return_value="/bin/buildkite-agent"), \
+                patch.object(controller.subprocess, "run") as annotate:
+            with self.assertRaisesRegex(
+                    RuntimeError, f"Developer Tools grant check: {hosts[1]['name']}$"):
+                controller.rollout(hosts, paths, transport, Mock(), "ABCDE12345", state)
+        # The host's deploy committed, so no fence remains and the next hosts still roll out.
+        self.assertEqual([e for e in events if e[1] == "deploy"], [(h["name"], "deploy") for h in hosts])
+        self.assertFalse(state.exists())
+        argv = annotate.call_args.args[0]
+        self.assertEqual(argv[:5], ["buildkite-agent", "annotate", "--style", "error", "--context"])
+        for text in (output.getvalue(), argv[-1]):
+            self.assertIn(f"- {hosts[1]['name']}: Fix on {hosts[1]['name']}", text)
+            self.assertIn(f"{hosts[1]['home']}/nativelink/nativelink", text)
+            self.assertNotIn(f"- {hosts[0]['name']}:", text)
+
+    def test_developer_tools_report_is_logged_without_a_buildkite_agent(self):
+        host = self.fleet["hosts"][0]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), patch.dict(os.environ, {}, clear=True), \
+                patch.object(controller.subprocess, "run") as run:
+            controller.report_grant_problems([host], [host["name"]])
+        run.assert_not_called()
+        self.assertIn(host["name"], output.getvalue())
+
+    def test_developer_tools_check_runs_the_release_probe_against_live_slots(self):
+        instance = self.transaction()
+        with patch.object(install, "verify_developer_tools") as verify:
+            instance.check_developer_tools()
+        verify.assert_called_once_with(instance.host, instance.scheduler,
+                                       instance.release / "release-probe",
+                                       expected_slots=instance._live_slots())
+
+    def test_developer_tools_check_is_not_applicable_to_linux_but_says_so(self):
+        instance = self.transaction()
+        instance.mac = False
+        output = io.StringIO()
+        with patch.object(install, "verify_developer_tools") as verify, \
+                contextlib.redirect_stdout(output):
+            instance.check_developer_tools()
+        verify.assert_not_called()
+        self.assertIn("not applicable", output.getvalue())
+
+    def test_developer_tools_check_that_crashes_fails_by_name_instead_of_passing(self):
+        instance = self.transaction()
+        with patch.object(install, "verify_developer_tools", side_effect=OSError("disk gone")):
+            with self.assertRaises(install.GrantProblem) as raised:
+                instance.check_developer_tools()
+        self.assertEqual(raised.exception.verdict.status, developer_tools.UNAVAILABLE)
+        self.assertIn(f"Could NOT verify the Developer Tools grant on {instance.host['name']}",
+                      str(raised.exception))
+        self.assertIn("unexpected OSError: disk gone", str(raised.exception))
+        with patch.object(install, "verify_developer_tools", side_effect=install.Interrupted("signal")):
+            with self.assertRaises(install.Interrupted):
+                instance.check_developer_tools()
 
     def package(self, version="123-" + "a" * 40, content="candidate", destination=None,
                 platform="darwin-arm64"):

@@ -9,18 +9,25 @@ from pathlib import Path
 import pwd
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import tempfile
 
 from bundle import digest, unpack, verify
 from config import capacity, inventory
+from developer_tools import fix_text
 from health import Scheduler, registration_slots
-from install import RESTORED_EXIT_CODE, save
+from install import DEVELOPER_TOOLS_EXIT_CODE, RESTORED_EXIT_CODE, save
 
 
 class DeployRestoredError(RuntimeError):
     """Remote deploy failed, but restored and re-verified the previous worker."""
+
+
+class DeveloperToolsGrantProblem(RuntimeError):
+    """Deploy committed and is healthy, but its Mac's worker is still security-assessing
+    every executable it runs, or the check could not be measured."""
 
 
 class Transport:
@@ -86,6 +93,8 @@ class Transport:
             if command == "deploy" and error.returncode == RESTORED_EXIT_CODE:
                 raise DeployRestoredError(
                     f"Deploy failed on {host['name']} and restored the previous worker") from error
+            if command == "deploy" and error.returncode == DEVELOPER_TOOLS_EXIT_CODE:
+                raise DeveloperToolsGrantProblem(host["name"]) from error
             raise
 
 
@@ -108,11 +117,27 @@ def fleet_ready(scheduler, hosts):
             raise RuntimeError(f"Fleet already missing capacity: {host['name']}")
 
 
+def report_grant_problems(hosts, names):
+    """Name each Mac that failed the Developer Tools check, in the log and the build."""
+    by_name = {h["name"]: h for h in hosts}
+    lines = [f"- {name}: {fix_text(by_name[name])}" for name in names]
+    summary = ("NativeLink rollout finished, but these Macs failed the Developer Tools grant check "
+               "(their workers still pay macOS's first-run security assessment on every new "
+               "executable, or the check could not be measured). The release is deployed and healthy "
+               "on them; the deploy log above shows each host's measurement.\n" + "\n".join(lines))
+    print("!!! " + summary, flush=True)
+    if os.environ.get("BUILDKITE") == "true" and shutil.which("buildkite-agent"):
+        # Best effort: the failing step and the log above already name the hosts.
+        subprocess.run(["buildkite-agent", "annotate", "--style", "error", "--context",
+                        "nativelink-developer-tools", summary], check=False)
+
+
 def rollout(hosts, releases, transport, scheduler, team, state_path):
     if state_path.exists():
         raise RuntimeError(f"Interrupted rollout recorded in {state_path}; roll back that host first")
     fleet_ready(scheduler, hosts)
     failures = []
+    grant_problems = []
     for host in hosts:
         release = releases[host["name"]]
         try:
@@ -139,9 +164,17 @@ def rollout(hosts, releases, transport, scheduler, team, state_path):
         except DeployRestoredError:
             state_path.unlink(missing_ok=True)
             raise
+        except DeveloperToolsGrantProblem:
+            # The deploy committed and the worker is healthy. Finish the fleet
+            # (a missing grant costs CPU, not capacity), then fail loudly.
+            grant_problems.append(host["name"])
         if "installed_slots" in host:
             host["installed_slots"] = host["slots"]
         state_path.unlink()
+    if grant_problems:
+        report_grant_problems(hosts, grant_problems)
+        raise RuntimeError("Rollout complete, but these Macs failed the Developer Tools grant "
+                           "check: " + ", ".join(grant_problems))
 
 
 def controller_state_dir(fleet):
@@ -187,7 +220,8 @@ def rollback_host(fleet, args, transport, state_path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("deploy", "rollback", "grant-local-network"))
+    parser.add_argument("command", choices=("deploy", "rollback", "grant-local-network",
+                                           "check-developer-tools"))
     parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--host")
     parser.add_argument("--release", help="Installed version directory for one-host rollback or recovery")
@@ -198,16 +232,25 @@ def main(argv=None):
     fleet = inventory(Path(__file__).with_name("hosts.json"))
     if not re.fullmatch(r"[A-Z0-9]{10}", args.team):
         raise ValueError("Expected Apple team ID is required")
-    if args.command == "grant-local-network":
+    if args.command in ("grant-local-network", "check-developer-tools"):
         if not args.host or not args.release or not Path(args.release).is_absolute():
             raise ValueError("--host and an absolute staged --release directory are required")
         host = next((h for h in fleet["hosts"] if h["name"] == args.host), None)
         if not host:
             raise ValueError(f"Unknown host: {args.host}")
         if Path(args.release).parent != Path(host["home"]) / "nativelink/releases":
-            raise ValueError("Local Network grant must name an installed release directory")
+            raise ValueError("Local Network and Developer Tools commands must name an installed release directory")
         if not host["platform"].startswith("darwin"):
-            raise ValueError("Local Network grants apply only to Mac workers")
+            raise ValueError("Local Network and Developer Tools grants apply only to Mac workers")
+    if args.command == "check-developer-tools":
+        # The check submits an action to the hub through the tunnel the
+        # controller opens, so it must run where deploys run.
+        controller_state_dir(fleet)
+        Transport(args.identity, args.known_hosts).command(host, [
+            "python3", "-B", Path(args.release) / "runtime/install.py", "check_developer_tools",
+            args.release, host["name"], args.team], tunnel=True)
+        return
+    if args.command == "grant-local-network":
         Transport(args.identity, args.known_hosts).command(host, [
             "python3", "-B", Path(args.release) / "runtime/install.py", "grant_local_network",
             args.release, host["name"], args.team], tty=True)

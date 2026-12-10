@@ -23,12 +23,16 @@ import xml.parsers.expat
 import log_service
 from bundle import digest, verify
 from config import capacity, check_rendered_macos_service, inventory
+from developer_tools import UNAVAILABLE, GrantProblem, Verdict, fix_text, verify as verify_developer_tools
 from health import Scheduler
 from local_network import check as check_local_network
 from macho_uuid import require_distinct, require_uuid
 from macos_metadata import verify as verify_macos_metadata
 
 RESTORED_EXIT_CODE = 75
+# The deploy itself succeeded and is committed, but the Mac's worker is still
+# security-assessing every executable it runs (or that could not be verified).
+DEVELOPER_TOOLS_EXIT_CODE = 76
 MACOS_LABEL = "com.brianduff.nativelink"
 LAUNCHD_POLL_SECONDS = 0.1
 # launchd's default ExitTimeOut before escalating SIGTERM to SIGKILL is 20 s.
@@ -38,6 +42,10 @@ LAUNCHD_BOOTSTRAP_ATTEMPTS = 100
 
 class RestoredAfterFailure(RuntimeError):
     """Deploy failed, but the previous installation was restored and verified."""
+
+
+class Interrupted(RuntimeError):
+    """The command received a termination signal and is cleaning up."""
 
 
 def run(*args):
@@ -363,6 +371,24 @@ class Installation:
         self.signature(self.release / "nativelink")
         verify_macos_metadata(self.release / "nativelink")
         check_local_network(self.release / "nativelink", self.host, grant=True)
+
+    def check_developer_tools(self):
+        if not self.mac:
+            print(f"Developer Tools grant not applicable on {self.host['name']}: Linux worker", flush=True)
+            return
+        try:
+            verify_developer_tools(self.host, self.scheduler, self.release / "release-probe",
+                                   expected_slots=self._live_slots())
+        except (GrantProblem, Interrupted):
+            raise
+        except Exception as error:
+            # Whatever went wrong, a check that could not run must not pass, and
+            # must not leave a committed deploy looking like an interrupted one.
+            detail = f"unexpected {type(error).__name__}: {error}"
+            raise GrantProblem(
+                Verdict(UNAVAILABLE, detail=detail),
+                f"Could NOT verify the Developer Tools grant on {self.host['name']}: {detail}. "
+                f"{fix_text(self.host)}") from error
 
     def stop(self):
         if self.mac:
@@ -827,7 +853,7 @@ class Installation:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("preflight", "deploy", "rollback", "recover_pending",
-                                           "grant_local_network"))
+                                           "grant_local_network", "check_developer_tools"))
     parser.add_argument("release", type=Path)
     parser.add_argument("host")
     parser.add_argument("team")
@@ -847,7 +873,7 @@ def main():
             # Ignore further termination while cleaning up the interrupted command.
             for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
                 signal.signal(sig, signal.SIG_IGN)
-            raise RuntimeError(f"Interrupted by signal {signum}; cleaning up interrupted command")
+            raise Interrupted(f"Interrupted by signal {signum}; cleaning up interrupted command")
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(sig, interrupted)
         pending_release = args.pending_release.resolve() if args.pending_release else None
@@ -855,11 +881,18 @@ def main():
                                pending_release=pending_release)
         try:
             getattr(install, args.command)()
+            print(f"{args.command} succeeded: {host['name']}", flush=True)
+            if args.command == "deploy":
+                # After the deploy is committed: a missing grant slows the Mac
+                # but is not a reason to undo a healthy release.
+                install.check_developer_tools()
         except RestoredAfterFailure as error:
             print(f"{args.command} failed and restored previous worker on {host['name']}: {error}",
                   file=sys.stderr, flush=True)
             sys.exit(RESTORED_EXIT_CODE)
-        print(f"{args.command} succeeded: {host['name']}", flush=True)
+        except GrantProblem as error:
+            print(f"DEVELOPER TOOLS GRANT: {error}", file=sys.stderr, flush=True)
+            sys.exit(DEVELOPER_TOOLS_EXIT_CODE)
 
 
 if __name__ == "__main__":

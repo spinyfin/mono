@@ -52,6 +52,7 @@ sh_test(
     data = [
         "nativelink/macos-worker-signing.md",
         "nativelink/verify-launchdaemon-network.py",
+        "tests/developer_tools_test.py",
         "tests/local_network_scan_test.py",
         "tests/local_network_test.py",
         "tests/log_rotation_test.py",
