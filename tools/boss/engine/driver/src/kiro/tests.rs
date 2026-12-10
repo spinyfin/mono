@@ -106,14 +106,25 @@ def write_dump(dump_root: Path, session_id: str, kiro_home: Path, workspace: Pat
             "standing": {"kind": "active"},
             "readFrom": {"uri": "file://" + str(rules_md.resolve())},
         })
-    repo_agents = workspace / "AGENTS.md"
-    if repo_agents.is_file():
-        steering_items.append({
-            "krn": "krn:workspace:ws:steering/AGENTS.md",
-            "layer": "workspace",
-            "standing": {"kind": "active"},
-            "readFrom": {"uri": "file://" + str(repo_agents.resolve())},
-        })
+    ws_resolved = workspace.resolve()
+    ws_key = hashlib.sha256(str(ws_resolved).encode()).hexdigest()[:16]
+    for root, dirs, files in os.walk(ws_resolved, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in (".git", ".jj", ".kiro", ".agents", ".amazonq"))
+        if "AGENTS.md" in files:
+            p = Path(root) / "AGENTS.md"
+            rel = p.relative_to(ws_resolved).as_posix()
+            uri = p.as_uri()
+            steering_items.append({
+                "krn": f"krn:workspace:{ws_key}:steering/{rel}",
+                "layer": "workspace",
+                "standing": {"kind": "active"},
+                "readFrom": {"uri": uri},
+                "value": {
+                    "name": rel,
+                    "inclusion": "always" if rel == "AGENTS.md" else "fileMatch",
+                    "uri": uri,
+                },
+            })
 
     resources = [
         {"type": "steering", "items": steering_items},
@@ -465,6 +476,7 @@ impl KiroTestFixture {
         fs::create_dir_all(&bin_dir).unwrap();
         // Repository root AGENTS.md is tracked in real repos such as mono and must stay allowed.
         fs::write(workspace.join("AGENTS.md"), "# Repository instructions\n").unwrap();
+        init_git_workspace_and_commit(&workspace);
 
         if create_auth_db {
             fs::create_dir_all(&auth_dir).unwrap();
@@ -512,6 +524,102 @@ impl KiroTestFixture {
             .execution_kind("task_implementation")
             .is_remote(is_remote)
             .build()
+    }
+}
+
+pub(super) fn init_git_workspace_and_commit(workspace: &Path) {
+    let status = Command::new("git")
+        .args(["init", "-q", "--template="])
+        .arg(workspace)
+        .stdin(Stdio::null())
+        .status()
+        .expect("git init fixture workspace");
+    assert!(status.success(), "git init failed in {}", workspace.display());
+    git_track_all_and_commit(workspace, "initial fixture");
+}
+
+pub(super) fn git_track_all_and_commit(workspace: &Path, message: &str) {
+    let add = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["add", "-A"])
+        .stdin(Stdio::null())
+        .status()
+        .expect("git add fixture workspace");
+    assert!(add.success(), "git add failed in {}", workspace.display());
+    let commit = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args([
+            "-c",
+            "user.name=Boss Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            message,
+        ])
+        .stdin(Stdio::null())
+        .status()
+        .expect("git commit fixture workspace");
+    assert!(commit.success(), "git commit failed in {}", workspace.display());
+}
+
+pub(super) fn path_to_file_uri(path: &Path) -> String {
+    let raw = path.to_str().expect("UTF-8 fixture path");
+    let mut out = String::from("file://");
+    for &byte in raw.as_bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
+        if unreserved {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn collect_workspace_agents_md_items(workspace_canon: &Path, current: &Path, ws_key: &str, out: &mut Vec<Value>) {
+    let Ok(read_dir) = fs::read_dir(current) else {
+        return;
+    };
+    let mut entries: Vec<_> = read_dir.filter_map(Result::ok).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            if matches!(name_str.as_ref(), ".git" | ".jj" | ".kiro" | ".agents" | ".amazonq") {
+                continue;
+            }
+            collect_workspace_agents_md_items(workspace_canon, &path, ws_key, out);
+        } else if name_str == "AGENTS.md" && (meta.is_file() || meta.file_type().is_symlink()) {
+            let rel = path
+                .strip_prefix(workspace_canon)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let uri = path_to_file_uri(&path);
+            out.push(json!({
+                "krn": format!("krn:workspace:{ws_key}:steering/{rel}"),
+                "layer": "workspace",
+                "standing": {"kind": "active"},
+                "readFrom": {"uri": uri},
+                "value": {
+                    "name": rel,
+                    "inclusion": if rel == "AGENTS.md" { "always" } else { "fileMatch" },
+                    "uri": uri,
+                },
+            }));
+        }
     }
 }
 
@@ -565,16 +673,8 @@ pub(super) fn populate_ready_session_artifacts(run_id: &str, model: &str, effort
         "layer": "kiro-agent-defaults",
         "standing": {"kind": "active"},
     })];
-    let repo_agents = manifest.workspace_path.join("AGENTS.md");
-    if repo_agents.is_file() {
-        let canon = fs::canonicalize(&repo_agents).unwrap();
-        steering_items.push(json!({
-            "krn": "krn:workspace:ws:steering/AGENTS.md",
-            "layer": "workspace",
-            "standing": {"kind": "active"},
-            "readFrom": {"uri": format!("file://{}", canon.display())},
-        }));
-    }
+    let ws_canon = fs::canonicalize(&manifest.workspace_path).unwrap_or_else(|_| manifest.workspace_path.clone());
+    collect_workspace_agents_md_items(&ws_canon, &ws_canon, &ws_key, &mut steering_items);
 
     let sess_dump = dump_dir.join(&session_id);
     fs::create_dir_all(&sess_dump).unwrap();
@@ -967,19 +1067,30 @@ async fn all_eighteen_capabilities_are_denied_and_restricted_worker_kinds_preser
     }
 }
 
-fn python_gate_output(control_dir: &Path, manifest: &super::integrity::KiroIntegrityManifest) -> std::process::Output {
+pub(super) fn python_gate_output(
+    control_dir: &Path,
+    manifest: &super::integrity::KiroIntegrityManifest,
+) -> std::process::Output {
     let path = control_dir.join("parity-manifest.json");
     initial_prompt::write_private(&path, &serde_json::to_vec(manifest).unwrap()).unwrap();
-    Command::new("python3")
-        .arg("-I")
+    let mut cmd = Command::new("python3");
+    cmd.arg("-I")
         .arg(control_dir.join("kiro-integrity-check.py"))
         .args(["--phase", "pre-handshake"])
-        .arg(path)
-        .output()
-        .unwrap()
+        .arg(path);
+    if let Some(jj_bin) = std::env::var_os("BOSS_JJ_BIN").filter(|v| !v.is_empty())
+        && let Ok(canon) = fs::canonicalize(PathBuf::from(jj_bin))
+    {
+        cmd.env("BOSS_JJ_BIN", canon);
+    }
+    cmd.output().unwrap()
 }
 
-fn assert_python_gate_rejects(control_dir: &Path, manifest: &super::integrity::KiroIntegrityManifest, expected: &str) {
+pub(super) fn assert_python_gate_rejects(
+    control_dir: &Path,
+    manifest: &super::integrity::KiroIntegrityManifest,
+    expected: &str,
+) {
     let output = python_gate_output(control_dir, manifest);
     let err = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{err}");
@@ -1297,7 +1408,11 @@ async fn integrity_gate_refuses_digest_drift_and_early_allow_hooks() {
     );
 }
 
-fn execute_spawn_plan(plan: &crate::SpawnPlan, cwd: &Path, extra_env: &[(&str, &str)]) -> std::process::Output {
+pub(super) fn execute_spawn_plan(
+    plan: &crate::SpawnPlan,
+    cwd: &Path,
+    extra_env: &[(&str, &str)],
+) -> std::process::Output {
     let mut script = String::new();
     for directive in &plan.env {
         script.push_str(&render_env_directive(directive));
@@ -1306,6 +1421,11 @@ fn execute_spawn_plan(plan: &crate::SpawnPlan, cwd: &Path, extra_env: &[(&str, &
 
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c").arg(&script).current_dir(cwd).stdin(Stdio::null());
+    if let Some(jj_bin) = std::env::var_os("BOSS_JJ_BIN").filter(|v| !v.is_empty())
+        && let Ok(canon) = fs::canonicalize(PathBuf::from(jj_bin))
+    {
+        cmd.env("BOSS_JJ_BIN", canon);
+    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }

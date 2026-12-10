@@ -30,6 +30,7 @@ serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time", "fs", "io-util"] }
 tracing = { workspace = true }
 tempfile = { workspace = true }
+url = { workspace = true }
 
 [dev-dependencies]
 boss-engine-test-process = { path = "../test-process" }
