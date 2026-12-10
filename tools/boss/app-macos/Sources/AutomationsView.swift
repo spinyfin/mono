@@ -5,8 +5,13 @@ import SwiftUI
 struct AutomationsView: View {
     @ObservedObject var model: ChatViewModel
 
+    private var columnVisibility: Binding<NavigationSplitViewVisibility> {
+        Binding(get: { model.isAutomationsSidebarHidden ? .detailOnly : .all },
+                set: { model.isAutomationsSidebarHidden = $0 == .detailOnly })
+    }
+
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: columnVisibility) {
             AutomationsSidebar(model: model)
                 .navigationSplitViewColumnWidth(min: 240, ideal: 300, max: 400)
         } detail: {
@@ -16,6 +21,10 @@ struct AutomationsView: View {
                 AutomationsEmptyState(model: model)
             }
         }
+        // The window toolbar carries one sidebar toggle for this page (see
+        // ContentView); remove the system one so a second, inert copy from
+        // the always-mounted Work split view cannot stand in for it.
+        .toolbar(removing: .sidebarToggle)
         .onAppear { model.setAutomationsVisible(true) }
         .onDisappear { model.setAutomationsVisible(false) }
         .onChange(of: model.selectedAutomation?.id) { _, id in

@@ -71,6 +71,19 @@ final class WorkSwitcherTests: XCTestCase {
         XCTAssertFalse(model(UserDefaults(suiteName: name)!).isWorkSidebarHidden)
     }
 
+    func testAutomationsSidebarToggleFlipsVisibilityAndIsIndependentOfWork() {
+        withDefaults { defaults in
+            let model = model(defaults)
+            model.setNavigationMode(.automations)
+            XCTAssertFalse(model.isAutomationsSidebarHidden)
+            model.toggleAutomationsSidebar()
+            XCTAssertTrue(model.isAutomationsSidebarHidden)
+            XCTAssertFalse(model.isWorkSidebarHidden)
+            model.toggleAutomationsSidebar()
+            XCTAssertFalse(model.isAutomationsSidebarHidden)
+        }
+    }
+
     func testDeletedAndArchivedItemsArePrunedDurably() {
         withDefaults { defaults in
             let model = model(defaults)

@@ -268,6 +268,15 @@ private struct WindowContentView: View, @MainActor Equatable {
             model.startIfNeeded()
         }
         .toolbar {
+            if model.navigationMode == .automations {
+                ToolbarItem(placement: .navigation) {
+                    Button { model.toggleAutomationsSidebar() } label: {
+                        Label("Toggle Sidebar", systemImage: "sidebar.left")
+                    }
+                    .help("Show or hide the automations list")
+                    .accessibilityIdentifier("automations.sidebarToggle")
+                }
+            }
             if WorkSwitcherToolbar.isVisible(model: model) {
                 ToolbarItem(placement: .navigation) { WorkSwitcherToolbar(model: model) }
                     .separatedFromNeighborGlass()
