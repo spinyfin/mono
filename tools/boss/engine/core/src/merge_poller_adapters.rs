@@ -746,11 +746,11 @@ impl PopulationRequests for CoreSweepHost {
 }
 
 impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
-    fn post_merge_size_eligibility(&self, cycle_root_id: &str) -> bool {
+    fn post_merge_size_eligibility(&self, work_db: &WorkDb, cycle_root_id: &str) -> bool {
         let key = boss_feature_flags::POST_MERGE_SIZE_ELIGIBILITY_EXPERIMENT;
         self.feature_flags
             .as_ref()
-            .is_some_and(|flags| flags.is_experiment_treated(key, crate::work::experiment_bucket(cycle_root_id, key)))
+            .is_some_and(|flags| crate::completion::family_is_treated(work_db, flags, cycle_root_id, key))
     }
 
     fn emit_merge_intent_audit(&self, work_db: &WorkDb) {
@@ -1234,25 +1234,26 @@ mod tests {
     fn post_merge_size_policy_uses_family_bucket_and_live_flags() {
         use boss_engine_merge_poller::SweepHost;
         let dir = tempfile::tempdir().unwrap();
+        let db = WorkDb::open(dir.path().join("work.db")).unwrap();
         let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
         flags.load().unwrap();
         let host = CoreSweepHost::with_remediation(None).with_feature_flags(flags.clone());
         let key = boss_feature_flags::POST_MERGE_SIZE_ELIGIBILITY_EXPERIMENT;
         for family in ["family-alpha", "family-beta", "family-gamma", "family-delta"] {
-            assert!(!host.post_merge_size_eligibility(family));
+            assert!(!host.post_merge_size_eligibility(&db, family));
         }
         flags.set(key, true).unwrap();
         for index in 0..100 {
             let family = format!("family-{index}");
             assert_eq!(
-                host.post_merge_size_eligibility(&family),
+                host.post_merge_size_eligibility(&db, &family),
                 crate::work::experiment_bucket(&family, key) < 50
             );
         }
         flags.set("post_merge_size_eligibility_ab_split", false).unwrap();
-        assert!(host.post_merge_size_eligibility("family-alpha"));
+        assert!(host.post_merge_size_eligibility(&db, "family-alpha"));
         flags.set(boss_feature_flags::TOKEN_EXPERIMENTS_FLAG, false).unwrap();
-        assert!(!host.post_merge_size_eligibility("family-alpha"));
+        assert!(!host.post_merge_size_eligibility(&db, "family-alpha"));
     }
 
     #[test]

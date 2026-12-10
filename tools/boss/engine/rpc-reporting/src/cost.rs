@@ -336,13 +336,7 @@ pub async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendRequest)
     let expected_treatment_share = listing
         .iter()
         .find(|entry| Some(entry.spec.key) == experiment.as_deref())
-        .map(|entry| {
-            if matches!(entry.state, boss_feature_flags::ExperimentListState::All) {
-                1.0
-            } else {
-                f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0
-            }
-        });
+        .map(boss_feature_flags::ExperimentListing::expected_treatment_share);
     let observed_at = boss_engine_utils::epoch_time::now_epoch_secs();
     let quota_calibration = services.quota_calibration();
     let kiro = services.kiro_allowance();

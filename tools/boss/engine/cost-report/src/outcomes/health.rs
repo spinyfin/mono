@@ -394,6 +394,8 @@ fn cohort(
             Enrolment::NotEnrolled => "not_enrolled",
             Enrolment::NotRecorded => "not_recorded",
             Enrolment::NotApplicable => "not_applicable",
+            Enrolment::NotEligible => "not_eligible",
+            Enrolment::Unsplit => "unsplit",
         };
         // Launch records are unordered: only attribute a unique recorded arm.
         let recorded: BTreeSet<_> = family

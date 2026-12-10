@@ -190,7 +190,10 @@ use conflict_delivery_gate::ConflictDeliveryDecision;
 use contribution_gate::{RevisionContributionReason, RevisionReviewGate};
 use pr_binding_guard::PrUrlDeliverable;
 pub(crate) use pr_transition::GhReviewBatchEnqueuer;
-pub use pr_transition::{delta_rereview_decision, review_batch_input_from_metadata, should_use_delta_rereview};
+pub use pr_transition::{
+    delta_rereview_decision, family_experiment_arm, family_is_treated, review_batch_input_from_metadata,
+    should_use_delta_rereview,
+};
 
 // Counter handles for the PR URL capture channels, in the order they are
 // consulted: the worker's structured-output artifact (the driver-agnostic file
@@ -380,11 +383,12 @@ pub const CI_NO_PUSH_REASON: &str = "no_push_no_classification";
 /// `cycle_root_id`. The batch apply sweep and the solo-reviewer pass both read the experiment arm
 /// here. Without flags the family is control.
 pub fn automatic_pre_merge_revision_bar(
+    work_db: &crate::work::WorkDb,
     flags: Option<&crate::feature_flags::FeatureFlagsStore>,
     cycle_root_id: &str,
 ) -> boss_pr_review::AlwaysOnCategoryBar {
     let key = boss_feature_flags::REVIEW_FIX_SEVERITY_BAR_EXPERIMENT;
-    if flags.is_some_and(|flags| flags.is_experiment_treated(key, crate::work::experiment_bucket(cycle_root_id, key))) {
+    if flags.is_some_and(|flags| family_is_treated(work_db, flags, cycle_root_id, key)) {
         boss_pr_review::AlwaysOnCategoryBar::HighOrAbove
     } else {
         boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove

@@ -14,9 +14,8 @@ use crate::{BranchVerifier, CREATED_VIA_PR_REVIEW_PREFIX, ExecutionKind};
 
 /// Whether the family rooted at `root` is in the treatment arm. Without the
 /// experiment enabled every family is control.
-fn treated(flags: &FeatureFlagsStore, root: &str) -> bool {
-    let key = boss_feature_flags::SINGLE_REVIEW_PASS_EXPERIMENT;
-    flags.is_experiment_treated(key, crate::work::experiment_bucket(root, key))
+fn treated(work_db: &WorkDb, flags: &FeatureFlagsStore, root: &str) -> bool {
+    crate::family_is_treated(work_db, flags, root, boss_feature_flags::SINGLE_REVIEW_PASS_EXPERIMENT)
 }
 
 /// Whether the push `execution` is delivering is a review fix that the
@@ -28,7 +27,7 @@ pub(super) fn exempts_execution(
     execution: &WorkExecution,
     root: &str,
 ) -> bool {
-    if execution.kind != ExecutionKind::RevisionImplementation || !treated(flags, root) {
+    if execution.kind != ExecutionKind::RevisionImplementation || !treated(work_db, flags, root) {
         return false;
     }
     match work_db.get_work_item(&execution.work_item_id) {
@@ -53,7 +52,7 @@ pub(super) fn exempts_execution(
 /// Whether `head` was published by a review fix that the treatment does not
 /// review. For triggers that see a head rather than the run that pushed it.
 pub(super) fn exempts_head(work_db: &WorkDb, flags: &FeatureFlagsStore, root: &str, head: &str) -> bool {
-    treated(flags, root)
+    treated(work_db, flags, root)
         && work_db.review_fix_published_head(root, head).unwrap_or_else(|err| {
             tracing::warn!(
                 root,
@@ -80,7 +79,7 @@ pub(super) async fn exempts_admission(
     if exempts_head(work_db, flags, root, head) {
         return true;
     }
-    if !treated(flags, root) {
+    if !treated(work_db, flags, root) {
         return false;
     }
     let inputs = work_db
@@ -130,7 +129,7 @@ pub(super) fn skip_baseline(
     root: &str,
     last_reviewed: Option<String>,
 ) -> Option<String> {
-    if !treated(flags, root) {
+    if !treated(work_db, flags, root) {
         return last_reviewed;
     }
     match work_db.unreviewed_review_fix_head(root) {

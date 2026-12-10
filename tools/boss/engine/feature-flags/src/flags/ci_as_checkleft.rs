@@ -130,7 +130,7 @@ mod tests {
         assert_eq!(store.experiment_state(key), ExperimentState::All);
         assert_eq!(
             store.resolve_experiment_arms(|_| 90).get(key),
-            Some(ExperimentArm::Treatment)
+            Some(ExperimentArm::Unsplit)
         );
         store.set(key, false).unwrap();
         assert_eq!(store.experiment_state(key), ExperimentState::Off);

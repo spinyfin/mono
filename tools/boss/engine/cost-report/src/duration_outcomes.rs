@@ -30,6 +30,8 @@ type DriverCellKey = (String, u8, String, String);
 const FAMILY_MIXED: &str = "family_mixed_or_unknown_arm";
 const FAMILY_STOPPED: &str = "family_experiment_stopped";
 const FAMILY_NOT_APPLICABLE: &str = "family_not_applicable_to_experiment_driver";
+const FAMILY_NOT_ELIGIBLE: &str = "family_not_eligible";
+const FAMILY_UNSPLIT: &str = "family_unsplit";
 const FAMILY_NOT_ENROLLED: &str = "family_not_enrolled";
 const FAMILY_NOT_RECORDED: &str = "family_not_recorded";
 const STAGE_NOT_AFFECTED: &str = "execution_outside_affected_stage";
@@ -238,6 +240,14 @@ pub fn build_experiment_execution_outcomes(
                 record_excluded_execution(&mut exclusions, FAMILY_NOT_APPLICABLE, Some(family_root));
                 continue;
             }
+            Enrolment::NotEligible => {
+                record_excluded_execution(&mut exclusions, FAMILY_NOT_ELIGIBLE, Some(family_root));
+                continue;
+            }
+            Enrolment::Unsplit => {
+                record_excluded_execution(&mut exclusions, FAMILY_UNSPLIT, Some(family_root));
+                continue;
+            }
             Enrolment::NotEnrolled => {
                 record_excluded_execution(&mut exclusions, FAMILY_NOT_ENROLLED, Some(family_root));
                 continue;
@@ -302,6 +312,8 @@ pub fn build_experiment_execution_outcomes(
             Enrolment::Mixed => FAMILY_MIXED,
             Enrolment::Stopped => FAMILY_STOPPED,
             Enrolment::NotApplicable => FAMILY_NOT_APPLICABLE,
+            Enrolment::NotEligible => FAMILY_NOT_ELIGIBLE,
+            Enrolment::Unsplit => FAMILY_UNSPLIT,
             Enrolment::NotEnrolled => FAMILY_NOT_ENROLLED,
             Enrolment::NotRecorded => FAMILY_NOT_RECORDED,
         };

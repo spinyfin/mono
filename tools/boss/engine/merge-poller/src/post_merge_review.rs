@@ -64,7 +64,7 @@ pub(crate) async fn maybe_trigger_post_merge_review(
         return; // no pre-merge classification on record; nothing to gate eligibility on
     };
     let classification = &pre_merge_batch.classification;
-    let eligible = if host.is_some_and(|host| host.post_merge_size_eligibility(&cycle_root_id)) {
+    let eligible = if host.is_some_and(|host| host.post_merge_size_eligibility(work_db, &cycle_root_id)) {
         classification.metadata_missing.is_empty()
             && boss_pr_review::post_merge_size_eligible(&boss_pr_review::DeepInputs::from_classification(
                 classification,

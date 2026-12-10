@@ -1462,7 +1462,7 @@ impl WorkerCompletionHandler {
         let revision_bar = if explicitly_launched {
             boss_pr_review::AlwaysOnCategoryBar::Any
         } else {
-            crate::automatic_pre_merge_revision_bar(Some(&self.feature_flags), &cycle_root_id)
+            crate::automatic_pre_merge_revision_bar(&self.work_db, Some(&self.feature_flags), &cycle_root_id)
         };
         let original_revision_warranted = review_result
             .as_ref()

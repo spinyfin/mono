@@ -18,7 +18,13 @@ fn publisher_for(state: &TestServer) -> BrokerExecutionPublisher {
 fn store_decision(state: &TestServer, key: &str, family: &str) -> bool {
     state
         .feature_flags
-        .resolve_experiment_arms(|k| boss_work_db::experiment_bucket(family, k))
+        .resolve_family_experiment_arms(
+            "claude",
+            None,
+            |_| None,
+            |_| true,
+            |k| boss_work_db::experiment_bucket(family, k),
+        )
         .is_treated(key)
 }
 

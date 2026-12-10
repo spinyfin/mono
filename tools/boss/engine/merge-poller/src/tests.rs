@@ -181,7 +181,7 @@ impl PopulationRequests for NoopSweepHost {
 }
 
 impl crate::host::SweepHost for NoopSweepHost {
-    fn post_merge_size_eligibility(&self, cycle_root_id: &str) -> bool {
+    fn post_merge_size_eligibility(&self, _: &WorkDb, cycle_root_id: &str) -> bool {
         self.size_eligible_family.as_deref() == Some(cycle_root_id)
     }
 }

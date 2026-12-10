@@ -51,6 +51,51 @@ pub fn should_use_delta_rereview(work_db: &crate::work::WorkDb, work_item_id: &s
     delta_rereview_decision(work_db, work_item_id).single_reviewer_light
 }
 
+/// The arm the PR family rooted at `family_root_id` holds in the experiment `key`, for a decision
+/// made away from a worker launch; `None` when the experiment is not running.
+///
+/// A family keeps the arm its first launch recorded, so that record is read first: a decision
+/// made here must not treat a family its launches count as control (or the reverse) because the
+/// split flag moved in between. Only a family that has recorded nothing is resolved from the live
+/// flags and its bucket, which is the arm its first launch would record.
+///
+/// A failed read falls back to the flags and the bucket. While an experiment is splitting that
+/// is the same arm, so the fallback cannot move a family between the comparison arms.
+pub fn family_experiment_arm(
+    work_db: &crate::work::WorkDb,
+    feature_flags: &crate::feature_flags::FeatureFlagsStore,
+    family_root_id: &str,
+    key: &str,
+) -> Option<crate::feature_flags::ExperimentArm> {
+    let recorded = match work_db.experiment_family_recorded_arms(family_root_id) {
+        Ok(held) => held
+            .get(key)
+            .and_then(|arm| crate::feature_flags::ExperimentArm::parse(arm)),
+        Err(error) => {
+            tracing::warn!(
+                family_root_id,
+                key,
+                ?error,
+                "could not read the arm the PR family holds; resolving it from the flags and the family's bucket",
+            );
+            None
+        }
+    };
+    feature_flags.family_experiment_arm(key, recorded, crate::work::experiment_bucket(family_root_id, key))
+}
+
+/// Whether `key` treats the PR family rooted at `family_root_id`: the arm the family holds, so
+/// the decision agrees with what the family's launches record.
+pub fn family_is_treated(
+    work_db: &crate::work::WorkDb,
+    feature_flags: &crate::feature_flags::FeatureFlagsStore,
+    family_root_id: &str,
+    key: &str,
+) -> bool {
+    family_experiment_arm(work_db, feature_flags, family_root_id, key)
+        .is_some_and(crate::feature_flags::ExperimentArm::is_treated)
+}
+
 /// Fetch and freeze the target metadata before handing it to the atomic DB
 /// creation path. Callers can retain the legacy path if this cannot establish
 /// an immutable target SHA. Shared by `finalize_pr_transition`,

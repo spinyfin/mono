@@ -422,7 +422,7 @@ async fn ci_fix_standard_tier_v2_matches_recorded_arm_when_flags_toggle_before_f
     let arms = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
     assert_eq!(
         arms.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
-        Some(ExperimentArm::Treatment)
+        Some(ExperimentArm::Unsplit)
     );
     let composed = compose_worker_spawn(
         &db,
@@ -515,7 +515,7 @@ async fn ci_fix_standard_tier_v2_retry_after_stop_reverts_to_control_effort() {
         let first_arms = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
         assert_eq!(
             first_arms.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
-            Some(ExperimentArm::Treatment)
+            Some(ExperimentArm::Unsplit)
         );
         let first = compose_worker_spawn(
             &db,
@@ -1199,7 +1199,7 @@ async fn compose_worker_spawn_records_not_applicable_for_driver_scoped_experimen
     assert_eq!(claude_composed.spawn_config.driver, "claude");
     assert_eq!(
         claude_composed.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"investigation_routing":"treatment"}"#)
+        Some(r#"{"investigation_routing":"unsplit"}"#)
     );
 }
 
@@ -1280,7 +1280,7 @@ async fn ci_fix_standard_tier_v2_applicability_driver_matches_launched_driver() 
     assert_eq!(composed_yielded.spawn_config.matched_experiments, Some(vec![]));
     assert_eq!(
         composed_yielded.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"ci_fix_standard_tier_v2":"treatment"}"#)
+        Some(r#"{"ci_fix_standard_tier_v2":"unsplit"}"#)
     );
 
     // Case 2: Standard CI-fix revision keeps the `grok` driver and steps effort
@@ -1329,7 +1329,7 @@ async fn ci_fix_standard_tier_v2_applicability_driver_matches_launched_driver() 
     );
     assert_eq!(
         composed_standard.spawn_config.experiment_arms.as_deref(),
-        Some(r#"{"ci_fix_standard_tier_v2":"treatment"}"#)
+        Some(r#"{"ci_fix_standard_tier_v2":"unsplit"}"#)
     );
 }
 
@@ -1973,9 +1973,11 @@ async fn ci_as_checkleft_ships_off_and_is_held_behind_other_worker_prompt_experi
     };
     assert_eq!(split.get(key), Some(expected));
 
+    // Nothing above recorded a launch, so the family is first assigned here, with the split off.
     flags.set(split_flag, false).unwrap();
     let all = resolve_launch_experiment_arms(&flags, &db, &execution, "claude");
-    assert_eq!(all.get(key), Some(ExperimentArm::Treatment));
+    assert_eq!(all.get(key), Some(ExperimentArm::Unsplit));
+    assert!(all.is_treated(key));
 }
 
 #[tokio::test]
