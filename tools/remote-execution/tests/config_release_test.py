@@ -358,11 +358,13 @@ class ConfigReleaseMixin:
             path = commands / name
             path.write_text("#!/bin/bash\n" + body + "\n")
             path.chmod(0o755)
-        subprocess.run(["bash", str(steps / "nativelink-release.sh"), "deploy", "config"],
-                       check=True, capture_output=True, text=True,
-                       env={**os.environ, "PATH": str(commands) + os.pathsep + os.environ["PATH"],
+        result = subprocess.run(["bash", str(steps / "nativelink-release.sh"), "deploy", "config"],
+                                check=False, capture_output=True, text=True,
+                       env={**os.environ, "TMPDIR": str(self.root),
+                            "PATH": str(commands) + os.pathsep + os.environ["PATH"],
                             "BUILDKITE": "true", "BUILDKITE_BRANCH": "main", "BUILDKITE_PULL_REQUEST": "false",
                             "BUILDKITE_BUILD_CHECKOUT_PATH": str(checkout), "BUILDKITE_BUILD_NUMBER": "987"})
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         calls = [json.loads(line) for line in log.read_text().splitlines()]
         self.assertEqual(len(calls), 3)
         for call, platform in zip(calls[:2], ("darwin-arm64", "linux-x86_64")):
