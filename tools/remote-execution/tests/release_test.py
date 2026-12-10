@@ -32,6 +32,7 @@ import install
 import macos_metadata
 from local_network_test import IdentityTests, LocalNetworkTests
 from local_network_scan_test import LocalNetworkScanTests
+from developer_tools_test import CheckTests, DecisionTests, InstallerTests, ParsingTests, RolloutTests
 from log_rotation_test import LogReleaseMixin, LogWriterTests
 
 

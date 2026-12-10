@@ -16,11 +16,16 @@ import tempfile
 from bundle import digest, unpack, verify
 from config import capacity, inventory
 from health import Scheduler, registration_slots
-from install import RESTORED_EXIT_CODE, save
+from developer_tools import FIX as DEVELOPER_TOOLS_FIX
+from install import DEVELOPER_TOOLS_EXIT_CODE, RESTORED_EXIT_CODE, save
 
 
 class DeployRestoredError(RuntimeError):
     """Remote deploy failed, but restored and re-verified the previous worker."""
+
+
+class DeveloperToolsFailed(RuntimeError):
+    """Deployed and healthy, but the Developer Tools grant was not shown to be held."""
 
 
 class Transport:
@@ -86,6 +91,8 @@ class Transport:
             if command == "deploy" and error.returncode == RESTORED_EXIT_CODE:
                 raise DeployRestoredError(
                     f"Deploy failed on {host['name']} and restored the previous worker") from error
+            if command in ("deploy", "check_developer_tools") and error.returncode == DEVELOPER_TOOLS_EXIT_CODE:
+                raise DeveloperToolsFailed(host["name"]) from error
             raise
 
 
@@ -125,6 +132,7 @@ def rollout(hosts, releases, transport, scheduler, team, state_path):
                       + transport.grant_command(host, release, team), flush=True)
     if failures:
         raise RuntimeError("Fleet preflight failed before any drain: " + ", ".join(failures))
+    missing_grant = []
     for host in hosts:
         # Check before every drain: an unrelated host failure must not combine
         # with this rollout to remove two hosts' capacity. A host that still
@@ -139,9 +147,36 @@ def rollout(hosts, releases, transport, scheduler, team, state_path):
         except DeployRestoredError:
             state_path.unlink(missing_ok=True)
             raise
+        except DeveloperToolsFailed:
+            # The deploy committed and the worker is healthy; only the grant
+            # is unproven. Keep rolling (a release must not be withheld from
+            # the fleet over a performance grant), then fail the step by name.
+            missing_grant.append(host["name"])
         if "installed_slots" in host:
             host["installed_slots"] = host["slots"]
         state_path.unlink()
+    if missing_grant:
+        annotate_developer_tools(missing_grant)
+        raise RuntimeError("Rollout deployed every host, but the Developer Tools grant is missing "
+                           "or unverified on: " + ", ".join(missing_grant))
+
+
+def annotate_developer_tools(hosts):
+    """Name the hosts missing the Developer Tools grant in the Buildkite build."""
+    names = ", ".join(f"`{name}`" for name in hosts)
+    message = (f"**NativeLink rollout finished, but these Mac workers are not shown to hold the "
+               f"Developer Tools grant: {names}.** The new worker is deployed and healthy on every "
+               f"host; macOS is still security-assessing every fresh executable their actions run, "
+               f"which burns syspolicyd/XprotectService CPU. The per-host reason is in this step's "
+               f"log. Fix on each named Mac: {DEVELOPER_TOOLS_FIX}.")
+    if os.environ.get("BUILDKITE") != "true":
+        return
+    try:
+        subprocess.run(["buildkite-agent", "annotate", "--style", "error",
+                        "--context", "nativelink-developer-tools", message], check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        # The step still fails below; a missing annotation must not hide that.
+        print(f"Could not write the build annotation: {error}", flush=True)
 
 
 def controller_state_dir(fleet):
@@ -185,9 +220,27 @@ def rollback_host(fleet, args, transport, state_path):
         state_path.unlink()
 
 
+def check_developer_tools(fleet, args, transport):
+    """Measure one Mac's Developer Tools grant on its installed release; nothing is deployed."""
+    host = next((h for h in fleet["hosts"] if h["name"] == args.host), None)
+    if not host or not args.release:
+        raise ValueError("--host (a Mac in hosts.json) and its installed --release are required")
+    if not host["platform"].startswith("darwin"):
+        raise ValueError("The Developer Tools grant applies only to Mac workers")
+    path = Path(args.release)
+    if path.parent != Path(host["home"]) / "nativelink/releases":
+        raise ValueError("The check must name an installed release directory")
+    try:
+        transport.install(host, "check_developer_tools", path, args.team)
+    except DeveloperToolsFailed as error:
+        raise RuntimeError(f"{error} is not shown to hold the Developer Tools grant; "
+                           "see the output above for the reason and the fix") from error
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("deploy", "rollback", "grant-local-network"))
+    parser.add_argument("command", choices=("deploy", "rollback", "grant-local-network",
+                                           "check-developer-tools"))
     parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--host")
     parser.add_argument("--release", help="Installed version directory for one-host rollback or recovery")
@@ -221,6 +274,9 @@ def main(argv=None):
         scheduler = Scheduler(fleet["admin"])
         if args.command == "rollback":
             rollback_host(fleet, args, transport, state_path)
+            return
+        if args.command == "check-developer-tools":
+            check_developer_tools(fleet, args, transport)
             return
         if not args.artifacts:
             raise ValueError("--artifacts is required")

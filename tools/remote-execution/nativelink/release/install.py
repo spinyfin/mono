@@ -20,15 +20,19 @@ import tempfile
 import time
 import xml.parsers.expat
 
+import developer_tools
 import log_service
 from bundle import digest, verify
 from config import capacity, check_rendered_macos_service, inventory
-from health import Scheduler
+from health import CLIENT_ENDPOINT, Scheduler
 from local_network import check as check_local_network
 from macho_uuid import require_distinct, require_uuid
 from macos_metadata import verify as verify_macos_metadata
 
 RESTORED_EXIT_CODE = 75
+# The worker is deployed and healthy, but is not shown to hold the Developer
+# Tools grant. Distinct from RESTORED_EXIT_CODE: nothing is rolled back.
+DEVELOPER_TOOLS_EXIT_CODE = 76
 MACOS_LABEL = "com.brianduff.nativelink"
 LAUNCHD_POLL_SECONDS = 0.1
 # launchd's default ExitTimeOut before escalating SIGTERM to SIGKILL is 20 s.
@@ -363,6 +367,29 @@ class Installation:
         self.signature(self.release / "nativelink")
         verify_macos_metadata(self.release / "nativelink")
         check_local_network(self.release / "nativelink", self.host, grant=True)
+
+    def verify_developer_tools(self):
+        """Fail unless the live worker's own children skip first-run assessment.
+
+        Runs against the registered worker, so after a deploy it measures the
+        new binary: this is what shows whether the grant survived the
+        replacement. A Mac that cannot be measured fails like one that
+        measures badly; only Linux hosts, which have no such grant, skip it.
+        """
+        if not self.mac:
+            return
+        try:
+            worker = self.scheduler.worker(self.host)
+            probe = self.release / "release-probe"
+            developer_tools.check(self.host["name"], lambda: subprocess.run(
+                [str(probe), "--fresh-executables", str(developer_tools.BATCH), CLIENT_ENDPOINT,
+                 self.host["name"], "macos", worker["id"]],
+                check=True, timeout=330), sample=developer_tools.sample_ps)
+        except developer_tools.DeveloperToolsError:
+            raise
+        except Exception as error:
+            raise developer_tools.MeasurementUnavailable(
+                f"Developer Tools check could not run on {self.host['name']}: {error}") from error
 
     def stop(self):
         if self.mac:
@@ -827,7 +854,7 @@ class Installation:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("preflight", "deploy", "rollback", "recover_pending",
-                                           "grant_local_network"))
+                                           "grant_local_network", "check_developer_tools"))
     parser.add_argument("release", type=Path)
     parser.add_argument("host")
     parser.add_argument("team")
@@ -854,7 +881,18 @@ def main():
         install = Installation(args.release.resolve(), host, args.team, Scheduler(args.admin),
                                pending_release=pending_release)
         try:
-            getattr(install, args.command)()
+            if args.command == "check_developer_tools":
+                install.verify_developer_tools()
+            else:
+                getattr(install, args.command)()
+                if args.command == "deploy":
+                    # After the deploy has committed, so a missing grant
+                    # reports loudly without rolling back a healthy worker.
+                    install.verify_developer_tools()
+        except developer_tools.DeveloperToolsError as error:
+            print(f"DEVELOPER TOOLS CHECK FAILED on {host['name']}: {error}",
+                  file=sys.stderr, flush=True)
+            sys.exit(DEVELOPER_TOOLS_EXIT_CODE)
         except RestoredAfterFailure as error:
             print(f"{args.command} failed and restored previous worker on {host['name']}: {error}",
                   file=sys.stderr, flush=True)
