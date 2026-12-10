@@ -333,13 +333,13 @@ extension ChatViewModel {
     func attentionAssociationLabel(_ group: AttentionGroup) -> String {
         if let taskID = group.associationTaskID {
             if let task = task(withID: taskID), let shortID = task.shortID {
-                return "T\(shortID)"
+                return ShortIDLabel.task(shortID)
             }
             return "Task"
         }
         if let projectID = group.associationProjectID {
             if let project = project(withID: projectID) {
-                return project.shortID.map { "P\($0)" } ?? project.name
+                return project.shortID.map { ShortIDLabel.project($0) } ?? project.name
             }
             return "Project"
         }

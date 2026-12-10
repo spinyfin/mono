@@ -141,7 +141,7 @@ private struct AutomationRowView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 if let shortID = automation.shortID {
-                    Text("A\(shortID)")
+                    Text(ShortIDLabel.automation(shortID))
                         .font(.system(.caption2, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
@@ -176,7 +176,7 @@ private struct AutomationRowView: View {
             }
 
             // Level 2: one-liner reason from the most recent run's detail.
-            if let detail = latestRun?.detail, !detail.isEmpty {
+            if let detail = latestRun?.displayDetail, !detail.isEmpty {
                 Text(detail)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -287,7 +287,7 @@ private struct AutomationDetailView: View {
                 // Header
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     if let shortID = automation.shortID {
-                        Text("A\(shortID)")
+                        Text(ShortIDLabel.automation(shortID))
                             .font(.system(.body, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
@@ -328,7 +328,7 @@ private struct AutomationDetailView: View {
                         LabeledContent("Last outcome", value: outcome)
                     }
                     // Level 2: show the why from the most recent run's detail.
-                    if let detail = latestRun?.detail, !detail.isEmpty {
+                    if let detail = latestRun?.displayDetail, !detail.isEmpty {
                         LabeledContent("Reason") {
                             VStack(alignment: .trailing, spacing: 2) {
                                 Text(detail)
@@ -385,7 +385,7 @@ private struct AutomationDetailView: View {
                         LabeledContent("Repo", value: "Product default")
                     }
                     if let windowSecs = automation.catchUpWindowSecs {
-                        LabeledContent("Catch-up window", value: "\(windowSecs)s")
+                        LabeledContent("Catch-up window", value: WorkerStaleness.format(seconds: windowSecs))
                     }
                 }
 
@@ -524,11 +524,11 @@ private struct ProducedTaskLink: View {
             Button {
                 model.revealWorkCard(taskID, productID: task.productID)
             } label: {
-                Text("T\(shortID)")
+                Text(ShortIDLabel.task(shortID))
                     .font(.system(.caption2, design: .monospaced))
             }
             .buttonStyle(.link)
-            .help("Reveal task T\(shortID) in the kanban")
+            .help("Reveal task \(ShortIDLabel.task(shortID)) in the kanban")
         } else if model.missingProducedTaskIDs.contains(taskID) {
             Text("Task no longer exists")
                 .font(.caption2)
@@ -576,7 +576,7 @@ private struct AutomationRunRow: View {
                     .foregroundStyle(.secondary)
                     .help(AutomationTime.absolute(run.scheduledFor) ?? run.scheduledFor)
             }
-            if let detail = run.detail, !detail.isEmpty {
+            if let detail = run.displayDetail, !detail.isEmpty {
                 Text(detail)
                     .font(.caption2)
                     .foregroundStyle(.secondary)

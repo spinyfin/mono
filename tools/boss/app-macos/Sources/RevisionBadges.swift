@@ -10,14 +10,14 @@ struct RevisionBadge: View {
         HStack(spacing: 3) {
             Text("⟳")
                 .font(.caption.weight(.semibold))
-            Text("R\(seq)")
+            Text(ShortIDLabel.revision(seq))
                 .font(.system(.caption, design: .monospaced).weight(.semibold))
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 6)
         .padding(.vertical, 2)
         .background(Color.accentColor.opacity(0.75), in: Capsule())
-        .accessibilityLabel("Revision \(seq)")
+        .accessibilityLabel("Revision " + String(seq))
     }
 }
 
@@ -95,7 +95,7 @@ struct RevisionRollupLine: View {
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             if let seq = revision.revisionSeq {
-                Text("⟳ R\(seq)")
+                Text("⟳ " + ShortIDLabel.revision(seq))
                     .font(.system(.caption2, design: .monospaced).weight(.semibold))
                     .foregroundStyle(Color.accentColor)
             }

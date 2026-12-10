@@ -72,7 +72,7 @@ struct AppAutomation: Identifiable, Hashable {
     var nextDueAt: String?
 
     var shortLabel: String {
-        shortID.map { "A\($0)" } ?? id
+        shortID.map { ShortIDLabel.automation($0) } ?? id
     }
 
     var lastOutcomeLabel: String? {
@@ -112,6 +112,17 @@ struct AppAutomationRun: Identifiable, Hashable {
     /// hours, each recorded once. Labelling it "retried 22x" claimed it was an
     /// attempt counter for a single occurrence, which it never was.
     var repeatCount: Int = 1
+
+    /// Preserve arbitrary triage explanations. Only the scheduler's exact
+    /// legacy catch-up message is translated; newly recorded reasons already
+    /// carry readable durations. This also fixes persisted run history.
+    var displayDetail: String? {
+        guard let detail else { return nil }
+        let pattern = /^stale catch-up: occurrence was ([0-9]+)s late \(> catch-up window ([0-9]+)s\); advanced to next$/
+        guard let match = detail.wholeMatch(of: pattern),
+              let lateness = Int(match.1), let window = Int(match.2) else { return detail }
+        return "\(WorkerStaleness.format(seconds: lateness)) late (catch-up window \(WorkerStaleness.format(seconds: window))); skipped to the next run"
+    }
 
     var outcomeLabel: String {
         let base: String
