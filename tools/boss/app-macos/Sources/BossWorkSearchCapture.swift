@@ -112,7 +112,20 @@ enum BossWorkSearchCapture {
         }
     }
 
+    static func verifyToolbar(_ window: NSWindow, mode: NavigationMode) {
+        let identifiers = window.toolbar?.items.map(\.itemIdentifier.rawValue) ?? []
+        let toggles = identifiers.filter { $0 == "com.apple.SwiftUI.navigationSplitView.toggleSidebar" }
+        precondition(toggles.count == (mode == .agents ? 0 : 1),
+                     "Unexpected sidebar toggle count on \(mode): \(identifiers)")
+        precondition(identifiers.contains("com.apple.SwiftUI.search") == (mode == .work),
+                     "Work search must appear only on Work")
+        fputs("Verified \(mode) toolbar: \(toggles.count) sidebar toggles; search \(mode == .work)\n", stderr)
+    }
+
     private static func finishCapture(_ captureWindow: NSWindow, path: String, state: String) {
+        let mode: NavigationMode = state == "work-search-agents" ? .agents
+            : state == "work-search-designs" ? .designs : state == "work-search-ideas" ? .ideas : .work
+        verifyToolbar(captureWindow, mode: mode)
         if state == "work-search-find" {
             guard let editor = captureWindow.firstResponder as? NSTextView,
                   let field = editor.delegate as? NSSearchField,

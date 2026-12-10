@@ -72,6 +72,7 @@ enum BossAutomationsCapture {
                     precondition(model.isAutomationsSidebarHidden == hidden)
                     precondition(splitColumnFrames(captureWindow.contentView!) == workFrames)
                     fputs("Automations binding toggled twice; mounted Work column frames stayed \(workFrames)\n", stderr)
+                    BossWorkSearchCapture.verifyToolbar(captureWindow, mode: .automations)
                     do {
                         try BossWindowCapture.captureWindow(captureWindow, to: path)
                         NSApp.terminate(nil)

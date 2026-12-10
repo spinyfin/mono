@@ -74,19 +74,23 @@ private struct WindowContentView: View, @MainActor Equatable {
         // (`windowTitlebarAccessory` below), never in a wrapping VStack.
         ZStack {
             NavigationSplitView(columnVisibility: model.workColumnVisibility) {
-                if model.navigationMode == .work {
-                    sidebar
-                        .searchable(text: workSearchBinding, placement: .toolbar, prompt: "Search tasks…")
-                        .searchFocused($workSearchFocused)
-                } else {
-                    sidebar
+                Group {
+                    if model.navigationMode == .work {
+                        sidebar
+                            .searchable(text: workSearchBinding, placement: .toolbar, prompt: "Search tasks…")
+                            .searchFocused($workSearchFocused)
+                    } else {
+                        sidebar
+                    }
                 }
+                // Agents has no sidebar in any mounted column.
+                .toolbar(removing: model.navigationMode == .agents ? .sidebarToggle : nil)
             } detail: {
                 detail
             }
             // Work and Automations share this system toggle. Designs and Ideas
-            // own nested splits; Agents has no sidebar. Keep this split enabled
-            // on Automations so AppKit keeps the shared toggle enabled.
+            // own nested splits. Keep this split enabled on Automations so
+            // AppKit keeps the shared toggle enabled.
             .toolbar(
                 removing: WindowSidebarChrome.keepsWorkSplitSidebarToggle(model.navigationMode)
                     ? nil : .sidebarToggle
