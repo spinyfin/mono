@@ -778,12 +778,13 @@ fn summarize_open_revisions(
             return StatusReasonSummary::builder()
                 .tone(tone)
                 .summary(label)
-                .next_actor(boss_engine_storage_values::dispatch_wait::actor_for_wait_reason(reason))
+                .next_actor(rt.next_actor.clone().unwrap_or_else(|| {
+                    boss_engine_storage_values::dispatch_wait::actor_for_wait_reason(reason).to_owned()
+                }))
                 .dispatch_wait_reason(reason)
                 .maybe_detail(detail)
                 .blockers(blockers)
                 .wait_chain(rt.wait_chain.clone())
-                .maybe_next_actor(rt.next_actor.clone())
                 .build();
         }
     }

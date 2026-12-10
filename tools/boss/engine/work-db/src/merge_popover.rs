@@ -417,7 +417,8 @@ const REPAIR_UNCONFIRMED: &str = "Boss could not confirm that the automatic fix 
 /// (restated by `sanitize_cause` when it is a failure string), and the
 /// recorded finding is carried whole for the compact review.
 fn repair_review_status(task: &Task, raw: &str) -> MergePopoverStatus {
-    let cause = sanitize_cause(raw);
+    let review = boss_protocol::MergeRepairReview::fallback(raw.trim());
+    let cause = sanitize_cause(&review.detail);
     let lead = if cause.is_empty() {
         UNREVIEWED.to_owned()
     } else {
@@ -425,7 +426,7 @@ fn repair_review_status(task: &Task, raw: &str) -> MergePopoverStatus {
     };
     let detail = format!("{lead}\nReview these changes, then request the merge again.");
     let mut status = build(task, "Merge: review needed", detail, "attention", ASK_AGAIN);
-    status.repair_review = Some(boss_protocol::MergeRepairReview::fallback(raw.trim()));
+    status.repair_review = Some(review);
     status
 }
 
@@ -982,13 +983,14 @@ fn ended_intent_with_in_flight_revision(task: &Task, intent: &MergeIntent) -> Me
     let work = task.merge_revision_work.as_deref().unwrap_or("A revision is running");
     // A queue rejection can be repaired by the running revision. Other recorded
     // reasons (for example parking) still require the person's next step.
-    let (action, next) = if matches!(
+    let (action, next, tone) = if matches!(
         intent.reason.as_deref(),
         Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION)
     ) {
         (
             "Wait for the updated pull request and its review, then request the merge again.",
             MergeStep::Boss,
+            "progress",
         )
     } else {
         let action = ended
@@ -996,13 +998,13 @@ fn ended_intent_with_in_flight_revision(task: &Task, intent: &MergeIntent) -> Me
             .split_once('\n')
             .map(|(_, action)| action)
             .unwrap_or("Check the pull request, then request the merge again.");
-        (action, ASK_AGAIN)
+        (action, ASK_AGAIN, "attention")
     };
     build(
         task,
         "Merge: request ended",
         format!("{cause}\n{work}. {action}"),
-        "progress",
+        tone,
         next,
     )
 }

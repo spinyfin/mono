@@ -993,6 +993,11 @@ fn current_findings_do_not_replace_the_recorded_end_reason_or_required_action() 
         ),
     ] {
         let mut task = card();
+        if reason == MERGE_INTENT_REASON_PARKED {
+            task.parked_at = Some("2026-01-01T00:00:00Z".into());
+        } else if reason == MERGE_INTENT_REASON_BLOCKED {
+            task.status = TaskStatus::Blocked;
+        }
         intent_with(&mut task, "invalidated", Some(reason), None, None);
         if reason == MERGE_INTENT_REASON_BLOCKED {
             task.blocked_reason = Some("owner_question".into());
@@ -1000,7 +1005,7 @@ fn current_findings_do_not_replace_the_recorded_end_reason_or_required_action() 
         task.ai_review_state = Some("reviewed_with_findings".into());
         task.merge_revision_work = Some("Fix CI is running".into());
         let result = resolve(&task, None);
-        assert_eq!(result.tone, "progress");
+        assert_eq!(result.tone, "attention");
         assert!(result.detail.contains(cause), "{}", result.detail);
         assert!(result.detail.contains(action), "{}", result.detail);
         assert!(!result.detail.contains("automatic review asked"));
@@ -1159,6 +1164,7 @@ fn conflict_and_blocked_states_identify_the_failure_and_where_to_look() {
     assert!(result.detail.contains("src/enrollment.rs"));
     assert!(result.detail.contains("conflict list"));
     task.pr_mergeable_state = Some("mergeable".into());
+    task.status = TaskStatus::Blocked;
     intent(&mut task, "invalidated", None);
     task.merge_intent.as_mut().unwrap().reason = Some(MERGE_INTENT_REASON_BLOCKED.into());
     task.blocked_detail = Some("The repair needs a decision about enrollment rules.".into());

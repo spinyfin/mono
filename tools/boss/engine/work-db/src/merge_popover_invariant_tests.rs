@@ -665,6 +665,7 @@ fn sampled_card(
             last_trunk_state: state.map(str::to_owned),
         });
     let active_revision = sampler.one_in(4).then(|| ActiveRevisionSummary {
+        id: "rev_1".to_owned(),
         title: "Fix the review findings".to_owned(),
         status: sampler.pick(&["queued", "running"]).to_owned(),
     });
@@ -676,7 +677,7 @@ fn sampled_card(
         .has_github_ci_eviction(sampler.one_in(8))
         .has_github_conflict_eviction(sampler.one_in(8))
         .maybe_pr_head_sha(sampler.text(&[None, Some(HEAD_A), Some(HEAD_B)]))
-        .maybe_active_revision(active_revision)
+        .active_revisions(active_revision.into_iter().collect())
         .build();
 
     let hold = sampler.one_in(3).then(|| {
@@ -831,7 +832,7 @@ fn a_change_beyond_the_automatic_fixes_waits_on_the_person_and_offers_the_merge_
     assert_eq!(popover.summary, "Merge: review needed");
     assert_eq!(
         popover.detail,
-        "The pull request changed beyond what automatic fixes account for.\nReview these changes, then request the merge again."
+        "The pull request changed beyond what automatic fixes account for.\nCompare commits added since your merge request with the approved changes, then request the merge again."
     );
     assert_eq!(popover.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
     assert_eq!(popover.action.as_deref(), Some(MERGE_POPOVER_ACTION_REQUEST_MERGE));

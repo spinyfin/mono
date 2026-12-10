@@ -1735,9 +1735,6 @@ pub struct AutoStopNotice {
 #[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct TaskRuntime {
-    /// Shared next actor for the current dispatch wait.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_actor: Option<String>,
     pub work_item_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_run_id: Option<String>,
@@ -1938,9 +1935,6 @@ pub struct StatusReasonSummary {
     #[serde(default, skip_serializing_if = "is_false")]
     #[builder(default)]
     pub reason_unknown: bool,
-    /// Shared next actor for this wait, projected by the engine.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_actor: Option<String>,
     /// Dispatch reason behind an open revision summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_wait_reason: Option<String>,

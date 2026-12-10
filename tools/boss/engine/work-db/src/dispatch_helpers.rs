@@ -736,19 +736,18 @@ pub(crate) fn compute_task_runtime_with_walk(
         .maybe_execution_id(execution_id)
         .maybe_current_run_id(current_run_id)
         .maybe_dispatch_retry_at(dispatch_retry_at)
-        .maybe_next_actor(
-            wait.reason
-                .as_deref()
-                .map(boss_engine_storage_values::dispatch_wait::actor_for_wait_reason),
-        )
-        .maybe_dispatch_wait_reason(wait.reason)
+        .maybe_dispatch_wait_reason(wait.reason.clone())
         .maybe_dispatch_wait_label(wait.label)
         .maybe_dispatch_wait_since(dispatch_wait_since)
         .maybe_dispatch_not_before(wait.not_before)
         .maybe_dispatch_wait_blocker(wait.blocker)
         .maybe_queued_display(queued_display)
         .dispatch_failures(wait.failures)
-        .maybe_next_actor(wait.next_actor)
+        .maybe_next_actor(wait.next_actor.or_else(|| {
+            wait.reason
+                .as_deref()
+                .map(|r| boss_engine_storage_values::dispatch_wait::actor_for_wait_reason(r).to_owned())
+        }))
         .wait_chain(wait.wait_chain)
         .build();
     Ok(ComputedRuntime {
