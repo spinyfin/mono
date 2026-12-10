@@ -865,6 +865,10 @@ impl WorkDb {
                 .collect::<rusqlite::Result<Vec<_>>>()?
             };
 
+            // A run's turns happened on the host that ran it. `work_runs.host_id`
+            // is preserved per run, while `work_executions.host_id` is
+            // overwritten on every run start, so the execution host is only a
+            // fallback for legacy rows whose run host is empty.
             let exec_host_by_id: HashMap<&str, &str> = duration_executions
                 .iter()
                 .map(|e| {
@@ -877,14 +881,38 @@ impl WorkDb {
                     )
                 })
                 .collect();
+            let run_host_by_id: HashMap<String, String> = if duration_ids.is_empty() {
+                HashMap::new()
+            } else {
+                tx.prepare(
+                    "SELECT wr.id, wr.host_id
+                     FROM work_runs wr
+                     WHERE wr.execution_id IN (SELECT value FROM json_each(?1))",
+                )?
+                .query_map([query_ensure::id_array(&duration_ids)], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .filter(|(_, host)| !host.is_empty())
+                .collect()
+            };
             let mut active_targets: Vec<crate::turn_timing::RunActiveTimingTarget<'_>> = Vec::new();
             let mut seen_active_runs: HashSet<&str> = HashSet::new();
             for run in &duration_runs {
                 if seen_active_runs.insert(run.run_id.as_str()) {
-                    let host_id = exec_host_by_id
-                        .get(run.execution_id.as_str())
-                        .copied()
-                        .unwrap_or(boss_protocol::LOCAL_HOST_ID);
+                    let host_id = run_host_by_id
+                        .get(run.run_id.as_str())
+                        .map(String::as_str)
+                        .unwrap_or_else(|| {
+                            exec_host_by_id
+                                .get(run.execution_id.as_str())
+                                .copied()
+                                .unwrap_or(boss_protocol::LOCAL_HOST_ID)
+                        });
                     active_targets.push(crate::turn_timing::RunActiveTimingTarget {
                         run_id: run.run_id.as_str(),
                         host_id,
@@ -896,16 +924,14 @@ impl WorkDb {
                 if !boss_protocol::is_coordinator_usage_kind(&run.execution_kind)
                     && seen_active_runs.insert(run.run_id.as_str())
                 {
-                    let fallback_host = if run.run_host_id.is_empty() {
-                        boss_protocol::LOCAL_HOST_ID
-                    } else {
+                    let host_id = if !run.run_host_id.is_empty() {
                         run.run_host_id.as_str()
+                    } else {
+                        run.execution_host_id
+                            .as_deref()
+                            .filter(|h| !h.is_empty())
+                            .unwrap_or(boss_protocol::LOCAL_HOST_ID)
                     };
-                    let host_id = run
-                        .execution_host_id
-                        .as_deref()
-                        .filter(|h| !h.is_empty())
-                        .unwrap_or(fallback_host);
                     active_targets.push(crate::turn_timing::RunActiveTimingTarget {
                         run_id: run.run_id.as_str(),
                         host_id,

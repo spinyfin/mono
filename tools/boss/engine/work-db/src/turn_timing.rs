@@ -10,13 +10,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use boss_host_suspension::{OverlapCoverage, SleepOverlapTruth, bounded_suspension_overlap};
+use boss_host_suspension::{OverlapCoverage, SleepOverlapTruth};
 use boss_protocol::{ActiveSleepOverlap, ActiveTimingUnknownReason, RunActiveTiming};
 
 use super::*;
-use crate::host_timing::{
-    HOST_TIMING_WINDOW_QUERY_MAX, IndexedWindows, StoredHostTimingBracket, query_host_suspension_brackets, touches,
-};
+use crate::host_timing::{HostBracketWindows, StoredHostTimingBracket, WindowOverlap, classify_window_overlap};
 use crate::run_rows::resolve_run_id_for_execution_hooks;
 
 pub(crate) const MIGRATION_ID: &str = "20261210_0025_run_turn_timing";
@@ -492,17 +490,11 @@ pub(crate) fn project_run_active_timings(
         }
     }
 
-    let mut brackets_by_host: HashMap<&str, IndexedWindows<StoredHostTimingBracket>> = HashMap::new();
+    let mut brackets_by_host: HashMap<&str, HostBracketWindows> = HashMap::new();
     for (host, (min_start, max_end, count)) in host_spans {
-        let limit = (count == 1).then_some(HOST_TIMING_WINDOW_QUERY_MAX);
-        let brackets = query_host_suspension_brackets(conn, host, min_start, max_end, limit)?;
-        brackets_by_host.insert(
-            host,
-            IndexedWindows::new(brackets, |b| (b.start_wall_unix_ms, b.end_wall_unix_ms)),
-        );
+        brackets_by_host.insert(host, HostBracketWindows::load(conn, host, min_start, max_end, count)?);
     }
 
-    let cap = HOST_TIMING_WINDOW_QUERY_MAX as usize;
     let mut out = HashMap::with_capacity(captures.len());
     for (run_id, subagents_incomplete) in captures {
         let Some(target) = target_by_run.get(run_id.as_str()) else {
@@ -519,7 +511,6 @@ pub(crate) fn project_run_active_timings(
                 turns,
                 host_brackets,
                 host_timing_since,
-                cap,
             ),
         );
     }
@@ -543,9 +534,8 @@ fn project_one_run(
     recorded_agent_active_ms: Option<i64>,
     subagents_incomplete: bool,
     turns: &[StoredRunTurnTiming],
-    host_brackets: Option<&IndexedWindows<StoredHostTimingBracket>>,
+    host_brackets: Option<&HostBracketWindows>,
     host_timing_since: Option<i64>,
-    cap: usize,
 ) -> RunActiveTiming {
     let mut turns_measured = 0_u32;
     let mut turns_sleep_clean = 0_u32;
@@ -591,7 +581,7 @@ fn project_one_run(
             continue;
         }
         let overlapping = host_brackets
-            .map(|indexed| indexed.overlapping(start, end, cap))
+            .map(|indexed| indexed.overlapping(start, end))
             .unwrap_or_default();
         match evaluate_turn_sleep_overlap(host_id, start, end, dur, host_timing_since, &overlapping) {
             TurnOverlapOutcome::Clean => {
@@ -671,25 +661,27 @@ fn evaluate_turn_sleep_overlap(
     host_timing_since: Option<i64>,
     stored: &[&StoredHostTimingBracket],
 ) -> TurnOverlapOutcome {
-    if stored.len() >= HOST_TIMING_WINDOW_QUERY_MAX as usize {
+    let WindowOverlap {
+        sleep,
+        measured,
+        discontinuity,
+        capped,
+        before_coverage,
+    } = classify_window_overlap(
+        host_id,
+        start,
+        end,
+        host_timing_since,
+        stored,
+        TURN_OVERLAP_RESOLUTION_MS,
+    );
+    if capped {
         return TurnOverlapOutcome::Unknown {
             reason: ActiveTimingUnknownReason::QueryLimit,
             max_ms: None,
         };
     }
     let span = end.saturating_sub(start) as u64;
-    let measured: Vec<_> = stored.iter().filter_map(|b| b.measured.clone()).collect();
-    let sleep = bounded_suspension_overlap(host_id, start, end, &measured, TURN_OVERLAP_RESOLUTION_MS);
-    let discontinuity = sleep.coverage == OverlapCoverage::Discontinuity
-        || stored.iter().any(|b| {
-            b.discontinuity.is_some()
-                && touches(
-                    start,
-                    end,
-                    b.start_wall_unix_ms.min(b.end_wall_unix_ms),
-                    b.start_wall_unix_ms.max(b.end_wall_unix_ms),
-                )
-        });
     if discontinuity {
         return TurnOverlapOutcome::Unknown {
             reason: ActiveTimingUnknownReason::Discontinuity,
@@ -701,7 +693,7 @@ fn evaluate_turn_sleep_overlap(
         let max_ms = sleep.suspended_max_ms.saturating_add(sleep.uncovered_ms).min(span);
         return TurnOverlapOutcome::Confirmed { min_ms, max_ms };
     }
-    if host_timing_since.is_none_or(|since| start < since.saturating_mul(1000)) {
+    if before_coverage {
         return TurnOverlapOutcome::Unknown {
             reason: ActiveTimingUnknownReason::BeforeCoverage,
             max_ms: Some(sleep.suspended_max_ms.saturating_add(sleep.uncovered_ms).min(span)),

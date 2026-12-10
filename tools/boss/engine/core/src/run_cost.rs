@@ -847,6 +847,15 @@ impl RunCostTail {
                     }
                 }
                 SubagentSource::Local => match enumerate_subagent_transcripts(transcript_path).await {
+                    // A parent that delegated but has no child transcripts on
+                    // disk lost (or has not yet flushed) child work: its totals
+                    // are parent-only lower bounds, never complete.
+                    Ok(paths) if paths.is_empty() && saw_subagent_delegation => {
+                        unreadable_reason = Some(
+                            "Parent transcript delegated to subagents but no subagent transcripts are available; usage excludes delegated subagent work"
+                                .to_owned(),
+                        );
+                    }
                     Ok(paths) => subagent_paths = paths,
                     Err(reason) => unreadable_reason = Some(reason),
                 },

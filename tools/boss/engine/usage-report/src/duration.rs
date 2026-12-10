@@ -255,7 +255,7 @@ pub fn build_execution_duration_report(
         notes.push(UsageNote {
             code: note::ACTIVE_TURNS_INCOMPLETE.to_owned(),
             detail: format!(
-                "{} execution(s) ({} open/untimed turn(s)) have incomplete turn timing or unreadable subagents; recorded active totals are classified as partial lower bounds rather than complete-active.",
+                "{} execution(s) ({} open/untimed turn(s)) have incomplete turn timing, unreadable or missing subagent transcripts, or turn rows that do not reconcile with the recorded active total; recorded active totals are classified as partial lower bounds rather than complete-active.",
                 summary.executions_incomplete_turns, summary.turns_incomplete,
             ),
         });

@@ -22,7 +22,9 @@ use super::*;
 
 #[path = "host_timing_projection.rs"]
 mod projection;
-pub(crate) use projection::{ExecutionTimingWindow, IndexedWindows, project_execution_timings, touches};
+pub(crate) use projection::{
+    ExecutionTimingWindow, HostBracketWindows, WindowOverlap, classify_window_overlap, project_execution_timings,
+};
 
 pub(crate) const MIGRATION_ID: &str = "20261206_0408_host_timing";
 
@@ -1034,7 +1036,7 @@ fn insert_bracket_for_step_in_tx(
     )
 }
 
-pub(crate) fn query_host_suspension_brackets(
+pub(super) fn query_host_suspension_brackets(
     conn: &Connection,
     host_id: &str,
     start_wall_unix_ms: i64,

@@ -788,6 +788,177 @@ async fn hub_copy_delegation_marks_subagents_incomplete_and_truncation_replaces_
 }
 
 #[tokio::test]
+async fn sleep_overlap_uses_each_runs_own_host_not_the_executions_latest_host() {
+    let (_dir, db) = open_db();
+    let base_s = parse_rfc3339_ms("2026-12-04T20:00:00.000Z") / 1000;
+    let base_ms = base_s * 1000;
+    set_host_timing_since(&db, base_s - 60);
+    // Only the local host has a ledger: 10..20s is an 8s sleep.
+    let mut tape = HostTimingTape::start(&db, base_ms, 2_000);
+    tape.advance(base_ms + 10_000, 0, 2_000);
+    tape.advance(base_ms + 20_000, 8_000, 2_000);
+    tape.advance(base_ms + 40_000, 0, 2_000);
+
+    // The execution's host is the local one (its latest run), but its earlier
+    // run ran on a remote host with no ledger coverage at all.
+    let (exec_id, early_run) = setup_completed_run(&db, "claude", "claude-sonnet-4-5", base_s, base_s + 30);
+    let late_run = db
+        .create_run(
+            boss_protocol::CreateRunInput::builder()
+                .execution_id(&exec_id)
+                .agent_id("worker")
+                .status("completed")
+                .build(),
+        )
+        .unwrap()
+        .id;
+    let conn = rusqlite::Connection::open(db.path()).unwrap();
+    conn.execute(
+        "UPDATE work_runs SET host_id = 'spoke-1' WHERE id = ?1",
+        params![early_run],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_runs SET host_id = ?2 WHERE id = ?1",
+        params![late_run, LOCAL_HOST_ID],
+    )
+    .unwrap();
+    for run_id in [&early_run, &late_run] {
+        conn.execute(
+            "UPDATE work_runs SET agent_active_ms = 9000, created_at = ?2 WHERE id = ?1",
+            params![run_id, base_s.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO run_turn_timing_captures (run_id, subagents_incomplete, recorded_at) VALUES (?1, 0, '0')",
+            params![run_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO run_turn_timings (run_id, transcript_scope, turn_id, provider, is_nested, status,
+                 duration_ms, duration_source, start_wall_unix_ms, end_wall_unix_ms, recorded_at)
+             VALUES (?1, '', 'claude:t1', 'claude', 0, 'closed_measured', 9000, 'native', ?2, ?3, '0')",
+            params![run_id, base_ms + 10_500, base_ms + 19_500],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let records = db.usage_records_for_window(base_s - 5, base_s + 60).unwrap();
+    let overlap_of = |run_id: &str| {
+        records
+            .duration_runs
+            .iter()
+            .find(|run| run.run_id == run_id)
+            .and_then(|run| run.active_timing.as_ref())
+            .map(|timing| timing.sleep_overlap)
+            .expect("captured run has active timing")
+    };
+    assert_eq!(overlap_of(&late_run), ActiveSleepOverlap::Confirmed);
+    assert_ne!(
+        overlap_of(&early_run),
+        ActiveSleepOverlap::Confirmed,
+        "the earlier remote run must not borrow the later local host's sleep ledger"
+    );
+    assert_ne!(overlap_of(&early_run), ActiveSleepOverlap::Clean);
+}
+
+#[tokio::test]
+async fn local_delegation_with_missing_child_transcripts_is_incomplete_until_children_appear() {
+    let (dir, db) = open_db();
+    let base_s = parse_rfc3339_ms("2026-12-04T18:30:00.000Z") / 1000;
+    let base_ms = base_s * 1000;
+    set_host_timing_since(&db, base_s - 60);
+    let mut tape = HostTimingTape::start(&db, base_ms, 2_000);
+    tape.advance(base_ms + 30_000, 0, 2_000);
+
+    let (exec_id, run_id) = setup_completed_run(&db, "claude", "claude-sonnet-4-5", base_s, base_s + 20);
+    let path = dir.path().join("local-delegation.jsonl");
+    let lines = [
+        json!({
+            "type": "user",
+            "uuid": "u1",
+            "timestamp": "2026-12-04T18:30:01.000Z",
+            "message": {"role": "user", "content": "delegate"}
+        }),
+        json!({
+            "type": "assistant",
+            "uuid": "a1",
+            "timestamp": "2026-12-04T18:30:03.000Z",
+            "message": {
+                "id": "m1",
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "content": [{"type": "tool_use", "id": "t1", "name": "Agent", "input": {}}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 5, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+            }
+        }),
+        json!({
+            "type": "system",
+            "subtype": "turn_duration",
+            "uuid": "td1",
+            "durationMs": 2000,
+            "timestamp": "2026-12-04T18:30:03.000Z"
+        }),
+    ];
+    std::fs::write(
+        &path,
+        lines.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n") + "\n",
+    )
+    .unwrap();
+
+    // The subagents directory exists but is empty: child work was lost.
+    let subagents_dir = dir.path().join("local-delegation").join("subagents");
+    std::fs::create_dir_all(&subagents_dir).unwrap();
+
+    let capture = RunCostCapture::new();
+    capture
+        .capture_and_persist_from(&db, &exec_id, &path, Some(dir.path()), SubagentSource::Local)
+        .await
+        .unwrap();
+
+    assert!(
+        db.run_turn_timing_capture(&run_id)
+            .unwrap()
+            .unwrap()
+            .subagents_incomplete
+    );
+    let records = db.cost_records_for_window(0, i64::MAX).unwrap();
+    assert_eq!(records[0].input_tokens, Some(10), "raw provider totals are preserved");
+
+    let report = build_report(&db, base_s - 5, base_s + 30);
+    let dur = report.duration.expect("duration section");
+    assert_eq!(dur.complete_active.coverage.measured, 0);
+    assert_eq!(dur.complete_active.coverage.partial, 1);
+    assert_eq!(dur.sleep_clean_active.as_ref().unwrap().coverage.measured, 0);
+    assert_eq!(dur.sleep_clean_active.as_ref().unwrap().coverage.partial, 1);
+
+    // Child evidence appearing on a later poll clears the marker.
+    std::fs::write(
+        subagents_dir.join("agent-1.jsonl"),
+        json!({
+            "type": "assistant",
+            "message": {"id": "msg-sub", "model": "claude-haiku-4-5", "usage": {"input_tokens": 7}}
+        })
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+    capture
+        .capture_and_persist_from(&db, &exec_id, &path, Some(dir.path()), SubagentSource::Local)
+        .await
+        .unwrap();
+    assert!(
+        !db.run_turn_timing_capture(&run_id)
+            .unwrap()
+            .unwrap()
+            .subagents_incomplete
+    );
+    capture.forget(&exec_id);
+}
+
+#[tokio::test]
 async fn native_agy_transcript_does_not_persist_turn_timing_rows() {
     let (dir, db) = open_db();
     let base_s = parse_rfc3339_ms("2026-12-04T19:00:00.000Z") / 1000;
