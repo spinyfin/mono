@@ -893,3 +893,229 @@ fn ci_remediation_brief_is_a_ci_remediation_execution_or_a_ci_fix_revision() {
     ));
     assert!(!runs_ci_remediation_brief(&ExecutionKind::ChoreImplementation, None));
 }
+
+/// Decode the exact payload carried on `command` for `channel`
+/// (`--append-system-prompt`, `--rules`, or Codex's `-c developer_instructions=...`),
+/// returning `None` when that channel does not appear in the launch args.
+fn extract_launch_channel_payload(command: &str, channel: &str) -> Option<String> {
+    let args = shlex::split(command).expect("launch command must be POSIX-quotable");
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if channel.starts_with("--") {
+            if arg == channel {
+                return iter.next().cloned();
+            }
+        } else if arg == "-c"
+            && let Some(val) = iter.next()
+            && let Some(raw_toml) = val.strip_prefix(&format!("{channel}="))
+        {
+            let decoded: String = serde_json::from_str(raw_toml)
+                .unwrap_or_else(|err| panic!("failed to decode TOML basic string {raw_toml:?}: {err}"));
+            return Some(decoded);
+        }
+    }
+    None
+}
+
+#[test]
+fn instruction_channel_payloads_match_driver_launch_line_for_every_driver() {
+    use crate::driver::{AgyDriver, DriverRegistry, KiroDriver, SpawnRequest, agy::AgyQuotaGroup};
+    use crate::runner::prompt::{
+        ExecutionPromptParams, compose_execution_prompt, with_terse_worker_output_rule_in, worker_output_channel_in,
+    };
+    use crate::work::{
+        CreateChoreInput, CreateExecutionInput, LaunchEvidenceInput, LaunchPrompt, StoredLaunchEvidence,
+        TreatmentApplication, TreatmentApplications, WorkDb, WorkItem, test_support::create_product,
+    };
+    use boss_protocol::{ExecutionKind, LaunchExperimentDirective, LaunchInstructionPayload};
+    use std::sync::Arc;
+
+    const ALL_CHANNELS: [&str; 3] = ["--append-system-prompt", "developer_instructions", "--rules"];
+
+    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let product_id = create_product(&db);
+    let registry = DriverRegistry::default()
+        .with_driver("agy-3p", Arc::new(AgyDriver::new(AgyQuotaGroup::ThirdParty)))
+        .with_driver("kiro", Arc::new(KiroDriver::default()));
+    let treated_arms = arms_for(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, ExperimentArm::Treatment);
+    let control_arms = ExperimentArmSet::new();
+    let directive = crate::runner::prompt::TERSE_WORKER_OUTPUT_DIRECTIVE;
+    let expected_version = format!(
+        "v{}",
+        crate::feature_flags::experiment_version(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT)
+    );
+
+    for (slug, model, expected_channel) in [
+        ("claude", "sonnet", Some("--append-system-prompt")),
+        ("codex", "gpt-5.6-terra", Some("developer_instructions")),
+        ("grok", "grok-4", Some("--rules")),
+        ("agy", "gemini-4-neon", None),
+        ("agy-3p", "sonnet", None),
+        ("kiro", "claude-sonnet-4-5", None),
+    ] {
+        let driver = registry.require(slug).unwrap();
+        assert_eq!(driver.instruction_channel(), expected_channel, "{slug}");
+
+        for (treated, arms) in [(true, &treated_arms), (false, &control_arms)] {
+            let chore = db
+                .create_chore(
+                    CreateChoreInput::builder()
+                        .product_id(&product_id)
+                        .name(format!("{slug} treated={treated}"))
+                        .driver(slug)
+                        .build(),
+                )
+                .unwrap();
+            let execution = db
+                .create_execution(
+                    CreateExecutionInput::builder()
+                        .work_item_id(&chore.id)
+                        .kind(ExecutionKind::ChoreImplementation)
+                        .repo_remote_url("git@github.com:org/repo.git")
+                        .cube_lease_id("lease-1")
+                        .workspace_path("/tmp/ws")
+                        .build(),
+                )
+                .unwrap();
+
+            let options = worker_launch_options_in(&registry, slug, true, arms);
+            let payloads = driver.launch_instruction_payloads(&options);
+            let cmd = driver
+                .spawn_invocation_with_options(
+                    SpawnRequest {
+                        model,
+                        effort: Some("high"),
+                        settings_path: None,
+                        non_opus_auto_mode: false,
+                        permission_mode_override: None,
+                        run_id: Some("run-channel-test"),
+                    },
+                    &options,
+                )
+                .command;
+
+            let work_item = WorkItem::Chore(chore);
+            let base_prompt = compose_execution_prompt(
+                ExecutionPromptParams::builder()
+                    .review_signal_checks(|_| &[])
+                    .execution(&execution)
+                    .work_item(&work_item)
+                    .workspace_path(std::path::Path::new("/tmp/ws"))
+                    .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+                    .build(),
+            );
+            let prompt = with_terse_worker_output_rule_in(&registry, base_prompt, treated, slug, &execution.kind);
+
+            let mut applications = TreatmentApplications::new();
+            if treated {
+                let channel = worker_output_channel_in(&registry, true, slug, &execution.kind);
+                applications.insert(
+                    TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT.to_owned(),
+                    TreatmentApplication::applied(channel),
+                );
+            }
+            let directives = super::launch_experiment_directives(driver.as_ref(), &applications);
+
+            let encoded_arms = (!arms.is_empty()).then(|| arms.encode());
+            db.record_launch_evidence(
+                &LaunchEvidenceInput::builder()
+                    .execution_id(&execution.id)
+                    .driver(slug)
+                    .model(model)
+                    .prompt(&prompt)
+                    .maybe_arms(encoded_arms.as_deref())
+                    .applications(&applications)
+                    .transport("local")
+                    .maybe_instruction_payload(payloads.first().map(|p| p.payload.as_str()))
+                    .instruction_payloads(&payloads)
+                    .experiment_directives(&directives)
+                    .build(),
+            )
+            .unwrap();
+
+            let StoredLaunchEvidence::Recorded(records) = db.launch_evidence(&execution.id, None, 1).unwrap() else {
+                panic!("{slug}: missing launch evidence");
+            };
+            let LaunchPrompt::Text(persisted_prompt) = db
+                .launch_prompt(&execution.id, records[0].launch_id, 1024 * 1024)
+                .unwrap()
+            else {
+                panic!("{slug}: missing launch prompt");
+            };
+            let persisted_payloads = records[0]
+                .instruction_payloads
+                .as_deref()
+                .expect("recorded instruction_payloads");
+            let persisted_directives = records[0]
+                .experiment_directives
+                .as_deref()
+                .expect("recorded experiment_directives");
+
+            match (treated, expected_channel) {
+                (true, Some(channel)) => {
+                    assert_eq!(
+                        persisted_payloads,
+                        &[LaunchInstructionPayload {
+                            channel: channel.to_owned(),
+                            payload: directive.to_owned(),
+                        }],
+                        "{slug}"
+                    );
+                    let extracted = extract_launch_channel_payload(&cmd, &persisted_payloads[0].channel);
+                    assert_eq!(
+                        extracted.as_deref(),
+                        Some(persisted_payloads[0].payload.as_str()),
+                        "{slug}: decoded launch-line payload must equal persisted payload verbatim; cmd={cmd}"
+                    );
+                    assert_eq!(
+                        persisted_directives,
+                        &[LaunchExperimentDirective {
+                            experiment: TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT.to_owned(),
+                            version: Some(expected_version.clone()),
+                            directive: directive.to_owned(),
+                            channel: channel.to_owned(),
+                        }],
+                        "{slug}"
+                    );
+                    assert_eq!(persisted_prompt, prompt, "{slug}");
+                    assert!(!persisted_prompt.contains(directive), "{slug}");
+                }
+                (true, None) => {
+                    assert!(persisted_payloads.is_empty(), "{slug}");
+                    for ch in ALL_CHANNELS {
+                        assert_eq!(
+                            extract_launch_channel_payload(&cmd, ch),
+                            None,
+                            "{slug}: unexpected launch channel {ch} in {cmd}"
+                        );
+                    }
+                    assert_eq!(
+                        persisted_directives,
+                        &[LaunchExperimentDirective {
+                            experiment: TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT.to_owned(),
+                            version: Some(expected_version.clone()),
+                            directive: directive.to_owned(),
+                            channel: crate::effort::WORKER_OUTPUT_CHANNEL_PROMPT.to_owned(),
+                        }],
+                        "{slug}"
+                    );
+                    assert_eq!(persisted_prompt, prompt, "{slug}");
+                    assert!(persisted_prompt.contains(directive), "{slug}");
+                }
+                (false, _) => {
+                    assert!(persisted_payloads.is_empty(), "{slug}");
+                    assert!(persisted_directives.is_empty(), "{slug}");
+                    for ch in ALL_CHANNELS {
+                        assert_eq!(
+                            extract_launch_channel_payload(&cmd, ch),
+                            None,
+                            "{slug} untreated: unexpected launch channel {ch} in {cmd}"
+                        );
+                    }
+                    assert_eq!(persisted_prompt, prompt, "{slug}");
+                    assert!(!persisted_prompt.contains(directive), "{slug}");
+                }
+            }
+        }
+    }
+}

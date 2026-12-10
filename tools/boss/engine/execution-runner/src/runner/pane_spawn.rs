@@ -506,7 +506,7 @@ fn worker_launch_options_in(
 
 /// Build the per-launch experiment directives recorded with launch evidence,
 /// owning the single `v{N}` version formatting and channel attribution.
-fn launch_experiment_directives(
+pub fn launch_experiment_directives(
     driver: &dyn crate::driver::AgentDriver,
     applications: &crate::work::TreatmentApplications,
 ) -> Vec<boss_protocol::LaunchExperimentDirective> {
@@ -641,10 +641,6 @@ fn record_tool_guard_application(
 #[path = "pane_spawn/launch_options_tests.rs"]
 mod launch_options_tests;
 
-#[cfg(test)]
-#[path = "pane_spawn_launch_options_tests.rs"]
-mod instruction_channel_tests;
-
 /// `ExecutionRunner` that writes per-lease configuration, starts a detached
 /// tmux worker, and registers its pid for hook-event correlation. The macOS
 /// app may attach a viewer after the worker starts.
@@ -677,6 +673,8 @@ pub struct PaneSpawnRunner {
 
 #[derive(Default)]
 struct PaneSpawnOverrides {
+    #[cfg(any(test, feature = "test-support"))]
+    driver: std::sync::OnceLock<Arc<dyn crate::driver::AgentDriver>>,
     boss_event_path: std::sync::OnceLock<PathBuf>,
     #[cfg(any(test, feature = "test-support"))]
     tmux_host: std::sync::OnceLock<TmuxWorkerHost>,
@@ -690,6 +688,12 @@ struct PaneSpawnOverrides {
 }
 
 impl PaneSpawnRunner {
+    /// Inject the real driver configured with hermetic test dependencies.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_driver(&self, driver: Arc<dyn crate::driver::AgentDriver>) {
+        assert!(self.overrides.driver.set(driver).is_ok());
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_tmux_host(&self, host: TmuxWorkerHost) {
         assert!(self.overrides.tmux_host.set(host).is_ok());
@@ -1262,6 +1266,13 @@ impl ExecutionRunner for PaneSpawnRunner {
                     execution.id,
                 )
             })?;
+
+        #[cfg(any(test, feature = "test-support"))]
+        let driver = {
+            let configured = self.overrides.driver.get().cloned().unwrap_or(driver);
+            assert_eq!(configured.descriptor().name, spawn_config.driver);
+            configured
+        };
 
         // Write the initial prompt (and gitignore + pre-trust) via the driver's
         // WorkspaceProvisioning capability. The driver's config_dir and

@@ -136,11 +136,37 @@ struct HomesPin {
 }
 
 impl HomesPin {
-    fn new(root: PathBuf) -> Self {
+    fn new(root: PathBuf, driver: &'static str) -> Self {
         let (release, released) = std::sync::mpsc::channel::<()>();
         let (ready_tx, ready) = std::sync::mpsc::channel::<()>();
         let thread = std::thread::spawn(move || {
-            let _guard = crate::driver::test_support::codex_homes_override(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let auth = root.join("source-auth.json");
+            std::fs::write(&auth, r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-not-a-real-key"}"#).unwrap();
+            let _guard = crate::driver::test_support::codex_auth_source_override(&root, &auth);
+            let _driver_env = match driver {
+                "agy" => Some(crate::driver::agy::test_environment::env_for_provision(
+                    &root.join("agy"),
+                )),
+                "grok" => {
+                    use crate::driver::grok;
+                    let grok_auth = root.join("grok-auth.json");
+                    std::fs::write(
+                        &grok_auth,
+                        r#"{"token":"test-only-not-a-real-credential","provider":"grok.com"}"#,
+                    )
+                    .unwrap();
+                    Some(
+                        crate::driver::agy::test_environment::EnvGuard::set(&[
+                            (grok::GROK_HOMES_ROOT_ENV, root.join("grok").to_str().unwrap()),
+                            (grok::GROK_AUTH_SOURCE_ENV, grok_auth.to_str().unwrap()),
+                            (grok::GROK_SKIP_POSTURE_ASSERT_ENV, "1"),
+                        ])
+                        .with_transcript_store(&root.join("transcripts")),
+                    )
+                }
+                _ => None,
+            };
             ready_tx.send(()).unwrap();
             let _ = released.recv();
         });
@@ -515,14 +541,27 @@ fn spawn_test_env(
     Arc<crate::config::RuntimeConfig>,
     Arc<WorkDb>,
 ) {
+    spawn_test_env_for_driver(workspace, "claude")
+}
+
+fn spawn_test_env_for_driver(
+    workspace: &TempDir,
+    driver: &'static str,
+) -> (
+    Arc<CapturingSpawner>,
+    Weak<dyn crate::spawn_flow::WorkerSpawner>,
+    Arc<crate::config::RuntimeConfig>,
+    Arc<WorkDb>,
+) {
     let spawner: Arc<CapturingSpawner> = Arc::new(CapturingSpawner::new());
-    *spawner.homes_pin.lock().unwrap() = Some(HomesPin::new(workspace.path().join("codex-homes")));
+    *spawner.homes_pin.lock().unwrap() = Some(HomesPin::new(workspace.path().join("codex-homes"), driver));
     let weak: Weak<dyn crate::spawn_flow::WorkerSpawner> =
         Arc::downgrade(&spawner) as Weak<dyn crate::spawn_flow::WorkerSpawner>;
     let cfg = test_runtime_config(
         crate::config::WorkConfig::builder()
             .cwd(workspace.path().to_path_buf())
             .db_path(workspace.path().join("state.db"))
+            .events_socket_path(workspace.path().join("engine-state/events.sock"))
             .frontend_socket_path(workspace.path().join("engine.sock"))
             .control_token_path(workspace.path().join("engine-control.token"))
             .build(),
@@ -707,18 +746,34 @@ async fn terse_worker_output_records_applied_and_persists_prompt_placement() {
     );
 }
 
-fn extract_launch_flag_value(script: &str, flag: &str) -> Option<String> {
-    let args = shlex::split(script).expect("launch script must be POSIX-quotable");
+/// Decode the exact payload carried on `command` for `channel`
+/// (`--append-system-prompt`, `--rules`, or Codex's `-c developer_instructions=...`),
+/// returning `None` when that channel does not appear in the launch args.
+fn extract_launch_flag_value(command: &str, channel: &str) -> Option<String> {
+    let args = shlex::split(command).expect("launch command must be POSIX-quotable");
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        if arg == flag {
-            return iter.next().cloned();
+        if channel.starts_with("--") {
+            if arg == channel {
+                return iter.next().cloned();
+            }
+        } else if arg == "-c"
+            && let Some(val) = iter.next()
+            && let Some(raw_toml) = val.strip_prefix(&format!("{channel}="))
+        {
+            let decoded: String = serde_json::from_str(raw_toml)
+                .unwrap_or_else(|err| panic!("failed to decode TOML basic string {raw_toml:?}: {err}"));
+            return Some(decoded);
         }
     }
     None
 }
 
-async fn assert_driver_instruction_channel_persistence(driver: &str, expected_channel: Option<&str>, treated: bool) {
+async fn assert_driver_instruction_channel_persistence(
+    driver: &'static str,
+    expected_channel: Option<&str>,
+    treated: bool,
+) {
     use crate::driver::TERSE_WORKER_OUTPUT_DIRECTIVE;
     use crate::feature_flags::{
         FeatureFlagsStore, TERSE_WORKER_OUTPUT_INSTRUCTIONS_AB_SPLIT_FLAG, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
@@ -729,7 +784,7 @@ async fn assert_driver_instruction_channel_persistence(driver: &str, expected_ch
     let env_dir = TempDir::new().unwrap();
     let workspace = env_dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
-    let (spawner, weak, cfg, work_db) = spawn_test_env(&env_dir);
+    let (spawner, weak, cfg, work_db) = spawn_test_env_for_driver(&env_dir, driver);
     let flags = Arc::new(FeatureFlagsStore::new(env_dir.path().join("feature-flags.toml")));
     flags.load().unwrap();
     flags.set(TOKEN_EXPERIMENTS_FLAG, treated).unwrap();
@@ -762,6 +817,18 @@ async fn assert_driver_instruction_channel_persistence(driver: &str, expected_ch
 
     let runner = PaneSpawnRunner::new(cfg, work_db.clone(), flags);
     bind_runner(&runner, weak, &spawner);
+    runner.set_boss_event_path(
+        PathBuf::from(std::env::var_os("BOSS_TEST_EVENT_SHIM").expect("Bazel provides boss-event"))
+            .canonicalize()
+            .unwrap(),
+    );
+    if driver == "codex" {
+        let binary = PathBuf::from(std::env::var_os("BOSS_TEST_CODEX").expect("Bazel provides pinned Codex"))
+            .canonicalize()
+            .unwrap();
+        runner.set_driver(Arc::new(crate::driver::CodexDriver::with_hook_trust_binary(binary)));
+    }
+
     runner
         .run_execution(
             "worker-1",
@@ -888,6 +955,24 @@ async fn assert_driver_instruction_channel_persistence(driver: &str, expected_ch
 async fn instruction_channel_persistence_claude() {
     assert_driver_instruction_channel_persistence("claude", Some("--append-system-prompt"), true).await;
     assert_driver_instruction_channel_persistence("claude", Some("--append-system-prompt"), false).await;
+}
+
+#[tokio::test]
+async fn instruction_channel_persistence_codex() {
+    assert_driver_instruction_channel_persistence("codex", Some("developer_instructions"), true).await;
+    assert_driver_instruction_channel_persistence("codex", Some("developer_instructions"), false).await;
+}
+
+#[tokio::test]
+async fn instruction_channel_persistence_grok() {
+    assert_driver_instruction_channel_persistence("grok", Some("--rules"), true).await;
+    assert_driver_instruction_channel_persistence("grok", Some("--rules"), false).await;
+}
+
+#[tokio::test]
+async fn instruction_channel_persistence_agy() {
+    assert_driver_instruction_channel_persistence("agy", None, true).await;
+    assert_driver_instruction_channel_persistence("agy", None, false).await;
 }
 
 /// A GitHub that serves one fixed `BOSS.md` at one fixed sha.
@@ -1969,7 +2054,7 @@ fn bound_events_socket_path_falls_back_when_nothing_was_bound() {
 async fn spawn_request_includes_engine_claimed_slot() {
     let workspace = TempDir::new().unwrap();
     let spawner: Arc<CapturingSpawner> = Arc::new(CapturingSpawner::new());
-    *spawner.homes_pin.lock().unwrap() = Some(HomesPin::new(workspace.path().join("codex-homes")));
+    *spawner.homes_pin.lock().unwrap() = Some(HomesPin::new(workspace.path().join("codex-homes"), "claude"));
     let weak: Weak<dyn crate::spawn_flow::WorkerSpawner> =
         Arc::downgrade(&spawner) as Weak<dyn crate::spawn_flow::WorkerSpawner>;
     let cfg = test_runtime_config(

@@ -6,7 +6,7 @@ use std::path::Path;
 /// Write the real permission-renderer output for `kind` into the run's
 /// control directory, exactly as `write_permission_config` does before the
 /// authorization adapter is installed.
-pub(crate) fn write_final_settings(run_id: &str, workspace: &Path, kind: crate::WorkerKind, events_socket: &Path) {
+pub fn write_final_settings(run_id: &str, workspace: &Path, kind: crate::WorkerKind, events_socket: &Path) {
     let input = crate::PermissionInput::builder()
         .worker_kind(kind)
         .workspace_path(workspace.to_path_buf())
@@ -20,7 +20,7 @@ pub(crate) fn write_final_settings(run_id: &str, workspace: &Path, kind: crate::
     super::permissions::write_session_settings(&input).unwrap();
 }
 
-pub(crate) struct EnvGuard {
+pub struct EnvGuard {
     // Declared first so it is released first: the transcript-store lock is the
     // innermost of the test environment locks (see `transcript_store_override`).
     _store: Option<crate::test_support::TranscriptStoreOverride>,
@@ -29,15 +29,12 @@ pub(crate) struct EnvGuard {
 }
 
 impl EnvGuard {
-    pub(crate) fn set(pairs: &[(&'static str, &str)]) -> Self {
+    pub fn set(pairs: &[(&'static str, &str)]) -> Self {
         let lock = SCOPED_HOME_ENV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         Self::set_with_lock(pairs, Some(lock))
     }
 
-    pub(crate) fn set_with_lock(
-        pairs: &[(&'static str, &str)],
-        lock: Option<std::sync::MutexGuard<'static, ()>>,
-    ) -> Self {
+    pub fn set_with_lock(pairs: &[(&'static str, &str)], lock: Option<std::sync::MutexGuard<'static, ()>>) -> Self {
         let mut prior = Vec::new();
         for (key, value) in pairs {
             prior.push((*key, std::env::var_os(key)));
@@ -54,7 +51,7 @@ impl EnvGuard {
     /// Also point the durable worker transcript store at `root`, for as long as
     /// this guard lives. Provisioning an `agy` home links its `brain/` into
     /// that store, so any test that provisions must not reach the real one.
-    pub(crate) fn with_transcript_store(mut self, root: &Path) -> Self {
+    pub fn with_transcript_store(mut self, root: &Path) -> Self {
         self._store = Some(crate::test_support::transcript_store_override(root));
         self
     }
@@ -71,12 +68,12 @@ impl Drop for EnvGuard {
     }
 }
 
-pub(crate) fn env_for_provision(homes: &Path) -> EnvGuard {
+pub fn env_for_provision(homes: &Path) -> EnvGuard {
     let lock = SCOPED_HOME_ENV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     env_for_provision_with_lock(homes, Some(lock))
 }
 
-pub(crate) fn env_for_provision_with_home_override(homes: &Path) -> EnvGuard {
+pub fn env_for_provision_with_home_override(homes: &Path) -> EnvGuard {
     env_for_provision_with_lock(homes, None)
 }
 
@@ -141,7 +138,7 @@ print("gemini-3.8-flash")
 /// vendor binary. The caller holds a `home_override`, whose lock serialises
 /// the environment and whose `HOME` decides whether a login keychain is
 /// bridged into the run's home.
-pub(crate) fn env_for_provision_with_live_probe(homes: &Path) -> EnvGuard {
+pub fn env_for_provision_with_live_probe(homes: &Path) -> EnvGuard {
     std::fs::create_dir_all(homes.join("bin")).unwrap();
     crate::hook_guards::write_executable(&homes.join("bin/agy"), FAKE_AGY).unwrap();
     EnvGuard::set_with_lock(
@@ -156,7 +153,7 @@ pub(crate) fn env_for_provision_with_live_probe(homes: &Path) -> EnvGuard {
 }
 
 /// One entry per start of the [`FAKE_AGY`] installed under `homes`, in order.
-pub(crate) fn fake_agy_starts(homes: &Path) -> Vec<serde_json::Value> {
+pub fn fake_agy_starts(homes: &Path) -> Vec<serde_json::Value> {
     std::fs::read_to_string(homes.join("bin/agy.starts"))
         .unwrap_or_default()
         .lines()
@@ -167,7 +164,7 @@ pub(crate) fn fake_agy_starts(homes: &Path) -> Vec<serde_json::Value> {
 /// Where [`env_for_provision`] puts the durable transcript store: inside the
 /// test's own homes directory, so it is cleaned up with it, but outside every
 /// per-run container.
-pub(crate) fn transcript_store_for(homes: &Path) -> std::path::PathBuf {
+pub fn transcript_store_for(homes: &Path) -> std::path::PathBuf {
     homes.join(".transcript-store")
 }
 

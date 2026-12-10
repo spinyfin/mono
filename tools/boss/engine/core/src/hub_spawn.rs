@@ -249,6 +249,9 @@ pub async fn compose_remote_spawn_with_config(
         .map_err(|err: ValidationError| anyhow::anyhow!("spoke spawn: {err}"))?;
     if record_launch_evidence {
         boss_execution_runner::remote_launch_options(&mut composed.applications);
+        let instruction_payloads = driver.launch_instruction_payloads(&crate::driver::LaunchOptions::default());
+        let experiment_directives =
+            boss_execution_runner::launch_experiment_directives(driver.as_ref(), &composed.applications);
         db.record_launch_evidence(
             &crate::work::LaunchEvidenceInput::builder()
                 .execution_id(&execution.id)
@@ -257,6 +260,8 @@ pub async fn compose_remote_spawn_with_config(
                 .prompt(std::str::from_utf8(&spawn.prompt_utf8)?)
                 .maybe_arms(composed.evidence_arms.as_deref())
                 .applications(&composed.applications)
+                .instruction_payloads(&instruction_payloads)
+                .experiment_directives(&experiment_directives)
                 .transport("spoke")
                 .build(),
         )?;
@@ -446,6 +451,71 @@ mod tests {
             .review_signal_checks(|_| &[])
             .maybe_bazel_workspace(bazel_workspace)
             .build()
+    }
+
+    #[tokio::test]
+    async fn treated_agy_spawn_records_prompt_directive() {
+        use crate::feature_flags::{ExperimentArm, ExperimentArmSet, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT};
+        let workspace = tempfile::tempdir().unwrap();
+        let (db, execution, mut item) = chore_fixture(workspace.path());
+        if let WorkItem::Chore(task) = &mut item {
+            task.driver = Some("agy".into());
+        }
+        // The real Agy plan is host-local. Reuse the remote-driver fixture
+        // to exercise composition and persistence for its channel-less slug.
+        let mut descriptor = crate::driver::test_support::stub_descriptor();
+        descriptor.name = "agy";
+        let stub = crate::driver::test_support::StubDriver::new(
+            descriptor,
+            crate::driver::CapabilitySet::new([crate::driver::Capability::Spawn]),
+        )
+        .with_remote_spawn_host_independent(true)
+        .with_hooks_in_worker_settings(true);
+        let registry = DriverRegistry::default().with_driver("agy", std::sync::Arc::new(stub));
+        let mut arms = ExperimentArmSet::new();
+        arms.insert(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, ExperimentArm::Treatment);
+        let spawn = compose_remote_spawn(
+            ComposeRemoteSpawn::builder()
+                .db(&db)
+                .driver_registry(&registry)
+                .worker_id("worker")
+                .host_id("spoke")
+                .execution(&execution)
+                .item(&item)
+                .workspace_path(workspace.path())
+                .events_socket_path(Path::new("/spoke/events.sock"))
+                .lease_id("lease")
+                .workspace_id("workspace")
+                .opts(
+                    WorkerSpawnOpts::builder()
+                        .review_signal_checks(|_| &[])
+                        .bazel_workspace(true)
+                        .experiment_arms(arms)
+                        .build(),
+                )
+                .build(),
+        )
+        .await
+        .unwrap();
+        let crate::work::StoredLaunchEvidence::Recorded(records) = db.launch_evidence(&execution.id, None, 1).unwrap()
+        else {
+            panic!("missing remote launch evidence");
+        };
+        let directive = crate::driver::TERSE_WORKER_OUTPUT_DIRECTIVE;
+        assert_eq!(records[0].transport, "spoke");
+        assert_eq!(records[0].instruction_payloads.as_deref(), Some(&[][..]));
+        assert_eq!(
+            records[0].experiment_directives.as_deref(),
+            Some(
+                &[boss_protocol::LaunchExperimentDirective {
+                    experiment: TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT.into(),
+                    version: Some("v2".into()),
+                    directive: directive.into(),
+                    channel: "prompt".into(),
+                }][..]
+            )
+        );
+        assert!(String::from_utf8(spawn.prompt_utf8).unwrap().contains(directive));
     }
 
     #[tokio::test]
