@@ -752,6 +752,17 @@ impl ExecutionCoordinator {
                     )
                     .await;
 
+                // Recheck after every pre-start refusal: the driver-owned check preserves
+                // admission diagnostics without classifying transport or pane errors as quota.
+                let admission_db = self.work_db.clone();
+                let admission_driver = streak_key.driver.clone();
+                match tokio::task::spawn_blocking(move || admission_db.refresh_driver_cli_admission(&admission_driver))
+                    .await
+                {
+                    Ok(Ok(())) => {}
+                    result => tracing::warn!(?result, "CLI admission recheck failed"),
+                }
+
                 // Count the failure towards its (driver, worker kind) streak.
                 // This is what turns "every spawn of this kind is failing"
                 // into one fleet-level alert instead of N unrelated

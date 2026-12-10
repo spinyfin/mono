@@ -9,7 +9,7 @@ use boss_tmux::{CommandOutput, CommandRunner};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::sync::{Arc, Mutex};
 
 type StoredExecutions = HashMap<(String, String), Vec<u8>>;
@@ -336,6 +336,11 @@ fn shared_homes() -> &'static Path {
     static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {
         let root = homes::process_root();
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
         tighten_owner_only(&root);
         homes::pin(&root).unwrap()
     })

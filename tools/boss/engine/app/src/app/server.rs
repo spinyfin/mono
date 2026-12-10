@@ -647,6 +647,14 @@ async fn serve_scoped(
             ..Default::default()
         },
     )?;
+    let admission_state = server_state.clone();
+    boss_task_scope::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            super::conditions::observe_cli_admission(&admission_state).await;
+        }
+    });
+
     pre_bind.mark("server_state");
     super::panic_hook::install(&server_state);
 
@@ -689,6 +697,7 @@ async fn serve_scoped(
             // a blocking discovery that outlives it is harmless because its
             // closure is pure.
             let _pending_guard = CapabilityDiscoveryPendingGuard::new(state.execution_coordinator.clone());
+            super::conditions::observe_cli_admission(&state).await;
             let started = std::time::Instant::now();
             // Discovery itself is pure. Keeping the database write outside
             // `spawn_blocking` means a timed-out JoinHandle cannot later

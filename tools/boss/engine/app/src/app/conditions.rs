@@ -9,6 +9,7 @@
 //! - `driver_credential_failure` — provider authentication / sign-in failures from
 //!   quota probes (`DriverQuotaFailureKind::NotAuthenticated`), hard driver auth
 //!   refusals, or auth-classified pre-start failure streaks.
+//! - `driver_cli_admission_refused` — definite CLI refusals for allocated or pinned drivers.
 //! - `driver_spawn_failure_streak` — non-auth consecutive pre-start spawn failure streaks
 //!   (`PreStartStreakTracker::active_alerts`).
 //! - `ci_infrastructure_failure` — infrastructure-classified CI failures (`verdict = 'infra'`)
@@ -63,7 +64,10 @@ impl ConditionSinceTracker {
     }
 }
 
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 pub(super) struct ConditionInputs<'a> {
+    pub cli_refusals: &'a BTreeMap<String, String>,
     pub availability: Option<&'a DriverAvailability>,
     pub exhaustion_entries: &'a BTreeMap<String, DriverExhaustion>,
     pub quota_snapshot: &'a DriverQuotaSnapshot,
@@ -101,14 +105,25 @@ pub(super) fn build_current_conditions(server_state: &ServerState) -> Vec<Engine
             Vec::new()
         }
     };
-    let inputs = ConditionInputs {
-        availability: availability.as_ref(),
-        exhaustion_entries: &exhaustion_entries,
-        quota_snapshot: &quota_snapshot,
-        spawn_streaks: &spawn_streaks,
-        active_ci_infra: &active_ci_infra,
+    let cli_refusals = match server_state.work_db.relevant_driver_cli_refusals() {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(?error, "conditions: could not load CLI admission refusals");
+            BTreeMap::new()
+        }
     };
-    aggregate_conditions(inputs, &server_state.condition_since_tracker, now_epoch_s)
+    aggregate_conditions(
+        ConditionInputs {
+            cli_refusals: &cli_refusals,
+            availability: availability.as_ref(),
+            exhaustion_entries: &exhaustion_entries,
+            quota_snapshot: &quota_snapshot,
+            spawn_streaks: &spawn_streaks,
+            active_ci_infra: &active_ci_infra,
+        },
+        &server_state.condition_since_tracker,
+        now_epoch_s,
+    )
 }
 
 pub(super) async fn handle_get_conditions(ctx: Dispatch, req: FrontendRequest) {
@@ -153,13 +168,28 @@ pub(super) fn aggregate_conditions(
     now_epoch_s: i64,
 ) -> Vec<EngineCondition> {
     let mut conditions = Vec::new();
+    for (driver, reason) in inputs.cli_refusals {
+        conditions.push(
+            EngineCondition::builder()
+                .kind(ConditionKind::DriverCliAdmissionRefused)
+                .scope(ConditionScope::Driver(driver.clone()))
+                .since_epoch_s(now_epoch_s)
+                .last_seen_epoch_s(now_epoch_s)
+                .evidence(reason.clone())
+                .recommended_handling(format!(
+                    "Repair the reported precondition: {reason}. Admission is rechecked automatically."
+                ))
+                .build(),
+        );
+    }
+
     let mut exhausted_drivers = BTreeSet::new();
     let mut credential_failures: BTreeMap<String, CredentialFailureAccumulator> = BTreeMap::new();
 
     // 1. Active driver quota exhaustion holds vs auth-refusal holds.
     if let Some(availability) = inputs.availability {
         let routing_note = if availability.all_unavailable {
-            "No allocated driver remains available; new work waits until a quota resets.".to_owned()
+            "No allocated driver remains available; new work waits for availability to recover.".to_owned()
         } else {
             format!(
                 "Allocated work routes to {}.",
@@ -199,7 +229,7 @@ pub(super) fn aggregate_conditions(
                 )
             };
             let handling = if availability.all_unavailable {
-                "All allocated drivers are quota-exhausted. Let queued work wait for the next reset or \
+                "No allocated driver is available. Let queued work wait for the next reset or \
                  re-probe; do not force-retry quota-failed runs, do not override driver pins to bypass \
                  holds, and do not escalate routine quota waits unless the human asked why work is waiting."
             } else {
@@ -468,7 +498,7 @@ pub(super) fn aggregate_conditions(
 fn condition_priority(kind: ConditionKind) -> u8 {
     match kind {
         ConditionKind::CiInfrastructureFailure => 0,
-        ConditionKind::DriverCredentialFailure => 1,
+        ConditionKind::DriverCredentialFailure | ConditionKind::DriverCliAdmissionRefused => 1,
         ConditionKind::DriverSpawnFailureStreak => 2,
         ConditionKind::HostDiskHeadroom => 3,
         ConditionKind::DriverQuotaExhausted => 4,
@@ -590,3 +620,36 @@ fn format_effective_split(split: Option<&DriverTrafficSplit>) -> String {
 #[cfg(test)]
 #[path = "conditions_tests.rs"]
 mod tests;
+
+/// Observe drivers concurrently, without letting a late blocking probe mutate state.
+/// The caller owns the startup dispatch hold; the frontend never awaits this work.
+pub(super) async fn observe_cli_admission(state: &super::ServerState) {
+    let flag = boss_feature_flags::DRIVER_CLI_ADMISSION_FLAG;
+    if !state.feature_flags.is_enabled(flag) {
+        return;
+    }
+    let registry = boss_engine_driver::DriverRegistry::shared();
+    let probes: Vec<_> = registry
+        .slugs()
+        .map(|driver| {
+            let probe = tokio::task::spawn_blocking(move || registry.require(driver)?.check_cli_admission());
+            (driver, probe)
+        })
+        .collect();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    for (driver, probe) in probes {
+        match tokio::time::timeout_at(deadline, probe).await {
+            Ok(Ok(observation)) => {
+                if let Err(error) = state.work_db.record_cli_admission_observation(driver, observation) {
+                    tracing::warn!(driver, ?error, "CLI admission observation could not be stored");
+                }
+            }
+            Ok(Err(error)) => tracing::warn!(driver, ?error, "CLI admission probe task failed"),
+            Err(error) => tracing::warn!(
+                driver,
+                ?error,
+                "CLI admission probe timed out; retaining previous state"
+            ),
+        }
+    }
+}

@@ -1583,12 +1583,9 @@ impl ServerState {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| cfg.work.cwd.clone());
 
-        // Load the feature-flags store from the on-disk file. A
-        // missing or unreadable file is logged but does not block
-        // startup: the in-memory store falls back to registry defaults
-        // for every flag, which is the same behaviour as a fresh
-        // install. Persisting failures inside `set` are caught by
-        // the RPC handler.
+        // Load the feature-flags store from disk. A missing or unreadable file is
+        // logged but does not block startup: flags fall back to registry defaults,
+        // as on a fresh install. Persist failures in `set` are caught by the RPC handler.
         let feature_flags = Arc::new(boss_feature_flags::FeatureFlagsStore::new(
             boss_feature_flags::FeatureFlagsStore::default_path(&state_root),
         ));
@@ -1599,6 +1596,9 @@ impl ServerState {
                 "feature-flags: load failed; falling back to registry defaults",
             );
         }
+        work_db.set_driver_cli_admission_enabled(
+            feature_flags.is_enabled(boss_feature_flags::DRIVER_CLI_ADMISSION_FLAG),
+        )?;
         work_db.set_review_quota_hold(feature_flags.is_enabled(boss_feature_flags::REVIEW_QUOTA_HOLD_FLAG))?;
         work_db.set_driver_credential_availability(
             feature_flags.is_enabled(boss_work_db::DRIVER_CREDENTIAL_AVAILABILITY_FLAG),

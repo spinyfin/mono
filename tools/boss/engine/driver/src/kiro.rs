@@ -404,6 +404,22 @@ impl KiroDriver {
 
 #[async_trait]
 impl AgentDriver for KiroDriver {
+    fn check_cli_admission(&self) -> anyhow::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let root = scratch.path();
+        home::prepare_cli_admission(
+            &home::AdmissionDirectories {
+                process_home: &root.join("home"),
+                kiro_home: &root.join("kiro"),
+                runtime_dir: &root.join("runtime"),
+                dump_dir: &root.join("dump"),
+                tmp_dir: &root.join("tmp"),
+            },
+            None,
+        )
+        .map(|_| ())
+    }
+
     fn descriptor(&self) -> &DriverDescriptor {
         &KIRO_DESCRIPTOR
     }

@@ -119,6 +119,8 @@ async fn pane_spawn_failure_raises_attention_item_and_dispatch_event() {
     let cube = Arc::new(FakeCubeClient::default().with_real_workspace(dir.path()));
     let runner = Arc::new(FakeExecutionRunner {
         fail: true,
+        record_admission_on_failure: true,
+        work_db: Some(db.clone()),
         ..FakeExecutionRunner::default()
     });
     let recording = Arc::new(crate::dispatch_events::RecordingDispatchEventSink::new());
@@ -129,6 +131,11 @@ async fn pane_spawn_failure_raises_attention_item_and_dispatch_event() {
     let execution_id = db.list_executions(Some(&chore.id)).unwrap()[0].id.clone();
     coordinator.kick();
     wait_for_execution_status(db.as_ref(), &execution_id, ExecutionStatus::Failed).await;
+
+    assert!(
+        db.driver_cli_refusals().unwrap().is_empty(),
+        "launch refusal must trigger a fresh admission observation"
+    );
 
     let failed = db.get_execution(&execution_id).unwrap();
     assert_eq!(

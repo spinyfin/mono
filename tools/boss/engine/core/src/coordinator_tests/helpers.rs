@@ -579,6 +579,7 @@ pub(super) type RunnerCall = (String, String, String, Option<String>);
 pub(super) struct FakeExecutionRunner {
     pub(super) calls: Mutex<Vec<RunnerCall>>,
     pub(super) fail: bool,
+    pub(super) record_admission_on_failure: bool,
     /// When `fail` is set, the error text `run_execution` returns.
     /// Defaults to `"worker prompt failed"` so existing spawn-failure
     /// tests keep their original message.
@@ -655,6 +656,7 @@ impl Default for FakeExecutionRunner {
         Self {
             calls: Mutex::new(Vec::new()),
             fail: false,
+            record_admission_on_failure: false,
             fail_message: None,
             fail_context: None,
             fail_source: None,
@@ -765,6 +767,12 @@ impl ExecutionRunner for FakeExecutionRunner {
             ));
         }
         if self.fail {
+            if self.record_admission_on_failure {
+                self.work_db
+                    .as_ref()
+                    .unwrap()
+                    .record_driver_cli_admission("claude", Some("launch-time refusal awaiting recheck"))?;
+            }
             let err = anyhow!("{}", self.fail_message.as_deref().unwrap_or("worker prompt failed"));
             return Err(match &self.fail_context {
                 Some(context) => err.context(context.clone()),

@@ -84,7 +84,21 @@ impl PreflightRunner for RealPreflightRunner {
             environment.apply_tool_sandbox_environment(&mut command);
             PREFLIGHT_COMMAND_TIMEOUT
         };
-        let output = run_bounded(&mut command, timeout)?;
+        let output = run_bounded(&mut command, timeout).map_err(|error| {
+            if program == "grok"
+                && error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                })
+            {
+                anyhow::Error::new(crate::CliAdmissionRefusal(
+                    "grok is not installed; install the CLI on this host".into(),
+                ))
+            } else {
+                error
+            }
+        })?;
         Ok(PreflightOutput {
             success: output.status.success(),
             status: output.status.to_string(),
@@ -317,6 +331,28 @@ fn assert_session_store_writable(
 /// assuming a failure implies a refresh — and bounded to a single re-probe:
 /// no observed rewrite means no retry, so a genuine logout or an expired
 /// refresh token still fails on the first assertion, exactly as before.
+pub(super) fn check_cli_admission() -> anyhow::Result<()> {
+    check_cli_admission_with(&RealPreflightRunner, &super::home::resolve_grok_auth_source())
+}
+
+fn check_cli_admission_with(runner: &dyn PreflightRunner, auth: &Path) -> anyhow::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let home = scratch.path().join("home");
+    let grok_home = scratch.path().join("grok");
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&grok_home)?;
+    if !auth.try_exists()? {
+        return Err(crate::DriverCredentialsUnavailable::new(
+            "grok",
+            "Sign in with interactive grok on the host; no login credential exists",
+        )
+        .into());
+    }
+    let environment = GrokProcessEnvironment::resolve(&grok_home, &home, auth)?;
+    environment.provision_home_delegates()?;
+    assert_grok_oauth_with_reprobe(runner, scratch.path(), &environment)
+}
+
 fn assert_grok_oauth_with_reprobe(
     runner: &dyn PreflightRunner,
     workspace: &Path,
@@ -902,6 +938,24 @@ mod tests {
                     .to_string()
             ]
         );
+    }
+
+    #[test]
+    fn admission_checks_missing_and_signed_out_credentials_then_recovers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let auth = tmp.path().join("auth.json");
+        let runner = FakeRunner::new(vec![
+            success("You are not authenticated."),
+            success(GROK_LOGIN_AFFIRMATION),
+        ]);
+        assert!(crate::is_definite_cli_refusal(
+            &check_cli_admission_with(&runner, &auth).unwrap_err()
+        ));
+        std::fs::write(&auth, "fixture").unwrap();
+        assert!(crate::is_definite_cli_refusal(
+            &check_cli_admission_with(&runner, &auth).unwrap_err()
+        ));
+        check_cli_admission_with(&runner, &auth).unwrap();
     }
 
     #[test]

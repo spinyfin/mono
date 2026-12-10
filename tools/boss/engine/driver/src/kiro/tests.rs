@@ -2127,3 +2127,30 @@ async fn aborting_an_unstarted_interrupt_reopens_admission_without_settling_the_
     })
     .unwrap();
 }
+
+#[test]
+fn cli_admission_checks_version_and_login_without_provisioning_a_worker() {
+    for (mode, expected) in [
+        ("wrong_version", KiroPreflightFailureKind::UnsupportedVersion),
+        ("whoami_signed_out", KiroPreflightFailureKind::LoginMissingOrExpired),
+    ] {
+        let _fixture = KiroTestFixture::new(Some(mode), true);
+        let error = KiroDriver::default().check_cli_admission().unwrap_err();
+        let refusal = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<KiroPreflightError>())
+            .unwrap();
+        assert_eq!(refusal.kind, expected);
+    }
+}
+
+#[test]
+fn admission_network_failure_is_inconclusive() {
+    let _fixture = KiroTestFixture::new(Some("whoami_network"), true);
+    let error = KiroDriver::default().check_cli_admission().unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<KiroPreflightError>().unwrap().kind,
+        KiroPreflightFailureKind::NetworkFailure
+    );
+    assert!(!crate::is_definite_cli_refusal(&error));
+}

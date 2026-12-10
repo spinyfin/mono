@@ -2038,6 +2038,39 @@ pub struct SpawnPlan {
     pub command: String,
 }
 
+/// A definite CLI installation or policy refusal, as opposed to a failed observation.
+#[derive(Debug)]
+pub struct CliAdmissionRefusal(pub String);
+impl std::fmt::Display for CliAdmissionRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for CliAdmissionRefusal {}
+
+pub fn is_definite_cli_refusal(error: &anyhow::Error) -> bool {
+    use kiro::classify_error::{KiroPreflightError, KiroPreflightFailureKind};
+    if error
+        .chain()
+        .any(|cause| cause.downcast_ref::<std::io::Error>().is_some())
+    {
+        return false;
+    }
+    error.is::<CliAdmissionRefusal>()
+        || error.is::<DriverCredentialsUnavailable>()
+        || error.is::<agy::AgyNotInstalled>()
+        || error.is::<kiro::environment::KiroNotInstalled>()
+        || error.downcast_ref::<KiroPreflightError>().is_some_and(|e| {
+            matches!(
+                e.kind,
+                KiroPreflightFailureKind::BinaryMissing
+                    | KiroPreflightFailureKind::UnsupportedVersion
+                    | KiroPreflightFailureKind::LoginMissingOrExpired
+                    | KiroPreflightFailureKind::RemoteHostNotSupported
+            )
+        })
+}
+
 /// An agent driver: the abstraction layer between Boss and a coding-agent CLI.
 ///
 /// A driver declares its [`CapabilitySet`] and implements the behavioural
@@ -2049,6 +2082,11 @@ pub struct SpawnPlan {
 #[async_trait]
 pub trait AgentDriver: Send + Sync {
     // ── Static half (data-descriptor) ──────────────────────────────────────
+
+    /// Launch-independent CLI admission. Implementations must not update the CLI.
+    fn check_cli_admission(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
 
     fn descriptor(&self) -> &DriverDescriptor;
     fn capabilities(&self) -> CapabilitySet;
@@ -2869,49 +2907,8 @@ pub const CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE: &str = "ci_as_checkleft";
 /// Source of the deterministic pre-push checkleft gate (PreToolUse hook).
 pub const CHECKLEFT_PUSH_GUARD_SCRIPT: &str = include_str!("checkleft_push_guard.py");
 
-/// The checkleft sentence shared by every driver's `agent_rules_preamble`
-/// (see [`AgentDriver::agent_rules_preamble`]). `bin/checkleft` only exists
-/// in a workspace whose `REPOBIN.toml` declares checkleft; a repo that
-/// doesn't must not be told to run a path that isn't there.
-pub fn checkleft_preamble_sentence(checkleft_pinned: bool) -> &'static str {
-    if checkleft_pinned {
-        "For ordinary pre-push validation, run `bin/checkleft run` with no flags; use\n\
-         `bin/checkleft --all` only in CI, when modifying checkleft itself, or with a\n\
-         strong stated justification."
-    } else {
-        "For ordinary pre-push validation, run this repository's sanctioned checkleft\n\
-         entry point with no flags (whatever `checkleft` resolves to on PATH here); use\n\
-         its all-checks mode only in CI, when modifying checkleft itself, or with a\n\
-         strong stated justification."
-    }
-}
-
-/// [`checkleft_preamble_sentence`] with the `ci_as_checkleft` option applied.
-/// When `skip_prepush_checkleft_gate` is `false`, returns the control sentence
-/// byte-for-byte. When `true`, instructs the worker not to run a pre-push
-/// `checkleft run` (CI enforces checkleft on every push; individual checks may
-/// still be run locally while fixing a specific lint failure).
-pub fn checkleft_preamble_sentence_for_options(
-    checkleft_pinned: bool,
-    skip_prepush_checkleft_gate: bool,
-) -> &'static str {
-    if !skip_prepush_checkleft_gate {
-        return checkleft_preamble_sentence(checkleft_pinned);
-    }
-    if checkleft_pinned {
-        "Do NOT run a pre-push `bin/checkleft run` before pushing: CI runs checkleft\n\
-         on every push for this run. Wait for CI after pushing and fix any checkleft\n\
-         failures in the same session; you may still run individual checks locally\n\
-         while fixing a specific lint failure (use `bin/checkleft --all` only when\n\
-         modifying checkleft itself or with a strong stated justification)."
-    } else {
-        "Do NOT run a pre-push `checkleft run` before pushing: CI runs checkleft on\n\
-         every push for this run. Wait for CI after pushing and fix any checkleft\n\
-         failures in the same session; you may still run individual checks locally\n\
-         while fixing a specific lint failure (use its all-checks mode only when\n\
-         modifying checkleft itself or with a strong stated justification)."
-    }
-}
+mod checkleft_preamble;
+pub use checkleft_preamble::{checkleft_preamble_sentence, checkleft_preamble_sentence_for_options};
 
 pub mod agy;
 pub mod claude;

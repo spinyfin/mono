@@ -500,12 +500,16 @@ pub fn provision_kiro_home_with_kind(
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
 
-    // Write verified automatic-update suppression before invoking any `kiro-cli` command against this home.
-    let cli_settings_path = kiro_home.join("settings/cli.json");
-    check_private_entry(&cli_settings_path)?;
-    crate::initial_prompt::write_private(&cli_settings_path, CLI_SETTINGS_JSON.as_bytes())?;
-
-    let binary_identity = qualify_kiro_binary(&homes_root)?;
+    let binary_identity = prepare_cli_admission(
+        &AdmissionDirectories {
+            process_home: &process_home,
+            kiro_home: &kiro_home,
+            runtime_dir: &runtime_dir,
+            dump_dir: &dump_dir,
+            tmp_dir: &tmp_dir,
+        },
+        Some(&control_dir),
+    )?;
 
     let workspace_abs = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     // Fail early before spawning a pane if the workspace itself carries foreign Kiro configuration.
@@ -531,28 +535,6 @@ pub fn provision_kiro_home_with_kind(
     crate::initial_prompt::write_private(&hook_script_path, hook_script.as_bytes())?;
     crate::initial_prompt::write_private(&check_script_path, super::integrity::KIRO_INTEGRITY_CHECK_PY.as_bytes())?;
     crate::initial_prompt::write_private(&profile_path, profile_json.as_bytes())?;
-
-    let environment = KiroProcessEnvironment::resolve(
-        &process_home,
-        &kiro_home,
-        &runtime_dir,
-        &dump_dir,
-        &tmp_dir,
-        binary_identity.executable_path.clone(),
-    )?;
-    environment
-        .provision_home_delegates()
-        .context("provisioning host tool delegates into scoped Kiro HOME")?;
-    let auth_source = resolve_host_kiro_auth_dir();
-    provision_credential_bridge(&process_home, auth_source.as_deref())?;
-    record_credential_inventory(&process_home, &kiro_home, &control_dir, "provisioned")?;
-
-    if !skip_auth_probe() {
-        validate_credential_bridge(&process_home, auth_source.as_deref()).map_err(KiroPreflightError::into_anyhow)?;
-        let probe_res = verify_authenticated_preflight(&environment);
-        record_credential_inventory(&process_home, &kiro_home, &control_dir, "after-probe")?;
-        probe_res?;
-    }
 
     crate::initial_prompt::provision(&control_dir, &control_dir, prompt_text, &super::KiroDriver::default())
         .context("provisioning Kiro initial-prompt launcher under the Boss-owned control directory")?;
@@ -678,33 +660,81 @@ pub fn probe_credentials() -> anyhow::Result<()> {
     let dump_dir = container.join(DUMP_LEAF);
     let runtime_dir = container.join(RUNTIME_LEAF);
     let tmp_dir = container.join(TMP_LEAF);
-    let result = (|| -> anyhow::Result<()> {
-        for dir in [
-            &process_home,
-            &kiro_home.join("settings"),
-            &dump_dir,
-            &runtime_dir,
-            &tmp_dir,
-        ] {
-            fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        }
-        crate::initial_prompt::write_private(&kiro_home.join("settings/cli.json"), CLI_SETTINGS_JSON.as_bytes())?;
-        let binary_identity = qualify_kiro_binary(&homes_root)?;
-        let environment = KiroProcessEnvironment::resolve(
-            &process_home,
-            &kiro_home,
-            &runtime_dir,
-            &dump_dir,
-            &tmp_dir,
-            binary_identity.executable_path,
-        )?;
-        let auth_source = resolve_host_kiro_auth_dir();
-        provision_credential_bridge(&process_home, auth_source.as_deref())?;
-        validate_credential_bridge(&process_home, auth_source.as_deref()).map_err(KiroPreflightError::into_anyhow)?;
-        verify_authenticated_preflight(&environment)
-    })();
+    let result = prepare_cli_admission_with_auth_probe(
+        &AdmissionDirectories {
+            process_home: &process_home,
+            kiro_home: &kiro_home,
+            runtime_dir: &runtime_dir,
+            dump_dir: &dump_dir,
+            tmp_dir: &tmp_dir,
+        },
+        None,
+        true,
+    )
+    .map(|_| ());
     if container.exists() && assert_kiro_home_safe_to_delete(&container).is_ok() {
         let _ = fs::remove_dir_all(&container);
     }
     result
+}
+
+/// Isolated directories shared by launch preparation and admission observation.
+pub(super) struct AdmissionDirectories<'a> {
+    pub process_home: &'a Path,
+    pub kiro_home: &'a Path,
+    pub runtime_dir: &'a Path,
+    pub dump_dir: &'a Path,
+    pub tmp_dir: &'a Path,
+}
+
+pub(super) fn prepare_cli_admission(
+    dirs: &AdmissionDirectories<'_>,
+    control: Option<&Path>,
+) -> anyhow::Result<KiroBinaryIdentity> {
+    prepare_cli_admission_with_auth_probe(dirs, control, !skip_auth_probe())
+}
+
+// Credential recovery must always probe even when worker fixtures skip auth.
+fn prepare_cli_admission_with_auth_probe(
+    dirs: &AdmissionDirectories<'_>,
+    control: Option<&Path>,
+    probe_auth: bool,
+) -> anyhow::Result<KiroBinaryIdentity> {
+    for dir in [
+        dirs.process_home,
+        dirs.kiro_home,
+        dirs.runtime_dir,
+        dirs.dump_dir,
+        dirs.tmp_dir,
+    ] {
+        fs::create_dir_all(dir)?;
+    }
+    fs::create_dir_all(dirs.kiro_home.join("settings"))?;
+    let settings = dirs.kiro_home.join("settings/cli.json");
+    check_private_entry(&settings)?;
+    crate::initial_prompt::write_private(&settings, CLI_SETTINGS_JSON.as_bytes())?;
+    let binary = qualify_kiro_binary(dirs.tmp_dir)?;
+    let environment = KiroProcessEnvironment::resolve(
+        dirs.process_home,
+        dirs.kiro_home,
+        dirs.runtime_dir,
+        dirs.dump_dir,
+        dirs.tmp_dir,
+        binary.executable_path.clone(),
+    )?;
+    environment.provision_home_delegates()?;
+    let auth = resolve_host_kiro_auth_dir();
+    provision_credential_bridge(dirs.process_home, auth.as_deref())?;
+    if let Some(control) = control {
+        record_credential_inventory(dirs.process_home, dirs.kiro_home, control, "provisioned")?;
+    }
+    if probe_auth {
+        validate_credential_bridge(dirs.process_home, auth.as_deref()).map_err(KiroPreflightError::into_anyhow)?;
+        let result = verify_authenticated_preflight(&environment);
+        if let Some(control) = control {
+            record_credential_inventory(dirs.process_home, dirs.kiro_home, control, "after-probe")?;
+        }
+        result?;
+    }
+    Ok(binary)
 }

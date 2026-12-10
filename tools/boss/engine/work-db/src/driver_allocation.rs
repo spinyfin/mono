@@ -919,7 +919,11 @@ pub(crate) fn record_execution_driver_decision(
             let mut exclusions = split.zero_share_exclusions();
             let now = boss_engine_utils::epoch_time::now_epoch_secs();
             let entries = super::driver_exhaustion::load_exhaustion(conn)?;
+            let refusals = super::driver_cli_admission::refusals(conn)?;
             for driver in exhausted_drivers {
+                if let Some(reason) = refusals.get(driver) {
+                    exclusions.push(format!("{driver}: CLI admission refused: {reason}"));
+                }
                 if let Some(until) = super::driver_exhaustion::driver_blocking_until(&entries, driver, None, now) {
                     exclusions.push(format!(
                         "{driver}: quota exhausted until {}",
