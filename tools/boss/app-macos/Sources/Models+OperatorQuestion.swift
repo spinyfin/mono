@@ -411,17 +411,6 @@ struct OperatorQuestionProvenance: Hashable {
         case passthroughTimeout = "passthrough_timeout"
         case passthroughLoopCap = "passthrough_loop_cap"
         case passthroughRateLimit = "passthrough_rate_limit"
-
-        var caption: String {
-            switch self {
-            case .rewritten: "Rewritten by coordinator"
-            case .raisedByCoordinator: "Raised by coordinator"
-            case .passthroughUnavailable: "Direct from worker · coordinator unavailable"
-            case .passthroughTimeout: "Direct from worker · coordinator timed out"
-            case .passthroughLoopCap: "Direct from worker · coordinator turn limit reached"
-            case .passthroughRateLimit: "Direct from worker · coordinator rate limit reached"
-            }
-        }
     }
 
     struct OriginalQuestion: Hashable {

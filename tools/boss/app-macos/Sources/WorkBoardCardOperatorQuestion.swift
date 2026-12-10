@@ -120,14 +120,6 @@ struct OperatorQuestionContent: View {
             }
             questionBody
 
-            if isSummary, let provenance = question.provenance {
-                Text(provenance.origin.caption)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("operator-question-provenance")
-            }
-
             if question.preparing {
                 Text("Preparing a plain-language explanation and recommendation…")
                     .font(.callout)
@@ -403,7 +395,6 @@ struct OperatorQuestionFullView: View {
                         onOpenWorkItem: onOpenWorkItem
                     )
                     if let provenance = question.provenance {
-                        section(provenance.origin.caption, provenance.decisionSummary ?? "No coordinator summary recorded.", markdown: true)
                         if let original = provenance.originalQuestion {
                             DisclosureGroup("Worker's original question", isExpanded: $showingOriginalQuestion) {
                                 VStack(alignment: .leading, spacing: 10) {
@@ -435,8 +426,6 @@ struct OperatorQuestionFullView: View {
                             }
                             if let summary = question.runSummary {
                                 section("Run summary", summary, markdown: true)
-                            } else if question.provenance?.origin != .raisedByCoordinator {
-                                section("Run summary", "No run summary recorded.")
                             }
                         }
                     }
