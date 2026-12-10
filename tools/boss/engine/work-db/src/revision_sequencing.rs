@@ -19,7 +19,7 @@ pub(crate) fn has_writer_sql(task_id: &str) -> String {
     )
 }
 
-fn has_writer(conn: &Connection, task_id: &str) -> Result<bool> {
+pub(super) fn has_writer(conn: &Connection, task_id: &str) -> Result<bool> {
     Ok(conn.query_row(&format!("SELECT {}", has_writer_sql("?1")), [task_id], |row| row.get(0))?)
 }
 
@@ -82,6 +82,15 @@ pub(crate) fn progression_rebase_writer_gate(
             .map(str::to_owned)
     });
     let dependent_id = source.as_deref().unwrap_or(dependent_id);
+    if chain_root(conn, dependent_id)? == prerequisite_id
+        && query_task(conn, dependent_id)?.is_some_and(|task| {
+            task.kind == TaskKind::Revision && task.created_via.starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX)
+        })
+    {
+        // A root may already be in review while its branch writer is live.
+        // Its writer exclusion is independent of revision FIFO ordering.
+        return Ok(Some(has_writer(conn, prerequisite_id)?));
+    }
     if !is_progression_rebase_revision(conn, dependent_id)?
         || chain_root(conn, dependent_id)? != chain_root(conn, prerequisite_id)?
     {
