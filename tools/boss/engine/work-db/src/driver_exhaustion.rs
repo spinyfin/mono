@@ -89,12 +89,15 @@ pub struct ActiveDriverBlock {
 /// Configured split plus the routing that allocation actually uses after
 /// active exhaustion and probe holds. Expired diagnostic rows from
 /// [`WorkDb::list_driver_exhaustion`] are not treated as blocked.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 pub struct DriverAvailability {
     pub configured: boss_protocol::DriverTrafficSplit,
     pub effective: Option<boss_protocol::DriverTrafficSplit>,
+    #[builder(default)]
     pub all_unavailable: bool,
+    #[builder(default)]
     pub exclusions: Vec<String>,
+    #[builder(default)]
     pub blocked: Vec<ActiveDriverBlock>,
 }
 
@@ -108,11 +111,12 @@ impl DriverAvailability {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 pub struct DriverAllocationWait {
     pub drivers: Vec<String>,
     pub until_epoch_s: i64,
     pub split: Option<boss_protocol::DriverTrafficSplit>,
+    #[builder(default)]
     pub credentials: bool,
     /// Drivers whose CLI refused admission, with the cause. Independent of
     /// provider quota: `None` is a pure quota wait; when it covers every driver
@@ -134,16 +138,14 @@ impl DriverAllocationWait {
     /// A wait where every driver is held by CLI admission and none by quota.
     /// `until_epoch_s` is a recheck time, not a provider reset.
     pub fn cli_admission(drivers: Vec<String>, refusal: impl Into<String>, now: i64) -> Self {
-        Self {
-            admission: Some(CliAdmissionHold {
+        Self::builder()
+            .admission(CliAdmissionHold {
                 drivers: drivers.clone(),
                 refusal: refusal.into(),
-            }),
-            drivers,
-            until_epoch_s: now.saturating_add(CLI_ADMISSION_RETRY_SECS),
-            split: None,
-            credentials: false,
-        }
+            })
+            .drivers(drivers)
+            .until_epoch_s(now.saturating_add(CLI_ADMISSION_RETRY_SECS))
+            .build()
     }
 
     fn is_admission_driver(&self, driver: &str) -> bool {
@@ -492,26 +494,28 @@ pub(crate) fn available_drivers<'a>(
     });
     let exhausted = exhausted.into_iter().map(str::to_owned).collect();
     if available.is_empty() && !drivers.is_empty() {
-        return Err(DriverAllocationWait {
-            drivers: drivers.iter().map(|s| (*s).to_owned()).collect(),
-            split: None,
-            credentials: drivers
-                .iter()
-                .any(|driver| credentials.contains_key(super::driver_credentials::credential_owner(driver))),
-            admission: None,
-            until_epoch_s: drivers
-                .iter()
-                .filter_map(|d| {
-                    if credentials.contains_key(super::driver_credentials::credential_owner(d)) {
-                        Some(now + 60)
-                    } else {
-                        driver_blocking_until(&entries, d, probe, now)
-                    }
-                })
-                .min()
-                .unwrap_or(now),
-        }
-        .into());
+        return Err(DriverAllocationWait::builder()
+            .drivers(drivers.iter().map(|s| (*s).to_owned()).collect())
+            .credentials(
+                drivers
+                    .iter()
+                    .any(|driver| credentials.contains_key(super::driver_credentials::credential_owner(driver))),
+            )
+            .until_epoch_s(
+                drivers
+                    .iter()
+                    .filter_map(|d| {
+                        if credentials.contains_key(super::driver_credentials::credential_owner(d)) {
+                            Some(now + 60)
+                        } else {
+                            driver_blocking_until(&entries, d, probe, now)
+                        }
+                    })
+                    .min()
+                    .unwrap_or(now),
+            )
+            .build()
+            .into());
     }
     Ok(AvailableDrivers { available, exhausted })
 }
@@ -534,26 +538,28 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
     });
     let exhausted = exhausted.into_iter().map(str::to_owned).collect();
     if available.is_empty() && !drivers.is_empty() {
-        return Err(DriverAllocationWait {
-            drivers: drivers.iter().map(|s| (*s).to_owned()).collect(),
-            split: None,
-            credentials: drivers
-                .iter()
-                .any(|driver| credentials.contains_key(super::driver_credentials::credential_owner(driver))),
-            admission: None,
-            until_epoch_s: drivers
-                .iter()
-                .filter_map(|d| {
-                    if credentials.contains_key(super::driver_credentials::credential_owner(d)) {
-                        Some(now + 60)
-                    } else {
-                        driver_refusal_blocking_until(&entries, d, probe, now)
-                    }
-                })
-                .min()
-                .unwrap_or(now),
-        }
-        .into());
+        return Err(DriverAllocationWait::builder()
+            .drivers(drivers.iter().map(|s| (*s).to_owned()).collect())
+            .credentials(
+                drivers
+                    .iter()
+                    .any(|driver| credentials.contains_key(super::driver_credentials::credential_owner(driver))),
+            )
+            .until_epoch_s(
+                drivers
+                    .iter()
+                    .filter_map(|d| {
+                        if credentials.contains_key(super::driver_credentials::credential_owner(d)) {
+                            Some(now + 60)
+                        } else {
+                            driver_refusal_blocking_until(&entries, d, probe, now)
+                        }
+                    })
+                    .min()
+                    .unwrap_or(now),
+            )
+            .build()
+            .into());
     }
     Ok(AvailableDrivers { available, exhausted })
 }
@@ -823,13 +829,13 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         Ok(split) => (Some(split), false),
         Err(_) => (None, true),
     };
-    Ok(DriverAvailability {
-        configured,
-        effective,
-        all_unavailable,
-        exclusions,
-        blocked,
-    })
+    Ok(DriverAvailability::builder()
+        .configured(configured)
+        .maybe_effective(effective)
+        .all_unavailable(all_unavailable)
+        .exclusions(exclusions)
+        .blocked(blocked)
+        .build())
 }
 
 /// Park `id` on `wait`. Returns whether the row changed: re-parking the same

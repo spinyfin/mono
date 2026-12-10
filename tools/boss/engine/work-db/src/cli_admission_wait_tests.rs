@@ -32,14 +32,11 @@ fn displayed_labels_name_the_cause() {
     let mixed = mixed.to_string();
     assert!(mixed.contains("codex quota reset at"), "{mixed}");
     assert!(mixed.contains("claude CLI admission: sign-in required"), "{mixed}");
-    let quota = DriverAllocationWait {
-        drivers: vec!["claude".to_owned()],
-        until_epoch_s: t + 60,
-        split: None,
-        credentials: false,
-        admission: None,
-    }
-    .to_string();
+    let quota = DriverAllocationWait::builder()
+        .drivers(vec!["claude".to_owned()])
+        .until_epoch_s(t + 60)
+        .build()
+        .to_string();
     assert!(quota.starts_with("Waiting for claude quota reset at"), "{quota}");
 }
 
@@ -184,13 +181,10 @@ fn admission_repark_shortens_long_mixed_and_quota_deadlines() {
     assert_eq!(stable.dispatch_wait_reason, shortened.dispatch_wait_reason);
 
     // Quota-only to admission-only also shortens a long quota deadline.
-    let quota_wait = DriverAllocationWait {
-        drivers: vec!["claude".to_owned()],
-        until_epoch_s: t + 7200,
-        split: None,
-        credentials: false,
-        admission: None,
-    };
+    let quota_wait = DriverAllocationWait::builder()
+        .drivers(vec!["claude".to_owned()])
+        .until_epoch_s(t + 7200)
+        .build();
     db.park_driver_allocation(&exec.id, &quota_wait).unwrap();
     assert_eq!(
         source_of(&db, &exec.id).as_deref(),
@@ -380,13 +374,10 @@ fn review_batch_admission_repark_shortens_long_quota_and_mixed_deadlines() {
     };
 
     // Quota-only park with a long deadline, then transition to admission-only.
-    let quota_wait = DriverAllocationWait {
-        drivers: vec!["claude".to_owned()],
-        until_epoch_s: t + 3600,
-        split: None,
-        credentials: false,
-        admission: None,
-    };
+    let quota_wait = DriverAllocationWait::builder()
+        .drivers(vec!["claude".to_owned()])
+        .until_epoch_s(t + 3600)
+        .build();
     let quota_plan = park_with(&[quota_wait]).expect("quota park writes");
     assert_eq!(quota_plan.cause, ParkCause::Quota);
     assert_eq!(
@@ -463,13 +454,10 @@ fn review_batch_mixed_park_recovers_on_early_quota_recovery() {
         let conn = db.connect().unwrap();
         record_exhaustion(&conn, &quota_driver, "rate limited", &quota(Some(t + 3600)), t).unwrap();
     }
-    let quota_wait = DriverAllocationWait {
-        drivers: vec![quota_driver.clone()],
-        until_epoch_s: t + 3600,
-        split: None,
-        credentials: false,
-        admission: None,
-    };
+    let quota_wait = DriverAllocationWait::builder()
+        .drivers(vec![quota_driver.clone()])
+        .until_epoch_s(t + 3600)
+        .build();
     let plan = {
         let live = db.review_batch(&batch.id).unwrap().unwrap();
         let mut conn = db.connect().unwrap();
