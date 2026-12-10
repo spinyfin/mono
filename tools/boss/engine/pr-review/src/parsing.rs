@@ -477,6 +477,8 @@ pub enum AlwaysOnCategoryBar {
     /// findings are not dropped: [`findings_below_bar`] returns them so the
     /// caller can post them in one PR comment instead.
     MediumOrAbove,
+    /// Post-merge treatment: only critical or high findings mint follow-up work.
+    HighOrAbove,
 }
 
 /// Whether `severity` is one the gate passes on its own.
@@ -542,6 +544,7 @@ pub fn passes_severity_gate_with_bar(result: &ReviewResult, bar: AlwaysOnCategor
                 && match bar {
                     AlwaysOnCategoryBar::Any => true,
                     AlwaysOnCategoryBar::MediumOrAbove => matches!(f.severity, ReviewFindingSeverity::Medium),
+                    AlwaysOnCategoryBar::HighOrAbove => false,
                 })
     })
 }
@@ -1680,6 +1683,11 @@ mod tests {
                     );
                 let result = result_with(vec![make_finding(severity.clone(), category.clone())]);
                 assert_eq!(passes_severity_gate(&result), expected, "{severity:?} {category:?}");
+                assert_eq!(
+                    passes_severity_gate_with_bar(&result, AlwaysOnCategoryBar::HighOrAbove),
+                    matches!(severity, ReviewFindingSeverity::Critical | ReviewFindingSeverity::High),
+                    "post-merge high bar: {severity:?} {category:?}"
+                );
                 assert_eq!(
                     finding_passes_gate(severity, category),
                     expected,

@@ -11,8 +11,9 @@ use super::*;
 /// - **Deep-production eligibility** is read from the cycle root's most
 ///   recent pre-merge review batch's frozen [`boss_protocol::ReviewClassification`]
 ///   rather than recomputed — only a `Deep` profile (large/complex PR)
-///   qualifies. A cycle root with no pre-merge batch on record (batch-mode
-///   review disabled, or a manual/human-driven PR) has nothing to gate
+///   qualifies for control. Treated families instead use the size predicate shared
+///   with the yield report, without changing the frozen profile. A cycle root
+///   with no pre-merge batch on record (a manual/human-driven PR) has nothing to gate
 ///   eligibility on and is skipped.
 /// - **Merge-SHA batch creation** is keyed on `(cycle_root_id, PostMerge,
 ///   merge_sha)` — [`WorkDb::create_post_merge_review_batch`] enforces the
@@ -33,6 +34,7 @@ pub(crate) async fn maybe_trigger_post_merge_review(
     publisher: &dyn ExecutionPublisher,
     candidate: &PendingMergeCheck,
     probe: &PrLifecycleProbe,
+    host: Option<&dyn crate::host::SweepHost>,
 ) {
     let cycle_root_id = work_db.review_cycle_root_id(&candidate.work_item_id);
 
@@ -61,8 +63,17 @@ pub(crate) async fn maybe_trigger_post_merge_review(
     let Some(pre_merge_batch) = pre_merge_batch else {
         return; // no pre-merge classification on record; nothing to gate eligibility on
     };
-    if pre_merge_batch.classification.profile != boss_protocol::ReviewProfile::Deep {
-        return; // only Deep (large/complex) PRs get an automatic post-merge review
+    let classification = &pre_merge_batch.classification;
+    let eligible = if host.is_some_and(|host| host.post_merge_size_eligibility(&cycle_root_id)) {
+        classification.metadata_missing.is_empty()
+            && boss_pr_review::post_merge_size_eligible(&boss_pr_review::DeepInputs::from_classification(
+                classification,
+            ))
+    } else {
+        classification.profile == boss_protocol::ReviewProfile::Deep
+    };
+    if !eligible {
+        return;
     }
 
     // Only `merge_commit_oid` is usable as a positioning target: it is the

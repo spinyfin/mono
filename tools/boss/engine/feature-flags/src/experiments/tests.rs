@@ -697,8 +697,12 @@ fn review_guide_when_ready_and_post_merge_review_slim_are_retired_as_adopted() {
         .collect();
     assert_eq!(
         post_merge_holders,
-        vec![POST_MERGE_REVIEW_SONNET_EXPERIMENT],
-        "only post_merge_review_sonnet should occupy the post_merge_review lane"
+        vec![
+            POST_MERGE_SIZE_ELIGIBILITY_EXPERIMENT,
+            POST_MERGE_FOLLOWUP_BAR_EXPERIMENT,
+            POST_MERGE_REVIEW_SONNET_EXPERIMENT,
+        ],
+        "the retired slim experiment leaves the lane to the size, follow-up, and sonnet post-merge experiments"
     );
 }
 

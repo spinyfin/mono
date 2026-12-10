@@ -48,9 +48,9 @@ pub struct ReviewVerdictObservation {
     /// Stored observation generation captured before fetching the live head.
     pub head_observation_generation: i64,
     pub deletions: Option<Vec<String>>,
-    /// How severe a finding in an always-on category must be to mint a revision, decided once by
-    /// the service from the family's experiment arm. Only a pre-merge verdict honours it.
-    pub revision_gate_bar: boss_pr_review::AlwaysOnCategoryBar,
+    /// Phase-selected severity policy resolved from the family's experiment arm.
+    /// Medium applies only before merge; high applies only after merge.
+    pub severity_gate_bar: boss_pr_review::AlwaysOnCategoryBar,
 }
 
 #[derive(bon::Builder)]
@@ -248,7 +248,7 @@ impl WorkDb {
         ordinary_verdict.findings = ordinary.clone();
         let mut remaining_verdict = verdict.clone();
         remaining_verdict.findings = ordinary.into_iter().chain(partitioned.scoped.iter().cloned()).collect();
-        let review_result = ordinary_verdict.to_review_result();
+        let mut review_result = ordinary_verdict.to_review_result();
         let remaining_result = remaining_verdict.to_review_result();
         // The engine gate is authoritative: the supervisor's
         // `revision_warranted = false` cannot suppress a critical/high
@@ -256,19 +256,31 @@ impl WorkDb {
         // findings still count for the badge / cycle outcome; they do not
         // mint the automatic revision.
         //
-        // A raised bar (the `revision_gate_bar` experiment) applies to a pre-merge verdict only:
-        // a post-merge follow-up is not a revision of an open PR, so it keeps today's gate.
-        // An explicit batch (`bossctl review start`) is a manual review and keeps today's gate too.
-        let bar = if batch.phase == boss_protocol::ReviewBatchPhase::PreMerge && !batch.explicit {
-            observation.revision_gate_bar
-        } else {
-            boss_pr_review::AlwaysOnCategoryBar::Any
+        // Fence each experiment to its own phase even if a caller supplies the other policy.
+        let bar = match (batch.phase, observation.severity_gate_bar) {
+            (boss_protocol::ReviewBatchPhase::PreMerge, boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove)
+                if !batch.explicit =>
+            {
+                boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove
+            }
+            (boss_protocol::ReviewBatchPhase::PostMerge, boss_pr_review::AlwaysOnCategoryBar::HighOrAbove) => {
+                boss_pr_review::AlwaysOnCategoryBar::HighOrAbove
+            }
+            _ => boss_pr_review::AlwaysOnCategoryBar::Any,
         };
         let original_revision_warranted = boss_pr_review::passes_severity_gate_with_bar(&remaining_result, bar);
         let ordinary_revision_warranted = boss_pr_review::passes_severity_gate_with_bar(&review_result, bar);
         // What today's gate would have done, to tell when the bar changed the outcome.
         let unbarred_revision_warranted = boss_pr_review::passes_severity_gate(&review_result);
-        let scoped_findings = partitioned.scoped;
+        let mut scoped_findings = partitioned.scoped;
+        if bar == boss_pr_review::AlwaysOnCategoryBar::HighOrAbove {
+            // Keep the complete verdict for audit/yield, but do not smuggle lower findings into
+            // a high-severity follow-up or mint a scope decision for them.
+            review_result
+                .findings
+                .retain(|finding| boss_pr_review::is_critical_or_high(&finding.severity));
+            scoped_findings.retain(|finding| boss_pr_review::is_critical_or_high(&finding.severity));
+        }
 
         // Stale-head guard. A pre-merge verdict is a judgement about one
         // frozen `target_sha`; if a later push has already moved the PR head
@@ -578,7 +590,8 @@ impl WorkDb {
         // The bar stopped a revision that today's gate would have minted: the findings below it
         // still reach the PR, in one comment. A verdict held for staleness, a duplicate head or a
         // deletion sign-off minted nothing under either gate, so it has nothing to carry.
-        let bar_changed_outcome = unbarred_revision_warranted
+        let bar_changed_outcome = batch.phase == boss_protocol::ReviewBatchPhase::PreMerge
+            && unbarred_revision_warranted
             && !ordinary_revision_warranted
             && gate_outcome == REVIEW_GATE_OUTCOME_COMPLETED_CLEAN
             && !duplicate_head

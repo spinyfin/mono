@@ -1198,6 +1198,7 @@ dependencies = [
  "boss-github",
  "boss-metrics",
  "boss-observation-contracts",
+ "boss-pr-review",
  "boss-protocol",
  "boss-task-scope",
  "boss-trunk-client",

@@ -2758,3 +2758,6 @@ fn applying_the_same_below_bar_verdict_twice_posts_one_comment() {
 
 #[path = "review_verdict_standing_rejection_tests.rs"]
 mod standing_rejections;
+
+#[path = "post_merge_followup_bar_tests.rs"]
+mod post_merge_followup_bar_tests;

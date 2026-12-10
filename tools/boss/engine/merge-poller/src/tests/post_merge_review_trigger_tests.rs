@@ -31,11 +31,15 @@ fn classification(profile: ReviewProfile) -> ReviewClassification {
 /// member) rather than the three-leaf dispatch path — only the batch row's
 /// `phase`/`classification` matter here.
 fn seed_pre_merge_batch(db: &WorkDb, cycle_root_id: &str, head_sha: &str, profile: ReviewProfile) {
+    seed_classification(db, cycle_root_id, head_sha, classification(profile));
+}
+
+fn seed_classification(db: &WorkDb, cycle_root_id: &str, head_sha: &str, classification: ReviewClassification) {
     db.create_review_batch(
         ReviewBatchCreateInput::builder()
             .cycle_root_id(cycle_root_id.to_owned())
             .base_sha("base-sha")
-            .classification(classification(profile))
+            .classification(classification)
             .phase(ReviewBatchPhase::PreMerge)
             .pr_number(1)
             .pr_url("https://github.com/foo/bar/pull/1")
@@ -86,7 +90,7 @@ async fn no_post_merge_review_without_a_pre_merge_batch_on_record() {
     let candidate = candidate(product_id, work_item_id.clone(), pr);
     let probe = merged_probe(pr, Some("merge-sha-1"), Some("head-sha-1"));
 
-    maybe_trigger_post_merge_review(&db, &publisher, &candidate, &probe).await;
+    maybe_trigger_post_merge_review(&db, &publisher, &candidate, &probe, None).await;
 
     assert_eq!(
         db.review_batches_for_cycle_root(&work_item_id).unwrap().len(),
@@ -108,7 +112,7 @@ async fn no_post_merge_review_when_pre_merge_profile_is_not_deep() {
     let candidate = candidate(product_id, work_item_id.clone(), pr);
     let probe = merged_probe(pr, Some("merge-sha-1"), Some("head-sha-1"));
 
-    maybe_trigger_post_merge_review(&db, &publisher, &candidate, &probe).await;
+    maybe_trigger_post_merge_review(&db, &publisher, &candidate, &probe, None).await;
 
     assert!(
         db.review_batch_for_target(&work_item_id, ReviewBatchPhase::PostMerge, "merge-sha-1")
@@ -132,7 +136,7 @@ async fn deep_pr_gets_a_post_merge_batch_keyed_on_the_merge_commit_and_is_idempo
     let candidate = candidate(product_id, work_item_id.clone(), pr);
     let probe = merged_probe(pr, Some("merge-sha-1"), Some("head-sha-1"));
 
-    maybe_trigger_post_merge_review(&db, &publisher, &candidate, &probe).await;
+    maybe_trigger_post_merge_review(&db, &publisher, &candidate, &probe, None).await;
 
     let batch = db
         .review_batch_for_target(&work_item_id, ReviewBatchPhase::PostMerge, "merge-sha-1")
@@ -148,7 +152,7 @@ async fn deep_pr_gets_a_post_merge_batch_keyed_on_the_merge_commit_and_is_idempo
 
     // Idempotent: a redundant trigger call for the same merge must not mint
     // a second batch.
-    maybe_trigger_post_merge_review(&db, &publisher, &candidate, &probe).await;
+    maybe_trigger_post_merge_review(&db, &publisher, &candidate, &probe, None).await;
     assert_eq!(
         db.review_batches_for_cycle_root(&work_item_id)
             .unwrap()
@@ -176,7 +180,7 @@ async fn skips_when_only_head_ref_oid_is_available() {
     let candidate = candidate(product_id, work_item_id.clone(), pr);
     let probe = merged_probe(pr, None, Some("head-sha-1"));
 
-    maybe_trigger_post_merge_review(&db, &publisher, &candidate, &probe).await;
+    maybe_trigger_post_merge_review(&db, &publisher, &candidate, &probe, None).await;
 
     assert_eq!(
         db.review_batches_for_cycle_root(&work_item_id)
@@ -202,7 +206,7 @@ async fn skips_when_neither_merge_commit_nor_head_sha_is_available() {
     let candidate = candidate(product_id, work_item_id.clone(), pr);
     let probe = merged_probe(pr, None, None);
 
-    maybe_trigger_post_merge_review(&db, &publisher, &candidate, &probe).await;
+    maybe_trigger_post_merge_review(&db, &publisher, &candidate, &probe, None).await;
 
     assert_eq!(
         db.review_batches_for_cycle_root(&work_item_id)
@@ -252,6 +256,7 @@ async fn review_minted_families_are_skipped() {
                 &publisher,
                 &candidate(product_id, item, pr),
                 &merged_probe(pr, Some("merged"), Some("head")),
+                None,
             )
             .await;
             assert_eq!(
@@ -312,6 +317,7 @@ async fn legacy_review_provenance_is_resolved_through_the_verdict_batch() {
         &RecordingPublisher::default(),
         &candidate(product, followup.clone(), pr),
         &merged_probe(pr, Some("followup-merge"), Some("followup-head")),
+        None,
     )
     .await;
     assert!(
@@ -319,4 +325,60 @@ async fn legacy_review_provenance_is_resolved_through_the_verdict_batch() {
             .unwrap()
             .is_none(),
     );
+}
+
+#[tokio::test]
+async fn size_treatment_uses_frozen_metadata_and_preserves_deep_profile() {
+    for (lines, files, flags, eligible) in [
+        (1_000, 25, 0, false),
+        (1_001, 25, 0, true),
+        (0, 26, 0, true),
+        (399, 1, 2, false),
+        (400, 1, 2, true),
+        (400, 1, 1, false),
+    ] {
+        for treated in [false, true] {
+            let dir = tempdir().unwrap();
+            let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+            let pr = "https://github.com/foo/bar/pull/600";
+            let (product_id, root) = make_chore_in_review(&db, "size-policy", pr);
+            let mut snapshot = classification(ReviewProfile::Deep);
+            snapshot.additions = Some(lines);
+            snapshot.deletions = Some(0);
+            snapshot.changed_files = (0..files).map(|i| format!("src/file_{i}.rs")).collect();
+            snapshot.complexity_flags = [
+                boss_protocol::ReviewComplexityFlag::DatabaseSchemaMigration,
+                boss_protocol::ReviewComplexityFlag::AuthPermissionsSandbox,
+            ]
+            .into_iter()
+            .take(flags)
+            .collect();
+            seed_classification(&db, &root, "head", snapshot.clone());
+            let host = NoopSweepHost {
+                size_eligible_family: treated.then(|| root.clone()),
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                maybe_trigger_post_merge_review(
+                    &db,
+                    &RecordingPublisher::default(),
+                    &candidate(product_id.clone(), root.clone(), pr),
+                    &merged_probe(pr, Some("merged"), Some("head")),
+                    Some(&host),
+                )
+                .await;
+            }
+            let batch = db
+                .review_batch_for_target(&root, ReviewBatchPhase::PostMerge, "merged")
+                .unwrap();
+            assert_eq!(
+                batch.is_some(),
+                !treated || eligible,
+                "{lines} {files} {flags} treated={treated}"
+            );
+            if let Some(batch) = batch {
+                assert_eq!(batch.classification, snapshot);
+            }
+        }
+    }
 }
