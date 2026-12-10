@@ -461,11 +461,23 @@ mod tests {
         if let WorkItem::Chore(task) = &mut item {
             task.driver = Some("agy".into());
         }
+        // The real Agy plan is host-local. Reuse the remote-driver fixture
+        // to exercise composition and persistence for its channel-less slug.
+        let mut descriptor = crate::driver::test_support::stub_descriptor();
+        descriptor.name = "agy";
+        let stub = crate::driver::test_support::StubDriver::new(
+            descriptor,
+            crate::driver::CapabilitySet::new([crate::driver::Capability::Spawn]),
+        )
+        .with_remote_spawn_host_independent(true)
+        .with_hooks_in_worker_settings(true);
+        let registry = DriverRegistry::default().with_driver("agy", std::sync::Arc::new(stub));
         let mut arms = ExperimentArmSet::new();
         arms.insert(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, ExperimentArm::Treatment);
         let spawn = compose_remote_spawn(
             ComposeRemoteSpawn::builder()
                 .db(&db)
+                .driver_registry(&registry)
                 .worker_id("worker")
                 .host_id("spoke")
                 .execution(&execution)
