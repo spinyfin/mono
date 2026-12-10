@@ -338,32 +338,24 @@ impl WorkDb {
         Ok(())
     }
 
-    pub fn end_merge_intent_after_structured_review(
+    /// Persist a structured repair-review finding, keep the standing merge
+    /// request held for `head`, and raise a plain-language decision chore
+    /// atomically.
+    pub fn hold_merge_intent_after_structured_review(
         &self,
         intent_id: &str,
         head: &str,
         review: &boss_protocol::MergeRepairReview,
     ) -> Result<()> {
         anyhow::ensure!(review.is_valid(), "invalid compact repair review");
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let detail = serde_json::to_string(review)?;
-        tx.execute(
-            "UPDATE merge_intent_review_attempts SET error_class = NULL, detail = ?3
-             WHERE intent_id = ?1 AND head_sha = ?2",
-            params![intent_id, head, detail],
-        )?;
-        crate::merge_intent::end_by_id(
-            &tx,
+        let detail_json = serde_json::to_string(review)?;
+        let _ = crate::merge_intent_decision::hold_merge_intent_for_owner_decision_with_attempt(
+            self,
             intent_id,
-            &MergeIntentEnd {
-                status: boss_protocol::MERGE_INTENT_NEEDS_REVIEW,
-                reason: boss_protocol::MERGE_INTENT_REASON_NO_DECISION,
-                detail: Some(format!("Review before merging: {}", review.summary)),
-                decided_head_sha: Some(head.to_owned()),
-            },
+            Some(head),
+            &review.summary,
+            crate::merge_intent_decision::ReviewAttemptUpdate::StructuredReviewJson(&detail_json),
         )?;
-        tx.commit()?;
         Ok(())
     }
 

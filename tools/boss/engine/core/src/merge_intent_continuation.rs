@@ -45,7 +45,7 @@ pub(super) async fn assess(
             };
         }
         Ok(Decision::StructuredNeedsReview(review)) => {
-            db.end_merge_intent_after_structured_review(&intent.id, head, &review)?;
+            db.hold_merge_intent_after_structured_review(&intent.id, head, &review)?;
             return Ok(Assessment::Progress);
         }
         Ok(Decision::NeedsReview(detail)) => {

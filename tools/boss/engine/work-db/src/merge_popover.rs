@@ -1,9 +1,9 @@
 //! One current merge outcome, rather than a concatenation of historical facts.
 use boss_protocol::{
-    MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED, MERGE_INTENT_REASON_BLOCKED,
-    MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION, MERGE_INTENT_REASON_CHANGES_REQUESTED,
-    MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_PARKED, MERGE_INTENT_REASON_REMERGE_LIMIT,
-    MERGE_INTENT_REASON_REMERGE_REFUSED, MERGE_INTENT_REASON_REMERGE_UNANSWERED,
+    MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED, MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
+    MERGE_INTENT_REASON_BLOCKED, MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
+    MERGE_INTENT_REASON_CHANGES_REQUESTED, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_PARKED,
+    MERGE_INTENT_REASON_REMERGE_LIMIT, MERGE_INTENT_REASON_REMERGE_REFUSED, MERGE_INTENT_REASON_REMERGE_UNANSWERED,
     MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, MergeIntent, MergePopoverStatus, Task, TaskRuntime,
 };
 use std::collections::HashMap;
@@ -44,7 +44,10 @@ fn load_reviews(
         .iter()
         .chain(chores)
         .filter_map(|t| t.merge_intent.as_ref())
-        .filter(|i| i.status == MERGE_INTENT_NEEDS_REVIEW)
+        .filter(|i| {
+            i.status == MERGE_INTENT_NEEDS_REVIEW
+                || (i.is_active() && i.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION))
+        })
         .map(|i| serde_json::json!({"id": i.id, "head": i.decided_head_sha}))
         .collect();
     if ids.is_empty() {
@@ -170,13 +173,18 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
     let rereview_pending = task.ai_reviewing
         || matches!(task.ai_review_state.as_deref(), Some("reviewing" | "review_queued"))
         || task.review_blocked_category.as_deref() == Some("review_readmission_pending");
+    let awaiting_owner_intent = task
+        .merge_intent
+        .as_ref()
+        .filter(|i| i.is_active() && i.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION));
     // Only a pending review decision outranks the current pull request state.
     // Invalidated and lapsed requests are reported further down, once nothing
     // more specific applies.
     if !task.has_in_progress_revision
         && !stopped_conflict
         && !rereview_pending
-        && let Some(intent) = ended_intent.filter(|i| i.status == MERGE_INTENT_NEEDS_REVIEW)
+        && let Some(intent) =
+            awaiting_owner_intent.or_else(|| ended_intent.filter(|i| i.status == MERGE_INTENT_NEEDS_REVIEW))
     {
         return resolve_ended_intent(task, intent, blocking.map(|b| b.status_line.as_str()), "attention");
     }
@@ -588,7 +596,9 @@ pub(crate) fn resolve_ended_intent(
         _ => {}
     }
 
-    if intent.status == MERGE_INTENT_NEEDS_REVIEW {
+    if intent.status == MERGE_INTENT_NEEDS_REVIEW
+        || (intent.is_active() && intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION))
+    {
         return resolve_needs_review_detail(task, raw);
     }
 

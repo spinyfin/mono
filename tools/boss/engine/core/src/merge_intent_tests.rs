@@ -2529,26 +2529,39 @@ async fn semantic_review_ends_definitive_failures_and_remembers_exact_head_appro
             }
             Decision::StructuredNeedsReview(finding) => {
                 assert!(f.github.merges().is_empty());
-                assert!(f.standing().is_none());
-                let shown = f.on_card().unwrap();
+                let held = f
+                    .standing()
+                    .expect("structured repair review hold must keep the intent and ask the owner");
                 assert_eq!(
-                    shown.detail.as_deref(),
+                    held.reason.as_deref(),
+                    Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+                );
+                assert_eq!(
+                    held.detail.as_deref(),
                     Some(format!("Review before merging: {}", finding.summary).as_str())
                 );
-                let stored: String =
+                assert_eq!(
+                    f.open_decision_chores().len(),
+                    1,
+                    "a plain-language owner decision chore must be raised for structured review"
+                );
+                let (error_class, stored): (Option<String>, String) =
                     f.db.connect()
                         .unwrap()
                         .query_row(
-                            "SELECT detail FROM merge_intent_review_attempts WHERE intent_id = ?1 AND head_sha = ?2",
-                            rusqlite::params![shown.id, FIXED],
-                            |row| row.get(0),
+                            "SELECT error_class, detail FROM merge_intent_review_attempts WHERE intent_id = ?1 AND head_sha = ?2",
+                            rusqlite::params![held.id, FIXED],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
                         )
                         .unwrap();
+                assert_eq!(error_class, None);
                 assert_eq!(
                     serde_json::from_str::<boss_protocol::MergeRepairReview>(&stored).unwrap(),
                     finding
                 );
+                // Re-running settle on the same head is idempotent (no duplicate model call or chore).
                 settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
+                assert_eq!(f.open_decision_chores().len(), 1);
             }
             Decision::NeedsReview(detail) => {
                 assert!(f.github.merges().is_empty());
