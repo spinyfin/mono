@@ -197,18 +197,25 @@ pub enum SubprocessOutcome {
     Finished,
     /// Killed after exceeding its wall-clock limit.
     TimedOut,
-    /// Polling or draining its output failed before it produced a result.
-    Failed,
+    /// The process did not succeed.
+    Failed {
+        /// Exit code when the process exited. `None` if it was killed, died
+        /// on a signal, or polling/draining failed before a status existed.
+        exit_status: Option<i32>,
+    },
 }
 
 impl SubprocessOutcome {
-    /// Mark the label so the slowest commands (the ones that ran out of time)
-    /// are visibly distinct from ones that completed.
+    /// Mark the label so the slowest commands (the ones that ran out of time
+    /// or failed) are visibly distinct from ones that completed.
     fn decorate(self, label: String) -> String {
         match self {
             Self::Finished => label,
             Self::TimedOut => format!("{label} [timed out]"),
-            Self::Failed => format!("{label} [failed]"),
+            Self::Failed {
+                exit_status: Some(code),
+            } => format!("{label} [failed, exit {code}]"),
+            Self::Failed { exit_status: None } => format!("{label} [failed]"),
         }
     }
 }
@@ -681,7 +688,14 @@ timings:               0.050s  rustfmt x2
             SubprocessOutcome::TimedOut.decorate("bazel build".into()),
             "bazel build [timed out]"
         );
-        assert_eq!(SubprocessOutcome::Failed.decorate("rustfmt".into()), "rustfmt [failed]");
+        assert_eq!(
+            SubprocessOutcome::Failed { exit_status: None }.decorate("rustfmt".into()),
+            "rustfmt [failed]"
+        );
+        assert_eq!(
+            SubprocessOutcome::Failed { exit_status: Some(2) }.decorate("rustfmt".into()),
+            "rustfmt [failed, exit 2]"
+        );
     }
 
     #[test]

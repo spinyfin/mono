@@ -91,3 +91,8 @@ rand = { workspace = true }
 rsa = { workspace = true }
 wat = { workspace = true }
 wiremock = { workspace = true }
+
+# Enabled through Bazel `rustc_flags` (`--cfg=checkleft_with_repobin_cache`).
+# Declared here so crates.io / `cargo` builds do not emit unexpected_cfgs.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(checkleft_with_repobin_cache)'] }

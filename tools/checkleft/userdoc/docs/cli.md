@@ -105,6 +105,10 @@ timings:               19 more checks, each under 0.005s
   workspace) or **discarded its analysis cache** (the command's options
   differed from the previous command's). Neither shows up in the command line,
   and either can make a fully cached build slow.
+- A subprocess that **exits non-zero** is marked `[failed, exit N]` with the
+  exit status, and one that **times out** is marked `[timed out]`. A check may
+  still treat a non-zero exit as findings rather than an execution error; the
+  mark is so the report does not look like a successful command.
 
 ## `list`
 

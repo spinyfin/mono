@@ -138,6 +138,147 @@ pub(crate) fn compute_env_key(
     Some(hex_digest(hasher))
 }
 
+/// Like [`compute_env_key`], but the lockfile contribution is only the lines
+/// that mention the external module `target` lives in.
+///
+/// `rustfmt` and `buildifier` are `@repo//...` labels. A rebase that only
+/// rewrites unrelated `MODULE.bazel.lock` facts must not force a rebuild of
+/// those tools: the binary is the same. Cargo workspace inputs are omitted
+/// for the same reason — they cannot change a prebuilt external tool.
+///
+/// `MODULE.bazel` itself, `.bazelversion`, patches it references, flags, and
+/// the host toolchain still contribute, so a pin or toolchain change misses.
+pub(crate) fn compute_external_tool_env_key(
+    cache_version: u32,
+    repo_root: &Path,
+    target: &str,
+    build_flags: &[String],
+    startup_flags: &[String],
+) -> Option<String> {
+    let module = bzlmod_repo_from_label(target)?;
+    let mut hasher = Sha256::new();
+    update_framed(&mut hasher, "cache_version", &cache_version.to_le_bytes());
+    update_framed(&mut hasher, "target", target.as_bytes());
+    update_framed(&mut hasher, "host_os", env::consts::OS.as_bytes());
+    update_framed(&mut hasher, "host_arch", env::consts::ARCH.as_bytes());
+    update_framed(&mut hasher, "env_key_inputs", b"external_tool");
+    update_framed(&mut hasher, "external_module", module.as_bytes());
+
+    #[cfg(target_os = "macos")]
+    hash_macos_xcode_identity(&mut hasher, Path::new("/var/db/xcode_select_link"));
+
+    update_framed(
+        &mut hasher,
+        "build_flags_count",
+        &(build_flags.len() as u64).to_le_bytes(),
+    );
+    for flag in build_flags {
+        update_framed(&mut hasher, "build_flag", flag.as_bytes());
+    }
+
+    let bazelrc_lines = collect_effective_bazelrc_lines(
+        repo_root,
+        startup_flags,
+        env::var_os("HOME").map(PathBuf::from).as_deref(),
+    );
+    update_framed(
+        &mut hasher,
+        "bazelrc_count",
+        &(bazelrc_lines.len() as u64).to_le_bytes(),
+    );
+    for line in &bazelrc_lines {
+        update_framed(&mut hasher, "bazelrc_line", line.as_bytes());
+    }
+
+    let inherited_vars = collect_inherited_env_vars(build_flags, &bazelrc_lines);
+    update_framed(
+        &mut hasher,
+        "inherited_env_count",
+        &(inherited_vars.len() as u64).to_le_bytes(),
+    );
+    for name in &inherited_vars {
+        update_framed(&mut hasher, "inherited_env_name", name.as_bytes());
+        match env::var_os(name) {
+            Some(val) => update_framed(&mut hasher, "inherited_env_val:present", val.as_bytes()),
+            None => update_framed(&mut hasher, "inherited_env_val:absent", b""),
+        }
+    }
+
+    for rel in WORKSPACE_ROOT_INPUTS {
+        if matches!(*rel, "Cargo.toml" | "Cargo.lock") {
+            continue;
+        }
+        update_framed(&mut hasher, "workspace_input_path", rel.as_bytes());
+        if *rel == "MODULE.bazel.lock" {
+            match fs::read_to_string(repo_root.join(rel)) {
+                Ok(lockfile) => {
+                    update_framed(
+                        &mut hasher,
+                        "workspace_input:module_pin",
+                        lockfile_module_pin(&lockfile, &module).as_bytes(),
+                    );
+                }
+                Err(_) => update_framed(&mut hasher, "workspace_input:absent", b""),
+            }
+            continue;
+        }
+        match file_sha256(&repo_root.join(rel)) {
+            Some(sha) => update_framed(&mut hasher, "workspace_input:present", sha.as_bytes()),
+            None => update_framed(&mut hasher, "workspace_input:absent", b""),
+        }
+    }
+
+    let module_refs = collect_module_bazel_referenced_files(repo_root);
+    update_framed(
+        &mut hasher,
+        "module_refs_count",
+        &(module_refs.len() as u64).to_le_bytes(),
+    );
+    for rel in &module_refs {
+        update_framed(&mut hasher, "module_ref_path", rel.as_bytes());
+        match file_sha256(&repo_root.join(rel)) {
+            Some(sha) => update_framed(&mut hasher, "module_ref:present", sha.as_bytes()),
+            None => update_framed(&mut hasher, "module_ref:absent", b""),
+        }
+    }
+
+    if is_stamped_build(build_flags, &bazelrc_lines) {
+        let head = read_repo_head(repo_root)?;
+        update_framed(&mut hasher, "stamp:enabled", head.as_bytes());
+    } else {
+        update_framed(&mut hasher, "stamp:disabled", b"");
+    }
+
+    Some(hex_digest(hasher))
+}
+
+/// Bzlmod repository name from an external label (`@repo//...` or `@@repo+//...`).
+/// Main-repository labels (`//...`, `@//...`) return `None`.
+pub(crate) fn bzlmod_repo_from_label(target: &str) -> Option<String> {
+    let rest = target.strip_prefix("@@").or_else(|| target.strip_prefix('@'))?;
+    let repo = rest.split("//").next()?.trim();
+    if repo.is_empty() {
+        return None;
+    }
+    Some(repo.trim_end_matches('+').to_string())
+}
+
+/// Digest of the lockfile lines that mention `module`. Unrelated facts that a
+/// lockfile-only rebase rewrites do not contribute.
+pub(crate) fn lockfile_module_pin(lockfile: &str, module: &str) -> String {
+    let mut hasher = Sha256::new();
+    update_framed(&mut hasher, "module", module.as_bytes());
+    let mut n: u64 = 0;
+    for line in lockfile.lines() {
+        if line.contains(module) {
+            update_framed(&mut hasher, "lock_line", line.as_bytes());
+            n += 1;
+        }
+    }
+    update_framed(&mut hasher, "lock_line_count", &n.to_le_bytes());
+    hex_digest(hasher)
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn hash_macos_xcode_identity(hasher: &mut Sha256, link_path: &Path) {
     match fs::read_link(link_path) {
@@ -881,8 +1022,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        collect_effective_bazelrc_lines, collect_module_bazel_referenced_files, compute_env_key, list_package_files,
-        parse_bazelignore,
+        bzlmod_repo_from_label, collect_effective_bazelrc_lines, collect_module_bazel_referenced_files,
+        compute_env_key, compute_external_tool_env_key, list_package_files, lockfile_module_pin, parse_bazelignore,
     };
 
     #[test]
@@ -987,6 +1128,75 @@ mod tests {
 
         let refs = collect_module_bazel_referenced_files(&ws_a);
         assert!(refs.contains("third_party/patches/fix.patch"));
+    }
+
+    #[test]
+    fn bzlmod_repo_from_label_strips_canonical_plus() {
+        assert_eq!(
+            bzlmod_repo_from_label("@buildifier_prebuilt//:buildifier").as_deref(),
+            Some("buildifier_prebuilt")
+        );
+        assert_eq!(
+            bzlmod_repo_from_label("@rules_rust//tools/upstream_wrapper:rustfmt").as_deref(),
+            Some("rules_rust")
+        );
+        assert_eq!(
+            bzlmod_repo_from_label("@@rules_rust+//tools/upstream_wrapper:rustfmt").as_deref(),
+            Some("rules_rust")
+        );
+        assert_eq!(bzlmod_repo_from_label("//tools/checkleft:checkleft"), None);
+        assert_eq!(bzlmod_repo_from_label("@//tools:fmt"), None);
+    }
+
+    #[test]
+    fn lockfile_module_pin_ignores_unrelated_facts() {
+        let before = "{\n  \"lockFileVersion\": 28,\n  \"other\": 1\n}\n";
+        let after = "{\n  \"lockFileVersion\": 28,\n  \"other\": 2\n}\n";
+        assert_eq!(
+            lockfile_module_pin(before, "buildifier_prebuilt"),
+            lockfile_module_pin(after, "buildifier_prebuilt")
+        );
+        let touched = "{\n  \"lockFileVersion\": 28,\n  \"modules/buildifier_prebuilt/7.3.1\": \"abc\"\n}\n";
+        assert_ne!(
+            lockfile_module_pin(before, "buildifier_prebuilt"),
+            lockfile_module_pin(touched, "buildifier_prebuilt")
+        );
+    }
+
+    #[test]
+    fn external_tool_env_key_survives_unrelated_lockfile_edits() {
+        let temp = TempDir::new().unwrap();
+        let ws = temp.path();
+        fs::write(ws.join(".bazelversion"), "9.3.3\n").unwrap();
+        fs::write(ws.join("MODULE.bazel"), "module(name = \"m\")\n").unwrap();
+        fs::write(
+            ws.join("MODULE.bazel.lock"),
+            "{\n  \"other\": 1,\n  \"modules/buildifier_prebuilt/7.3.1\": \"abc\"\n}\n",
+        )
+        .unwrap();
+        fs::write(ws.join("Cargo.lock"), "version = 4\n").unwrap();
+        let target = "@buildifier_prebuilt//:buildifier";
+        let before = compute_external_tool_env_key(5, ws, target, &[], &[]).unwrap();
+
+        fs::write(
+            ws.join("MODULE.bazel.lock"),
+            "{\n  \"other\": 2,\n  \"modules/buildifier_prebuilt/7.3.1\": \"abc\"\n}\n",
+        )
+        .unwrap();
+        fs::write(ws.join("Cargo.lock"), "version = 4\n# crate bump\n").unwrap();
+        let after_unrelated = compute_external_tool_env_key(5, ws, target, &[], &[]).unwrap();
+        assert_eq!(
+            before, after_unrelated,
+            "unrelated lockfile and Cargo.lock edits must not change an external tool key"
+        );
+
+        fs::write(
+            ws.join("MODULE.bazel.lock"),
+            "{\n  \"other\": 2,\n  \"modules/buildifier_prebuilt/7.3.1\": \"def\"\n}\n",
+        )
+        .unwrap();
+        let after_pin = compute_external_tool_env_key(5, ws, target, &[], &[]).unwrap();
+        assert_ne!(before, after_pin, "changing the module's own lockfile pin must miss");
     }
 
     #[test]

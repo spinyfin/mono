@@ -143,7 +143,7 @@ pub(crate) fn output_with_timeout(
                     command,
                     started.elapsed(),
                     &stderr_reader.snapshot(),
-                    crate::timings::SubprocessOutcome::Failed,
+                    crate::timings::SubprocessOutcome::Failed { exit_status: None },
                 );
                 return Err(err).context("failed to poll subprocess status");
             }
@@ -159,7 +159,7 @@ pub(crate) fn output_with_timeout(
                     if kill_result.is_ok() {
                         crate::timings::SubprocessOutcome::TimedOut
                     } else {
-                        crate::timings::SubprocessOutcome::Failed
+                        crate::timings::SubprocessOutcome::Failed { exit_status: None }
                     },
                 );
                 if let Err(err) = kill_result {
@@ -194,7 +194,7 @@ pub(crate) fn output_with_timeout(
             command,
             started.elapsed(),
             stderr,
-            crate::timings::SubprocessOutcome::Failed,
+            crate::timings::SubprocessOutcome::Failed { exit_status: None },
         );
     };
     let stderr_so_far = stderr_reader.snapshot();
@@ -223,7 +223,13 @@ pub(crate) fn output_with_timeout(
         command,
         started.elapsed(),
         &stderr,
-        crate::timings::SubprocessOutcome::Finished,
+        if status.success() {
+            crate::timings::SubprocessOutcome::Finished
+        } else {
+            crate::timings::SubprocessOutcome::Failed {
+                exit_status: status.code(),
+            }
+        },
     );
     Ok(Output { status, stdout, stderr })
 }

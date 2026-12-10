@@ -430,6 +430,20 @@ pub(super) fn bazel_resolve_command(repo_root: &Path, launcher: &Path, target: &
     bazel_resolve_command_with_ci_flags(repo_root, launcher, target, build, &super::ci_bazel_flags())
 }
 
+/// Startup flags for a tool-resolution Bazel command. External-repository
+/// labels use repobin's dedicated tool output base so they do not share the
+/// workspace server. Main-repository labels and CI keep the step's daemon.
+fn tool_resolution_startup_flags(repo_root: &Path, target: &str) -> Vec<String> {
+    #[cfg(checkleft_with_repobin_cache)]
+    {
+        if is_external_repository_label(target) {
+            return repobin::tool_cache::resolution_startup_flags(repo_root);
+        }
+    }
+    let _ = (repo_root, target);
+    super::ci_bazel_startup_flags()
+}
+
 /// As [`bazel_resolve_command`], with the CI per-command flags passed in so they can be pinned in tests.
 pub(super) fn bazel_resolve_command_with_ci_flags(
     repo_root: &Path,
@@ -440,7 +454,7 @@ pub(super) fn bazel_resolve_command_with_ci_flags(
 ) -> Command {
     let mut command = Command::new(crate::external::environment::locate(launcher));
     command
-        .args(super::ci_bazel_startup_flags())
+        .args(tool_resolution_startup_flags(repo_root, target))
         .arg(if build { "build" } else { "cquery" })
         .args(ci_flags)
         .args(["--color=no", "--curses=no", "--noshow_progress"]);
@@ -465,10 +479,9 @@ pub(super) fn bazel_resolve_command_with_ci_flags(
     command
 }
 
-/// Workspace files that decide what a Bazel label resolves to: the module
-/// graph and its lock, the legacy workspace files, the Bazel version pin, and
-/// the workspace rc file. Their contents are part of the key a resolved
-/// executable is remembered under (see [`resolve_bazel_target_executable`]).
+/// Workspace files hashed into the in-process key when the on-disk tool cache
+/// is not compiled in (crates.io builds). The in-repo binary keys on the
+/// per-module lockfile pin instead (see [`tool_cache_key`]).
 const BAZEL_RESOLUTION_INPUTS: &[&str] = &[
     "MODULE.bazel",
     "MODULE.bazel.lock",
@@ -530,13 +543,15 @@ fn bazel_resolution_inputs_sha256(repo_root: &Path) -> String {
 /// that arrive while it runs wait for it and reuse the path. A warm hit for
 /// rustfmt or buildifier does not take the server at all.
 ///
-/// The on-disk entry is keyed on the label and on every input that decides
-/// what that label resolves to (the key in `tools/repobin/src/dispatch_cache.rs`).
-/// A pass that rewrites one of them is followed by a fresh resolution. A label
-/// in the main repository is never remembered: its BUILD files, sources and
-/// loaded `.bzl` files are inputs that no fixed file list covers, and a
-/// `checkleft fix` pass may rewrite them. A failed resolution is not
-/// remembered: the next caller tries again and reports its own error.
+/// The on-disk entry is keyed on the label, the host toolchain, `MODULE.bazel`,
+/// and the lockfile lines that mention that external module — not the whole
+/// `MODULE.bazel.lock`. A lockfile-only rebase that does not change the
+/// module still hits. A miss builds in a dedicated output base so it does
+/// not wait on the workspace Bazel server. A label in the main repository is
+/// never remembered: its BUILD files, sources and loaded `.bzl` files are
+/// inputs that no fixed file list covers, and a `checkleft fix` pass may
+/// rewrite them. A failed resolution is not remembered: the next caller
+/// tries again and reports its own error.
 pub(crate) fn resolve_bazel_target_executable(
     repo_root: &Path,
     target: &str,
@@ -661,6 +676,8 @@ fn resolve_bazel_target_executable_with_tracker(
     }
 
     let _in_flight = ResolutionInFlight::enter(in_flight);
+    #[cfg(checkleft_with_repobin_cache)]
+    let _output_base = repobin::tool_cache::hold_resolution_output_base(repo_root, target);
     let key = ResolvedToolKey {
         repo_root: repo_root.to_owned(),
         target: target.to_owned(),
@@ -847,6 +864,7 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         std::fs::write(repo.path().join(".bazelversion"), "9.3.3\n").unwrap();
         std::fs::write(repo.path().join("MODULE.bazel"), "module(name = \"m\")\n").unwrap();
+        std::fs::write(repo.path().join("MODULE.bazel.lock"), "{\"other\": 0}\n").unwrap();
         let log = repo.path().join("bazel.log");
         let launcher = fake_bazel(repo.path(), &log);
         let resolve = |target: &str| {
@@ -881,7 +899,15 @@ mod tests {
         std::fs::write(repo.path().join("README.md"), "unrelated\n").unwrap();
         resolve("@tools//:fmt").unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 4);
-        std::fs::write(repo.path().join("MODULE.bazel.lock"), "{}\n").unwrap();
+        // A lockfile-only rewrite that does not mention this module still hits.
+        std::fs::write(repo.path().join("MODULE.bazel.lock"), "{\"other\": 1}\n").unwrap();
+        resolve("@tools//:fmt").unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 4);
+        std::fs::write(
+            repo.path().join("MODULE.bazel.lock"),
+            "{\"modules/tools/1\": \"abc\"}\n",
+        )
+        .unwrap();
         resolve("@tools//:fmt").unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 6);
     }
@@ -995,13 +1021,26 @@ mod tests {
             "a warm content-keyed hit must not ask Bazel"
         );
 
-        std::fs::write(repo.path().join("MODULE.bazel.lock"), "{}\n# changed\n").unwrap();
+        std::fs::write(repo.path().join("MODULE.bazel.lock"), "{\"other\": 1}\n").unwrap();
+        clear_resolved_tools_for(repo.path());
+        resolve().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().lines().count(),
+            2,
+            "an unrelated lockfile rewrite must still hit"
+        );
+
+        std::fs::write(
+            repo.path().join("MODULE.bazel.lock"),
+            "{\"modules/tools/1\": \"abc\"}\n",
+        )
+        .unwrap();
         clear_resolved_tools_for(repo.path());
         resolve().unwrap();
         assert_eq!(
             std::fs::read_to_string(&log).unwrap().lines().count(),
             4,
-            "a lockfile change must miss the cache and rebuild"
+            "a lockfile change that touches this module must miss and rebuild"
         );
     }
 
