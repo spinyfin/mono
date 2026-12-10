@@ -26,7 +26,7 @@ Bundled coordinator adapter:
   claude-agent-acp 0.110.0 is included; no Node or adapter install is needed.
   It runs the installed claude CLI and uses its login.
   BOSS_COORDINATOR_ACP_ADAPTER_CMD can override the bundled adapter.
-  Native chat is off by default; enable the coordinator_native_chat feature flag to try it.
+  Native chat is on by default; disable the coordinator_native_chat feature flag to return to the terminal coordinator.
 
 Optional tools:
 

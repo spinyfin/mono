@@ -274,6 +274,11 @@ async fn fixture(timeout: Duration) -> Fixture {
             .build(),
     )
     .unwrap();
+    // These tests exercise the terminal backend, which is no longer the default.
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_NATIVE_CHAT_FLAG, false)
+        .unwrap();
     state
         .work_db
         .record_coordinator_tmux_spawn_intent("boss-coordinator", TOKEN, "opus", None)
