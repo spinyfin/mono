@@ -853,6 +853,7 @@ extension ChatViewModel {
         case .mergeWhenReadyAccepted(let workItemID, let requestID, _, let action):
             guard let requestID, mergeRequestIDsByTaskID[workItemID] == requestID else { break }
             recordMergeAcknowledgement(for: workItemID)
+            let originatedInViewerWindow = mergeRevisionConfirmationOrigins[workItemID] == .reviewGuideViewer
             clearMergeRevisionConfirmation(for: workItemID)
             // Engine successfully initiated the merge. Clear the in-flight
             // guard so the button re-enables if the user wants to retry.
@@ -861,6 +862,9 @@ extension ChatViewModel {
             // state will arrive shortly.
             mergingWhenReadyIDs.remove(workItemID)
             mergeRevisionConfirmationOrigins.removeValue(forKey: workItemID)
+            if originatedInViewerWindow, isReviewGuideViewerWindowOpen {
+                reviewGuideViewerCloseRequest += 1
+            }
             mergeErrorNoticesByTaskID.removeValue(forKey: workItemID)
             mergeFeedbackNotice = MergeFeedbackNotice(
                 taskID: workItemID,

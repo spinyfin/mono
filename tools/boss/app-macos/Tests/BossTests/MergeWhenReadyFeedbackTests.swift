@@ -732,3 +732,34 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
         }
     }
 }
+
+@MainActor
+final class ReviewGuideWindowCloseTests: XCTestCase {
+    private func accept(_ model: ChatViewModel, origin: ChatViewModel.MergeRevisionConfirmationOrigin, windowOpen: Bool) {
+        model.isReviewGuideViewerWindowOpen = windowOpen
+        model.mergeRequestIDsByTaskID["card"] = "r1"
+        model.mergeRevisionConfirmationOrigins["card"] = origin
+        model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: "card", requestID: "r1", prURL: "u", action: "merge_requested"))
+    }
+
+    func testAcceptFromViewerWindowRequestsClose() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        accept(model, origin: .reviewGuideViewer, windowOpen: true)
+        XCTAssertEqual(model.reviewGuideViewerCloseRequest, 1)
+    }
+
+    func testAcceptFromBoardOrInlineGuideDoesNotClose() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        accept(model, origin: .board, windowOpen: true)
+        XCTAssertEqual(model.reviewGuideViewerCloseRequest, 0)
+    }
+
+    func testStaleReplyDoesNotClose() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        model.isReviewGuideViewerWindowOpen = true
+        model.mergeRequestIDsByTaskID["card"] = "r1"
+        model.mergeRevisionConfirmationOrigins["card"] = .reviewGuideViewer
+        model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: "card", requestID: "other", prURL: "u", action: "merge_requested"))
+        XCTAssertEqual(model.reviewGuideViewerCloseRequest, 0)
+    }
+}

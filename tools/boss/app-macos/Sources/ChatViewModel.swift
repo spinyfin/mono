@@ -1591,6 +1591,11 @@ final class ChatViewModel: ObservableObject {
     /// is false so a confirmation always has a window to present in.
     @Published var isReviewGuideViewerWindowOpen = false
 
+    /// Bumped when a merge request made from the review-guide window is
+    /// accepted by the engine; the window observes it and closes itself.
+    /// Inline guides and the board never bump it.
+    @Published var reviewGuideViewerCloseRequest = 0
+
     /// Set once `MergeConfirmationRequired` reports open revisions blocking
     /// an in-flight merge attempt — see `MergeRevisionConfirmation`.
     @Published var pendingMergeRevisionConfirmation: MergeRevisionConfirmation?
