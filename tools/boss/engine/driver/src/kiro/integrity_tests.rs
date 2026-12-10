@@ -540,6 +540,49 @@ async fn untracked_out_of_workspace_foreign_layer_and_unexpected_kind_steering_a
         ),
     ];
 
+    // Rust/Python parity matrix: URI shapes and `value.uri` types that must be
+    // rejected identically by both verifiers.
+    let root_uri = path_to_file_uri(&ws_canon.join("AGENTS.md"));
+    let mut rejected_items = rejected_items;
+    for (label, bad_uri) in [
+        ("semicolon in uri path", format!("{root_uri};x")),
+        ("query in uri", format!("{root_uri}?q=1")),
+        ("fragment in uri", format!("{root_uri}#frag")),
+        ("backslash in uri", root_uri.replace("/AGENTS.md", "\\AGENTS.md")),
+        (
+            "dot-dot segment in uri",
+            root_uri.replace("/AGENTS.md", "/tools/../AGENTS.md"),
+        ),
+        (
+            "encoded dot-dot segment in uri",
+            root_uri.replace("/AGENTS.md", "/tools/%2e%2e/AGENTS.md"),
+        ),
+        ("encoded NUL in uri", format!("{root_uri}%00")),
+        ("foreign host in uri", root_uri.replace("file://", "file://example.com")),
+    ] {
+        rejected_items.push((
+            label,
+            json!({
+                "krn": "krn:workspace:ws:steering/AGENTS.md",
+                "layer": "workspace",
+                "standing": {"kind": "active"},
+                "readFrom": {"uri": bad_uri},
+            }),
+        ));
+    }
+    for (label, bad_value_uri) in [("non-string value.uri", json!(5)), ("null value.uri", Value::Null)] {
+        rejected_items.push((
+            label,
+            json!({
+                "krn": "krn:workspace:ws:steering/AGENTS.md",
+                "layer": "workspace",
+                "standing": {"kind": "active"},
+                "readFrom": {"uri": root_uri},
+                "value": {"uri": bad_value_uri},
+            }),
+        ));
+    }
+
     for (case_label, item) in rejected_items {
         overwrite_dump_steering_items(run_id, &session_id, vec![item]);
         let rust_err = verify_merged_configuration_dump(&manifest, &session_id)

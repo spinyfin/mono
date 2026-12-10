@@ -1191,59 +1191,36 @@ const REPO_STEERING_FILENAME: &str = "AGENTS.md";
 const FORBIDDEN_REPO_STEERING_ROOTS: &[&str] = &[".kiro", ".agents", ".amazonq", ".git", ".jj"];
 const WORKSPACE_VCS_ENUM_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn decode_hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
+/// Parse a Kiro `file://` resource URI into an absolute filesystem path.
+///
+/// Both verifiers (this one and the in-pane Python verifier) must agree on
+/// every input, so the contract is explicit: only `file:` URIs with an empty
+/// or `localhost` host are accepted, and any query, fragment, `;` parameter,
+/// backslash, NUL (literal or percent-encoded) or `.`/`..` path segment
+/// (literal or percent-encoded) is rejected rather than normalised away.
 fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    if rest.contains('?') || rest.contains('#') || rest.contains(';') {
+    if rest.contains(['?', '#', ';', '\\', '\0']) {
         return None;
     }
-    let encoded_path = if rest.starts_with('/') {
-        rest
-    } else {
-        let after_host = rest.strip_prefix("localhost")?;
-        if !after_host.starts_with('/') {
-            return None;
-        }
-        after_host
-    };
-
-    let bytes = encoded_path.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut idx = 0;
-    while idx < bytes.len() {
-        if bytes[idx] == b'%' {
-            if idx + 2 >= bytes.len() {
-                return None;
-            }
-            let hi = decode_hex_nibble(bytes[idx + 1])?;
-            let lo = decode_hex_nibble(bytes[idx + 2])?;
-            let byte = (hi << 4) | lo;
-            if byte == 0 {
-                return None;
-            }
-            decoded.push(byte);
-            idx += 3;
-        } else {
-            if bytes[idx] == 0 {
-                return None;
-            }
-            decoded.push(bytes[idx]);
-            idx += 1;
-        }
-    }
-    let path_str = String::from_utf8(decoded).ok()?;
-    if !path_str.starts_with('/') {
+    if rest
+        .split('/')
+        .any(|seg| matches!(seg.to_ascii_lowercase().replace("%2e", ".").as_str(), "." | ".."))
+    {
         return None;
     }
-    Some(PathBuf::from(path_str))
+    let url = url::Url::parse(uri).ok()?;
+    if url.scheme() != "file" || url.query().is_some() || url.fragment().is_some() {
+        return None;
+    }
+    if !matches!(url.host_str(), None | Some("") | Some("localhost")) {
+        return None;
+    }
+    let path = url.to_file_path().ok()?;
+    if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
+        return None;
+    }
+    Some(path)
 }
 
 fn is_strictly_within_workspace(candidate: &Path, workspace_canon: &Path) -> bool {
@@ -1335,6 +1312,12 @@ fn enumerate_tracked_workspace_paths(workspace_canon: &Path) -> anyhow::Result<V
         .collect())
 }
 
+/// "Tracked" means present in the last jj snapshot (`jj file list
+/// --ignore-working-copy`; the gate must not snapshot, which would mutate the
+/// workspace) or in the git index (`git ls-files`, which includes staged-only
+/// files). A worker-created `AGENTS.md` that Kiro loads before the next
+/// snapshot is therefore rejected, fail-closed.
+///
 /// Derive the expected workspace-layer steering file paths from repo-tracked
 /// `AGENTS.md` files (at root or nested directories) whose canonical target is
 /// a regular file strictly inside `workspace_canon`.
@@ -1501,18 +1484,19 @@ pub fn verify_merged_configuration_dump(manifest: &KiroIntegrityManifest, sessio
                 && target_path.is_file()
                 && is_strictly_within_workspace(target_path, &workspace_canon)
             {
+                // A present `value.uri` must be a string equal to `readFrom.uri`
+                // (matches the Python verifier); any other type is rejected.
                 let value_uri_ok = item
                     .get("value")
                     .and_then(|v| v.get("uri"))
-                    .and_then(|u| u.as_str())
-                    .is_none_or(|v_uri| v_uri == uri);
+                    .is_none_or(|u| u.as_str() == Some(uri));
                 if value_uri_ok {
                     continue;
                 }
             }
 
             bail!(
-                "kiro configuration integrity mismatch in {}: unexpected {rtype} resource {krn:?} from layer {layer:?} (uri={uri:?})",
+                "kiro configuration integrity mismatch in {}: unexpected {rtype} resource {krn:?} from layer {layer:?} (uri={uri:?}); workspace steering is admitted only for AGENTS.md files tracked in the last jj snapshot (or git index), so a newly created or renamed AGENTS.md must be snapshotted/committed first",
                 latest.display()
             );
         }
@@ -2202,12 +2186,17 @@ FORBIDDEN_REPO_STEERING_ROOTS = frozenset({".kiro", ".agents", ".amazonq", ".git
 
 
 def file_uri_to_path(uri: str):
+    # Must stay in lockstep with the Rust `file_uri_to_path`: reject query,
+    # fragment, `;`, backslash, NUL and `.`/`..` segments (even percent-encoded).
     if not isinstance(uri, str) or not uri.startswith("file://"):
         return None
-    parsed = urllib.parse.urlparse(uri)
-    if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
+    rest = uri[len("file://"):]
+    if any(ch in rest for ch in "?#;\\\x00"):
         return None
-    if parsed.params or parsed.query or parsed.fragment:
+    if any(seg.lower().replace("%2e", ".") in (".", "..") for seg in rest.split("/")):
+        return None
+    parsed = urllib.parse.urlparse(uri)
+    if parsed.scheme != "file" or parsed.netloc.lower() not in ("", "localhost"):
         return None
     raw_path = urllib.parse.unquote(parsed.path)
     if not raw_path.startswith("/") or "\x00" in raw_path:
@@ -2358,11 +2347,12 @@ def verify_dump(manifest: dict, session_id: str) -> None:
                 and is_strictly_within_workspace(resolved_target, ws_real)
             ):
                 val = item.get("value")
-                val_uri = val.get("uri") if isinstance(val, dict) else None
-                if val_uri is None or val_uri == uri:
+                if not isinstance(val, dict) or "uri" not in val or val["uri"] == uri:
                     continue
             raise IntegrityError(
-                f"unexpected {rtype} resource {item.get('krn')!r} from layer {layer!r} (uri={uri!r})"
+                f"unexpected {rtype} resource {item.get('krn')!r} from layer {layer!r} (uri={uri!r}); "
+                "workspace steering is admitted only for AGENTS.md files tracked in the last jj snapshot "
+                "(or git index), so a newly created or renamed AGENTS.md must be snapshotted/committed first"
             )
     if not saw_agent:
         raise IntegrityError("driver agent profile missing from KIRO_DUMP_CONFIGURATION report")
