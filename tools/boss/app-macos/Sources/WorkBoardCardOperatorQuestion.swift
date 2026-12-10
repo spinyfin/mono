@@ -69,9 +69,6 @@ struct OperatorQuestionBody: View {
     /// Shared with the sheet so a half-made multi-item selection is the same
     /// selection in both places.
     @State private var itemAnswers = OperatorItemAnswerState()
-    @State private var guidanceText = ""
-    @State private var linkingPrerequisiteChoice: String? = nil
-    @State private var prerequisiteText = ""
 
     var body: some View {
         OperatorQuestionContent(
@@ -115,6 +112,10 @@ struct OperatorQuestionContent: View {
     var onShowDetails: (() -> Void)? = nil
 
     private var isSummary: Bool { style == .summary }
+
+    @State private var guidanceText = ""
+    @State private var linkingPrerequisiteChoice: String? = nil
+    @State private var prerequisiteText = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
