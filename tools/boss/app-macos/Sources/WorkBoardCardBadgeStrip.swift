@@ -28,7 +28,7 @@ struct WorkBoardCardBadgeStripSlice: Equatable {
     let autoBlockTooltip: String
     let showsRepoChip: Bool
     let repoChip: RepoChipPresentation?
-    let showsAutomationBadge: Bool
+    let automationBadge: AutomationProvenancePresentation?
     let showsPlannerStagedBadge: Bool
     let showsExternalRefLink: Bool
     let externalRefLink: ExternalRefLinkPresentation?
@@ -61,7 +61,7 @@ struct WorkBoardCardBadgeStripSlice: Equatable {
         self.autoBlockTooltip = snapshot.autoBlockTooltip
         self.showsRepoChip = snapshot.showsRepoChip
         self.repoChip = snapshot.repoChip
-        self.showsAutomationBadge = snapshot.showsAutomationBadge
+        self.automationBadge = snapshot.automationBadge
         self.showsPlannerStagedBadge = snapshot.showsPlannerStagedBadge
         self.showsExternalRefLink = snapshot.showsExternalRefLink
         self.externalRefLink = snapshot.externalRefLink
@@ -82,6 +82,7 @@ struct WorkBoardCardBadgeStripSlice: Equatable {
 struct WorkBoardCardBadgeStrip: View, @MainActor Equatable {
     let slice: WorkBoardCardBadgeStripSlice
     var onDepBadgeHover: ((Bool) -> Void)? = nil
+    var onOpenAutomation: (() -> Void)? = nil
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.slice == rhs.slice }
 
@@ -130,12 +131,8 @@ struct WorkBoardCardBadgeStrip: View, @MainActor Equatable {
             if slice.showsRepoChip, let repoChip = slice.repoChip {
                 RepoChipView(presentation: repoChip)
             }
-            if slice.showsAutomationBadge {
-                Image(systemName: "wand.and.stars")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.purple)
-                    .help("Created by automation")
-                    .accessibilityLabel("Created by automation")
+            if let automation = slice.automationBadge {
+                AutomationProvenanceBadge(presentation: automation, onOpen: onOpenAutomation)
             }
             if slice.showsPlannerStagedBadge {
                 Image(systemName: "sparkle.magnifyingglass")

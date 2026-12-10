@@ -289,6 +289,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: attentions::lifecycle::migrate,
         },
         Migration {
+            id: schema_automation_provenance::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: schema_automation_provenance::migrate,
+        },
+        Migration {
             id: "20261118_1200_backfill_progression_launch_failed".into(),
             legacy_version: None,
             apply: |conn| {

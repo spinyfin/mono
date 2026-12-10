@@ -139,6 +139,10 @@ enum BossRevealCapture {
             BossCardStatusCapture.startCiExhaustedPopover(path: path)
             return
         }
+        if state == "automation-provenance" {
+            BossBadgeWidthCapture.startAutomationProvenance(path: path)
+            return
+        }
         if state == "badge-width" {
             BossBadgeWidthCapture.start(path: path)
             return

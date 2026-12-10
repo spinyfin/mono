@@ -1019,6 +1019,7 @@ mod github_api_usage_db;
 mod github_merge_intents;
 pub mod merge_conflict_handoff;
 mod merge_conflict_merging;
+mod schema_automation_provenance;
 mod schema_gatekeeper;
 mod schema_gatekeeper_guard;
 mod schema_gatekeeper_withdrawal;
