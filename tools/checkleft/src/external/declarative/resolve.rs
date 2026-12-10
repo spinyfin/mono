@@ -426,6 +426,7 @@ fn override_npm_binding(name: &str, requirement: &BinaryRequirement, npm: &toml:
 }
 
 /// Construct provisioning commands with canonical startup flags and environment.
+#[cfg(test)]
 pub(super) fn bazel_resolve_command(repo_root: &Path, launcher: &Path, target: &str, build: bool) -> Command {
     bazel_resolve_command_with_ci_flags(repo_root, launcher, target, build, &super::ci_bazel_flags())
 }
@@ -444,7 +445,8 @@ fn tool_resolution_startup_flags(repo_root: &Path, target: &str) -> Vec<String> 
     super::ci_bazel_startup_flags()
 }
 
-/// As [`bazel_resolve_command`], with the CI per-command flags passed in so they can be pinned in tests.
+/// Build a resolution command, with the CI per-command flags passed in so they can be pinned in tests.
+#[cfg(test)]
 pub(super) fn bazel_resolve_command_with_ci_flags(
     repo_root: &Path,
     launcher: &Path,
@@ -452,12 +454,33 @@ pub(super) fn bazel_resolve_command_with_ci_flags(
     build: bool,
     ci_flags: &[String],
 ) -> Command {
+    bazel_resolve_command_with_flags(
+        repo_root,
+        launcher,
+        target,
+        build,
+        ci_flags,
+        &tool_resolution_startup_flags(repo_root, target),
+    )
+}
+
+fn bazel_resolve_command_with_flags(
+    repo_root: &Path,
+    launcher: &Path,
+    target: &str,
+    build: bool,
+    ci_flags: &[String],
+    startup_flags: &[String],
+) -> Command {
     let mut command = Command::new(crate::external::environment::locate(launcher));
     command
-        .args(tool_resolution_startup_flags(repo_root, target))
+        .args(startup_flags)
         .arg(if build { "build" } else { "cquery" })
         .args(ci_flags)
         .args(["--color=no", "--curses=no", "--noshow_progress"]);
+    if startup_flags.iter().any(|flag| flag.starts_with("--output_base=")) {
+        command.arg("--experimental_convenience_symlinks=ignore");
+    }
     if build {
         command
             .args([
@@ -558,7 +581,7 @@ pub(crate) fn resolve_bazel_target_executable(
     check_id: &str,
     deadline: CheckDeadline,
 ) -> Result<PathBuf> {
-    resolve_bazel_target_executable_with(repo_root, target, None, || {
+    resolve_bazel_target_executable_with_tracker(repo_root, target, None, resolutions_in_flight(), deadline, || {
         build_and_locate_bazel_target(repo_root, Path::new("bazel"), target, check_id, deadline)
     })
 }
@@ -649,13 +672,21 @@ fn is_external_repository_label(target: &str) -> bool {
 /// [`resolve_bazel_target_executable`] with the build step supplied, so the
 /// sharing can be tested without a Bazel workspace. `cache_root` overrides
 /// the shared on-disk tool cache (`None` uses the process default).
+#[cfg(test)]
 fn resolve_bazel_target_executable_with(
     repo_root: &Path,
     target: &str,
     cache_root: Option<&Path>,
     build: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<PathBuf> {
-    resolve_bazel_target_executable_with_tracker(repo_root, target, cache_root, resolutions_in_flight(), build)
+    resolve_bazel_target_executable_with_tracker(
+        repo_root,
+        target,
+        cache_root,
+        resolutions_in_flight(),
+        CheckDeadline::new(900_000),
+        build,
+    )
 }
 
 fn resolve_bazel_target_executable_with_tracker(
@@ -663,6 +694,7 @@ fn resolve_bazel_target_executable_with_tracker(
     target: &str,
     cache_root: Option<&Path>,
     in_flight: &ResolutionsInFlight,
+    deadline: CheckDeadline,
     build: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<PathBuf> {
     if !is_external_repository_label(target) {
@@ -676,8 +708,19 @@ fn resolve_bazel_target_executable_with_tracker(
     }
 
     let _in_flight = ResolutionInFlight::enter(in_flight);
+    let _ = deadline;
     #[cfg(checkleft_with_repobin_cache)]
-    let _output_base = repobin::tool_cache::hold_resolution_output_base(repo_root, target);
+    let _output_base = {
+        let _waiting = crate::timings::span(|| format!("wait for output base while resolving `{target}`"));
+        repobin::tool_cache::hold_resolution_output_base(
+            repo_root,
+            target,
+            std::time::Duration::from_millis(deadline.remaining_ms()),
+        )?
+    };
+    if let Some(executable) = tool_cache_lookup(cache_root, repo_root, target) {
+        return Ok(executable);
+    }
     let key = ResolvedToolKey {
         repo_root: repo_root.to_owned(),
         target: target.to_owned(),
@@ -776,7 +819,32 @@ fn build_and_locate_bazel_target(
     check_id: &str,
     deadline: CheckDeadline,
 ) -> Result<PathBuf> {
-    let mut build = bazel_resolve_command(repo_root, launcher, target, true);
+    build_and_locate_bazel_target_with_flags(
+        repo_root,
+        launcher,
+        target,
+        check_id,
+        deadline,
+        &tool_resolution_startup_flags(repo_root, target),
+    )
+}
+
+fn build_and_locate_bazel_target_with_flags(
+    repo_root: &Path,
+    launcher: &Path,
+    target: &str,
+    check_id: &str,
+    deadline: CheckDeadline,
+    startup_flags: &[String],
+) -> Result<PathBuf> {
+    let mut build = bazel_resolve_command_with_flags(
+        repo_root,
+        launcher,
+        target,
+        true,
+        &super::ci_bazel_flags(),
+        startup_flags,
+    );
     let build_output = output_with_timeout(
         &mut build,
         check_id,
@@ -793,7 +861,14 @@ fn build_and_locate_bazel_target(
         );
     }
 
-    let mut cquery = bazel_resolve_command(repo_root, launcher, target, false);
+    let mut cquery = bazel_resolve_command_with_flags(
+        repo_root,
+        launcher,
+        target,
+        false,
+        &super::ci_bazel_flags(),
+        startup_flags,
+    );
     let cquery_output = output_with_timeout(
         &mut cquery,
         check_id,
@@ -825,6 +900,30 @@ fn build_and_locate_bazel_target(
     let path = PathBuf::from(raw);
     if path.is_absolute() {
         Ok(path)
+    } else if let Some(output_base) = startup_flags
+        .iter()
+        .find_map(|flag| flag.strip_prefix("--output_base=").map(PathBuf::from))
+    {
+        let candidate = output_base.join("execroot/_main").join(&path);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        let mut info = Command::new(crate::external::environment::locate(launcher));
+        info.args(startup_flags)
+            .args(["info", "execution_root"])
+            .current_dir(repo_root);
+        let output = output_with_timeout(&mut info, check_id, "Bazel execution root", deadline.remaining_ms())?;
+        if !output.status.success() {
+            bail!(
+                "bazel info execution_root failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let root = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+        if !root.is_absolute() {
+            bail!("bazel info execution_root did not return an absolute path");
+        }
+        Ok(root.join(path))
     } else {
         Ok(repo_root.join(path))
     }
@@ -844,9 +943,9 @@ mod tests {
         std::fs::write(
             &launcher,
             format!(
-                "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in build|cquery) echo \"$arg\" >> '{log}'; \
-                 mkdir -p '{dir}/bazel-out/bin'; printf '%s\\n' '#!/bin/sh' > '{dir}/bazel-out/bin/tool'; \
-                 chmod 755 '{dir}/bazel-out/bin/tool'; \
+                "#!/bin/sh\nroot='{dir}'\nfor arg in \"$@\"; do case \"$arg\" in --output_base=*) root=\"${{arg#--output_base=}}/execroot/_main\";; esac; done\nfor arg in \"$@\"; do case \"$arg\" in build|cquery) echo \"$arg\" >> '{log}'; \
+                 mkdir -p \"$root/bazel-out/bin\"; printf '%s\\n' '#!/bin/sh' > \"$root/bazel-out/bin/tool\"; \
+                 chmod 755 \"$root/bazel-out/bin/tool\"; \
                  [ \"$arg\" = cquery ] && echo 'bazel-out/bin/tool'; exit 0;; esac; done\n",
                 log = log.display(),
                 dir = dir.display()
@@ -859,12 +958,48 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn dedicated_base_preserves_workspace_outputs_and_locates_its_own_executable() {
+        let repo = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(other.path(), repo.path().join("bazel-out")).unwrap();
+        let base = repo.path().join("tool-base");
+        let flags = vec![format!("--output_base={}", base.display())];
+        let launcher = fake_bazel(repo.path(), &repo.path().join("log"));
+        for build in [true, false] {
+            let command = bazel_resolve_command_with_flags(repo.path(), &launcher, "@tools//:fmt", build, &[], &flags);
+            assert!(
+                command
+                    .get_args()
+                    .any(|arg| arg == "--experimental_convenience_symlinks=ignore")
+            );
+        }
+        let executable = build_and_locate_bazel_target_with_flags(
+            repo.path(),
+            &launcher,
+            "@tools//:fmt",
+            "format/test",
+            CheckDeadline::new(60_000),
+            &flags,
+        )
+        .unwrap();
+        assert_eq!(executable, base.join("execroot/_main/bazel-out/bin/tool"));
+        assert!(executable.is_file());
+        assert_eq!(std::fs::read_link(repo.path().join("bazel-out")).unwrap(), other.path());
+        assert!(!other.path().join("bin/tool").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn checks_that_share_a_bazel_tool_build_it_once() {
         let repo = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
         std::fs::write(repo.path().join(".bazelversion"), "9.3.3\n").unwrap();
         std::fs::write(repo.path().join("MODULE.bazel"), "module(name = \"m\")\n").unwrap();
-        std::fs::write(repo.path().join("MODULE.bazel.lock"), "{\"other\": 0}\n").unwrap();
+        std::fs::write(
+            repo.path().join("MODULE.bazel.lock"),
+            "{\"modules/tools/1\": \"initial\", \"other\": 0}\n",
+        )
+        .unwrap();
         let log = repo.path().join("bazel.log");
         let launcher = fake_bazel(repo.path(), &log);
         let resolve = |target: &str| {
@@ -900,7 +1035,11 @@ mod tests {
         resolve("@tools//:fmt").unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 4);
         // A lockfile-only rewrite that does not mention this module still hits.
-        std::fs::write(repo.path().join("MODULE.bazel.lock"), "{\"other\": 1}\n").unwrap();
+        std::fs::write(
+            repo.path().join("MODULE.bazel.lock"),
+            "{\"modules/tools/1\": \"initial\", \"other\": 1}\n",
+        )
+        .unwrap();
         resolve("@tools//:fmt").unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 4);
         std::fs::write(
@@ -962,11 +1101,18 @@ mod tests {
             // `move`: the channel ends used on the resolving thread are owned by it.
             let tracker_ref = &tracker;
             scope.spawn(move || {
-                resolve_bazel_target_executable_with_tracker(repo_root, "@tools//:slow", None, tracker_ref, || {
-                    started_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
-                    Ok(PathBuf::from("/out/slow"))
-                })
+                resolve_bazel_target_executable_with_tracker(
+                    repo_root,
+                    "@tools//:slow",
+                    None,
+                    tracker_ref,
+                    CheckDeadline::new(60_000),
+                    || {
+                        started_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok(PathBuf::from("/out/slow"))
+                    },
+                )
                 .unwrap()
             });
             started_rx.recv().unwrap();
@@ -993,7 +1139,11 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         std::fs::write(repo.path().join(".bazelversion"), "9.3.3\n").unwrap();
         std::fs::write(repo.path().join("MODULE.bazel"), "module(name = \"m\")\n").unwrap();
-        std::fs::write(repo.path().join("MODULE.bazel.lock"), "{}\n").unwrap();
+        std::fs::write(
+            repo.path().join("MODULE.bazel.lock"),
+            "{\"modules/tools/1\": \"initial\", \"other\": 0}\n",
+        )
+        .unwrap();
         let log = repo.path().join("bazel.log");
         let launcher = fake_bazel(repo.path(), &log);
         let resolve = || {
@@ -1021,7 +1171,11 @@ mod tests {
             "a warm content-keyed hit must not ask Bazel"
         );
 
-        std::fs::write(repo.path().join("MODULE.bazel.lock"), "{\"other\": 1}\n").unwrap();
+        std::fs::write(
+            repo.path().join("MODULE.bazel.lock"),
+            "{\"modules/tools/1\": \"initial\", \"other\": 1}\n",
+        )
+        .unwrap();
         clear_resolved_tools_for(repo.path());
         resolve().unwrap();
         assert_eq!(
@@ -1054,22 +1208,34 @@ mod tests {
         std::fs::write(repo.path().join("MODULE.bazel.lock"), "{}\n").unwrap();
         let log = repo.path().join("bazel.log");
         let launcher = fake_bazel(repo.path(), &log);
-        resolve_bazel_target_executable_with_tracker(repo.path(), "@tools//:fmt", Some(cache.path()), &tracker, || {
-            build_and_locate_bazel_target(
-                repo.path(),
-                &launcher,
-                "@tools//:fmt",
-                "format/bazel",
-                CheckDeadline::new(60_000),
-            )
-        })
+        resolve_bazel_target_executable_with_tracker(
+            repo.path(),
+            "@tools//:fmt",
+            Some(cache.path()),
+            &tracker,
+            CheckDeadline::new(60_000),
+            || {
+                build_and_locate_bazel_target(
+                    repo.path(),
+                    &launcher,
+                    "@tools//:fmt",
+                    "format/bazel",
+                    CheckDeadline::new(60_000),
+                )
+            },
+        )
         .unwrap();
         assert_eq!(tracker.enters.load(std::sync::atomic::Ordering::SeqCst), 1);
         clear_resolved_tools_for(repo.path());
 
-        resolve_bazel_target_executable_with_tracker(repo.path(), "@tools//:fmt", Some(cache.path()), &tracker, || {
-            panic!("cache hit must not call Bazel")
-        })
+        resolve_bazel_target_executable_with_tracker(
+            repo.path(),
+            "@tools//:fmt",
+            Some(cache.path()),
+            &tracker,
+            CheckDeadline::new(60_000),
+            || panic!("cache hit must not call Bazel"),
+        )
         .unwrap();
         assert_eq!(
             tracker.enters.load(std::sync::atomic::Ordering::SeqCst),

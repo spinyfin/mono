@@ -89,6 +89,15 @@ fn lock_exclusive_file_with_notice<F>(dir: &Path, file_name: &str, on_contended:
 where
     F: FnOnce(&Path),
 {
+    lock_exclusive_file_until(dir, file_name, on_contended, None)
+}
+
+pub(crate) fn lock_exclusive_file_until(
+    dir: &Path,
+    file_name: &str,
+    on_contended: impl FnOnce(&Path),
+    deadline: Option<std::time::Instant>,
+) -> Result<File, RepobinError> {
     fs::create_dir_all(dir).map_err(|source| RepobinError::CreateCacheDir {
         path: dir.to_path_buf(),
         source,
@@ -108,10 +117,32 @@ where
         Ok(true) => Ok(lock_file),
         Ok(false) => {
             on_contended(&lock_path);
-            FileExt::lock_exclusive(&lock_file).map_err(|source| RepobinError::AcquireCacheLock {
-                path: lock_path,
-                source,
-            })?;
+            if let Some(deadline) = deadline {
+                loop {
+                    match FileExt::try_lock_exclusive(&lock_file) {
+                        Ok(true) => break,
+                        Ok(false) if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(
+                                Duration::from_millis(10)
+                                    .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                            );
+                        }
+                        result => {
+                            return Err(RepobinError::AcquireCacheLock {
+                                path: lock_path,
+                                source: result.err().unwrap_or_else(|| {
+                                    io::Error::new(io::ErrorKind::TimedOut, "output-base lock deadline exceeded")
+                                }),
+                            });
+                        }
+                    }
+                }
+            } else {
+                FileExt::lock_exclusive(&lock_file).map_err(|source| RepobinError::AcquireCacheLock {
+                    path: lock_path,
+                    source,
+                })?;
+            }
             Ok(lock_file)
         }
         Err(source) => Err(RepobinError::AcquireCacheLock {
@@ -594,6 +625,31 @@ fn parse_ttl() -> Duration {
 mod tests {
     use super::{EnsureOutcome, RepoCache, repo_dir_name, url_slug};
     use tempfile::TempDir;
+
+    #[test]
+    fn bounded_lock_wait_times_out_and_can_be_reacquired_after_release() {
+        let dir = TempDir::new().unwrap();
+        let holder = super::lock_exclusive_file(dir.path(), "bounded.lock", None).unwrap();
+        let started = std::time::Instant::now();
+        let result = super::lock_exclusive_file_until(
+            dir.path(),
+            "bounded.lock",
+            |_| {},
+            Some(started + std::time::Duration::from_millis(30)),
+        );
+        match result.unwrap_err() {
+            crate::app::RepobinError::AcquireCacheLock { source, .. } => {
+                assert_eq!(source.kind(), std::io::ErrorKind::TimedOut)
+            }
+            other => panic!("expected a timed-out lock, got {other:?}"),
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        drop(holder);
+        assert!(
+            super::lock_exclusive_file_until(dir.path(), "bounded.lock", |_| {}, Some(std::time::Instant::now()))
+                .is_ok()
+        );
+    }
 
     #[test]
     fn slug_uses_last_path_segment_without_git_suffix() {

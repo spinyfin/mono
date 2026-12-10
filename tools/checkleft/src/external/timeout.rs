@@ -314,6 +314,24 @@ mod tests {
     }
 
     #[test]
+    fn subprocess_timings_record_nonzero_status_and_leave_success_undecorated() {
+        let report = crate::timings::capture_for_test(|| {
+            let failed = output_with_timeout(&mut sh("exit 3"), "test/failed", "tool", 60_000).unwrap();
+            assert_eq!(failed.status.code(), Some(3));
+            let success = output_with_timeout(&mut sh("exit 0"), "test/success", "tool", 60_000).unwrap();
+            assert!(success.status.success());
+        });
+        assert!(
+            report
+                .lines()
+                .any(|line| line.trim_end().ends_with("sh [failed, exit 3]")),
+            "{report}"
+        );
+        assert!(report.lines().any(|line| line.trim_end().ends_with("sh")), "{report}");
+        assert!(!report.contains("exit 0]"), "{report}");
+    }
+
+    #[test]
     fn exited_child_with_pipe_held_open_is_not_a_timeout() {
         let started = Instant::now();
         let out = output_with_timeout(

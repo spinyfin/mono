@@ -50,6 +50,8 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static RECORDER: OnceLock<Mutex<Recorder>> = OnceLock::new();
 
 thread_local! {
+    #[cfg(test)]
+    static TEST_RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
     static CURRENT_CHECK: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
@@ -66,16 +68,52 @@ pub fn enable(started: Instant) {
 }
 
 pub fn is_enabled() -> bool {
+    #[cfg(test)]
+    if TEST_RECORDER.with(|recorder| recorder.borrow().is_some()) {
+        return true;
+    }
     ENABLED.load(Ordering::Acquire)
 }
 
 fn with_recorder(f: impl FnOnce(&mut Recorder)) {
+    #[cfg(test)]
+    let f = match TEST_RECORDER.with(|recorder| {
+        let mut recorder = recorder.borrow_mut();
+        if let Some(recorder) = recorder.as_mut() {
+            f(recorder);
+            None
+        } else {
+            Some(f)
+        }
+    }) {
+        Some(f) => f,
+        None => return,
+    };
     if !is_enabled() {
         return;
     }
     if let Some(recorder) = RECORDER.get() {
         f(&mut recorder.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
     }
+}
+
+/// Capture only this test thread so concurrent tests retain inert timings.
+#[cfg(test)]
+pub(crate) fn capture_for_test(f: impl FnOnce()) -> String {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_RECORDER.with(|recorder| *recorder.borrow_mut() = None);
+        }
+    }
+    TEST_RECORDER.with(|recorder| *recorder.borrow_mut() = Some(Recorder::new(Instant::now())));
+    let _reset = Reset;
+    f();
+    TEST_RECORDER.with(|recorder| {
+        let recorder = recorder.borrow();
+        let recorder = recorder.as_ref().unwrap();
+        recorder.render(recorder.started.elapsed())
+    })
 }
 
 /// A sequential phase of the run; records its duration when dropped.

@@ -5,8 +5,8 @@
 //! resolution uses it so a warm rustfmt or buildifier is served without asking
 //! the workspace Bazel server.
 //!
-//! The key for an `@repo//...` label hashes only the lockfile lines that
-//! mention that repo, not the whole `MODULE.bazel.lock`. A lockfile-only
+//! The key hashes complete direct-module lockfile objects, conservatively
+//! using the whole lockfile for generated repositories or aliases. A lockfile-only
 //! rebase that rewrites unrelated facts is then a hit. Cache misses build
 //! into a dedicated output base so they do not share the workspace Bazel
 //! server (and do not wait on, or drop the analysis cache of, an in-flight
@@ -119,15 +119,29 @@ fn dedicated_tool_output_base(repo_root: &Path) -> Option<PathBuf> {
     cache_root().map(|root| root.join(TOOL_OUTPUT_BASE_DIR).join(repo_identity(repo_root)))
 }
 
-/// Exclusive lock for the dedicated tool output base, held across build,
-/// cquery, and staging so two checkouts cannot interleave those steps.
-/// `None` when there is no dedicated base (CI, cache disabled).
-pub fn hold_resolution_output_base(repo_root: &Path, target: &str) -> Option<ResolutionLock> {
-    let output_base = dedicated_tool_output_base(repo_root)?;
-    let root = cache_root()?;
-    dispatch_cache::acquire_output_base_lock(&root, &output_base, target)
-        .ok()
-        .map(|inner| ResolutionLock { _inner: inner })
+/// Lock only the output base actually selected by resolution_startup_flags.
+/// Held across build, cquery and staging, bounded by the caller's check deadline.
+/// CI startup flags and disabled dedicated bases do not acquire this lock.
+pub fn hold_resolution_output_base(
+    repo_root: &Path,
+    target: &str,
+    timeout: std::time::Duration,
+) -> Result<Option<ResolutionLock>, crate::app::RepobinError> {
+    let Some(output_base) = dedicated_tool_output_base(repo_root) else {
+        return Ok(None);
+    };
+    let expected = format!("--output_base={}", output_base.display());
+    if !extra_bazel_startup_flags().is_empty() || !resolution_startup_flags(repo_root).contains(&expected) {
+        return Ok(None);
+    }
+    let Some(root) = cache_root() else { return Ok(None) };
+    let inner = dispatch_cache::acquire_output_base_lock_until(
+        &root,
+        &output_base,
+        target,
+        Some(std::time::Instant::now() + timeout),
+    )?;
+    Ok(Some(ResolutionLock { _inner: inner }))
 }
 
 /// Guard for [`hold_resolution_output_base`]. Dropping it releases the lock.

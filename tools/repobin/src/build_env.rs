@@ -42,6 +42,17 @@ pub(crate) fn compute_env_key(
     build_flags: &[String],
     startup_flags: &[String],
 ) -> Option<String> {
+    compute_env_key_with_policy(cache_version, repo_root, target, build_flags, startup_flags, None)
+}
+
+fn compute_env_key_with_policy(
+    cache_version: u32,
+    repo_root: &Path,
+    target: &str,
+    build_flags: &[String],
+    startup_flags: &[String],
+    external_module: Option<&str>,
+) -> Option<String> {
     let mut hasher = Sha256::new();
     update_framed(&mut hasher, "cache_version", &cache_version.to_le_bytes());
     update_framed(&mut hasher, "target", target.as_bytes());
@@ -88,7 +99,28 @@ pub(crate) fn compute_env_key(
         }
     }
 
+    if let Some(module) = external_module {
+        update_framed(&mut hasher, "env_key_inputs", b"external_tool_objects_v2");
+        update_framed(&mut hasher, "external_module", module.as_bytes());
+    }
     for rel in WORKSPACE_ROOT_INPUTS {
+        if let Some(module) = external_module {
+            if matches!(*rel, "Cargo.toml" | "Cargo.lock") {
+                continue;
+            }
+            if *rel == "MODULE.bazel.lock" {
+                update_framed(&mut hasher, "workspace_input_path", rel.as_bytes());
+                match fs::read_to_string(repo_root.join(rel)) {
+                    Ok(raw) => update_framed(
+                        &mut hasher,
+                        "workspace_input:module_pin",
+                        lockfile_module_pin(&raw, module).as_bytes(),
+                    ),
+                    Err(_) => update_framed(&mut hasher, "workspace_input:absent", b""),
+                }
+                continue;
+            }
+        }
         update_framed(&mut hasher, "workspace_input_path", rel.as_bytes());
         match file_sha256(&repo_root.join(rel)) {
             Some(sha) => update_framed(&mut hasher, "workspace_input:present", sha.as_bytes()),
@@ -100,7 +132,11 @@ pub(crate) fn compute_env_key(
     // workspace (`crate.from_cargo(cargo_toml = "//:Cargo.toml", ...)`), so
     // editing any sibling member's dependency features can change shared
     // crates without touching Cargo.lock or a stale MODULE.bazel.lock.
-    let cargo_members = collect_cargo_workspace_member_manifests(repo_root);
+    let cargo_members = if external_module.is_none() {
+        collect_cargo_workspace_member_manifests(repo_root)
+    } else {
+        BTreeSet::new()
+    };
     update_framed(
         &mut hasher,
         "cargo_members_count",
@@ -138,16 +174,8 @@ pub(crate) fn compute_env_key(
     Some(hex_digest(hasher))
 }
 
-/// Like [`compute_env_key`], but the lockfile contribution is only the lines
-/// that mention the external module `target` lives in.
-///
-/// `rustfmt` and `buildifier` are `@repo//...` labels. A rebase that only
-/// rewrites unrelated `MODULE.bazel.lock` facts must not force a rebuild of
-/// those tools: the binary is the same. Cargo workspace inputs are omitted
-/// for the same reason — they cannot change a prebuilt external tool.
-///
-/// `MODULE.bazel` itself, `.bazelversion`, patches it references, flags, and
-/// the host toolchain still contribute, so a pin or toolchain change misses.
+/// External prebuilt tools omit Cargo inputs and use complete module lockfile
+/// objects when the repository identity is unambiguous, otherwise the full lockfile.
 pub(crate) fn compute_external_tool_env_key(
     cache_version: u32,
     repo_root: &Path,
@@ -156,100 +184,14 @@ pub(crate) fn compute_external_tool_env_key(
     startup_flags: &[String],
 ) -> Option<String> {
     let module = bzlmod_repo_from_label(target)?;
-    let mut hasher = Sha256::new();
-    update_framed(&mut hasher, "cache_version", &cache_version.to_le_bytes());
-    update_framed(&mut hasher, "target", target.as_bytes());
-    update_framed(&mut hasher, "host_os", env::consts::OS.as_bytes());
-    update_framed(&mut hasher, "host_arch", env::consts::ARCH.as_bytes());
-    update_framed(&mut hasher, "env_key_inputs", b"external_tool");
-    update_framed(&mut hasher, "external_module", module.as_bytes());
-
-    #[cfg(target_os = "macos")]
-    hash_macos_xcode_identity(&mut hasher, Path::new("/var/db/xcode_select_link"));
-
-    update_framed(
-        &mut hasher,
-        "build_flags_count",
-        &(build_flags.len() as u64).to_le_bytes(),
-    );
-    for flag in build_flags {
-        update_framed(&mut hasher, "build_flag", flag.as_bytes());
-    }
-
-    let bazelrc_lines = collect_effective_bazelrc_lines(
+    compute_env_key_with_policy(
+        cache_version,
         repo_root,
+        target,
+        build_flags,
         startup_flags,
-        env::var_os("HOME").map(PathBuf::from).as_deref(),
-    );
-    update_framed(
-        &mut hasher,
-        "bazelrc_count",
-        &(bazelrc_lines.len() as u64).to_le_bytes(),
-    );
-    for line in &bazelrc_lines {
-        update_framed(&mut hasher, "bazelrc_line", line.as_bytes());
-    }
-
-    let inherited_vars = collect_inherited_env_vars(build_flags, &bazelrc_lines);
-    update_framed(
-        &mut hasher,
-        "inherited_env_count",
-        &(inherited_vars.len() as u64).to_le_bytes(),
-    );
-    for name in &inherited_vars {
-        update_framed(&mut hasher, "inherited_env_name", name.as_bytes());
-        match env::var_os(name) {
-            Some(val) => update_framed(&mut hasher, "inherited_env_val:present", val.as_bytes()),
-            None => update_framed(&mut hasher, "inherited_env_val:absent", b""),
-        }
-    }
-
-    for rel in WORKSPACE_ROOT_INPUTS {
-        if matches!(*rel, "Cargo.toml" | "Cargo.lock") {
-            continue;
-        }
-        update_framed(&mut hasher, "workspace_input_path", rel.as_bytes());
-        if *rel == "MODULE.bazel.lock" {
-            match fs::read_to_string(repo_root.join(rel)) {
-                Ok(lockfile) => {
-                    update_framed(
-                        &mut hasher,
-                        "workspace_input:module_pin",
-                        lockfile_module_pin(&lockfile, &module).as_bytes(),
-                    );
-                }
-                Err(_) => update_framed(&mut hasher, "workspace_input:absent", b""),
-            }
-            continue;
-        }
-        match file_sha256(&repo_root.join(rel)) {
-            Some(sha) => update_framed(&mut hasher, "workspace_input:present", sha.as_bytes()),
-            None => update_framed(&mut hasher, "workspace_input:absent", b""),
-        }
-    }
-
-    let module_refs = collect_module_bazel_referenced_files(repo_root);
-    update_framed(
-        &mut hasher,
-        "module_refs_count",
-        &(module_refs.len() as u64).to_le_bytes(),
-    );
-    for rel in &module_refs {
-        update_framed(&mut hasher, "module_ref_path", rel.as_bytes());
-        match file_sha256(&repo_root.join(rel)) {
-            Some(sha) => update_framed(&mut hasher, "module_ref:present", sha.as_bytes()),
-            None => update_framed(&mut hasher, "module_ref:absent", b""),
-        }
-    }
-
-    if is_stamped_build(build_flags, &bazelrc_lines) {
-        let head = read_repo_head(repo_root)?;
-        update_framed(&mut hasher, "stamp:enabled", head.as_bytes());
-    } else {
-        update_framed(&mut hasher, "stamp:disabled", b"");
-    }
-
-    Some(hex_digest(hasher))
+        Some(&module),
+    )
 }
 
 /// Bzlmod repository name from an external label (`@repo//...` or `@@repo+//...`).
@@ -263,19 +205,48 @@ pub(crate) fn bzlmod_repo_from_label(target: &str) -> Option<String> {
     Some(repo.trim_end_matches('+').to_string())
 }
 
-/// Digest of the lockfile lines that mention `module`. Unrelated facts that a
-/// lockfile-only rebase rewrites do not contribute.
+/// MODULE.bazel is the authoritative version pin; lockfile objects additionally
+/// witness extension digests and generated downloads. Only direct module extension
+/// identities are narrowed. Aliases and generated repositories fall back to the
+/// entire lockfile because an apparent label alone cannot identify their inputs.
 pub(crate) fn lockfile_module_pin(lockfile: &str, module: &str) -> String {
     let mut hasher = Sha256::new();
-    update_framed(&mut hasher, "module", module.as_bytes());
-    let mut n: u64 = 0;
-    for line in lockfile.lines() {
-        if line.contains(module) {
-            update_framed(&mut hasher, "lock_line", line.as_bytes());
-            n += 1;
+    let parsed = serde_json::from_str::<serde_json::Value>(lockfile).ok();
+    let mut objects = std::collections::BTreeMap::new();
+    if let Some(root) = parsed.as_ref().and_then(serde_json::Value::as_object) {
+        if let Some(extensions) = root.get("moduleExtensions").and_then(serde_json::Value::as_object) {
+            let prefix = format!("@@{module}+//");
+            if extensions.keys().any(|key| key.starts_with(&prefix)) {
+                for (key, value) in extensions {
+                    if key.starts_with(&prefix) || value.to_string().contains(module) {
+                        objects.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        } else {
+            // Older lockfiles may store module facts directly at the root.
+            let prefix = format!("modules/{module}/");
+            for (key, value) in root {
+                if key.starts_with(&prefix) {
+                    objects.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        if let Some(version) = root.get("lockFileVersion") {
+            if !objects.is_empty() {
+                objects.insert("lockFileVersion".into(), version.clone());
+            }
         }
     }
-    update_framed(&mut hasher, "lock_line_count", &n.to_le_bytes());
+    if objects.is_empty() {
+        update_framed(&mut hasher, "conservative_lockfile", lockfile.as_bytes());
+    } else {
+        update_framed(
+            &mut hasher,
+            "module_objects",
+            &serde_json::to_vec(&objects).expect("JSON values serialize"),
+        );
+    }
     hex_digest(hasher)
 }
 
@@ -1149,10 +1120,10 @@ mod tests {
     }
 
     #[test]
-    fn lockfile_module_pin_ignores_unrelated_facts() {
+    fn lockfile_module_pin_falls_back_when_identity_is_unknown() {
         let before = "{\n  \"lockFileVersion\": 28,\n  \"other\": 1\n}\n";
         let after = "{\n  \"lockFileVersion\": 28,\n  \"other\": 2\n}\n";
-        assert_eq!(
+        assert_ne!(
             lockfile_module_pin(before, "buildifier_prebuilt"),
             lockfile_module_pin(after, "buildifier_prebuilt")
         );
@@ -1161,6 +1132,48 @@ mod tests {
             lockfile_module_pin(before, "buildifier_prebuilt"),
             lockfile_module_pin(touched, "buildifier_prebuilt")
         );
+    }
+
+    #[test]
+    fn nested_extension_digest_and_download_changes_invalidate_the_pin() {
+        let original = serde_json::json!({
+            "lockFileVersion": 28,
+            "moduleExtensions": {
+                "@@buildifier_prebuilt+//:defs.bzl%buildifier_prebuilt_deps_extension": {
+                    "general": {
+                        "bzlTransitiveDigest": "code-a", "usagesDigest": "usage-a",
+                        "generatedRepoSpecs": {"buildifier_darwin_arm64": {
+                            "attributes": {"urls": ["https://example.test/tool"], "sha256": "sha-a"}
+                        }}
+                    }
+                },
+                "@@other+//:extension.bzl%other": {"general": {"usagesDigest": "unrelated"}}
+            }
+        });
+        let key = |value: &serde_json::Value, name| lockfile_module_pin(&value.to_string(), name);
+        for pointer in [
+            "/moduleExtensions/@@buildifier_prebuilt+~1~1:defs.bzl%buildifier_prebuilt_deps_extension/general/bzlTransitiveDigest",
+            "/moduleExtensions/@@buildifier_prebuilt+~1~1:defs.bzl%buildifier_prebuilt_deps_extension/general/usagesDigest",
+            "/moduleExtensions/@@buildifier_prebuilt+~1~1:defs.bzl%buildifier_prebuilt_deps_extension/general/generatedRepoSpecs/buildifier_darwin_arm64/attributes/sha256",
+            "/moduleExtensions/@@buildifier_prebuilt+~1~1:defs.bzl%buildifier_prebuilt_deps_extension/general/generatedRepoSpecs/buildifier_darwin_arm64/attributes/urls/0",
+        ] {
+            let mut changed = original.clone();
+            *changed.pointer_mut(pointer).unwrap() = "changed".into();
+            assert_ne!(
+                key(&original, "buildifier_prebuilt"),
+                key(&changed, "buildifier_prebuilt"),
+                "{pointer}"
+            );
+            // An apparent alias has no provable module identity, so all lockfile inputs count.
+            assert_ne!(key(&original, "formatter_alias"), key(&changed, "formatter_alias"));
+        }
+        let mut unrelated = original.clone();
+        unrelated["moduleExtensions"]["@@other+//:extension.bzl%other"]["general"]["usagesDigest"] = "updated".into();
+        assert_eq!(
+            key(&original, "buildifier_prebuilt"),
+            key(&unrelated, "buildifier_prebuilt")
+        );
+        assert_ne!(key(&original, "rules_rust"), key(&unrelated, "rules_rust"));
     }
 
     #[test]

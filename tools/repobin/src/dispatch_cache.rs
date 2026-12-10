@@ -99,13 +99,29 @@ pub fn acquire_output_base_lock(
     output_base: &Path,
     target: &str,
 ) -> Result<BuildLock, RepobinError> {
+    acquire_output_base_lock_until(cache_root, output_base, target, None)
+}
+
+pub(crate) fn acquire_output_base_lock_until(
+    cache_root: &Path,
+    output_base: &Path,
+    target: &str,
+    deadline: Option<std::time::Instant>,
+) -> Result<BuildLock, RepobinError> {
     let mut hasher = Sha256::new();
     // Plain SHA-256 of the path bytes: the bootstrap shim derives the same file
     // name with `printf %s <path> | sha256sum`, so both share one lock.
     hasher.update(output_base.as_os_str().as_encoded_bytes());
     let lock_file_name = format!("output-base-{}.lock", hex_digest(hasher));
     let label = format!("shared Bazel output base for {target}");
-    let file = lock_exclusive_file(&cache_root.join(LOCKS_SUBDIR), &lock_file_name, Some(&label))?;
+    let file = crate::cache::lock_exclusive_file_until(
+        &cache_root.join(LOCKS_SUBDIR),
+        &lock_file_name,
+        |path| {
+            eprintln!("repobin: waiting for {label} lock at {}", path.display());
+        },
+        deadline,
+    )?;
     Ok(BuildLock { _file: file })
 }
 
