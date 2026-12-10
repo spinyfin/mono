@@ -166,9 +166,11 @@ impl ProbeQueuer for ServerStateProbeQueuer {
             text.to_owned(),
             false,
             false,
-            ProbeOrigin::Requested,
-            false,
-            true,
+            QueueOptions {
+                origin: ProbeOrigin::Requested,
+                interrupt: false,
+                requires_turn_boundary: true,
+            },
         );
         let run_id = run_id.to_owned();
         // This path never takes interrupt ownership. Reservation checks the
@@ -543,6 +545,14 @@ impl ProbeDispatchOutcome {
             Self::RequeuedAfterFailure => "requeued_after_failure",
         }
     }
+}
+
+/// Delivery options for [`BossServer::queue_probe_inner`], grouped to keep
+/// its argument list small.
+pub(super) struct QueueOptions {
+    pub(super) origin: ProbeOrigin,
+    pub(super) interrupt: bool,
+    pub(super) requires_turn_boundary: bool,
 }
 
 /// Who is behind a queued probe. It decides one thing: whether delivering the
@@ -1144,7 +1154,17 @@ impl ServerState {
     /// `PostToolUse`, then at every `Stop`). One probe is delivered per
     /// reply cycle: see [`Self::has_in_flight_probe`].
     pub fn queue_probe(&self, run_id: String, text: String, urgent: bool) -> String {
-        self.queue_probe_inner(run_id, text, urgent, false, ProbeOrigin::Requested, false, false)
+        self.queue_probe_inner(
+            run_id,
+            text,
+            urgent,
+            false,
+            QueueOptions {
+                origin: ProbeOrigin::Requested,
+                interrupt: false,
+                requires_turn_boundary: false,
+            },
+        )
     }
 
     /// Queue one of the engine's own messages — see [`ProbeOrigin`]. It joins
@@ -1155,7 +1175,17 @@ impl ServerState {
         // A parked worker can become busy before any dispatcher claims the
         // nudge. Preserve the existing busy-worker policy across that race.
         let interrupt = self.run_mid_turn_pane_input(&run_id) == boss_engine_driver::MidTurnPaneInput::Buffers;
-        self.queue_probe_inner(run_id, text, false, false, origin, interrupt, false)
+        self.queue_probe_inner(
+            run_id,
+            text,
+            false,
+            false,
+            QueueOptions {
+                origin,
+                interrupt,
+                requires_turn_boundary: false,
+            },
+        )
     }
 
     /// Queue a `[task-update]` notice for `edit`, or fold `edit` into the
@@ -1286,7 +1316,17 @@ impl ServerState {
         urgent: bool,
         interrupt: bool,
     ) -> String {
-        self.queue_probe_inner(run_id, text, urgent, true, ProbeOrigin::Requested, interrupt, false)
+        self.queue_probe_inner(
+            run_id,
+            text,
+            urgent,
+            true,
+            QueueOptions {
+                origin: ProbeOrigin::Requested,
+                interrupt,
+                requires_turn_boundary: false,
+            },
+        )
     }
 
     pub(super) fn queue_probe_inner(
@@ -1295,10 +1335,13 @@ impl ServerState {
         text: String,
         urgent: bool,
         resolves_worker_signal: bool,
-        origin: ProbeOrigin,
-        interrupt: bool,
-        requires_turn_boundary: bool,
+        options: QueueOptions,
     ) -> String {
+        let QueueOptions {
+            origin,
+            interrupt,
+            requires_turn_boundary,
+        } = options;
         let now = tokio::time::Instant::now();
         let budget = if interrupt {
             super::probe_deadline::PROBE_DELIVERY_TIMEOUT
