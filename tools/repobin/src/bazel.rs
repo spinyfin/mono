@@ -16,7 +16,7 @@ const DEDICATED_OUTPUT_BASE_DIR: &str = "bazel-output-base";
 // Local dedicated-output-base idle only. CI never takes this path:
 // `CI_BAZEL_STARTUP_FLAGS` is set, so `resolve_repobin_output_base` returns
 // None and CI's `--max_idle_secs` from bazel-startup-flags.sh applies.
-const DEDICATED_MAX_IDLE_SECS: &str = "--max_idle_secs=1800";
+pub(crate) const DEDICATED_MAX_IDLE_SECS: &str = "--max_idle_secs=1800";
 
 pub(crate) fn extra_bazel_startup_flags() -> Vec<String> {
     match std::env::var("CI_BAZEL_STARTUP_FLAGS") {

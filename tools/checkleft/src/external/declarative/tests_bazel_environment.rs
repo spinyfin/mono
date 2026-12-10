@@ -69,6 +69,41 @@ fn production_commands_preserve_environment_and_startup_flags() {
 }
 
 #[test]
+fn external_tool_resolution_uses_a_dedicated_output_base_outside_ci() {
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(repo.path().join("MODULE.bazel"), "module(name = \"m\")\n").unwrap();
+    let command = resolve::bazel_resolve_command(
+        repo.path(),
+        Path::new("bazel"),
+        "@buildifier_prebuilt//:buildifier",
+        true,
+    );
+    let args: Vec<_> = command.get_args().map(|v| v.to_string_lossy().into_owned()).collect();
+    let ci_startup = std::env::var("CI_BAZEL_STARTUP_FLAGS").ok();
+    if ci_startup.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        assert!(
+            !args.iter().any(|a| a.starts_with("--output_base=")),
+            "CI owns the daemon; got {args:?}"
+        );
+        return;
+    }
+    assert!(
+        args.iter().any(|a| a.starts_with("--output_base=")),
+        "external tool resolution must not share the workspace Bazel server; got {args:?}"
+    );
+    assert!(
+        args.iter().any(|a| a == "--max_idle_secs=1800"),
+        "dedicated output base must idle with the same cap as repobin; got {args:?}"
+    );
+    let main_repo = resolve::bazel_resolve_command(repo.path(), Path::new("bazel"), "//:tool", true);
+    let main_args: Vec<_> = main_repo.get_args().map(|v| v.to_string_lossy().into_owned()).collect();
+    assert!(
+        main_args.iter().all(|a| !a.starts_with("--output_base=")),
+        "main-repository labels stay on the workspace server; got {main_args:?}"
+    );
+}
+
+#[test]
 fn ci_flags_follow_the_subcommand_and_precede_other_flags() {
     let repo = tempfile::tempdir().unwrap();
     let ci = vec![

@@ -143,7 +143,7 @@ pub(crate) fn output_with_timeout(
                     command,
                     started.elapsed(),
                     &stderr_reader.snapshot(),
-                    crate::timings::SubprocessOutcome::Failed,
+                    crate::timings::SubprocessOutcome::Failed { exit_status: None },
                 );
                 return Err(err).context("failed to poll subprocess status");
             }
@@ -159,7 +159,7 @@ pub(crate) fn output_with_timeout(
                     if kill_result.is_ok() {
                         crate::timings::SubprocessOutcome::TimedOut
                     } else {
-                        crate::timings::SubprocessOutcome::Failed
+                        crate::timings::SubprocessOutcome::Failed { exit_status: None }
                     },
                 );
                 if let Err(err) = kill_result {
@@ -194,7 +194,7 @@ pub(crate) fn output_with_timeout(
             command,
             started.elapsed(),
             stderr,
-            crate::timings::SubprocessOutcome::Failed,
+            crate::timings::SubprocessOutcome::Failed { exit_status: None },
         );
     };
     let stderr_so_far = stderr_reader.snapshot();
@@ -223,7 +223,13 @@ pub(crate) fn output_with_timeout(
         command,
         started.elapsed(),
         &stderr,
-        crate::timings::SubprocessOutcome::Finished,
+        if status.success() {
+            crate::timings::SubprocessOutcome::Finished
+        } else {
+            crate::timings::SubprocessOutcome::Failed {
+                exit_status: status.code(),
+            }
+        },
     );
     Ok(Output { status, stdout, stderr })
 }
@@ -305,6 +311,24 @@ mod tests {
         let mut c = Command::new("/bin/sh");
         c.args(["-c", script]);
         c
+    }
+
+    #[test]
+    fn subprocess_timings_record_nonzero_status_and_leave_success_undecorated() {
+        let report = crate::timings::capture_for_test(|| {
+            let failed = output_with_timeout(&mut sh("exit 3"), "test/failed", "tool", 60_000).unwrap();
+            assert_eq!(failed.status.code(), Some(3));
+            let success = output_with_timeout(&mut sh("exit 0"), "test/success", "tool", 60_000).unwrap();
+            assert!(success.status.success());
+        });
+        assert!(
+            report
+                .lines()
+                .any(|line| line.trim_end().ends_with("sh [failed, exit 3]")),
+            "{report}"
+        );
+        assert!(report.lines().any(|line| line.trim_end().ends_with("sh")), "{report}");
+        assert!(!report.contains("exit 0]"), "{report}");
     }
 
     #[test]

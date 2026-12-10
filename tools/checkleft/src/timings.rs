@@ -50,6 +50,8 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static RECORDER: OnceLock<Mutex<Recorder>> = OnceLock::new();
 
 thread_local! {
+    #[cfg(test)]
+    static TEST_RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
     static CURRENT_CHECK: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
@@ -66,16 +68,52 @@ pub fn enable(started: Instant) {
 }
 
 pub fn is_enabled() -> bool {
+    #[cfg(test)]
+    if TEST_RECORDER.with(|recorder| recorder.borrow().is_some()) {
+        return true;
+    }
     ENABLED.load(Ordering::Acquire)
 }
 
 fn with_recorder(f: impl FnOnce(&mut Recorder)) {
+    #[cfg(test)]
+    let f = match TEST_RECORDER.with(|recorder| {
+        let mut recorder = recorder.borrow_mut();
+        if let Some(recorder) = recorder.as_mut() {
+            f(recorder);
+            None
+        } else {
+            Some(f)
+        }
+    }) {
+        Some(f) => f,
+        None => return,
+    };
     if !is_enabled() {
         return;
     }
     if let Some(recorder) = RECORDER.get() {
         f(&mut recorder.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
     }
+}
+
+/// Capture only this test thread so concurrent tests retain inert timings.
+#[cfg(test)]
+pub(crate) fn capture_for_test(f: impl FnOnce()) -> String {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_RECORDER.with(|recorder| *recorder.borrow_mut() = None);
+        }
+    }
+    TEST_RECORDER.with(|recorder| *recorder.borrow_mut() = Some(Recorder::new(Instant::now())));
+    let _reset = Reset;
+    f();
+    TEST_RECORDER.with(|recorder| {
+        let recorder = recorder.borrow();
+        let recorder = recorder.as_ref().unwrap();
+        recorder.render(recorder.started.elapsed())
+    })
 }
 
 /// A sequential phase of the run; records its duration when dropped.
@@ -197,18 +235,25 @@ pub enum SubprocessOutcome {
     Finished,
     /// Killed after exceeding its wall-clock limit.
     TimedOut,
-    /// Polling or draining its output failed before it produced a result.
-    Failed,
+    /// The process did not succeed.
+    Failed {
+        /// Exit code when the process exited. `None` if it was killed, died
+        /// on a signal, or polling/draining failed before a status existed.
+        exit_status: Option<i32>,
+    },
 }
 
 impl SubprocessOutcome {
-    /// Mark the label so the slowest commands (the ones that ran out of time)
-    /// are visibly distinct from ones that completed.
+    /// Mark the label so the slowest commands (the ones that ran out of time
+    /// or failed) are visibly distinct from ones that completed.
     fn decorate(self, label: String) -> String {
         match self {
             Self::Finished => label,
             Self::TimedOut => format!("{label} [timed out]"),
-            Self::Failed => format!("{label} [failed]"),
+            Self::Failed {
+                exit_status: Some(code),
+            } => format!("{label} [failed, exit {code}]"),
+            Self::Failed { exit_status: None } => format!("{label} [failed]"),
         }
     }
 }
@@ -681,7 +726,14 @@ timings:               0.050s  rustfmt x2
             SubprocessOutcome::TimedOut.decorate("bazel build".into()),
             "bazel build [timed out]"
         );
-        assert_eq!(SubprocessOutcome::Failed.decorate("rustfmt".into()), "rustfmt [failed]");
+        assert_eq!(
+            SubprocessOutcome::Failed { exit_status: None }.decorate("rustfmt".into()),
+            "rustfmt [failed]"
+        );
+        assert_eq!(
+            SubprocessOutcome::Failed { exit_status: Some(2) }.decorate("rustfmt".into()),
+            "rustfmt [failed, exit 2]"
+        );
     }
 
     #[test]
