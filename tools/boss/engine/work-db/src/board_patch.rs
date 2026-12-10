@@ -98,7 +98,7 @@ pub(super) fn read_lanes_for_ids(
     }
     let ids_json = serde_json::to_string(&visible_ids.iter().collect::<Vec<_>>())?;
     let sql = format!(
-        "SELECT {BOARD_TASK_COLUMNS} FROM tasks
+        "SELECT {BOARD_TASK_COLUMNS} FROM tasks INDEXED BY sqlite_autoindex_tasks_1
          WHERE product_id = ?1 AND {BOARD_LIVE}
            AND id IN (SELECT value FROM json_each(?2))"
     );

@@ -880,7 +880,7 @@ pub fn attach_task_doc_link_states(
 }
 
 /// Resolve doc-link states for several work-tree collections with one
-/// pointer prefilter query for their shared product.
+/// pointer prefilter query restricted to the returned cards.
 pub fn attach_task_doc_link_states_for_groups(
     conn: &Connection,
     groups: &mut [&mut [Task]],
@@ -891,7 +891,7 @@ pub fn attach_task_doc_link_states_for_groups(
         return (0, 0);
     }
     let mut queries = 1;
-    let ids_with_pointers = match task_ids_with_doc_pointers(conn, product_id) {
+    let ids_with_pointers = match task_ids_with_doc_pointers(conn, product_id, groups) {
         Ok(ids) => ids,
         Err(err) => {
             tracing::warn!(
@@ -919,9 +919,21 @@ pub fn attach_task_doc_link_states_for_groups(
     (n, queries)
 }
 
-fn task_ids_with_doc_pointers(conn: &Connection, product_id: &str) -> Result<HashSet<String>> {
-    let mut stmt = conn.prepare("SELECT id FROM tasks WHERE product_id = ?1 AND doc_path IS NOT NULL")?;
-    let rows = stmt.query_map(params![product_id], |row| row.get::<_, String>(0))?;
+fn task_ids_with_doc_pointers(conn: &Connection, product_id: &str, groups: &[&mut [Task]]) -> Result<HashSet<String>> {
+    let ids: Vec<_> = groups
+        .iter()
+        .flat_map(|tasks| tasks.iter().map(|task| &task.id))
+        .collect();
+    // A runtime patch can contain only a few cards of a large product. Probe
+    // those cards instead of reading every description to reach doc_path.
+    let mut stmt = conn.prepare(
+        "SELECT id FROM tasks INDEXED BY sqlite_autoindex_tasks_1
+         WHERE product_id = ?1 AND doc_path IS NOT NULL
+           AND id IN (SELECT value FROM json_each(?2))",
+    )?;
+    let rows = stmt.query_map(params![product_id, serde_json::to_string(&ids)?], |row| {
+        row.get::<_, String>(0)
+    })?;
     Ok(collect_rows(rows)?.into_iter().collect())
 }
 

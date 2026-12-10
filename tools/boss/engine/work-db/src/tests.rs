@@ -667,6 +667,7 @@ mod board_runtime_cache_tests;
 mod sweep_read_budget_tests;
 mod wait_scale_fixture;
 mod wait_scale_tests;
+mod work_tree_read_budget;
 mod work_tree_scale_tests;
 
 mod board_lane_read_tests;

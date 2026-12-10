@@ -300,6 +300,8 @@ thread_local! {
 /// What the connection holds released during one [`measure`] call read.
 #[derive(Clone, Debug, Default)]
 pub struct Measured {
+    /// Time holding connections, excluding time waiting to acquire them.
+    pub held: Duration,
     pub pages: u64,
     pub statements: u64,
     pub full_scan_steps: u64,
@@ -371,6 +373,7 @@ pub(crate) fn record(
 ) {
     MEASURING.with_borrow_mut(|slot| {
         if let Some(measured) = slot {
+            measured.held += held;
             measured.pages += reads.pages;
             measured.statements += reads.statements;
             measured.full_scan_steps += reads.full_scan_steps;

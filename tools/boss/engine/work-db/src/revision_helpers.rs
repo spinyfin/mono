@@ -453,6 +453,36 @@ pub(crate) struct RevisionChainRow {
     pub(crate) created_at: String,
 }
 
+// Probe the requested IDs and each descendant's parent, not the product's
+// rows. Without statistics SQLite can prefer tasks_product_idx for every
+// family member, following large description overflow pages on every probe.
+// Keep the final family IDs outside the task lookup for the same reason.
+pub(crate) const REVISION_CHAIN_CONTEXT_SQL: &str = "WITH RECURSIVE
+           ancestors(id, parent_task_id, depth) AS (
+             SELECT id, parent_task_id, 0 FROM tasks INDEXED BY sqlite_autoindex_tasks_1
+              WHERE product_id = ?1 AND deleted_at IS NULL AND status != 'archived'
+                AND id IN (SELECT value FROM json_each(?2))
+             UNION
+             SELECT t.id, t.parent_task_id, a.depth + 1
+               FROM tasks t
+               JOIN ancestors a ON t.id = a.parent_task_id
+              WHERE t.product_id = ?1 AND t.deleted_at IS NULL AND t.status != 'archived'
+                AND a.depth < 20
+           ),
+           family(id, depth) AS (
+             SELECT id, 0 FROM ancestors
+             UNION
+             SELECT t.id, f.depth + 1
+               FROM tasks t INDEXED BY idx_tasks_parent_kind_id
+               JOIN family f ON t.parent_task_id = f.id
+              WHERE t.product_id = ?1 AND t.deleted_at IS NULL AND t.status != 'archived'
+                AND f.depth < 20
+           )
+         SELECT t.id, t.kind, t.parent_task_id, t.pr_url, t.created_at
+           FROM (SELECT DISTINCT id FROM family) f
+           CROSS JOIN tasks t ON t.id = f.id
+          WHERE t.product_id = ?1 AND t.deleted_at IS NULL AND t.status != 'archived'";
+
 /// Load compact ancestor and sibling rows for every revision in `tasks` whose
 /// chain may extend outside `tasks`/`chores`. Returns immediately with zero
 /// SQL queries when `tasks` contains no revisions.
@@ -472,33 +502,7 @@ pub(crate) fn load_revision_chain_context(
     }
     let present: HashSet<&str> = tasks.iter().chain(chores.iter()).map(|t| t.id.as_str()).collect();
     let rev_ids_json = serde_json::to_string(&rev_ids)?;
-    let mut stmt = conn.prepare(
-        "WITH RECURSIVE
-           ancestors(id, parent_task_id, depth) AS (
-             SELECT id, parent_task_id, 0 FROM tasks
-              WHERE product_id = ?1 AND deleted_at IS NULL AND status != 'archived'
-                AND id IN (SELECT value FROM json_each(?2))
-             UNION
-             SELECT t.id, t.parent_task_id, a.depth + 1
-               FROM tasks t
-               JOIN ancestors a ON t.id = a.parent_task_id
-              WHERE t.product_id = ?1 AND t.deleted_at IS NULL AND t.status != 'archived'
-                AND a.depth < 20
-           ),
-           family(id, depth) AS (
-             SELECT id, 0 FROM ancestors
-             UNION
-             SELECT t.id, f.depth + 1
-               FROM tasks t
-               JOIN family f ON t.parent_task_id = f.id
-              WHERE t.product_id = ?1 AND t.deleted_at IS NULL AND t.status != 'archived'
-                AND f.depth < 20
-           )
-         SELECT t.id, t.kind, t.parent_task_id, t.pr_url, t.created_at
-           FROM tasks t
-           JOIN (SELECT DISTINCT id FROM family) f ON f.id = t.id
-          WHERE t.product_id = ?1 AND t.deleted_at IS NULL AND t.status != 'archived'",
-    )?;
+    let mut stmt = conn.prepare(REVISION_CHAIN_CONTEXT_SQL)?;
     let rows = collect_rows(stmt.query_map(params![product_id, rev_ids_json], |row| {
         let kind_raw: String = row.get(1)?;
         Ok(RevisionChainRow {
