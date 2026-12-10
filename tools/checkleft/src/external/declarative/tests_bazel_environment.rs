@@ -234,6 +234,33 @@ fn aspect_test_rdeps_query_joins_kinds_and_quotes_each_target() {
 }
 
 #[test]
+fn target_query_is_one_expression_for_owners_and_their_test_targets() {
+    let aspect = BazelAspectInvocation {
+        aspect: "@x//:y.bzl%z".to_owned(),
+        output_groups: vec!["g".to_owned()],
+        build_flags: Vec::new(),
+        artifact_format: ArtifactFormat::Json,
+        test_rdeps_kinds: Vec::new(),
+        owner_kinds: Vec::new(),
+        exclude_testonly_kinds: Vec::new(),
+    };
+    let files = vec!["a/src/lib.rs".to_owned(), "b/src/it's.rs".to_owned()];
+    // Without test kinds: just the rules that list the files. Quotes are
+    // stripped from paths so one cannot close the quoted label early.
+    assert_eq!(
+        aspect_target_query(&files, &aspect, &[]),
+        "same_pkg_direct_rdeps(set('a/src/lib.rs' 'b/src/its.rs'))"
+    );
+    // With test kinds: the owners plus the same-package targets of those kinds
+    // that depend on them, in the same query rather than a second one.
+    assert_eq!(
+        aspect_target_query(&files[..1], &aspect, &["rust_test".to_owned(), "swift_test".to_owned()]),
+        "let owners = same_pkg_direct_rdeps(set('a/src/lib.rs')) in \
+         $owners + kind(\"rust_test|swift_test\", same_pkg_direct_rdeps($owners))"
+    );
+}
+
+#[test]
 fn conflicting_version_selectors_fail_with_actionable_error() {
     let repo = tempfile::tempdir().unwrap();
     std::fs::write(repo.path().join(".bazelversion"), "7.4.1").unwrap();

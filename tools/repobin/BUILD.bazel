@@ -15,7 +15,10 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
-    visibility = ["//tools/repobin:__pkg__"],
+    visibility = [
+        "//tools/checkleft:__pkg__",
+        "//tools/repobin:__pkg__",
+    ],
     deps = [
         "//tools/repobin/defaults",
     ] + all_crate_deps(normal = True),

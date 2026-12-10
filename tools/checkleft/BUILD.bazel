@@ -81,9 +81,11 @@ rust_library(
     # the package's real version. Needed here too because config.rs lives in the
     # library, not main.rs.
     rustc_env_files = [":cargo_toml_env_vars"],
+    rustc_flags = ["--cfg=checkleft_with_repobin_cache"],
     visibility = ["//:__subpackages__"],
     deps = all_crate_deps(normal = True) + [
         "//tools/checkleft/preinstalled-bundle:checkleft_wasm_bundle_lib",
+        "//tools/repobin:repobin_lib",
         "@mono_crates//:syn-2.0.117",
     ],
 )
@@ -124,9 +126,11 @@ rust_library(
         "CHECKLEFT_WASMTIME_VERSION": "42.0.2",
     },
     rustc_env_files = [":cargo_toml_env_vars"],
+    rustc_flags = ["--cfg=checkleft_with_repobin_cache"],
     visibility = ["//tools/checkleft:__pkg__"],
     deps = all_crate_deps(normal = True) + [
         "//tools/checkleft/preinstalled-bundle:checkleft_wasm_bundle_lib",
+        "//tools/repobin:repobin_lib",
         "@mono_crates//:syn-2.0.117",
     ],
 )
@@ -379,10 +383,14 @@ rust_test(
         proc_macro = True,
         proc_macro_dev = True,
     ),
+    rustc_flags = ["--cfg=checkleft_with_repobin_cache"],
     deps = all_crate_deps(
         normal = True,
         normal_dev = True,
-    ) + ["@rules_rust//rust/runfiles"],
+    ) + [
+        "//tools/repobin:repobin_lib",
+        "@rules_rust//rust/runfiles",
+    ],
 )
 
 twin_test(

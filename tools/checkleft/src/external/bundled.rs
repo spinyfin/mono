@@ -198,6 +198,33 @@ static BUNDLED_CHECK_DEFS: &[BundledCheckDef] = &[
     },
 ];
 
+/// Changed-file patterns a preinstalled wasm check reports on, for the checks
+/// that look at nothing else in the changeset. Empty for every other check.
+///
+/// The host builds a check's sandbox before the check runs, and a check that
+/// declares `access_scope = whole_repo` gets every file in the repository
+/// linked into it. A check listed here does all of its work per changed file
+/// matching these patterns, so when a run changed no such file it has nothing
+/// to report and the host returns its empty result without building the
+/// sandbox. Declarative checks get the same treatment from their manifest's
+/// `include` list; a wasm check has no manifest, so the equivalent statement
+/// for the preinstalled ones lives here.
+///
+/// An entry must describe the check's own logic exactly — it is a statement of
+/// what the check already ignores, not a way to narrow it. The
+/// `bundled_check_triggers_match_what_the_checks_report_on` test runs each
+/// listed check against files outside its patterns and fails if it reports
+/// anything, so a check that grows to cover more files cannot keep a stale
+/// entry.
+pub(crate) fn bundled_component_triggers(check_name: &str) -> &'static [&'static str] {
+    match check_name {
+        // Scans changed `.md` files for broken internal links and skips every
+        // other changed file before reading it.
+        "md/link-integrity" => &["**/*.md"],
+        _ => &[],
+    }
+}
+
 /// Names of all bundled definitions (for diagnostics / `--list`-style output).
 pub fn bundled_check_names() -> impl Iterator<Item = &'static str> {
     BUNDLED_CHECK_DEFS
