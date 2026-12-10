@@ -21,6 +21,8 @@ import time
 import xml.parsers.expat
 
 import log_service
+import config_release
+import managed_files
 from bundle import digest, verify
 from config import capacity, check_rendered_macos_service, inventory
 from health import Scheduler
@@ -75,19 +77,16 @@ class Installation:
         self.root = Path(host["home"]) / "nativelink"
         self.mac = host["platform"].startswith("darwin")
         self.config = "worker-macos.json5" if self.mac else "worker.json5"
-        self.service = (Path(host["home"]) / "Library/LaunchAgents/com.brianduff.nativelink.plist"
-                        if self.mac else Path(host["home"]) /
-                        ".config/systemd/user/nativelink-worker.service.d/90-release.conf")
+        self.managed = managed_files.paths(host)
+        self.service = self.managed["service"][0]
         self.state_path = self.root / "release-state.json"
         self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {}
         self._bootstrap_baseline = False
 
     def installed_path(self, name):
-        if name == "service":
-            return self.service
-        if self.mac and name == "log-service":
-            return log_service.service_path(self.host["home"])
-        return self.root / name
+        if name == "nativelink":
+            return self.root / name
+        return self.managed[name][0]
 
     def _has_signed_baseline(self):
         return bool(self.state.get("signed_baseline") or self.state.get("release"))
@@ -175,7 +174,8 @@ class Installation:
         if self.mac:
             subprocess.run(["bash", str(self.release / "signer/sign-boss-app.sh"),
                             "verify-tool", str(binary), "com.brianduff.nativelink"],
-                           check=True, env={**os.environ, "BOSS_DEVELOPER_TEAM_ID": self.team})
+                           check=True, stdout=sys.stderr,
+                           env={**os.environ, "BOSS_DEVELOPER_TEAM_ID": self.team})
 
     def active_binary(self):
         if self.mac:
@@ -247,6 +247,7 @@ class Installation:
         manifest = verify(self.release)
         if manifest["platform"] != self.host["platform"]:
             raise RuntimeError("Wrong release platform")
+        config_release.require_binary(self, manifest)
         self.signature(self.release / "nativelink")
         actual = capacity(self.host, (self.root / self.config).read_bytes(),
                           self.service.read_bytes() if self.mac else b"")
@@ -463,14 +464,10 @@ class Installation:
         directory.mkdir(parents=True)
         binary = self.active_binary()
         shutil.copy2(binary, directory / "nativelink")
-        shutil.copy2(self.root / self.config, directory / self.config)
-        if self.mac:
-            shutil.copy2(self.root / "action-env.sh", directory / "action-env.sh")
-            shutil.copy2(self.service, directory / "service")
-            if log_service.uses_logger(self.service.read_bytes()):
-                for name in log_service.FILES:
-                    shutil.copy2(self.installed_path(name), directory / name)
-        else:
+        for name in self.snapshot_files() - {"nativelink"}:
+            if name != "service" or self.mac:
+                shutil.copy2(self.installed_path(name), directory / name)
+        if not self.mac:
             # Restore through a final ExecStart drop-in, leaving all existing
             # host resource limits and service settings intact.
             home = self.host["home"]
@@ -478,21 +475,26 @@ class Installation:
                 f"[Service]\nExecStart=\nExecStart={home}/nativelink/nativelink {home}/nativelink/{self.config}\n")
         record = {"directory": str(directory), "data": self.host["data"],
                   "version": self.state.get("version", "imported"),
+                  "binary_version": self.state.get("binary_version", self.state.get("version", "imported")),
+                  "config_version": self.state.get("config_version", self.state.get("version", "imported")),
                   "files": {p.name: digest(p) for p in directory.iterdir()}}
         if bootstrap:
             record["bootstrap"] = True
         return record, binary
+
+    def snapshot_files(self, service=None):
+        expected = {"nativelink", *self.managed}
+        if self.mac and not log_service.uses_logger(
+                self.service.read_bytes() if service is None else service):
+            expected -= log_service.FILES
+        return expected
 
     def check_snapshot(self, record, allow_bootstrap=False):
         directory = Path(record["directory"])
         if (directory.parent != self.root / "release-snapshots" or directory.is_symlink()
                 or directory.resolve() != directory or not directory.is_dir()):
             raise RuntimeError("Invalid rollback snapshot directory")
-        expected = {"nativelink", "service", self.config}
-        if self.mac:
-            expected.add("action-env.sh")
-            if log_service.uses_logger((directory / "service").read_bytes()):
-                expected.update(log_service.FILES)
+        expected = self.snapshot_files((directory / "service").read_bytes())
         if set(record["files"]) != expected or {p.name for p in directory.iterdir()} != expected:
             raise RuntimeError("Incomplete or unexpected rollback snapshot files")
         for name, checksum in record["files"].items():
@@ -505,34 +507,31 @@ class Installation:
             self.signature(directory / "nativelink")
         return directory
 
-    def write_installation(self, directory, verify_signature=True):
+    def write_installation(self, directory, verify_signature=True, preserve_binary=False):
         if verify_signature:
             self.signature(directory / "nativelink")
         if self.mac and log_service.uses_logger((directory / "service").read_bytes()):
             # Establish the pipe before publishing either plist: even a reboot
             # mid-install must not let launchd create a regular file in its place.
             log_service.prepare(directory)
-        for name in ("nativelink", self.config, "action-env.sh"):
+        for name, (destination, mode) in {"nativelink": (self.root / "nativelink", 0o755),
+                                          **self.managed}.items():
+            if name == "nativelink" and preserve_binary:
+                if digest(self.root / name) != digest(directory / name):
+                    raise RuntimeError("Config rollout cannot replace the installed binary")
+                continue
             path = directory / name
             if path.exists():
-                atomic(self.root / name, path.read_bytes(), 0o755 if name != self.config else 0o644)
-                if digest(self.root / name) != digest(path):
+                atomic(destination, path.read_bytes(), mode)
+                if digest(destination) != digest(path):
                     raise RuntimeError(f"Installed checksum mismatch: {name}")
+            elif self.mac and name in log_service.FILES:
+                destination.unlink(missing_ok=True)
+            else:
+                raise RuntimeError(f"Missing managed file: {name}")
         if self.mac:
-            for name in log_service.FILES:
-                path = directory / name
-                destination = self.installed_path(name)
-                if path.exists():
-                    atomic(destination, path.read_bytes())
-                    if digest(destination) != digest(path):
-                        raise RuntimeError(f"Installed checksum mismatch: {name}")
-                else:
-                    destination.unlink(missing_ok=True)
             if not log_service.uses_logger((directory / "service").read_bytes()):
                 log_service.remove_endpoint(self.host["home"])
-        atomic(self.service, (directory / "service").read_bytes())
-        if digest(self.service) != digest(directory / "service"):
-            raise RuntimeError("Installed service checksum mismatch")
         if verify_signature:
             self.signature(self.root / "nativelink")
 
@@ -613,7 +612,7 @@ class Installation:
         files = self.release / "hosts" / self.host["name"]
         installed = {name: self.installed_path(name)
                      for name in (p.name for p in files.iterdir())}
-        if (self.state.get("version") == manifest["version"]
+        if ((self.state.get("version") == manifest["version"] or manifest.get("mode") == "config")
                 and digest(self.root / "nativelink") == digest(self.release / "nativelink")
                 and all(path.exists() and digest(path) == digest(files / name)
                         for name, path in installed.items())):
@@ -647,7 +646,7 @@ class Installation:
                 for path in (self.release / "hosts" / self.host["name"]).iterdir():
                     shutil.copy2(path, staged / path.name)
                 shutil.copy2(self.release / "nativelink", staged / "nativelink")
-                self.write_installation(staged)
+                self.write_installation(staged, preserve_binary=manifest.get("mode") == "config")
             self.start()
             self.scheduler.healthy(self.host, self.release / "release-probe", old_id)
         except BaseException as error:
@@ -662,6 +661,9 @@ class Installation:
             raise
         is_bootstrap = bool(previous.get("bootstrap"))
         self.state = {"version": manifest["version"], "release": str(self.release),
+                      "binary_version": manifest.get("binary_version", manifest["version"]),
+                      "binary_sha256": manifest["files"]["nativelink"],
+                      "config_version": manifest["version"],
                       "signed_baseline": True,
                       "previous_release": None if is_bootstrap else old_state.get("release"),
                       "previous": None if is_bootstrap else previous,
@@ -694,6 +696,9 @@ class Installation:
         self.state.pop("pending", None)
         pending_release = self.state.pop("pending_release", None)
         self.state["version"] = record["version"]
+        self.state["binary_version"] = record.get("binary_version", record["version"])
+        self.state["binary_sha256"] = record["files"]["nativelink"]
+        self.state["config_version"] = record.get("config_version", record["version"])
         if was_pending:
             self._record_owned(self.state, snapshot=record,
                                release=pending_release or self.pending_release)
@@ -827,7 +832,7 @@ class Installation:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("preflight", "deploy", "rollback", "recover_pending",
-                                           "grant_local_network"))
+                                           "grant_local_network", "prepare_config", "config_status"))
     parser.add_argument("release", type=Path)
     parser.add_argument("host")
     parser.add_argument("team")
@@ -853,6 +858,15 @@ def main():
         pending_release = args.pending_release.resolve() if args.pending_release else None
         install = Installation(args.release.resolve(), host, args.team, Scheduler(args.admin),
                                pending_release=pending_release)
+        if args.command == "prepare_config":
+            prepared = config_release.prepare(install)
+            print(json.dumps({"release": str(prepared) if prepared else None}))
+            return
+        if args.command == "config_status":
+            manifest = verify(install.release)
+            config_release.require_binary(install, manifest)
+            print(json.dumps({"changed": not config_release.matches(install)}))
+            return
         try:
             getattr(install, args.command)()
         except RestoredAfterFailure as error:
