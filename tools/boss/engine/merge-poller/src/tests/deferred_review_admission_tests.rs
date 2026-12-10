@@ -927,7 +927,7 @@ async fn sweep_records_the_head_of_a_revision_deferred_for_a_full_pool() {
             inputs,
             freshness: Some(crate::work::PreMergeTargetFreshness::Current),
             deletions: Some(Vec::new()),
-            revision_gate_bar: Default::default(),
+            severity_gate_bar: Default::default(),
         },
     )
     .unwrap();
