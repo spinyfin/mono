@@ -133,7 +133,7 @@ rust_test(
     name = "work_db_test",
     size = "small",
     # Ordinary unit tests use shards; production-cardinality measurements
-    # run separately in work_tree_scale_test.
+    # run separately in work_db_scale_test.
     timeout = "long",
     srcs = glob(["src/**/*.rs"]),
     compile_data = glob(["calibration/*.sql"]) + [
@@ -141,83 +141,6 @@ rust_test(
         "//tools/boss/app-macos:work_board_banners_swift",
         "//tools/boss/engine/usage-report:token_usage_seed_sql",
     ],
-    crate_root = "src/lib.rs",
-    data = [
-        "//tools/boss/app-macos:work_board_banners_swift",
-        "//tools/boss/engine/usage-report:token_usage_seed_sql",
-        "@jj_test_tools//:jj",
-    ] + glob(["src/**/*.rs"]),
-    edition = "2024",
-    env = {
-        "BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)",
-        "HOME": "/tmp",
-    },
-    experimental_enable_sharding = True,
-    proc_macro_deps = ["//tools/boss/engine/work-db-boundary:work_db_boundary"] + all_crate_deps(
-        proc_macro = True,
-        proc_macro_dev = True,
-    ),
-    rustc_env = {
-        "BOSS_WORK_BOARD_BANNERS_SWIFT": "$(execpath //tools/boss/app-macos:work_board_banners_swift)",
-        "BOSS_USAGE_SEED_SQL": "$(execpath //tools/boss/engine/usage-report:token_usage_seed_sql)",
-    },
-    shard_count = 8,
-    deps = [
-        "//lib/rust/git_utils",
-        "//tools/boss/comment_anchor",
-        "//tools/boss/engine/attachments",
-        "//tools/boss/engine/automation-dedup",
-        "//tools/boss/engine/board-gesture",
-        "//tools/boss/engine/board-projection",
-        "//tools/boss/engine/conflict-diagnosis",
-        "//tools/boss/engine/dispatch-events",
-        "//tools/boss/engine/driver",
-        "//tools/boss/engine/effort",
-        "//tools/boss/engine/event-bus",
-        "//tools/boss/engine/host-execution",
-        "//tools/boss/engine/host-load",
-        "//tools/boss/engine/host-suspension",
-        "//tools/boss/engine/metrics:metrics_test_support",
-        "//tools/boss/engine/pr-review",
-        "//tools/boss/engine/pr-review-sources",
-        "//tools/boss/engine/proposal-validation",
-        "//tools/boss/engine/prose-vocabulary",
-        "//tools/boss/engine/recovery",
-        "//tools/boss/engine/review-guide",
-        "//tools/boss/engine/storage-values",
-        "//tools/boss/engine/task-scope",
-        "//tools/boss/engine/usage-report",
-        "//tools/boss/engine/utils",
-        "//tools/boss/engine/work-navigator",
-        "//tools/boss/engine/write-batch",
-        "//tools/boss/gh_telemetry",
-        "//tools/boss/github",
-        "//tools/boss/protocol",
-        "//tools/boss/protocol-spoke",
-        "//tools/boss/shell-quote",
-    ] + all_crate_deps(
-        normal = True,
-        normal_dev = True,
-    ),
-)
-
-# Production-cardinality measurements run separately from unit shards.
-rust_test(
-    name = "work_tree_scale_test",
-    size = "large",
-    # Observed locally at roughly 270 seconds; long gives this target 900 seconds.
-    timeout = "long",
-    srcs = glob(["src/**/*.rs"]),
-    args = [
-        "_measurement",
-        "--nocapture",
-    ],
-    compile_data = glob(["calibration/*.sql"]) + [
-        "fixtures/experiment-comparison-scale.sql",
-        "//tools/boss/app-macos:work_board_banners_swift",
-        "//tools/boss/engine/usage-report:token_usage_seed_sql",
-    ],
-    crate_features = ["scale_measurements"],
     crate_root = "src/lib.rs",
     data = [
         "//tools/boss/app-macos:work_board_banners_swift",
@@ -311,6 +234,7 @@ WORK_DB_TEST_DEPS = [
     "//tools/boss/github",
     "//tools/boss/protocol",
     "//tools/boss/protocol-spoke",
+    "//tools/boss/shell-quote",
 ]
 
 # Seeded-board scale tests and production-cardinality measurements: the
@@ -352,6 +276,9 @@ rust_test(
         "//tools/boss/app-macos:work_board_banners_swift",
         "//tools/boss/engine/usage-report:token_usage_seed_sql",
     ],
+    # `scale_measurements` enables the production-scale measurement tests
+    # inside the modules `--cfg=boss_scale_tests` compiles.
+    crate_features = ["scale_measurements"],
     crate_root = "src/lib.rs",
     data = [
         "//tools/boss/app-macos:work_board_banners_swift",

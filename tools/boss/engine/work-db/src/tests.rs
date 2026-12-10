@@ -689,8 +689,9 @@ mod scale_selection_guard {
     /// `scale` in its path would run in both targets.
     #[test]
     fn cfg_gated_modules_match_the_name_filter() {
-        let manifest_dir =
-            std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned());
+        // Read at run time: a compile-time value would bake the build sandbox
+        // path into the test binary.
+        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set when a test runs");
         let gated = cfg_gated_mod_names(&PathBuf::from(manifest_dir).join("src"));
         assert!(
             !gated.is_empty(),
@@ -803,7 +804,7 @@ mod board_patch_tests;
 
 mod design_doc_contention_tests;
 
-#[cfg(feature = "scale_measurements")]
+#[cfg(boss_scale_tests)]
 mod board_projection_scale;
 mod board_projection_tests;
 mod navigator_projection_tests;

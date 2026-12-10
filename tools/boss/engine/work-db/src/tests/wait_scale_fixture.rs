@@ -8,10 +8,14 @@
 use super::*;
 use std::sync::LazyLock;
 
+#[cfg(boss_scale_tests)]
 pub(super) const PRODUCT: &str = "prod_waitscale";
+#[cfg(boss_scale_tests)]
 pub(super) const CONTROL_PRODUCT: &str = "prod_waitcontrol";
 /// Cards on the large product's board (archived and deleted rows excluded).
+#[cfg(boss_scale_tests)]
 pub(super) const BOARD_CARDS: usize = 6535;
+#[cfg(boss_scale_tests)]
 pub(super) const CONTROL_CARDS: usize = 270;
 
 // Fixture load is not under measurement; skip durable commit cost.

@@ -53,8 +53,6 @@ impl WorkDb {
     /// Bootstrap integer history once, then apply missing named migrations.
     /// Schema changes and their ledger entries commit atomically.
     pub fn init(&self) -> Result<()> {
-        #[cfg(test)]
-        maybe_install_peak_memory_report();
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let has_schema: bool = tx.query_row(
@@ -797,40 +795,6 @@ pub fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
         |row| row.get(0),
     )?;
     Ok(count > 0)
-}
-
-#[cfg(test)]
-fn maybe_install_peak_memory_report() {
-    if std::env::var_os("BOSS_TEST_PEAK_MEMORY").is_none() {
-        return;
-    }
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        extern "C" fn report() {
-            let filter = std::env::var("TESTBRIDGE_TEST_ONLY").unwrap_or_else(|_| "all".to_owned());
-            let self_rss = rusage_max_rss(libc::RUSAGE_SELF);
-            let child_rss = rusage_max_rss(libc::RUSAGE_CHILDREN);
-            eprintln!(
-                "peak_memory filter={filter} test_process_rss_bytes={self_rss} \
-                 child_process_rss_bytes={child_rss}"
-            );
-        }
-        let _ = unsafe { libc::atexit(report) };
-    });
-}
-
-#[cfg(test)]
-fn rusage_max_rss(who: i32) -> i64 {
-    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-    if unsafe { libc::getrusage(who, usage.as_mut_ptr()) } != 0 {
-        return 0;
-    }
-    let usage = unsafe { usage.assume_init() };
-    if cfg!(target_os = "macos") {
-        usage.ru_maxrss
-    } else {
-        usage.ru_maxrss.saturating_mul(1024)
-    }
 }
 
 #[cfg(test)]

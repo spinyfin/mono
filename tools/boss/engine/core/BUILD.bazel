@@ -262,6 +262,8 @@ rust_test(
     ),
     rustc_flags = ["--cfg=boss_scale_tests"],
     deps = TEST_DEPS + [
+        ":bg_coordinator_adversarial_fixture",
+        "//tools/boss/engine/coordinator-chat:mock_host",
         "//tools/boss/engine/pane-summary",
         "//tools/boss/engine/prose-vocabulary",
         "//tools/boss/engine/recovery-fixtures",

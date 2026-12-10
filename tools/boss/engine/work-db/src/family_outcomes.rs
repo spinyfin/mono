@@ -251,7 +251,7 @@ fn family_cte_of_bound_roots() -> String {
 
 /// Keep both correlated alternatives on the indexed execution owner column.
 /// Mixing t.id and e.work_item_id here scans tasks and probes their executions for every repair.
-#[cfg(test)]
+#[cfg(all(test, boss_scale_tests))]
 fn fallback_counts_sql() -> String {
     format!("{} {}", family_cte_of_bound_roots(), fallback_counts_body("roots"))
 }
@@ -1358,6 +1358,7 @@ fn read_ci_fix_run_metrics(conn: &Connection, roots_table: &str, ci_fix_pattern:
 #[path = "family_outcomes_tests.rs"]
 mod tests;
 
-#[cfg(test)]
+// Production-cardinality fixture: compiled only into `:work_db_scale_test`.
+#[cfg(all(test, boss_scale_tests))]
 #[path = "family_outcomes_scale_tests.rs"]
 mod scale_tests;
