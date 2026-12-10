@@ -140,7 +140,7 @@ struct WorkCardStatus: Equatable, Identifiable {
 
     let id: Kind
     var tone: Tone
-    let symbol: String
+    var symbol: String
     var summary: String
     /// True when this status renders in the red needs-human-attention state on kanban cards.
     var needsHumanAttention: Bool { tone == .attention }
@@ -522,6 +522,8 @@ struct WorkCardStatus: Equatable, Identifiable {
                 prNumber: prNumber,
                 repo: "\(prIdentity.org)/\(prIdentity.repo)"
             )
+            result.tone = .pending
+            result.symbol = "exclamationmark.shield.fill"
             result.startAIReviewPending = context.aiReviewStartInFlight
             result.startAIReviewError = context.aiReviewStartError
         }

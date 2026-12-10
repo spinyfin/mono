@@ -136,6 +136,7 @@ extension ChatViewModel {
             operatorAnswerInFlightByTaskID.removeAll()
             failPendingGrantCiFixAttempts(message: "Lost connection while starting the extra CI-fix attempt.")
             failPendingStartAIReviewRequests(message: "Lost connection while starting the review. Reconnect to Boss and try again.")
+            clearAllQueuedStartAIReviews()
             operatorAnswerTimingByTaskID.removeAll()
             attentionRequestGroupByRequestID.removeAll()
             // An archive in flight gets no reply either; drop its pending

@@ -220,6 +220,8 @@ extension ChatViewModel {
         for taskID in matchedTaskIDs {
             aiReviewStartErrorByTaskID.removeValue(forKey: taskID)
             aiReviewStartQueuedTaskIDs.insert(taskID)
+            aiReviewStartAdmittedTaskIDs.remove(taskID)
+            aiReviewStartQueuedAt[taskID] = Date()
         }
     }
 
@@ -241,18 +243,43 @@ extension ChatViewModel {
         }
     }
 
-    func clearQueuedStartAIReviewIfUpdated(_ updatedTask: WorkTask) {
+    /// Reconciles the optimistic "queued" marker with an authoritative task
+    /// snapshot. An observed active or completed review marks the start as
+    /// admitted; once admitted, the marker retires as soon as the review is
+    /// no longer active (stopped, superseded, failed, or finished). A marker
+    /// never seen admitted is bounded by `Self.queuedStartAIReviewTTL`, so a
+    /// review that was admitted and stopped between snapshots cannot hide
+    /// the Start review action indefinitely.
+    func clearQueuedStartAIReviewIfUpdated(_ updatedTask: WorkTask, now: Date = Date()) {
         guard aiReviewStartQueuedTaskIDs.contains(updatedTask.id) else { return }
-        let activeOrDoneStates: Set<String> = [
-            "reviewing",
-            "review_queued",
-            "reviewed_all_clear",
-            "reviewed_clean_pending",
-            "reviewed_with_findings",
-        ]
-        if updatedTask.aiReviewing || activeOrDoneStates.contains(updatedTask.aiReviewState ?? "") {
-            aiReviewStartQueuedTaskIDs.remove(updatedTask.id)
+        let activeStates: Set<String> = ["reviewing", "review_queued"]
+        let doneStates: Set<String> = ["reviewed_all_clear", "reviewed_clean_pending", "reviewed_with_findings"]
+        let state = updatedTask.aiReviewState ?? ""
+        let isActive = updatedTask.aiReviewing || activeStates.contains(state)
+        if isActive {
+            aiReviewStartAdmittedTaskIDs.insert(updatedTask.id)
+            return
         }
+        if doneStates.contains(state) || aiReviewStartAdmittedTaskIDs.contains(updatedTask.id) {
+            retireQueuedStartAIReview(taskID: updatedTask.id)
+            return
+        }
+        if let queuedAt = aiReviewStartQueuedAt[updatedTask.id],
+           now.timeIntervalSince(queuedAt) > Self.queuedStartAIReviewTTL {
+            retireQueuedStartAIReview(taskID: updatedTask.id)
+        }
+    }
+
+    func clearAllQueuedStartAIReviews() {
+        aiReviewStartQueuedTaskIDs.removeAll()
+        aiReviewStartAdmittedTaskIDs.removeAll()
+        aiReviewStartQueuedAt.removeAll()
+    }
+
+    private func retireQueuedStartAIReview(taskID: String) {
+        aiReviewStartQueuedTaskIDs.remove(taskID)
+        aiReviewStartAdmittedTaskIDs.remove(taskID)
+        aiReviewStartQueuedAt.removeValue(forKey: taskID)
     }
 
     static func formatStartAIReviewError(_ rawMessage: String) -> String {

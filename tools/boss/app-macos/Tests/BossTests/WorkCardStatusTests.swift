@@ -2501,6 +2501,7 @@ final class WorkCardStatusTests: XCTestCase {
         )
         let cycleStatus = status(cycleLimit, .aiReview, context: .init(column: .review))
         XCTAssertEqual(cycleStatus.startAIReviewTarget, .init(workItemID: cycleLimit.id, prNumber: 42, repo: "example/repo"))
+        XCTAssertEqual(cycleStatus.tone, .pending, "unreviewed head at the cycle limit uses the warning tone")
         XCTAssertTrue(cycleStatus.detail.contains("Automatic review stopped at the cycle limit. The current head has not been reviewed. Start a review to review it."))
         XCTAssertTrue(cycleStatus.detail.contains("Last reviewed 1a2b3c4"))
         XCTAssertFalse(cycleStatus.detail.contains("not cleared by AI review"))
@@ -2510,22 +2511,27 @@ final class WorkCardStatusTests: XCTestCase {
         notReviewedCycleLimit.aiReviewState = "not_reviewed"
         let notReviewedStatus = status(notReviewedCycleLimit, .aiReview, context: .init(column: .review))
         XCTAssertNotNil(notReviewedStatus.startAIReviewTarget)
+        XCTAssertEqual(notReviewedStatus.tone, .pending)
 
         var queued = cycleLimit
         queued.aiReviewState = "review_queued"
         XCTAssertNil(status(queued, .aiReview, context: .init(column: .review)).startAIReviewTarget)
+        XCTAssertNotEqual(status(queued, .aiReview, context: .init(column: .review)).tone, .pending)
 
         var reviewing = cycleLimit
         reviewing.aiReviewing = true
         XCTAssertNil(status(reviewing, .aiReview, context: .init(column: .review)).startAIReviewTarget)
+        XCTAssertNotEqual(status(reviewing, .aiReview, context: .init(column: .review)).tone, .pending)
 
         var clean = task()
         clean.aiReviewState = "reviewed_all_clear"
         XCTAssertNil(status(clean, .aiReview, context: .init(column: .review)).startAIReviewTarget)
+        XCTAssertEqual(status(clean, .aiReview, context: .init(column: .review)).tone, .good)
 
         var closed = cycleLimit
         closed.status = "cancelled"
         XCTAssertNil(status(closed, .aiReview, context: .init(column: .review)).startAIReviewTarget)
+        XCTAssertNotEqual(status(closed, .aiReview, context: .init(column: .review)).tone, .pending)
 
         let optimisticQueued = status(
             cycleLimit, .aiReview,
@@ -2574,5 +2580,24 @@ final class WorkCardStatusTests: XCTestCase {
         ))
         XCTAssertNil(model.aiReviewStartInFlightByTaskID["task_cycle"])
         XCTAssertTrue(model.aiReviewStartQueuedTaskIDs.contains("task_cycle"))
+
+        // Admitted (observed active), then stopped at the cycle limit: the
+        // optimistic marker retires so Start review reappears.
+        var snapshot = task(id: "task_cycle")
+        snapshot.aiReviewState = "review_queued"
+        model.clearQueuedStartAIReviewIfUpdated(snapshot)
+        XCTAssertTrue(model.aiReviewStartQueuedTaskIDs.contains("task_cycle"))
+        snapshot.aiReviewState = "review_not_required"
+        model.clearQueuedStartAIReviewIfUpdated(snapshot)
+        XCTAssertFalse(model.aiReviewStartQueuedTaskIDs.contains("task_cycle"))
+
+        // Never observed active: bounded by the TTL.
+        model.aiReviewStartQueuedTaskIDs.insert("task_cycle")
+        model.aiReviewStartQueuedAt["task_cycle"] = Date()
+        model.clearQueuedStartAIReviewIfUpdated(snapshot)
+        XCTAssertTrue(model.aiReviewStartQueuedTaskIDs.contains("task_cycle"))
+        model.clearQueuedStartAIReviewIfUpdated(
+            snapshot, now: Date().addingTimeInterval(ChatViewModel.queuedStartAIReviewTTL + 1))
+        XCTAssertFalse(model.aiReviewStartQueuedTaskIDs.contains("task_cycle"))
     }
 }

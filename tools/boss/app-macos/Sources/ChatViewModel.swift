@@ -214,6 +214,10 @@ final class ChatViewModel: ObservableObject {
     /// (`pr_review_triggered`) and are waiting for the board refresh to flip
     /// `aiReviewState` to queued/running.
     @Published var aiReviewStartQueuedTaskIDs: Set<String> = []
+    /// Start-review markers whose review was observed active; not published.
+    var aiReviewStartAdmittedTaskIDs: Set<String> = []
+    var aiReviewStartQueuedAt: [String: Date] = [:]
+    static let queuedStartAIReviewTTL: TimeInterval = 120
     /// Attention *groups* keyed by product id — the agent-authored
     /// notification feature (attentions.md), distinct from the operational
     /// `attentionItemsByWorkItemID` store above. Loaded on product selection /
