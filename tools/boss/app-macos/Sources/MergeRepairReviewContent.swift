@@ -91,8 +91,10 @@ struct MergeRepairReviewDetail: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Text("Accept the conflict fix and request the merge, or request a revision describing what should change.")
-                .font(.callout)
+            if actions != nil {
+                Text("Accept the changes and request the merge, or request a revision describing what should change.")
+                    .font(.callout)
+            }
             HStack {
                 if let actions {
                     Button("Request revision") { close(); actions.requestRevision() }

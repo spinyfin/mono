@@ -66,6 +66,7 @@ fn load_reviews(
         if let Some(review) = raw
             .and_then(|raw| serde_json::from_str::<boss_protocol::MergeRepairReview>(&raw).ok())
             .filter(|review| review.is_valid())
+            .map(boss_protocol::MergeRepairReview::sanitized)
         {
             result.insert(id, review);
         }

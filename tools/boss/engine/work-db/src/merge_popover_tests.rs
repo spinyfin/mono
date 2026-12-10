@@ -727,6 +727,44 @@ fn persisted_review_payload_is_bound_to_the_reviewed_head() {
 }
 
 #[test]
+fn persisted_legacy_review_with_raw_model_output_is_sanitized_on_read() {
+    let db = crate::WorkDb::open_in_memory().unwrap();
+    let mut task = card();
+    intent(&mut task, "needs_review", Some("Review before merging: generic"));
+    task.merge_intent.as_mut().unwrap().decided_head_sha = Some("repaired".into());
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "INSERT INTO merge_intents(id, work_item_id, pr_url, status, decided_head_sha, created_at)
+        VALUES ('request', 'card', 'https://github.com/example/repo/pull/42', 'active', 'repaired', '1')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    db.claim_merge_repair_review("request", "repaired").unwrap();
+    let legacy = serde_json::json!({
+        "summary": "The conflict fix needs your review before merging.",
+        "primary_concern": "Unvalidated model reply: {\"decision\":\"needs_review\",\"verdict\":\"secret raw reply\"}",
+        "items": [],
+        "detail": "Repair review must use short descriptions. Unvalidated model reply: {\"decision\":\"needs_review\",\"verdict\":\"secret raw reply\"}",
+    });
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intent_review_attempts SET detail = ?1 WHERE intent_id = 'request' AND head_sha = 'repaired'",
+            [legacy.to_string()],
+        )
+        .unwrap();
+    let mut tasks = vec![task];
+    attach(&db.connect().unwrap(), &mut tasks, &mut [], &HashMap::new());
+    let status = tasks[0].merge_popover_status.as_ref().unwrap();
+    let wire = serde_json::to_string(status).unwrap();
+    assert!(wire.contains("could not produce a usable result"));
+    assert!(!wire.contains("Unvalidated model"));
+    assert!(!wire.contains("secret raw reply"));
+    assert!(!wire.contains("decision"));
+}
+
+#[test]
 fn unclassified_review_does_not_claim_a_conflict_fix() {
     let mut task = card();
     let detail = "The branch changed outside the automatic repair.";

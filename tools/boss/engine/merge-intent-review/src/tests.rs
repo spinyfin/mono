@@ -395,7 +395,9 @@ async fn comparison_size_boundary_preserves_complete_patches_and_fails_closed() 
             assert!(matches!(decision, Decision::Equivalent(_)));
             assert_eq!(*prompts, vec![review_prompt(&serialized)]);
         } else {
-            assert!(matches!(decision, Decision::NeedsReview(ref detail) if detail.contains("too large")));
+            assert!(
+                matches!(decision, Decision::StructuredNeedsReview(ref review) if review.primary_concern.as_deref().is_some_and(|c| c.contains("too large")))
+            );
             assert!(prompts.is_empty());
         }
     }

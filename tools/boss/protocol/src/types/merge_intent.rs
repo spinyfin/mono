@@ -101,23 +101,20 @@ pub struct MergeRepairReviewItem {
 
 impl MergeRepairReview {
     pub fn fallback(detail: impl Into<String>) -> Self {
-        let detail = detail.into();
-        // Old attempts stored rejected model output in their human explanation.
-        // Never forward that output to a card or detail window on read.
-        let detail = if detail.contains("Unvalidated model reply:")
-            || detail.contains("Unvalidated model output:")
-            || detail.trim_start().starts_with('{')
-        {
-            "Automatic review could not produce a usable result. Merging is paused because the conflict fix has not been verified. Compare the conflict-fix commits with the approved changes, then accept the fix and request the merge or request a revision.".into()
-        } else {
-            detail
-        };
+        let detail = sanitize_review_text(detail.into());
         Self {
             summary: "The conflict fix needs your review before merging.".into(),
             primary_concern: (!detail.trim().is_empty()).then(|| detail.clone()),
             items: Vec::new(),
             detail,
         }
+    }
+
+    /// Replace any rejected model output embedded in the explanation text with a plain explanation, so a card or detail window never shows it.
+    pub fn sanitized(mut self) -> Self {
+        self.detail = sanitize_review_text(self.detail);
+        self.primary_concern = self.primary_concern.map(sanitize_review_text);
+        self
     }
 
     /// Enforce the same compact contract when reading persisted results.
@@ -143,6 +140,17 @@ impl MergeRepairReviewItem {
             ));
         }
         None
+    }
+}
+
+fn sanitize_review_text(text: String) -> String {
+    if text.contains("Unvalidated model reply:")
+        || text.contains("Unvalidated model output:")
+        || text.trim_start().starts_with('{')
+    {
+        "Automatic review could not produce a usable result. Merging is paused because the changes have not been verified. Compare the latest changes with the approved changes, then accept them and request the merge or request a revision.".into()
+    } else {
+        text
     }
 }
 

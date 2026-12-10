@@ -298,48 +298,41 @@ async fn assess_comparison(
     let serialized = match serde_json::to_string(comparison) {
         Ok(json) => json,
         Err(err) => {
-            return Ok(Decision::NeedsReview(with_changed_files(
-                format!("Could not serialize the PR comparison: {err}"),
+            return Ok(held_for_review(
+                &format!("Could not serialize the PR comparison: {err}"),
                 &changed_files,
-            )));
+            ));
         }
     };
     if serialized.len() > MAX_COMPARISON_BYTES {
-        return Ok(Decision::NeedsReview(with_changed_files(
-            format!(
+        return Ok(held_for_review(
+            &format!(
                 "The approved and repaired patches are too large to compare automatically ({} bytes).",
                 serialized.len()
             ),
             &changed_files,
-        )));
+        ));
     }
     let original_prompt = review_prompt(&serialized);
     let mut prompt = original_prompt.clone();
+    let mut last_reply: Option<Reply> = None;
     for attempt in 0..=MALFORMED_REPLY_RETRIES {
         let error = match reviewer.review(prompt).await {
             StructuredCallOutcome::Success(reply) => match parse_decision(&reply, comparison) {
                 Ok(decision) => return Ok(decision),
-                Err(error) => error,
+                Err(error) => {
+                    last_reply = Some(reply);
+                    error
+                }
             },
             StructuredCallOutcome::InvalidOutput(error) => error,
             other if other.is_transient() => return Err(TransientFailure(other.detail())),
             other => {
-                return Ok(Decision::NeedsReview(with_changed_files(
-                    other.detail(),
-                    &changed_files,
-                )));
+                return Ok(held_for_review(&other.detail(), &changed_files));
             }
         };
         if attempt == MALFORMED_REPLY_RETRIES {
-            return Ok(Decision::StructuredNeedsReview(MergeRepairReview {
-                summary: "Automatic review could not produce a usable result.".into(),
-                primary_concern: Some("Automatic review could not produce a usable result after three attempts. Merging is paused because the conflict fix has not been verified.".into()),
-                items: changed_files.iter().map(|file| MergeRepairReviewItem {
-                    file: file.clone(),
-                    description: "Changed since approval; compare the conflict fix with the approved behavior".into(),
-                }).collect(),
-                detail: "The automatic reviewer repeatedly returned an unusable explanation. Inspect the listed changes against the approved behavior, then accept the fix and request the merge or request a revision.".into(),
-            }));
+            return Ok(terminal_hold(last_reply.as_ref(), comparison, &changed_files));
         }
         prompt = format!(
             "{original_prompt}\n\nThe previous reply failed validation. Correct it and call {TOOL_NAME} again. \
@@ -395,11 +388,70 @@ fn authored_file_changes(comparison: &RangeDiff) -> Vec<String> {
     names.into_iter().collect()
 }
 
-fn with_changed_files(detail: String, files: &[String]) -> String {
-    if files.is_empty() {
-        return detail;
+const HOLD_ITEM_DESCRIPTION: &str = "Changed since approval; compare the conflict fix with the approved behavior";
+
+/// A needs-review hold that lists each changed file so the human gets a linked entry per file.
+fn held_for_review(reason: &str, changed_files: &[String]) -> Decision {
+    Decision::StructuredNeedsReview(MergeRepairReview {
+        summary: "Automatic review could not produce a usable result.".into(),
+        primary_concern: Some(format!(
+            "{reason} Merging is paused because the conflict fix has not been verified."
+        )),
+        items: changed_files
+            .iter()
+            .map(|file| MergeRepairReviewItem {
+                file: file.clone(),
+                description: HOLD_ITEM_DESCRIPTION.into(),
+            })
+            .collect(),
+        detail: format!(
+            "{reason} Inspect the listed changes against the approved behavior, then accept the fix and request the merge or request a revision."
+        ),
+    })
+}
+
+/// After the bounded retries, keep whatever model evidence validates (the concern and each
+/// named file) and substitute a placeholder only for descriptions that do not.
+fn terminal_hold(last_reply: Option<&Reply>, comparison: &RangeDiff, changed_files: &[String]) -> Decision {
+    let mut decision = held_for_review(
+        "The automatic reviewer repeatedly returned an unusable explanation.",
+        changed_files,
+    );
+    let (Some(reply), Decision::StructuredNeedsReview(review)) = (last_reply, &mut decision) else {
+        return decision;
+    };
+    if !matches!(reply.decision, Verdict::NeedsReview) {
+        return decision;
     }
-    format!("{detail} ({})", files.join(", "))
+    let known = |path: &str| {
+        comparison
+            .before
+            .files
+            .iter()
+            .chain(&comparison.after.files)
+            .any(|file| file.path == path)
+    };
+    let concern = reply.primary_concern.trim();
+    if !concern.is_empty() && !concern.contains(['\n', '\r']) {
+        review.primary_concern = Some(concern.into());
+    }
+    for difference in &reply.differences {
+        if !known(&difference.file) {
+            continue;
+        }
+        let mut item = MergeRepairReviewItem {
+            file: difference.file.clone(),
+            description: difference.detail.trim().into(),
+        };
+        if item.validation_error().is_some() {
+            item.description = HOLD_ITEM_DESCRIPTION.into();
+        }
+        match review.items.iter_mut().find(|existing| existing.file == item.file) {
+            Some(existing) => *existing = item,
+            None => review.items.push(item),
+        }
+    }
+    decision
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
