@@ -78,33 +78,28 @@ func doneDateSort(lhsDate: Date, lhsID: String, rhsDate: Date, rhsID: String) ->
     lhsDate == rhsDate ? lhsID < rhsID : lhsDate > rhsDate
 }
 
-/// Orders a Navigator section using the exact same comparator as its
-/// corresponding Kanban lane so the two views cannot drift.
-func sortNavigatorSectionRows(_ rows: [NavigatorRow], for section: NavigatorSection) -> [NavigatorRow] {
-    switch section {
-    case .ready:
-        return rows.sorted { reviewBoardSort($0.task, $1.task) }
-    case .working, .backlog:
-        return rows.sorted { boardTaskSort($0.task, $1.task) }
-    case .needsAttention:
-        let askedDates = Dictionary(uniqueKeysWithValues: rows.map {
-            ($0.id, $0.task.operatorQuestion.flatMap { AutomationTime.parse($0.askedAt) })
-        })
-        return rows.sorted {
-            needsAttentionDateSort(
-                lhsAsked: askedDates[$0.id] ?? nil, lhsID: $0.id,
-                rhsAsked: askedDates[$1.id] ?? nil, rhsID: $1.id
-            )
+extension ChatViewModel {
+    /// Use the board's section builders as well as its within-section order.
+    /// Sort before search filtering so matching rows retain their lane order.
+    func sortNavigatorSectionRows(_ rows: [NavigatorRow], for section: NavigatorSection) -> [NavigatorRow] {
+        let items = rows.map(\.task)
+        let ordered: [WorkTask]
+        switch section {
+        case .ready:
+            ordered = items.sorted(by: reviewBoardSort)
+        case .working:
+            ordered = Self.doingSections(
+                items: items.sorted(by: boardTaskSort),
+                membership: doingSectionsByID, dispatch: queuedDispatchByID
+            ).flatMap(\.items)
+        case .backlog:
+            ordered = projectSections(items: items.sorted(by: boardTaskSort), column: .backlog).flatMap(\.items)
+        case .needsAttention:
+            ordered = items.sorted(by: needsAttentionSort)
+        case .landed:
+            ordered = Self.doneSections(items: items).flatMap(\.items)
         }
-    case .landed:
-        let doneDates = Dictionary(uniqueKeysWithValues: rows.map {
-            ($0.id, WorkDoneSectionCache.parseDate($0.task.completedAt ?? $0.task.updatedAt) ?? .distantPast)
-        })
-        return rows.sorted {
-            doneDateSort(
-                lhsDate: doneDates[$0.id] ?? .distantPast, lhsID: $0.id,
-                rhsDate: doneDates[$1.id] ?? .distantPast, rhsID: $1.id
-            )
-        }
+        let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+        return ordered.compactMap { byID[$0.id] }
     }
 }

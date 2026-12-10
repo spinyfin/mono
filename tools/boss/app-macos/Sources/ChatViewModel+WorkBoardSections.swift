@@ -250,6 +250,10 @@ extension ChatViewModel {
         if column == .doing {
             return Self.doingSections(items: items, membership: doingSectionsByID, dispatch: queuedDispatchByID)
         }
+        return projectSections(items: items, column: column)
+    }
+
+    func projectSections(items: [WorkTask], column: WorkBoardColumnKey) -> [WorkBoardSection] {
         guard workBoardGrouping == .project else {
             return [WorkBoardSection(id: column.rawValue, title: column.title, items: items)]
         }

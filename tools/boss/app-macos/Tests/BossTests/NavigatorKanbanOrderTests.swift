@@ -89,7 +89,7 @@ final class NavigatorKanbanOrderTests: XCTestCase {
             createdAt: "2026-12-09T12:00:00Z", reviewSection: .ready
         )
 
-        // Working (Doing): boardTaskSort (ordinal ascending, then createdAt ascending, name, id).
+        // Working: Coding / Reviewing / Queued, with dispatch positions ahead of ordinals.
         let workOrd2 = Self.makeTask(
             id: "work_2", name: "Zeta", status: "active",
             navigatorSection: "working", sortKey: "0001",
@@ -176,13 +176,18 @@ final class NavigatorKanbanOrderTests: XCTestCase {
         ]
         let model = NavigatorTestFixture.model(allTasks)
         model.workBoardGrouping = .none
+        model.doingSectionsByID = [workTieA.id: .coding, workTieB.id: .reviewing]
+        model.queuedDispatchByID = [
+            workOrd2.id: QueuedDispatch(pool: .main, position: 0),
+            workOrd1.id: QueuedDispatch(pool: .main, position: 1),
+        ]
 
         let kanbanReadyIDs = try XCTUnwrap(
             model.workSections(in: .review).first { $0.id == "review-ready" }?.items.map(\.id)
         )
-        let kanbanWorkingIDs = model.workItems(in: .doing)
-            .filter { !$0.isAwaitingOperatorAnswer }
-            .map(\.id)
+        let kanbanWorkingIDs = model.workSections(in: .doing)
+            .filter { $0.id != "doing-needs-attention" }
+            .flatMap { $0.items.map(\.id) }
         let kanbanNeedsAttentionIDs = try XCTUnwrap(
             model.workSections(in: .doing).first { $0.id == "doing-needs-attention" }?.items.map(\.id)
         )
@@ -197,7 +202,7 @@ final class NavigatorKanbanOrderTests: XCTestCase {
         XCTAssertEqual(kanbanReadyIDs, ["ready_new", "ready_a", "ready_b", "ready_old"])
 
         XCTAssertEqual(navBySection[.working], kanbanWorkingIDs)
-        XCTAssertEqual(kanbanWorkingIDs, ["work_1", "work_2", "work_tie_a", "work_tie_b"])
+        XCTAssertEqual(kanbanWorkingIDs, ["work_tie_a", "work_tie_b", "work_2", "work_1"])
 
         XCTAssertEqual(navBySection[.needsAttention], kanbanNeedsAttentionIDs)
         XCTAssertEqual(kanbanNeedsAttentionIDs, ["attn_tie_a", "attn_tie_b", "attn_new", "attn_0"])
@@ -207,6 +212,68 @@ final class NavigatorKanbanOrderTests: XCTestCase {
 
         XCTAssertEqual(navBySection[.landed], kanbanDoneIDs)
         XCTAssertEqual(kanbanDoneIDs, ["landed_tie_a", "landed_tie_b", "landed_old"])
+    }
+
+    func testLiveDoingUpdatesInvalidateNavigatorOrder() {
+        let tasks = (1...3).map {
+            Self.makeTask(id: "work_\($0)", name: "Work", status: "active",
+                          navigatorSection: "working", sortKey: "\($0)", ordinal: $0)
+        }
+        let model = NavigatorTestFixture.model(tasks)
+        func workingIDs() -> [String] {
+            model.navigatorSections.first { $0.section == .working }?.rows.map(\.id) ?? []
+        }
+        XCTAssertEqual(workingIDs(), ["work_1", "work_2", "work_3"])
+        model.applyEventForTest(.workerLiveStatesList(states: [], doingSections: ["work_3": .coding]))
+        XCTAssertEqual(workingIDs(), ["work_3", "work_1", "work_2"])
+        model.applyEventForTest(.workerLiveStatesList(
+            states: [], doingSections: ["work_3": .coding],
+            queuedDispatch: ["work_2": QueuedDispatch(pool: .main, position: 0)]
+        ))
+        XCTAssertEqual(workingIDs(), ["work_3", "work_2", "work_1"])
+        XCTAssertEqual(workingIDs(), model.workSections(in: .doing).flatMap { $0.items.map(\.id) })
+    }
+
+    func testProjectGroupingAndMergingMatchRenderedSections() {
+        let alpha = Self.makeTask(
+            id: "alpha", name: "Alpha", status: "todo",
+            navigatorSection: "backlog", sortKey: "2", ordinal: 99
+        )
+        var beta = Self.makeTask(
+            id: "beta", name: "Beta", status: "todo",
+            navigatorSection: "backlog", sortKey: "1", ordinal: 1
+        )
+        beta.projectID = "beta"
+        let completed = Self.makeTask(
+            id: "completed", name: "Completed", status: "done",
+            navigatorSection: "landed", sortKey: "0", completedAt: "2026-12-09T12:00:00Z"
+        )
+        var mergingFirst = Self.makeTask(
+            id: "merging_first", name: "Merging first", status: "in_review",
+            navigatorSection: "landed", sortKey: "2", completedAt: "2026-12-01T12:00:00Z"
+        )
+        mergingFirst.mergeQueueState = "queued"
+        mergingFirst.mergeQueueDetail = #"{"section_order":1}"#
+        var mergingSecond = Self.makeTask(
+            id: "merging_second", name: "Merging second", status: "in_review",
+            navigatorSection: "landed", sortKey: "1", completedAt: "2026-12-08T12:00:00Z"
+        )
+        mergingSecond.mergeQueueState = "queued"
+        mergingSecond.mergeQueueDetail = #"{"section_order":2}"#
+        let model = NavigatorTestFixture.model([beta, completed, mergingSecond, alpha, mergingFirst])
+        model.workBoardGrouping = .project
+
+        for (section, column) in [(NavigatorSection.backlog, WorkBoardColumnKey.backlog), (.landed, .done)] {
+            XCTAssertEqual(
+                model.navigatorSections.first { $0.section == section }?.rows.map(\.id),
+                model.workSections(in: column).flatMap { $0.items.map(\.id) }
+            )
+        }
+        XCTAssertEqual(model.navigatorSections.first { $0.section == .backlog }?.rows.map(\.id), ["alpha", "beta"])
+        XCTAssertEqual(
+            model.navigatorSections.first { $0.section == .landed }?.rows.map(\.id),
+            ["merging_first", "merging_second", "completed"]
+        )
     }
 
     func testManualReorderUpdatesNavigatorAndKanbanIdentically() {
