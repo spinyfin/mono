@@ -106,7 +106,7 @@ async fn assess_comparison(
         }
         Ok(Decision::StructuredNeedsReview(review)) => {
             match kind {
-                ReviewKind::Repair => db.end_merge_intent_after_structured_review(&intent.id, head, &review)?,
+                ReviewKind::Repair => db.hold_merge_intent_after_structured_review(&intent.id, head, &review)?,
                 ReviewKind::ReviewFix => db.end_merge_intent_after_structured_review_fix(&intent.id, head, &review)?,
             };
             return Ok(Assessment::Progress);

@@ -386,6 +386,173 @@ fn try_resubmit_trunk_on_owner_approval(conn: &Connection, parent: &Task, pr_url
     Ok(true)
 }
 
+pub(crate) enum ReviewAttemptUpdate<'a> {
+    None,
+    AwaitingDecision(&'a str),
+    StructuredReviewJson(&'a str),
+}
+
+pub(crate) fn hold_merge_intent_for_owner_decision_with_attempt(
+    db: &WorkDb,
+    intent_id: &str,
+    head_sha: Option<&str>,
+    raw_detail: &str,
+    attempt_update: ReviewAttemptUpdate<'_>,
+) -> Result<bool> {
+    let mut conn = db.connect()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut pending = PendingEvents::new();
+
+    let Some((work_item_id, pr_url, approved_head)): Option<(String, String, Option<String>)> = tx
+        .query_row(
+            "SELECT work_item_id, pr_url, approved_head_sha
+             FROM merge_intents WHERE id = ?1 AND status = ?2",
+            params![intent_id, MERGE_INTENT_ACTIVE],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+
+    let Some(owner) =
+        query_task(&tx, &work_item_id)?.filter(|task| task.deleted_at.is_none() && !task.status.is_terminal())
+    else {
+        return Ok(false);
+    };
+
+    let clean_head = head_sha.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(head) = clean_head {
+        match attempt_update {
+            ReviewAttemptUpdate::None => {}
+            ReviewAttemptUpdate::AwaitingDecision(detail) => {
+                tx.execute(
+                    "UPDATE merge_intent_review_attempts
+                     SET error_class = 'awaiting_decision', detail = ?3
+                     WHERE intent_id = ?1 AND head_sha = ?2",
+                    params![intent_id, head, detail],
+                )?;
+            }
+            ReviewAttemptUpdate::StructuredReviewJson(detail) => {
+                tx.execute(
+                    "UPDATE merge_intent_review_attempts
+                     SET error_class = NULL, detail = ?3
+                     WHERE intent_id = ?1 AND head_sha = ?2",
+                    params![intent_id, head, detail],
+                )?;
+            }
+        }
+    }
+
+    let card_detail = format_card_review_detail(raw_detail);
+    let updated = tx.execute(
+        "UPDATE merge_intents
+         SET reason = ?2,
+             detail = ?3,
+             decided_head_sha = ?4,
+             fix_owed_since = NULL
+         WHERE id = ?1 AND status = ?5",
+        params![
+            intent_id,
+            MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
+            card_detail,
+            clean_head,
+            MERGE_INTENT_ACTIVE,
+        ],
+    )?;
+    if updated == 0 {
+        return Ok(false);
+    }
+
+    let created_via = created_via_for_decision(&work_item_id, intent_id, clean_head);
+    retire_decisions_for_item_in_tx(
+        &tx,
+        Some(&mut pending),
+        &work_item_id,
+        Some(&created_via),
+        "superseded by newer merge review check",
+    )?;
+
+    if live_decision_chore_id(&tx, &created_via)?.is_none() {
+        let pr_number = stored_pr_number(&pr_url).or(owner.origin_pr_number);
+        let pr_title = recorded_pr_title(&tx, &work_item_id)?;
+        let name = decision_title(pr_number, pr_title.as_deref().unwrap_or(&owner.name));
+        let question = build_question(pr_number, raw_detail, &pr_url, approved_head.as_deref(), clean_head);
+        question
+            .answer_type
+            .validate_for_creation()
+            .map_err(anyhow::Error::msg)?;
+
+        let chore = insert_chore_with_project_in_tx(
+            &tx,
+            CreateChoreInput::builder()
+                .product_id(owner.product_id.clone())
+                .name(name)
+                .description(format!(
+                    "Standing merge request requires owner confirmation before merging.\n\n{}",
+                    question.explanation
+                ))
+                .created_via(created_via)
+                .autostart(false)
+                .force_duplicate(true)
+                .maybe_origin_task_short_id(owner.short_id)
+                .maybe_origin_pr_number(pr_number)
+                .maybe_repo_remote_url(owner.repo_remote_url.clone())
+                .build(),
+            owner.project_id.as_deref(),
+        )?;
+
+        let now = now_string();
+        let execution = insert_execution(
+            &tx,
+            CreateExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Cancelled)
+                .finished_at(now.clone())
+                .build(),
+        )?;
+
+        let _ = crate::gatekeeper::clear_pending_gatekeeper_for_item_in_tx(&tx, &chore.id, Some(&execution.id), &now)?;
+        tx.execute(
+            "INSERT INTO operator_questions
+             (id, work_item_id, execution_id, proposal_id, question_json, status, withdrawn_reason, created_at, stuck_classification)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'open', NULL, ?6, 'S8_operator_question')",
+            params![
+                next_id("oq"),
+                chore.id,
+                execution.id,
+                PROPOSAL_ID,
+                serde_json::to_string(&question)?,
+                now,
+            ],
+        )?;
+        crate::task_status_audit::execute(
+            &tx,
+            "merge_intent_decision",
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            "UPDATE tasks
+             SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', blocked_detail = ?2,
+                 blocked_attempt_id = NULL, autostart = 0, pr_url = NULL,
+                 dispatch_failed_reason = NULL, dispatch_failed_error = NULL, dispatch_failed_at = NULL,
+                 last_status_actor = ?4, updated_at = ?3
+             WHERE id = ?1 AND deleted_at IS NULL AND status NOT IN ('done', 'archived')",
+            params![
+                chore.id,
+                question.text,
+                now_string(),
+                boss_protocol::LAST_STATUS_ACTOR_ENGINE
+            ],
+        )?;
+        crate::dispatch_admission::resolve_deliberate_park_attention(&tx, &chore.id)?;
+        stage_task_board_change(&mut pending, &tx, &chore.id)?;
+    }
+
+    stage_task_board_change(&mut pending, &tx, &work_item_id)?;
+    commit_and_publish(tx, pending, db.event_bus())?;
+    Ok(true)
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// True when `intent_id` is already held awaiting an owner decision for `head_sha`
@@ -439,146 +606,12 @@ impl WorkDb {
         raw_detail: &str,
         update_review_attempt: bool,
     ) -> Result<bool> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut pending = PendingEvents::new();
-
-        let Some((work_item_id, pr_url, approved_head)): Option<(String, String, Option<String>)> = tx
-            .query_row(
-                "SELECT work_item_id, pr_url, approved_head_sha
-                 FROM merge_intents WHERE id = ?1 AND status = ?2",
-                params![intent_id, MERGE_INTENT_ACTIVE],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?
-        else {
-            return Ok(false);
+        let attempt_update = if update_review_attempt {
+            ReviewAttemptUpdate::AwaitingDecision(raw_detail)
+        } else {
+            ReviewAttemptUpdate::None
         };
-
-        let Some(owner) =
-            query_task(&tx, &work_item_id)?.filter(|task| task.deleted_at.is_none() && !task.status.is_terminal())
-        else {
-            return Ok(false);
-        };
-
-        let clean_head = head_sha.map(str::trim).filter(|s| !s.is_empty());
-        if update_review_attempt && let Some(head) = clean_head {
-            tx.execute(
-                "UPDATE merge_intent_review_attempts
-                 SET error_class = 'awaiting_decision', detail = ?3
-                 WHERE intent_id = ?1 AND head_sha = ?2",
-                params![intent_id, head, raw_detail],
-            )?;
-        }
-
-        let card_detail = format_card_review_detail(raw_detail);
-        let updated = tx.execute(
-            "UPDATE merge_intents
-             SET reason = ?2,
-                 detail = ?3,
-                 decided_head_sha = ?4,
-                 fix_owed_since = NULL
-             WHERE id = ?1 AND status = ?5",
-            params![
-                intent_id,
-                MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
-                card_detail,
-                clean_head,
-                MERGE_INTENT_ACTIVE,
-            ],
-        )?;
-        if updated == 0 {
-            return Ok(false);
-        }
-
-        let created_via = created_via_for_decision(&work_item_id, intent_id, clean_head);
-        retire_decisions_for_item_in_tx(
-            &tx,
-            Some(&mut pending),
-            &work_item_id,
-            Some(&created_via),
-            "superseded by newer merge review check",
-        )?;
-
-        if live_decision_chore_id(&tx, &created_via)?.is_none() {
-            let pr_number = stored_pr_number(&pr_url).or(owner.origin_pr_number);
-            let pr_title = recorded_pr_title(&tx, &work_item_id)?;
-            let name = decision_title(pr_number, pr_title.as_deref().unwrap_or(&owner.name));
-            let question = build_question(pr_number, raw_detail, &pr_url, approved_head.as_deref(), clean_head);
-            question
-                .answer_type
-                .validate_for_creation()
-                .map_err(anyhow::Error::msg)?;
-
-            let chore = insert_chore_with_project_in_tx(
-                &tx,
-                CreateChoreInput::builder()
-                    .product_id(owner.product_id.clone())
-                    .name(name)
-                    .description(format!(
-                        "Standing merge request requires owner confirmation before merging.\n\n{}",
-                        question.explanation
-                    ))
-                    .created_via(created_via)
-                    .autostart(false)
-                    .force_duplicate(true)
-                    .maybe_origin_task_short_id(owner.short_id)
-                    .maybe_origin_pr_number(pr_number)
-                    .maybe_repo_remote_url(owner.repo_remote_url.clone())
-                    .build(),
-                owner.project_id.as_deref(),
-            )?;
-
-            let now = now_string();
-            let execution = insert_execution(
-                &tx,
-                CreateExecutionInput::builder()
-                    .work_item_id(chore.id.clone())
-                    .kind(ExecutionKind::ChoreImplementation)
-                    .status(ExecutionStatus::Cancelled)
-                    .finished_at(now.clone())
-                    .build(),
-            )?;
-
-            let _ =
-                crate::gatekeeper::clear_pending_gatekeeper_for_item_in_tx(&tx, &chore.id, Some(&execution.id), &now)?;
-            tx.execute(
-                "INSERT INTO operator_questions
-                 (id, work_item_id, execution_id, proposal_id, question_json, status, withdrawn_reason, created_at, stuck_classification)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'open', NULL, ?6, 'S8_operator_question')",
-                params![
-                    next_id("oq"),
-                    chore.id,
-                    execution.id,
-                    PROPOSAL_ID,
-                    serde_json::to_string(&question)?,
-                    now,
-                ],
-            )?;
-            crate::task_status_audit::execute(
-                &tx,
-                "merge_intent_decision",
-                boss_protocol::LAST_STATUS_ACTOR_ENGINE,
-                "UPDATE tasks
-                 SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', blocked_detail = ?2,
-                     blocked_attempt_id = NULL, autostart = 0, pr_url = NULL,
-                     dispatch_failed_reason = NULL, dispatch_failed_error = NULL, dispatch_failed_at = NULL,
-                     last_status_actor = ?4, updated_at = ?3
-                 WHERE id = ?1 AND deleted_at IS NULL AND status NOT IN ('done', 'archived')",
-                params![
-                    chore.id,
-                    question.text,
-                    now_string(),
-                    boss_protocol::LAST_STATUS_ACTOR_ENGINE
-                ],
-            )?;
-            crate::dispatch_admission::resolve_deliberate_park_attention(&tx, &chore.id)?;
-            stage_task_board_change(&mut pending, &tx, &chore.id)?;
-        }
-
-        stage_task_board_change(&mut pending, &tx, &work_item_id)?;
-        commit_and_publish(tx, pending, self.event_bus())?;
-        Ok(true)
+        hold_merge_intent_for_owner_decision_with_attempt(self, intent_id, head_sha, raw_detail, attempt_update)
     }
 
     pub(crate) fn answer_merge_intent_decision_in_tx(

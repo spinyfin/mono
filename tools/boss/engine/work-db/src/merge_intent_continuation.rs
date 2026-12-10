@@ -382,13 +382,25 @@ impl WorkDb {
         Ok(())
     }
 
-    pub fn end_merge_intent_after_structured_review(
+    /// Persist a structured repair-review finding, keep the standing merge
+    /// request held for `head`, and raise a plain-language decision chore
+    /// atomically.
+    pub fn hold_merge_intent_after_structured_review(
         &self,
         intent_id: &str,
         head: &str,
         review: &boss_protocol::MergeRepairReview,
     ) -> Result<()> {
-        self.end_merge_intent_after_structured_review_kind(intent_id, head, review, "Review before merging:")
+        anyhow::ensure!(review.is_valid(), "invalid compact repair review");
+        let detail_json = serde_json::to_string(review)?;
+        let _ = crate::merge_intent_decision::hold_merge_intent_for_owner_decision_with_attempt(
+            self,
+            intent_id,
+            Some(head),
+            &review.summary,
+            crate::merge_intent_decision::ReviewAttemptUpdate::StructuredReviewJson(&detail_json),
+        )?;
+        Ok(())
     }
 
     pub fn end_merge_intent_after_structured_review_fix(
@@ -396,16 +408,6 @@ impl WorkDb {
         intent_id: &str,
         head: &str,
         review: &boss_protocol::MergeRepairReview,
-    ) -> Result<()> {
-        self.end_merge_intent_after_structured_review_kind(intent_id, head, review, REVIEW_FIX_REVIEW_PREFIX)
-    }
-
-    fn end_merge_intent_after_structured_review_kind(
-        &self,
-        intent_id: &str,
-        head: &str,
-        review: &boss_protocol::MergeRepairReview,
-        prefix: &str,
     ) -> Result<()> {
         anyhow::ensure!(review.is_valid(), "invalid compact repair review");
         let mut conn = self.connect()?;
@@ -422,7 +424,7 @@ impl WorkDb {
             &MergeIntentEnd {
                 status: boss_protocol::MERGE_INTENT_NEEDS_REVIEW,
                 reason: boss_protocol::MERGE_INTENT_REASON_NO_DECISION,
-                detail: Some(format!("{prefix} {}", review.summary)),
+                detail: Some(format!("{REVIEW_FIX_REVIEW_PREFIX} {}", review.summary)),
                 decided_head_sha: Some(head.to_owned()),
             },
         )?;
