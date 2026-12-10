@@ -143,7 +143,7 @@ Common to every Mac:
 | `empiricist`     | Beelink SER (AMD), 57 GiB                                                                  | Linux worker + agents                                 | 20                         | 150 GB    | `~/nativelink/worker-v1.8`              | `rbe.local`                  | `empiricist-1`, `empiricist-2` |
 | `zoologist`      | Intel NUC11PAHi5, 14 GiB                                                                   | Linux worker + agent                                  | 3                          | 150 GB    | `~/nativelink/worker-v1.8`              | `rbe.local`                  | `zoologist-1`                  |
 | `diziet`         | Intel NUC11PAHi5                                                                           | Linux worker + agent                                  | 2                          | 150 GB    | `~/nativelink/worker-v1.8`              | `rbe.local`                  | `diziet-1`                     |
-| `ethicsgradient` | Beelink SER (AMD), 4 TB                                                                    | Being onboarded (2026-12-09): Linux worker + agents   | to be set by RAM (J table) | 150 GB    | to be chosen (F7)                       | `rbe.local`                  | to be set (I table)            |
+| `ethicsgradient` | Beelink SER (AMD), 4 TB                                                                    | Being onboarded (2026-12-09): Linux worker + agents   | 24 (J14 36G/40G exception) | 150 GB    | to be chosen (F7)                       | `rbe.local`                  | to be set (I table)            |
 
 Common to every Linux host:
 
@@ -1511,12 +1511,12 @@ Workers are deployed and upgraded by the gated release pipeline (`tools/remote-e
 
 Slots: start at the value for the host's class and raise only after a day of real traffic on the Workers dashboard (throughput still rising at full load, nothing failing). A changed plist takes effect only after `launchctl bootout` + `bootstrap`; a kickstart keeps the old values. After the host is in `hosts.json`, change slots only through `hosts.json` and the gated rollout.
 
-| Host class                | Starting slots                                                                                     | Store cap                           | Notes                                              |
-| ------------------------- | -------------------------------------------------------------------------------------------------- | ----------------------------------- | -------------------------------------------------- |
-| 10-core M4 mini, 16 GB    | 12                                                                                                 | 40 GB (25 GB on a full 228 GB disk) |                                                    |
-| 12-core M6 mini, 16 GB    | 10                                                                                                 | 40 GB                               | determinist was cut from 18 on 2026-12-02          |
-| 18-core Mac Studio, 64 GB | 22, then 28                                                                                        | 40 GB                               | cores are the limit, not memory                    |
-| Linux                     | by RAM: reserve 3 GiB OS + 2 GiB/agent (+ 8 GiB on headcrash), then 1 slot per 2 GiB (matches J14) | 150 GB                              | headcrash 16, empiricist 20, zoologist 3, diziet 2 |
+| Host class                | Starting slots                                                                                     | Store cap                           | Notes                                                                                         |
+| ------------------------- | -------------------------------------------------------------------------------------------------- | ----------------------------------- | --------------------------------------------------------------------------------------------- |
+| 10-core M4 mini, 16 GB    | 12                                                                                                 | 40 GB (25 GB on a full 228 GB disk) |                                                                                               |
+| 12-core M6 mini, 16 GB    | 10                                                                                                 | 40 GB                               | determinist was cut from 18 on 2026-12-02                                                     |
+| 18-core Mac Studio, 64 GB | 22, then 28                                                                                        | 40 GB                               | cores are the limit, not memory                                                               |
+| Linux                     | by RAM: reserve 3 GiB OS + 2 GiB/agent (+ 8 GiB on headcrash), then 1 slot per 2 GiB (matches J14) | 150 GB                              | headcrash 16, empiricist 20, zoologist 3, diziet 2, ethicsgradient 24 (J14 36G/40G exception) |
 
 ### macOS
 
@@ -1762,6 +1762,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
   hard = high + min(4, max(2, slots // 4))
   # Measured per-host departure from the per-slot rule (see the ethicsgradient note above).
   if os.environ.get('MEMORY_HIGH_GIB') or os.environ.get('MEMORY_MAX_GIB'):
+      assert os.environ.get('MEMORY_HIGH_GIB') and os.environ.get('MEMORY_MAX_GIB'), 'Set both MEMORY_HIGH_GIB and MEMORY_MAX_GIB, or neither'
       high, hard = int(os.environ['MEMORY_HIGH_GIB']), int(os.environ['MEMORY_MAX_GIB'])
       assert 0 < high < hard, (high, hard)
   assert hard <= budget, f'MemoryMax={hard}G exceeds RAM budget {budget}G (ram={ram_gib}G, reserve={reserve}G, slots={slots}, agents={agents})'
@@ -2644,7 +2645,7 @@ Merge to main, inspect the "NativeLink release" build, and unblock **Roll out Na
 
 ### N2. Change slots or store caps through `hosts.json`
 
-From a laptop main checkout, prepare a PR changing only the desired host's capacity. Preserve its other fields and record the prior slot count. On Linux, re-run J14 on the host as `bduff` with `SLOTS=<slots>` before approving any slot increase so `memory.conf` matches the new slot count. The gated N1 rollout applies the inventory after merge; never edit the running worker's plist/config to change capacity.
+From a laptop main checkout, prepare a PR changing only the desired host's capacity. Preserve its other fields and record the prior slot count. On Linux, re-run J14 on the host as `bduff` with `SLOTS=<slots>` before approving any slot increase so `memory.conf` matches the new slot count. For `ethicsgradient` also pass `MEMORY_HIGH_GIB=36 MEMORY_MAX_GIB=40` (the measured exception documented in J14), or the RAM guard will reject the per-slot limits. The gated N1 rollout applies the inventory after merge; never edit the running worker's plist/config to change capacity.
 
 ```sh
 REPO='<absolute-mono-checkout>' HOST='<host>' SLOTS='<slots>' CAP='<store-cap-bytes>' python3 - <<'PY'
