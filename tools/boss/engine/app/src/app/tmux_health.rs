@@ -6,7 +6,7 @@ impl ServerState {
         let mut servers = Vec::<boss_tmux::Tmux>::new();
         self.refresh_tmux_health(&mut servers).await;
         let weak = Arc::downgrade(self);
-        let socket_path = self.tmux_socket_path.clone();
+        let socket_path = self.tmux.socket_path.clone();
         boss_task_scope::spawn(async move {
             // Also notice executable upgrades or external server replacements
             // while no worker is spawning. Lifecycle notifications refresh sooner.
@@ -31,9 +31,9 @@ impl ServerState {
     async fn refresh_tmux_health(self: &Arc<Self>, servers: &mut Vec<boss_tmux::Tmux>) {
         use boss_engine_runtime::tmux_health::{SUSTAINED_FAILURE_REFRESHES as N, VersionProbe};
         let mut issues = Vec::new();
-        let mut tracker = self.tmux_probe_tracker.lock().await;
+        let mut tracker = self.tmux.probe_tracker.lock().await;
         let mut installed_ok = false;
-        match boss_tmux::Tmux::resolve(&self.tmux_socket_path) {
+        match boss_tmux::Tmux::resolve(&self.tmux.socket_path) {
             Ok(tmux) => {
                 let probe = boss_engine_runtime::tmux_health::probe_installed(&tmux).await;
                 installed_ok = installed_probe_clears_health_notice(&probe);
@@ -54,12 +54,12 @@ impl ServerState {
         drop(tracker);
         if installed_ok {
             let preflight =
-                boss_engine_runtime::tmux_preflight::TmuxPreflight::probe_with_socket(&self.tmux_socket_path).await;
+                boss_engine_runtime::tmux_preflight::TmuxPreflight::probe_with_socket(&self.tmux.socket_path).await;
             self.apply_tmux_preflight_recovery(preflight).await;
         }
         let issues = merge_warnings(issues);
         let changed = {
-            let mut current = self.tmux_health_issues.write().expect("tmux health lock poisoned");
+            let mut current = self.tmux.health_issues.write().expect("tmux health lock poisoned");
             if *current == issues {
                 false
             } else {
@@ -80,7 +80,7 @@ impl ServerState {
             return;
         }
         {
-            let mut previous = self.tmux_preflight.write().expect("tmux preflight lock poisoned");
+            let mut previous = self.tmux.preflight.write().expect("tmux preflight lock poisoned");
             if let Some(reason) = previous.unavailable_reason() {
                 self.execution_coordinator.clear_dispatch_preflight_block_if(reason);
             }
@@ -145,7 +145,7 @@ mod tests {
             )
             .unwrap();
         for replaced in [false, true] {
-            *state.tmux_preflight.write().unwrap() = TmuxPreflight::Unavailable {
+            *state.tmux.preflight.write().unwrap() = TmuxPreflight::Unavailable {
                 reason: "tmux missing".to_owned(),
             };
             state.execution_coordinator.set_dispatch_preflight_block(Some(
@@ -166,7 +166,7 @@ mod tests {
                     version: boss_tmux::TmuxVersion { major: 3, minor: 8 },
                 })
                 .await;
-            assert!(state.tmux_preflight.read().unwrap().unavailable_reason().is_none());
+            assert!(state.tmux.preflight.read().unwrap().unavailable_reason().is_none());
             assert_eq!(
                 state.execution_coordinator.runtime_dispatch_preflight_block_reason(),
                 replaced.then(|| "another capability".to_owned())

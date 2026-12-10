@@ -14,7 +14,7 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
         let mut delay = Duration::from_millis(500);
         loop {
             tokio::time::sleep(delay).await;
-            let program = match coordinator_supervisor_state.tmux_preflight.read() {
+            let program = match coordinator_supervisor_state.tmux.preflight.read() {
                 Ok(guard) => match &*guard {
                     boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready { program, .. }
                     | boss_engine_runtime::tmux_preflight::TmuxPreflight::ReadyUnknown { program } => program.clone(),

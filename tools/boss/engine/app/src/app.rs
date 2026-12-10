@@ -166,6 +166,7 @@ mod terminal_preparation;
 #[cfg(test)]
 mod tests;
 mod tmux_health;
+mod tmux_state;
 mod tmux_teardown;
 mod transcript_persist;
 mod trunk_auth;
@@ -181,6 +182,7 @@ pub use server::{
 };
 
 use coordinator_state::CoordinatorState;
+use tmux_state::TmuxState;
 // Re-import so child modules can access IsolationPaths via `use super::*`.
 use isolation::IsolationPaths;
 
@@ -657,10 +659,6 @@ struct ServerState {
     /// Read-only remote pane viewers: one capture task per run being watched.
     #[builder(default)]
     pane_viewers: pane_viewers::PaneViewers,
-    /// Socket this engine's tmux handle must target. Resolved once from
-    /// [`boss_engine_runtime::config::WorkConfig`] (and isolation) so no downstream call
-    /// re-derives it from the environment.
-    tmux_socket_path: PathBuf,
     execution_coordinator: Arc<ExecutionCoordinator>,
     completion_handler: Arc<WorkerCompletionHandler>,
     /// Direct handle to the cube client, used by control verbs that
@@ -777,15 +775,6 @@ struct ServerState {
         .with_credential_probes(boss_engine_runtime::grok_quota_refresh::production_credential_probes()),
     ))]
     driver_quota: Arc<boss_engine_driver_quota::QuotaCache>,
-    /// Startup result for the required tmux runtime. The process only ever
-    /// uses the resolved path recorded in the ready variant.
-    #[builder(default = Arc::new(std::sync::RwLock::new(boss_engine_runtime::tmux_preflight::TmuxPreflight::Unavailable { reason: "tmux preflight has not run yet".to_owned() })))]
-    tmux_preflight: Arc<std::sync::RwLock<boss_engine_runtime::tmux_preflight::TmuxPreflight>>,
-    #[builder(default)]
-    tmux_health_issues: std::sync::RwLock<Vec<boss_protocol::EngineHealthIssue>>,
-    /// Consecutive tmux version-probe failures, so transient ones raise nothing.
-    #[builder(default)]
-    tmux_probe_tracker: tokio::sync::Mutex<boss_engine_runtime::tmux_health::ProbeTracker>,
     /// Progression's launch backoff, published by the progression sweep.
     #[builder(default = boss_engine_runtime::progression_sweep::launch_backoff_signal())]
     progression_launch_backoff: Arc<boss_engine_runtime::progression_sweep::LaunchBackoffSignal>,
@@ -807,6 +796,7 @@ struct ServerState {
     /// Coordinator session lifecycle, chat, handoff, and usage state.
     #[builder(default)]
     coordinator: CoordinatorState,
+    tmux: TmuxState,
     /// Queued-card dispatch order last pushed in a live-worker board snapshot,
     /// so a ready-queue change re-pushes the board only when the order moved.
     #[builder(default)]
@@ -833,24 +823,10 @@ struct ServerState {
     /// for mutation paths that hold only a `&ServerState`.
     #[builder(default)]
     queued_dispatch_changed: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
-    /// Test seam for worker tmux operations: when set,
-    /// [`ServerState::resolve_tmux`] returns it instead of resolving `tmux`
-    /// from PATH.
-    resolved_tmux_override: Option<boss_tmux::Tmux>,
     /// Per-slot trigger fan-in for the live-status summarizer. Started
     /// when `spawn_flow` calls `start_live_status_slot`; torn down
     /// in `release_worker_pane`.
     live_status_manager: Arc<LiveStatusManager>,
-    /// Test-only override for the [`boss_tmux::Tmux`] handle
-    /// [`Self::reap_tmux_worker`] resolves. Production leaves this `None`
-    /// and always resolves a real handle via `Tmux::resolve(socket_path)`. Exists so
-    /// `release_worker_pane` / `detach_untracked_worker_viewer`'s wiring
-    /// into the tmux reap can be exercised end-to-end against a stubbed
-    /// `Tmux` (mirroring `reap_tmux_worker_with`'s injected-runner tests)
-    /// without a real tmux binary on the test host.
-    #[cfg(test)]
-    #[builder(default)]
-    tmux_override: std::sync::Mutex<Option<boss_tmux::Tmux>>,
     /// Test-only override for Grok's pre-reap `turn_completed` settle window.
     /// Production leaves this `None` and uses `GROK_TEARDOWN_SETTLE_WINDOW`.
     #[cfg(test)]
@@ -1285,18 +1261,12 @@ impl ServerState {
     }
 
     fn resolve_tmux(&self) -> anyhow::Result<boss_tmux::Tmux> {
-        if let Some(tmux) = self.resolved_tmux_override.clone() {
-            return Ok(tmux);
-        }
-        boss_tmux::Tmux::resolve(&self.tmux_socket_path)
+        self.tmux.resolve_tmux()
     }
 
     fn tmux_from_program(&self, program: PathBuf) -> anyhow::Result<boss_tmux::Tmux> {
-        // Test seam: production leaves the override unset.
-        if let Some(tmux) = self.coordinator.tmux_override.clone() {
-            return Ok(tmux);
-        }
-        boss_tmux::Tmux::from_path_with_socket(program, self.tmux_socket_path.clone())
+        self.tmux
+            .tmux_from_program(program, self.coordinator.tmux_override.clone())
     }
 
     /// The prepared coordinator session directory: the test override, else the
@@ -1964,8 +1934,7 @@ impl ServerState {
                 .agent_jsonl_progress_manager(Arc::new(
                     AgentJsonlProgressManager::new().with_metrics(metrics_registry.clone()),
                 ))
-                .maybe_resolved_tmux_override(tmux_override)
-                .tmux_socket_path(cfg.work.resolved_tmux_socket_path())
+                .tmux(TmuxState::new(&cfg.work, tmux_override))
                 .coordinator(CoordinatorState::new(
                     &cfg.work,
                     coordinator_handoff_timeout_override,

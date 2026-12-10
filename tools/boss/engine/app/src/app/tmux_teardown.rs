@@ -118,12 +118,12 @@ impl ServerState {
         };
         #[cfg(test)]
         {
-            let override_tmux = self.tmux_override.lock().unwrap().clone();
+            let override_tmux = self.tmux.test_override.lock().unwrap().clone();
             if let Some(tmux) = override_tmux {
                 return self.reap_tmux_worker_with(&tmux, execution_id, &identity).await;
             }
         }
-        let socket_tmux = match Tmux::resolve(&self.tmux_socket_path) {
+        let socket_tmux = match Tmux::resolve(&self.tmux.socket_path) {
             Ok(tmux) => tmux,
             Err(err) => {
                 tracing::error!(
@@ -161,7 +161,7 @@ impl ServerState {
     /// direct-call tests do.
     #[cfg(test)]
     pub(crate) fn set_tmux_override_for_test(&self, tmux: Tmux) {
-        *self.tmux_override.lock().unwrap() = Some(tmux);
+        *self.tmux.test_override.lock().unwrap() = Some(tmux);
     }
 
     /// [`Self::reap_tmux_worker`]'s dependency-injected body — split out so

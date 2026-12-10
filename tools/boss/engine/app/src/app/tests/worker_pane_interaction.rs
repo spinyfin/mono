@@ -772,7 +772,7 @@ async fn interrupt_tmux_worker_sends_the_key_via_tmux() {
     server_state
         .worker_registry
         .register_tmux_run_slot(&run_id, 6, "boss-tmux-interrupt");
-    *server_state.tmux_preflight.write().unwrap() = boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready {
+    *server_state.tmux.preflight.write().unwrap() = boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready {
         program: std::path::PathBuf::from("/usr/bin/true"),
         version: boss_tmux::MINIMUM_VERSION,
     };

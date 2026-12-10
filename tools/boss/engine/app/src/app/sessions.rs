@@ -277,7 +277,7 @@ pub(super) async fn attach_coordinator_to_registered_app(server_state: Arc<Serve
         .installed_version_cache
         .lock()
         .expect("coordinator installed-version cache mutex poisoned") = None;
-    let program = match server_state.tmux_preflight.read() {
+    let program = match server_state.tmux.preflight.read() {
         Ok(guard) => match &*guard {
             boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready { program, .. }
             | boss_engine_runtime::tmux_preflight::TmuxPreflight::ReadyUnknown { program } => program.clone(),
@@ -911,7 +911,7 @@ pub(super) async fn handle_recreate_coordinator(ctx: Dispatch, req: FrontendRequ
         );
         return;
     }
-    let program = match server_state.tmux_preflight.read() {
+    let program = match server_state.tmux.preflight.read() {
         Ok(guard) => match &*guard {
             boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready { program, .. }
             | boss_engine_runtime::tmux_preflight::TmuxPreflight::ReadyUnknown { program } => program.clone(),

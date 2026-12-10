@@ -97,7 +97,7 @@ impl PanePresenceOracle for OperatorPanes<'_> {
 impl OperatorPanes<'_> {
     async fn local_presence(&self, execution_id: &str) -> Result<PanePresence> {
         let identity = self.state.work_db.tmux_identity_for_execution(execution_id)?;
-        let current = boss_tmux::Tmux::resolve(&self.state.tmux_socket_path)?;
+        let current = boss_tmux::Tmux::resolve(&self.state.tmux.socket_path)?;
         let mut servers = vec![current.clone()];
         if let Some(identity) = &identity {
             if identity.server_label == boss_tmux::SERVER_LABEL {

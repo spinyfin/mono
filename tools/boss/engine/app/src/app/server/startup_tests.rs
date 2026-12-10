@@ -275,7 +275,7 @@ mod tmux_operator_prefix_tests {
 
         assert_eq!(
             state.tmux_operator_prefix(),
-            format!("tmux -S '{}'", state.tmux_socket_path.display())
+            format!("tmux -S '{}'", state.tmux.socket_path.display())
         );
     }
 }
