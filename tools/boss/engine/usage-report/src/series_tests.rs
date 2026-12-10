@@ -1413,6 +1413,7 @@ fn dollar_normalizers_share_token_denominators_and_restrict_active_time() {
     earlier.agent_active_ms = None;
     let mut coordinator = priced_run("coord", "coordinator", DAY0 + 30);
     coordinator.execution_kind = boss_protocol::COORDINATOR_USAGE_KIND.into();
+    coordinator.work_item_id = String::new();
     let mut finished = exec("e1", "t1", "completed", DAY0 + 60);
     finished.execution_pr_url = Some("https://github.com/org/repo/pull/1".into());
     let records = UsageSeriesRecords {
