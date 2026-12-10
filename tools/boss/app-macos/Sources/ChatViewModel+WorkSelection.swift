@@ -36,6 +36,27 @@ extension ChatViewModel {
         }
     }
 
+    /// Sidebar collapse for the page whose system toggle is the Work split's
+    /// `.sidebarToggle` (Work and Automations). Other pages do not drive this.
+    var isCurrentSidebarHidden: Bool {
+        get { navigationMode == .automations ? isAutomationsSidebarHidden : isWorkSidebarHidden }
+        set {
+            if navigationMode == .automations {
+                isAutomationsSidebarHidden = newValue
+            } else {
+                isWorkSidebarHidden = newValue
+            }
+        }
+    }
+
+    var isSidebarToggleEnabled: Bool {
+        WindowSidebarChrome.isSidebarToggleEnabled(navigationMode)
+    }
+
+    func toggleCurrentSidebar() {
+        isCurrentSidebarHidden.toggle()
+    }
+
     func setNavigationMode(_ mode: NavigationMode, refreshWorkOnEntry: Bool = true) {
         // Instrument the tab switch so the pane-grid relayout it provokes
         // (how many panes rebuild, the settle wall-time, any unexpected

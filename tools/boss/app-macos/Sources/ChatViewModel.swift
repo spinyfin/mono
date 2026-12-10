@@ -1040,6 +1040,9 @@ final class ChatViewModel: ObservableObject {
     @Published var isWorkSidebarHidden = false {
         didSet { defaults.set(isWorkSidebarHidden, forKey: "boss.work.sidebarHidden") }
     }
+    @Published var isAutomationsSidebarHidden = false {
+        didSet { defaults.set(isAutomationsSidebarHidden, forKey: "boss.automations.sidebarHidden") }
+    }
     let defaults: UserDefaults
 
     /// Notification manager for Review-lane transitions. Fires a system
@@ -1107,6 +1110,7 @@ final class ChatViewModel: ObservableObject {
     private func commonInit() {
         defer { isRestoringWorkSelection = false }
         isWorkSidebarHidden = defaults.bool(forKey: "boss.work.sidebarHidden")
+        isAutomationsSidebarHidden = defaults.bool(forKey: "boss.automations.sidebarHidden")
         navigator.mode = defaults.string(forKey: "boss.work.viewMode").flatMap(WorkViewMode.init(rawValue:)) ?? .kanban
         bindBoardReadObserver()
         bindRemotePaneViewer()

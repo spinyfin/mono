@@ -354,6 +354,7 @@ final class BoardEventBudgetTests: XCTestCase {
         assertBumps("navigationMode") { model.navigationMode = model.navigationMode == .work ? .agents : .work }
         assertBumps("isConnected") { model.isConnected.toggle() }
         assertBumps("isWorkSidebarHidden") { model.isWorkSidebarHidden.toggle() }
+        assertBumps("isAutomationsSidebarHidden") { model.isAutomationsSidebarHidden.toggle() }
         assertBumps("workSearchText") { model.workSearchText = "needle" }
         assertBumps("selectedWorkProductID") { model.selectedWorkProductID = "other" }
         assertBumps("selectedProjectFilterIDs") { model.selectedProjectFilterIDs = ["p1"] }

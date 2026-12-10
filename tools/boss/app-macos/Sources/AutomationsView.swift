@@ -6,16 +6,27 @@ struct AutomationsView: View {
     @ObservedObject var model: ChatViewModel
 
     var body: some View {
-        NavigationSplitView {
-            AutomationsSidebar(model: model)
-                .navigationSplitViewColumnWidth(min: 240, ideal: 300, max: 400)
-        } detail: {
-            if let automation = model.selectedAutomation {
-                AutomationDetailView(model: model, automation: automation)
-            } else {
-                AutomationsEmptyState(model: model)
+        // Not a NavigationSplitView: a nested split would add a second system
+        // sidebar toggle next to the Work split's control. Collapse follows
+        // `isAutomationsSidebarHidden`, which the Work toolbar toggle drives.
+        HStack(spacing: 0) {
+            if !model.isAutomationsSidebarHidden {
+                AutomationsSidebar(model: model)
+                    .frame(minWidth: 240, idealWidth: 300, maxWidth: 400)
+                    .frame(maxHeight: .infinity)
+                    .accessibilityIdentifier("automations.sidebar")
             }
+            Group {
+                if let automation = model.selectedAutomation {
+                    AutomationDetailView(model: model, automation: automation)
+                } else {
+                    AutomationsEmptyState(model: model)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityIdentifier("automations.detail")
         }
+        .navigationTitle("Automations")
         .onAppear { model.setAutomationsVisible(true) }
         .onDisappear { model.setAutomationsVisible(false) }
         .onChange(of: model.selectedAutomation?.id) { _, id in

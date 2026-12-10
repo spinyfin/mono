@@ -35,8 +35,8 @@ private struct WindowContentView: View, @MainActor Equatable {
     #endif
     @StateObject private var updateQuitRequest = UpdateQuitRequest()
     private var workColumnVisibility: Binding<NavigationSplitViewVisibility> {
-        Binding(get: { model.isWorkSidebarHidden ? .detailOnly : .all },
-                set: { model.isWorkSidebarHidden = $0 == .detailOnly })
+        Binding(get: { model.isCurrentSidebarHidden ? .detailOnly : .all },
+                set: { model.isCurrentSidebarHidden = $0 == .detailOnly })
     }
     @FocusState private var workSearchFocused: Bool
     // The hidden Work tree still contributes to the shared window toolbar.
@@ -82,22 +82,27 @@ private struct WindowContentView: View, @MainActor Equatable {
             } detail: {
                 detail
             }
-            // Remove the system sidebarToggle only on non-Work tabs. On the Work
-            // tab, the system-provided toggle handles both expanded and collapsed
-            // states natively, giving exactly one toggle button in either state
-            // without a state-conditional custom button (suppressing one button
-            // in one collapse state always left the other button visible in the
-            // opposite state).
-            .toolbar(removing: model.navigationMode == .work ? nil : .sidebarToggle)
+            // Keep the Work split's system sidebarToggle on Work and Automations
+            // so those pages share one control in the same toolbar slot. Hide it
+            // on Agents (no sidebar) and on Designs / Ideas (each owns a nested
+            // NavigationSplitView whose system toggle is the one control).
+            // Disabling the whole Work split on Automations greys that toggle
+            // out, and a nested Automations split then contributes a second,
+            // disabled duplicate — so Automations must neither disable this
+            // split nor add its own sidebar toggle.
+            .toolbar(
+                removing: WindowSidebarChrome.keepsWorkSplitSidebarToggle(model.navigationMode)
+                    ? nil : .sidebarToggle
+            )
             .opacity(model.navigationMode == .work ? 1 : 0)
             .allowsHitTesting(model.navigationMode == .work)
             .searchable(
                 text: workSearchBinding,
-                placement: .toolbar,
+                placement: model.navigationMode == .work ? .toolbar : .sidebar,
                 prompt: "Search tasks…"
             )
             .searchFocused($workSearchFocused)
-            .disabled(model.navigationMode != .work)
+            .disabled(WindowSidebarChrome.disablesWorkSplitView(model.navigationMode))
             .background {
                 Button("Find tasks") { workSearchFocused = true }
                     .keyboardShortcut("f", modifiers: .command)

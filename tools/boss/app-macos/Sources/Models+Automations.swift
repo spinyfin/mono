@@ -19,6 +19,34 @@ enum NavigationMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// Which toolbar sidebar toggle is the one control for a top-level page.
+///
+/// The Work `NavigationSplitView` is always mounted (opacity 0 on other
+/// tabs, so Ghostty surfaces stay alive). Its system `.sidebarToggle` is
+/// the regular working control. Overlay pages that own a nested split
+/// (Designs, Ideas) hide that control so AppKit does not show two; Agents
+/// has no sidebar, so the control is hidden there too. Automations reuses
+/// the Work control instead of contributing a second, disabled one.
+enum WindowSidebarChrome {
+    static func keepsWorkSplitSidebarToggle(_ mode: NavigationMode) -> Bool {
+        switch mode {
+        case .work, .automations: return true
+        case .agents, .designs, .ideas: return false
+        }
+    }
+
+    static func disablesWorkSplitView(_ mode: NavigationMode) -> Bool {
+        !keepsWorkSplitSidebarToggle(mode)
+    }
+
+    static func isSidebarToggleEnabled(_ mode: NavigationMode) -> Bool {
+        switch mode {
+        case .agents: return false
+        case .work, .designs, .automations, .ideas: return true
+        }
+    }
+}
+
 /// Trigger specification for an automation. Only the `schedule` variant
 /// is implemented in v1; the enum mirrors the Rust `AutomationTrigger`
 /// tagged-union shape so new variants can be decoded without a migration.

@@ -103,6 +103,14 @@ enum BossRevealCapture {
             BossAgentsToolbarCapture.start(path: path)
             return
         }
+        if state == "automations-sidebar" || state == "automations-sidebar-hidden" {
+            BossAutomationsCapture.start(
+                path: path,
+                hidden: state == "automations-sidebar-hidden",
+                updateModel: updateModel
+            )
+            return
+        }
         if state == "board-loading" {
             BossBoardLoadingCapture.start(path: path, updateModel: updateModel)
             return
