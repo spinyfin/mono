@@ -1582,7 +1582,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Bytes in the CAS (sum of entry sizes) as a share of the cap the running hub evicts at. The action cache is not included. At about 100% every write evicts the least recently used entries. Measured by worker-slots-exporter.py (inotify on the hub's CAS directories; see its comments).",
+      "description": "Physical bytes in the CAS (compressed bytes on disk, as the cap counts them) as a share of the cap the running hub evicts at. The action cache is not included. At about 100% every write evicts the least recently used entries. Measured by worker-slots-exporter.py (inotify on the hub's CAS directories; see its comments).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -1899,7 +1899,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Bytes written into the CAS per second (new entries renamed into the store, 5 min rate). At the cap, the CAS turns over once every cap / write rate. Measured by worker-slots-exporter.py (inotify on the hub's CAS directories; see its comments).",
+      "description": "Logical (uncompressed) bytes written into the CAS per second (new entries renamed into the store, 5 min rate). This is a logical rate while the cap is physical (compressed) bytes, so do not divide the cap by it to estimate turnover. Measured by worker-slots-exporter.py (inotify on the hub's CAS directories; see its comments).",
       "fieldConfig": {
         "defaults": {
           "min": 0,

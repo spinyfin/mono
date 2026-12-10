@@ -32,6 +32,9 @@
             temp_path: "${NL_HUB_DATA}/cas-zstd-stage-v1",
             // Preserve uploaded frames; identity uploads encode once at level 3.
             compression_level: 3,
+            // Required and positive: a store with 0 refuses to construct.
+            // Uploads whose compressed size exceeds it are rejected.
+            max_compressed_upload_size: "512MiB",
             max_recompression_size: 0,
           },
         },

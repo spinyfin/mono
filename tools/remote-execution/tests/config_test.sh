@@ -357,6 +357,12 @@ grep -q -F '/admin/scheduler/MAIN_SCHEDULER/workers' "$slots_exporter" ||
   fail "worker-slots-exporter.py must ask the admin API about MAIN_SCHEDULER"
 grep -q -F 'IN_MOVED_TO into' "$slots_exporter" ||
   fail "worker-slots-exporter.py must keep its comments on inotify insert/eviction counters"
+# Routine copies must not install the zstd hub.json5 under a binary that
+# cannot parse it (Restart=always would crash-loop the hub).
+[[ "$(grep -c -F "grep -q 'zstd-at-rest'" "$readme")" -ge 2 ]] ||
+  fail "README.md's hub-file sync and new-hub setup must each gate hub.json5 on the binary's --version containing zstd-at-rest"
+grep -q -F 'if [[ "$hub_has_zstd" == 1 ]]; then' "$readme" ||
+  fail "README.md's routine sync must install hub.json5 only when the hub binary carries zstd-at-rest"
 grep -q -F 'A walk of cas-zstd-content-v1/d2 every 15 min' "$slots_exporter" ||
   fail "worker-slots-exporter.py must keep its comments on the 15-minute low-priority walk"
 grep -q -F 'time.sleep(900)' "$slots_exporter" ||

@@ -95,7 +95,7 @@ diff --git a/nativelink-store/src/zstd_store.rs b/nativelink-store/src/zstd_stor
 new file mode 100644
 --- /dev/null
 +++ b/nativelink-store/src/zstd_store.rs
-@@ -0,0 +1,1845 @@
+@@ -0,0 +1,1854 @@
 +// Copyright 2026 The NativeLink Authors. All rights reserved.
 +//
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
@@ -136,7 +136,9 @@ new file mode 100644
 +    DigestHasher, DigestHasherFunc, DigestHasherImpl, digest_hasher_func_from_context,
 +};
 +use nativelink_util::fs::{self, FileSlot};
-+use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
++use nativelink_util::health_utils::{
++    HealthRegistryBuilder, HealthStatusIndicator, default_health_status_indicator,
++};
 +use nativelink_util::store_trait::{
 +    RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo, WireCompressionStore,
 +    WireCompressor,
@@ -1770,6 +1772,13 @@ new file mode 100644
 +
 +    fn register_remove_callback(self: Arc<Self>, callback: RemoveCallback) -> Result<(), Error> {
 +        self.inner_store.register_remove_callback(callback)
++    }
++
++    /// Forward to the backend so a wrapped store keeps its own health probe
++    /// (the filesystem backend's content-directory check). Only the health
++    /// registration is forwarded; the wire representation stays terminal.
++    fn register_health(self: Arc<Self>, registry: &mut HealthRegistryBuilder) {
++        self.inner_store.register_health(registry);
 +    }
 +}
 +

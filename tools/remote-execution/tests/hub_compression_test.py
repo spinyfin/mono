@@ -43,6 +43,8 @@ class HubCompressionTests(unittest.TestCase):
         zstd = compression["compression_algorithm"]["zstd"]
         self.assertEqual(zstd["max_recompression_size"], 0)
         self.assertEqual(zstd["compression_level"], 3)
+        # ZstdStore::new rejects 0 (the serde default), so the hub would not start.
+        self.assertEqual(zstd["max_compressed_upload_size"], "512MiB")
         self.assertEqual(zstd["temp_path"], "/fixture/hub/cas-zstd-stage-v1")
         fs = compression["backend"]["filesystem"]
         self.assertEqual(fs["content_path"], "/fixture/hub/cas-zstd-content-v1")

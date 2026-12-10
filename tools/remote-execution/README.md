@@ -562,6 +562,8 @@ A hub that needed a restart to schedule again has a bug. With the saved log, ope
 
 The files in `nativelink/` are copied onto the hub by hand. `install` always writes, which changes mtime and can make systemd treat a unit as changed; a re-run whose bytes already match the host must leave the host alone. `copy_if_changed` does that: identical content is a no-op.
 
+**Warning: the repo's `hub.json5` and `worker-slots-exporter.py` are for the zstd at-rest binary only.** The block below installs them only when the installed `nativelink --version` contains `zstd-at-rest`; under any other binary it skips them, because the old binary cannot parse the new `hub.json5` and the hub would crash-loop at its next restart. The zstd release installs them together with its binary (`nativelink/release/README.md`).
+
 Do not restart the hub as part of a copy. A changed `hub.json5` is picked up only at the next hub start, which is a person following "Recovery". Restarting the slots exporter (not the hub) is needed only when that script's bytes changed.
 
 ```sh
@@ -585,7 +587,23 @@ NL=~/nativelink-macos-hub
 USER_UNIT=~/.config/systemd/user
 REPO=<checkout>/tools/remote-execution/nativelink
 
-copy_if_changed "$REPO/hub.json5" "$NL/hub.json5" 644
+# hub.json5 and worker-slots-exporter.py in the repo describe the zstd at-rest
+# CAS (cas-zstd-* directories). Only a binary whose --version contains
+# zstd-at-rest can parse that hub.json5, and with Restart=always any later
+# restart under the old binary would crash-loop the hub. Install both only
+# with a binary that carries it: the release bundle does so in its own
+# procedure (nativelink/release/README.md). Never copy them from a checkout
+# under the raw-store binary.
+if "$NL/nativelink" --version 2>&1 | grep -q 'zstd-at-rest'; then
+  hub_has_zstd=1
+else
+  hub_has_zstd=0
+  echo "SKIPPING hub.json5 and worker-slots-exporter.py: installed binary lacks zstd-at-rest" >&2
+fi
+
+if [[ "$hub_has_zstd" == 1 ]]; then
+  copy_if_changed "$REPO/hub.json5" "$NL/hub.json5" 644
+fi
 copy_if_changed "$REPO/hub-health.sh" "$NL/hub-health.sh" 755
 copy_if_changed "$REPO/hub-textfile-metrics.sh" "$NL/hub-textfile-metrics.sh" 755
 copy_if_changed "$REPO/nativelink-macos-hub-health.service" "$USER_UNIT/nativelink-macos-hub-health.service" 644
@@ -595,7 +613,7 @@ sudo_copy_if_changed "$REPO/nativelink-macos-hub.service" /etc/systemd/system/na
 sudo_copy_if_changed "$REPO/nativelink-hub-textfile.service" /etc/systemd/system/nativelink-hub-textfile.service 644
 sudo_copy_if_changed "$REPO/nativelink-hub-textfile.timer" /etc/systemd/system/nativelink-hub-textfile.timer 644
 
-if [[ -e "$NL/worker-slots-exporter.py" ]] && cmp -s "$REPO/worker-slots-exporter.py" "$NL/worker-slots-exporter.py"; then
+if [[ "$hub_has_zstd" != 1 ]] || { [[ -e "$NL/worker-slots-exporter.py" ]] && cmp -s "$REPO/worker-slots-exporter.py" "$NL/worker-slots-exporter.py"; }; then
   :
 else
   install -m 755 "$REPO/worker-slots-exporter.py" "$NL/worker-slots-exporter.py"
@@ -719,10 +737,18 @@ copy_if_changed() {
   fi
   install -m "$mode" "$src" "$dest"
 }
-copy_if_changed "$REPO/hub.json5" hub.json5 644
+# The repo's hub.json5 and worker-slots-exporter.py need the zstd at-rest
+# binary; the upstream tarball above cannot parse that hub.json5. Install them
+# only once ./nativelink --version contains zstd-at-rest (the release bundle's
+# hub/ files, per nativelink/release/README.md).
+if ./nativelink --version 2>&1 | grep -q 'zstd-at-rest'; then
+  copy_if_changed "$REPO/hub.json5" hub.json5 644
+  copy_if_changed "$REPO/worker-slots-exporter.py" worker-slots-exporter.py 755
+else
+  echo "hub.json5 and worker-slots-exporter.py NOT installed: binary lacks zstd-at-rest" >&2
+fi
 copy_if_changed "$REPO/hub-health.sh" hub-health.sh 755
 copy_if_changed "$REPO/hub-textfile-metrics.sh" hub-textfile-metrics.sh 755
-copy_if_changed "$REPO/worker-slots-exporter.py" worker-slots-exporter.py 755
 copy_if_changed "$REPO/nativelink-macos-hub-health.service" ~/.config/systemd/user/nativelink-macos-hub-health.service 644
 copy_if_changed "$REPO/nativelink-macos-hub-health.timer" ~/.config/systemd/user/nativelink-macos-hub-health.timer 644
 copy_if_changed "$REPO/nativelink-worker-slots-exporter.service" ~/.config/systemd/user/nativelink-worker-slots-exporter.service 644
