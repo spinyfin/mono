@@ -230,17 +230,10 @@ fn failed_provisioning_keeps_probe_log_and_fallback_metadata_without_echoing_sec
         let workspace = tmp.path().join("workspace");
         fs::create_dir_all(&workspace).unwrap();
         let error = super::super::home::provision_agy_home(&workspace, "brief", &run).unwrap_err();
-        assert_eq!(error.is::<crate::DriverCredentialsUnavailable>(), status == 0);
-        assert_eq!(crate::is_definite_cli_refusal(&error), status == 0);
+        assert!(error.is::<crate::DriverCredentialsUnavailable>());
+        assert!(crate::is_definite_cli_refusal(&error));
         let error = format!("{error:#}");
-        assert!(
-            error.contains(if status == 0 {
-                ERROR_PREFIX
-            } else {
-                "observation inconclusive"
-            }),
-            "{error}"
-        );
+        assert!(error.contains(ERROR_PREFIX), "{error}");
         assert!(!error.contains("secret sentinel"));
         let control = homes.join(run).join("control");
         assert_eq!(
