@@ -50,7 +50,10 @@ pub fn answer_agent_allow_rules() -> Vec<String> {
     rules
 }
 
-/// Effort requests are narrowed to literal arguments by the shared command guard.
+/// Prefix permissions for effort requests. The review-guide allowlist guard
+/// and Grok's variable-program guard enforce literal arguments. Claude's
+/// shared guard only masks matching literals; answer agents rely on dontAsk
+/// prefix permissions and server-side run attribution, not literal-only validation.
 pub fn effort_escalation_allow_rules() -> Vec<String> {
     ["boss", r#""$BOSS_BIN""#, r#""${BOSS_BIN}""#]
         .into_iter()

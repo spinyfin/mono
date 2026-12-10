@@ -146,24 +146,27 @@ impl WorkDb {
         Ok(matches!(task.kind, TaskKind::Design | TaskKind::Investigation))
     }
 
-    /// Map a work-item id to the board item that owns it for attention/audit
-    /// purposes. A review-guide comparison id (`prgc_`) is not a
-    /// product-scoped work item; it resolves to the comparison series' root
-    /// task. Every other id (and a comparison id that no longer resolves) is
+    /// Map comparison and comment ids to their owning board task for
+    /// attention/audit purposes. Unresolved ids and ordinary board ids are
     /// returned unchanged.
     pub fn owning_work_item_id(&self, work_item_id: &str) -> String {
-        if !matches!(classify_id(work_item_id), Ok(ItemKind::Comparison)) {
-            return work_item_id.to_owned();
-        }
-        // Only the comparison-to-root row is needed here. This runs on every
-        // board snapshot, so it must not load, hash and parse the packet.
-        let root = self
-            .connect()
-            .and_then(|conn| comparison_root_and_head_on(&conn, work_item_id));
-        match root {
-            Ok(Some(root)) => root.root_task_id,
-            _ => work_item_id.to_owned(),
-        }
+        let owner = match classify_id(work_item_id) {
+            // Only read comparison metadata; attention publication must not
+            // load, hash and parse the source packet.
+            Ok(ItemKind::Comparison) => self
+                .connect()
+                .and_then(|conn| comparison_root_and_head_on(&conn, work_item_id))
+                .ok()
+                .flatten()
+                .map(|root| root.root_task_id),
+            Ok(ItemKind::Comment) => self
+                .connect()
+                .and_then(|conn| crate::dispatch_focus::comment_owner_on(&conn, work_item_id))
+                .ok()
+                .flatten(),
+            _ => None,
+        };
+        owner.unwrap_or_else(|| work_item_id.to_owned())
     }
 
     /// Persist a packet only when its observation is at least as new as the

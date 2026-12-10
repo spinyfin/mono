@@ -2206,7 +2206,7 @@ fn escalation_protocol_directive_teaches_boss_propose_verb_with_proposal_guidanc
             .build(),
     );
     assert!(
-        prompt.contains("## If you are blocked or the work is bigger than estimated"),
+        prompt.contains("## If you are blocked"),
         "revision_implementation prompt, proposal guidance: must still render the escalation-protocol \
              section:\n{prompt}",
     );

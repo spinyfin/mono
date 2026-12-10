@@ -50,7 +50,8 @@ impl WorkerCompletionHandler {
     /// the "produce a PR" one. It is also the suppression point for
     /// worker-declared escalations/blockers (below): before touching the
     /// circuit breaker at all, refuse to nudge an execution that has an
-    /// unresolved blocker/escalation attention item from a proposal or legacy marker —
+    /// unresolved blocker/escalation attention item from a proposal. Legacy effort markers only get
+    /// corrective guidance and never create this attention hold —
     /// dogging a worker that just told the coordinator it's stuck awaiting
     /// direction is exactly the failure this exists to prevent (incident
     /// 2026-07-02, exec_18b5243e65ff188_2d).
