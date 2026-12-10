@@ -221,6 +221,28 @@ fn start_running_execution(
     exec.id
 }
 
+fn submit_assigned_outcomes(db: &WorkDb, task: &str, execution: &str, finding_id: &str) {
+    db.submit_review_outcomes(
+        SubmitWorkerProposalInput {
+            execution_id: execution,
+            work_item_id: task,
+            kind: ProposalKind::ReviewOutcomes,
+            payload_json: &serde_json::json!({
+                "outcomes": [{
+                    "finding_id": finding_id,
+                    "outcome": "not_applicable",
+                    "reason": "fixture: cycle-counting path"
+                }]
+            })
+            .to_string(),
+            idempotency_key: &format!("outcomes-{execution}"),
+        },
+        &|_, _| Ok(true),
+    )
+    .unwrap()
+    .expect("review outcomes accepted");
+}
+
 fn submit_leaf_report(
     db: &WorkDb,
     execution_id: &str,
@@ -689,6 +711,7 @@ async fn cycle_counting_and_prior_findings_carry_seamlessly_across_fanout_and_de
 
     // Round 2: revision 1 completes -> one-member delta batch created.
     let rev1_exec = start_running_execution(&db, &rev1_id, ExecutionKind::RevisionImplementation, workspace.path());
+    submit_assigned_outcomes(&db, &rev1_id, &rev1_exec, "C1");
     db.record_worker_pr_completion(
         &rev1_exec,
         pr_url,
@@ -836,6 +859,7 @@ async fn cycle_counting_and_prior_findings_carry_seamlessly_across_fanout_and_de
 
     // Round 3 with max_review_cycles = 2 must trip the cycle cap and record skipped_cycle_cap.
     let rev2_exec = start_running_execution(&db, &rev2_id, ExecutionKind::RevisionImplementation, workspace.path());
+    submit_assigned_outcomes(&db, &rev2_id, &rev2_exec, "C1");
     let r3_enqueuer = ModeAwareStubEnqueuer::new("sha-r3");
     let verifier = StubBranchVerifier::ok("boss/test");
     *verifier.fresh_head_oid_result.try_lock().unwrap() = Ok("sha-r3".to_owned());

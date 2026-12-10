@@ -1157,6 +1157,9 @@ impl WorkerCompletionHandler {
                 self.spawn_ci_repair_bandaid_fill(&execution, &pr_url);
                 return StopOutcome::AlreadyTerminal;
             }
+            Err(err) if err.is::<crate::work::ReviewRemediationIncomplete>() => {
+                return self.stop_for_missing_review_outcomes(execution_id, &err).await;
+            }
             Err(err) => {
                 tracing::error!(execution_id, source, ?err, "pr completion: failed to record");
                 return StopOutcome::DbError;

@@ -690,6 +690,9 @@ impl WorkerCompletionHandler {
                 self.spawn_ci_repair_bandaid_fill(execution, &pr_url);
                 return StopOutcome::AlreadyTerminal;
             }
+            Err(err) if err.is::<crate::work::ReviewRemediationIncomplete>() => {
+                return self.stop_for_missing_review_outcomes(&execution.id, &err).await;
+            }
             Err(err) => {
                 tracing::error!(
                     execution_id = %execution.id,
