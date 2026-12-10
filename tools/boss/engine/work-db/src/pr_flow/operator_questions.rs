@@ -1,0 +1,489 @@
+//! Operator-question storage: the `operator_questions` table migrations,
+//! question insertion/withdrawal, and the `WorkDb` read/answer APIs.
+
+use super::*;
+use crate::prerequisite_question::RestartOptions;
+use boss_protocol::{
+    OperatorAnswer, OperatorQuestion, OperatorQuestionError, OperatorQuestionRecord, OperatorQuestionStatus,
+    OperatorQuestionView,
+};
+
+#[path = "../question_dismissal.rs"]
+pub(crate) mod question_dismissal;
+#[path = "../question_restart.rs"]
+pub(crate) mod question_restart;
+
+pub(crate) const OPERATOR_QUESTION_STUCK_CLASSIFICATION_MIGRATION_ID: &str =
+    "20261029_1807_operator_question_stuck_classification";
+
+/// Records which stuck state a question was filed in, so the stuck report can
+/// count questions by kind long after the item has moved on. Rows filed before
+/// this column existed read as `unknown_legacy`.
+pub(crate) fn migrate_operator_question_stuck_classification(conn: &Connection) -> Result<()> {
+    if !crate::schema_init::table_has_column(conn, "operator_questions", "stuck_classification")? {
+        conn.execute_batch(
+            "ALTER TABLE operator_questions ADD COLUMN stuck_classification TEXT NOT NULL DEFAULT 'unknown_legacy'",
+        )?;
+    }
+    Ok(())
+}
+
+// Durable questions attached to blocked completion declarations.
+pub(crate) fn migrate_operator_questions(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS operator_questions (
+            id TEXT PRIMARY KEY,
+            work_item_id TEXT NOT NULL,
+            execution_id TEXT NOT NULL,
+            proposal_id TEXT NOT NULL,
+            question_json TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('open', 'answered', 'withdrawn')),
+            answer_json TEXT,
+            answered_by TEXT,
+            answered_at TEXT,
+            withdrawn_reason TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS operator_questions_one_open_per_item
+            ON operator_questions(work_item_id) WHERE status = 'open';
+        CREATE INDEX IF NOT EXISTS operator_questions_by_item
+            ON operator_questions(work_item_id, created_at);
+        DROP VIEW IF EXISTS open_operator_questions;
+        CREATE VIEW open_operator_questions AS
+            SELECT work_item_id, json_patch(question_json,
+                json_object('id', id, 'asked_at', created_at, 'execution_id', execution_id,
+                    'run_summary', (SELECT json_extract(payload_json, '$.summary') FROM worker_proposals
+                        WHERE worker_proposals.id = operator_questions.proposal_id))) AS view_json
+            FROM operator_questions WHERE status = 'open';
+        CREATE TRIGGER IF NOT EXISTS operator_questions_task_override
+        AFTER UPDATE OF status, blocked_reason, deleted_at ON tasks
+        WHEN NEW.deleted_at IS NOT OLD.deleted_at
+          OR NEW.status IS NOT OLD.status
+          OR NEW.blocked_reason IS NOT OLD.blocked_reason
+        BEGIN
+            UPDATE operator_questions
+            SET status = 'withdrawn', withdrawn_reason = CASE
+                WHEN NEW.deleted_at IS NOT NULL THEN 'task_deleted'
+                WHEN NEW.status != 'blocked' THEN 'status_edited'
+                ELSE 'reason_edited' END
+            WHERE work_item_id = NEW.id AND status = 'open'
+              AND (NEW.deleted_at IS NOT NULL
+                OR (NEW.status IS NOT OLD.status AND NEW.status != 'blocked')
+                OR (NEW.blocked_reason IS NOT OLD.blocked_reason
+                    AND NEW.blocked_reason IS NOT 'awaiting_operator_answer'));
+        END;",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn withdraw_questions(conn: &Connection, work_item_id: &str, reason: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = ?2
+         WHERE work_item_id = ?1 AND status IN ('open', 'pending_gatekeeper')",
+        params![work_item_id, reason],
+    )?;
+    crate::question_dedup::withdraw_links(conn, work_item_id, reason)?;
+    Ok(())
+}
+
+/// Insert a question without host observations in storage-only tests.
+#[cfg(any(test, feature = "test-support"))]
+pub fn insert_question(
+    conn: &Connection,
+    execution_id: &str,
+    proposal_id: &str,
+    question: &OperatorQuestion,
+) -> Result<()> {
+    let mut ignored = Vec::new();
+    let _ = insert_question_with_liveness(
+        conn,
+        execution_id,
+        proposal_id,
+        question,
+        None,
+        Some(&crate::question_dedup::proposal_payload(conn, proposal_id)?),
+        &mut ignored,
+    )?;
+    Ok(())
+}
+
+/// Whether this work item can park on a question or an auto-applied split.
+///
+/// Active and Todo can. A task already blocked awaiting an operator answer
+/// or the gatekeeper can too: the engine may re-raise a replacement
+/// question while the task is still waiting on the human or on an in-flight
+/// evaluation. A progression run is sent to an item that is already stuck,
+/// so any non-terminal open item can park on its question; `progression_done`
+/// moves the item when the run ends. Terminal rows, deleted rows, and domain
+/// holds (`ci_failure`, `merge_conflict`, …) stay as they are.
+pub(crate) fn question_parkable(task: &Task, execution_kind: ExecutionKind) -> bool {
+    if task.deleted_at.is_some() {
+        return false;
+    }
+    let progression_ask = execution_kind == ExecutionKind::Progression && !task.status.is_terminal();
+    progression_ask
+        || matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
+        || (task.status == TaskStatus::Blocked
+            && matches!(
+                task.blocked_reason.as_deref(),
+                Some("awaiting_operator_answer" | boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER)
+            ))
+}
+
+/// Outcome of [`insert_question_with_liveness`].
+pub(crate) enum QuestionInsertOutcome {
+    /// A new open `operator_questions` row was inserted with this id.
+    Opened(String),
+    /// The item was linked to an existing open canonical question with this id.
+    Linked(String),
+    /// The item could not park on the question.
+    NotParkable,
+}
+
+/// Persist the pre-transaction observation, rechecking durable eligibility, and
+/// append any fallback attentions created while clearing a lingering
+/// `pending_gatekeeper` row to `preserved_attentions` for post-commit
+/// `AttentionCreated` publication.
+///
+/// Returns [`QuestionInsertOutcome::Opened`] with the inserted question id when
+/// a new open row was created, [`QuestionInsertOutcome::Linked`] with the
+/// canonical question id when `dedup_payload` is supplied and a matching open
+/// question already exists on the same PR or parent chain, or
+/// [`QuestionInsertOutcome::NotParkable`] when the task could not park on it.
+pub(crate) fn insert_question_with_liveness(
+    conn: &Connection,
+    execution_id: &str,
+    proposal_id: &str,
+    question: &OperatorQuestion,
+    worker: Option<&crate::stuck_report::QuestionWorkerObservation>,
+    dedup_payload: Option<&serde_json::Value>,
+    preserved_attentions: &mut Vec<(boss_protocol::Attention, boss_protocol::AttentionGroup)>,
+) -> Result<QuestionInsertOutcome> {
+    question
+        .answer_type
+        .validate_for_creation()
+        .map_err(anyhow::Error::msg)?;
+    let execution = query_execution(conn, execution_id).require("execution", execution_id)?;
+    // Every work-item kind that can run a worker gets a question row: a
+    // chore or followup that stops on a human decision is waiting on that
+    // decision exactly like a task is, and the kanban card is the only
+    // surface where this decision can be answered. The row is `open` only when
+    // the item can actually park on it (see `record_worker_failure_or_question`).
+    let Some(task) = query_task(conn, &execution.work_item_id)? else {
+        return Ok(QuestionInsertOutcome::NotParkable);
+    };
+    // Open only when the item can actually park on the question. Shared with
+    // over-limit auto-split so a helper execution cannot wipe a domain hold.
+    let parkable = question_parkable(&task, execution.kind);
+    if let Some(payload) = dedup_payload
+        && let Some(linked) = crate::question_dedup::try_link_to_canonical_question(
+            conn,
+            None,
+            &task,
+            parkable,
+            (execution_id, proposal_id),
+            question,
+            payload,
+        )?
+    {
+        preserved_attentions.extend(linked.preserved_attentions);
+        return Ok(QuestionInsertOutcome::Linked(linked.canonical_id));
+    }
+    let question_id = next_id("oq");
+    let preserved = crate::gatekeeper::insert_question_row(
+        conn,
+        &task,
+        (execution_id, proposal_id, &question_id),
+        question,
+        worker,
+        (if parkable { "open" } else { "withdrawn" }, None),
+    )?;
+    preserved_attentions.extend(preserved);
+    Ok(if parkable {
+        QuestionInsertOutcome::Opened(question_id)
+    } else {
+        QuestionInsertOutcome::NotParkable
+    })
+}
+
+pub(crate) use crate::mappers::{OPERATOR_QUESTION_RECORD_SELECT, map_question};
+
+#[work_db_boundary::instrument]
+impl WorkDb {
+    pub fn list_operator_questions(&self, id: &str) -> Result<Vec<OperatorQuestionRecord>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(&format!(
+            "{OPERATOR_QUESTION_RECORD_SELECT} WHERE id = ?1 OR work_item_id = ?1 ORDER BY created_at, id"
+        ))?;
+        collect_rows(stmt.query_map([id], map_question)?)
+    }
+
+    pub fn execution_operator_question(&self, execution_id: &str) -> Result<Option<OperatorQuestion>> {
+        let conn = self.connect()?;
+        let payload: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM worker_proposals
+             WHERE execution_id = ?1 AND kind = 'run_done' AND state = 'applied'
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+                [execution_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let declared = payload
+            .map(|json| {
+                serde_json::from_str::<boss_protocol::RunDoneProposalPayload>(&json).map(|payload| payload.question)
+            })
+            .transpose()
+            .map(Option::flatten)?;
+        if declared.is_some() {
+            return Ok(declared);
+        }
+        // A question the engine raised on the run's behalf (an
+        // architectural-mismatch stop or a review-finding confirmation
+        // decision) is stored with the run, not in what the worker declared.
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT question_json FROM operator_questions
+                 WHERE execution_id = ?1 AND status = 'open'
+                   AND (conflict_resolution_id IS NOT NULL
+                        OR id IN (SELECT confirmation_question_id FROM pr_review_finding_dispositions
+                                  WHERE confirmation_question_id IS NOT NULL))
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+                [execution_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        stored
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    /// The selector is a question id or a canonical task id (RPC resolves short ids).
+    ///
+    /// `minted_execution` is true only when this call minted a ready execution
+    /// (a first Yes on a plain question, or a first choice on a multiple-choice
+    /// question); the caller must then kick the
+    /// scheduler, since the transaction stages no dispatch wakeup of its own.
+    /// It is false for No answers, for idempotent repeats, and for a
+    /// prerequisite approval (the task is parked behind its prerequisite; the
+    /// dependency cascade dispatches it later).
+    ///
+    /// Immediate, so two racing answers serialize on the write lock instead of
+    /// failing at the read-to-write upgrade: the loser then reads the winner's
+    /// `answered` row and is an idempotent repeat (or a `Conflict`).
+    pub fn answer_operator_question(&self, id: &str, answer: OperatorAnswer) -> Result<OperatorAnswerOutcome> {
+        self.answer_operator_question_with(id, answer, &GhPrStateChecker)
+    }
+
+    /// [`Self::answer_operator_question`] with the PR-state probe an answer may
+    /// need: a *Rewrite* answer to an architectural-mismatch question creates a
+    /// revision on the PR, and revision creation checks the PR is still open.
+    pub fn answer_operator_question_with(
+        &self,
+        id: &str,
+        answer: OperatorAnswer,
+        pr_checker: &dyn PrStateChecker,
+    ) -> Result<OperatorAnswerOutcome> {
+        self.answer_operator_question_from(
+            id,
+            answer,
+            pr_checker,
+            boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+            None,
+            false,
+        )
+    }
+
+    /// [`Self::answer_operator_question_with`] with the resolved caller so an
+    /// answer that re-enables autostart records who answered.
+    pub fn answer_operator_question_from(
+        &self,
+        id: &str,
+        answer: OperatorAnswer,
+        pr_checker: &dyn PrStateChecker,
+        actor: &str,
+        provenance: Option<&str>,
+        suppress_start: bool,
+    ) -> Result<OperatorAnswerOutcome> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let direct = tx
+            .query_row(
+                &format!(
+                    "{OPERATOR_QUESTION_RECORD_SELECT} WHERE id = ?1 OR work_item_id = ?1
+                     ORDER BY (status = 'open') DESC, created_at DESC, id DESC LIMIT 1"
+                ),
+                [id],
+                map_question,
+            )
+            .optional()?;
+        let question = match direct {
+            Some(q) if q.status == OperatorQuestionStatus::Open => q,
+            other => {
+                if let Some(canonical_id) = crate::question_dedup::open_canonical_question_id_for_item(&tx, id)? {
+                    tx.query_row(
+                        &format!("{OPERATOR_QUESTION_RECORD_SELECT} WHERE id = ?1"),
+                        [&canonical_id],
+                        map_question,
+                    )
+                    .optional()?
+                    .ok_or(OperatorQuestionError::NotFound)?
+                } else {
+                    other.ok_or(OperatorQuestionError::NotFound)?
+                }
+            }
+        };
+        // An option named by its label ("Bypass limit") is the same answer as
+        // the Yes/No it stands for, so a retry under either spelling is idempotent.
+        let answer = question.question.answer_type.canonical_answer(answer);
+        let answer = crate::finding_confirmation::canonicalize_confirmation_answer(&question.question, answer);
+        let task = query_task(&tx, &question.work_item_id)?
+            .filter(|task| task.deleted_at.is_none())
+            .ok_or(OperatorQuestionError::NotFound)?;
+        if question.status != OperatorQuestionStatus::Open {
+            if question.status == OperatorQuestionStatus::Answered && question.answer.as_ref() == Some(&answer) {
+                let mut unchanged = task;
+                project_for_work_item_updated(&tx, &mut unchanged, "answer_operator_question");
+                return Ok(OperatorAnswerOutcome::unchanged(task_to_item(unchanged)));
+            }
+            return Err(OperatorQuestionError::Conflict {
+                state: match question.status {
+                    OperatorQuestionStatus::PendingGatekeeper => "pending_gatekeeper",
+                    OperatorQuestionStatus::Answered => "answered",
+                    OperatorQuestionStatus::Dismissed => "dismissed",
+                    _ => "withdrawn",
+                }
+                .into(),
+                answer: question.answer,
+            }
+            .into());
+        }
+        if task.status != TaskStatus::Blocked || task.blocked_reason.as_deref() != Some("awaiting_operator_answer") {
+            return Err(OperatorQuestionError::Conflict {
+                state: task.status.to_string(),
+                answer: None,
+            }
+            .into());
+        }
+        question
+            .question
+            .answer_type
+            .check_answer(&answer)
+            .map_err(|message| OperatorQuestionError::ValidationFailed { message })?;
+        let now = now_string();
+        let answered_at = chrono::DateTime::from_timestamp(now.parse::<i64>()?, 0)
+            .context("answer timestamp is outside the supported range")?;
+        let changed = tx.execute(
+            "UPDATE operator_questions SET status = 'answered', answer_json = ?2,
+             answered_by = ?4, answered_at = ?3 WHERE id = ?1 AND status = 'open'",
+            params![question.question.id, serde_json::to_string(&answer)?, now, actor],
+        )?;
+        anyhow::ensure!(changed == 1, "question transition lost inside its transaction");
+        match &answer {
+            OperatorAnswer::MultipleChoice { value } => {
+                crate::finding_confirmation::record_answer(&tx, &question.question.id, value, &now)?;
+            }
+            OperatorAnswer::PerItemChoice { choices } => {
+                crate::finding_confirmation::record_per_item_answer(&tx, &question.question.id, choices, &now)?;
+            }
+            OperatorAnswer::YesNo { .. } => {}
+        }
+        let canonical_proposal_id: String = tx
+            .query_row(
+                "SELECT proposal_id FROM operator_questions WHERE id = ?1",
+                [&question.question.id],
+                |row| row.get::<_, Option<String>>(0),
+            )?
+            .unwrap_or_default();
+        let mut pending = PendingEvents::new();
+        let queued_behind = crate::gatekeeper::snapshot_queued_questions_for_item_in_tx(&tx, &task.id)?;
+        // Only the owner's choice of a structured item-local disposition acts on
+        // the item; non-owner answerers and `resume` options resume as normal,
+        // and label wording never affects which branch runs.
+        let disposition = match &answer {
+            OperatorAnswer::MultipleChoice { value } => {
+                crate::operator_disposition::owner_choice_disposition(actor, &question.question, value)
+            }
+            _ => None,
+        };
+        let ctx = crate::question_dedup::ItemAnswerContext::builder()
+            .pr_checker(pr_checker)
+            .chosen(&answer)
+            .maybe_disposition(disposition)
+            .answered_at(answered_at)
+            .now(&now)
+            .actor(actor)
+            .maybe_provenance(provenance)
+            .suppress_start(suppress_start)
+            .is_canonical(true)
+            .build();
+        let mut effect = crate::question_dedup::apply_item_answer_in_tx(
+            self,
+            &mut pending,
+            &tx,
+            crate::question_dedup::ItemAnswerTarget {
+                task: &task,
+                question: &question,
+                proposal_id: &canonical_proposal_id,
+            },
+            &ctx,
+        )?;
+        let linked_ctx = crate::question_dedup::ItemAnswerContext::builder()
+            .pr_checker(pr_checker)
+            .chosen(&answer)
+            .maybe_disposition(disposition)
+            .maybe_existing_prerequisite_id(effect.prerequisite_work_item_id.as_deref())
+            .answered_at(answered_at)
+            .now(&now)
+            .actor(actor)
+            .maybe_provenance(provenance)
+            .suppress_start(suppress_start)
+            .is_canonical(false)
+            .build();
+        let linked =
+            crate::question_dedup::apply_answer_to_linked_items_in_tx(self, &mut pending, &tx, &question, &linked_ctx)?;
+        effect.merge(linked);
+        crate::conflict_resume::apply_post_answer_resume_in_tx(
+            &mut pending,
+            &tx,
+            crate::conflict_resume::PostAnswerResumeInput::builder()
+                .work_item_id(&question.work_item_id)
+                .question(&question.question)
+                .proposal_id(&canonical_proposal_id)
+                .maybe_disposition(disposition)
+                .pr_checker(pr_checker)
+                .actor(actor)
+                .maybe_provenance(provenance)
+                .now(&now)
+                .suppress_start(ctx.suppress_start || ctx.background_admission)
+                .build(),
+            &mut effect,
+        )?;
+        if disposition != Some(boss_protocol::ChoiceDisposition::Archive) && !queued_behind.is_empty() {
+            crate::gatekeeper::restore_and_promote_queued_questions_in_tx(
+                &tx,
+                &mut pending,
+                &task.id,
+                &queued_behind,
+                &now,
+            )?;
+        }
+        let mut updated = query_task(&tx, &task.id).require("task", &task.id)?;
+        project_for_work_item_updated(&tx, &mut updated, "answer_operator_question");
+        commit_and_publish(tx, pending, &self.event_bus)?;
+        Ok(OperatorAnswerOutcome::builder()
+            .item(task_to_item(updated))
+            .minted_execution(effect.minted_execution)
+            .maybe_prerequisite_work_item_id(effect.prerequisite_work_item_id)
+            .touched_work_item_ids(effect.touched_work_item_ids)
+            .maybe_dispatch_work_item_id(effect.dispatch_work_item_id)
+            .stopped_execution_ids(effect.stopped_execution_ids)
+            .build())
+    }
+}
+
+pub use crate::operator_answer_outcome::OperatorAnswerOutcome;
+pub(crate) use crate::proposals::{
+    authorization_block, choice_block, declined_block, file_count_bypass_authorization_block,
+};

@@ -80,7 +80,7 @@ pub(crate) fn restart_after_answer_from(
         force_ordinary_start,
     } = options;
     let description = format!("{}{block}", task.description);
-    super::super::description_guard::validate_description_update(&task.description, &description, false)?;
+    crate::description_guard::validate_description_update(&task.description, &description, false)?;
     let actor = attribution.actor;
     let basis = attribution.basis("restart_after_answer");
     // Progression consumes its own policy answers; ordinary dispatch must not
@@ -168,13 +168,13 @@ pub(crate) fn restart_after_answer_from(
                 reconcile_revision_execution(pending, tx, &mut ExecutionReconcileResult::default(), &task)?;
             }
         } else {
-            super::super::prerequisite_question::queue_gated_execution(tx, &task, question)?;
+            crate::prerequisite_question::queue_gated_execution(tx, &task, question)?;
         }
-        super::super::prerequisite_question::stamp_answered_waiting(tx, &task.id)?;
+        crate::prerequisite_question::stamp_answered_waiting(tx, &task.id)?;
         if background_admission {
             return Ok(RestartAfterAnswer::none());
         }
-        let dispatch_work_item_id = super::super::prerequisite_question::inherit_force_launch_continuation(
+        let dispatch_work_item_id = crate::prerequisite_question::inherit_force_launch_continuation(
             tx,
             &task.id,
             &question.execution_id,
@@ -185,5 +185,5 @@ pub(crate) fn restart_after_answer_from(
             dispatch_work_item_id,
         });
     }
-    super::super::prerequisite_question::continue_after_answer(pending, tx, task, question, options, attribution)
+    crate::prerequisite_question::continue_after_answer(pending, tx, task, question, options, attribution)
 }
