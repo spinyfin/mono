@@ -34,7 +34,6 @@ fn compose(
     work_item: &WorkItem,
     workspace_path: &Path,
     bazel_workspace: Option<bool>,
-    ci_as_build: bool,
 ) -> String {
     let conflict = crate::work::ConflictResolution {
         ..sample_conflict_attempt()
@@ -48,8 +47,7 @@ fn compose(
         .work_item(work_item)
         .workspace_path(workspace_path)
         .maybe_bazel_workspace(bazel_workspace)
-        .pr_template_set(&templates)
-        .ci_as_build(ci_as_build);
+        .pr_template_set(&templates);
     compose_execution_prompt(if is_conflict {
         builder.conflict_attempt(&conflict).build()
     } else {
@@ -77,15 +75,15 @@ fn conflict_case() -> (WorkExecution, WorkItem) {
 }
 
 #[test]
-fn control_implementation_runs_keep_the_full_local_gate() {
-    let dir = workspace(true);
+fn ineligible_implementation_runs_keep_the_full_local_gate() {
+    let dir = workspace(false);
     for (execution, work_item) in implementation_cases() {
-        let prompt = compose(&execution, &work_item, dir.path(), Some(true), false);
+        let prompt = compose(&execution, &work_item, dir.path(), Some(true));
         assert!(!prompt.contains(HEADING), "{:?}", execution.kind);
         assert!(prompt.contains(CONTROL_BAZEL_GATE), "{:?}", execution.kind);
     }
     let (execution, work_item) = conflict_case();
-    let prompt = compose(&execution, &work_item, dir.path(), Some(true), false);
+    let prompt = compose(&execution, &work_item, dir.path(), Some(true));
     assert!(!prompt.contains(HEADING));
     assert!(prompt.contains(CONTROL_CONFLICT_GATE), "{prompt}");
 }
@@ -94,7 +92,7 @@ fn control_implementation_runs_keep_the_full_local_gate() {
 fn treated_implementation_runs_push_then_wait_for_ci_instead_of_a_full_local_gate() {
     let dir = workspace(true);
     for (execution, work_item) in implementation_cases() {
-        let prompt = compose(&execution, &work_item, dir.path(), Some(true), true);
+        let prompt = compose(&execution, &work_item, dir.path(), Some(true));
         let kind = execution.kind.clone();
         assert_eq!(prompt.matches(HEADING).count(), 1, "{kind:?}");
         assert!(!prompt.contains(CONTROL_BAZEL_GATE), "{kind:?}: control gate must go");
@@ -121,7 +119,7 @@ fn treated_implementation_runs_push_then_wait_for_ci_instead_of_a_full_local_gat
 fn treated_conflict_resolution_runs_resolve_push_then_wait_for_ci() {
     let dir = workspace(true);
     let (execution, work_item) = conflict_case();
-    let prompt = compose(&execution, &work_item, dir.path(), Some(true), true);
+    let prompt = compose(&execution, &work_item, dir.path(), Some(true));
     assert_eq!(prompt.matches(HEADING).count(), 1);
     assert!(
         !prompt.contains(CONTROL_CONFLICT_GATE),
@@ -140,7 +138,7 @@ fn treated_conflict_resolution_runs_resolve_push_then_wait_for_ci() {
         !prompt.contains("run the full build and test gate"),
         "treated conflict revisions must not be told to run the full gate"
     );
-    let control = compose(&execution, &work_item, dir.path(), Some(true), false);
+    let control = compose(&execution, &work_item, workspace(false).path(), Some(true));
     assert!(
         control.contains("run the full build and test gate before"),
         "control keeps Step C"
@@ -151,7 +149,7 @@ fn treated_conflict_resolution_runs_resolve_push_then_wait_for_ci() {
 fn the_treated_gate_keeps_the_blocked_exit_and_background_wait_declaration() {
     let dir = workspace(true);
     for (execution, work_item) in implementation_cases() {
-        let prompt = compose(&execution, &work_item, dir.path(), Some(true), true);
+        let prompt = compose(&execution, &work_item, dir.path(), Some(true));
         let section = &prompt[prompt.find(HEADING).unwrap()..];
         for wanted in [
             "attributable to your change but you cannot fix it",
@@ -169,7 +167,7 @@ fn the_treated_section_quotes_the_rules_file_phrases_it_overrides() {
     let dir = workspace(true);
     let mut task = base_execution();
     task.kind = ExecutionKind::TaskImplementation;
-    let treated = compose(&task, &chore_without_pr(), dir.path(), Some(true), true);
+    let treated = compose(&task, &chore_without_pr(), dir.path(), Some(true));
     let rules = crate::worker_setup::render_claude_md(
         &crate::worker_setup::WorkerSetupInput::builder()
             .run_id("run")
@@ -202,8 +200,8 @@ fn the_after_rebase_build_step_changes_in_the_prompts_rebase_section() {
     let dir = workspace(true);
     let mut task = base_execution();
     task.kind = ExecutionKind::TaskImplementation;
-    let control = compose(&task, &chore_without_pr(), dir.path(), Some(true), false);
-    let treated = compose(&task, &chore_without_pr(), dir.path(), Some(true), true);
+    let control = compose(&task, &chore_without_pr(), workspace(false).path(), Some(true));
+    let treated = compose(&task, &chore_without_pr(), dir.path(), Some(true));
     assert!(control.contains(CONTROL_REBASE_SENTENCE));
     assert!(!control.contains(TREATED_REBASE_SENTENCE));
     assert!(treated.contains(TREATED_REBASE_SENTENCE));
@@ -226,7 +224,7 @@ fn the_treatment_names_the_ci_remediation_wait_command_and_nothing_else() {
     let dir = workspace(true);
     let mut task = base_execution();
     task.kind = ExecutionKind::TaskImplementation;
-    let treated = compose(&task, &chore_without_pr(), dir.path(), Some(true), true);
+    let treated = compose(&task, &chore_without_pr(), dir.path(), Some(true));
     let start = treated.find(HEADING).unwrap();
     let section = &treated[start..];
     assert!(section.contains("`gh pr checks <pr-number> --watch`"));
@@ -237,23 +235,22 @@ fn the_treatment_names_the_ci_remediation_wait_command_and_nothing_else() {
 }
 
 #[test]
-fn ineligible_launches_get_the_control_prompt_even_when_treated() {
+fn ineligible_launches_keep_local_validation() {
     let mut task = base_execution();
     task.kind = ExecutionKind::TaskImplementation;
     let item = chore_without_pr();
     let with_buildkite = workspace(true);
     let without_buildkite = workspace(false);
-    let control = compose(&task, &item, with_buildkite.path(), Some(true), false);
-    // Bazel but no Buildkite marker.
-    assert_eq!(compose(&task, &item, without_buildkite.path(), Some(true), true), {
-        compose(&task, &item, without_buildkite.path(), Some(true), false)
-    });
+    let local = compose(&task, &item, without_buildkite.path(), Some(true));
+    assert!(local.contains(CONTROL_BAZEL_GATE));
+    assert!(!local.contains(HEADING));
     // Not a Bazel workspace.
-    assert!(!compose(&task, &item, with_buildkite.path(), Some(false), true).contains(HEADING));
-    // Unresolved build system: a path that does not exist is not evidence of Bazel or Buildkite.
-    assert!(!compose(&task, &item, Path::new("/nonexistent/workspace"), None, true).contains(HEADING));
-    // The eligible control is what a control launch always got.
-    assert_eq!(control, compose(&task, &item, with_buildkite.path(), Some(true), false));
+    let non_bazel = compose(&task, &item, with_buildkite.path(), Some(false));
+    assert!(!non_bazel.contains(HEADING));
+    assert!(non_bazel.contains("Pre-push build gate (non-Bazel repository)"));
+    assert!(non_bazel.contains("you MUST run the repo's own documented compile, type-check and test commands"));
+    // Unresolved build system: a missing path is not evidence of Bazel or Buildkite.
+    assert!(!compose(&task, &item, Path::new("/nonexistent/workspace"), None).contains(HEADING));
 }
 
 #[test]
@@ -270,7 +267,6 @@ fn remote_workspaces_and_non_standard_kinds_are_never_treated() {
             .bazel_workspace(true)
             .remote_workspace(true)
             .pr_template_set(&crate::pr_template::PrTemplateSet::default())
-            .ci_as_build(true)
             .build(),
     );
     assert!(!remote.contains(HEADING));
@@ -283,7 +279,19 @@ fn remote_workspaces_and_non_standard_kinds_are_never_treated() {
     ] {
         let mut execution = base_execution();
         execution.kind = kind.clone();
-        let treated = compose(&execution, &work_item, dir.path(), Some(true), true);
+        let mut ci_build = false;
+        let treated = compose_execution_prompt(
+            ExecutionPromptParams::builder()
+                .review_signal_checks(|_| &[])
+                .execution(&execution)
+                .work_item(&work_item)
+                .workspace_path(dir.path())
+                .bazel_workspace(true)
+                .ci_build_decision(&mut ci_build)
+                .pr_template_set(&crate::pr_template::PrTemplateSet::default())
+                .build(),
+        );
+        assert!(!ci_build, "{kind:?}: no CI build section was composed");
         assert!(!treated.contains(HEADING), "{kind:?}");
         assert!(
             !treated.contains(TREATED_REBASE_SENTENCE),
@@ -293,7 +301,7 @@ fn remote_workspaces_and_non_standard_kinds_are_never_treated() {
 }
 
 #[test]
-fn the_default_is_the_control_prompt_and_the_worker_is_not_told_about_the_experiment() {
+fn the_default_is_the_ci_build_prompt_and_the_worker_is_not_told_about_the_experiment() {
     let dir = workspace(true);
     for (execution, work_item) in implementation_cases() {
         let default = compose_execution_prompt(
@@ -306,16 +314,12 @@ fn the_default_is_the_control_prompt_and_the_worker_is_not_told_about_the_experi
                 .pr_template_set(&crate::pr_template::PrTemplateSet::default())
                 .build(),
         );
-        assert_eq!(
-            default,
-            compose(&execution, &work_item, dir.path(), Some(true), false),
-            "{:?}",
-            execution.kind
-        );
+        assert_eq!(default.matches(HEADING).count(), 1, "{:?}", execution.kind);
+        assert!(!default.contains(CONTROL_BAZEL_GATE));
     }
     let mut task = base_execution();
     task.kind = ExecutionKind::TaskImplementation;
-    let treated = compose(&task, &chore_without_pr(), dir.path(), Some(true), true);
+    let treated = compose(&task, &chore_without_pr(), dir.path(), Some(true));
     let lowered = treated.to_lowercase();
     for hidden in ["experiment", "treatment", "control arm", "ci_as_build", "a/b"] {
         assert!(!lowered.contains(hidden), "the worker must not be told about {hidden}");

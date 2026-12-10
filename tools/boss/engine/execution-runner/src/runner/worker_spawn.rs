@@ -46,8 +46,12 @@ use super::work_item::{followup_pr_backlink_for_work_item, work_item_created_via
 
 /// Composed worker prompt + resolved effort/model config, the output of
 /// [`compose_worker_spawn`].
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 pub struct ComposedWorkerSpawn {
     pub prompt_text: String,
+    /// Build workflow selected during prompt composition, reused by launch guards.
+    pub ci_build: bool,
     pub applications: crate::work::TreatmentApplications,
     /// Assignment evidence, unknown when an unconfigured remote launch has no history.
     pub evidence_arms: Option<String>,
@@ -1284,7 +1288,6 @@ pub async fn compose_worker_spawn(
     let blocking_waits = experiment_arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT);
     let terse_worker_output =
         experiment_arms.is_treated(crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT);
-    let ci_as_build = experiment_arms.is_treated(crate::feature_flags::CI_AS_BUILD_EXPERIMENT);
     let ci_as_checkleft = experiment_arms.is_treated(crate::feature_flags::flags::ci_as_checkleft::KEY);
     let ci_fix_standard_tier_v2 = experiment_arms.is_treated(crate::feature_flags::CI_FIX_STANDARD_TIER_V2_EXPERIMENT);
     let ci_fix_detailed_brief = experiment_arms.is_treated(crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT);
@@ -1328,6 +1331,7 @@ pub async fn compose_worker_spawn(
         .map(|kind| crate::structured_output::default_path_string(&execution.id, kind));
     let bookmark_recovery = work_db.bookmark_recovery(&execution.id)?;
     let restore_report = work_db.execution_restore_report(&execution.id)?;
+    let mut ci_build = false;
     let prompt_text = if execution.kind == ExecutionKind::AutomationTriage {
         match work_db.get_automation(&execution.work_item_id) {
             Ok(Some(automation)) => {
@@ -1831,7 +1835,7 @@ pub async fn compose_worker_spawn(
                 .merge_order_preservation(&merge_order_preservation)
                 .maybe_bazel_workspace(bazel_workspace)
                 .remote_workspace(remote_workspace)
-                .ci_as_build(ci_as_build)
+                .ci_build_decision(&mut ci_build)
                 .ci_as_checkleft(ci_as_checkleft)
                 .ci_fix_detailed_brief(ci_fix_detailed_brief)
                 .slim_worker_brief(slim_worker_brief)
@@ -2063,13 +2067,14 @@ pub async fn compose_worker_spawn(
     // Normalize after every fragment, including the hash-pinned review-guide template.
     let prompt_text = prompt_with_boss_invocation(prompt_text, &spawn_config.driver, &execution.kind);
 
-    Ok(ComposedWorkerSpawn {
-        prompt_text,
-        applications,
-        evidence_arms,
-        spawn_config,
-        embedded_output_path,
-    })
+    Ok(ComposedWorkerSpawn::builder()
+        .ci_build(ci_build)
+        .prompt_text(prompt_text)
+        .applications(applications)
+        .maybe_evidence_arms(evidence_arms)
+        .spawn_config(spawn_config)
+        .maybe_embedded_output_path(embedded_output_path)
+        .build())
 }
 
 fn append_effort_escalation_directive(prompt: String) -> String {

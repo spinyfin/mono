@@ -601,8 +601,6 @@ mod tests {
                 MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG,
                 BLOCKING_WAITS_EXPERIMENT,
                 BLOCKING_WAITS_AB_SPLIT_FLAG,
-                CI_AS_BUILD_EXPERIMENT,
-                CI_AS_BUILD_AB_SPLIT_FLAG,
             ])
             .collect();
         let names: Vec<&str> = REGISTRY
@@ -676,7 +674,6 @@ mod tests {
             "min_review_changed_lines",
             "blocking_waits",
             "terse_worker_output_instructions",
-            "ci_as_build",
         ];
         let keys: Vec<_> = EXPERIMENT_REGISTRY
             .iter()

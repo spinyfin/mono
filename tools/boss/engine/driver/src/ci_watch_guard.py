@@ -7,7 +7,7 @@ a worker that sits in `gh pr checks --watch` or `gh run watch` burns turns,
 and holds its session open, for nothing. This hook refuses those two commands
 and points at the rule.
 
-CI-remediation workers, and runs treated by `ci_as_build` or `ci_as_checkleft`,
+CI-remediation workers, and eligible CI-build runs and runs treated by `ci_as_checkleft`,
 are never armed with this hook: their brief instructs `gh pr checks --watch`,
 so the engine leaves the hook out of their settings.
 

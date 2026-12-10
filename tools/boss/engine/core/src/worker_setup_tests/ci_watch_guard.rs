@@ -242,7 +242,7 @@ fn a_missing_ci_watch_script_fails_open_instead_of_exit_2() {
     );
 }
 
-fn assert_ci_experiment_settings(experiment: &str, mechanism: &'static str) {
+fn assert_ci_settings(ci_build: bool) {
     use crate::feature_flags::{CI_WATCH_GUARD_EXPERIMENT, ExperimentArm, ExperimentArmSet, RANGED_READS_EXPERIMENT};
     use crate::work::{TreatmentApplication, TreatmentApplications};
     use std::io::Write as _;
@@ -260,29 +260,32 @@ fn assert_ci_experiment_settings(experiment: &str, mechanism: &'static str) {
     let mut control_hooks = None;
     // Exercise the same recorded prompt decisions and option resolver used by spawn.
     for applied in [false, true] {
-        arms.insert(
-            experiment,
-            if applied {
-                ExperimentArm::Treatment
-            } else {
-                ExperimentArm::Control
-            },
-        );
-        let applications: TreatmentApplications = [(
-            experiment.to_owned(),
-            if applied {
-                TreatmentApplication::applied(Some(mechanism))
-            } else {
-                TreatmentApplication::not_applied("control")
-            },
-        )]
-        .into();
+        let mut applications = TreatmentApplications::new();
+        if !ci_build {
+            let key = crate::feature_flags::flags::ci_as_checkleft::KEY;
+            arms.insert(
+                key,
+                if applied {
+                    ExperimentArm::Treatment
+                } else {
+                    ExperimentArm::Control
+                },
+            );
+            applications.insert(
+                key.to_owned(),
+                if applied {
+                    TreatmentApplication::applied(Some("prompt_and_launch_option"))
+                } else {
+                    TreatmentApplication::not_applied("control")
+                },
+            );
+        }
         let options = crate::runner::pane_spawn::resolve_tool_guard_experiments(
             LaunchOptions::default(),
             "claude",
             &arms,
             true,
-            false,
+            ci_build && applied,
             &applications,
         );
         write_workspace_files_with_options(&input, &ClaudeDriver, &options).unwrap();
@@ -323,11 +326,11 @@ fn assert_ci_experiment_settings(experiment: &str, mechanism: &'static str) {
 }
 
 #[test]
-fn ci_as_build_settings_exempt_only_the_ci_watch_hook() {
-    assert_ci_experiment_settings("ci_as_build", "prompt");
+fn ci_build_settings_exempt_only_the_ci_watch_hook() {
+    assert_ci_settings(true);
 }
 
 #[test]
 fn ci_as_checkleft_settings_exempt_only_the_ci_watch_hook() {
-    assert_ci_experiment_settings("ci_as_checkleft", "prompt_and_launch_option");
+    assert_ci_settings(false);
 }

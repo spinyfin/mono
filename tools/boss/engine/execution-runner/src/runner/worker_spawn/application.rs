@@ -22,7 +22,6 @@ pub(crate) fn initial(arms: &ExperimentArmSet) -> TreatmentApplications {
                     crate::feature_flags::REVIEW_GUIDE_WHEN_READY_EXPERIMENT
                     | crate::feature_flags::CI_FIX_STANDARD_TIER_V2_EXPERIMENT
                     | crate::feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT
-                    | crate::feature_flags::CI_AS_BUILD_EXPERIMENT
                     | crate::feature_flags::INVESTIGATION_ROUTING_EXPERIMENT => "worker_kind",
                     _ => "no_launch_treatment",
                 },
