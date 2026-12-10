@@ -645,10 +645,46 @@ mod tests {
         }
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         drop(holder);
+        // A concurrently forking test thread can briefly keep the released
+        // open file description alive in a child between fork and exec, so
+        // reacquisition must be a bounded wait, not a single instantaneous try.
         assert!(
-            super::lock_exclusive_file_until(dir.path(), "bounded.lock", |_| {}, Some(std::time::Instant::now()))
-                .is_ok()
+            super::lock_exclusive_file_until(
+                dir.path(),
+                "bounded.lock",
+                |_| {},
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+            )
+            .is_ok()
         );
+    }
+
+    #[test]
+    fn bounded_lock_wait_survives_transient_duplicate_of_released_lock() {
+        // Models a forked child that inherits the lock's open file description
+        // and keeps it until exec: dropping the original handle does not
+        // release the flock while the duplicate lives.
+        let dir = TempDir::new().unwrap();
+        let holder = super::lock_exclusive_file(dir.path(), "dup.lock", None).unwrap();
+        let inherited = holder.try_clone().unwrap();
+        drop(holder);
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(inherited);
+        });
+        let instant = super::lock_exclusive_file_until(dir.path(), "dup.lock", |_| {}, Some(std::time::Instant::now()));
+        assert!(
+            instant.is_err(),
+            "lock must stay held while a duplicate descriptor lives"
+        );
+        let result = super::lock_exclusive_file_until(
+            dir.path(),
+            "dup.lock",
+            |_| {},
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+        );
+        releaser.join().unwrap();
+        assert!(result.is_ok());
     }
 
     #[test]
