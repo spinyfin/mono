@@ -41,7 +41,7 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
                 .flatten()
                 .is_some_and(|rec| rec.backend == boss_protocol::CoordinatorBackend::Chat);
             let (restart, active_tmux) = {
-                let _guard = coordinator_supervisor_state.coordinator_tmux_lock.lock().await;
+                let _guard = coordinator_supervisor_state.coordinator.tmux_lock.lock().await;
                 let chat_ctx = coordinator_supervisor_state.coordinator_chat_launch_context(&_guard);
                 let working_directory = match coordinator_supervisor_state.coordinator_session_directory() {
                     Ok(path) => Some(path),
@@ -150,7 +150,8 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
                     let app_registered = coordinator_supervisor_state.app_session.lock().await.is_some();
                     if app_registered {
                         let attached = coordinator_supervisor_state
-                            .coordinator_attached_spawn_token
+                            .coordinator
+                            .attached_spawn_token
                             .lock()
                             .expect("coordinator attached token mutex poisoned")
                             .clone();
@@ -189,7 +190,8 @@ pub(super) fn spawn_coordinator_supervisor(coordinator_supervisor_state: Arc<Ser
                     coordinator_supervisor_state.spawn_coordinator_usage_refresh();
                     if let (true, Some(record)) = (app_registered, record) {
                         let attached = coordinator_supervisor_state
-                            .coordinator_attached_spawn_token
+                            .coordinator
+                            .attached_spawn_token
                             .lock()
                             .expect("coordinator attached token mutex poisoned")
                             .clone();

@@ -94,14 +94,14 @@ async fn supervisor_pass(state: Arc<ServerState>) {
     let tmux = state.tmux_from_program("/nonexistent/tmux".into()).unwrap();
     let legacy = boss_tmux::Tmux::for_legacy_label_server_with_runner(tmux.program().to_path_buf(), tmux.runner()).ok();
     let working_directory = state.coordinator_session_directory().unwrap();
-    let _guard = state.coordinator_tmux_lock.lock().await;
+    let _guard = state.coordinator.tmux_lock.lock().await;
     let active = boss_engine_runtime::coordinator_tmux::resolve_active_handle(&tmux, legacy.as_ref()).await;
     let restarted = boss_engine_runtime::coordinator_tmux::restart_if_dead(
         &boss_engine_runtime::coordinator_tmux::CoordinatorSpawn::builder()
             .work_db(state.work_db.as_ref())
             .tmux(active)
             .create_tmux(&tmux)
-            .model(&state.coordinator_model)
+            .model(&state.coordinator.model)
             .working_directory(&working_directory)
             .version_probe(&boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe)
             .design_docs(&state.design_docs)
@@ -137,7 +137,7 @@ async fn contended_legacy_reset(token: &str, legacy_delay: Duration) {
         .await
         .unwrap();
     assert!(
-        f.state.coordinator_tmux_lock.try_lock().is_err(),
+        f.state.coordinator.tmux_lock.try_lock().is_err(),
         "supervisor must hold the lifecycle lock"
     );
     let mut attach = tokio::spawn(sessions::attach_coordinator_to_registered_app(f.state.clone()));
@@ -155,7 +155,7 @@ async fn contended_legacy_reset(token: &str, legacy_delay: Duration) {
     .await
     .expect("reset must reach delivery while supervisor is parked");
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(f.state.coordinator_tmux_lock.try_lock().is_err());
+    assert!(f.state.coordinator.tmux_lock.try_lock().is_err());
     release.notify_one();
     wait_for_prompt(&f.runner).await;
     report_stages(token);
@@ -214,7 +214,7 @@ async fn contended_legacy_reset(token: &str, legacy_delay: Duration) {
         }
     }).await.expect("app attach must complete after its viewer acknowledgement");
     assert_eq!(
-        f.state.coordinator_attached_spawn_token.lock().unwrap().as_deref(),
+        f.state.coordinator.attached_spawn_token.lock().unwrap().as_deref(),
         Some(token)
     );
     connection.abort();
@@ -225,12 +225,12 @@ async fn busy_reset(force: bool, recreation: bool, token: &str) {
     let guard = if recreation {
         None
     } else {
-        Some(f.state.coordinator_tmux_lock.lock().await)
+        Some(f.state.coordinator.tmux_lock.lock().await)
     };
     reset(&mut write, token, force).await;
     let guard = if recreation {
         wait_for_prompt(&f.runner).await;
-        Some(f.state.coordinator_tmux_lock.lock().await)
+        Some(f.state.coordinator.tmux_lock.lock().await)
     } else {
         guard
     };

@@ -92,6 +92,7 @@ mod coordinator_chat;
 mod coordinator_conversation;
 mod coordinator_guidance;
 mod coordinator_handoff;
+mod coordinator_state;
 mod cost;
 mod critical_requests;
 mod decision_notifications;
@@ -179,6 +180,8 @@ pub use server::{
     BgCoordinatorOverrides, ServeOverrides, process_is_alive, run, serve, serve_with_merge_probe, serve_with_overrides,
 };
 
+use coordinator_state::CoordinatorState;
+// Re-import so child modules can access IsolationPaths via `use super::*`.
 use isolation::IsolationPaths;
 
 // Re-import shared token comparison and process-signal helpers so child modules can access them via `use super::*`.
@@ -565,22 +568,6 @@ struct DeliveryWaiter {
     tx: oneshot::Sender<String>,
 }
 
-/// The last installed-version probe and successfully advertised update state
-/// for a coordinator spawn token. See
-/// `ServerState::coordinator_installed_version_cache`.
-#[derive(Clone, Debug, bon::Builder)]
-#[builder(on(String, into))]
-struct CoordinatorInstalledVersionCacheEntry {
-    spawn_token: String,
-    installed_version: Option<String>,
-    installed_adapter_version: Option<String>,
-    probed_at: Instant,
-    advertised_update_available_version: Option<String>,
-    advertised_adapter_update_available_version: Option<String>,
-}
-
-type CoordinatorInstalledVersionCache = Arc<StdMutex<Option<CoordinatorInstalledVersionCacheEntry>>>;
-
 /// Optional collaborators tests (and [`server::serve_with_overrides`]) inject
 /// instead of production ones when constructing [`ServerState`].
 ///
@@ -828,12 +815,9 @@ struct ServerState {
     /// the preflighted executable; tests inject a command runner.
     #[builder(default = Arc::new(std::sync::RwLock::new(None)))]
     pane_delivery_tmux_override: Arc<std::sync::RwLock<Option<boss_tmux::Tmux>>>,
-    /// Serializes coordinator session creation/recovery across app reconnects
-    /// and the independent child-exit supervisor.
-    #[builder(default = Arc::new(Mutex::new(())))]
-    coordinator_tmux_lock: Arc<Mutex<()>>,
+    /// Coordinator session lifecycle, chat, handoff, and usage state.
     #[builder(default)]
-    coordinator_handoff_written: Arc<Notify>,
+    coordinator: CoordinatorState,
     /// Queued-card dispatch order last pushed in a live-worker board snapshot,
     /// so a ready-queue change re-pushes the board only when the order moved.
     #[builder(default)]
@@ -860,65 +844,10 @@ struct ServerState {
     /// for mutation paths that hold only a `&ServerState`.
     #[builder(default)]
     queued_dispatch_changed: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
-    /// How long a UI-confirmed coordinator reset waits for the fresh handoff.
-    /// Tests inject a short value.
-    #[builder(default = boss_engine_runtime::coordinator_tmux::reset_handoff::HANDOFF_TIMEOUT)]
-    coordinator_handoff_timeout: std::time::Duration,
-    #[builder(default = Arc::new(boss_engine_runtime::coordinator_tmux::inbox::ClaudeInbox))]
-    coordinator_handoff_delivery: Arc<dyn boss_engine_runtime::coordinator_tmux::inbox::HandoffDelivery>,
-    #[builder(default = boss_engine_runtime::coordinator_tmux::inbox::DELIVERY_TIMEOUT)]
-    coordinator_chat_delivery_timeout: std::time::Duration,
-    /// Set while a detached coordinator reset is running, so a repeated
-    /// request is refused instead of stacking a second handoff wait.
-    #[builder(default)]
-    coordinator_reset_in_flight: Arc<AtomicBool>,
-    /// The handoff credential delivery to the coordinator's main inbox that
-    /// awaits confirmation, keyed to the session it targets, so adoption and
-    /// `boss handoff show --redeliver` do not queue the same credential twice for one
-    /// session but a replacement session is never suppressed.
-    #[builder(default)]
-    coordinator_authorization_delivery_pending:
-        Arc<std::sync::Mutex<Option<coordinator_handoff::PendingAuthorizationDelivery>>>,
     /// Test seam for worker tmux operations: when set,
     /// [`ServerState::resolve_tmux`] returns it instead of resolving `tmux`
     /// from PATH.
     resolved_tmux_override: Option<boss_tmux::Tmux>,
-    /// Test seam for the coordinator lifecycle (app-registration attach, the
-    /// child-exit supervisor, and UI-confirmed reset): when set,
-    /// [`ServerState::tmux_from_program`] returns it instead of building a
-    /// handle from the preflighted executable. Distinct from
-    /// `pane_delivery_tmux_override`, which only redirects worker pane delivery.
-    coordinator_tmux_override: Option<boss_tmux::Tmux>,
-    /// Test seam for the coordinator session directory; see
-    /// [`ServerState::coordinator_session_directory`].
-    coordinator_working_directory_override: Option<PathBuf>,
-    /// Set only for a non-production engine: the coordinator session
-    /// directory under that engine's state root, and the frontend socket the
-    /// coordinator's `boss` / `bossctl` must reach. `None` for production.
-    coordinator_fixture: Option<CoordinatorFixture>,
-    /// Spawn token for which the current app session has acknowledged a
-    /// coordinator viewer. Cleared with the app session so a reconnect gets a
-    /// fresh attach request.
-    #[builder(default)]
-    coordinator_attached_spawn_token: Arc<StdMutex<Option<String>>>,
-    /// Memoized installed-version probe plus the last banner value pushed to
-    /// the app. It prevents the healthy-but-unattached retry loop (a flat
-    /// 10s interval) from spawning `claude --version` repeatedly, while the
-    /// attached supervisor refreshes it at a much lower cadence and pushes
-    /// only a changed banner value. A stored entry is reused only for its
-    /// matching coordinator spawn token. Every genuine app attach clears it
-    /// so registration immediately observes an upgrade.
-    #[builder(default)]
-    coordinator_installed_version_cache: CoordinatorInstalledVersionCache,
-    /// Latest composer draft state reported by the registered app session
-    /// (`ReportCoordinatorDraftState`). `None` when unreported or when no app
-    /// session is connected.
-    #[builder(default)]
-    coordinator_has_draft: Arc<StdMutex<Option<bool>>>,
-    /// Continuous-idle tracker and per-window attempt guard for automatic
-    /// coordinator upgrades.
-    #[builder(default)]
-    coordinator_idle_tracker: Arc<StdMutex<coordinator_auto_upgrade::CoordinatorIdleTracker>>,
     /// Per-slot trigger fan-in for the live-status summarizer. Started
     /// when `spawn_flow` calls `start_live_status_slot`; torn down
     /// in `release_worker_pane`.
@@ -972,10 +901,6 @@ struct ServerState {
     /// The dispatcher snapshots these counters to `work_runs` before any
     /// completion gate, preserving spend for runs that become orphaned.
     run_cost_capture: Arc<boss_engine_runtime::run_cost::RunCostCapture>,
-    /// Captures token usage for the Boss coordinator session behind the
-    /// pluggable `CoordinatorUsageSource` interface.
-    #[builder(default = Arc::new(boss_engine_runtime::coordinator_usage::CoordinatorUsageRecorder::for_claude_transcripts()))]
-    coordinator_usage_recorder: Arc<boss_engine_runtime::coordinator_usage::CoordinatorUsageRecorder>,
     /// Reads product markdown trees and documents from GitHub for the
     /// Designs tab. Holds the HEAD-validated per-repo listing cache and
     /// the revalidating body cache, so it lives on `ServerState`
@@ -1068,16 +993,6 @@ struct ServerState {
     worker_pool_size: u8,
     automation_pool_size: u8,
     review_pool_size: u8,
-    /// Model slug the Boss coordinator session launches with. Pushed
-    /// verbatim in the same `EnginePoolConfig` payload as the pool sizes
-    /// above. Sourced from [`boss_engine_runtime::config::WorkConfig::coordinator_model`]
-    /// (`BOSS_COORDINATOR_MODEL`, default `"opus"`) — independent of the
-    /// worker effort→model table so a coordinator-model change never
-    /// silently changes what workers dispatch on, or vice versa.
-    coordinator_model: String,
-    /// Nonblank `BOSS_COORDINATOR_MODEL` environment override, if present at
-    /// engine start. Takes explicit precedence over `coordinator.model`.
-    coordinator_model_env_override: Option<String>,
     /// Shared verdict from the `syspolicyd` CPU monitor. The sampler loop
     /// (spawned in `serve`) writes it; [`build_engine_health_report`]
     /// reads it to raise a banner when the daemon wedges and stalls all
@@ -1219,13 +1134,8 @@ struct ServerState {
     /// it. See [`selected_product`].
     #[builder(default)]
     selected_product: StdMutex<Option<selected_product::SelectedProductReport>>,
-    /// Native chat backend slot. See [`coordinator_chat`].
-    #[builder(default)]
-    coordinator_chat: StdMutex<coordinator_chat::CoordinatorChatSlot>,
     #[builder(default = StdMutex::new(Arc::new(boss_engine_coordinator_chat::DefaultConversationRedactor::new())))]
     conversation_redactor: StdMutex<Arc<dyn boss_engine_coordinator_chat::ConversationRedactor>>,
-    /// Optional `BOSS_COORDINATOR_ACP_ADAPTER_CMD` override.
-    coordinator_acp_adapter_cmd: Option<Vec<String>>,
     /// Liveness signal for the engine→app push channel. Tracks the
     /// consecutive-send-failure streak so a wedged/saturated outbound
     /// queue surfaces as a single engine-health issue instead of only
@@ -1378,30 +1288,11 @@ struct ServerState {
     condition_since_tracker: conditions::ConditionSinceTracker,
 }
 
-/// Where a non-production engine places its coordinator session.
-#[derive(Debug, Clone)]
-struct CoordinatorFixture {
-    session_directory: PathBuf,
-    socket_path: PathBuf,
-}
-
-impl CoordinatorFixture {
-    /// `None` for the production engine and for configs with no bound socket.
-    fn for_socket(socket_path: Option<&Path>) -> Option<Self> {
-        let socket_path = socket_path?;
-        let isolation = isolation::IsolationPaths::derive(&socket_path.to_string_lossy());
-        Some(Self {
-            session_directory: isolation.coordinator_session_directory()?,
-            socket_path: socket_path.to_path_buf(),
-        })
-    }
-}
-
 impl ServerState {
     /// The engine socket the coordinator session must export as
     /// `BOSS_SOCKET_PATH`: `Some` only for a non-production engine.
     fn coordinator_engine_socket(&self) -> Option<&Path> {
-        self.coordinator_fixture.as_ref().map(|f| f.socket_path.as_path())
+        self.coordinator.engine_socket()
     }
 
     fn resolve_tmux(&self) -> anyhow::Result<boss_tmux::Tmux> {
@@ -1413,7 +1304,7 @@ impl ServerState {
 
     fn tmux_from_program(&self, program: PathBuf) -> anyhow::Result<boss_tmux::Tmux> {
         // Test seam: production leaves the override unset.
-        if let Some(tmux) = self.coordinator_tmux_override.clone() {
+        if let Some(tmux) = self.coordinator.tmux_override.clone() {
             return Ok(tmux);
         }
         boss_tmux::Tmux::from_path_with_socket(program, self.tmux_socket_path.clone())
@@ -1424,23 +1315,14 @@ impl ServerState {
     /// missing so an engine-only fixture can still start a coordinator), else
     /// the production directory under Application Support.
     fn coordinator_session_directory(&self) -> anyhow::Result<PathBuf> {
-        let directory = self.resolved_coordinator_session_directory()?;
-        if self.coordinator_working_directory_override.is_none() && self.coordinator_fixture.is_some() {
-            std::fs::create_dir_all(&directory)
-                .with_context(|| format!("create fixture coordinator session directory {}", directory.display()))?;
-        }
-        Ok(directory)
+        self.coordinator.session_directory()
     }
 
     /// The directory [`Self::coordinator_session_directory`] resolves to,
     /// without creating anything. Read paths (usage capture) use this so they
     /// can never disagree with the directory the coordinator was launched in.
     fn resolved_coordinator_session_directory(&self) -> anyhow::Result<PathBuf> {
-        match (&self.coordinator_working_directory_override, &self.coordinator_fixture) {
-            (Some(path), _) => Ok(path.clone()),
-            (None, Some(fixture)) => Ok(fixture.session_directory.clone()),
-            (None, None) => boss_engine_runtime::coordinator_tmux::coordinator_working_directory(),
-        }
+        self.coordinator.resolved_session_directory()
     }
 
     /// Resolve the tmux handle for a run recorded with `server_label`:
@@ -1666,9 +1548,6 @@ impl ServerState {
         let worker_pool_size = cfg.work.worker_pool_size as u8;
         let automation_pool_size = cfg.work.automation_pool_size as u8;
         let review_pool_size = cfg.work.review_pool_size as u8;
-        let coordinator_model = cfg.work.coordinator_model.clone();
-        let coordinator_model_env_override = cfg.work.coordinator_model_env_override.clone();
-        let coordinator_acp_adapter_cmd = cfg.work.coordinator_acp_adapter_cmd.clone();
         let topic_broker = Arc::new(TopicBroker::default());
         let work_revision = Arc::new(AtomicU64::new(0));
         let publisher_impl = Arc::new(
@@ -2095,14 +1974,16 @@ impl ServerState {
                 .agent_jsonl_progress_manager(Arc::new(
                     AgentJsonlProgressManager::new().with_metrics(metrics_registry.clone()),
                 ))
-                .maybe_coordinator_handoff_timeout(coordinator_handoff_timeout_override)
-                .maybe_coordinator_handoff_delivery(coordinator_handoff_delivery_override)
-                .maybe_coordinator_chat_delivery_timeout(coordinator_chat_delivery_timeout_override)
                 .maybe_resolved_tmux_override(tmux_override)
-                .maybe_coordinator_tmux_override(coordinator_tmux_override)
-                .maybe_coordinator_working_directory_override(coordinator_working_directory_override)
                 .tmux_socket_path(cfg.work.resolved_tmux_socket_path())
-                .maybe_coordinator_fixture(CoordinatorFixture::for_socket(cfg.work.frontend_socket_path.as_deref()))
+                .coordinator(CoordinatorState::new(
+                    &cfg.work,
+                    coordinator_handoff_timeout_override,
+                    coordinator_handoff_delivery_override,
+                    coordinator_chat_delivery_timeout_override,
+                    coordinator_tmux_override,
+                    coordinator_working_directory_override,
+                ))
                 .execution_coordinator(execution_coordinator)
                 .completion_handler(completion_handler)
                 .cube_client(cube_client_for_state)
@@ -2154,9 +2035,6 @@ impl ServerState {
                 .worker_pool_size(worker_pool_size)
                 .automation_pool_size(automation_pool_size)
                 .review_pool_size(review_pool_size)
-                .coordinator_model(coordinator_model)
-                .maybe_coordinator_model_env_override(coordinator_model_env_override)
-                .maybe_coordinator_acp_adapter_cmd(coordinator_acp_adapter_cmd)
                 .syspolicyd_health(Arc::new(
                     boss_engine_runtime::syspolicyd_monitor::SyspolicydHealth::new(),
                 ))

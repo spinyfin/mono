@@ -68,12 +68,14 @@ impl ServerState {
             .build();
         let outcome = match min_interval {
             Some(interval) => {
-                self.coordinator_usage_recorder
+                self.coordinator
+                    .usage_recorder
                     .sync_if_stale(self.work_db.as_ref(), &context, interval)
                     .await
             }
             None => {
-                self.coordinator_usage_recorder
+                self.coordinator
+                    .usage_recorder
                     .sync(self.work_db.as_ref(), &context)
                     .await
             }
@@ -97,7 +99,8 @@ impl ServerState {
             return Some(paths.directory.clone());
         }
         let socket = self
-            .coordinator_fixture
+            .coordinator
+            .fixture
             .as_ref()
             .map(|fixture| fixture.socket_path.as_path());
         self.resolve_bg_coordinator_paths(socket).map(|paths| paths.directory)

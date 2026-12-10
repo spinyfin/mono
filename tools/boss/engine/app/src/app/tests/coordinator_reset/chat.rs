@@ -394,7 +394,8 @@ async fn chat_timed_out_reset_mid_turn_is_withdrawn_and_never_delivered_late() {
 
     wait_until("failed chat reset must clear reset_in_flight", || {
         !f.state
-            .coordinator_reset_in_flight
+            .coordinator
+            .reset_in_flight
             .load(std::sync::atomic::Ordering::Acquire)
     })
     .await;
@@ -576,7 +577,8 @@ async fn chat_handoff_show_redeliver_and_adoption_deliver_authorization_through_
     f.host.finish_prompt(prompts[1].0);
     wait_until("authorization pending state must clear at turn end", || {
         f.state
-            .coordinator_authorization_delivery_pending
+            .coordinator
+            .authorization_delivery_pending
             .lock()
             .unwrap()
             .is_none()
@@ -977,7 +979,8 @@ async fn chat_idle_auto_upgrade_aborts_without_force_kill_when_no_fresh_handoff_
     );
     assert!(
         !f.state
-            .coordinator_reset_in_flight
+            .coordinator
+            .reset_in_flight
             .load(std::sync::atomic::Ordering::Acquire)
     );
 

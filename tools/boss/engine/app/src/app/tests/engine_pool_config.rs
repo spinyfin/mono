@@ -40,7 +40,7 @@ async fn get_engine_pool_config_replies_correlated_with_server_config() {
     assert_eq!(worker_slots, state.worker_pool_size);
     assert_eq!(automation_slots, state.automation_pool_size);
     assert_eq!(review_slots, state.review_pool_size);
-    assert_eq!(coordinator_model, state.coordinator_model);
+    assert_eq!(coordinator_model, state.coordinator.model);
     assert_eq!(coordinator_effort.as_deref(), Some("default"));
     let coordinators = coordinators.expect("coordinators snapshot present");
     assert_eq!(coordinators.interactive.model, "opus");
