@@ -23,10 +23,6 @@ pub(crate) fn attach(
         tracing::warn!(?error, "could not load compact repair reviews");
         HashMap::new()
     });
-    let conflict_files = load_conflict_files(conn, tasks, chores).unwrap_or_else(|error| {
-        tracing::warn!(?error, "could not load conflict files for merge popovers");
-        HashMap::new()
-    });
     for card in tasks.iter_mut().chain(chores.iter_mut()) {
         let hold = runtimes.get(card.id.as_str()).copied();
         let current_head = heads.get(card.id.as_str()).map(String::as_str);
@@ -47,8 +43,22 @@ pub(crate) fn attach(
                         }),
                 );
             }
-            if let Some(mut review) = status.repair_review.clone()
-                && review.items.is_empty()
+            status
+        });
+    }
+    let conflict_files = load_conflict_files(conn, tasks, chores).unwrap_or_else(|error| {
+        tracing::warn!(?error, "could not load conflict files for merge popovers");
+        HashMap::new()
+    });
+    if !conflict_files.is_empty() {
+        for card in tasks.iter_mut().chain(chores.iter_mut()) {
+            let Some(status) = card.merge_popover_status.as_mut() else {
+                continue;
+            };
+            let Some(mut review) = status.repair_review.clone() else {
+                continue;
+            };
+            if review.items.is_empty()
                 && let Some(files) = conflict_files.get(card.id.as_str())
                 && !files.is_empty()
             {
@@ -67,10 +77,9 @@ pub(crate) fn attach(
                             .into(),
                     );
                 }
-                status = review_status(review);
+                *status = review_status(review);
             }
-            status
-        });
+        }
     }
 }
 
@@ -79,11 +88,6 @@ fn load_current_heads(
     tasks: &[Task],
     chores: &[Task],
 ) -> anyhow::Result<HashMap<String, String>> {
-    if !crate::schema_init::table_exists(conn, "tasks")?
-        || !crate::schema_init::table_has_column(conn, "tasks", "pr_head_sha")?
-    {
-        return Ok(HashMap::new());
-    }
     let ids: Vec<&str> = tasks
         .iter()
         .chain(chores)
@@ -95,6 +99,11 @@ fn load_current_heads(
         .map(|t| t.id.as_str())
         .collect();
     if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    if !crate::schema_init::table_exists(conn, "tasks")?
+        || !crate::schema_init::table_has_column(conn, "tasks", "pr_head_sha")?
+    {
         return Ok(HashMap::new());
     }
     let mut statement = conn.prepare(
@@ -121,11 +130,6 @@ fn load_reviews(
     tasks: &[Task],
     chores: &[Task],
 ) -> anyhow::Result<HashMap<String, boss_protocol::MergeRepairReview>> {
-    if !crate::schema_init::table_exists(conn, "merge_intent_review_attempts")?
-        || !crate::schema_init::table_exists(conn, "merge_intents")?
-    {
-        return Ok(HashMap::new());
-    }
     let ids: Vec<serde_json::Value> = tasks
         .iter()
         .chain(chores)
@@ -134,6 +138,11 @@ fn load_reviews(
         .map(|i| serde_json::json!({"id": i.id, "head": i.decided_head_sha}))
         .collect();
     if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    if !crate::schema_init::table_exists(conn, "merge_intent_review_attempts")?
+        || !crate::schema_init::table_exists(conn, "merge_intents")?
+    {
         return Ok(HashMap::new());
     }
     let mut statement = conn.prepare(
@@ -166,15 +175,18 @@ fn load_conflict_files(
     tasks: &[Task],
     chores: &[Task],
 ) -> anyhow::Result<HashMap<String, Vec<String>>> {
-    if !crate::schema_init::table_exists(conn, "conflict_resolutions")?
-        || !crate::schema_init::table_has_column(conn, "conflict_resolutions", "conflict_diagnosis")?
-    {
-        return Ok(HashMap::new());
-    }
     let wanted: Vec<serde_json::Value> = tasks
         .iter()
         .chain(chores)
         .filter_map(|t| {
+            let needs_enrichment = t
+                .merge_popover_status
+                .as_ref()
+                .and_then(|s| s.repair_review.as_ref())
+                .is_some_and(|r| r.items.is_empty());
+            if !needs_enrichment {
+                return None;
+            }
             let intent = t.merge_intent.as_ref()?;
             (intent.status == MERGE_INTENT_NEEDS_REVIEW).then(|| {
                 serde_json::json!({
@@ -187,6 +199,11 @@ fn load_conflict_files(
         })
         .collect();
     if wanted.is_empty() {
+        return Ok(HashMap::new());
+    }
+    if !crate::schema_init::table_exists(conn, "conflict_resolutions")?
+        || !crate::schema_init::table_has_column(conn, "conflict_resolutions", "conflict_diagnosis")?
+    {
         return Ok(HashMap::new());
     }
     let mut statement = conn.prepare(
