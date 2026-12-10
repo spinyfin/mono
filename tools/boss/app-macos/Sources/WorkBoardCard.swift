@@ -127,14 +127,6 @@ struct WorkBoardCardItem: View {
             staleSource: task.reviewGuideStaleSource ?? false,
             error: task.reviewGuideError
         )
-        let onRevealAIReviewFindings: (() -> Void)? = (snapshot.aiReviewState == "reviewed_with_findings"
-            || snapshot.aiReviewBadge?.findingsMarkdown != nil)
-            ? {
-                model.openAIReviewFindings(
-                    revisionID: snapshot.aiReviewFindingsRevisionId,
-                    findingsMarkdown: snapshot.aiReviewBadge?.findingsMarkdown)
-            }
-            : nil
         let onOpenDesignDoc: (() -> Void)? = {
             guard snapshot.showsDesignDocAffordance else { return nil }
             return { model.openWorkItemDoc(task) }
@@ -143,17 +135,17 @@ struct WorkBoardCardItem: View {
             ? { openWindow(id: "attachment-viewer", value: AttachmentViewerRef(taskId: task.id)) }
             : nil
 
-        // Worker-icon popover rows jump to that run's Agents cell.
-        let onFocusAgent: ((String) -> Void)? = { runId in
-            model.focusAgentFromWorkCard(runId)
-        }
+        let popover = WorkCardPopoverActions.make(
+            task: task, model: model,
+            showsMergeWhenReady: snapshot.showsMergeWhenReady, isRequestingMerge: isRequestingMerge
+        )
 
         let selectCard = { model.selectWorkCard(snapshot.isSelected ? nil : task.id) }
         VStack(alignment: .leading, spacing: 6) {
             WorkBoardCardView(
                 snapshot: snapshot,
-                onFocusAgent: onFocusAgent,
-                onCheckWorker: { model.recheckWorker($0) },
+                onFocusAgent: popover.onFocusAgent,
+                onCheckWorker: popover.onCheckWorker,
                 onRevealQueueBlocker: { blocker in
                     if case .unreachable(let reason) = model.revealWorkCard(blocker.workItemID, productID: blocker.productID) {
                         model.workErrorMessage = "Couldn't reveal \(blocker.label): \(reason)"
@@ -180,18 +172,16 @@ struct WorkBoardCardItem: View {
                         model.workErrorMessage = "Couldn't reveal the in-progress revision for \(task.name): \(reason)"
                     }
                 },
-                onGrantCiFixAttempt: { workItemID in
-                    model.grantCiFixAttempt(workItemID: workItemID)
-                },
+                onGrantCiFixAttempt: popover.onGrantCiFixAttempt,
                 onOpenTerminal: onOpenTerminal,
                 onPresentMergeConfirmation: { model.presentInitialMergeConfirmation(for: task.id) },
                 onMergeWhenReady: onMergeWhenReady,
-                repairReviewActions: snapshot.showsMergeWhenReady && !isRequestingMerge ? model.repairReviewActions(for: task) : nil,
+                repairReviewActions: popover.repairReviewActions,
                 isRequestingMerge: isRequestingMerge,
                 onOpenReviewGuide: onOpenReviewGuide,
                 onRetryReviewGuide: onRetryReviewGuide,
                 onOpenAttachments: onOpenAttachments,
-                onRevealAIReviewFindings: onRevealAIReviewFindings,
+                onRevealAIReviewFindings: popover.onRevealFindings,
                 aiReviewFindingsTooltipNote: snapshot.aiReviewState == "reviewed_with_findings"
                     ? model.aiReviewFindingsTooltipNote(revisionID: snapshot.aiReviewFindingsRevisionId)
                     : nil,

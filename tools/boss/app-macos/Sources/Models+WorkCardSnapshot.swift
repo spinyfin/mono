@@ -371,9 +371,7 @@ struct WorkCardSnapshot: Equatable {
             return "Gated by: \(summary)"
         }()
 
-        let effortNonEmpty = task.effortLevel
-            .map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            ?? false
+        let chips = WorkCardChipPresence(task: task)
         let projectNameNonEmpty = context.projectName
             .map { !$0.isEmpty }
             ?? false
@@ -484,13 +482,13 @@ struct WorkCardSnapshot: Equatable {
             showsBlockedLock: task.status == "blocked"
                 && !isResolvingConflicts
                 && !isRemediatingCI,
-            showsHighPriorityChip: WorkPriority.parse(task.priority) == .high,
-            showsCriticalPriorityChip: WorkPriority.parse(task.priority) == .critical,
-            showsEffortChip: effortNonEmpty,
-            showsReasoningChip: task.reasoning == "investigation",
-            showsDeferredBadge: task.deferred,
+            showsHighPriorityChip: chips.showsHighPriority,
+            showsCriticalPriorityChip: chips.showsCriticalPriority,
+            showsEffortChip: chips.effortLevel != nil,
+            showsReasoningChip: chips.showsReasoning,
+            showsDeferredBadge: chips.showsDeferred,
             parked: context.parked,
-            showsHumanDrivenBadge: task.humanDriven,
+            showsHumanDrivenBadge: chips.showsHumanDriven,
             showsProjectBadge: projectNameNonEmpty,
             aiReviewState: prURLNonEmpty || hasRevisionParentPRRow ? task.aiReviewState : nil,
             aiReviewBadge: prURLNonEmpty || hasRevisionParentPRRow ? task.aiReviewBadge : nil,

@@ -62,9 +62,45 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
     }
 }
 
+/// The popover actions every status row wires identically, whether it renders
+/// on a kanban card or in the Navigator. One factory so new actions and
+/// changed gating reach both surfaces; only select-revision and hover differ.
+struct WorkCardPopoverActions {
+    let repairReviewActions: MergeRepairReviewActions?
+    let onCheckWorker: (WorkCardStatus) -> Void
+    let onFocusAgent: (String) -> Void
+    let onRevealFindings: (() -> Void)?
+    let onGrantCiFixAttempt: (String) -> Void
+
+    /// `showsMergeWhenReady` is the caller's effective-column gate (the card
+    /// honours optimistic drags; the Navigator uses the task's own column).
+    @MainActor
+    static func make(
+        task: WorkTask, model: ChatViewModel, showsMergeWhenReady: Bool, isRequestingMerge: Bool
+    ) -> WorkCardPopoverActions {
+        let hasFindings = task.aiReviewState == "reviewed_with_findings"
+            || task.aiReviewBadge?.findingsMarkdown != nil
+        return WorkCardPopoverActions(
+            repairReviewActions: showsMergeWhenReady && !isRequestingMerge
+                ? model.repairReviewActions(for: task) : nil,
+            onCheckWorker: { model.recheckWorker($0) },
+            onFocusAgent: { model.focusAgentFromWorkCard($0) },
+            onRevealFindings: hasFindings
+                ? {
+                    model.openAIReviewFindings(
+                        revisionID: task.aiReviewFindingsRevisionId,
+                        findingsMarkdown: task.aiReviewBadge?.findingsMarkdown
+                    )
+                }
+                : nil,
+            onGrantCiFixAttempt: { model.grantCiFixAttempt(workItemID: $0) }
+        )
+    }
+}
+
 extension WorkBoardCardStatusRow {
     /// Wire the shared kanban status icon row for Navigator surfaces (detail
-    /// header and compact row attention icons) using the same popover actions.
+    /// header and compact row attention icons) using the shared popover actions.
     @MainActor
     static func forNavigator(
         statuses: [WorkCardStatus],
@@ -74,35 +110,26 @@ extension WorkBoardCardStatusRow {
         trailingSpacer: Bool = true,
         isRequestingMerge: Bool = false
     ) -> WorkBoardCardStatusRow {
-        let onRevealFindings: (() -> Void)? = (task.aiReviewState == "reviewed_with_findings"
-            || task.aiReviewBadge?.findingsMarkdown != nil)
-            ? {
-                model.openAIReviewFindings(
-                    revisionID: task.aiReviewFindingsRevisionId,
-                    findingsMarkdown: task.aiReviewBadge?.findingsMarkdown
-                )
-            }
-            : nil
-        let repairActions: MergeRepairReviewActions? = (task.boardColumn == .review
-            && task.isMergeWhenReadyEligible
-            && !isRequestingMerge)
-            ? model.repairReviewActions(for: task)
-            : nil
+        let actions = WorkCardPopoverActions.make(
+            task: task, model: model,
+            showsMergeWhenReady: task.boardColumn == .review && task.isMergeWhenReadyEligible,
+            isRequestingMerge: isRequestingMerge
+        )
         return WorkBoardCardStatusRow(
             statuses: statuses,
             style: style,
             trailingSpacer: trailingSpacer,
-            repairReviewActions: repairActions,
-            onCheckWorker: { model.recheckWorker($0) },
-            onFocusAgent: { model.focusAgentFromWorkCard($0) },
-            onRevealFindings: onRevealFindings,
+            repairReviewActions: actions.repairReviewActions,
+            onCheckWorker: actions.onCheckWorker,
+            onFocusAgent: actions.onFocusAgent,
+            onRevealFindings: actions.onRevealFindings,
             onRevealRevision: {
                 let revision = model.mostRecentActiveRevision(forParentID: task.id)
                 model.selectWorkCard(task.id)
                 model.selectNavigatorRoot(task.id, askID: revision?.id)
                 model.navigator.tab = revision != nil ? .activity : .history
             },
-            onGrantCiFixAttempt: { model.grantCiFixAttempt(workItemID: $0) }
+            onGrantCiFixAttempt: actions.onGrantCiFixAttempt
         )
     }
 }

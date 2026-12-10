@@ -429,6 +429,26 @@ final class NavigatorPerformanceTests: XCTestCase {
         for kind: NavigatorWork in [.rowBody, .detailBody, .navigatorBody] {
             XCTAssertEqual(ticks[kind, default: 0], 0, "red_rows_unrelated_ticks: \(kind)")
         }
+
+        // The first tick can legitimately publish chrome (a worker appears), so the
+        // detail-value rebuild bound is asserted in steady state, with the Review
+        // tab selected: later ticks must not rebuild the detail value at all.
+        _ = try await measure("red_rows_warmup", model, host, [{ model.liveWorkerStates.update(states: []) }])
+        let selected = try XCTUnwrap(redRows.first)
+        model.selectWorkCard(selected.id)
+        model.selectNavigatorRoot(selected.id)
+        model.navigator.tab = .review
+        try await settle(model, host)
+        let reviewTicks = try await measure("red_rows_unrelated_ticks_review", model, host, (0..<5).map { step in
+            {
+                model.liveWorkerStates.update(states: [WorkerLiveState(
+                    slotId: 1, runId: "unrelated-review", model: "fixture", shellPid: 0,
+                    lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil, activity: .working,
+                    liveStatus: "tick \(step)", liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true
+                )])
+            }
+        })
+        XCTAssertEqual(reviewTicks[.detailValueBuild, default: 0], 0, "review tab ticks rebuilt the detail value")
     }
 
     private func largeBoardWithRedStateRows() -> ChatViewModel {

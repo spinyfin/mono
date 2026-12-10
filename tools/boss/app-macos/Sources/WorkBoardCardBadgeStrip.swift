@@ -78,6 +78,59 @@ struct WorkBoardCardBadgeStripSlice: Equatable {
     }
 }
 
+/// Which metadata chips a task shows. One rule shared by the kanban card
+/// snapshot and the Navigator detail header.
+struct WorkCardChipPresence: Equatable {
+    let priority: WorkPriority
+    let effortLevel: String?
+    let showsReasoning: Bool
+    let showsDeferred: Bool
+    let showsHumanDriven: Bool
+
+    init(task: WorkTask) {
+        priority = WorkPriority.parse(task.priority)
+        let trimmed = task.effortLevel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        effortLevel = trimmed.isEmpty ? nil : task.effortLevel
+        showsReasoning = task.reasoning == "investigation"
+        showsDeferred = task.deferred
+        showsHumanDriven = task.humanDriven
+    }
+
+    var showsCriticalPriority: Bool { priority == .critical }
+    var showsHighPriority: Bool { priority == .high }
+    var hasAny: Bool {
+        showsCriticalPriority || showsHighPriority || effortLevel != nil
+            || showsReasoning || showsDeferred || showsHumanDriven
+    }
+}
+
+/// The chip views themselves, inlined into the caller's layout (a flow layout
+/// on the card, an HStack in the Navigator header).
+enum WorkCardChips {
+    @ViewBuilder
+    static func content(
+        critical: Bool, high: Bool, effortLevel: String?, reasoning: Bool, deferred: Bool, humanDriven: Bool
+    ) -> some View {
+        if critical {
+            PriorityChip(priority: .critical)
+        } else if high {
+            PriorityChip(priority: .high)
+        }
+        if let effortLevel {
+            EffortChip(effortLevel: effortLevel)
+        }
+        if reasoning {
+            ReasoningChip()
+        }
+        if deferred {
+            FutureScopeBadge()
+        }
+        if humanDriven {
+            HumanDrivenBadge()
+        }
+    }
+}
+
 /// Metadata above the status icons and footer.
 struct WorkBoardCardBadgeStrip: View, @MainActor Equatable {
     let slice: WorkBoardCardBadgeStripSlice
@@ -91,23 +144,14 @@ struct WorkBoardCardBadgeStrip: View, @MainActor Equatable {
         // additional lines within the lane width instead of overflowing
         // past the card's right edge and clipping (#1172).
         FlowLayout(horizontalSpacing: 6, verticalSpacing: 4) {
-            if slice.showsCriticalPriorityChip {
-                PriorityChip(priority: .critical)
-            } else if slice.showsHighPriorityChip {
-                PriorityChip(priority: .high)
-            }
-            if slice.showsEffortChip, let effortLevel = slice.effortLevel {
-                EffortChip(effortLevel: effortLevel)
-            }
-            if slice.showsReasoningChip {
-                ReasoningChip()
-            }
-            if slice.showsDeferredBadge {
-                FutureScopeBadge()
-            }
-            if slice.showsHumanDrivenBadge {
-                HumanDrivenBadge()
-            }
+            WorkCardChips.content(
+                critical: slice.showsCriticalPriorityChip,
+                high: slice.showsHighPriorityChip,
+                effortLevel: slice.showsEffortChip ? slice.effortLevel : nil,
+                reasoning: slice.showsReasoningChip,
+                deferred: slice.showsDeferredBadge,
+                humanDriven: slice.showsHumanDrivenBadge
+            )
             if slice.showsProjectBadge, let projectName = slice.projectName {
                 Text(projectName).font(.caption2).padding(.horizontal, 6).padding(.vertical, 3)
                     .background(Color.secondary.opacity(0.22), in: RoundedRectangle(cornerRadius: 4))

@@ -12,11 +12,16 @@ struct NavigatorDetailValue: Equatable {
     let tab: NavigatorDetailSlot
     let actionCount: Int
     let familyIDs: [String]
-    let statuses: [WorkCardStatus]
+    var statuses: [WorkCardStatus]
     let revisions: [WorkCardRevisionRollup]
     let isRequestingMerge: Bool
 
+    /// The header renders the shared status row / revisions list iff these hold.
+    var showsStatusRow: Bool { !statuses.isEmpty }
+    var showsRevisions: Bool { !revisions.isEmpty }
+
     @MainActor init(model: ChatViewModel) {
+        NavigatorWorkCounters.shared.record(.detailValueBuild)
         root = model.navigatorSelectedTask
         let family = root.map { model.navigatorFamily(of: $0) } ?? []
         familyIDs = family.map(\.id)
@@ -29,7 +34,7 @@ struct NavigatorDetailValue: Equatable {
         statuses = root.map { model.workCardStatuses(for: $0) } ?? []
         revisions = root.map { selected in
             family
-                .filter { $0.id != selected.id }
+                .filter { $0.id != selected.id && $0.kind == "revision" }
                 .sorted { lhs, rhs in
                     let lSeq = lhs.revisionSeq ?? Int.max
                     let rSeq = rhs.revisionSeq ?? Int.max
@@ -58,9 +63,21 @@ final class NavigatorDetailState: ObservableObject {
             let next = NavigatorDetailValue(model: model)
             if next != value { value = next }
         }
+        // Live worker state can only change the status icons, so ticks
+        // recompute those alone and reuse the rest of the current value.
+        let refreshStatuses = { [weak self, weak model] in
+            guard let self, let model else { return }
+            guard model.navigatorSelectedTask?.id == value.root?.id else {
+                refresh()
+                return
+            }
+            guard let root = value.root else { return }
+            let statuses = model.workCardStatuses(for: root)
+            if statuses != value.statuses { value.statuses = statuses }
+        }
         model.presentationUpdates.chrome.sink { refresh() }.store(in: &subscriptions)
         model.presentationUpdates.cards.sink { mode in
-            if mode == .liveOnly || mode == .clockTick { refresh() }
+            if mode == .liveOnly || mode == .clockTick { refreshStatuses() }
         }.store(in: &subscriptions)
     }
 }

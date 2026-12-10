@@ -9,14 +9,6 @@ struct NavigatorRowPresentation {
     /// Red (`needsHumanAttention`) status icons derived from `WorkCardStatus.build`.
     var attentionStatuses: [WorkCardStatus] = []
 
-    /// Standalone fallback for view/unit tests that construct a row without a model.
-    static func defaultAttentionStatuses(for task: WorkTask) -> [WorkCardStatus] {
-        WorkCardStatus.build(
-            task: task,
-            context: WorkCardSnapshotContext(column: task.boardColumn)
-        ).filter(\.needsHumanAttention)
-    }
-
     /// Suppress the legacy trailing health glyph when an interactive red status
     /// icon already surfaces that exact failure on the row.
     var showsHealthIcon: Bool {
@@ -139,15 +131,14 @@ struct WorkNavigatorRow: View {
     let isSelected: Bool
     let isWorkerActive: Bool
     /// Precomputed red (`needsHumanAttention`) statuses from per-row state.
-    /// Nil falls back to `WorkCardStatus.build` for standalone view tests.
-    var attentionStatuses: [WorkCardStatus]? = nil
+    var attentionStatuses: [WorkCardStatus] = []
     /// Non-observing; popover action dispatch only.
     var model: ChatViewModel? = nil
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let resolvedAttention = attentionStatuses ?? NavigatorRowPresentation.defaultAttentionStatuses(for: row.task)
+        let resolvedAttention = attentionStatuses
         let presentation = NavigatorRowPresentation(
             row: row, project: project, width: width,
             isWorkerActive: isWorkerActive, attentionStatuses: resolvedAttention
@@ -286,17 +277,19 @@ struct WorkNavigatorObservedRow: View, @MainActor Equatable {
         )
         .contentShape(Rectangle())
         .onTapGesture { onSelect?() }
-        .onKeyPress(.space) {
-            guard let onSelect else { return .ignored }
-            onSelect()
-            return .handled
-        }
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { onSelect?() }
         .onChange(of: row.projection) { _, _ in live.setRow(row) }
         return Group {
             if let focus {
                 base
                     .focusable()
                     .focused(focus, equals: .row(row.id))
+                    .onKeyPress(.space) {
+                        guard let onSelect else { return .ignored }
+                        onSelect()
+                        return .handled
+                    }
                     .onKeyPress(.return) { focus.wrappedValue = .detail; return .handled }
             } else {
                 base

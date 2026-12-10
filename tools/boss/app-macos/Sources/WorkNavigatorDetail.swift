@@ -74,6 +74,12 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
         }
     }
 
+    /// Header revision rows open that revision's activity.
+    static func selectRevision(_ revision: WorkCardRevisionRollup, root: WorkTask, model: ChatViewModel) {
+        model.selectNavigatorRoot(root.id, askID: revision.id)
+        model.navigator.tab = .activity
+    }
+
     @ViewBuilder
     private func header(for value: NavigatorDetailValue, root: WorkTask) -> some View {
         let project = value.projectName.flatMap { $0.isEmpty ? nil : $0 }
@@ -81,15 +87,8 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
         let mergeText = root.navigator?.root?.mergeEvidence.map { evidence in
             evidence.mergedAt.map { "Merged: \($0)" } ?? "Merge observed: \(evidence.observedAt)"
         }
-        let priority = WorkPriority.parse(root.priority)
-        let effortLevel = root.effortLevel.flatMap { raw -> String? in
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
-        }
-        let showsPriority = priority == .critical || priority == .high
-        let showsReasoning = root.reasoning == "investigation"
-        let hasChips = showsPriority || effortLevel != nil || showsReasoning || root.humanDriven || root.deferred
-        let hasMetadata = project != nil || prURL != nil || mergeText != nil || hasChips
+        let chips = WorkCardChipPresence(task: root)
+        let hasMetadata = project != nil || prURL != nil || mergeText != nil || chips.hasAny
 
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -117,29 +116,24 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
                         .accessibilityIdentifier("navigator-task-id")
                 }
             }
-            if hasMetadata || !value.statuses.isEmpty {
+            if hasMetadata || value.showsStatusRow {
                 headerMetadataAndStatuses(
                     value: value,
                     root: root,
                     project: project,
                     prURL: prURL,
                     mergeText: mergeText,
-                    priority: priority,
-                    effortLevel: effortLevel,
-                    showsReasoning: showsReasoning,
+                    chips: chips,
                     hasMetadata: hasMetadata
                 )
             }
-            if !value.revisions.isEmpty {
+            if value.showsRevisions {
                 WorkCardRevisionsList(
                     revisions: value.revisions,
                     showsTopDivider: false,
                     rowSpacing: 4,
                     collapsedLimit: WorkCardRevisionsList.defaultHeaderCollapsedLimit,
-                    onSelectRevision: { revision in
-                        model.selectNavigatorRoot(root.id, askID: revision.id)
-                        model.navigator.tab = .activity
-                    }
+                    onSelectRevision: { Self.selectRevision($0, root: root, model: model) }
                 )
                 .equatable()
                 .id(root.id)
@@ -156,9 +150,7 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
         project: String?,
         prURL: String?,
         mergeText: String?,
-        priority: WorkPriority,
-        effortLevel: String?,
-        showsReasoning: Bool,
+        chips: WorkCardChipPresence,
         hasMetadata: Bool
     ) -> some View {
         ViewThatFits(in: .horizontal) {
@@ -168,14 +160,10 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
                         project: project,
                         prURL: prURL,
                         mergeText: mergeText,
-                        priority: priority,
-                        effortLevel: effortLevel,
-                        showsReasoning: showsReasoning,
-                        humanDriven: root.humanDriven,
-                        deferred: root.deferred
+                        chips: chips
                     )
                 }
-                if !value.statuses.isEmpty {
+                if value.showsStatusRow {
                     if hasMetadata { metadataSeparator }
                     headerStatusRow(value: value, root: root, trailingSpacer: false)
                         .fixedSize()
@@ -188,14 +176,10 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
                         project: project,
                         prURL: prURL,
                         mergeText: mergeText,
-                        priority: priority,
-                        effortLevel: effortLevel,
-                        showsReasoning: showsReasoning,
-                        humanDriven: root.humanDriven,
-                        deferred: root.deferred
+                        chips: chips
                     )
                 }
-                if !value.statuses.isEmpty {
+                if value.showsStatusRow {
                     headerStatusRow(value: value, root: root, trailingSpacer: true)
                 }
             }
@@ -208,11 +192,7 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
         project: String?,
         prURL: String?,
         mergeText: String?,
-        priority: WorkPriority,
-        effortLevel: String?,
-        showsReasoning: Bool,
-        humanDriven: Bool,
-        deferred: Bool
+        chips: WorkCardChipPresence
     ) -> some View {
         HStack(alignment: .center, spacing: 6) {
             if let project {
@@ -233,23 +213,15 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
                     .lineLimit(1)
                     .fixedSize()
             }
-            if priority == .critical {
-                PriorityChip(priority: .critical).fixedSize()
-            } else if priority == .high {
-                PriorityChip(priority: .high).fixedSize()
-            }
-            if let effortLevel {
-                EffortChip(effortLevel: effortLevel).fixedSize()
-            }
-            if showsReasoning {
-                ReasoningChip().fixedSize()
-            }
-            if humanDriven {
-                HumanDrivenBadge().fixedSize()
-            }
-            if deferred {
-                FutureScopeBadge().fixedSize()
-            }
+            WorkCardChips.content(
+                critical: chips.showsCriticalPriority,
+                high: chips.showsHighPriority,
+                effortLevel: chips.effortLevel,
+                reasoning: chips.showsReasoning,
+                deferred: chips.showsDeferred,
+                humanDriven: chips.showsHumanDriven
+            )
+            .fixedSize()
         }
         .font(.caption)
     }

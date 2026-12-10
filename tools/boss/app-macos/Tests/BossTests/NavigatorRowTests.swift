@@ -423,7 +423,14 @@ final class NavigatorRowTests: XCTestCase {
         let redState = try rowState(for: allRed)
         XCTAssertEqual(redState.attentionStatuses.map(\.id), [.ci, .aiReview, .merge, .worker, .revision])
         XCTAssertTrue(redState.attentionStatuses.allSatisfy(\.needsHumanAttention))
-        XCTAssertEqual(redState.attentionStatuses, model.workCardStatuses(for: allRed).filter(\.needsHumanAttention),
+        let cardSnapshot = model.workCardSnapshot(
+            for: allRed, column: allRed.boardColumn, isSelected: false, isFrontierHighlighted: false,
+            boardStyle: .classic, liveState: model.workerLiveState(forTaskID: allRed.id),
+            attachedWorkers: model.attachedWorkersForStatus(for: allRed, column: allRed.boardColumn).attached
+        )
+        XCTAssertEqual(cardSnapshot.statuses, model.workCardStatuses(for: allRed),
+                       "Navigator statuses must equal the statuses the kanban card renders")
+        XCTAssertEqual(redState.attentionStatuses, cardSnapshot.statuses.filter(\.needsHumanAttention),
                        "Row attention icons must come from the exact same WorkCardStatus rule as kanban cards")
 
         let redRow = NavigatorRow(task: allRed, projection: try XCTUnwrap(allRed.navigator?.root), matchingAskID: nil)
@@ -494,8 +501,7 @@ final class NavigatorRowTests: XCTestCase {
 
         // Selecting a revision updates Navigator document selection and tab.
         model.navigator.tab = .history
-        model.selectNavigatorRoot(root.id, askID: "rev-2")
-        model.navigator.tab = .activity
+        WorkNavigatorDetail.selectRevision(detailState.value.revisions[1], root: root, model: model)
         XCTAssertEqual(model.navigator.tab, .activity)
         XCTAssertEqual(model.navigatorDocument(for: root.id), .historical)
         XCTAssertEqual(model.navigatorDocumentTask(for: root).id, "rev-2")
@@ -526,6 +532,11 @@ final class NavigatorRowTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(publications, 1)
         XCTAssertEqual(detailState.value.statuses.first(where: { $0.id == .worker })?.tone, .attention)
         withExtendedLifetime(subscription) {}
+
+        // The header shows the shared status row and revisions list from this value.
+        XCTAssertTrue(detailState.value.showsStatusRow)
+        XCTAssertTrue(detailState.value.showsRevisions)
+        XCTAssertEqual(detailState.value.statuses.map(\.id), [.ci, .aiReview, .merge, .worker, .revision])
 
         // Render detail header cleanly at narrow and wide widths.
         for width: CGFloat in [320, 800] {
