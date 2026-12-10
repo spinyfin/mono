@@ -60,8 +60,7 @@ pub(crate) struct PrBaseRefusalPark {
     pub detail: String,
 }
 
-/// Attention kind filed when a declared finalize is stuck.
-pub const RUN_DONE_FINALIZE_STUCK_ATTENTION_KIND: &str = "run_done_finalize_stuck";
+pub use boss_engine_storage_values::attention_kinds::RUN_DONE_FINALIZE_STUCK_ATTENTION_KIND;
 
 /// Result of one [`WorkerCompletionHandler::sweep_pending_finalizes`] pass.
 #[derive(Debug, Default, PartialEq, Eq)]

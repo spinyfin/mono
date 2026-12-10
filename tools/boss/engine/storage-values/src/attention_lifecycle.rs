@@ -192,6 +192,31 @@ pub const ATTENTION_LIFECYCLES: &[AttentionLifecycle] = &[
          corrective and never clears the row.",
     ),
     entry(
+        FOREIGN_PR_REFUSED_ATTENTION_KIND,
+        ClearedBy::HumanDecision,
+        "A PR belongs to another work item; a later run starting does not prove that the conflicting binding was repaired.",
+    ),
+    entry(
+        RUN_DONE_FINALIZE_STUCK_ATTENTION_KIND,
+        ClearedBy::HumanDecision,
+        "Finalization stalled after an accepted declaration; a later run does not prove that the earlier execution released its slot and lease. Inspect that execution before resolving.",
+    ),
+    entry(
+        RUN_UNDECLARED_ATTENTION_KIND,
+        ClearedBy::HumanDecision,
+        "The run ended without declaring an outcome. A later run cannot establish what that earlier run delivered.",
+    ),
+    entry(
+        RUN_DONE_AUDIT_FLAGGED_ATTENTION_KIND,
+        ClearedBy::HumanDecision,
+        "Records a completion claim contradicted by the delivery audit; a later successful run does not undo that claim.",
+    ),
+    entry(
+        REMOTE_COLLECTION_FAILED_ATTENTION_KIND,
+        ClearedBy::HumanDecision,
+        "Remote completion artifacts could not be collected. A later run cannot prove those earlier artifacts were recovered.",
+    ),
+    entry(
         WORKSPACE_POSITIONING_REFUSED,
         ClearedBy::ProducerReconciles,
         "The positioning-refusal recheck sweep probes the live PR state each pass and clears the hold with its attention once cube would accept it; an explicit launch also clears both.",
