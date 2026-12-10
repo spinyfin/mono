@@ -102,8 +102,10 @@ pub(crate) fn has_unfinished_writer_in_tx(conn: &Connection, work_item_id: &str)
 /// the item must not stay open on a terminal row.
 pub(crate) fn resolve_review_admission_markers_in_tx(conn: &Connection, chain_root_id: &str) -> Result<()> {
     resolve_attention_kind_in_tx(conn, chain_root_id, PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)?;
+    super::held_revision_release::resolve_unplaceable_attention_in_tx(conn, chain_root_id)?;
     for revision_id in collect_chain_revision_ids_including_deleted(conn, chain_root_id)? {
         resolve_attention_kind_in_tx(conn, &revision_id, PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)?;
+        super::held_revision_release::resolve_unplaceable_attention_in_tx(conn, &revision_id)?;
     }
     Ok(())
 }
@@ -262,6 +264,7 @@ impl WorkDb {
             comments::reconcile_comments_for_task(&tx, &revision_id, comments, &now)?;
             resolve_attention_kind_in_tx(&tx, &revision_id, WORKSPACE_POSITIONING_REFUSED)?;
             resolve_attention_kind_in_tx(&tx, &revision_id, PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)?;
+            super::held_revision_release::resolve_unplaceable_attention_in_tx(&tx, &revision_id)?;
             attentions::lifecycle::dismiss_open_question_groups_for_task_in_tx(
                 &tx,
                 &revision_id,

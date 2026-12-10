@@ -1356,17 +1356,16 @@ pub fn advance_held_revision_after_verdict_in_tx(
             // Cleared with the release, in the same transaction, rather than
             // on a later pass of the deferred-admission sweep.
             super::resolve_attention_kind_in_tx(tx, &revision_id, super::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)?;
-            super::held_revision_release::resolve_unplaceable_attention_in_tx(tx, &revision_id)?;
         }
     }
-    super::review_batches::log_revisions_left_held_in(tx, cycle_root_id, target_sha, "verdict_applied")?;
-    // A revision no head was ever recorded for is not matched above, and
-    // would otherwise sit `active` with nothing saying why.
-    super::held_revision_release::report_unplaceable_held_revisions_in_tx(
+    // Log every revision left held `active`, raise an attention item on any
+    // with no recorded head, and reconcile any open item on revisions that are
+    // no longer unplaceable.
+    super::held_revision_release::report_revisions_left_held_in_tx(
         tx,
         cycle_root_id,
         target_sha,
-        "review verdict applied",
+        super::held_revision_release::HeldRevisionDecision::VerdictApplied,
     )
 }
 

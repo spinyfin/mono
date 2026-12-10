@@ -500,10 +500,12 @@ pub const ATTENTION_LIFECYCLES: &[AttentionLifecycle] = &[
     entry(
         PR_REVIEW_HELD_REVISION_UNPLACEABLE_ATTENTION_KIND,
         ClearedBy::ProducerReconciles,
-        "Review decisions are both the producer and the only thing that can release the revision: they \
-         file this when a verdict or failed batch settles a PR while a revision is still held `active` \
-         with no recorded contributed head, and resolve it themselves when the revision is released or \
-         review admission records the head it awaits. A later unrelated run start proves nothing about \
+        "Review decisions file this when a verdict or failed batch settles a PR while a revision is \
+         still held `active` with no recorded contributed head, and reconcile it on subsequent \
+         decisions. It is resolved whenever the condition ends: when a review head is recorded on \
+         the revision's latest completed run (admission or hold settlement), when the revision is \
+         released to `in_review`, when the revision leaves `active` (manual move, archive, or \
+         delete), or when the PR merges or closes. A later unrelated run start proves nothing about \
          whether a review can find this revision.",
     ),
     entry(
