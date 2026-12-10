@@ -66,6 +66,8 @@ mod turn_end_recovery;
 #[cfg(test)]
 mod approval_watch_tests;
 #[cfg(test)]
+mod integrity_tests;
+#[cfg(test)]
 mod model_menu_tests;
 #[cfg(test)]
 mod permissions_tests;

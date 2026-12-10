@@ -105,10 +105,14 @@ rust_test(
     crate = ":driver",
     data = [
         ":codex_test_binary",
+        "//tools/boss/engine/recovery:jj_test_binary",
         "@driver_signature_test_tools//:runtime",
     ],
     edition = "2024",
-    env = {"BOSS_TEST_CODEX": "$(rootpath :codex_test_binary)"},
+    env = {
+        "BOSS_JJ_BIN": "$(rootpath //tools/boss/engine/recovery:jj_test_binary)",
+        "BOSS_TEST_CODEX": "$(rootpath :codex_test_binary)",
+    },
     experimental_enable_sharding = True,
     proc_macro_deps = all_crate_deps(
         proc_macro = True,

@@ -9,10 +9,12 @@
 //! 2. On-disk scope inventory across every location Kiro reads (`KIRO_HOME`,
 //!    workspace `.kiro/` / `.agents/skills/` / `.amazonq/`, scoped `$HOME`,
 //!    administration-managed settings and macOS managed preferences), allowing
-//!    repository instruction files (`AGENTS.md`, `CLAUDE.md`) and engine
+//!    repository instruction files (`AGENTS.md`, `CLAUDE.md`) on disk and engine
 //!    `.kiro/.gitignore` (`*\n`), and refusing any legacy secret store copied into
 //!    `KIRO_HOME`.
-//! 3. `KIRO_DUMP_CONFIGURATION` merged-view verification (`<dump_dir>/<session>/*.json`)
+//! 3. `KIRO_DUMP_CONFIGURATION` merged-view verification (`<dump_dir>/<session>/*.json`,
+//!    admitting workspace-layer `steering` resources only for repo-tracked `AGENTS.md`
+//!    files at the root or nested directories that resolve inside the workspace)
 //!    plus `kiro.log` (same-major CLI/KAS versions at or above their qualified floors,
 //!    `KIRO_HOME` persistence, no `agent.userConfigDir.ignored`) and launcher auto-update suppression log.
 //! 4. In-session `/effort <level>` when `expected_effort` is present, and
@@ -24,9 +26,12 @@
 //!    (`ContextualHookInvoked`, zero `turn_start` records before brief delivery),
 //!    followed by `SessionStart` confirmation inside the first real turn.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use boss_engine_codex_hook_trust::sha256_hex_prefixed;
@@ -1182,6 +1187,204 @@ pub fn verify_kas_and_launcher_logs(manifest: &KiroIntegrityManifest) -> anyhow:
     Ok(true)
 }
 
+const REPO_STEERING_FILENAME: &str = "AGENTS.md";
+const FORBIDDEN_REPO_STEERING_ROOTS: &[&str] = &[".kiro", ".agents", ".amazonq", ".git", ".jj"];
+const WORKSPACE_VCS_ENUM_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    if rest.contains('?') || rest.contains('#') || rest.contains(';') {
+        return None;
+    }
+    let encoded_path = if rest.starts_with('/') {
+        rest
+    } else {
+        let after_host = rest.strip_prefix("localhost")?;
+        if !after_host.starts_with('/') {
+            return None;
+        }
+        after_host
+    };
+
+    let bytes = encoded_path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            if idx + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = decode_hex_nibble(bytes[idx + 1])?;
+            let lo = decode_hex_nibble(bytes[idx + 2])?;
+            let byte = (hi << 4) | lo;
+            if byte == 0 {
+                return None;
+            }
+            decoded.push(byte);
+            idx += 3;
+        } else {
+            if bytes[idx] == 0 {
+                return None;
+            }
+            decoded.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    let path_str = String::from_utf8(decoded).ok()?;
+    if !path_str.starts_with('/') {
+        return None;
+    }
+    Some(PathBuf::from(path_str))
+}
+
+fn is_strictly_within_workspace(candidate: &Path, workspace_canon: &Path) -> bool {
+    candidate.starts_with(workspace_canon) && candidate != workspace_canon
+}
+
+fn resolve_jj_binary_for_workspace() -> PathBuf {
+    if let Some(explicit) = std::env::var_os("BOSS_JJ_BIN").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(&explicit);
+        return fs::canonicalize(&path).unwrap_or(path);
+    }
+    PathBuf::from("jj")
+}
+
+fn enumerate_tracked_workspace_paths(workspace_canon: &Path) -> anyhow::Result<Vec<String>> {
+    let dot_jj = workspace_canon.join(".jj");
+    if let Ok(meta) = fs::symlink_metadata(&dot_jj)
+        && meta.file_type().is_symlink()
+    {
+        bail!(
+            "kiro configuration integrity mismatch (scope=workspace): {} is a symlink",
+            dot_jj.display()
+        );
+    }
+    let dot_git = workspace_canon.join(".git");
+    if let Ok(meta) = fs::symlink_metadata(&dot_git)
+        && meta.file_type().is_symlink()
+    {
+        bail!(
+            "kiro configuration integrity mismatch (scope=workspace): {} is a symlink",
+            dot_git.display()
+        );
+    }
+
+    let ws_str = workspace_canon.display().to_string();
+    let mut cmd = if dot_jj.is_dir() {
+        let mut c = Command::new(resolve_jj_binary_for_workspace());
+        c.args([
+            "--ignore-working-copy",
+            "--no-pager",
+            "--color=never",
+            "-R",
+            &ws_str,
+            "file",
+            "list",
+            "-T",
+            "path.display() ++ \"\\0\"",
+        ]);
+        c
+    } else if dot_git.is_dir() || dot_git.is_file() {
+        let mut c = Command::new("git");
+        c.args(["-C", &ws_str, "ls-files", "-z"]);
+        c
+    } else {
+        return Ok(Vec::new());
+    };
+    cmd.current_dir(workspace_canon).stdin(Stdio::null());
+
+    let output = crate::bounded_command::run_bounded_as(
+        &mut cmd,
+        WORKSPACE_VCS_ENUM_TIMEOUT,
+        "kiro workspace tracked-file check failed",
+    )
+    .with_context(|| {
+        format!(
+            "kiro configuration integrity mismatch: failed to enumerate tracked workspace files in {}",
+            workspace_canon.display()
+        )
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "kiro configuration integrity mismatch: failed to enumerate tracked workspace files in {} ({}): {}",
+            workspace_canon.display(),
+            output.status,
+            stderr.trim()
+        );
+    }
+    let stdout = std::str::from_utf8(&output.stdout).with_context(|| {
+        format!(
+            "kiro configuration integrity mismatch: non-UTF-8 tracked path in {}",
+            workspace_canon.display()
+        )
+    })?;
+    Ok(stdout
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Derive the expected workspace-layer steering file paths from repo-tracked
+/// `AGENTS.md` files (at root or nested directories) whose canonical target is
+/// a regular file strictly inside `workspace_canon`.
+///
+/// Kiro 3.8.2 (`@kiro/agent` KAS 0.66.146) loads exact-case `AGENTS.md` from
+/// the workspace root (`inclusion: "always"`) and nested workspace directories
+/// (`inclusion: "fileMatch"`, outside `.kiro/steering/`) as `workspace`-layer
+/// `steering` resources. Other repository files (such as `CLAUDE.md`) are not
+/// loaded as steering by Kiro.
+fn expected_workspace_steering_paths(workspace_canon: &Path) -> anyhow::Result<BTreeSet<PathBuf>> {
+    let mut allowed = BTreeSet::new();
+    for rel_str in enumerate_tracked_workspace_paths(workspace_canon)? {
+        let rel = Path::new(&rel_str);
+        if rel.is_absolute() {
+            continue;
+        }
+        let mut components = rel.components();
+        let Some(Component::Normal(first)) = components.next() else {
+            continue;
+        };
+        if components.any(|c| !matches!(c, Component::Normal(_))) {
+            continue;
+        }
+        if first
+            .to_str()
+            .is_some_and(|root| FORBIDDEN_REPO_STEERING_ROOTS.contains(&root))
+        {
+            continue;
+        }
+        if rel.file_name() != Some(OsStr::new(REPO_STEERING_FILENAME)) {
+            continue;
+        }
+        let candidate = workspace_canon.join(rel);
+        let Some(parent) = candidate.parent() else {
+            continue;
+        };
+        let (Ok(parent_canon), Ok(target_canon)) = (fs::canonicalize(parent), fs::canonicalize(&candidate)) else {
+            continue;
+        };
+        if !parent_canon.starts_with(workspace_canon) {
+            continue;
+        }
+        if !target_canon.is_file() || !is_strictly_within_workspace(&target_canon, workspace_canon) {
+            continue;
+        }
+        allowed.insert(parent_canon.join(REPO_STEERING_FILENAME));
+    }
+    Ok(allowed)
+}
+
 /// Verify Kiro's own `KIRO_DUMP_CONFIGURATION` snapshot for `session_id`.
 /// Returns `Ok(false)` while Kiro has not yet written the session's snapshot.
 pub fn verify_merged_configuration_dump(manifest: &KiroIntegrityManifest, session_id: &str) -> anyhow::Result<bool> {
@@ -1231,7 +1434,7 @@ pub fn verify_merged_configuration_dump(manifest: &KiroIntegrityManifest, sessio
     };
     let workspace_canon =
         fs::canonicalize(&manifest.workspace_path).unwrap_or_else(|_| manifest.workspace_path.clone());
-    let allowed_repo_instructions = [workspace_canon.join("AGENTS.md"), workspace_canon.join("CLAUDE.md")];
+    let allowed_repo_steering = expected_workspace_steering_paths(&workspace_canon)?;
 
     let mut saw_driver_agent = false;
 
@@ -1252,11 +1455,17 @@ pub fn verify_merged_configuration_dump(manifest: &KiroIntegrityManifest, sessio
                 .and_then(|r| r.get("uri"))
                 .and_then(|u| u.as_str())
                 .unwrap_or("");
-            let file_path = uri
-                .strip_prefix("file://")
-                .map(|p| fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p)));
+            let raw_path = file_uri_to_path(uri);
+            let resolved_target = raw_path.as_deref().and_then(|p| fs::canonicalize(p).ok());
+            let entry_in_parent = raw_path.as_deref().and_then(|p| {
+                let name = p.file_name()?;
+                let parent_canon = fs::canonicalize(p.parent()?).ok()?;
+                Some(parent_canon.join(name))
+            });
 
-            if rtype == "agent" && layer == "user-local" && file_path.as_deref() == Some(expected_agent_path.as_path())
+            if rtype == "agent"
+                && layer == "user-local"
+                && resolved_target.as_deref() == Some(expected_agent_path.as_path())
             {
                 let standing = item
                     .get("standing")
@@ -1278,17 +1487,28 @@ pub fn verify_merged_configuration_dump(manifest: &KiroIntegrityManifest, sessio
             if rtype == "steering"
                 && layer == "user-local"
                 && let Some(rules_canon) = &expected_rules_path
-                && file_path.as_deref() == Some(rules_canon.as_path())
+                && resolved_target.as_deref() == Some(rules_canon.as_path())
             {
                 continue;
             }
 
             if rtype == "steering"
                 && layer == "workspace"
-                && let Some(fp) = &file_path
-                && allowed_repo_instructions.iter().any(|allowed| allowed == fp)
+                && raw_path.as_deref().and_then(Path::file_name) == Some(OsStr::new(REPO_STEERING_FILENAME))
+                && let Some(entry_path) = &entry_in_parent
+                && allowed_repo_steering.contains(entry_path)
+                && let Some(target_path) = &resolved_target
+                && target_path.is_file()
+                && is_strictly_within_workspace(target_path, &workspace_canon)
             {
-                continue;
+                let value_uri_ok = item
+                    .get("value")
+                    .and_then(|v| v.get("uri"))
+                    .and_then(|u| u.as_str())
+                    .is_none_or(|v_uri| v_uri == uri);
+                if value_uri_ok {
+                    continue;
+                }
             }
 
             bail!(
@@ -1547,6 +1767,8 @@ pub fn verify_runtime_state(state: &crate::DriverRuntimeState) -> anyhow::Result
 pub const KIRO_INTEGRITY_CHECK_PY: &str = r#"#!/usr/bin/env python3
 """Standalone pre-brief configuration-integrity verifier for same-major Kiro/KAS versions at or above the qualified floors."""
 
+from __future__ import annotations
+
 import argparse
 import fcntl
 import time
@@ -1555,7 +1777,9 @@ import json
 import os
 import re
 from pathlib import Path
+import subprocess
 import sys
+import urllib.parse
 
 EX_TEMPFAIL = 75
 
@@ -1973,6 +2197,114 @@ def verify_session_and_logs(manifest: dict) -> tuple[str, str]:
     return ws_key, session_id
 
 
+REPO_STEERING_FILENAME = "AGENTS.md"
+FORBIDDEN_REPO_STEERING_ROOTS = frozenset({".kiro", ".agents", ".amazonq", ".git", ".jj"})
+
+
+def file_uri_to_path(uri: str):
+    if not isinstance(uri, str) or not uri.startswith("file://"):
+        return None
+    parsed = urllib.parse.urlparse(uri)
+    if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
+        return None
+    if parsed.params or parsed.query or parsed.fragment:
+        return None
+    raw_path = urllib.parse.unquote(parsed.path)
+    if not raw_path.startswith("/") or "\x00" in raw_path:
+        return None
+    return Path(raw_path)
+
+
+def is_strictly_within_workspace(candidate: Path, ws_real: Path) -> bool:
+    try:
+        rel = candidate.relative_to(ws_real)
+    except ValueError:
+        return False
+    return bool(rel.parts)
+
+
+def resolve_jj_binary() -> str:
+    override = os.environ.get("BOSS_JJ_BIN", "").strip()
+    if override:
+        return os.path.realpath(override) if os.path.exists(override) else override
+    return "jj"
+
+
+def enumerate_tracked_workspace_paths(ws_real: Path) -> list[str]:
+    dot_jj = ws_real / ".jj"
+    dot_git = ws_real / ".git"
+    if dot_jj.is_symlink():
+        raise IntegrityError(f"(scope=workspace): unexpected {dot_jj}")
+    if dot_git.is_symlink():
+        raise IntegrityError(f"(scope=workspace): unexpected {dot_git}")
+
+    if dot_jj.is_dir():
+        argv = [
+            resolve_jj_binary(),
+            "--ignore-working-copy",
+            "--no-pager",
+            "--color=never",
+            "-R",
+            str(ws_real),
+            "file",
+            "list",
+            "-T",
+            'path.display() ++ "\\0"',
+        ]
+    elif dot_git.is_dir() or dot_git.is_file():
+        argv = ["git", "-C", str(ws_real), "ls-files", "-z"]
+    else:
+        return []
+
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=str(ws_real),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise IntegrityError(f"failed to enumerate tracked workspace files in {ws_real}: {exc}") from exc
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", "replace").strip()
+        raise IntegrityError(
+            f"failed to enumerate tracked workspace files in {ws_real} (exit {proc.returncode}): {detail}"
+        )
+    try:
+        decoded = proc.stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise IntegrityError(f"non-UTF-8 tracked path in {ws_real}: {exc}") from exc
+    return [entry for entry in decoded.split("\x00") if entry]
+
+
+def expected_workspace_steering_paths(ws_real: Path) -> set[Path]:
+    allowed: set[Path] = set()
+    for rel_str in enumerate_tracked_workspace_paths(ws_real):
+        rel = Path(rel_str)
+        if rel.is_absolute() or not rel.parts:
+            continue
+        if any(part in ("", ".", "..") for part in rel.parts):
+            continue
+        if rel.parts[0] in FORBIDDEN_REPO_STEERING_ROOTS:
+            continue
+        if rel.name != REPO_STEERING_FILENAME:
+            continue
+        candidate = ws_real / rel
+        try:
+            parent_real = candidate.parent.resolve(strict=True)
+            target_real = candidate.resolve(strict=True)
+        except OSError:
+            continue
+        if parent_real != ws_real and not is_strictly_within_workspace(parent_real, ws_real):
+            continue
+        if not target_real.is_file() or not is_strictly_within_workspace(target_real, ws_real):
+            continue
+        allowed.add(parent_real / REPO_STEERING_FILENAME)
+    return allowed
+
+
 def verify_dump(manifest: dict, session_id: str) -> None:
     dump_dir = Path(manifest["dump_dir"]) / session_id
     snapshots = sorted(dump_dir.glob("*.json")) if dump_dir.is_dir() else []
@@ -1980,14 +2312,14 @@ def verify_dump(manifest: dict, session_id: str) -> None:
         raise PendingError(f"waiting for KIRO_DUMP_CONFIGURATION snapshot under {dump_dir}")
     try:
         doc = json.loads(snapshots[-1].read_text())
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         raise PendingError("configuration dump snapshot write in progress") from exc
 
     res = doc.get("resolution", {})
     expected_agent = (Path(manifest["kiro_home"]) / "agents" / "boss-worker.json").resolve()
     expected_rules = Path(manifest["rules_file"]).resolve() if manifest.get("rules_sha256") else None
     ws_real = Path(manifest["workspace_path"]).resolve()
-    allowed_repo_docs = {ws_real / "AGENTS.md", ws_real / "CLAUDE.md"}
+    allowed_repo_docs = expected_workspace_steering_paths(ws_real)
 
     saw_agent = False
     for group in res.get("resources", []):
@@ -1997,16 +2329,38 @@ def verify_dump(manifest: dict, session_id: str) -> None:
             if layer == "kiro-agent-defaults":
                 continue
             uri = item.get("readFrom", {}).get("uri", "")
-            fp = Path(uri[7:]).resolve() if uri.startswith("file://") else None
-            if rtype == "agent" and layer == "user-local" and fp == expected_agent:
+            raw_path = file_uri_to_path(uri)
+            resolved_target = None
+            entry_in_parent = None
+            if raw_path is not None:
+                try:
+                    resolved_target = raw_path.resolve(strict=True)
+                    parent_real = raw_path.parent.resolve(strict=True)
+                    entry_in_parent = parent_real / raw_path.name
+                except OSError:
+                    resolved_target = None
+                    entry_in_parent = None
+            if rtype == "agent" and layer == "user-local" and resolved_target == expected_agent:
                 if item.get("standing", {}).get("kind") != "active":
                     raise IntegrityError("driver agent profile is not active in configuration dump")
                 saw_agent = True
                 continue
-            if rtype == "steering" and layer == "user-local" and expected_rules and fp == expected_rules:
+            if rtype == "steering" and layer == "user-local" and expected_rules and resolved_target == expected_rules:
                 continue
-            if rtype == "steering" and layer == "workspace" and fp in allowed_repo_docs:
-                continue
+            if (
+                rtype == "steering"
+                and layer == "workspace"
+                and raw_path is not None
+                and raw_path.name == REPO_STEERING_FILENAME
+                and entry_in_parent in allowed_repo_docs
+                and resolved_target is not None
+                and resolved_target.is_file()
+                and is_strictly_within_workspace(resolved_target, ws_real)
+            ):
+                val = item.get("value")
+                val_uri = val.get("uri") if isinstance(val, dict) else None
+                if val_uri is None or val_uri == uri:
+                    continue
             raise IntegrityError(
                 f"unexpected {rtype} resource {item.get('krn')!r} from layer {layer!r} (uri={uri!r})"
             )

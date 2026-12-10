@@ -79,6 +79,7 @@ filegroup(
     srcs = ["@jj_test_tools//:jj"],
     visibility = [
         "//tools/boss/engine/completion:__pkg__",
+        "//tools/boss/engine/driver:__pkg__",
         "//tools/boss/engine/host-execution:__pkg__",
     ],
 )
