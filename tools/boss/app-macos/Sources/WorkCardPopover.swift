@@ -684,14 +684,20 @@ struct RepoOverridePicker: View {
 /// taller for cards with no dependencies (design item 12).
 
 struct WorkDependenciesSection: View {
-    @ObservedObject var model: ChatViewModel
+    let model: ChatViewModel
     let taskID: String
     var onNavigate: ((WorkDependencyRow) -> Void)? = nil
 
     var body: some View {
-        let prereqs = model.dependencyPrereqsByTaskID[taskID] ?? []
-        let dependents = model.dependencyDependents(for: taskID)
+        WorkPresentationContent(model: model, read: {
+            [model.dependencyPrereqsByTaskID[taskID] ?? [], model.dependencyDependents(for: taskID)]
+        }) { rows in
+            content(prereqs: rows[0], dependents: rows[1])
+        }
+        .id(taskID)
+    }
 
+    @ViewBuilder private func content(prereqs: [WorkDependencyRow], dependents: [WorkDependencyRow]) -> some View {
         if prereqs.isEmpty && dependents.isEmpty {
             EmptyView()
         } else {

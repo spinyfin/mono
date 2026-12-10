@@ -20,6 +20,7 @@ struct WorkNavigatorActivity: View {
     private var liveActivities: [NavigatorActivity] { projection?.activities ?? [] }
 
     var body: some View {
+        let _ = NavigatorWorkCounters.shared.record(.activityBody)
         VStack(alignment: .leading, spacing: 10) {
             if let selected, showsActivityPickerRow {
                 activityPicker(selected)
@@ -289,9 +290,8 @@ struct WorkNavigatorActivity: View {
     }
 
     var isSlotActive: Bool {
-        model.navigationMode == .work
-            && model.navigator.mode == .navigator
-            && model.navigator.tab == .activity
+        context.isActive ?? (model.navigationMode == .work
+            && model.navigator.mode == .navigator && model.navigator.tab == .activity)
     }
 
     /// Host label when the selected run's worker lives on another machine.

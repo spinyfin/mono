@@ -65,6 +65,8 @@ struct OperatorQuestionBody: View {
     var onDismiss: (() -> Void)? = nil
     var onOpenWorkItem: ((String) -> Void)? = nil
 
+    var answers: Binding<OperatorItemAnswerState>? = nil
+
     @State private var showingDetail = false
     /// Shared with the sheet so a half-made multi-item selection is the same
     /// selection in both places.
@@ -74,7 +76,7 @@ struct OperatorQuestionBody: View {
         OperatorQuestionContent(
             question: question,
             style: .summary,
-            itemAnswers: $itemAnswers,
+            itemAnswers: answers ?? $itemAnswers,
             onAnswer: onAnswer,
             onDismiss: onDismiss,
             onOpenWorkItem: onOpenWorkItem,
@@ -83,7 +85,7 @@ struct OperatorQuestionBody: View {
         .sheet(isPresented: $showingDetail) {
             OperatorQuestionFullView(
                 question: question,
-                itemAnswers: $itemAnswers,
+                itemAnswers: answers ?? $itemAnswers,
                 onAnswer: onAnswer,
                 onDismiss: {
                     showingDetail = false

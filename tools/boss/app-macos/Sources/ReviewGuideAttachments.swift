@@ -3,11 +3,19 @@ import SwiftUI
 /// App-only evidence beside the guide. Never adds local paths or gallery URLs
 /// to the markdown that can be copied, exported, or posted to GitHub.
 struct ReviewGuideAttachments: View {
-    @ObservedObject var chatModel: ChatViewModel
+    let chatModel: ChatViewModel
     let rootTaskId: String
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
+        WorkPresentationContent(model: chatModel, read: {
+            ReviewAttachmentsValue(attachments: chatModel.attachmentsByTaskID[rootTaskId],
+                                   failure: chatModel.attachmentsLoadFailureByTaskID[rootTaskId])
+        }) { _ in content }
+        .id(rootTaskId)
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("Registered screenshots").font(.caption.weight(.semibold))

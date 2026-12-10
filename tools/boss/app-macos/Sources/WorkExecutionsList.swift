@@ -13,7 +13,7 @@ extension WorkTask {
 
 /// Shared execution history, including abandoned attempts and load failures.
 struct WorkExecutionsList: View {
-    @ObservedObject var model: ChatViewModel
+    let model: ChatViewModel
     let taskIDs: [String]
     let transcriptTaskID: String
     /// False while the list is mounted but hidden. Consumers still register
@@ -36,6 +36,17 @@ struct WorkExecutionsList: View {
     }
 
     var body: some View {
+        WorkPresentationContent(model: model, read: { ExecutionListValue(model: model, taskIDs: taskIDs) }) { _ in
+            content
+        }
+        .id(taskIDs)
+        .onAppear { updateConsumer(consumer) }
+        .onChange(of: taskIDs) { _, _ in updateConsumer(consumer) }
+        .onChange(of: isActive) { _, _ in updateConsumer(consumer) }
+        .onDisappear { consumer.update(taskIDs: [], model: model) }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("Executions").font(.caption).foregroundStyle(.secondary)
@@ -91,10 +102,6 @@ struct WorkExecutionsList: View {
                 Text("No executions yet.").font(.caption).foregroundStyle(.tertiary)
             }
         }
-        .onAppear { updateConsumer(consumer) }
-        .onChange(of: taskIDs) { _, _ in updateConsumer(consumer) }
-        .onChange(of: isActive) { _, _ in updateConsumer(consumer) }
-        .onDisappear { consumer.update(taskIDs: [], model: model) }
         .onChange(of: executionsLoadedCounts) { _, _ in
             guard isActive else { return }
             for id in taskIDs { ExecutionHistoryTiming.record("view_update", taskID: id) }

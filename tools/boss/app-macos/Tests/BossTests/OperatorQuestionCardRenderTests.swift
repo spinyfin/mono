@@ -268,7 +268,7 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
         """.utf8))
         let model = ChatViewModel(socketPath: "/tmp/boss-attention-render-\(UUID().uuidString).sock")
         func renderRow() throws -> Data? {
-            let row = AttentionMemberRow(group: group, member: member, promptDraft: .constant(""))
+            let row = AttentionMemberRow(model: model, group: group, member: member, promptDraft: .constant(""))
                 .environmentObject(model)
             return try renderView(row, size: CGSize(width: 440, height: 140))
                 .representation(using: .png, properties: [:])

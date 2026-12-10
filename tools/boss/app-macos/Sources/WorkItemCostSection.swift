@@ -25,7 +25,7 @@ enum WorkItemCostRefresh {
 /// USD figure when the shared Estimated USD toggle is on. The engine computes
 /// every number; this view formats them and says what is unknown or estimated.
 struct WorkItemCostSection: View {
-    @ObservedObject var model: ChatViewModel
+    let model: ChatViewModel
     let workItemId: String
 
     @AppStorage(TokenUsageEstimatePreference.key, store: BossDefaults.store) private var estimateUsd = false
@@ -37,6 +37,13 @@ struct WorkItemCostSection: View {
     }
 
     var body: some View {
+        WorkPresentationContent(model: model, read: {
+            WorkItemCostValue(state: state, connected: model.isConnected)
+        }) { _ in content }
+        .id(workItemId)
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: 8) {
             header
             if let message = state.error {

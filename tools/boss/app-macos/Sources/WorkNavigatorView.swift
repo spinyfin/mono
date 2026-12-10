@@ -4,7 +4,7 @@ struct WorkNavigatorView: View, @MainActor Equatable {
     let model: ChatViewModel
     var workspace: WorkersWorkspaceModel? = nil
     @StateObject private var state: WorkPresentationValue<NavigatorChromeValue>
-    var registry: NavigatorDetailRegistry? = nil
+    let registry: NavigatorDetailRegistry
     @Environment(\.openWindow) private var openWindow
     @FocusState private var focus: Focus?
     private enum Focus: Hashable {
@@ -14,7 +14,7 @@ struct WorkNavigatorView: View, @MainActor Equatable {
     init(model: ChatViewModel, workspace: WorkersWorkspaceModel? = nil, registry: NavigatorDetailRegistry? = nil) {
         self.model = model
         self.workspace = workspace
-        self.registry = registry
+        self.registry = registry ?? .navigator(workspace: workspace)
         _state = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) {
             NavigatorChromeValue(model: model)
         })
@@ -39,7 +39,8 @@ struct WorkNavigatorView: View, @MainActor Equatable {
             } else {
                 HSplitView {
                     navigator(value).frame(minWidth: 260, idealWidth: 360, maxWidth: 520)
-                    WorkNavigatorDetail(model: model, registry: registry ?? .navigator(workspace: workspace))
+                    WorkNavigatorDetail(model: model, registry: registry)
+                        .equatable()
                         .frame(minWidth: 280, maxWidth: .infinity, maxHeight: .infinity)
                         .focusable().focused($focus, equals: .detail)
                         .onKeyPress(.escape) {

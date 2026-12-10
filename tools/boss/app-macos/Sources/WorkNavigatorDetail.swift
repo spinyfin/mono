@@ -7,6 +7,8 @@ struct NavigatorDetailContext {
     let root: WorkTask
     let ask: WorkTask?
     let isReadOnly: Bool
+    var isActive: Bool? = nil
+    var drafts: NavigatorDetailDrafts? = nil
 
     /// Inline guide comments are read-only only for durable conditions. A
     /// connection blip must not close an in-progress composer; offline comments
@@ -18,49 +20,54 @@ struct NavigatorDetailContext {
 
 struct NavigatorDetailRegistry {
     typealias Body = @MainActor (NavigatorDetailContext) -> AnyView
+    var id = UUID()
     var bodies: [NavigatorDetailSlot: Body] = [:]
 
     mutating func register(_ slot: NavigatorDetailSlot, body: @escaping Body) {
+        id = UUID()
         bodies[slot] = body
     }
 }
 
-struct WorkNavigatorDetail: View {
-    @ObservedObject var model: ChatViewModel
-    var registry = NavigatorDetailRegistry()
+struct WorkNavigatorDetail: View, @MainActor Equatable {
+    let model: ChatViewModel
+    let registry: NavigatorDetailRegistry
+    @StateObject private var state: WorkPresentationValue<NavigatorDetailValue>
+
+    init(model: ChatViewModel, registry: NavigatorDetailRegistry = NavigatorDetailRegistry()) {
+        self.model = model
+        self.registry = registry
+        _state = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) {
+            NavigatorDetailValue(model: model)
+        })
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.registry.id == rhs.registry.id
+    }
 
     var body: some View {
-        if let root = model.navigatorSelectedTask {
+        let _ = NavigatorWorkCounters.shared.record(.detailBody)
+        let value = state.value
+        if let root = value.root {
             VStack(alignment: .leading, spacing: 8) {
                 header(for: root)
-                if let notice = model.navigatorSelectionNotice {
+                if let notice = value.notice {
                     HStack(spacing: 8) {
                         Text(notice).font(.caption).foregroundStyle(.secondary)
-                        if model.task(withID: root.id) != nil, root.deletedAt == nil, root.status != "archived" {
+                        if value.canReveal {
                             Button("Reveal") { model.revealNavigatorSelection() }
                                 .controlSize(.small)
                         }
                     }
                 }
-                // Count what the Attention slot can actually render, not raw engine actions.
-                let actionCount = WorkNavigatorAttention.entries(model: model, root: root).count
-                let visibleTabs = Self.visibleTabs(model: model)
                 NavigatorDetailTabBar(
-                    tabs: visibleTabs,
-                    selection: $model.navigator.tab,
-                    actionCount: actionCount
+                    tabs: value.tabs,
+                    selection: Binding(get: { value.tab }, set: { model.navigator.tab = $0 }),
+                    actionCount: value.actionCount
                 )
-                // Keep every registered body mounted while switching tabs.
-                ZStack(alignment: .topLeading) {
-                    ForEach(visibleTabs) { slot in
-                        slotBody(slot, root: root)
-                            .opacity(model.navigator.tab == slot ? 1 : 0)
-                            .allowsHitTesting(model.navigator.tab == slot)
-                            .disabled(model.navigator.tab != slot)
-                            .accessibilityHidden(model.navigator.tab != slot)
-                    }
-                }
-                .id(root.id)
+                NavigatorDetailTabs(model: model, rootID: root.id, tab: value.tab, familyIDs: value.familyIDs, registry: registry)
+                    .id(root.id)
             }
             .padding(12)
         } else {
@@ -71,7 +78,7 @@ struct WorkNavigatorDetail: View {
 
     @ViewBuilder
     private func header(for root: WorkTask) -> some View {
-        let project = model.projectName(for: root.projectID).flatMap { $0.isEmpty ? nil : $0 }
+        let project = state.value.projectName.flatMap { $0.isEmpty ? nil : $0 }
         let prURL = root.prURL.flatMap(URL.init(string:))
         let mergeText = root.navigator?.root?.mergeEvidence.map { evidence in
             evidence.mergedAt.map { "Merged: \($0)" } ?? "Merge observed: \(evidence.observedAt)"
@@ -168,30 +175,17 @@ struct WorkNavigatorDetail: View {
 
     /// Slots follow the registered tab set for the selected root. Attention
     /// stays listed after its last entry resolves so the empty state remains
-    /// reachable and every registered body stays mounted.
+    /// reachable.
     static func visibleTabs(
         model: ChatViewModel
     ) -> [NavigatorDetailSlot] {
         // Presence is the registered tab set on the selection, not the
-        // current entry list, so an empty Attention slot stays mounted.
+        // current entry list, so an empty Attention slot stays reachable.
         NavigatorDetailSlot.allCases.filter { model.navigator.tabs.contains($0) }
-    }
-
-    @ViewBuilder
-    private func slotBody(_ slot: NavigatorDetailSlot, root: WorkTask) -> some View {
-        let readOnly = !model.isConnected || root.deletedAt != nil || root.status == "archived"
-            || model.task(withID: root.id) == nil
-        let ask = model.navigator.askID.flatMap { model.task(withID: $0) }
-        let context = NavigatorDetailContext(model: model, root: root, ask: ask, isReadOnly: readOnly)
-        if let body = registry.bodies[slot] {
-            body(context).disabled(readOnly && slot != .review && slot != .history)
-        } else {
-            NavigatorFallbackDetail(slot: slot, context: context)
-        }
     }
 }
 
-private struct NavigatorFallbackDetail: View {
+struct NavigatorFallbackDetail: View {
     let slot: NavigatorDetailSlot
     let context: NavigatorDetailContext
     @Environment(\.openWindow) private var openWindow

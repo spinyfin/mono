@@ -1,0 +1,224 @@
+import Combine
+import Observation
+import SwiftUI
+
+/// Header and tab-strip inputs, independent of the selected tab's content.
+struct NavigatorDetailValue: Equatable {
+    let root: WorkTask?
+    let projectName: String?
+    let notice: String?
+    let canReveal: Bool
+    let tabs: [NavigatorDetailSlot]
+    let tab: NavigatorDetailSlot
+    let actionCount: Int
+    let familyIDs: [String]
+
+    @MainActor init(model: ChatViewModel) {
+        root = model.navigatorSelectedTask
+        familyIDs = root.map { model.navigatorFamily(of: $0).map(\.id) } ?? []
+        projectName = root.flatMap { model.projectName(for: $0.projectID) }
+        notice = model.navigatorSelectionNotice
+        canReveal = root.map { model.task(withID: $0.id) != nil && $0.deletedAt == nil && $0.status != "archived" } ?? false
+        tabs = WorkNavigatorDetail.visibleTabs(model: model)
+        tab = model.navigator.tab
+        actionCount = root.map { WorkNavigatorAttention.entries(model: model, root: $0).count } ?? 0
+    }
+}
+
+/// Selected-item inputs used by the tab bodies. Live worker text is reduced
+/// to what Activity renders; token counters and other workers are irrelevant.
+/// Every model read in a tab's render helpers belongs here or in a shared
+/// component's own presentation value. Commands keep using the live model.
+struct NavigatorTabValue: Equatable {
+    struct Live: Equatable {
+        let name: String
+        let activity: WorkerActivity
+        let remote: Bool
+        let host: String?
+    }
+    let root: WorkTask
+    let ask: WorkTask?
+    let readOnly: Bool
+    let exists: Bool
+    var active: Bool
+    var paneActive: Bool
+    var family: [WorkTask] = []
+    var selectedActivity: NavigatorActivity?
+    var activityTaskNames: [String: String] = [:]
+    var currentAsk: WorkTask?
+    var live: [String: Live] = [:]
+    var runtimes: [WorkTaskRuntime?] = []
+    var executions: [[ExecutionVM]?] = []
+    var document: WorkTask?
+    var documentChoice: NavigatorBriefDocument?
+    var historicalDocument: WorkTask?
+    var draft: NavigatorBriefDraft?
+    var blocker: WorkTask?
+    var attention: [NavigatorAttentionEntry] = []
+    var openingTerminal = false
+    var retryingGuide = false
+
+    @MainActor init(model: ChatViewModel, root: WorkTask, slot: NavigatorDetailSlot) {
+        self.root = root
+        ask = model.navigator.askID.flatMap { model.task(withID: $0) }
+        exists = model.task(withID: root.id) != nil
+        readOnly = !model.isConnected || root.deletedAt != nil || root.status == "archived"
+            || !exists
+        active = model.navigator.tab == slot
+        paneActive = active && model.navigationMode == .work && model.navigator.mode == .navigator
+        switch slot {
+        case .activity:
+            family = model.navigatorFamily(of: root)
+            selectedActivity = model.navigatorSelectedActivity(for: root)
+            currentAsk = root.navigator?.root?.revisions.currentTaskId.flatMap { model.task(withID: $0) }
+            for activity in (root.navigator?.root?.activities ?? []) + [selectedActivity].compactMap({ $0 }) {
+                activityTaskNames[activity.taskId] = model.task(withID: activity.taskId)?.name
+                let id = activity.runId ?? activity.executionId
+                if let worker = model.liveWorkerStates.byRunID[id] {
+                    live[id] = Live(name: worker.displayName, activity: worker.activity,
+                                    remote: worker.isSpokeHosted, host: worker.hostId)
+                }
+            }
+            runtimes = family.map { model.taskRuntimesByID[$0.id] }
+            executions = family.map { model.executionsByTaskID[$0.id] }
+            let doc = model.navigatorDocumentTask(for: root)
+            document = doc
+            documentChoice = model.navigatorDocument(for: root.id)
+            historicalDocument = model.navigator.historicalDocumentByRoot[root.id].flatMap { model.task(withID: $0) }
+            draft = model.navigatorBriefDraft(for: doc.id)
+            blocker = root.navigator?.root?.reason.wait?.blocker.flatMap { model.task(withID: $0) }
+        case .attention:
+            attention = WorkNavigatorAttention.entries(model: model, root: root)
+        case .review:
+            openingTerminal = model.openingReviewTerminalIDs.contains(root.id)
+            retryingGuide = model.retryingReviewGuideRootTaskIDs.contains(root.id)
+        case .history:
+            family = model.navigatorFamily(of: root)
+        }
+    }
+}
+
+/// Once visited, Activity retains its editor and terminal owners. Its snapshot
+/// freezes while hidden, apart from the visibility transition that stops pane
+/// watching/attachment. Activation reads fresh data before showing the body.
+@MainActor
+final class NavigatorTabState: ObservableObject {
+    @Published private(set) var value: NavigatorTabValue
+    private var subscriptions: Set<AnyCancellable> = []
+
+    init(model: ChatViewModel, root: WorkTask, slot: NavigatorDetailSlot) {
+        value = NavigatorTabValue(model: model, root: root, slot: slot)
+        let refresh = { [weak self, weak model] in
+            guard let self, let model, model.navigatorSelectedTask?.id == root.id else { return }
+            let active = model.navigator.tab == slot
+            if !active {
+                if value.active {
+                    var next = value
+                    next.active = false
+                    next.paneActive = false
+                    value = next
+                }
+                return
+            }
+            guard let selected = model.navigatorSelectedTask else { return }
+            let next = NavigatorTabValue(model: model, root: selected, slot: slot)
+            if next != value { value = next }
+        }
+        model.presentationUpdates.chrome.sink { refresh() }.store(in: &subscriptions)
+        // Data changes also emit chrome; only live-only events need this path.
+        model.presentationUpdates.cards.sink { mode in
+            if case .liveOnly = mode { refresh() }
+        }.store(in: &subscriptions)
+    }
+}
+
+struct NavigatorDetailTabs: View {
+    let model: ChatViewModel
+    let rootID: String
+    let tab: NavigatorDetailSlot
+    let familyIDs: [String]
+    let registry: NavigatorDetailRegistry
+    @State private var visitedActivity = false
+    @State private var historyConsumer = WorkExecutionsConsumer()
+    @State private var drafts = NavigatorDetailDrafts()
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            if tab == .activity || visitedActivity {
+                slot(.activity)
+                    .opacity(tab == .activity ? 1 : 0)
+                    .allowsHitTesting(tab == .activity)
+                    .disabled(tab != .activity)
+                    .accessibilityHidden(tab != .activity)
+            }
+            if tab != .activity { slot(tab).id(tab) }
+        }
+        .onAppear {
+            if tab == .activity { visitedActivity = true }
+            historyConsumer.update(taskIDs: Set(familyIDs), model: model, live: false)
+        }
+        .onChange(of: familyIDs) { _, ids in
+            historyConsumer.update(taskIDs: Set(ids), model: model, live: false)
+        }
+        .onDisappear { historyConsumer.update(taskIDs: [], model: model) }
+        .onChange(of: tab) { _, next in if next == .activity { visitedActivity = true } }
+    }
+
+    @ViewBuilder private func slot(_ slot: NavigatorDetailSlot) -> some View {
+        if let root = model.navigatorSelectedTask, root.id == rootID {
+            NavigatorDetailTab(model: model, root: root, slot: slot, registry: registry, drafts: drafts).equatable()
+        }
+    }
+}
+
+private struct NavigatorDetailTab: View, @MainActor Equatable {
+    let model: ChatViewModel
+    let rootID: String
+    let slot: NavigatorDetailSlot
+    let registry: NavigatorDetailRegistry
+    let drafts: NavigatorDetailDrafts
+    @StateObject private var state: NavigatorTabState
+
+    init(model: ChatViewModel, root: WorkTask, slot: NavigatorDetailSlot, registry: NavigatorDetailRegistry, drafts: NavigatorDetailDrafts) {
+        self.model = model
+        rootID = root.id
+        self.slot = slot
+        self.registry = registry
+        self.drafts = drafts
+        _state = StateObject(wrappedValue: NavigatorTabState(model: model, root: root, slot: slot))
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.rootID == rhs.rootID && lhs.slot == rhs.slot && lhs.registry.id == rhs.registry.id
+    }
+
+    var body: some View {
+        let value = state.value
+        let context = NavigatorDetailContext(model: model, root: value.root, ask: value.ask,
+                                             isReadOnly: value.readOnly, isActive: slot == .activity ? value.paneActive : value.active,
+                                             drafts: drafts)
+        if let body = registry.bodies[slot] {
+            body(context).disabled(value.readOnly && slot != .review && slot != .history)
+        } else {
+            NavigatorFallbackDetail(slot: slot, context: context)
+        }
+    }
+}
+
+/// Unsubmitted Attention answers belong to the selected detail, not to a
+/// mounted tab. Switching tabs can discard views without discarding input.
+@MainActor @Observable
+final class NavigatorDetailDrafts {
+    private var questions: [String: OperatorItemAnswerState] = [:]
+    private var groups: [String: [String: AttentionPromptDraft]] = [:]
+
+    func answers(for questionID: String) -> Binding<OperatorItemAnswerState> {
+        Binding(get: { self.questions[questionID] ?? OperatorItemAnswerState() },
+                set: { self.questions[questionID] = $0 })
+    }
+
+    func prompts(for group: AttentionGroup) -> Binding<[String: AttentionPromptDraft]> {
+        let key = "\(group.id):\(group.generation)"
+        return Binding(get: { self.groups[key] ?? [:] }, set: { self.groups[key] = $0 })
+    }
+}
