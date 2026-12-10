@@ -735,31 +735,103 @@ final class MergeWhenReadyFeedbackTests: XCTestCase {
 
 @MainActor
 final class ReviewGuideWindowCloseTests: XCTestCase {
-    private func accept(_ model: ChatViewModel, origin: ChatViewModel.MergeRevisionConfirmationOrigin, windowOpen: Bool) {
+    private func startMerge(
+        origin: ChatViewModel.MergeRevisionConfirmationOrigin = .reviewGuideViewer,
+        windowOpen: Bool = true
+    ) -> (ChatViewModel, WorkTask) {
+        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        let task = WorkTask(
+            id: "card", productID: "prod_test", projectID: nil, kind: "task",
+            name: "Merge me", description: "", status: "in_review", priority: "medium",
+            ordinal: nil, prURL: "https://github.com/x/y/pull/1", deletedAt: nil,
+            createdAt: "2026-05-14T00:00:00Z", updatedAt: "2026-05-14T00:00:00Z"
+        )
         model.isReviewGuideViewerWindowOpen = windowOpen
-        model.mergeRequestIDsByTaskID["card"] = "r1"
-        model.mergeRevisionConfirmationOrigins["card"] = origin
-        model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: "card", requestID: "r1", prURL: "u", action: "merge_requested"))
+        model.engine.simulateConnectedForTesting = true
+        model.mergeWhenReady(for: task, origin: origin)
+        XCTAssertNotNil(model.mergeRequestIDsByTaskID[task.id])
+        XCTAssertEqual(model.reviewGuideViewerCloseRequest, 0)
+        return (model, task)
+    }
+
+    private func accept(_ model: ChatViewModel, task: WorkTask) {
+        model.applyEventForTest(.mergeWhenReadyAccepted(
+            workItemID: task.id, requestID: model.mergeRequestIDsByTaskID[task.id],
+            prURL: task.prURL!, action: "merge_requested"
+        ))
     }
 
     func testAcceptFromViewerWindowRequestsClose() {
-        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
-        accept(model, origin: .reviewGuideViewer, windowOpen: true)
+        let (model, task) = startMerge()
+        accept(model, task: task)
         XCTAssertEqual(model.reviewGuideViewerCloseRequest, 1)
     }
 
     func testAcceptFromBoardOrInlineGuideDoesNotClose() {
-        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
-        accept(model, origin: .board, windowOpen: true)
+        let (model, task) = startMerge(origin: .board)
+        accept(model, task: task)
+        XCTAssertEqual(model.reviewGuideViewerCloseRequest, 0)
+    }
+
+    func testViewerOriginWithoutOpenWindowDoesNotClose() {
+        let (model, task) = startMerge(windowOpen: false)
+        model.isReviewGuideViewerWindowOpen = true
+        accept(model, task: task)
         XCTAssertEqual(model.reviewGuideViewerCloseRequest, 0)
     }
 
     func testStaleReplyDoesNotClose() {
-        let model = ChatViewModel(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
-        model.isReviewGuideViewerWindowOpen = true
-        model.mergeRequestIDsByTaskID["card"] = "r1"
-        model.mergeRevisionConfirmationOrigins["card"] = .reviewGuideViewer
-        model.applyEventForTest(.mergeWhenReadyAccepted(workItemID: "card", requestID: "other", prURL: "u", action: "merge_requested"))
+        let (model, task) = startMerge()
+        model.applyEventForTest(.mergeWhenReadyAccepted(
+            workItemID: task.id, requestID: "other", prURL: task.prURL!, action: "merge_requested"
+        ))
         XCTAssertEqual(model.reviewGuideViewerCloseRequest, 0)
+    }
+
+    func testFailedRequestKeepsViewerOpenAndRetainsError() {
+        let (model, task) = startMerge()
+        model.applyEventForTest(.workError(message: "Merge rejected", requestId: model.mergeRequestIDsByTaskID[task.id]))
+        XCTAssertEqual(model.reviewGuideViewerCloseRequest, 0)
+        XCTAssertTrue(model.isReviewGuideViewerWindowOpen)
+        XCTAssertEqual(model.mergeErrorNoticesByTaskID[task.id], "Merge rejected")
+    }
+
+    func testRevisionConfirmationKeepsViewerOpenUntilAcceptance() throws {
+        let (model, task) = startMerge()
+        model.applyEventForTest(.mergeConfirmationRequired(
+            workItemID: task.id, requestID: model.mergeRequestIDsByTaskID[task.id],
+            revisions: [OpenMergeRevision(id: "revision", label: "Revision", status: "open")]
+        ))
+        XCTAssertEqual(model.reviewGuideViewerCloseRequest, 0)
+        XCTAssertTrue(model.isReviewGuideViewerWindowOpen)
+        model.confirmMergeRevision(workItemID: task.id, confirmationID: try XCTUnwrap(model.pendingMergeRevisionConfirmation?.id))
+        XCTAssertEqual(model.reviewGuideViewerCloseRequest, 0)
+        accept(model, task: task)
+        XCTAssertEqual(model.reviewGuideViewerCloseRequest, 1)
+    }
+
+    func testClosedAndReopenedViewerDoesNotInheritCloseRequest() {
+        let (model, task) = startMerge()
+        model.isReviewGuideViewerWindowOpen = false
+        model.isReviewGuideViewerWindowOpen = true
+        accept(model, task: task)
+        XCTAssertEqual(model.reviewGuideViewerCloseRequest, 0)
+        XCTAssertTrue(model.isReviewGuideViewerWindowOpen)
+    }
+
+    func testReplacementDocumentDoesNotInheritCloseRequest() {
+        for replacement in ["guide", "description", "reopened description"] {
+            let (model, task) = startMerge()
+            if replacement == "guide" {
+                model.openReviewGuide(versionId: "other-version", rootTaskId: "other-card")
+            } else {
+                if replacement == "reopened description" { model.isReviewGuideViewerWindowOpen = false }
+                model.openLoadedMarkdown(title: "Another document", markdown: "Description")
+                model.isReviewGuideViewerWindowOpen = true
+            }
+            accept(model, task: task)
+            XCTAssertEqual(model.reviewGuideViewerCloseRequest, 0, replacement)
+            XCTAssertTrue(model.isReviewGuideViewerWindowOpen, replacement)
+        }
     }
 }

@@ -8,6 +8,12 @@ import Foundation
 /// `tools/boss/docs/designs/automatic-pr-review-guides.md`, "Review card
 /// and viewer".
 extension ChatViewModel {
+    /// A replacement document or closed window cannot inherit a prior merge action.
+    func invalidateReviewGuideViewerPresentation() {
+        reviewGuideViewerPresentationID = UUID()
+        mergeViewerPresentationIDsByTaskID.removeAll()
+    }
+
     /// Open a task's current readable review-guide version in the async
     /// markdown viewer. No-op when the task has no readable version yet —
     /// the card only ever shows the document button when one exists, so
@@ -26,6 +32,7 @@ extension ChatViewModel {
     /// retrying a failed load, which the engine does not count as opens.
     @MainActor
     func openReviewGuide(versionId: String, rootTaskId: String, onOpen: Bool = true) {
+        invalidateReviewGuideViewerPresentation()
         pendingReviewGuideVersionId = versionId
         pendingReviewGuideRootTaskId = rootTaskId
         loadAttachments(taskId: rootTaskId)

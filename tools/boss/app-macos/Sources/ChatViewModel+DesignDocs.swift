@@ -80,6 +80,7 @@ extension ChatViewModel {
         projectShortID: String,
         fragment: String? = nil
     ) {
+        invalidateReviewGuideViewerPresentation()
         pendingAsyncViewerRef = ref
         asyncMarkdownViewerVM.initialFragment = fragment
         pendingAsyncViewerTitle = title
@@ -305,6 +306,7 @@ extension ChatViewModel {
     }
 
     func openLoadedMarkdown(title: String, markdown: String, artifact: CommentArtifactRef? = nil) {
+        invalidateReviewGuideViewerPresentation()
         pendingReviewGuideVersionId = nil
         pendingReviewGuideRootTaskId = nil
         pendingReviewGuideRequestId = nil
