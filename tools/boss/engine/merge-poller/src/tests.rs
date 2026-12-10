@@ -687,6 +687,8 @@ mod probe_tests;
 #[cfg(test)]
 mod probe_tier_tests;
 #[cfg(test)]
+mod remediation_push_tests;
+#[cfg(test)]
 mod schedule_tests;
 #[cfg(test)]
 mod sweep_tests;
