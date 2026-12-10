@@ -27,10 +27,9 @@ use crate::work::{
     CiFailureClassificationInsertInput, CiFailureClassificationPatch, CiJudgementLookup, GatekeeperIngressOutcome,
     PendingMergeCheck, WorkDb, WorkItem,
 };
-#[cfg(test)]
-use boss_ci_log_reader::BuildkiteBuild;
 use boss_ci_log_reader::{
-    follow_retry_chain, is_in_flight_or_passed_state, is_terminal_failure_state, parse_retry_job_id,
+    BuildkiteBuild, follow_retry_chain, incomplete_build, is_in_flight_or_passed_state, is_terminal_failure_state,
+    parse_retry_job_id,
 };
 
 /// Bound on individual Buildkite CLI calls (`bk api`, `bk job log`, `bk job retry`)
@@ -189,6 +188,36 @@ fn excluded_checks(failures: &[RequiredCheckFailure], tallies: &HashMap<String, 
     names
 }
 
+/// Build the persisted classification row for a terminal red Buildkite build
+/// that has no failing command. Shared by the merge poller and the CI verb
+/// handlers so both record the exact same build key, signature, label, and
+/// decision.
+pub fn incomplete_build_classification_input(
+    product_id: &str,
+    work_item_id: &str,
+    pr_url: &str,
+    head_sha: &str,
+    check_name: &str,
+    build: &BuildkiteBuild,
+    evidence: &str,
+) -> CiFailureClassificationInsertInput {
+    CiFailureClassificationInsertInput::builder()
+        .product_id(product_id)
+        .work_item_id(work_item_id)
+        .pr_url(pr_url)
+        .head_sha(head_sha)
+        .check_name(check_name)
+        .build_id(build.number.to_string())
+        .job_id(incomplete_build::key(build))
+        .verdict("infra")
+        .decision(incomplete_build::DECISION)
+        .matched_signature(incomplete_build::SIGNATURE)
+        .signal_label(incomplete_build::SIGNAL_LABEL)
+        .log_excerpt(evidence)
+        .provider_url(&build.web_url)
+        .build()
+}
+
 /// Classify failing Buildkite jobs before dispatching a CI-fix worker.
 ///
 /// - Feature flag off -> immediate `FallbackToFix` (no API/DB side effects).
@@ -248,10 +277,15 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
         // before calling the provider. For fresh auto-retry rows, fall through
         // to `read_build_record` + `follow_retry_chain` so a failed retry child
         // is detected immediately instead of waiting RETRY_IN_FLIGHT_WAIT_SECS.
+        // Also fall through for `indeterminate` rows so a build that ended
+        // without a failing command is not permanently hidden behind a prior
+        // per-job indeterminate classification.
         if let Some(job_id) = failure.provider_job_id.as_deref() {
             match work_db.find_ci_failure_classification_by_job(&candidate.work_item_id, head_sha, job_id) {
                 Ok(Some(existing)) => {
-                    if !existing.is_auto_retry() || !is_fresh_epoch_secs(&existing.created_at) {
+                    if (!existing.is_auto_retry() || !is_fresh_epoch_secs(&existing.created_at))
+                        && existing.verdict != "indeterminate"
+                    {
                         record_settled_existing_verdict(&existing, &mut saw_concrete_code_failure, &mut unclear_jobs);
                         unclassifiable_or_prior_fallback += 1;
                         record_tally(&mut tallies, &failure.name).needs_fix += 1;
@@ -285,29 +319,20 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
             .await
             .and_then(|res| res.ok())
             .flatten();
-        if failure.provider_job_id.is_none()
-            && let Some(build) = build.as_ref()
-            && let Some(evidence) = boss_ci_log_reader::incomplete_build::evidence(build)
+        if let Some(build) = build.as_ref()
+            && let Some(evidence) = incomplete_build::evidence(build)
         {
             // Build recovery is reserved and audited by the gatekeeper retry
             // verb. Preserve the CI-fix blocker until that result is known.
-            let result = work_db.record_ci_failure_classification(
-                CiFailureClassificationInsertInput::builder()
-                    .product_id(&candidate.product_id)
-                    .work_item_id(&candidate.work_item_id)
-                    .pr_url(&candidate.pr_url)
-                    .head_sha(head_sha)
-                    .check_name(&failure.name)
-                    .build_id(build.number.to_string())
-                    .job_id(boss_ci_log_reader::incomplete_build::key(build))
-                    .verdict("infra")
-                    .decision("awaiting_infra_retry")
-                    .matched_signature(boss_ci_log_reader::incomplete_build::SIGNATURE)
-                    .signal_label("Build failed without a failed command")
-                    .log_excerpt(evidence)
-                    .provider_url(&build.web_url)
-                    .build(),
-            );
+            let result = work_db.record_ci_failure_classification(incomplete_build_classification_input(
+                &candidate.product_id,
+                &candidate.work_item_id,
+                &candidate.pr_url,
+                head_sha,
+                &failure.name,
+                build,
+                &evidence,
+            ));
             if let Err(err) = result {
                 tracing::warn!(?err, "could not record incomplete CI build classification");
             }

@@ -98,6 +98,7 @@ pub use host::{
 };
 
 mod ci_infra_triage;
+pub use ci_infra_triage::incomplete_build_classification_input;
 mod classify;
 mod deferred_review_admission;
 mod disarm_drain;

@@ -98,11 +98,6 @@ pub trait CiLogReader: Send + Sync {
         Err(anyhow!("per-job retry not supported for this CI provider"))
     }
 
-    /// Rebuild the exact build represented by this reader.
-    async fn rebuild(&self) -> Result<String> {
-        Err(anyhow!("build rebuild not supported for this CI provider"))
-    }
-
     /// Bounded recent failed jobs on this pipeline or repository, excluding
     /// the current build when the reader knows it. An error means history is
     /// unavailable, not that the target is stable.
@@ -133,14 +128,13 @@ pub trait CiLogReader: Send + Sync {
             .collect())
     }
 
-    /// Re-trigger a failed job. The `id` argument is the
-    /// provider-appropriate parent identifier — the **build id** for
-    /// Buildkite (`bk build retry <build-id>`) and the **run id** for
-    /// GitHub Actions (`gh run rerun <run-id> --failed`). Callers
+    /// Re-trigger a failed build/run. The `id` argument is the
+    /// provider-appropriate parent identifier — the **build number** for
+    /// Buildkite (`POST /pipelines/<slug>/builds/<n>/rebuild`, returning the
+    /// rebuilt build's `web_url`) and the **run id** for GitHub Actions
+    /// (`gh run rerun <run-id> --failed`, returning the same run id). Callers
     /// extract the correct id from the failing check's `target_url`
     /// using [`parse_buildkite_build_id`] / [`parse_gha_run_id`].
-    /// Returns a provider-emitted identifier for the new run/build
-    /// (or the same id, for GHA, which re-uses the run id).
     async fn retrigger(&self, id: &str) -> Result<String>;
 
     /// Identifier-bearing CLI invocation hint the worker prompt
@@ -297,20 +291,19 @@ impl CiLogReader for BuildkiteLogReader {
         retry_buildkite_job(&self.binary, job_id).await
     }
 
-    async fn rebuild(&self) -> Result<String> {
-        let metadata = self.load_validated_metadata().await?;
-        let endpoint = format!("{}/rebuild", buildkite_build_api_path(&metadata.web_url)?);
+    async fn retrigger(&self, id: &str) -> Result<String> {
+        let endpoint = if self.build_url.is_some() {
+            let metadata = self.load_validated_metadata().await?;
+            format!("{}/rebuild", buildkite_build_api_path(&metadata.web_url)?)
+        } else {
+            format!("/pipelines/{}/builds/{id}/rebuild", self.pipeline_slug)
+        };
         let output = run_capture(&self.binary, &["api", &endpoint, "--method", "POST"]).await?;
         let response: serde_json::Value = serde_json::from_str(&output).context("parsing rebuilt Buildkite build")?;
         response["web_url"]
             .as_str()
             .map(str::to_owned)
             .context("rebuilt build has no web_url")
-    }
-
-    async fn retrigger(&self, id: &str) -> Result<String> {
-        let out = run_capture(&self.binary, &["build", "retry", id]).await?;
-        Ok(out.trim().to_owned())
     }
 
     fn worker_cli_invocation_hint(&self, job_id: &str) -> String {
@@ -2034,8 +2027,8 @@ if [ "$1" = "job" ] && [ "$2" = "log" ]; then
         "coordinates: pipeline=$4 build=$6 job=$7"
     exit 0
 fi
-if [ "$1" = "build" ] && [ "$2" = "retry" ]; then
-    echo "new-build-id-$3-retried"
+if [ "$1" = "api" ] && [ "$2" = "/pipelines/mypipeline/builds/123/rebuild" ] && [ "$3" = "--method" ] && [ "$4" = "POST" ]; then
+    echo '{"number":124,"web_url":"https://buildkite.com/myorg/mypipeline/builds/124"}'
     exit 0
 fi
 if [ "$1" = "fail-on-purpose" ]; then
@@ -2089,7 +2082,7 @@ exit 2
             let bk = write_script(dir.path(), "bk", FAKE_BK);
             let reader = BuildkiteLogReader::with_binary(bk.to_str().unwrap(), "mypipeline", "1329");
             let id = reader.retrigger("123").await.unwrap();
-            assert_eq!(id, "new-build-id-123-retried");
+            assert_eq!(id, "https://buildkite.com/myorg/mypipeline/builds/124");
         }
 
         #[tokio::test]
@@ -2290,7 +2283,7 @@ exit 2
             binary,
             "unused-gh",
         );
-        assert!(reader.rebuild().await.unwrap().contains("builds/8"));
+        assert!(reader.retrigger("7").await.unwrap().contains("builds/8"));
     }
 }
 

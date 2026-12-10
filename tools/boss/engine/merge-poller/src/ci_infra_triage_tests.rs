@@ -1581,6 +1581,109 @@ async fn build_level_check_with_only_passed_steps_falls_back_to_ci_fix() {
     );
 }
 
+#[tokio::test]
+async fn job_fragment_canceled_job_without_exit_classifies_incomplete_build_even_after_indeterminate_row() {
+    let (_dir, db) = open_temp_db();
+    let pr_url = "https://github.com/spinyfin/mono/pull/4299";
+    let candidate = setup_in_review_chore(&db, pr_url, "sha-job-fragment-canceled");
+
+    // Seed a prior settled indeterminate row for the same job id to verify
+    // the early existing-verdict shortcut cannot permanently hide this case.
+    db.record_ci_failure_classification(
+        CiFailureClassificationInsertInput::builder()
+            .product_id(&candidate.product_id)
+            .work_item_id(&candidate.work_item_id)
+            .pr_url(pr_url)
+            .head_sha("sha-job-fragment-canceled")
+            .check_name("buildkite/mono/bazel-build-test")
+            .build_id("40016")
+            .job_id("job-canceled")
+            .verdict("indeterminate")
+            .decision("dispatch_fix")
+            .signal_label("no infrastructure signal")
+            .build(),
+    )
+    .unwrap();
+
+    let _mock = install_mock(MockBuildkiteState {
+        build: Some(BuildkiteBuild {
+            commit: String::new(),
+            number: 40016,
+            branch: "feature/test".into(),
+            state: "canceled".into(),
+            web_url: "https://buildkite.com/spinyfin/mono/builds/40016".into(),
+            jobs: vec![BuildkiteJob {
+                id: "job-canceled".into(),
+                step_key: Some("bazel-build-test".into()),
+                outcome: JobOutcome {
+                    state: "canceled".into(),
+                    exit_status: None,
+                    signal_reason: None,
+                },
+                retry: JobRetry::default(),
+                ..Default::default()
+            }],
+        }),
+        ..Default::default()
+    });
+
+    let (probe, failures) = failing_probe(pr_url, "sha-job-fragment-canceled", bk_failure(40016, "job-canceled"));
+    let pub_on = FlagPublisher {
+        infra_flag_enabled: true,
+    };
+    let checker = StaticPrStateChecker(PrOpenState::Open);
+    let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await;
+    crate::ci_watch::ci_log_reader_hooks::reset();
+
+    assert!(flagged);
+    let classifications = db.list_active_ci_infra_classifications().unwrap();
+    assert_eq!(classifications.len(), 1);
+    assert_eq!(
+        classifications[0].matched_signature.as_deref(),
+        Some(boss_ci_log_reader::incomplete_build::SIGNATURE)
+    );
+    assert_eq!(
+        classifications[0].job_id,
+        "build:https://buildkite.com/spinyfin/mono/builds/40016"
+    );
+    let excerpt = classifications[0].log_excerpt.as_deref().unwrap();
+    assert!(excerpt.contains("Build 40016 state=canceled"), "{excerpt}");
+    assert!(excerpt.contains("state=canceled"), "{excerpt}");
+}
+
+#[tokio::test]
+async fn job_fragment_with_genuinely_failed_command_is_not_classified_as_incomplete_build() {
+    let (_dir, db) = open_temp_db();
+    let pr_url = "https://github.com/spinyfin/mono/pull/4299";
+    let candidate = setup_in_review_chore(&db, pr_url, "sha-job-fragment-failed");
+    let _mock = install_mock(MockBuildkiteState {
+        build: Some(BuildkiteBuild {
+            commit: String::new(),
+            number: 40017,
+            branch: "feature/test".into(),
+            state: "failed".into(),
+            web_url: "https://buildkite.com/spinyfin/mono/builds/40017".into(),
+            jobs: vec![failed_job("job-failed", "bazel-build-test", "rascal")],
+        }),
+        logs: HashMap::from([("job-failed".into(), ARG_TOO_LONG_LOG.into())]),
+        ..Default::default()
+    });
+
+    let (probe, failures) = failing_probe(pr_url, "sha-job-fragment-failed", bk_failure(40017, "job-failed"));
+    let pub_on = FlagPublisher {
+        infra_flag_enabled: true,
+    };
+    let checker = StaticPrStateChecker(PrOpenState::Open);
+    let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await;
+    crate::ci_watch::ci_log_reader_hooks::reset();
+
+    assert!(flagged);
+    assert!(
+        db.list_active_ci_infra_classifications().unwrap().is_empty(),
+        "genuinely failed command behind a job-fragment URL must not be classified as incomplete build"
+    );
+}
+
 #[test]
 fn infra_retry_flag_name_matches_the_registered_constant() {
     assert_eq!(CI_INFRA_FAILURE_RETRY_FLAG, "ci_infra_failure_retry");

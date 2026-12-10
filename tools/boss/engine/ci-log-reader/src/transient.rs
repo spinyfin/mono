@@ -176,6 +176,14 @@ const AGENT_SIGNAL_REASONS: &[(&str, &str)] = &[
     ("expired", "job expired"),
 ];
 
+pub(crate) fn is_agent_loss_signal(signal_reason: Option<&str>) -> bool {
+    signal_reason.is_some_and(|reason| {
+        AGENT_SIGNAL_REASONS
+            .iter()
+            .any(|(needle, _)| reason.eq_ignore_ascii_case(needle))
+    })
+}
+
 /// Bazel exit code for `REMOTE_ERROR` (remote cache / remote execution
 /// transport failure). Distinct from `LOCAL_ENVIRONMENTAL_ERROR` (36).
 const BAZEL_REMOTE_ERROR_EXIT: i64 = 34;

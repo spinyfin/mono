@@ -524,14 +524,17 @@ impl ResolvedCiJob {
 }
 
 async fn resolve_retry_target(server: &ServerState, ci: &DiscoveredPrCi, job: &str) -> Result<ResolvedCiJob> {
-    if !ci.currently_failing {
+    let selector = (!job.trim().is_empty()).then_some(job);
+    if selector.is_none() && !ci.currently_failing {
         bail!("PR is not currently failing CI; stored failure history does not authorize a retry");
     }
-    let selector = (!job.trim().is_empty()).then_some(job);
     if selector.is_none() && ci.failures.len() != 1 {
         bail!("specify --job to select a unique failing check");
     }
     let resolved = resolve_target_job(server, ci, selector).await?;
+    if resolved.incomplete_build.is_some() && !ci.currently_failing {
+        bail!("PR is not currently failing CI; stored failure history does not authorize a retry");
+    }
     if selector.is_none() && resolved.incomplete_build.is_none() {
         bail!("--job is required when a build has a failed command");
     }
@@ -539,6 +542,9 @@ async fn resolve_retry_target(server: &ServerState, ci: &DiscoveredPrCi, job: &s
 }
 
 fn record_incomplete_build(work_db: &WorkDb, ci: &DiscoveredPrCi, resolved: &ResolvedCiJob) -> Result<()> {
+    if !ci.currently_failing {
+        return Ok(());
+    }
     let Some(build) = resolved.incomplete_build.as_ref() else {
         return Ok(());
     };
@@ -556,21 +562,15 @@ fn record_incomplete_build(work_db: &WorkDb, ci: &DiscoveredPrCi, resolved: &Res
             .is_some_and(|url| pr_url::same_pr(url, &ci.pr_url))
         {
             work_db.record_ci_failure_classification(
-                boss_work_db::CiFailureClassificationInsertInput::builder()
-                    .product_id(&item.owner.product_id)
-                    .work_item_id(&item.owner.id)
-                    .pr_url(&ci.pr_url)
-                    .head_sha(head)
-                    .check_name(&resolved.job_name)
-                    .build_id(build.number.to_string())
-                    .job_id(&resolved.job_id)
-                    .verdict("infra")
-                    .decision("awaiting_infra_retry")
-                    .matched_signature(incomplete_build::SIGNATURE)
-                    .signal_label("Build failed without a failed command")
-                    .log_excerpt(&evidence)
-                    .provider_url(&build.web_url)
-                    .build(),
+                boss_engine_merge_poller::incomplete_build_classification_input(
+                    &item.owner.product_id,
+                    &item.owner.id,
+                    &ci.pr_url,
+                    head,
+                    &resolved.job_name,
+                    build,
+                    &evidence,
+                ),
             )?;
         }
     }
@@ -607,7 +607,7 @@ fn classify_resolved_job(
             .verdict("infra")
             .source("live")
             .matched_signature(incomplete_build::SIGNATURE)
-            .signal_label("Build failed without a failed command")
+            .signal_label(incomplete_build::SIGNAL_LABEL)
             .evidence(evidence)
             .build();
     }

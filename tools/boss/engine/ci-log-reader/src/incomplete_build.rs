@@ -5,20 +5,49 @@ use anyhow::{Result, ensure};
 use crate::{BuildkiteBuild, CiLogReader, is_terminal_failure_state};
 
 pub const SIGNATURE: &str = "build_without_failed_job";
+pub const SIGNAL_LABEL: &str = "Build failed without a failed command";
+pub const DECISION: &str = "awaiting_infra_retry";
 
-/// Only terminal red builds with no current nonzero command exit qualify.
+/// Whether a non-superseded job vetoes whole-build infrastructure recovery.
+///
+/// Running/assigned/accepted jobs are still in flight. Any nonzero exit status
+/// other than `-1` is a real command failure. A terminal failure job that
+/// actually started (`started_at` set) also vetoes recovery unless it ended
+/// with an agent-loss signal (or exit `-1` on a non-`timed_out` job): a
+/// started `timed_out` job hit its command timeout and may be a real hang in
+/// the code under test, whereas an unstarted `timed_out`/`expired`/`canceled`
+/// job never ran a command.
+fn job_vetoes_build_recovery(job: &crate::BuildkiteJob) -> bool {
+    if job.retry.superseded {
+        return false;
+    }
+    if matches!(job.outcome.state.as_str(), "running" | "assigned" | "accepted") {
+        return true;
+    }
+    if job
+        .outcome
+        .exit_status
+        .is_some_and(|status| status != 0 && status != -1)
+    {
+        return true;
+    }
+    let started = job.started_at.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if started && is_terminal_failure_state(&job.outcome.state) {
+        let agent_lost = crate::transient::is_agent_loss_signal(job.outcome.signal_reason.as_deref());
+        if job.outcome.state == "timed_out" {
+            return !agent_lost;
+        }
+        return !agent_lost && job.outcome.exit_status != Some(-1);
+    }
+    false
+}
+
+/// Only terminal red builds with no current failing command qualify.
 /// Buildkite uses -1 for an agent lost before reporting an exit status.
 /// Superseded attempts are historical evidence, not the current result.
 pub fn evidence(build: &BuildkiteBuild) -> Option<String> {
     if !matches!(build.state.as_str(), "failed" | "canceled" | "cancelled")
-        || build.jobs.iter().any(|job| {
-            !job.retry.superseded
-                && (job
-                    .outcome
-                    .exit_status
-                    .is_some_and(|status| status != 0 && status != -1)
-                    || matches!(job.outcome.state.as_str(), "running" | "assigned" | "accepted"))
-        })
+        || build.jobs.iter().any(job_vetoes_build_recovery)
     {
         return None;
     }
@@ -97,7 +126,7 @@ pub async fn retry(reader: &dyn CiLogReader, build: &BuildkiteBuild) -> Result<S
                     || message.contains("can't be retried")
                     || message.contains("only failed, timed out or canceled jobs can be retried")
                 {
-                    outputs.push(reader.rebuild().await?);
+                    outputs.push(reader.retrigger(&build.number.to_string()).await?);
                     return Ok(outputs.join("\n"));
                 }
                 return Err(err);
@@ -105,7 +134,7 @@ pub async fn retry(reader: &dyn CiLogReader, build: &BuildkiteBuild) -> Result<S
         }
     }
     if outputs.is_empty() {
-        reader.rebuild().await
+        reader.retrigger(&build.number.to_string()).await
     } else {
         Ok(outputs.join("\n"))
     }
@@ -171,6 +200,54 @@ mod tests {
             assert!(evidence(&build).is_none());
         }
         build.state = "canceled".into();
+        assert!(evidence(&build).is_some());
+    }
+
+    #[test]
+    fn started_timed_out_or_terminal_job_without_agent_loss_vetoes_recovery() {
+        let mut build = BuildkiteBuild {
+            state: "failed".into(),
+            number: 400,
+            jobs: vec![BuildkiteJob {
+                id: "job-timeout".into(),
+                started_at: Some("2026-12-09T10:00:00Z".into()),
+                outcome: JobOutcome {
+                    state: "timed_out".into(),
+                    exit_status: None,
+                    signal_reason: None,
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(
+            evidence(&build).is_none(),
+            "started timed_out job without agent-loss signal must veto build recovery"
+        );
+
+        // Even with exit_status -1 (command killed on step timeout), a started
+        // timed_out job without an agent-loss signal is a command timeout.
+        build.jobs[0].outcome.exit_status = Some(-1);
+        build.jobs[0].outcome.signal_reason = Some("command_timeout".into());
+        assert!(evidence(&build).is_none());
+
+        // An explicit agent-loss signal on a started timed_out job still counts as infra.
+        build.jobs[0].outcome.signal_reason = Some("agent_lost".into());
+        assert!(evidence(&build).is_some());
+
+        // An unstarted timed_out job (timed out waiting for an agent) counts as infra.
+        build.jobs[0].started_at = None;
+        build.jobs[0].outcome.exit_status = None;
+        build.jobs[0].outcome.signal_reason = None;
+        assert!(evidence(&build).is_some());
+
+        // A started failed job without agent-loss signal and without exit -1 vetoes recovery.
+        build.jobs[0].started_at = Some("2026-12-09T10:00:00Z".into());
+        build.jobs[0].outcome.state = "failed".into();
+        assert!(evidence(&build).is_none());
+
+        // A started failed job with exit -1 (agent lost before reporting exit) counts as infra.
+        build.jobs[0].outcome.exit_status = Some(-1);
         assert!(evidence(&build).is_some());
     }
 }
