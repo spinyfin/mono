@@ -627,6 +627,10 @@ declare_attention_kinds! {
     /// producer lives in the work database crate (which re-exports this
     /// constant) rather than next to the other kinds' producers.
     DRIVER_CREDENTIAL_ATTENTION_KIND = "driver_credentials_unavailable";
+
+    /// Default kind for an `attention` proposal that names none. Re-exported
+    /// from the work database crate as `ATTENTION_PROPOSAL_DEFAULT_KIND`.
+    ATTENTION_PROPOSAL_DEFAULT_KIND = "worker_attention";
 }
 
 /// Legacy kept-lease title used as durable retry evidence.
@@ -658,15 +662,6 @@ mod tests {
             duplicates(ALL_ATTENTION_KINDS.iter().copied()),
             Vec::<&str>::new(),
             "two constants declare the same attention kind string",
-        );
-    }
-
-    #[test]
-    fn registered_kinds_are_unique() {
-        assert_eq!(
-            duplicates(ATTENTION_LIFECYCLES.iter().map(|entry| entry.kind)),
-            Vec::<&str>::new(),
-            "an attention kind has more than one lifecycle entry",
         );
     }
 

@@ -69,8 +69,9 @@ use boss_protocol::{
 };
 
 /// `work_attention_items.kind` for an `attention` proposal that did not
-/// specify its own `attention_kind`.
-pub const ATTENTION_PROPOSAL_DEFAULT_KIND: &str = "worker_attention";
+/// specify its own `attention_kind`. Declared in storage-values so it is
+/// registered with the other attention kinds.
+pub use boss_engine_storage_values::attention_kinds::ATTENTION_PROPOSAL_DEFAULT_KIND;
 
 /// Whether [`apply_in_transaction`] runs synchronously at submission
 /// (`AutoApply`), the proposal stays `proposed` for a later/human

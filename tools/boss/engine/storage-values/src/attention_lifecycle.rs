@@ -164,6 +164,11 @@ pub const ATTENTION_LIFECYCLES: &[AttentionLifecycle] = &[
         "A fresh authenticated provider probe clears the driver hold and resolves its execution attentions; another driver starting work is not evidence of recovery.",
     ),
     entry(
+        ATTENTION_PROPOSAL_DEFAULT_KIND,
+        ClearedBy::HumanDecision,
+        "A worker raised a free-form attention proposal without naming a kind; only a human can judge whether what it describes has been dealt with.",
+    ),
+    entry(
         CI_MERGE_REBASE_FAILED_ATTENTION_KIND,
         ClearedBy::ProducerReconciles,
         "The Merge handler resolves it once a later merge request (GitHub auto-merge or Trunk submit) is accepted for the work item; the rebase failure it reports is then superseded.",
