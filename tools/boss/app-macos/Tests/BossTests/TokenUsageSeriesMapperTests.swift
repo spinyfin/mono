@@ -524,6 +524,32 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
         XCTAssertTrue(mapper.hoverUsd(0).rows.first?.value.hasPrefix("est. $1.50") == true)
     }
 
+    func testPerPrUsdUsesEngineRatioAndKeepsFloorAndGaps() {
+        let normal = measurement(usd: 6, usdPartial: false)
+        let floor = measurement(usd: 4, usdPartial: true)
+        let zeroPr = measurement(usd: 3, usdPartial: false)
+        let mapper = makeMapper(report(buckets: [
+            (day0, [cell(measurement: normal, ratios: UsageRatios(usdPerPr: 2), prs: 3)]),
+            (day0 + day, [cell(measurement: floor, ratios: UsageRatios(usdPerPr: 4), prs: 1)]),
+            (day0 + 2 * day, [cell(measurement: zeroPr, ratios: UsageRatios(), prs: 0)]),
+        ]))
+        XCTAssertEqual(mapper.usdBars(.total).map(\.value), [6, 4, 3])
+        XCTAssertEqual(mapper.usdBars(.perPr).map(\.value), [2, 4], "zero-PR bucket draws no bar, not $0")
+        let flags = mapper.usdFlags(.perPr)
+        XCTAssertEqual(flags.map(\.bucketIndex), [1, 2])
+        XCTAssertEqual(flags.map(\.kind), [.floor, .noData])
+        XCTAssertEqual(mapper.hoverUsd(0, normalizer: .perPr).rows.first?.value, "est. $2.00 / PR")
+        XCTAssertEqual(mapper.hoverUsd(1, normalizer: .perPr).rows.first?.value, "est. $4.00 / PR (floor)")
+        XCTAssertEqual(mapper.hoverUsd(2, normalizer: .perPr).rows.first?.value, "no value (no PR finished or not priced)")
+    }
+
+    func testUsdNormalizerDefaultsToTotalAndCaptionKeepsEstimateWording() {
+        XCTAssertEqual(TokenUsageOverTimeInitial().usdNormalizer, .total)
+        XCTAssertEqual(UsageUsdNormalizer.allCases.map(\.title), ["Total", "Per PR"])
+        XCTAssertTrue(UsageUsdNormalizer.perPr.caption.hasPrefix("ESTIMATE, not billing truth."))
+        XCTAssertTrue(UsageUsdNormalizer.perPr.caption.contains("distinct PRs"))
+    }
+
     func testSubscriptionEstimateCellIsDrawnAndNamedInHover() {
         var grokOnly = measurement(measured: 2, total: 2, tokens: 800, cacheWrite: nil, partial: true, usd: 0.40, usdPartial: false)
         grokOnly.subscriptionEstimatedUsd = 0.40

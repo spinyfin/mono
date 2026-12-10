@@ -406,6 +406,10 @@ pub fn build_usage_series_report(
                         .then(|| derived.tasks_completed_cost.total_tokens as f64 / derived.tasks_completed as f64);
                     let tokens_per_pr = (worker_runs_measured > 0 && derived.distinct_prs > 0)
                         .then(|| worker_tokens as f64 / derived.distinct_prs as f64);
+                    let usd_per_pr = measurement
+                        .estimated_usd
+                        .filter(|_| derived.distinct_prs > 0)
+                        .map(|usd| usd / derived.distinct_prs as f64);
 
                     UsageCell::builder()
                         .distinct_prs(derived.distinct_prs)
@@ -419,6 +423,7 @@ pub fn build_usage_series_report(
                                 .maybe_tokens_per_completed_task(tokens_per_completed_task)
                                 .maybe_tokens_per_pr(tokens_per_pr)
                                 .maybe_tokens_per_run(tokens_per_run)
+                                .maybe_usd_per_pr(usd_per_pr)
                                 .build(),
                         )
                         .tasks_completed(derived.tasks_completed)

@@ -24,6 +24,7 @@ struct UsageRatios: Codable, Equatable, Hashable, Sendable {
     var tokensPerCompletedTask: Double?
     var tokensPerPr: Double?
     var tokensPerRun: Double?
+    var usdPerPr: Double?
 }
 
 /// One `(bucket, group)` cell. Emitted only when the group has at least one

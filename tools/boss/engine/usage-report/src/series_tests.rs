@@ -1343,3 +1343,69 @@ fn coordinator_hour_slices_stay_out_of_the_tokens_per_run_normalizer() {
     assert!(coordinator_note.detail.contains("hourly/model slices"));
     assert!(coordinator_note.detail.contains("worker work only"));
 }
+
+#[test]
+fn usd_per_pr_uses_the_shared_distinct_pr_count_and_stays_empty_without_prs() {
+    let q = UsageSeriesQuery {
+        bucket: Some(UsageBucketWidth::Day),
+        group_by: None,
+        ..series_query(DAY0, DAY0 + 3 * DAY)
+    };
+    let priced_run = |id: &str, exec_id: &str, at: i64| {
+        let mut r = with_tokens(
+            run(id, exec_id, "t1", at),
+            Some(100),
+            Some(10),
+            Some(0),
+            Some(0),
+            Some(1_000),
+        );
+        r.run_model = Some("claude-opus".to_owned());
+        r
+    };
+    // Day 0: $1.00 per run, two runs, two executions sharing one PR plus one more PR -> 2 PRs.
+    let mut e1 = exec("e1", "t1", "completed", DAY0 + 40);
+    e1.execution_pr_url = Some("https://github.com/org/repo/pull/1".to_owned());
+    let mut e2 = exec("e2", "t1", "completed", DAY0 + 50);
+    e2.execution_pr_url = Some("https://github.com/org/repo/pull/1".to_owned());
+    let mut e3 = exec("e3", "t1", "completed", DAY0 + 60);
+    e3.execution_pr_url = Some("https://github.com/org/repo/pull/2".to_owned());
+    // Day 1: priced run but no PR finishes -> no per-PR value.
+    // Day 2: one PR, one priced and one unpriced run -> floor, still a per-PR value.
+    let mut e4 = exec("e4", "t1", "completed", DAY0 + 2 * DAY + 40);
+    e4.execution_pr_url = Some("https://github.com/org/repo/pull/3".to_owned());
+    let mut unpriced = priced_run("r5", "e5", DAY0 + 2 * DAY + 20);
+    unpriced.run_model = Some("<synthetic>".to_owned());
+    let recs = UsageSeriesRecords {
+        runs: vec![
+            priced_run("r1", "e1", DAY0 + 10),
+            priced_run("r2", "e2", DAY0 + 20),
+            priced_run("r3", "e3", DAY0 + DAY + 10),
+            priced_run("r4", "e4", DAY0 + 2 * DAY + 10),
+            unpriced,
+        ],
+        finished_executions: vec![e1, e2, e3, e4],
+        tasks: vec![task("t1", "t1", None)],
+    };
+    let pricer = |model: &str, _tokens: PricedTokens| (model != "<synthetic>").then_some(1.0);
+    let report = build_usage_series_report(&q, &recs, Some(&pricer));
+    let cells: Vec<_> = report.buckets.iter().map(|b| &b.cells[0]).collect();
+    assert_eq!(cells.len(), 3);
+
+    assert_eq!(cells[0].distinct_prs, 2);
+    assert_eq!(cells[0].measurement.estimated_usd, Some(2.0));
+    approx(cells[0].ratios.usd_per_pr, 1.0);
+
+    assert_eq!(cells[1].distinct_prs, 0);
+    assert_eq!(
+        cells[1].ratios.usd_per_pr, None,
+        "zero PRs is a gap, not $0 or a divide"
+    );
+
+    assert_eq!(cells[2].distinct_prs, 1);
+    assert!(
+        cells[2].measurement.estimated_usd_partial,
+        "unpriced run keeps the floor flag"
+    );
+    approx(cells[2].ratios.usd_per_pr, 1.0);
+}

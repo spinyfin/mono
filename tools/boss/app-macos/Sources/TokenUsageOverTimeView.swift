@@ -16,6 +16,7 @@ struct TokenUsageHover: Equatable, Sendable {
 /// show a specific card configuration; the window uses the defaults.
 struct TokenUsageOverTimeInitial: Equatable, Sendable {
     var normalizer: UsageNormalizer = .perRun
+    var usdNormalizer: UsageUsdNormalizer = .total
     var workMetric: UsageWorkMetric?
     var tokensByClass = true
     var hover: TokenUsageHover?
@@ -68,6 +69,7 @@ struct TokenUsageOverTimeView: View {
     @State private var tokensByClass: Bool
     @State private var workMetric: UsageWorkMetric?
     @State private var normalizer: UsageNormalizer
+    @State private var usdNormalizer: UsageUsdNormalizer
     @State private var hover: TokenUsageHover?
 
     init(
@@ -86,6 +88,7 @@ struct TokenUsageOverTimeView: View {
         _tokensByClass = State(initialValue: initial.tokensByClass)
         _workMetric = State(initialValue: initial.workMetric)
         _normalizer = State(initialValue: initial.normalizer)
+        _usdNormalizer = State(initialValue: initial.usdNormalizer)
         _hover = State(initialValue: initial.hover)
     }
 
@@ -301,20 +304,26 @@ struct TokenUsageOverTimeView: View {
     private func usdCard(_ mapper: UsageSeriesMapper) -> some View {
         UsageChartCard(
             row: .estimate,
-            title: "Estimated USD",
-            subtitle: "ESTIMATE, not billing truth. Includes API-equivalent estimates for subscription drivers. Unpriceable and credit-billed runs are not priced."
+            title: usdNormalizer == .perPr ? "Estimated USD per PR" : "Estimated USD",
+            subtitle: usdNormalizer.caption
         ) {
-            EmptyView()
+            Picker("USD normalizer", selection: $usdNormalizer) {
+                ForEach(UsageUsdNormalizer.allCases) { each in
+                    Text(each.title).tag(each)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 150)
         } content: {
             barChart(
                 mapper,
                 card: .usd,
-                bars: mapper.usdBars(),
-                flags: mapper.usdFlags(),
+                bars: mapper.usdBars(usdNormalizer),
+                flags: mapper.usdFlags(usdNormalizer),
                 includeCompletedTaskShade: false,
-                emptyMessage: "No bucket has a priced run.",
+                emptyMessage: usdNormalizer == .perPr ? "No bucket has a priced run and a finished PR." : "No bucket has a priced run.",
                 dollarAxis: true,
-                readout: { mapper.hoverUsd($0) }
+                readout: { mapper.hoverUsd($0, normalizer: usdNormalizer) }
             )
         }
     }

@@ -55,6 +55,33 @@ enum UsageNormalizer: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// The Estimated USD card's normalization. The tokens card offers five
+/// normalizers; dollars have an engine ratio only for per-PR, so the card
+/// offers Total and Per PR. Total is the default (the card's existing view).
+enum UsageUsdNormalizer: String, CaseIterable, Identifiable, Sendable {
+    case total
+    case perPr
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .total: return "Total"
+        case .perPr: return "Per PR"
+        }
+    }
+
+    var caption: String {
+        let estimate = "ESTIMATE, not billing truth. Includes API-equivalent estimates for subscription drivers. Unpriceable and credit-billed runs are not priced."
+        switch self {
+        case .total:
+            return estimate
+        case .perPr:
+            return "\(estimate) Per PR: the bucket's estimated USD divided by the distinct PRs of executions that finished in it, the same count as the tokens chart. Buckets with no PR show no value."
+        }
+    }
+}
+
 /// One of the four counts on the work-volume card.
 enum UsageWorkMetric: String, CaseIterable, Identifiable, Sendable {
     case runs
@@ -585,11 +612,11 @@ struct UsageSeriesMapper {
 
     // MARK: - USD card
 
-    func usdBars() -> [UsageBarPoint] {
+    func usdBars(_ normalizer: UsageUsdNormalizer = .total) -> [UsageBarPoint] {
         var points: [UsageBarPoint] = []
         for (index, bucket) in report.buckets.enumerated() {
             for cell in bucket.cells {
-                if let usd = cell.measurement.estimatedUsd {
+                if let usd = usdValue(cell, normalizer) {
                     points.append(bar(index, seriesKey: cell.group, series: groupLabel(cell.group), value: usd))
                 }
             }
@@ -597,10 +624,20 @@ struct UsageSeriesMapper {
         return points
     }
 
-    func usdFlags() -> [UsageBucketFlag] {
+    private func usdValue(_ cell: UsageCell, _ normalizer: UsageUsdNormalizer) -> Double? {
+        switch normalizer {
+        case .total: return cell.measurement.estimatedUsd
+        case .perPr: return cell.ratios.usdPerPr
+        }
+    }
+
+    func usdFlags(_ normalizer: UsageUsdNormalizer = .total) -> [UsageBucketFlag] {
         flags { cell in
             if cell.measurement.estimatedUsd == nil {
                 return .noData(unmeasured: cell.measurement, noun: "priced runs")
+            }
+            if normalizer == .perPr && cell.ratios.usdPerPr == nil {
+                return .noData(unmeasured: cell.measurement, noun: "finished PRs")
             }
             return cell.measurement.estimatedUsdPartial
                 ? .floor("some runs could not be priced (gross input, unknown model or incomplete tokens)")
@@ -687,9 +724,20 @@ struct UsageSeriesMapper {
         }
     }
 
-    func hoverUsd(_ index: Int) -> UsageHoverReadout {
+    func hoverUsd(_ index: Int, normalizer: UsageUsdNormalizer = .total) -> UsageHoverReadout {
         readout(index) { cell in
             let label = groupLabel(cell.group)
+            if normalizer == .perPr {
+                guard let perPr = cell.ratios.usdPerPr else {
+                    return UsageHoverRow(label: label, value: "no value (no PR finished or not priced)", seriesKey: cell.group)
+                }
+                let suffix = cell.measurement.estimatedUsdPartial ? " (floor)" : ""
+                return UsageHoverRow(
+                    label: label,
+                    value: TokenUsageFormatter.usdAmount(perPr) + " / PR" + suffix,
+                    seriesKey: cell.group
+                )
+            }
             let fallbackCause: String?
             if cell.measurement.runsExcludedCreditBilled > 0 {
                 fallbackCause = "credit_billed_unpriced"

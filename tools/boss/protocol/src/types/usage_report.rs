@@ -1524,6 +1524,11 @@ pub struct UsageRatios {
     /// coordinator hour slices are not units of work, so they are left out of
     /// both the tokens and the run count.
     pub tokens_per_run: Option<f64>,
+    /// Bucket's `estimated_usd / distinct_prs`, using the same distinct-PR
+    /// count as `tokens_per_pr`. `None` when the bucket has no PR or no
+    /// priced runs; the cell's `estimated_usd_partial` still marks a floor.
+    #[serde(default)]
+    pub usd_per_pr: Option<f64>,
 }
 
 /// One `(bucket, group)` cell in [`UsageBucket::cells`]. Emitted only when the
