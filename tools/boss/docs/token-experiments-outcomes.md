@@ -6,7 +6,7 @@ A living register of every token-reduction experiment: what it is, where it stan
 - **How they are built, assigned and read:** [the experiments design](designs/token-consumption-reduction-experiments.md), section 9 for the list and section 10 for the enable order.
 - **How to start, split, stop and read one:** [the experiments reference](token-experiments.md), which has a full table per experiment.
 
-**As of:** 2026-12-06 about 19:40 CST for the repo owner's adoption of `delta_rereview` and `codex_review_sol`, from readouts taken at 19:33 CST. Other sections retain their dated decisions and readouts; figures without a newer date remain the 2026-12-01 20:25 CT all-time readout.
+**As of:** 2026-12-09 evening CST for the repo owner's adoption of `ci_as_build`, from the all-time readout taken at about 18:45 CST. Other sections retain their dated decisions and readouts; figures without a newer date remain the 2026-12-01 20:25 CT all-time readout.
 
 **Decision approach (2026-12-03).** Cost decisions may use run-level tokens in the experiment's own stage, with family-level quality metrics monitored after adoption. Consistent large stage-specific savings with low quality risk can support adoption without waiting for quality sample thresholds.
 
@@ -43,6 +43,7 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | `min_review_changed_lines`         | Not in the running build         | None                                                       | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                        |
 | `terse_worker_output`              | retired                          | Replaced by `terse_worker_output_instructions`, 2026-12-02 | Prompt placement was weak in a controlled Codex test: narration −50%, not −100%. Recorded arms still read.                      |
 | `terse_worker_output_instructions` | off: called a failure 2026-12-05 | Failure (neutral; cannot move cost)                        | Narration is ~3-5% of output; output ~0.5% of tokens / ~20% of cost; ceiling ~1% of cost                                        |
+| `ci_as_build`                      | Adopted (all eligible families)  | Success, approved 2026-12-09                               | Estimated cost/merged family −$1.87; median time to ready −11m 49s; driver mix and arm balance caveats below.                   |
 | Others                             | Open PR or proposed              | None                                                       | See [Not yet registered](#not-yet-registered).                                                                                  |
 
 ## Registered experiments
@@ -381,13 +382,43 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 <a id="ci_as_build"></a>
 
-### `ci_as_build`
+### `ci_as_build` (success: adopted 2026-12-09)
 
-- **Lane:** `worker_prompt` (registered after `blocking_waits` and `terse_worker_output_instructions`, so it is held while either is splitting).
-- **What it is:** in Bazel repositories with Buildkite CI, treated implementation and conflict-resolution workers skip the full local build and test before pushing; they push and monitor the PR's CI as their build, fixing failures in the same session until it is green. See [`token-experiments.md`](token-experiments.md#ci_as_build).
-- **Status:** registered, `off` (ships inert). The owner switches `ci_as_build` on to start a split.
-- **Outcome so far:** none.
-- **Decision:** none. Compare median time to ready (first poll that saw the PR ready for review) and tokens per merged family per arm, within one driver only.
+- **Lane:** `worker_prompt` (registered after `blocking_waits` and `terse_worker_output_instructions`; treating every family does not hold the lane).
+- **What it is:** treated Standard implementation and conflict-resolution workers in local Bazel workspaces with a `.buildkite` directory skip the full local build/test pass before pushing and after a rebase. They push, wait with `gh pr checks <pr-number> --watch` in the same session, read failing logs, and fix and push until CI is green. Individual local targets remain allowed; the pre-push lint gate is unchanged. Source: [flag registration](../engine/feature-flags/src/flags/ci_as_build.rs) and [treatment prompt and eligibility](../engine/execution-runner/src/runner/prompt/ci_as_build.rs). See also [the experiment reference](token-experiments.md#ci_as_build).
+- **Status:** adopted for every eligible family; the repo owner is turning it on for everyone (`ci_as_build` on, `ci_as_build_ab_split` off, with `token_experiments` on). The flag remains registered with an off default; this is an adoption decision, not removal of the experiment or a code change.
+- **Outcome at the decision:** `boss cost experiment ci_as_build`, all-time, taken 2026-12-09 at about 18:45 CST. Estimated cost is API list price, not billing. Deltas are treatment minus control.
+
+| Metric                                  | Treatment            | Control               | Delta                                       |
+| --------------------------------------- | -------------------- | --------------------- | ------------------------------------------- |
+| Families                                | 99                   | 109                   | Binomial p=0.53; guardrail sample reached   |
+| Estimated cost per merged family        | —                    | —                     | −$1.87 (median −$1.89; trimmed mean −$3.66) |
+| `filed_work` estimated cost per run     | $8.68 (median $4.43) | $11.49 (median $6.11) | —                                           |
+| `filed_work` runs per qualifying family | 1.41                 | 1.30                  | —                                           |
+| Merge rate                              | —                    | —                     | +8.0 pp                                     |
+| First-CI pass rate                      | —                    | —                     | +5.1 pp                                     |
+| CI-fix loops per family                 | —                    | —                     | −0.06                                       |
+| Revisions per family                    | —                    | —                     | −0.36                                       |
+| Revisions per merged PR                 | —                    | —                     | −0.15                                       |
+| Review findings per PR                  | —                    | —                     | −1.01                                       |
+| Post-merge follow-ups per merged PR     | —                    | —                     | +0.04                                       |
+| Median time to ready                    | —                    | —                     | −11m 49s                                    |
+| Median time to merge                    | —                    | —                     | +2h 15m                                     |
+
+**Time-to-merge caveat:** the +2h 15m gap is very likely a driver-mix confound rather than a treatment effect: almost all of it occurs after the PR is ready, while waiting for hand merge. Merged treatment families were 43% agy / 25% codex, versus 25% agy / 56% codex in control. Agy families take about 17–18h to merge in both arms, versus about 6h for codex. Within-driver medians were:
+
+| Driver | Treatment   | Control    | Reported delta   |
+| ------ | ----------- | ---------- | ---------------- |
+| agy    | 18.4h       | 16.8h      | +1.5h            |
+| codex  | 6.3h        | 6.7h       | −0.4h            |
+| grok   | 7.1h        | 10.0h      | −2.9h            |
+| claude | 15.9h (n=6) | 1.3h (n=3) | Too few families |
+
+Reweighting to a common driver mix puts the gap at about −0.2h to +0.6h. These are reported rounded values, not evidence of a causal merge-time regression.
+
+**Open measurement question:** arm balance was off in ways family-hash assignment should not produce: codex-first families were 26 treatment versus 57 control (p=0.0009), and non-Boss-product families were 11 versus 1 (those repositories may not be eligible). The cause was not determined. The overall family-count p=0.53 does not resolve these subgroup imbalances; interpret pooled comparisons with that limitation.
+
+**Decision:** **Success; adoption for every eligible family approved by the repo owner on 2026-12-09** (evening CST). Lower estimated cost and faster readiness, with the recorded quality guardrails, supported adoption. Keep the driver-mix caveat and unexplained arm imbalance alongside this conclusion.
 
 <a id="ci_as_checkleft"></a>
 
