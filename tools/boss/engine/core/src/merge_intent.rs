@@ -19,10 +19,11 @@ use std::sync::{LazyLock, Mutex};
 
 use boss_execution_contracts::ExecutionPublisher;
 use boss_protocol::{
-    MERGE_INTENT_LAPSED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED,
+    MERGE_INTENT_INVALIDATED, MERGE_INTENT_LAPSED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED,
     MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION, MERGE_INTENT_REASON_NO_DECISION,
-    MERGE_INTENT_REASON_REMERGE_LIMIT, MERGE_INTENT_REASON_REMERGE_REFUSED, MERGE_INTENT_REASON_REMERGE_UNANSWERED,
-    MergeIntent, ReviewSection, Task, WorkItem,
+    MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_REMERGE_LIMIT,
+    MERGE_INTENT_REASON_REMERGE_REFUSED, MERGE_INTENT_REASON_REMERGE_UNANSWERED,
+    MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX, MergeIntent, ReviewSection, Task, WorkItem,
 };
 
 use crate::merge_mechanism::MergeMechanism;
@@ -91,6 +92,9 @@ enum RemergeBasis {
     Unchanged,
     /// A verified repair must pass the semantic comparison before submission.
     Repair,
+    /// An automatic PR review-finding revision must pass the stricter
+    /// minor-change significance review against the originally approved head.
+    ReviewFix,
 }
 
 impl RemergeBasis {
@@ -98,6 +102,7 @@ impl RemergeBasis {
         match self {
             Self::Unchanged => "pr_unchanged",
             Self::Repair => "repair",
+            Self::ReviewFix => "review_fix",
         }
     }
 }
@@ -172,14 +177,18 @@ enum Outcome {
 struct Facts {
     /// The fixes it started since the merge was requested.
     remediation: MergeIntentRemediation,
-    /// A finished repair records the current head. A started or failed
-    /// attempt alone cannot account for it. Semantic review compares the
-    /// whole repaired patch with the original approval before submission.
+    /// A finished repair (or automatic review-finding revision when enabled)
+    /// records the current head. A started or failed attempt alone cannot
+    /// account for it. Semantic review compares the whole repaired patch with
+    /// the original approval before submission.
     head_accounted_for: bool,
     /// The product merges through GitHub directly, so the engine can request
     /// the merge again. A Trunk product is resubmitted by its own standing
     /// submission; once that has ended there is nothing here to resubmit it.
     can_remerge: bool,
+    /// Whether the kill switch `merge_intent_keep_minor_review_fix` is enabled.
+    /// Default false falls back to ending the request on any review-finding revision.
+    keep_minor_review_fix: bool,
 }
 
 fn short(sha: &str) -> &str {
@@ -227,22 +236,42 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Out
             decided_head_sha: current_head.map(str::to_owned),
         });
     };
+    let has_review_fix = remediation.review_fix_revisions > 0
+        || intent.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX);
+    if has_review_fix && !facts.keep_minor_review_fix {
+        return Outcome::Return(MergeIntentEnd {
+            status: MERGE_INTENT_INVALIDATED,
+            reason: MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
+            detail: Some(
+                "Merge request ended: the automatic review asked for changes after the merge was requested. Review the result, then merge again."
+                    .to_owned(),
+            ),
+            decided_head_sha: current_head.map(str::to_owned),
+        });
+    }
     let unchanged = approved == current;
-    let started = remediation.ci_fixes > 0 || remediation.conflict_resolutions > 0;
+    let started = remediation.ci_fixes > 0 || remediation.conflict_resolutions > 0 || has_review_fix;
     let fixes = started && facts.head_accounted_for;
     // The request sticks when the PR is what was approved, or when only the
     // engine's own fixes changed it and semantic review can judge the
     // result. A head that moved with no fix to account for it never does.
     // A new head from an accounted repair is compared even when this product
     // does not merge through GitHub: a SHA change is not itself a review.
-    let basis = if unchanged && fixes {
+    // Whenever a review-finding revision ran since approval, require the
+    // stricter ReviewFix significance gate even if a CI or conflict repair
+    // also ran afterward.
+    let basis = if unchanged && (fixes || has_review_fix) {
         Some(RemergeBasis::Unchanged)
+    } else if fixes && has_review_fix {
+        Some(RemergeBasis::ReviewFix)
     } else if fixes {
         Some(RemergeBasis::Repair)
     } else {
         None
     };
-    if let Some(basis) = basis.filter(|b| facts.can_remerge || *b == RemergeBasis::Repair) {
+    if let Some(basis) =
+        basis.filter(|b| facts.can_remerge || matches!(*b, RemergeBasis::Repair | RemergeBasis::ReviewFix))
+    {
         if facts.can_remerge
             && intent.automatic_merges >= MAX_AUTOMATIC_MERGES
             && intent.decided_head_sha.as_deref().unwrap_or(approved) == current
@@ -348,7 +377,21 @@ pub async fn settle_after_clean_probe(
     executor: &dyn DirectMergeExecutor,
     review: &dyn boss_engine_merge_intent_review::RepairReview,
 ) {
-    match settle(db, candidate, executor, review).await {
+    settle_after_clean_probe_with_review_fix(db, publisher, candidate, executor, review, false).await;
+}
+
+/// Like [`settle_after_clean_probe`], passing the live `merge_intent_keep_minor_review_fix`
+/// kill-switch state so held human merge requests can run review-fix significance
+/// review when enabled and fall back immediately to ending the request when disabled.
+pub async fn settle_after_clean_probe_with_review_fix(
+    db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    candidate: &PendingMergeCheck,
+    executor: &dyn DirectMergeExecutor,
+    review: &dyn boss_engine_merge_intent_review::RepairReview,
+    keep_minor_review_fix: bool,
+) {
+    match settle_with_options(db, candidate, executor, review, keep_minor_review_fix).await {
         Ok(Some(Settled::Ended(end))) => {
             // Logged where every ending is, at once, so one made here and one
             // a trigger made read the same in the engine log.
@@ -415,11 +458,27 @@ pub async fn settle_after_clean_probe(
     }
 }
 
+#[cfg(test)]
 async fn settle(
     db: &WorkDb,
     candidate: &PendingMergeCheck,
     executor: &dyn DirectMergeExecutor,
     review: &dyn boss_engine_merge_intent_review::RepairReview,
+) -> anyhow::Result<Option<Settled>> {
+    settle_with_options(db, candidate, executor, review, false).await
+}
+
+/// Settle a human's standing merge request after a clean probe.
+///
+/// Auto-merge-intent consistency: once `merge_intents` carries provenance,
+/// `origin = 'automatic'` rows must never enter repair or review-fix
+/// continuation here; every head move revokes automatic authorization.
+async fn settle_with_options(
+    db: &WorkDb,
+    candidate: &PendingMergeCheck,
+    executor: &dyn DirectMergeExecutor,
+    review: &dyn boss_engine_merge_intent_review::RepairReview,
+    keep_minor_review_fix: bool,
 ) -> anyhow::Result<Option<Settled>> {
     let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
         return Ok(None);
@@ -561,17 +620,29 @@ async fn settle(
     let facts = Facts {
         remediation: db.merge_intent_remediation(&intent)?,
         head_accounted_for: match current_head.as_deref() {
-            Some(head) => db.merge_intent_repaired_head(&intent, head)?,
+            Some(head) => {
+                db.merge_intent_repaired_head(&intent, head)?
+                    || (keep_minor_review_fix && db.merge_intent_review_fix_head_accounted(&intent, head)?)
+            }
             None => false,
         },
         can_remerge: merges_directly(db, &candidate.product_id),
+        keep_minor_review_fix,
     };
     match decide(&intent, current_head.as_deref(), facts) {
         Outcome::Wait => {
             observe_wait(db, &candidate.work_item_id, "waiting_for_ci_fix");
             Ok(None)
         }
-        Outcome::Return(end) => {
+        Outcome::Return(mut end) => {
+            if end.reason == MERGE_INTENT_REASON_NON_REMEDIATION_REVISION
+                && let Ok(ctx) = db.merge_intent_review_fix_context(&intent)
+                && let Some(name) = ctx.latest_revision_name
+            {
+                end.detail = Some(format!(
+                    "Merge request ended: the automatic review asked for changes after the merge was requested. The revision that ended this request was “{name}”. Review the result, then merge again."
+                ));
+            }
             forget_unanswered_remerges(&intent.id);
             let ended = db.end_merge_intent(&intent.id, &end)?;
             if ended && let Some(parked) = parked_trunk {
@@ -583,10 +654,22 @@ async fn settle(
             Ok(ended.then_some(Settled::Ended(end)))
         }
         Outcome::Remerge { head, basis } => {
-            if intent.approved_head_sha.as_deref() != Some(&head)
-                && !continuation::assess(db, &intent, &head, review).await?
-            {
-                return Ok(Some(Settled::ReviewProgress));
+            if intent.approved_head_sha.as_deref() != Some(&head) {
+                let approved_to_continue = match basis {
+                    RemergeBasis::ReviewFix => continuation::assess_review_fix(db, &intent, &head, review).await?,
+                    RemergeBasis::Repair | RemergeBasis::Unchanged => {
+                        continuation::assess(db, &intent, &head, review).await?
+                    }
+                };
+                if !approved_to_continue {
+                    return Ok(Some(Settled::ReviewProgress));
+                }
+            } else if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX) {
+                db.record_merge_intent_review_fix_continued(
+                    &intent.id,
+                    &head,
+                    "No authored changes were introduced after the approved head.",
+                )?;
             }
             if !facts.can_remerge {
                 if let Some(trunk) = parked_trunk.as_ref() {
@@ -801,3 +884,7 @@ mod continuation;
 #[cfg(test)]
 #[path = "merge_intent_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "merge_intent_review_fix_tests.rs"]
+mod review_fix_tests;

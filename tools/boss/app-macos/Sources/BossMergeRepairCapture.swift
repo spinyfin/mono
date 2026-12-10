@@ -30,6 +30,22 @@ enum BossMergeRepairCapture {
         return WorkCardStatus.build(task: task, context: WorkCardSnapshotContext(column: .review)).first { $0.id == .merge }!
     }
 
+    static func reviewFixPopoverStatus(
+        summary: String,
+        detail: String,
+        tone: String,
+        repairReview: WorkMergeRepairReview?
+    ) -> WorkCardStatus {
+        var task = WorkTask(id: "review-fix-\(summary)", productID: "fixture", projectID: nil,
+                            kind: "chore", name: "Review fix merge status", description: "", status: "in_review",
+                            priority: "medium", ordinal: nil, prURL: "https://github.com/spinyfin/mono/pull/4330",
+                            deletedAt: nil, createdAt: "", updatedAt: "")
+        task.mergePopoverStatus = WorkMergePopoverStatus(
+            repairReview: repairReview, summary: summary, detail: detail, tone: tone
+        )
+        return WorkCardStatus.build(task: task, context: WorkCardSnapshotContext(column: .review)).first { $0.id == .merge }!
+    }
+
     static func start(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         if CommandLine.arguments.contains("--capture-merge-review-details") {
@@ -38,6 +54,60 @@ enum BossMergeRepairCapture {
                 actions: MergeRepairReviewActions(workItemID: "fixture", presentConfirmation: {}, merge: {}, requestRevision: {})
             )
             capture(detailWindow, path: path)
+            return
+        }
+        if CommandLine.arguments.contains("--capture-review-fix-popovers") {
+            let heldStatus = reviewFixPopoverStatus(
+                summary: "Merge: held for review fix",
+                detail: "Boss is addressing automatic review findings. Your merge request is held and will continue automatically if the fix is minor.",
+                tone: "progress",
+                repairReview: nil
+            )
+            let continuedStatus = reviewFixPopoverStatus(
+                summary: "Merge: continued",
+                detail: "Merge continued: the review fix was minor — Clarified the retry wording in `client.rs`.\nYou do not need to request the merge again.",
+                tone: "progress",
+                repairReview: nil
+            )
+            let significantReview = WorkMergeRepairReview(
+                summary: "The review fix is too significant to continue automatically because it changed 6 files (limit is 3) and changed 448 lines (limit is 60).",
+                items: [
+                    .init(file: "tools/boss/engine/core/src/merge_intent_continuation.rs", description: "Changed as part of an over-threshold automatic review fix"),
+                    .init(file: "tools/boss/engine/work-db/src/merge_intent_continuation.rs", description: "Modifies a public API signature or wire contract"),
+                    .init(file: "tools/boss/engine/work-db/src/merge_intent_decision.rs", description: "Changed as part of an over-threshold automatic review fix"),
+                    .init(file: "tools/boss/engine/work-db/src/merge_popover.rs", description: "Changed as part of an over-threshold automatic review fix"),
+                ],
+                detail: "The review fix changed 6 files and 448 lines across the PR.",
+                primaryConcern: "The review fix changed a public API signature or contract, changed 6 files (limit is 3), and changed 448 lines (limit is 60)."
+            )
+            let significantStatus = reviewFixPopoverStatus(
+                summary: "Merge: review needed",
+                detail: (significantReview.primaryConcern ?? significantReview.summary) + "\nInspect the file differences below. Accept the fix and request the merge, or request a revision.",
+                tone: "attention",
+                repairReview: significantReview
+            )
+            let view = VStack(alignment: .leading, spacing: 16) {
+                Text("Review-finding fix merge popovers").font(.title2.bold())
+                HStack(alignment: .top, spacing: 16) {
+                    VStack(alignment: .leading) {
+                        Text("Held during review fix").font(.headline)
+                        WorkCardStatusPopoverContent(status: heldStatus)
+                    }
+                    VStack(alignment: .leading) {
+                        Text("Minor fix continued").font(.headline)
+                        WorkCardStatusPopoverContent(status: continuedStatus)
+                    }
+                    VStack(alignment: .leading) {
+                        Text("Significant fix needs review (PR #4330)").font(.headline)
+                        WorkCardStatusPopoverContent(status: significantStatus)
+                    }
+                }
+            }.padding(20)
+            let captureWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1260, height: 420),
+                                         styleMask: [.titled], backing: .buffered, defer: false)
+            captureWindow.title = "Boss [agent capture]"
+            captureWindow.contentView = NSHostingView(rootView: view)
+            capture(captureWindow, path: path)
             return
         }
         let view = VStack(alignment: .leading, spacing: 16) {

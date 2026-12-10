@@ -1201,3 +1201,48 @@ fn conflict_messages_do_not_reuse_unrelated_block_details() {
         Some(r#"{"source":"conflict_resolution","paused_label":"Automatic conflict resolution failed."}"#.into());
     assert!(!resolve(&task, None).detail.contains("download"));
 }
+
+#[test]
+fn review_fix_hold_and_minor_continuation_popovers_are_clear() {
+    let mut held = card();
+    held.has_in_progress_revision = true;
+    intent_with(
+        &mut held,
+        "active",
+        Some(boss_protocol::MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX),
+        Some("Merge requested: waiting for automatic review fix"),
+        None,
+    );
+    let result = resolve(&held, None);
+    assert_eq!(result.summary, "Merge: held for review fix");
+    assert_eq!(result.tone, "progress");
+    assert!(result.detail.contains("continue automatically if the fix is minor"));
+
+    held.has_in_progress_revision = false;
+    held.ci_required_state = Some("in_progress".into());
+    let waiting_ci = resolve(&held, None);
+    assert_eq!(waiting_ci.summary, "Merge: waiting for checks");
+    assert_eq!(waiting_ci.tone, "progress");
+    assert!(waiting_ci.detail.contains("after the review fix"));
+
+    let mut continued = card();
+    continued.merge_queue_state = Some("queued".into());
+    intent_with(
+        &mut continued,
+        "active",
+        None,
+        Some("Merge continued: the review fix was minor — Clarified the retry wording in `client.rs`."),
+        None,
+    );
+    let queued = resolve(&continued, None);
+    assert_eq!(queued.summary, "Merge: in queue");
+    assert_eq!(queued.tone, "progress");
+    assert!(queued.detail.contains("Merge continued: the review fix was minor"));
+    assert!(queued.detail.contains("Clarified the retry wording"));
+
+    continued.merge_queue_state = None;
+    let active = resolve(&continued, None);
+    assert_eq!(active.summary, "Merge: continued");
+    assert_eq!(active.tone, "progress");
+    assert!(active.detail.contains("Merge continued: the review fix was minor"));
+}

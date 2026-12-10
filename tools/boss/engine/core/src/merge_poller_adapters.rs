@@ -477,12 +477,17 @@ impl ConflictHandling for CoreSweepHost {
         // attempt can be settled: requested again if it still stands, ended
         // with its reason if not. It runs second so a merge the line above
         // just re-requested is seen as the live submission it is.
-        crate::merge_intent::settle_after_clean_probe(
+        let keep_minor_review_fix = self
+            .feature_flags
+            .as_deref()
+            .is_some_and(|flags| flags.is_enabled(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG));
+        crate::merge_intent::settle_after_clean_probe_with_review_fix(
             work_db,
             publisher,
             candidate,
             self.merge.executor.as_ref(),
             self.merge.review.as_ref(),
+            keep_minor_review_fix,
         )
         .await;
     }

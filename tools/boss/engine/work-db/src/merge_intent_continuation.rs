@@ -285,6 +285,48 @@ pub(crate) fn reconcile_ci_budget_on_pr_poll(
     }
 }
 
+/// Finding scope and revision provenance collected for automatic pre-merge
+/// review-finding revisions created while a human's merge request was held.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MergeIntentReviewFixContext {
+    /// Repository-relative file paths named by the findings that triggered
+    /// every review-finding revision since the merge request. Empty if any
+    /// review-finding revision lacks identifiable finding files (fail closed).
+    pub finding_files: Vec<String>,
+    /// Short human-readable finding titles/summaries.
+    pub finding_summaries: Vec<String>,
+    /// Name of the most recent review-finding revision (for kill-switch fallback).
+    pub latest_revision_name: Option<String>,
+}
+
+/// Extract `**File:** \`path\`` and `### [severity] title` entries from a
+/// rendered review-finding revision description (fallback when no structured
+/// `worker_proposals` row is attached).
+fn parse_findings_from_description(description: &str) -> (Vec<String>, Vec<String>) {
+    let mut files = Vec::new();
+    let mut titles = Vec::new();
+    for line in description.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("### [")
+            && let Some((_, title)) = rest.split_once("] ")
+        {
+            let title = title.trim();
+            if !title.is_empty() {
+                titles.push(title.to_owned());
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("**File:** `")
+            && let Some((path, _)) = rest.split_once('`')
+        {
+            let path = path.trim();
+            if !path.is_empty() {
+                files.push(path.to_owned());
+            }
+        }
+    }
+    (files, titles)
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Claim one assessment per head and backoff window, including across restarts.
@@ -439,7 +481,182 @@ impl WorkDb {
                 return Ok(true);
             }
         }
-        Ok(false)
+        let review_fix_pending: bool = conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM tasks t
+                 WHERE t.parent_task_id = ?1
+                   AND t.kind = 'revision'
+                   AND t.deleted_at IS NULL
+                   AND t.archived_at IS NULL
+                   AND t.created_via LIKE '{pr_review}%'
+                   AND t.created_via NOT LIKE 'pr_review:scope%'
+                   AND t.created_via NOT LIKE '{post_merge}%'
+                   AND CAST(t.created_at AS INTEGER) >= CAST(?2 AS INTEGER)
+                   AND t.status IN ('todo', 'active', 'in_review')
+                   AND NOT EXISTS(SELECT 1 FROM work_executions e
+                       WHERE e.work_item_id = t.id AND e.status = 'completed'))",
+                pr_review = boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX,
+                post_merge = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
+            ),
+            params![intent.work_item_id, intent.requested_at],
+            |row| row.get(0),
+        )?;
+        Ok(review_fix_pending)
+    }
+
+    /// Whether a completed automatic pre-merge review-finding revision created
+    /// since `intent.requested_at` recorded `head` as its pushed head
+    /// (`work_executions.pr_head_after`).
+    pub fn merge_intent_review_fix_head_accounted(&self, intent: &MergeIntent, head: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        Ok(conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM tasks t
+                 JOIN work_executions e ON e.work_item_id = t.id
+                 WHERE t.parent_task_id = ?1
+                   AND t.kind = 'revision'
+                   AND t.deleted_at IS NULL
+                   AND t.archived_at IS NULL
+                   AND t.created_via LIKE '{pr_review}%'
+                   AND t.created_via NOT LIKE 'pr_review:scope%'
+                   AND t.created_via NOT LIKE '{post_merge}%'
+                   AND CAST(t.created_at AS INTEGER) >= CAST(?2 AS INTEGER)
+                   AND e.kind = 'revision_implementation'
+                   AND e.status = 'completed'
+                   AND NOT EXISTS (SELECT 1 FROM merge_intents mi WHERE mi.id = ?4
+                       AND mi.last_dequeue_at IS NOT NULL
+                       AND (e.finished_at IS NULL OR CAST(e.finished_at AS INTEGER) < mi.last_dequeue_at))
+                   AND NULLIF(TRIM(e.pr_head_after), '') = ?3)",
+                pr_review = boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX,
+                post_merge = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
+            ),
+            params![intent.work_item_id, intent.requested_at, head, intent.id],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }
+
+    /// Load finding file scope and summaries for all automatic pre-merge
+    /// review-finding revisions created since `intent.requested_at`.
+    ///
+    /// Fails closed (returns empty `finding_files`) if any review-finding
+    /// revision lacks identifiable finding file paths.
+    pub fn merge_intent_review_fix_context(&self, intent: &MergeIntent) -> Result<MergeIntentReviewFixContext> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT t.id, t.name, t.created_via, t.description,
+                    COALESCE(
+                        (SELECT p.payload_json FROM pr_review_verdicts v
+                         JOIN worker_proposals p ON p.id = v.proposal_id
+                         WHERE v.revision_task_id = t.id
+                         ORDER BY v.created_at DESC LIMIT 1),
+                        (SELECT p.payload_json FROM worker_proposals p
+                         WHERE p.id = substr(t.created_via, {prefix_len})
+                           AND p.kind = 'review_verdict'
+                         LIMIT 1)
+                    ) AS payload_json,
+                    COALESCE(
+                        (SELECT v.proposal_id FROM pr_review_verdicts v
+                         WHERE v.revision_task_id = t.id
+                         ORDER BY v.created_at DESC LIMIT 1),
+                        (SELECT p.id FROM worker_proposals p
+                         WHERE p.id = substr(t.created_via, {prefix_len})
+                           AND p.kind = 'review_verdict'
+                         LIMIT 1)
+                    ) AS proposal_id
+             FROM tasks t
+             WHERE t.parent_task_id = ?1
+               AND t.kind = 'revision'
+               AND t.deleted_at IS NULL
+               AND t.archived_at IS NULL
+               AND t.created_via LIKE '{pr_review}%'
+               AND t.created_via NOT LIKE 'pr_review:scope%'
+               AND t.created_via NOT LIKE '{post_merge}%'
+               AND CAST(t.created_at AS INTEGER) >= CAST(?2 AS INTEGER)
+             ORDER BY CAST(t.created_at AS INTEGER) ASC, t.id ASC",
+            prefix_len = boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX.len() + 1,
+            pr_review = boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX,
+            post_merge = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
+        ))?;
+        let rows = stmt.query_map(params![intent.work_item_id, intent.requested_at], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+
+        let mut all_files = Vec::new();
+        let mut all_summaries = Vec::new();
+        let mut latest_revision_name = None;
+        let mut any_missing_files = false;
+
+        for row in rows {
+            let (_id, name, _created_via, description, payload_json, proposal_id) = row?;
+            latest_revision_name = Some(name);
+
+            let mut rev_files = Vec::new();
+            let mut rev_summaries = Vec::new();
+
+            if let Some(raw_payload) = payload_json
+                && let Ok(payload) = serde_json::from_str::<boss_protocol::ReviewVerdictProposalPayload>(&raw_payload)
+                && let Ok(verdict) = serde_json::from_value::<boss_pr_review::SupervisorVerdict>(payload.verdict)
+            {
+                let scoped_ids: std::collections::HashSet<String> = proposal_id
+                    .as_deref()
+                    .and_then(|pid| {
+                        let mut s = conn
+                            .prepare("SELECT finding_id FROM pr_review_scope_decisions WHERE proposal_id = ?1")
+                            .ok()?;
+                        let ids = s
+                            .query_map([pid], |r| r.get::<_, String>(0))
+                            .ok()?
+                            .filter_map(std::result::Result::ok)
+                            .collect();
+                        Some(ids)
+                    })
+                    .unwrap_or_default();
+                for finding in verdict.findings {
+                    if finding.id.as_deref().is_some_and(|fid| scoped_ids.contains(fid)) {
+                        continue;
+                    }
+                    let file = finding.file.trim();
+                    if !file.is_empty() {
+                        rev_files.push(file.to_owned());
+                    }
+                    let title = finding.title.trim();
+                    if !title.is_empty() {
+                        rev_summaries.push(title.to_owned());
+                    }
+                }
+            } else {
+                let (parsed_files, parsed_titles) = parse_findings_from_description(&description);
+                rev_files.extend(parsed_files);
+                rev_summaries.extend(parsed_titles);
+            }
+
+            if rev_files.is_empty() {
+                any_missing_files = true;
+            }
+            for file in rev_files {
+                if !all_files.contains(&file) {
+                    all_files.push(file);
+                }
+            }
+            for summary in rev_summaries {
+                if !all_summaries.contains(&summary) {
+                    all_summaries.push(summary);
+                }
+            }
+        }
+
+        Ok(MergeIntentReviewFixContext {
+            finding_files: if any_missing_files { Vec::new() } else { all_files },
+            finding_summaries: all_summaries,
+            latest_revision_name,
+        })
     }
 
     /// A repair must name the current commit, not merely have run sometime
@@ -484,6 +701,20 @@ impl WorkDb {
                 THEN automatic_merges ELSE 0 END, decided_head_sha = ?2, detail = ?3
              WHERE id = ?1 AND status = 'active'",
             params![intent_id, head, format!("Merge requested: {detail}")],
+        )? > 0)
+    }
+
+    /// Record that a held human merge request passed minor-change significance
+    /// review after an automatic PR review-finding revision and is continuing
+    /// on `head`, recording the one-line summary on the card.
+    pub fn record_merge_intent_review_fix_continued(&self, intent_id: &str, head: &str, summary: &str) -> Result<bool> {
+        let cleaned = summary.trim().replace(['\n', '\r'], " ");
+        let detail = format!("{}{cleaned}", boss_protocol::MERGE_INTENT_CONTINUED_REVIEW_FIX_PREFIX);
+        Ok(self.connect()?.execute(
+            "UPDATE merge_intents SET automatic_merges = CASE WHEN decided_head_sha = ?2
+                THEN automatic_merges ELSE 0 END, decided_head_sha = ?2, reason = NULL, detail = ?3
+             WHERE id = ?1 AND status = 'active'",
+            params![intent_id, head, detail],
         )? > 0)
     }
 }

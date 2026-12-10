@@ -53,6 +53,16 @@ pub struct ReviewVerdictObservation {
     pub revision_gate_bar: boss_pr_review::AlwaysOnCategoryBar,
 }
 
+#[derive(bon::Builder)]
+struct ReviewFindingsMaterialization<'a> {
+    origin_task: &'a Task,
+    cycle_root_id: &'a str,
+    created_via: &'a str,
+    title: &'a str,
+    instructions: &'a str,
+    hold_merge_intent_for_review_fix: bool,
+}
+
 /// What one apply pass did beyond the remediation it may have minted.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReviewVerdictApplication {
@@ -155,7 +165,26 @@ impl WorkDb {
         pr_checker: &dyn PrStateChecker,
         observation: ReviewVerdictObservation,
     ) -> Result<ReviewVerdictApplication> {
-        self.apply_observed_review_verdict_proposal_inner(proposal_id, pr_checker, observation, || {})
+        self.apply_observed_review_verdict_proposal_inner(proposal_id, pr_checker, observation, false, || {})
+    }
+
+    /// Like [`Self::apply_observed_review_verdict_proposal_reporting`], with
+    /// the live kill-switch value for holding a human merge request across
+    /// automatic pre-merge review-finding revisions.
+    pub fn apply_observed_review_verdict_proposal_reporting_with_options(
+        &self,
+        proposal_id: &str,
+        pr_checker: &dyn PrStateChecker,
+        observation: ReviewVerdictObservation,
+        hold_merge_intent_for_review_fix: bool,
+    ) -> Result<ReviewVerdictApplication> {
+        self.apply_observed_review_verdict_proposal_inner(
+            proposal_id,
+            pr_checker,
+            observation,
+            hold_merge_intent_for_review_fix,
+            || {},
+        )
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -167,7 +196,7 @@ impl WorkDb {
         before_commit: impl FnOnce(),
     ) -> Result<Option<String>> {
         Ok(self
-            .apply_observed_review_verdict_proposal_inner(proposal_id, pr_checker, observation, before_commit)?
+            .apply_observed_review_verdict_proposal_inner(proposal_id, pr_checker, observation, false, before_commit)?
             .remediation_id)
     }
 
@@ -176,6 +205,7 @@ impl WorkDb {
         proposal_id: &str,
         pr_checker: &dyn PrStateChecker,
         observation: ReviewVerdictObservation,
+        hold_merge_intent_for_review_fix: bool,
         before_commit: impl FnOnce(),
     ) -> Result<ReviewVerdictApplication> {
         let nothing = ReviewVerdictApplication {
@@ -450,11 +480,15 @@ impl WorkDb {
             Some(existing)
         } else if revision_warranted {
             Some(self.materialize_review_findings(
-                &origin_task,
-                &batch.cycle_root_id,
-                &created_via,
-                &title,
-                &instructions,
+                ReviewFindingsMaterialization {
+                    origin_task: &origin_task,
+                    cycle_root_id: &batch.cycle_root_id,
+                    created_via: &created_via,
+                    title: &title,
+                    instructions: &instructions,
+                    hold_merge_intent_for_review_fix: hold_merge_intent_for_review_fix
+                        && batch.phase == boss_protocol::ReviewBatchPhase::PreMerge,
+                },
                 pr_checker,
             )?)
         } else {
@@ -699,31 +733,28 @@ impl WorkDb {
 
     fn materialize_review_findings(
         &self,
-        origin_task: &Task,
-        cycle_root_id: &str,
-        created_via: &str,
-        title: &str,
-        instructions: &str,
+        input: ReviewFindingsMaterialization<'_>,
         pr_checker: &dyn PrStateChecker,
     ) -> Result<Task> {
-        match self.create_revision(
+        match self.create_review_finding_revision(
             CreateRevisionInput::builder()
-                .parent_task_id(cycle_root_id)
-                .description(instructions)
-                .name(title)
-                .created_via(created_via)
+                .parent_task_id(input.cycle_root_id)
+                .description(input.instructions)
+                .name(input.title)
+                .created_via(input.created_via)
                 .reasoning(ReasoningMode::Standard)
                 .build(),
             pr_checker,
+            input.hold_merge_intent_for_review_fix,
         ) {
             Ok(task) => Ok(task),
             Err(error) if parent_no_longer_revisable(&error) => self.create_review_findings_followup(
                 ReviewFindingsFollowupInsert::builder()
-                    .product_id(origin_task.product_id.clone())
-                    .name(title)
-                    .created_via(created_via)
-                    .description(instructions)
-                    .chain_root_id(cycle_root_id)
+                    .product_id(input.origin_task.product_id.clone())
+                    .name(input.title)
+                    .created_via(input.created_via)
+                    .description(input.instructions)
+                    .chain_root_id(input.cycle_root_id)
                     .reasoning(ReasoningMode::Standard)
                     .build(),
             ),

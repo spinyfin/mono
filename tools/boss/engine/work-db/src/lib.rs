@@ -1100,6 +1100,7 @@ pub use merge_intent::{
     MERGE_INTENT_CLAIMED_REASON, MergeIntentCiFixDecline, MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation,
     MergeIntentReviewClearance, MergeQueueDeparture,
 };
+pub use merge_intent_continuation::MergeIntentReviewFixContext;
 pub use output_types::AutomationDedupSuppression;
 pub use output_types::AutomationSiblingTask;
 pub use output_types::HostBoundExecution;
