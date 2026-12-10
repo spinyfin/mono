@@ -30,6 +30,13 @@ impl CachedProjection {
 
 const MAX_RETAINED_BYTES: usize = 32 * 1024 * 1024;
 
+/// Per-refresh knobs: the done-lane selection and an injectable retained-size
+/// bound.
+pub(crate) struct RefreshLimits<'a> {
+    pub(crate) done_sections: Option<&'a boss_protocol::DoneSectionSelection>,
+    pub(crate) max_retained_bytes: usize,
+}
+
 impl WorkDb {
     pub fn refresh_board_projection(
         &self,
@@ -57,8 +64,10 @@ impl WorkDb {
             trace,
             caches,
             now,
-            done_sections,
-            MAX_RETAINED_BYTES,
+            RefreshLimits {
+                done_sections,
+                max_retained_bytes: MAX_RETAINED_BYTES,
+            },
         )
     }
 
@@ -72,9 +81,12 @@ impl WorkDb {
         trace: &mut PopulationTrace,
         caches: &board_caches::BoardCaches,
         now: i64,
-        done_sections: Option<&boss_protocol::DoneSectionSelection>,
-        max_retained_bytes: usize,
+        limits: RefreshLimits<'_>,
     ) -> Result<(WorkTree, Refresh)> {
+        let RefreshLimits {
+            done_sections,
+            max_retained_bytes,
+        } = limits;
         // Everything before the board's own queries: the connection, and the
         // first read, which is what pins this transaction's snapshot. A wait
         // for the connection or for a database lock is spent here, so it is
