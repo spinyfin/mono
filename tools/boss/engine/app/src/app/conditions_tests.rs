@@ -606,6 +606,13 @@ async fn cli_admission_condition_preserves_refusal_and_clears_on_recovery() {
     assert!(condition.recommended_handling.contains(refusal));
     state.work_db.set_driver_cli_admission_enabled(false).unwrap();
     assert!(
+        !build_current_conditions(&state)
+            .iter()
+            .any(|c| c.kind == ConditionKind::DriverCliAdmissionRefused),
+        "a stale refusal must not be reported while admission is off and nothing rechecks it"
+    );
+    state.work_db.set_driver_cli_admission_enabled(true).unwrap();
+    assert!(
         build_current_conditions(&state)
             .iter()
             .any(|c| c.kind == ConditionKind::DriverCliAdmissionRefused)

@@ -620,3 +620,36 @@ fn format_effective_split(split: Option<&DriverTrafficSplit>) -> String {
 #[cfg(test)]
 #[path = "conditions_tests.rs"]
 mod tests;
+
+/// Observe drivers concurrently, without letting a late blocking probe mutate state.
+/// The caller owns the startup dispatch hold; the frontend never awaits this work.
+pub(super) async fn observe_cli_admission(state: &super::ServerState) {
+    let flag = boss_feature_flags::DRIVER_CLI_ADMISSION_FLAG;
+    if !state.feature_flags.is_enabled(flag) {
+        return;
+    }
+    let registry = boss_engine_driver::DriverRegistry::shared();
+    let probes: Vec<_> = registry
+        .slugs()
+        .map(|driver| {
+            let probe = tokio::task::spawn_blocking(move || registry.require(driver)?.check_cli_admission());
+            (driver, probe)
+        })
+        .collect();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    for (driver, probe) in probes {
+        match tokio::time::timeout_at(deadline, probe).await {
+            Ok(Ok(observation)) => {
+                if let Err(error) = state.work_db.record_cli_admission_observation(driver, observation) {
+                    tracing::warn!(driver, ?error, "CLI admission observation could not be stored");
+                }
+            }
+            Ok(Err(error)) => tracing::warn!(driver, ?error, "CLI admission probe task failed"),
+            Err(error) => tracing::warn!(
+                driver,
+                ?error,
+                "CLI admission probe timed out; retaining previous state"
+            ),
+        }
+    }
+}

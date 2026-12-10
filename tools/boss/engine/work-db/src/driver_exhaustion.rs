@@ -134,6 +134,25 @@ pub struct CliAdmissionHold {
 /// How long an admission-only wait is parked before dispatch rechecks it.
 pub const CLI_ADMISSION_RETRY_SECS: i64 = 60;
 
+/// The admission hold for the refused subset of `drivers`, if any.
+fn admission_hold(drivers: &[&str], refusals: &std::collections::BTreeMap<String, String>) -> Option<CliAdmissionHold> {
+    let refused: Vec<String> = drivers
+        .iter()
+        .filter(|d| refusals.contains_key(**d))
+        .map(|d| (*d).to_owned())
+        .collect();
+    let refusal = refused
+        .iter()
+        .filter_map(|d| refusals.get(d))
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("; ");
+    (!refused.is_empty()).then_some(CliAdmissionHold {
+        drivers: refused,
+        refusal,
+    })
+}
+
 impl DriverAllocationWait {
     /// A wait where every driver is held by CLI admission and none by quota.
     /// `until_epoch_s` is a recheck time, not a provider reset.
@@ -503,32 +522,19 @@ pub(crate) fn available_drivers<'a>(
                     .iter()
                     .any(|driver| credentials.contains_key(super::driver_credentials::credential_owner(driver))),
             )
-            .maybe_admission({
-                let drivers: Vec<String> = drivers
-                    .iter()
-                    .filter(|d| refusals.contains_key(**d))
-                    .map(|d| (*d).to_owned())
-                    .collect();
-                let refusal = drivers
-                    .iter()
-                    .filter_map(|d| refusals.get(d))
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                (!drivers.is_empty()).then_some(CliAdmissionHold { drivers, refusal })
-            })
+            .maybe_admission(admission_hold(drivers, &refusals))
             .until_epoch_s(
                 drivers
                     .iter()
                     .filter_map(|d| {
                         if credentials.contains_key(super::driver_credentials::credential_owner(d)) {
-                            Some(now + 60)
+                            Some(now.saturating_add(CLI_ADMISSION_RETRY_SECS))
                         } else {
                             driver_blocking_until(&entries, d, probe, now)
                         }
                     })
                     .min()
-                    .unwrap_or(now + 60),
+                    .unwrap_or(now.saturating_add(CLI_ADMISSION_RETRY_SECS)),
             )
             .build()
             .into());
@@ -563,32 +569,19 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
                     .iter()
                     .any(|driver| credentials.contains_key(super::driver_credentials::credential_owner(driver))),
             )
-            .maybe_admission({
-                let drivers: Vec<String> = drivers
-                    .iter()
-                    .filter(|d| refusals.contains_key(**d))
-                    .map(|d| (*d).to_owned())
-                    .collect();
-                let refusal = drivers
-                    .iter()
-                    .filter_map(|d| refusals.get(d))
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                (!drivers.is_empty()).then_some(CliAdmissionHold { drivers, refusal })
-            })
+            .maybe_admission(admission_hold(drivers, &refusals))
             .until_epoch_s(
                 drivers
                     .iter()
                     .filter_map(|d| {
                         if credentials.contains_key(super::driver_credentials::credential_owner(d)) {
-                            Some(now + 60)
+                            Some(now.saturating_add(CLI_ADMISSION_RETRY_SECS))
                         } else {
                             driver_refusal_blocking_until(&entries, d, probe, now)
                         }
                     })
                     .min()
-                    .unwrap_or(now + 60),
+                    .unwrap_or(now.saturating_add(CLI_ADMISSION_RETRY_SECS)),
             )
             .build()
             .into());
@@ -818,10 +811,6 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
             exclusions.push(format!("{driver} excluded: CLI admission refused: {reason}"));
             continue;
         }
-        if let Some(reason) = refusals.get(driver) {
-            exclusions.push(format!("{driver} excluded: CLI admission refused: {reason}"));
-            continue;
-        }
         let Some(block) = binding_blocking_allowance(&entries, driver, None, now) else {
             available.push(driver);
             continue;
@@ -858,7 +847,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
             ActiveDriverBlock::builder()
                 .driver(driver)
                 .provider_message(failure.reason.clone())
-                .until_epoch_s(now + 60)
+                .until_epoch_s(now.saturating_add(CLI_ADMISSION_RETRY_SECS))
                 .probing(false)
                 .credentials(true)
                 .reset_reported(false)

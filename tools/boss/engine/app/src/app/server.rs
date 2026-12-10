@@ -415,39 +415,6 @@ pub struct ServeOverrides {
     pub pr_diff_fetcher: Option<boss_engine_merge_poller::ci_watch::PrDiffSummaryFetcher>,
 }
 
-/// Observe drivers concurrently, without letting a late blocking probe mutate state.
-/// The caller owns the startup dispatch hold; the frontend never awaits this work.
-async fn observe_cli_admission(state: &ServerState) {
-    let flag = boss_feature_flags::DRIVER_CLI_ADMISSION_FLAG;
-    if !state.feature_flags.is_enabled(flag) {
-        return;
-    }
-    let registry = boss_engine_driver::DriverRegistry::shared();
-    let probes: Vec<_> = registry
-        .slugs()
-        .map(|driver| {
-            let probe = tokio::task::spawn_blocking(move || registry.require(driver)?.check_cli_admission());
-            (driver, probe)
-        })
-        .collect();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    for (driver, probe) in probes {
-        match tokio::time::timeout_at(deadline, probe).await {
-            Ok(Ok(observation)) => {
-                if let Err(error) = state.work_db.record_cli_admission_observation(driver, observation) {
-                    tracing::warn!(driver, ?error, "CLI admission observation could not be stored");
-                }
-            }
-            Ok(Err(error)) => tracing::warn!(driver, ?error, "CLI admission probe task failed"),
-            Err(error) => tracing::warn!(
-                driver,
-                ?error,
-                "CLI admission probe timed out; retaining previous state"
-            ),
-        }
-    }
-}
-
 /// Bound on the whole local-capability probe (`gh auth status` plus per-driver
 /// PATH probes). Expiry is a failed probe: auto rows are cleared and the
 /// discovery hold is lifted so dispatch is not held for the life of the process.
@@ -684,7 +651,7 @@ async fn serve_scoped(
     boss_task_scope::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            observe_cli_admission(&admission_state).await;
+            super::conditions::observe_cli_admission(&admission_state).await;
         }
     });
 
@@ -730,7 +697,7 @@ async fn serve_scoped(
             // a blocking discovery that outlives it is harmless because its
             // closure is pure.
             let _pending_guard = CapabilityDiscoveryPendingGuard::new(state.execution_coordinator.clone());
-            observe_cli_admission(&state).await;
+            super::conditions::observe_cli_admission(&state).await;
             let started = std::time::Instant::now();
             // Discovery itself is pure. Keeping the database write outside
             // `spawn_blocking` means a timed-out JoinHandle cannot later

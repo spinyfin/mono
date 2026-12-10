@@ -78,7 +78,8 @@ impl WorkDb {
     pub fn relevant_driver_cli_refusals(&self) -> Result<BTreeMap<String, String>> {
         let conn = self.connect()?;
         let split = super::driver_allocation::load_driver_traffic_split_conn(&conn)?;
-        let mut entries = load(&conn)?;
+        // Flag-gated: with admission off nothing is observed or routed on.
+        let mut entries = refusals(&conn)?;
         let mut relevant = std::collections::BTreeSet::new();
         let mut stmt = conn.prepare("SELECT DISTINCT COALESCE(t.driver, p.default_driver) FROM tasks t LEFT JOIN products p ON p.id=t.product_id WHERE t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived')")?;
         for driver in stmt.query_map([], |row| row.get::<_, Option<String>>(0))? {
