@@ -1036,4 +1036,13 @@ mod tests {
             "two constants declare the same attention kind string",
         );
     }
+
+    #[test]
+    fn every_attention_kind_constant_in_the_crate_is_registered() {
+        for kind in ALL_ATTENTION_KINDS {
+            assert!(super::super::attention_lifecycle::lifecycle_for(kind).is_some(),
+                "attention kind {kind} has no lifecycle");
+        }
+    }
 }
+
