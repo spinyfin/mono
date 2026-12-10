@@ -53,3 +53,46 @@ pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
         run_predicate: Some(ExperimentRunPredicate::CiFixStandardReasoning),
     },
 };
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::store;
+    use crate::*;
+
+    #[test]
+    fn ci_fix_standard_tier_v2_declares_standard_reasoning_run_predicate_and_retires_v1() {
+        assert_eq!(experiment_run_predicate(CI_FIX_STANDARD_TIER_EXPERIMENT), None);
+        assert!(is_retired_experiment(CI_FIX_STANDARD_TIER_EXPERIMENT));
+        let retired = retired_experiment(CI_FIX_STANDARD_TIER_EXPERIMENT).expect("retired v1");
+        assert_eq!(retired.outcome, RetiredExperimentOutcome::Restarted);
+        assert_eq!(retired.successor, Some(CI_FIX_STANDARD_TIER_V2_EXPERIMENT));
+        assert_eq!(retired.on, "2026-12-08");
+        assert!(
+            REGISTRY.iter().all(
+                |flag| flag.name != CI_FIX_STANDARD_TIER_EXPERIMENT && flag.name != "ci_fix_standard_tier_ab_split"
+            ),
+            "retired v1 flags must be absent from REGISTRY"
+        );
+
+        assert_eq!(
+            experiment_run_predicate(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
+            Some(ExperimentRunPredicate::CiFixStandardReasoning)
+        );
+        assert_eq!(
+            ExperimentRunPredicate::CiFixStandardReasoning.label(),
+            "Standard CI-fix revision with failing-check evidence"
+        );
+        let spec = experiment_spec(CI_FIX_STANDARD_TIER_V2_EXPERIMENT).expect("registered v2");
+        assert_eq!(spec.focus.primary_stage, "ci_fix_revision");
+        assert_eq!(spec.focus.qualification_source, QualificationSource::ExperimentMatches);
+        assert_eq!(spec.focus.guardrail, Some(GuardrailSample::Families));
+        assert!(spec.splits);
+        let (_tmp, store) = store();
+        assert_eq!(
+            store.experiment_state(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
+            ExperimentState::Off
+        );
+        assert_eq!(experiment_run_predicate(DELTA_REREVIEW_EXPERIMENT), None);
+        assert_eq!(experiment_run_predicate("unregistered_key"), None);
+    }
+}

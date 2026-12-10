@@ -15,3 +15,30 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     default_enabled: false,
     capability_id: None,
 };
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::make_store;
+    use crate::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn coordinator_native_chat_flag_is_registered_and_defaults_off() {
+        let spec = REGISTRY
+            .iter()
+            .find(|spec| spec.name == COORDINATOR_NATIVE_CHAT_FLAG)
+            .expect("coordinator_native_chat must be in REGISTRY");
+        assert!(!spec.default_enabled);
+        assert!(
+            spec.description.contains("backend is usable"),
+            "description must say the backend is usable now that the panel handles tools and permissions: {}",
+            spec.description
+        );
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp);
+        store.load().unwrap();
+        assert!(!store.is_enabled(COORDINATOR_NATIVE_CHAT_FLAG));
+        store.set(COORDINATOR_NATIVE_CHAT_FLAG, true).unwrap();
+        assert!(store.is_enabled(COORDINATOR_NATIVE_CHAT_FLAG));
+    }
+}

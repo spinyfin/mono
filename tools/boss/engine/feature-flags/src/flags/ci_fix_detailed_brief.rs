@@ -44,3 +44,38 @@ pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
         run_predicate: None,
     },
 };
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::store;
+    use crate::*;
+
+    #[test]
+    fn ci_fix_detailed_brief_holds_worker_prompt_lane_and_splits() {
+        let spec = EXPERIMENTS
+            .iter()
+            .find(|spec| spec.key == CI_FIX_DETAILED_BRIEF_EXPERIMENT)
+            .expect("ci_fix_detailed_brief is registered");
+        assert_eq!(spec.lane, Some(ExperimentLane::WorkerPrompt));
+        assert!(spec.splits);
+        assert!(spec.requires.is_empty());
+        let (_tmp, store) = store();
+        assert!(!store.is_experiment_treated(CI_FIX_DETAILED_BRIEF_EXPERIMENT, 0));
+        store.set(CI_FIX_DETAILED_BRIEF_EXPERIMENT, true).unwrap();
+        assert_eq!(
+            store.experiment_state(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
+            ExperimentState::Split
+        );
+        assert!(store.is_experiment_treated(CI_FIX_DETAILED_BRIEF_EXPERIMENT, 49));
+        assert!(!store.is_experiment_treated(CI_FIX_DETAILED_BRIEF_EXPERIMENT, 50));
+        store.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
+        assert_eq!(
+            store.experiment_state(CI_FIX_DETAILED_BRIEF_EXPERIMENT),
+            ExperimentState::Held {
+                holder: BLOCKING_WAITS_EXPERIMENT
+            }
+        );
+        store.set(CI_FIX_DETAILED_BRIEF_EXPERIMENT, false).unwrap();
+        assert!(!store.is_experiment_treated(CI_FIX_DETAILED_BRIEF_EXPERIMENT, 0));
+    }
+}

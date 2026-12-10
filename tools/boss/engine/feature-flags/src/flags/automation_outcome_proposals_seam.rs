@@ -29,3 +29,33 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     default_enabled: false,
     capability_id: None,
 };
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::make_store;
+    use tempfile::TempDir;
+
+    #[test]
+    fn automation_outcome_proposals_seam_defaults_off_and_can_be_enabled() {
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp);
+        store.load().unwrap();
+        assert!(
+            !store.is_enabled("automation_outcome_proposals_seam"),
+            "automation_outcome_proposals_seam must default disabled"
+        );
+        let snap = store.snapshot_all(None);
+        let seam = snap
+            .iter()
+            .find(|s| s.name == "automation_outcome_proposals_seam")
+            .expect("automation_outcome_proposals_seam must be in registry");
+        assert!(!seam.default_enabled);
+        assert_eq!(seam.category, "completion");
+
+        store.set("automation_outcome_proposals_seam", true).unwrap();
+        assert!(store.is_enabled("automation_outcome_proposals_seam"));
+        let store2 = make_store(&tmp);
+        store2.load().unwrap();
+        assert!(store2.is_enabled("automation_outcome_proposals_seam"));
+    }
+}

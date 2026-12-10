@@ -60,3 +60,41 @@ pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
         run_predicate: None,
     },
 };
+
+#[cfg(test)]
+mod tests {
+    use crate::*;
+
+    #[test]
+    fn blocking_waits_is_a_prompt_lane_split() {
+        let spec = EXPERIMENT_REGISTRY
+            .iter()
+            .find(|spec| spec.key == BLOCKING_WAITS_EXPERIMENT)
+            .expect("blocking_waits is registered");
+        assert_eq!(spec.lane, Some(ExperimentLane::WorkerPrompt));
+        assert!(spec.splits);
+        assert!(spec.requires.is_empty());
+        assert_eq!(ab_split_flag_name(spec.key), BLOCKING_WAITS_AB_SPLIT_FLAG);
+        assert_eq!(spec.focus.primary_stage, "filed_work");
+    }
+
+    #[test]
+    fn blocking_waits_is_not_held_by_retired_batched_search() {
+        let on = [
+            TOKEN_EXPERIMENTS_FLAG,
+            BATCHED_SEARCH_EXPERIMENT,
+            BLOCKING_WAITS_EXPERIMENT,
+        ];
+        let flag = |name: &str| on.contains(&name);
+        assert_eq!(
+            experiment_state(&EXPERIMENT_REGISTRY, BLOCKING_WAITS_EXPERIMENT, &flag),
+            ExperimentState::All
+        );
+        let split = [TOKEN_EXPERIMENTS_FLAG, BLOCKING_WAITS_EXPERIMENT];
+        let flag = |name: &str| split.contains(&name) || name == BLOCKING_WAITS_AB_SPLIT_FLAG;
+        assert_eq!(
+            experiment_state(&EXPERIMENT_REGISTRY, BLOCKING_WAITS_EXPERIMENT, &flag),
+            ExperimentState::Split
+        );
+    }
+}

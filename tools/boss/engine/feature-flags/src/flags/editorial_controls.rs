@@ -20,3 +20,51 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     default_enabled: false,
     capability_id: None,
 };
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::make_store;
+    use tempfile::TempDir;
+
+    #[test]
+    fn editorial_controls_defaults_off() {
+        // The editorial_controls flag must default to false (kill switch is off by
+        // default — operator opts in rather than having to turn it off under fire).
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp);
+        store.load().unwrap();
+        assert!(
+            !store.is_enabled("editorial_controls"),
+            "editorial_controls must default to disabled",
+        );
+        let snap = store.snapshot_all(None);
+        let editorial = snap
+            .iter()
+            .find(|s| s.name == "editorial_controls")
+            .expect("editorial_controls must be in registry");
+        assert!(
+            !editorial.default_enabled,
+            "editorial_controls default_enabled must be false"
+        );
+        assert!(
+            !editorial.enabled,
+            "editorial_controls enabled must be false with no override"
+        );
+        assert_eq!(editorial.category, "editorial");
+    }
+
+    #[test]
+    fn editorial_controls_can_be_enabled_via_store() {
+        // Verify that the flag can be toggled on through the store (normal opt-in path).
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp);
+        store.load().unwrap();
+        assert!(!store.is_enabled("editorial_controls"));
+        store.set("editorial_controls", true).unwrap();
+        assert!(store.is_enabled("editorial_controls"));
+        // Persists across a fresh store on the same file.
+        let store2 = make_store(&tmp);
+        store2.load().unwrap();
+        assert!(store2.is_enabled("editorial_controls"));
+    }
+}
