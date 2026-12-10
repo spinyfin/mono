@@ -580,7 +580,8 @@ impl ProbeOrigin {
 }
 
 /// One queued probe that has not yet been dispatched into the worker.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
 pub(super) struct PendingProbe {
     pub(super) probe_id: String,
     pub(super) text: String,
@@ -588,6 +589,9 @@ pub(super) struct PendingProbe {
     /// Preserve the caller's delivery contract across competing dispatchers.
     pub(super) interrupt: bool,
     pub(super) deadline: tokio::time::Instant,
+    /// The probe is a completion question that waits for a real turn boundary.
+    #[builder(default)]
+    pub(super) requires_turn_boundary: bool,
 }
 
 /// What [`ServerState::queue_task_update_probe`] did with an edit.
@@ -601,7 +605,6 @@ pub(super) enum TaskUpdateQueued {
     /// A notice was still waiting and the edits cancel out — the task reads
     /// as it did when the worker last saw it — so the notice was withdrawn.
     Cancelled(String),
-    pub(super) requires_turn_boundary: bool,
 }
 
 /// One probe that has been written into the worker's pane and is
@@ -1246,13 +1249,15 @@ impl ServerState {
                     .deadline_budget(budget)
                     .build(),
             );
-        pending.entry(run_id.to_owned()).or_default().push_back(PendingProbe {
-            probe_id: probe_id.clone(),
-            text,
-            origin: ProbeOrigin::TaskUpdate(edit),
-            interrupt: false,
-            deadline,
-        });
+        pending.entry(run_id.to_owned()).or_default().push_back(
+            PendingProbe::builder()
+                .probe_id(probe_id.clone())
+                .text(text)
+                .origin(ProbeOrigin::TaskUpdate(edit))
+                .interrupt(false)
+                .deadline(deadline)
+                .build(),
+        );
         self.watch_probe_deadline(run_id, &probe_id, deadline);
         Some(TaskUpdateQueued::Queued(probe_id))
     }
@@ -1303,14 +1308,14 @@ impl ServerState {
         let deadline = now + budget;
         let max_deadline = now + super::probe_deadline::PROBE_MAX_DELIVERY_LIFETIME;
         let probe_id = self.allocate_probe_id();
-        let probe = PendingProbe {
-            probe_id: probe_id.clone(),
-            text,
-            origin,
-            interrupt,
-            deadline,
-            requires_turn_boundary,
-        };
+        let probe = PendingProbe::builder()
+            .probe_id(probe_id.clone())
+            .text(text)
+            .origin(origin)
+            .interrupt(interrupt)
+            .deadline(deadline)
+            .requires_turn_boundary(requires_turn_boundary)
+            .build();
         // Urgency lives on the queue (position) and on the lifecycle record
         // below (`ProbeRecord::urgent`, what `bossctl probe-status` reports).
         // It is deliberately not carried on the pending entry: nothing after
