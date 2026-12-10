@@ -740,6 +740,7 @@ impl ServerState {
     /// on `probe_id`'s status record (see [`ProbeRecord::submitted`]).
     pub(super) fn set_probe_submission(&self, probe_id: &str, submitted: bool, resumed: Option<ProbeResumeEvidence>) {
         if let Some(record) = self
+            .pane
             .probe_lifecycle
             .lock()
             .expect("probe_lifecycle mutex poisoned")
@@ -764,6 +765,7 @@ impl ServerState {
     /// seen before the write is recorded.
     pub(super) fn mark_probe_written(&self, probe_id: &str) {
         if let Some(record) = self
+            .pane
             .probe_lifecycle
             .lock()
             .expect("probe_lifecycle mutex poisoned")
@@ -778,6 +780,7 @@ impl ServerState {
     /// starts while the keys are still being sent is not missed.
     pub(super) fn mark_in_flight_probe_awaiting_turn_start(&self, run_id: &str, probe_id: &str, text: &str) {
         if let Some(entry) = self
+            .pane
             .in_flight_probes
             .lock()
             .expect("in_flight_probes mutex poisoned")
@@ -791,6 +794,7 @@ impl ServerState {
 
     pub(super) fn defer_completion_for_parked_probe(&self, run_id: &str) {
         if let Some(claim) = self
+            .pane
             .in_flight_probes
             .lock()
             .expect("in_flight_probes mutex poisoned")
@@ -802,7 +806,8 @@ impl ServerState {
 
     /// Snapshot only the top claim still awaiting evidence for its own text.
     pub(super) fn parked_probe_snapshot(&self, run_id: &str) -> Option<InFlightProbe> {
-        self.in_flight_probes
+        self.pane
+            .in_flight_probes
             .lock()
             .expect("in_flight_probes mutex poisoned")
             .get(run_id)
@@ -813,7 +818,11 @@ impl ServerState {
     /// Every claim in the run's chain that still awaits submission evidence,
     /// top first, so a nested buffered notice can match its own prompt.
     pub(super) fn awaiting_probe_claims(&self, run_id: &str) -> Vec<InFlightProbe> {
-        let claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
+        let claims = self
+            .pane
+            .in_flight_probes
+            .lock()
+            .expect("in_flight_probes mutex poisoned");
         let mut out = Vec::new();
         let mut current = claims.get(run_id);
         while let Some(claim) = current {
@@ -829,6 +838,7 @@ impl ServerState {
     /// evidence that its parked write was submitted.
     pub(super) fn note_boundary_for_awaiting_probe(&self, run_id: &str) {
         if let Some(claim) = self
+            .pane
             .in_flight_probes
             .lock()
             .expect("in_flight_probes mutex poisoned")
@@ -857,8 +867,16 @@ impl ServerState {
         detail: String,
     ) -> Option<bool> {
         let (settled_state, stop_seen) = {
-            let mut claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
-            let mut records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
+            let mut claims = self
+                .pane
+                .in_flight_probes
+                .lock()
+                .expect("in_flight_probes mutex poisoned");
+            let mut records = self
+                .pane
+                .probe_lifecycle
+                .lock()
+                .expect("probe_lifecycle mutex poisoned");
             let outcome = {
                 let claim = claims
                     .get_mut(run_id)
@@ -900,7 +918,8 @@ impl ServerState {
         if !confirmed {
             // A failed settlement never acknowledges a worker signal; free the
             // tag without resolving any attention item.
-            self.probe_worker_signal_resolution
+            self.pane
+                .probe_worker_signal_resolution
                 .lock()
                 .expect("probe_worker_signal_resolution mutex poisoned")
                 .remove(probe_id);
@@ -910,8 +929,16 @@ impl ServerState {
 
     /// Recheck ownership, evidence and activity immediately before Return.
     pub(super) fn parked_probe_needs_return(&self, run_id: &str, probe_id: &str, slot_id: u8) -> bool {
-        let claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
-        let records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
+        let claims = self
+            .pane
+            .in_flight_probes
+            .lock()
+            .expect("in_flight_probes mutex poisoned");
+        let records = self
+            .pane
+            .probe_lifecycle
+            .lock()
+            .expect("probe_lifecycle mutex poisoned");
         claims
             .get(run_id)
             .is_some_and(|claim| claim.probe_id == probe_id && claim.awaiting_turn_start)
@@ -927,7 +954,11 @@ impl ServerState {
     /// Whether `run_id`'s claim on `probe_id` is a parked write still owing
     /// evidence of a turn.
     pub(super) fn probe_awaiting_turn_start(&self, run_id: &str, probe_id: &str) -> bool {
-        let claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
+        let claims = self
+            .pane
+            .in_flight_probes
+            .lock()
+            .expect("in_flight_probes mutex poisoned");
         let mut current = claims.get(run_id);
         while let Some(entry) = current {
             if entry.probe_id == probe_id {
@@ -941,7 +972,8 @@ impl ServerState {
     /// The transcript snapshot taken when `probe_id` claimed `run_id`'s
     /// delivery slot, or `(None, 0)` when it no longer holds it.
     pub(super) fn in_flight_probe_snapshot(&self, run_id: &str, probe_id: &str) -> (Option<String>, u64) {
-        self.in_flight_probes
+        self.pane
+            .in_flight_probes
             .lock()
             .expect("in_flight_probes mutex poisoned")
             .get(run_id)
@@ -954,7 +986,11 @@ impl ServerState {
     /// starts (`Queued`) or while `inject_after_interrupt` is writing into the
     /// newly parked pane (`writing_after_interrupt`).
     pub(super) fn probe_claimed_ahead_of_its_write(&self, run_id: &str) -> bool {
-        let claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
+        let claims = self
+            .pane
+            .in_flight_probes
+            .lock()
+            .expect("in_flight_probes mutex poisoned");
         let Some(claim) = claims.get(run_id) else {
             return false;
         };
@@ -968,6 +1004,7 @@ impl ServerState {
 
     pub(super) fn mark_in_flight_probe_interrupting(&self, run_id: &str, probe_id: &str) {
         if let Some(claim) = self
+            .pane
             .in_flight_probes
             .lock()
             .expect("in_flight_probes mutex poisoned")
@@ -981,6 +1018,7 @@ impl ServerState {
 
     pub(super) fn clear_in_flight_probe_interrupt_boundary_pending(&self, run_id: &str, probe_id: &str) {
         if let Some(claim) = self
+            .pane
             .in_flight_probes
             .lock()
             .expect("in_flight_probes mutex poisoned")
@@ -997,6 +1035,7 @@ impl ServerState {
     /// in-order boundary ends the probe's own turn.
     pub(super) fn clear_interrupt_boundary_on_prompt_submit(&self, run_id: &str, ingress_seq: Option<u64>) {
         if let Some(claim) = self
+            .pane
             .in_flight_probes
             .lock()
             .expect("in_flight_probes mutex poisoned")
@@ -1016,12 +1055,20 @@ impl ServerState {
     pub(super) fn begin_post_interrupt_probe_write(&self, run_id: &str, probe_id: &str) {
         let seq = self.current_fanout_seq();
         {
-            let mut claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
+            let mut claims = self
+                .pane
+                .in_flight_probes
+                .lock()
+                .expect("in_flight_probes mutex poisoned");
             if let Some(claim) = claims.get_mut(run_id).filter(|claim| claim.probe_id == probe_id) {
                 claim.writing_after_interrupt = true;
                 claim.submitted_after_fanout_seq = Some(seq);
             }
-            let mut records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
+            let mut records = self
+                .pane
+                .probe_lifecycle
+                .lock()
+                .expect("probe_lifecycle mutex poisoned");
             if let Some(record) = records.get_mut(probe_id) {
                 record.state = ProbeDeliveryState::Injected;
             }
@@ -1036,6 +1083,7 @@ impl ServerState {
         clear_boundary_pending: bool,
     ) -> bool {
         if let Some(claim) = self
+            .pane
             .in_flight_probes
             .lock()
             .expect("in_flight_probes mutex poisoned")
@@ -1070,11 +1118,19 @@ impl ServerState {
         stale_boundary: bool,
         boundary_ingress_seq: Option<u64>,
     ) -> bool {
-        let mut claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
+        let mut claims = self
+            .pane
+            .in_flight_probes
+            .lock()
+            .expect("in_flight_probes mutex poisoned");
         let Some(claim) = claims.get_mut(run_id) else {
             return false;
         };
-        let records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
+        let records = self
+            .pane
+            .probe_lifecycle
+            .lock()
+            .expect("probe_lifecycle mutex poisoned");
         let state = records.get(&claim.probe_id).map(|record| record.state);
         let confirmed = records
             .get(&claim.probe_id)
@@ -1129,7 +1185,11 @@ impl ServerState {
         detail: Option<String>,
     ) -> Option<ProbeDeliveryState> {
         {
-            let mut guard = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
+            let mut guard = self
+                .pane
+                .probe_lifecycle
+                .lock()
+                .expect("probe_lifecycle mutex poisoned");
             let record = guard.get_mut(probe_id)?;
             if record.state != from {
                 return Some(record.state);
@@ -1211,7 +1271,7 @@ impl ServerState {
         edit: super::task_update_notice::TaskEdit,
         edit_is_newer: bool,
     ) -> Option<TaskUpdateQueued> {
-        let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
+        let mut pending = self.pane.pending_probes.lock().expect("pending_probes mutex poisoned");
         self.queue_task_update_into(&mut pending, run_id, edit, edit_is_newer)
     }
 
@@ -1265,7 +1325,8 @@ impl ServerState {
         let max_deadline = now + super::probe_deadline::PROBE_MAX_DELIVERY_LIFETIME;
         let probe_id = self.allocate_probe_id();
         // The record must exist before the probe is visible to a dispatcher.
-        self.probe_lifecycle
+        self.pane
+            .probe_lifecycle
             .lock()
             .expect("probe_lifecycle mutex poisoned")
             .insert(
@@ -1364,7 +1425,8 @@ impl ServerState {
         // It is deliberately not carried on the pending entry: nothing after
         // insertion branches on it, because transport is chosen from the
         // worker's pane posture rather than from the caller's flag.
-        self.probe_lifecycle
+        self.pane
+            .probe_lifecycle
             .lock()
             .expect("probe_lifecycle mutex poisoned")
             .insert(
@@ -1386,7 +1448,7 @@ impl ServerState {
         if resolves_worker_signal {
             self.mark_probe_for_worker_signal_resolution(&probe_id, &run_id);
         }
-        let mut guard = self.pending_probes.lock().expect("pending_probes mutex poisoned");
+        let mut guard = self.pane.pending_probes.lock().expect("pending_probes mutex poisoned");
         let queue = guard.entry(run_id.clone()).or_default();
         if urgent {
             queue.push_front(probe);
@@ -1432,7 +1494,7 @@ impl ServerState {
             );
             return ProbeRequeueOutcome::Abandoned;
         }
-        let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
+        let mut pending = self.pane.pending_probes.lock().expect("pending_probes mutex poisoned");
         self.finish_requeue(&mut pending, run_id, probe)
     }
 
@@ -1498,7 +1560,7 @@ impl ServerState {
     }
 
     fn allocate_probe_id(&self) -> String {
-        format!("probe-{}", self.next_probe_id.fetch_add(1, Ordering::Relaxed))
+        format!("probe-{}", self.pane.next_probe_id.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Pop the next pending probe for `run_id`, if any, without claiming the
@@ -1511,7 +1573,7 @@ impl ServerState {
     /// as the obvious-looking wrong choice.
     #[cfg(test)]
     pub(super) fn pop_pending_probe(&self, run_id: &str) -> Option<PendingProbe> {
-        let mut guard = self.pending_probes.lock().expect("pending_probes mutex poisoned");
+        let mut guard = self.pane.pending_probes.lock().expect("pending_probes mutex poisoned");
         let queue = guard.get_mut(run_id)?;
         let probe = queue.pop_front();
         if queue.is_empty() {
@@ -1522,7 +1584,8 @@ impl ServerState {
 
     /// The next queued probe must keep its interrupt contract on every path.
     pub(super) fn next_probe_interrupts(&self, run_id: &str) -> bool {
-        self.pending_probes
+        self.pane
+            .pending_probes
             .lock()
             .expect("pending_probes mutex poisoned")
             .get(run_id)
@@ -1549,7 +1612,8 @@ impl ServerState {
     /// running turn still reaches — is what makes the folded case a shorter
     /// wait rather than an infinite one.
     pub(super) fn has_in_flight_probe(&self, run_id: &str) -> bool {
-        self.in_flight_probes
+        self.pane
+            .in_flight_probes
             .lock()
             .expect("in_flight_probes mutex poisoned")
             .contains_key(run_id)
@@ -1562,7 +1626,11 @@ impl ServerState {
     /// a longer queue wait budget that is now actively being delivered).
     fn refresh_reserved_probe_deadline(&self, probe: &mut PendingProbe) -> Option<tokio::time::Instant> {
         let now = tokio::time::Instant::now();
-        let mut records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
+        let mut records = self
+            .pane
+            .probe_lifecycle
+            .lock()
+            .expect("probe_lifecycle mutex poisoned");
         let record = records.get_mut(&probe.probe_id)?;
         let previous_deadline = record.deadline.unwrap_or(probe.deadline);
         let max_deadline = record
@@ -1576,7 +1644,8 @@ impl ServerState {
     }
 
     pub(super) fn next_probe_requires_turn_boundary(&self, run_id: &str) -> bool {
-        self.pending_probes
+        self.pane
+            .pending_probes
             .lock()
             .expect("pending_probes mutex poisoned")
             .get(run_id)
@@ -1585,7 +1654,8 @@ impl ServerState {
     }
 
     pub(super) fn has_pending_turn_boundary_probe(&self, run_id: &str) -> bool {
-        self.pending_probes
+        self.pane
+            .pending_probes
             .lock()
             .expect("pending_probes mutex poisoned")
             .get(run_id)
@@ -1593,7 +1663,8 @@ impl ServerState {
     }
 
     pub(super) fn has_non_boundary_pending_probe(&self, run_id: &str) -> bool {
-        self.pending_probes
+        self.pane
+            .pending_probes
             .lock()
             .expect("pending_probes mutex poisoned")
             .get(run_id)
@@ -1614,6 +1685,7 @@ impl ServerState {
         held.requires_turn_boundary
             && !held.reply_reading
             && self
+                .pane
                 .probe_lifecycle
                 .lock()
                 .expect("probe_lifecycle mutex poisoned")
@@ -1628,7 +1700,8 @@ impl ServerState {
     }
 
     fn has_blocking_probe_for_declaration(&self, run_id: &str) -> bool {
-        self.in_flight_probes
+        self.pane
+            .in_flight_probes
             .lock()
             .expect("in_flight_probes mutex poisoned")
             .get(run_id)
@@ -1638,6 +1711,7 @@ impl ServerState {
     pub(super) fn probe_delivery_slot_blocked(&self, run_id: &str) -> bool {
         let boundary_ok = self.turn_boundary_probe_is_deliverable(run_id);
         let next_is_boundary = self
+            .pane
             .pending_probes
             .lock()
             .expect("pending_probes mutex poisoned")
@@ -1683,8 +1757,12 @@ impl ServerState {
         transcript_path: Option<String>,
         offset_bytes: u64,
     ) -> Option<PendingProbe> {
-        let mut in_flight = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
-        let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
+        let mut in_flight = self
+            .pane
+            .in_flight_probes
+            .lock()
+            .expect("in_flight_probes mutex poisoned");
+        let mut pending = self.pane.pending_probes.lock().expect("pending_probes mutex poisoned");
         let queue = pending.get_mut(run_id)?;
         let boundary_ok = self.turn_boundary_probe_is_deliverable(run_id);
         let position = queue
@@ -1768,9 +1846,14 @@ impl ServerState {
         transcript_path: Option<String>,
         offset_bytes: u64,
     ) -> Option<PendingProbe> {
-        let mut in_flight = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
+        let mut in_flight = self
+            .pane
+            .in_flight_probes
+            .lock()
+            .expect("in_flight_probes mutex poisoned");
         if let Some(held) = in_flight.get(run_id) {
             let (yields_to_the_holder, incoming_interrupts) = self
+                .pane
                 .pending_probes
                 .lock()
                 .expect("pending_probes mutex poisoned")
@@ -1782,7 +1865,11 @@ impl ServerState {
             if yields_to_the_holder {
                 return None;
             }
-            let records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
+            let records = self
+                .pane
+                .probe_lifecycle
+                .lock()
+                .expect("probe_lifecycle mutex poisoned");
             let record = records.get(&held.probe_id)?;
             // A requested interrupting probe may proceed past a non-interrupting
             // `Buffered` holder so buffered notices cannot starve an urgent
@@ -1800,7 +1887,7 @@ impl ServerState {
                 return None;
             }
         }
-        let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
+        let mut pending = self.pane.pending_probes.lock().expect("pending_probes mutex poisoned");
         let queue = pending.get_mut(run_id)?;
         let position = queue.iter().position(|probe| probe.probe_id == probe_id)?;
         // Completion questions never enter the interrupting delivery path,
@@ -1864,6 +1951,7 @@ impl ServerState {
         offset_bytes: u64,
     ) {
         if let Some(entry) = self
+            .pane
             .in_flight_probes
             .lock()
             .expect("in_flight_probes mutex poisoned")
@@ -1885,7 +1973,8 @@ impl ServerState {
     /// it consumes the reservation — see the call site in
     /// `dispatch_probe_reply_on_stop`.
     pub(super) fn in_flight_probe_id(&self, run_id: &str) -> Option<String> {
-        self.in_flight_probes
+        self.pane
+            .in_flight_probes
             .lock()
             .expect("in_flight_probes mutex poisoned")
             .get(run_id)
@@ -1906,12 +1995,20 @@ impl ServerState {
     /// returning notice has been merged (older edit first, later probe id
     /// settled `Dropped`) or both have cancelled out (`Withdrawn`).
     pub(super) fn release_probe_reservation(&self, run_id: &str, probe: PendingProbe) -> ReleasedReservation {
-        let mut in_flight = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
+        let mut in_flight = self
+            .pane
+            .in_flight_probes
+            .lock()
+            .expect("in_flight_probes mutex poisoned");
         // Hold `pending_probes` before dropping the claim so a dispatcher
         // blocked on `in_flight_probes` cannot observe an empty slot with
         // the waiting notice still unmerged.
-        let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
-        let records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
+        let mut pending = self.pane.pending_probes.lock().expect("pending_probes mutex poisoned");
+        let records = self
+            .pane
+            .probe_lifecycle
+            .lock()
+            .expect("probe_lifecycle mutex poisoned");
         let deferred_completion = take_matching_in_flight_claim(&mut in_flight, &records, run_id, &probe.probe_id)
             .is_some_and(|claim| claim.deferred_completion);
         drop(records);
@@ -1949,9 +2046,17 @@ impl ServerState {
         failed_probe_id: &str,
         edit: super::task_update_notice::TaskEdit,
     ) -> bool {
-        let mut in_flight = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
-        let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
-        let records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
+        let mut in_flight = self
+            .pane
+            .in_flight_probes
+            .lock()
+            .expect("in_flight_probes mutex poisoned");
+        let mut pending = self.pane.pending_probes.lock().expect("pending_probes mutex poisoned");
+        let records = self
+            .pane
+            .probe_lifecycle
+            .lock()
+            .expect("probe_lifecycle mutex poisoned");
         let deferred_completion = take_matching_in_flight_claim(&mut in_flight, &records, run_id, failed_probe_id)
             .is_some_and(|claim| claim.deferred_completion);
         drop(records);
@@ -1975,7 +2080,8 @@ impl ServerState {
     /// table, or the DB. Use [`Self::pending_probe_count`] instead when the
     /// exit being taken wants to report *how many* probes it left queued.
     pub(super) fn has_pending_probe(&self, run_id: &str) -> bool {
-        self.pending_probes
+        self.pane
+            .pending_probes
             .lock()
             .expect("pending_probes mutex poisoned")
             .get(run_id)
@@ -1989,7 +2095,8 @@ impl ServerState {
     /// anomalous, without claiming anything — the claim must stay behind the
     /// fail-closed posture guard.
     pub(super) fn pending_probe_count(&self, run_id: &str) -> usize {
-        self.pending_probes
+        self.pane
+            .pending_probes
             .lock()
             .expect("pending_probes mutex poisoned")
             .get(run_id)
@@ -2030,7 +2137,7 @@ impl ServerState {
             state.as_str(),
         );
         let drained = {
-            let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
+            let mut pending = self.pane.pending_probes.lock().expect("pending_probes mutex poisoned");
             let queued = pending.remove(run_id).unwrap_or_default();
             let (drained, retained): (VecDeque<_>, VecDeque<_>) = queued.into_iter().partition(matches);
             if !retained.is_empty() {
@@ -2059,7 +2166,7 @@ impl ServerState {
     /// the queue and is left to the path that claimed it.
     pub(super) fn drop_pending_probe(&self, run_id: &str, probe_id: &str, reason: &str) -> bool {
         {
-            let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
+            let mut pending = self.pane.pending_probes.lock().expect("pending_probes mutex poisoned");
             let Some(queue) = pending.get_mut(run_id) else {
                 return false;
             };
@@ -2174,6 +2281,7 @@ impl ServerState {
     /// that was actually re-stated, so the caller surfaces exactly the ones it changed.
     pub(super) fn orphan_in_flight_probe_for_terminated_run(&self, run_id: &str, cause: &str) -> Vec<String> {
         let mut chain = self
+            .pane
             .in_flight_probes
             .lock()
             .expect("in_flight_probes mutex poisoned")
@@ -2398,8 +2506,16 @@ impl ServerState {
     /// [`Self::orphan_in_flight_probe_for_terminated_run`].
     #[cfg(test)]
     pub(super) fn take_in_flight_probe(&self, run_id: &str) -> Option<InFlightProbe> {
-        let mut claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
-        let records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
+        let mut claims = self
+            .pane
+            .in_flight_probes
+            .lock()
+            .expect("in_flight_probes mutex poisoned");
+        let records = self
+            .pane
+            .probe_lifecycle
+            .lock()
+            .expect("probe_lifecycle mutex poisoned");
         let mut claim = claims.remove(run_id)?;
         restore_live_predecessor(&mut claims, &records, run_id, claim.previous_reply.take());
         Some(claim)
@@ -2437,11 +2553,19 @@ impl ServerState {
         probe_id: &str,
         eligible: impl FnOnce(&InFlightProbe, ProbeDeliveryState) -> bool,
     ) -> Option<InFlightProbe> {
-        let mut claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
+        let mut claims = self
+            .pane
+            .in_flight_probes
+            .lock()
+            .expect("in_flight_probes mutex poisoned");
         if claims.get(run_id)?.probe_id != probe_id || claims.get(run_id)?.reply_reading {
             return None;
         }
-        let records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
+        let records = self
+            .pane
+            .probe_lifecycle
+            .lock()
+            .expect("probe_lifecycle mutex poisoned");
         if !eligible(claims.get(run_id)?, records.get(probe_id)?.state) {
             return None;
         }
@@ -2450,12 +2574,20 @@ impl ServerState {
 
     /// Settle displaced reply contracts only after a confirmed interrupt.
     pub(super) fn settle_interrupted_probe_reply(&self, run_id: &str, probe_id: &str) -> Vec<String> {
-        let mut claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
+        let mut claims = self
+            .pane
+            .in_flight_probes
+            .lock()
+            .expect("in_flight_probes mutex poisoned");
         let Some(claim) = claims.get_mut(run_id).filter(|claim| claim.probe_id == probe_id) else {
             return Vec::new();
         };
         let mut previous = claim.previous_reply.take();
-        let mut records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
+        let mut records = self
+            .pane
+            .probe_lifecycle
+            .lock()
+            .expect("probe_lifecycle mutex poisoned");
         let mut ids = Vec::new();
         while let Some(mut reply) = previous {
             if let Some(record) = records.get_mut(&reply.probe_id)
@@ -2481,6 +2613,7 @@ impl ServerState {
         drop(records);
         drop(claims);
         let mut resolutions = self
+            .pane
             .probe_worker_signal_resolution
             .lock()
             .expect("probe_worker_signal_resolution mutex poisoned");
@@ -2493,7 +2626,11 @@ impl ServerState {
     /// Lease an earlier snapshot only after its own prompt receipt is confirmed.
     /// Keep an awaiting buffered notice owned until its bounded lifecycle settles it.
     pub(super) fn take_previous_probe_reply(&self, run_id: &str) -> Option<InFlightProbe> {
-        let mut claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
+        let mut claims = self
+            .pane
+            .in_flight_probes
+            .lock()
+            .expect("in_flight_probes mutex poisoned");
         let mut previous = claims.get_mut(run_id)?.previous_reply.as_deref_mut();
         while let Some(reply) = previous {
             if !reply.reply_reading && !reply.awaiting_turn_start {
@@ -2508,7 +2645,11 @@ impl ServerState {
     /// Commit a leased reply only while its snapshot is still owned.
     /// A confirmed interrupt may settle it while transcript I/O is pending.
     pub(super) fn commit_previous_probe_reply(&self, run_id: &str, probe_id: &str) -> bool {
-        let claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
+        let claims = self
+            .pane
+            .in_flight_probes
+            .lock()
+            .expect("in_flight_probes mutex poisoned");
         let mut reply = claims.get(run_id);
         while let Some(entry) = reply {
             if entry.probe_id == probe_id && entry.reply_reading && !entry.awaiting_turn_start {
@@ -2522,8 +2663,16 @@ impl ServerState {
 
     /// Complete a leased read without resurrecting a reply settled by an interrupt.
     pub(super) fn finish_previous_probe_reply(&self, run_id: &str, probe_id: &str, replied: bool) {
-        let mut claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
-        let records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
+        let mut claims = self
+            .pane
+            .in_flight_probes
+            .lock()
+            .expect("in_flight_probes mutex poisoned");
+        let records = self
+            .pane
+            .probe_lifecycle
+            .lock()
+            .expect("probe_lifecycle mutex poisoned");
         let Some(mut claim) = claims.remove(run_id) else {
             return;
         };
@@ -2572,7 +2721,11 @@ impl ServerState {
     /// probe that recovers from `Unconfirmed` doesn't keep a stale
     /// explanation.
     pub(super) fn set_probe_lifecycle_detail(&self, probe_id: &str, state: ProbeDeliveryState, detail: Option<String>) {
-        let mut guard = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
+        let mut guard = self
+            .pane
+            .probe_lifecycle
+            .lock()
+            .expect("probe_lifecycle mutex poisoned");
         match guard.get_mut(probe_id) {
             Some(record) => {
                 if record.state == ProbeDeliveryState::Undeliverable {
@@ -2602,7 +2755,8 @@ impl ServerState {
             // process — never resolving an attention (correctly, since the
             // probe never landed) but never freed either. Drop the tag
             // without touching any attention item.
-            self.probe_worker_signal_resolution
+            self.pane
+                .probe_worker_signal_resolution
                 .lock()
                 .expect("probe_worker_signal_resolution mutex poisoned")
                 .remove(probe_id);
@@ -2621,7 +2775,8 @@ impl ServerState {
     /// doc on [`ServerState::probe_worker_signal_resolution`] for the
     /// asymmetry this closes.
     pub(super) fn mark_probe_for_worker_signal_resolution(&self, probe_id: &str, run_id: &str) {
-        self.probe_worker_signal_resolution
+        self.pane
+            .probe_worker_signal_resolution
             .lock()
             .expect("probe_worker_signal_resolution mutex poisoned")
             .insert(probe_id.to_owned(), run_id.to_owned());
@@ -2634,6 +2789,7 @@ impl ServerState {
     /// `Consumed`/`Buffered` write) is a no-op here.
     fn resolve_worker_signal_attentions_if_pending(&self, probe_id: &str) {
         let run_id = self
+            .pane
             .probe_worker_signal_resolution
             .lock()
             .expect("probe_worker_signal_resolution mutex poisoned")
@@ -2666,7 +2822,8 @@ impl ServerState {
     /// Full record for `probe_id`, if this engine process queued it.
     /// Answers `FrontendRequest::ProbeStatus`.
     pub(super) fn probe_record(&self, probe_id: &str) -> Option<ProbeRecord> {
-        self.probe_lifecycle
+        self.pane
+            .probe_lifecycle
             .lock()
             .expect("probe_lifecycle mutex poisoned")
             .get(probe_id)
@@ -2679,7 +2836,8 @@ impl ServerState {
     /// and by tests to assert the corrected no-auto-redelivery
     /// behavior without depending on internal queue contents.
     pub(super) fn probe_lifecycle_state(&self, probe_id: &str) -> Option<ProbeDeliveryState> {
-        self.probe_lifecycle
+        self.pane
+            .probe_lifecycle
             .lock()
             .expect("probe_lifecycle mutex poisoned")
             .get(probe_id)
