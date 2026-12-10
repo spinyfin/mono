@@ -1039,11 +1039,14 @@ mod tests {
 
     #[test]
     fn every_attention_kind_constant_in_the_crate_is_registered() {
+        let mut unique = std::collections::HashSet::new();
         for kind in ALL_ATTENTION_KINDS {
+            assert!(unique.insert(*kind), "attention kind {kind} is declared more than once");
             assert!(
                 super::super::attention_lifecycle::lifecycle_for(kind).is_some(),
                 "attention kind {kind} has no lifecycle"
             );
+        }
         }
     }
 }
