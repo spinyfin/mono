@@ -1222,6 +1222,20 @@ pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
                (`category: \"readability\"`)\n\
              - **Test coverage gaps** — untested new behaviour, missing \
                edge-case tests. (`category: \"tests\"`)\n\
+             - **Mirror tests** *(first-class, explicit check)* — flag every \
+               newly added test that restates production data or structure in a \
+               second, hand-maintained copy and asserts the two agree: a \
+               hand-written list of constants compared against a registry, a \
+               count assertion (especially with an offset like `len() + 1`), or \
+               a test that re-lists enum variants, flag names, routes or config \
+               keys. Such tests fail on correct changes until the copy is also \
+               updated, and pass silently when something is added but never \
+               registered. Recommend one source of truth that generates both the \
+               items and the list of all items, a compile-time invariant such as \
+               an exhaustive match, or testing behaviour instead of inventory. \
+               If a mirror seems unavoidable, the expected set must be derived \
+               from the same source, not written out by hand. \
+               (`category: \"tests\"`)\n\
              - **Edge cases/gotchas** — boundary conditions, nullability, \
                concurrency, failure modes. (`category: \"edgecase\"`)\n\
              \n\
