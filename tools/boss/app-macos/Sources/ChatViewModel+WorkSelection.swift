@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 
 /// Navigation, product/project filters, reveal, and panel persistence.
 extension ChatViewModel {
@@ -36,25 +37,24 @@ extension ChatViewModel {
         }
     }
 
-    /// Sidebar collapse for the page whose system toggle is the Work split's
-    /// `.sidebarToggle` (Work and Automations). Other pages do not drive this.
-    var isCurrentSidebarHidden: Bool {
-        get { navigationMode == .automations ? isAutomationsSidebarHidden : isWorkSidebarHidden }
-        set {
-            if navigationMode == .automations {
-                isAutomationsSidebarHidden = newValue
-            } else {
-                isWorkSidebarHidden = newValue
+    /// Keep the mounted Work layout stable while its system toggle controls Automations.
+    var workColumnVisibility: Binding<NavigationSplitViewVisibility> {
+        Binding(
+            get: { self.isWorkSidebarHidden ? .detailOnly : .all },
+            set: { visibility in
+                switch self.navigationMode {
+                case .automations:
+                    // A system toggle proposes the opposite Work visibility.
+                    // Treat it as an action without changing the mounted split.
+                    let toggled: NavigationSplitViewVisibility = self.isWorkSidebarHidden ? .all : .detailOnly
+                    if visibility == toggled { self.isAutomationsSidebarHidden.toggle() }
+                case .work:
+                    self.isWorkSidebarHidden = visibility == .detailOnly
+                case .agents, .designs, .ideas:
+                    break
+                }
             }
-        }
-    }
-
-    var isSidebarToggleEnabled: Bool {
-        WindowSidebarChrome.isSidebarToggleEnabled(navigationMode)
-    }
-
-    func toggleCurrentSidebar() {
-        isCurrentSidebarHidden.toggle()
+        )
     }
 
     func setNavigationMode(_ mode: NavigationMode, refreshWorkOnEntry: Bool = true) {

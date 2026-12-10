@@ -19,14 +19,9 @@ enum NavigationMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-/// Which toolbar sidebar toggle is the one control for a top-level page.
-///
-/// The Work `NavigationSplitView` is always mounted (opacity 0 on other
-/// tabs, so Ghostty surfaces stay alive). Its system `.sidebarToggle` is
-/// the regular working control. Overlay pages that own a nested split
-/// (Designs, Ideas) hide that control so AppKit does not show two; Agents
-/// has no sidebar, so the control is hidden there too. Automations reuses
-/// the Work control instead of contributing a second, disabled one.
+/// Work and Automations share the mounted Work split’s system toggle.
+/// Designs and Ideas own nested splits; Agents has no sidebar. The Work split
+/// stays enabled on Automations so AppKit keeps its toolbar control enabled.
 enum WindowSidebarChrome {
     static func keepsWorkSplitSidebarToggle(_ mode: NavigationMode) -> Bool {
         switch mode {
@@ -37,13 +32,6 @@ enum WindowSidebarChrome {
 
     static func disablesWorkSplitView(_ mode: NavigationMode) -> Bool {
         !keepsWorkSplitSidebarToggle(mode)
-    }
-
-    static func isSidebarToggleEnabled(_ mode: NavigationMode) -> Bool {
-        switch mode {
-        case .agents: return false
-        case .work, .designs, .automations, .ideas: return true
-        }
     }
 }
 

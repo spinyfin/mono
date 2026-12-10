@@ -4,15 +4,20 @@ import SwiftUI
 
 struct AutomationsView: View {
     @ObservedObject var model: ChatViewModel
+    @AppStorage private var sidebarWidth: Double
+
+    init(model: ChatViewModel) {
+        self.model = model
+        _sidebarWidth = AppStorage(wrappedValue: 300, "boss.automations.sidebarWidth", store: model.defaults)
+    }
 
     var body: some View {
-        // Not a NavigationSplitView: a nested split would add a second system
-        // sidebar toggle next to the Work split's control. Collapse follows
-        // `isAutomationsSidebarHidden`, which the Work toolbar toggle drives.
+        // The Work toolbar owns the sidebar toggle; this page owns its
+        // persisted column width and draggable separator.
         HStack(spacing: 0) {
             if !model.isAutomationsSidebarHidden {
                 AutomationsSidebar(model: model)
-                    .frame(minWidth: 240, idealWidth: 300, maxWidth: 400)
+                    .frame(width: max(240, min(400, sidebarWidth)))
                     .frame(maxHeight: .infinity)
                     .accessibilityIdentifier("automations.sidebar")
             }
@@ -25,6 +30,17 @@ struct AutomationsView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .accessibilityIdentifier("automations.detail")
+            .overlay(alignment: .leading) {
+                if !model.isAutomationsSidebarHidden {
+                    ResizeDivider(
+                        currentWidth: max(240, min(400, sidebarWidth)),
+                        minWidth: 240, maxWidth: 400, growsToRight: true,
+                        onWidthChanged: { sidebarWidth = $0 }
+                    )
+                    .frame(width: 12)
+                    .accessibilityIdentifier("automations.divider")
+                }
+            }
         }
         .navigationTitle("Automations")
         .onAppear { model.setAutomationsVisible(true) }

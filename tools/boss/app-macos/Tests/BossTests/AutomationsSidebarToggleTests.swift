@@ -38,52 +38,48 @@ final class AutomationsSidebarToggleTests: XCTestCase {
         model.selectedAutomationID = "auto-1"
     }
 
-    func testOneEnabledToggleOnAutomationsFlipsListVisibility() {
+    func testSharedSystemBindingKeepsWorkGeometryStableOnAutomations() {
         withDefaults { defaults in
             let model = model(defaults)
-            seedAutomations(model)
-            model.setNavigationMode(.automations, refreshWorkOnEntry: false)
+            for workHidden in [false, true] {
+                model.isWorkSidebarHidden = workHidden
+                model.isAutomationsSidebarHidden = false
+                model.setNavigationMode(.automations, refreshWorkOnEntry: false)
+                let binding = model.workColumnVisibility
+                let workVisibility: NavigationSplitViewVisibility = workHidden ? .detailOnly : .all
+                let toggleVisibility: NavigationSplitViewVisibility = workHidden ? .all : .detailOnly
+                XCTAssertEqual(binding.wrappedValue, workVisibility)
+                XCTAssertTrue(WindowSidebarChrome.keepsWorkSplitSidebarToggle(.automations))
+                XCTAssertFalse(WindowSidebarChrome.disablesWorkSplitView(.automations))
 
-            XCTAssertTrue(WindowSidebarChrome.keepsWorkSplitSidebarToggle(.automations))
-            XCTAssertFalse(WindowSidebarChrome.disablesWorkSplitView(.automations))
-            XCTAssertTrue(model.isSidebarToggleEnabled)
-            XCTAssertFalse(model.isCurrentSidebarHidden)
-            XCTAssertFalse(model.isAutomationsSidebarHidden)
+                binding.wrappedValue = toggleVisibility
+                XCTAssertTrue(model.isAutomationsSidebarHidden)
+                XCTAssertEqual(model.isWorkSidebarHidden, workHidden)
+                XCTAssertEqual(binding.wrappedValue, workVisibility)
+                binding.wrappedValue = toggleVisibility
+                XCTAssertFalse(model.isAutomationsSidebarHidden)
+                XCTAssertEqual(binding.wrappedValue, workVisibility)
 
-            model.toggleCurrentSidebar()
-            XCTAssertTrue(model.isCurrentSidebarHidden)
-            XCTAssertTrue(model.isAutomationsSidebarHidden)
-            XCTAssertFalse(model.isWorkSidebarHidden)
-
-            model.toggleCurrentSidebar()
-            XCTAssertFalse(model.isAutomationsSidebarHidden)
-            XCTAssertTrue(model.isSidebarToggleEnabled)
+                model.setNavigationMode(.work, refreshWorkOnEntry: false)
+                binding.wrappedValue = toggleVisibility
+                XCTAssertEqual(model.isWorkSidebarHidden, !workHidden)
+                XCTAssertFalse(model.isAutomationsSidebarHidden)
+            }
         }
     }
 
-    func testAutomationsCollapseDoesNotHideWorkSidebar() {
+    func testOtherTabsDoNotChangeWorkVisibility() {
         withDefaults { defaults in
             let model = model(defaults)
-            model.setNavigationMode(.work, refreshWorkOnEntry: false)
-            XCTAssertTrue(WindowSidebarChrome.keepsWorkSplitSidebarToggle(.work))
-            XCTAssertTrue(model.isSidebarToggleEnabled)
-            model.isWorkSidebarHidden = true
-            model.setNavigationMode(.automations, refreshWorkOnEntry: false)
-            XCTAssertFalse(model.isAutomationsSidebarHidden)
-            XCTAssertTrue(model.isWorkSidebarHidden)
-            model.toggleCurrentSidebar()
-            XCTAssertTrue(model.isAutomationsSidebarHidden)
-            XCTAssertTrue(model.isWorkSidebarHidden)
+            for mode in [NavigationMode.agents, .designs, .ideas] {
+                model.setNavigationMode(mode, refreshWorkOnEntry: false)
+                XCTAssertFalse(WindowSidebarChrome.keepsWorkSplitSidebarToggle(mode))
+                XCTAssertTrue(WindowSidebarChrome.disablesWorkSplitView(mode))
+                model.workColumnVisibility.wrappedValue = .detailOnly
+                XCTAssertFalse(model.isWorkSidebarHidden)
+                XCTAssertFalse(model.isAutomationsSidebarHidden)
+            }
         }
-    }
-
-    func testAgentsHasNoSidebarToggleAndDesignsKeepsItsOwn() {
-        XCTAssertFalse(WindowSidebarChrome.keepsWorkSplitSidebarToggle(.agents))
-        XCTAssertFalse(WindowSidebarChrome.isSidebarToggleEnabled(.agents))
-        XCTAssertFalse(WindowSidebarChrome.keepsWorkSplitSidebarToggle(.designs))
-        XCTAssertTrue(WindowSidebarChrome.isSidebarToggleEnabled(.designs))
-        XCTAssertFalse(WindowSidebarChrome.keepsWorkSplitSidebarToggle(.ideas))
-        XCTAssertTrue(WindowSidebarChrome.isSidebarToggleEnabled(.ideas))
     }
 
     func testAutomationsSidebarVisibilitySurvivesRelaunch() {
@@ -114,14 +110,53 @@ final class AutomationsSidebarToggleTests: XCTestCase {
                 "sidebar list must be in the tree while expanded\n\(dumpTree(host))"
             )
 
-            model.toggleCurrentSidebar()
+            let divider = findDivider(host)
+            XCTAssertNotNil(divider)
+            XCTAssertEqual(divider?.currentWidth, 300)
+            XCTAssertEqual(divider?.convert(.zero, to: host).x ?? 0, 300, accuracy: 1)
+            divider?.onWidthChanged?(360)
             host.layoutSubtreeIfNeeded()
+            XCTAssertEqual(findDivider(host)?.currentWidth, 360)
+            XCTAssertEqual(findDivider(host)?.convert(.zero, to: host).x ?? 0, 360, accuracy: 1)
+            XCTAssertEqual(defaults.double(forKey: "boss.automations.sidebarWidth"), 360)
+
+            model.workColumnVisibility.wrappedValue = .detailOnly
+            host.layoutSubtreeIfNeeded()
+            XCTAssertNil(findDivider(host))
 
             XCTAssertFalse(
                 containsOutlineList(host),
                 "sidebar list must leave the tree when the toggle collapses it\n\(dumpTree(host))"
             )
         }
+    }
+
+    private func findDivider(_ view: NSView) -> ResizeDividerView? {
+        if let divider = view as? ResizeDividerView { return divider }
+        return view.subviews.lazy.compactMap { self.findDivider($0) }.first
+    }
+
+    func testSidebarDividerDragDirectionAndLimits() {
+        let divider = ResizeDividerView()
+        divider.minWidth = 240
+        divider.maxWidth = 400
+        divider.currentWidth = 300
+        divider.growsToRight = true
+        var width: CGFloat = 300
+        divider.onWidthChanged = { width = $0 }
+        func event(_ type: NSEvent.EventType, x: CGFloat) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: 0),
+                               modifierFlags: [], timestamp: 0, windowNumber: 0,
+                               context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        }
+        divider.mouseDown(with: event(.leftMouseDown, x: 300))
+        divider.mouseDragged(with: event(.leftMouseDragged, x: 350))
+        XCTAssertEqual(width, 350)
+        divider.mouseDragged(with: event(.leftMouseDragged, x: 600))
+        XCTAssertEqual(width, 400)
+        divider.mouseDragged(with: event(.leftMouseDragged, x: 100))
+        XCTAssertEqual(width, 240)
+        divider.mouseUp(with: event(.leftMouseUp, x: 100))
     }
 
     private func containsOutlineList(_ view: NSView) -> Bool {

@@ -42,6 +42,7 @@ enum BossAutomationsCapture {
         model.selectedAutomationID = "auto-nightly"
         model.setNavigationMode(.automations, refreshWorkOnEntry: false)
         model.isAutomationsSidebarHidden = hidden
+        model.defaults.set(300.0, forKey: "boss.automations.sidebarWidth")
         let captureWindow = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1500, height: 800),
             styleMask: [.titled, .closable, .resizable],
@@ -54,15 +55,37 @@ enum BossAutomationsCapture {
         )
         window = captureWindow
         DispatchQueue.main.asyncAfter(deadline: .now() + BossCaptureArgs.shared.captureAfter) {
+            captureWindow.contentView?.layoutSubtreeIfNeeded()
+            let workFrames = splitColumnFrames(captureWindow.contentView!)
+            precondition(!workFrames.isEmpty, "Mounted Work split must have measurable columns")
+            let workHidden = model.isWorkSidebarHidden
+            model.workColumnVisibility.wrappedValue = workHidden ? .all : .detailOnly
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                do {
-                    try BossWindowCapture.captureWindow(captureWindow, to: path)
-                    NSApp.terminate(nil)
-                } catch {
-                    fputs("automations capture failed: \(error)\n", stderr)
-                    exit(1)
+                captureWindow.contentView?.layoutSubtreeIfNeeded()
+                precondition(model.isAutomationsSidebarHidden == !hidden)
+                precondition(model.isWorkSidebarHidden == workHidden)
+                precondition(splitColumnFrames(captureWindow.contentView!) == workFrames,
+                             "Automations toggle resized a mounted Work split column")
+                model.workColumnVisibility.wrappedValue = workHidden ? .all : .detailOnly
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    captureWindow.contentView?.layoutSubtreeIfNeeded()
+                    precondition(model.isAutomationsSidebarHidden == hidden)
+                    precondition(splitColumnFrames(captureWindow.contentView!) == workFrames)
+                    fputs("Automations binding toggled twice; mounted Work column frames stayed \(workFrames)\n", stderr)
+                    do {
+                        try BossWindowCapture.captureWindow(captureWindow, to: path)
+                        NSApp.terminate(nil)
+                    } catch {
+                        fputs("automations capture failed: \(error)\n", stderr)
+                        exit(1)
+                    }
                 }
             }
         }
+    }
+
+    private static func splitColumnFrames(_ view: NSView) -> [NSRect] {
+        let own = (view as? NSSplitView)?.arrangedSubviews.map(\.frame) ?? []
+        return own + view.subviews.flatMap { splitColumnFrames($0) }
     }
 }

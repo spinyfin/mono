@@ -5,7 +5,7 @@ import UpdateCore
 
 /// Quiet fixtures of the work-board search chrome: `--capture-reveal-state=
 /// work-search-idle | work-search-filter | work-search-reveal |
-/// work-search-agents | work-search-find --capture-to`.
+/// work-search-agents | work-search-designs | work-search-ideas | work-search-find --capture-to`.
 ///
 /// `work-search-idle` is the board with SwiftUI's toolbar search empty.
 /// `work-search-filter` types a short id so the filter banner and matching
@@ -76,9 +76,11 @@ enum BossWorkSearchCapture {
             model.revealWorkCard(unrelated.id, productID: product.id)
             precondition(model.workSearchText.isEmpty)
             precondition(model.visibleWorkItems.contains { $0.id == unrelated.id })
-        case "work-search-agents":
+        case "work-search-agents", "work-search-designs", "work-search-ideas":
             model.workSearchText = "2801"
-            model.setNavigationMode(.agents, refreshWorkOnEntry: false)
+            let mode: NavigationMode = state == "work-search-agents" ? .agents
+                : state == "work-search-designs" ? .designs : .ideas
+            model.setNavigationMode(mode, refreshWorkOnEntry: false)
         default:
             fputs("unknown work-search capture state: \(state)\n", stderr)
             exit(1)

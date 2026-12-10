@@ -37,6 +37,7 @@ struct ResizeDivider: NSViewRepresentable {
     let currentWidth: CGFloat
     let minWidth: CGFloat
     let maxWidth: CGFloat
+    var growsToRight: Bool = false
     let onWidthChanged: (CGFloat) -> Void
 
     func makeNSView(context: Context) -> ResizeDividerView {
@@ -44,6 +45,7 @@ struct ResizeDivider: NSViewRepresentable {
         view.minWidth = minWidth
         view.maxWidth = maxWidth
         view.currentWidth = currentWidth
+        view.growsToRight = growsToRight
         view.onWidthChanged = onWidthChanged
         return view
     }
@@ -52,6 +54,7 @@ struct ResizeDivider: NSViewRepresentable {
         nsView.minWidth = minWidth
         nsView.maxWidth = maxWidth
         nsView.currentWidth = currentWidth
+        nsView.growsToRight = growsToRight
         nsView.onWidthChanged = onWidthChanged
     }
 }
@@ -63,6 +66,7 @@ class ResizeDividerView: NSView {
     /// model. The drag math anchors on this at mouseDown — see the
     /// note in `mouseDown`.
     var currentWidth: CGFloat = 0
+    var growsToRight = false
     var onWidthChanged: ((CGFloat) -> Void)?
 
     private var dragStartWidth: CGFloat = 0
@@ -164,9 +168,8 @@ class ResizeDividerView: NSView {
 
     override func mouseDragged(with event: NSEvent) {
         let deltaX = event.locationInWindow.x - dragStartMouseX
-        // The Boss panel sits on the trailing side of the window, so
-        // dragging the divider right (positive deltaX) shrinks it.
-        let newWidth = max(minWidth, min(maxWidth, dragStartWidth - deltaX))
+        let deltaWidth = growsToRight ? deltaX : -deltaX
+        let newWidth = max(minWidth, min(maxWidth, dragStartWidth + deltaWidth))
         onWidthChanged?(newWidth)
     }
 
