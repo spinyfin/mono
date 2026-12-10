@@ -33,9 +33,11 @@
 //! A probe is a short-lived child process (or one HTTPS request) owned by
 //! this crate. It never allocates a worker slot, never creates an execution
 //! row, never touches the pane/tmux layer, and never asks the dispatcher for
-//! anything — see [`cache::QuotaCache`] and the crate's tests. The cache is
-//! lazy: no probe runs until something asks for a snapshot, so engine startup
-//! is untouched.
+//! anything — see [`cache::QuotaCache`] and the crate's tests. App reads are
+//! lazy: opening Preferences on a warm cache does not probe. A kill-switched
+//! 15-minute background sampler additionally probes drivers whose
+//! [`DriverQuotaProbe::spends_model_tokens`] is false, so the retained series
+//! is not limited to Preferences visits.
 
 pub mod agy;
 pub mod cache;
@@ -551,6 +553,7 @@ mod window_tests;
 
 pub use cache::{
     CredentialProbeSet, DEFAULT_MIN_REFRESH_INTERVAL, DEFAULT_TTL, QuotaCache, QuotaLookup, QuotaProbeSet,
+    QuotaSnapshotSink,
 };
 pub use probes::grok::{GrokCredentialRefresher, GrokRefreshOutcome};
 
@@ -591,6 +594,14 @@ pub trait DriverQuotaProbe: Send + Sync {
             0,
             std::time::Instant::now(),
         )
+    }
+
+    /// `true` when this probe spends model tokens (a prompt-shaped
+    /// `/usage`, a chat turn, anything billed). The background sampler
+    /// skips those drivers. Default is `true` so a new probe is never
+    /// sampled until its author confirms it is free.
+    fn spends_model_tokens(&self) -> bool {
+        true
     }
 }
 
@@ -655,6 +666,9 @@ mod tests {
         fn driver(&self) -> &'static str {
             "agy"
         }
+        fn spends_model_tokens(&self) -> bool {
+            false
+        }
         async fn probe(&self) -> DriverQuotaOutcome {
             parse::unavailable(
                 boss_protocol::DriverQuotaFailureKind::NotReported,
@@ -688,6 +702,10 @@ mod tests {
         assert_eq!(
             snapshot,
             DRIVER_QUOTA_ORDER.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()
+        );
+        assert!(
+            probes.iter().all(|p| !p.spends_model_tokens()),
+            "every production probe must be confirmed token-free before the background sampler may run it"
         );
     }
 }

@@ -2710,6 +2710,8 @@ async fn serve_scoped(
     let host_timing_monitor =
         boss_engine_runtime::host_timing::spawn_default(server_state.work_db.clone(), server_state.event_bus.clone());
 
+    let _driver_quota_sample_handle = super::engine_meta::start_driver_quota_history(&server_state);
+
     // Periodic stalled-spawn + stale-activity honesty timers. Two complementary
     // Spawning-lie fixes share one 10s tick so agents-list activity stays
     // trustworthy after events.sock degrades:
