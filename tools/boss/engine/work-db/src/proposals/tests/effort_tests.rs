@@ -234,6 +234,26 @@ fn unlinked_ready_pr_review(db: &WorkDb, work_item_id: &str, cancelled_id: &str,
         .collect()
 }
 
+fn assert_reviewer_recovery(db: &WorkDb, execution_id: &str, batch_id: &str) {
+    assert!(
+        db.list_dead_review_batch_member_candidates()
+            .unwrap()
+            .iter()
+            .any(|candidate| candidate.execution_id == execution_id)
+    );
+    let RetryDeadReviewBatchMember::Retried(successor) = db.retry_dead_review_batch_member(execution_id).unwrap()
+    else {
+        panic!("cancelled reviewer must recover through its role retry");
+    };
+    assert_eq!(successor.status, ExecutionStatus::Ready);
+    assert!(
+        db.review_batch_members(batch_id)
+            .unwrap()
+            .iter()
+            .any(|member| member.execution_id.as_deref() == Some(successor.id.as_str()) && member.attempt == 2)
+    );
+}
+
 #[test]
 fn release_effort_escalation_last_remaining_reviewer_does_not_mint_unlinked_successor() {
     let (_dir, db) = open_db();
@@ -293,6 +313,7 @@ fn release_effort_escalation_last_remaining_reviewer_does_not_mint_unlinked_succ
             .any(|m| m.execution_id.as_deref() == Some(execution.id.as_str())),
         "cancelled execution must remain the batch member so recovery can remint membership; got {members:?}",
     );
+    assert_reviewer_recovery(&db, &execution.id, &batch.id);
 }
 
 #[test]
@@ -358,6 +379,7 @@ fn release_effort_escalation_reviewer_with_live_siblings_does_not_mint_unlinked_
         ExecutionStatus::Ready,
         "live sibling must stay ready",
     );
+    assert_reviewer_recovery(&db, &executions[0].id, &batch.id);
 }
 
 #[test]

@@ -33,8 +33,8 @@ impl WorkDb {
     /// Release a live execution after an accepted `effort_escalation` proposal
     /// was auto-applied: preserves workspace preference, cancels the live
     /// execution with `CancelSource::EffortEscalation` provenance, demotes an
-    /// active task back to `todo`, clears lease/workspace bindings on the
-    /// cancelled row (returning them so teardown releases pane + cube lease),
+    /// active task back to `todo`, retains lease/workspace bindings until
+    /// teardown claims them to release the pane and cube lease,
     /// and mints a `ready` successor when the work item is auto-dispatchable so
     /// the next dispatch picks up the new `effort_level`.
     ///

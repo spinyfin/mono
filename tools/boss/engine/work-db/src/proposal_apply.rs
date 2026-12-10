@@ -57,8 +57,8 @@ use super::*;
 use crate::deferred_scope::{marker_line as deferred_scope_marker_line, record_deferred_scope_in_tx};
 use crate::event_publish::PendingEvents;
 use boss_engine_storage_values::attention_kinds::{
-    EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND, RUN_UNDECLARED_ATTENTION_KIND,
-    WORKER_BLOCKED_ATTENTION_KIND, WORKER_ESCALATION_ATTENTION_KIND,
+    EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND, RUN_UNDECLARED_ATTENTION_KIND, WORKER_BLOCKED_ATTENTION_KIND,
+    WORKER_ESCALATION_ATTENTION_KIND,
 };
 use boss_protocol::{
     Attention, AttentionGroup, AttentionProposalPayload, AutomationOutcomeProposalPayload, BlockedProposalPayload,
