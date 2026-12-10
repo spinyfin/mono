@@ -151,6 +151,27 @@ impl MergeRepairReview {
         }
     }
 
+    pub fn missing_detail_with_conflict_files(files: &[String]) -> Self {
+        let concern = "Automatic merge review paused before per-file review notes were recorded. These files had merge conflicts during the automatic repair.";
+        Self {
+            summary: "The automatic conflict repair needs your review before merging.".into(),
+            primary_concern: Some(concern.into()),
+            items:
+                files
+                    .iter()
+                    .map(|file| MergeRepairReviewItem {
+                        file: file.clone(),
+                        description:
+                            "Conflicted during automatic rebase; compare the resolved file with the approved changes"
+                                .into(),
+                    })
+                    .collect(),
+            detail: format!(
+                "{concern} Compare the resolved files with the approved changes, then accept the fix and request the merge or request a revision."
+            ),
+        }
+    }
+
     /// Decode and normalize any persisted `merge_intent_review_attempts.detail` payload,
     /// including pre-structured plain-text rows and legacy fallback JSON rows.
     pub fn from_persisted(raw: &str) -> Option<Self> {
@@ -168,7 +189,7 @@ impl MergeRepairReview {
     }
 
     /// Upgrade legacy persisted fields, strip rejected model output, and ensure valid summary/items.
-    pub fn normalized(mut self) -> Self {
+    pub fn normalized(self) -> Self {
         if self.items.is_empty() {
             let source = if contains_raw_model_marker(&self.detail) {
                 Some(self.detail.as_str())
@@ -188,6 +209,11 @@ impl MergeRepairReview {
                 return hold_from_reason_and_files(reason, files, self.detail.trim());
             }
         }
+        self.normalize_extracted()
+    }
+
+    /// Validate extracted fields without attempting legacy parsing again.
+    fn normalize_extracted(mut self) -> Self {
         self = self.sanitized();
         if self.primary_concern.as_ref().is_none_or(|c| c.trim().is_empty()) {
             self.primary_concern = extract_primary_concern_section(&self.detail);
@@ -313,10 +339,9 @@ fn is_plausible_repo_path(candidate: &str) -> bool {
         && !trimmed.contains(|ch: char| {
             ch.is_whitespace() || matches!(ch, '\n' | '\r' | '`' | ':' | ';' | '(' | ')' | '{' | '}' | '"' | '\'')
         })
-        && (trimmed.contains('/')
-            || trimmed.split_once('.').is_some_and(|(stem, ext)| {
-                !stem.is_empty() && !ext.is_empty() && ext.chars().all(|ch| ch.is_ascii_alphanumeric())
-            }))
+        && trimmed != "."
+        && trimmed != ".."
+        && trimmed.chars().any(|ch| ch.is_alphanumeric())
 }
 
 fn extract_trailing_file_list(text: &str) -> (&str, Vec<String>) {
@@ -597,6 +622,13 @@ fn parse_legacy_formatted_explanation(text: &str) -> Option<MergeRepairReview> {
     } else {
         GENERIC_CONFLICT_REVIEW_SUMMARY.into()
     };
+    if items.is_empty() {
+        let mut review = MergeRepairReview::missing_detail();
+        if primary_concern.is_some() {
+            review.primary_concern = primary_concern;
+        }
+        return Some(review.normalize_extracted());
+    }
     Some(
         MergeRepairReview {
             summary,
@@ -604,7 +636,7 @@ fn parse_legacy_formatted_explanation(text: &str) -> Option<MergeRepairReview> {
             items,
             detail: sanitize_review_text(text.to_owned()),
         }
-        .normalized(),
+        .normalize_extracted(),
     )
 }
 
@@ -718,6 +750,31 @@ impl MergeIntent {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn incomplete_sectioned_legacy_reviews_preserve_concern_without_reparsing() {
+        for suffix in [
+            "",
+            "\n\nFiles:\n- `invalid path`",
+            "\n\nDifferences:\n- `bad:path` — Changed behavior",
+        ] {
+            let raw = format!("Review required.\n\nPrimary concern:\nThe repair changed behavior.{suffix}");
+            let review = MergeRepairReview::from_persisted(&raw).unwrap();
+            assert_eq!(review.summary, MISSING_REVIEW_DETAIL_SUMMARY);
+            assert_eq!(review.primary_concern.as_deref(), Some("The repair changed behavior."));
+            assert!(review.items.is_empty());
+            assert_eq!(review.clone().normalized(), review);
+        }
+    }
+
+    #[test]
+    fn legacy_file_lists_accept_root_dotfiles_and_extensionless_paths() {
+        let review =
+            MergeRepairReview::from_persisted("Review required.\n\nFiles:\n- `.gitignore`\n- `LICENSE`").unwrap();
+        assert_eq!(
+            review.items.iter().map(|item| item.file.as_str()).collect::<Vec<_>>(),
+            vec![".gitignore", "LICENSE"]
+        );
+    }
     use super::*;
 
     #[test]

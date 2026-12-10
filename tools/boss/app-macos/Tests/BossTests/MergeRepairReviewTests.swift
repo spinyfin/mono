@@ -119,13 +119,23 @@ final class MergeRepairReviewTests: XCTestCase {
     }
 
     func testLegacyRecoveredAndMissingDetailPopoversRenderActionableExplanationWithoutReferringToUnshownChanges() throws {
-        let legacy = BossMergeRepairCapture.legacyRecoveredStatus()
+        _ = NSApplication.shared.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"),
+                                         with: NSNumber(value: true), with: "AXEnhancedUserInterface")
+        defer {
+            _ = NSApplication.shared.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"),
+                                             with: NSNumber(value: false), with: "AXEnhancedUserInterface")
+        }
+        let legacy = try decodedReviewStatus(items: [
+            ["file": "tools/boss/a.rs", "description": "Changed since approval"],
+            ["file": "tools/boss/b.rs", "description": "Changed since approval"],
+        ], concern: "The patches are too large to compare automatically.")
         XCTAssertEqual(legacy.summary, "Merge: review needed")
         XCTAssertTrue(legacy.detail.contains("too large to compare automatically"))
         XCTAssertFalse(legacy.detail.localizedCaseInsensitiveContains("changes above"))
         XCTAssertEqual(legacy.repairReview?.items.count, 2)
 
-        let missing = BossMergeRepairCapture.missingDetailStatus()
+        let missing = try decodedReviewStatus(items: [], concern:
+            "Automatic merge review paused before per-file difference details were recorded.")
         XCTAssertEqual(missing.summary, "Merge: review needed")
         XCTAssertTrue(missing.detail.contains("before per-file difference details were recorded"))
         XCTAssertFalse(missing.detail.contains("Inspect the file differences below."))
@@ -149,6 +159,8 @@ final class MergeRepairReviewTests: XCTestCase {
             host.layoutSubtreeIfNeeded()
             let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
             host.cacheDisplay(in: host.bounds, to: bitmap)
+            let labels = accessibilityText(in: host)
+            XCTAssertEqual(labels.contains("Open changed files"), variant.repairReview?.items.isEmpty == true)
         }
 
         let missingDetailWindow = MergeRepairReviewWindow.makeWindow(
@@ -162,6 +174,44 @@ final class MergeRepairReviewTests: XCTestCase {
         let detailBitmap = try XCTUnwrap(detailView.bitmapImageRepForCachingDisplay(in: detailView.bounds))
         detailView.cacheDisplay(in: detailView.bounds, to: detailBitmap)
         XCTAssertGreaterThan(detailBitmap.pixelsWide, 600)
+        XCTAssertTrue(accessibilityText(in: detailView).contains("No per-file difference list"))
+        let legacyWindow = MergeRepairReviewWindow.makeWindow(review: try XCTUnwrap(legacy.repairReview), prURL: legacy.link)
+        defer { legacyWindow.close() }
+        let legacyView = try XCTUnwrap(legacyWindow.contentView)
+        legacyView.layoutSubtreeIfNeeded()
+        XCTAssertFalse(accessibilityText(in: legacyView).contains("No per-file difference list"))
+    }
+
+    private func decodedReviewStatus(items: [[String: String]], concern: String) throws -> WorkCardStatus {
+        let payload: [String: Any] = [
+            "id": "repair", "product_id": "product", "kind": "chore", "name": "Review repair",
+            "description": "", "status": "in_review", "created_at": "", "updated_at": "",
+            "pr_url": "https://github.com/spinyfin/mono/pull/4494",
+            "merge_popover_status": [
+                "summary": "Merge: review needed", "detail": concern, "tone": "attention",
+                "repair_review": ["summary": "Review the automatic repair.", "primary_concern": concern,
+                                  "detail": concern, "items": items],
+            ],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let client = EngineClient(socketPath: "/tmp/boss-review-decode-\(UUID().uuidString).sock")
+        let task = try XCTUnwrap(client.parseTask(decoded))
+        return try XCTUnwrap(WorkCardStatus.build(task: task, context: WorkCardSnapshotContext(column: .review))
+            .first { $0.id == .merge })
+    }
+
+    private func accessibilityText(in element: Any) -> String {
+        guard let node = element as? NSObject else { return "" }
+        func property(_ name: String) -> Any? {
+            let selector = NSSelectorFromString(name)
+            guard node.responds(to: selector) else { return nil }
+            return node.perform(selector)?.takeUnretainedValue()
+        }
+        let ownText = [property("accessibilityLabel"), property("accessibilityValue")]
+            .compactMap { $0 as? String }.joined(separator: " ")
+        let children = property("accessibilityChildren") as? [Any] ?? []
+        return ([ownText] + children.map { accessibilityText(in: $0) }).joined(separator: " ")
     }
 
     func testCompatibilityFallbackNeverReferencesChangesAboveWhenNoChangesAreShown() {

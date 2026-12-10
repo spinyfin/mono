@@ -604,6 +604,8 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
     //    on an active merge_intents row (`failed_checks` via
     //    last_dequeue_reason or fix_owed_since; `merge_conflict` via
     //    last_dequeue_reason).
+    // Keep this head source identical to merge_popover::load_current_heads:
+    // tasks.pr_head_sha, trimmed with blank values treated as absent.
     let has_pr_head = table_has_column(conn, "tasks", "pr_head_sha")?;
     let has_dequeue_reason = table_has_column(conn, "tasks", "github_dequeue_reason")?;
     let has_dequeue_head = table_has_column(conn, "tasks", "github_dequeue_head_sha")?;
@@ -1183,10 +1185,10 @@ fn same_head_sha(lhs: &str, rhs: &str) -> bool {
 /// True when an ended merge intent belongs to an older PR head and a later AI
 /// review already covers the current head.
 ///
-/// When `current_head` is supplied (inside `merge_blocking::resolve`), it
-/// compares `decided_head_sha` directly against `current_head`. When omitted
-/// (on a projected `Task` in `merge_popover::resolve`), it checks whether
-/// `last_reviewed_sha` is a newer head covered by a current AI review.
+/// Production callers supply the current `tasks.pr_head_sha` and compare it
+/// directly with `decided_head_sha`. Without a head, the conservative fallback
+/// preserves merge-blocked and merge-paused projections and treats a review of
+/// `approved_head_sha` as the pre-repair baseline, not a review of the repair.
 pub(crate) fn ended_intent_suppressed(
     task: &Task,
     intent: &boss_protocol::MergeIntent,

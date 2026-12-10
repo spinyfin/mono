@@ -62,20 +62,11 @@ pub(crate) fn attach(
                 && let Some(files) = conflict_files.get(card.id.as_str())
                 && !files.is_empty()
             {
-                review.items = files
-                    .iter()
-                    .map(|file| boss_protocol::MergeRepairReviewItem {
-                        file: file.clone(),
-                        description:
-                            "Conflicted during automatic rebase; compare the resolved file with the approved changes"
-                                .into(),
-                    })
-                    .collect();
+                let enriched = boss_protocol::MergeRepairReview::missing_detail_with_conflict_files(files);
                 if review.summary == boss_protocol::MISSING_REVIEW_DETAIL_SUMMARY {
-                    review.primary_concern = Some(
-                        "Automatic merge review paused this pull request before per-file review notes were recorded. These files had merge conflicts during the automatic repair."
-                            .into(),
-                    );
+                    review = enriched;
+                } else {
+                    review.items = enriched.items;
                 }
                 *status = review_status(review);
             }
@@ -83,6 +74,8 @@ pub(crate) fn attach(
     }
 }
 
+// Keep this head source identical to merge_blocking::load_signals:
+// tasks.pr_head_sha, trimmed with blank values treated as absent.
 fn load_current_heads(
     conn: &rusqlite::Connection,
     tasks: &[Task],
@@ -213,12 +206,23 @@ fn load_conflict_files(
            ON cr.work_item_id = json_extract(wanted.value, '$.work_item_id')
           AND cr.pr_url = json_extract(wanted.value, '$.pr_url')
          WHERE cr.conflict_diagnosis IS NOT NULL
+           AND cr.event_source <> 'speculative_predicted'
+           AND cr.status NOT IN ('pending', 'running', 'deferred', 'predicted', 'failed')
            AND (
                (json_extract(wanted.value, '$.head') IS NOT NULL
                 AND cr.head_sha_after = json_extract(wanted.value, '$.head'))
-               OR CAST(cr.created_at AS INTEGER) >= CAST(json_extract(wanted.value, '$.requested_at') AS INTEGER)
+               OR (CAST(cr.created_at AS INTEGER) >= CAST(json_extract(wanted.value, '$.requested_at') AS INTEGER)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM conflict_resolutions matched
+                       WHERE matched.work_item_id = cr.work_item_id AND matched.pr_url = cr.pr_url
+                         AND matched.head_sha_after = json_extract(wanted.value, '$.head')
+                         AND matched.conflict_diagnosis IS NOT NULL
+                         AND matched.event_source <> 'speculative_predicted'
+                         AND matched.status NOT IN ('pending', 'running', 'deferred', 'predicted', 'failed')
+                   ))
            )
-         ORDER BY CAST(cr.created_at AS INTEGER) DESC, cr.rowid DESC",
+         ORDER BY (cr.head_sha_after = json_extract(wanted.value, '$.head')) DESC,
+                  CAST(cr.created_at AS INTEGER) DESC, cr.rowid DESC",
     )?;
     let rows = statement.query_map([serde_json::to_string(&wanted)?], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))

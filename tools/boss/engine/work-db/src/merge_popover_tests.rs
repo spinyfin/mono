@@ -1408,6 +1408,34 @@ fn legacy_and_missing_detail_reviews_surface_explanation_and_conflict_files_with
     assert!(!status_oversize.detail.to_ascii_lowercase().contains("changes above"));
     assert_eq!(status_oversize.repair_review.unwrap().items.len(), 2);
 
+    // An incomplete sectioned persisted review must project without reparsing forever.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intent_review_attempts SET detail = ?1 WHERE intent_id = ?2",
+            rusqlite::params![
+                "Review required.\n\nPrimary concern:\nThe repair changed behavior.",
+                &request.id
+            ],
+        )
+        .unwrap();
+    let incomplete = db
+        .get_work_tree(&product.id)
+        .unwrap()
+        .chores
+        .into_iter()
+        .find(|c| c.id == chore.id)
+        .unwrap()
+        .merge_popover_status
+        .unwrap()
+        .repair_review
+        .unwrap();
+    assert_eq!(
+        incomplete.primary_concern.as_deref(),
+        Some("The repair changed behavior.")
+    );
+    assert!(incomplete.items.is_empty());
+
     // Case 2: Missing-detail legacy row (no attempt detail) with conflict_diagnosis files in conflict_resolutions.
     db.connect()
         .unwrap()
@@ -1439,6 +1467,18 @@ fn legacy_and_missing_detail_reviews_surface_explanation_and_conflict_files_with
         )
         .unwrap();
 
+    // A later applied repair for another head must not displace the exact match.
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO conflict_resolutions (id, product_id, work_item_id, pr_url, pr_number,
+         head_branch, base_branch, head_sha_after, status, conflict_diagnosis, created_at)
+         SELECT 'cr_other', product_id, work_item_id, pr_url, pr_number, head_branch, base_branch,
+                'other-head', status, REPLACE(conflict_diagnosis, 'merge_popover.rs', 'other.rs'), '999999999999'
+         FROM conflict_resolutions WHERE id = 'cr_1'",
+            [],
+        )
+        .unwrap();
     let card_enriched = db
         .get_work_tree(&product.id)
         .unwrap()
@@ -1447,6 +1487,9 @@ fn legacy_and_missing_detail_reviews_surface_explanation_and_conflict_files_with
         .find(|c| c.id == chore.id)
         .unwrap();
     let status_enriched = card_enriched.merge_popover_status.unwrap();
+    let enriched_review = status_enriched.repair_review.as_ref().unwrap();
+    assert!(!enriched_review.summary.contains("without recorded file details"));
+    assert!(!enriched_review.detail.contains("no file list"));
     assert_eq!(status_enriched.summary, "Merge: review needed");
     assert!(status_enriched.detail.contains("Inspect the file differences below."));
     let enriched_items = status_enriched.repair_review.unwrap().items;
@@ -1456,8 +1499,25 @@ fn legacy_and_missing_detail_reviews_surface_explanation_and_conflict_files_with
     // Case 3: Genuinely missing detail with no attempt row and no conflict_resolutions row.
     db.connect()
         .unwrap()
-        .execute("DELETE FROM conflict_resolutions WHERE id = 'cr_1'", [])
+        .execute("DELETE FROM conflict_resolutions WHERE id IN ('cr_1', 'cr_other')", [])
         .unwrap();
+    // Telemetry and unfinished repairs after the request must not supply files,
+    // even when their head matches the reviewed head.
+    for (source, state) in [
+        ("speculative_predicted", "predicted"),
+        ("manual", "deferred"),
+        ("manual", "failed"),
+    ] {
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO conflict_resolutions (id, product_id, work_item_id, pr_url, pr_number,
+             head_branch, base_branch, head_sha_after, status, event_source, conflict_diagnosis, created_at)
+             VALUES (?1, ?2, ?3, ?4, 4494, 'feat', 'main', 'repaired999', ?1, ?5, ?6, '999999999999')",
+                rusqlite::params![state, &product.id, &chore.id, pr, source, &diagnosis],
+            )
+            .unwrap();
+    }
     let card_missing = db
         .get_work_tree(&product.id)
         .unwrap()
