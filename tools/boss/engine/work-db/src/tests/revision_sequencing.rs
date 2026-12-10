@@ -359,7 +359,6 @@ fn conflict_revision_waits_for_root_writer_but_not_read_only_review() {
     }
 }
 
-
 #[test]
 fn queue_eviction_attempt_is_not_retired_while_restarted_in_review_absorbing_revision_has_queued_writer() {
     let (db, root) = setup();
@@ -611,4 +610,3 @@ fn done_revision_allows_queue_retirement_with_a_remaining_writer() {
         );
     }
 }
-
