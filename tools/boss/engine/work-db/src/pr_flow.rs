@@ -1498,6 +1498,9 @@ impl WorkDb {
                )",
             params![work_item_id, now],
         )?;
+        if rows_changed > 0 {
+            super::held_revision_release::resolve_unplaceable_attention_in_tx(conn, work_item_id)?;
+        }
         Ok(rows_changed > 0)
     }
 
@@ -1563,6 +1566,9 @@ impl WorkDb {
             ),
             params![work_item_id, now, verdict_source_id],
         )?;
+        if rows_changed > 0 {
+            super::held_revision_release::resolve_unplaceable_attention_in_tx(conn, work_item_id)?;
+        }
         Ok(rows_changed > 0)
     }
 

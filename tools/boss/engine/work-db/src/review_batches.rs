@@ -893,7 +893,7 @@ fn file_admission_deferred_attention_in_tx(tx: &Transaction<'_>, work_item_id: &
 /// not the push under review. The column's other readers gate a live run on
 /// it and never read a finished one.
 fn record_awaited_review_head_in_tx(tx: &Transaction<'_>, revision_id: &str, target_sha: &str) -> Result<()> {
-    tx.execute(
+    let changed = tx.execute(
         "UPDATE work_executions
          SET revision_stop_contributed_head = ?2
          WHERE id = (
@@ -911,6 +911,10 @@ fn record_awaited_review_head_in_tx(tx: &Transaction<'_>, revision_id: &str, tar
                )",
         params![revision_id, target_sha],
     )?;
+    if changed > 0 && !target_sha.is_empty() {
+        // The head is recorded now, so a review can find the revision.
+        super::held_revision_release::resolve_unplaceable_attention_in_tx(tx, revision_id)?;
+    }
     Ok(())
 }
 
@@ -1223,86 +1227,19 @@ fn release_held_revision_after_terminal_batch_in_tx(
         if WorkDb::advance_held_pending_review_task_to_in_review_in_tx(tx, &revision_id, now)? {
             // The review this revision was held for has reached its decision.
             super::resolve_attention_kind_in_tx(tx, &revision_id, PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)?;
-            super::held_revision_release::resolve_unplaceable_attention_in_tx(tx, &revision_id)?;
             released.push(revision_id);
         }
     }
-    log_revisions_left_held_in(tx, cycle_root_id, target_sha, "batch_terminal")?;
-    // A revision no head was ever recorded for is not matched above, and
-    // would otherwise sit `active` with nothing saying why.
-    super::held_revision_release::report_unplaceable_held_revisions_in_tx(
+    // Log every revision left held `active`, raise an attention item on any
+    // with no recorded head, and reconcile any open item on revisions that are
+    // no longer unplaceable.
+    super::held_revision_release::report_revisions_left_held_in_tx(
         tx,
         cycle_root_id,
         target_sha,
-        "review batch failed",
+        super::held_revision_release::HeldRevisionDecision::BatchTerminal,
     )?;
     Ok(released)
-}
-
-/// Log each revision of `cycle_root_id` that a terminal review decision for
-/// `target_sha` left held `active`.
-///
-/// A held revision is released by the decision for the head recorded on its
-/// latest finished run (see [`record_awaited_review_head_in_tx`]). One that
-/// stays held after a decision for another head is waiting for its own
-/// batch, which is ordinary. One that stays held with no recorded head, or
-/// for a head no batch will review, is not released by any decision, and
-/// nothing else recorded which of the two it was. This line records the head
-/// each such revision awaits beside the head that was just decided, so the
-/// two cases can be told apart afterwards.
-pub(crate) fn log_revisions_left_held_in(
-    conn: &Connection,
-    cycle_root_id: &str,
-    target_sha: &str,
-    decision: &str,
-) -> Result<()> {
-    let revision_ids = super::chain_helpers::collect_chain_revision_ids_including_deleted(conn, cycle_root_id)?;
-    if revision_ids.is_empty() {
-        return Ok(());
-    }
-    let mut statement = conn.prepare(
-        "SELECT t.id, we.id, we.revision_stop_contributed_head, we.pr_head_after
-         FROM tasks t
-         LEFT JOIN work_executions we ON we.id = (
-             SELECT latest.id FROM work_executions latest
-             WHERE latest.work_item_id = t.id
-               AND latest.kind = 'revision_implementation'
-               AND latest.status = 'completed'
-             ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
-         )
-         WHERE t.id IN (SELECT value FROM json_each(?1))
-           AND t.kind = 'revision' AND t.status = 'active' AND t.deleted_at IS NULL
-           AND t.pr_url IS NOT NULL AND t.pr_url != ''
-           AND NOT EXISTS (
-               SELECT 1 FROM work_executions pending
-               WHERE pending.work_item_id = t.id AND pending.kind != 'pr_review'
-                 AND pending.status NOT IN ('completed', 'abandoned', 'failed', 'cancelled', 'orphaned')
-           )
-         ORDER BY t.id",
-    )?;
-    let held = statement.query_map(params![super::id_array(&revision_ids)], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, Option<String>>(3)?,
-        ))
-    })?;
-    for row in held {
-        let (revision_id, execution_id, awaited_head, pr_head_after) = row?;
-        tracing::info!(
-            cycle_root_id,
-            decided_head = target_sha,
-            decision,
-            revision_id,
-            execution_id = execution_id.as_deref().unwrap_or("(no finished run)"),
-            awaited_review_head = awaited_head.as_deref().unwrap_or("(none recorded)"),
-            pr_head_after = pr_head_after.as_deref().unwrap_or("(none recorded)"),
-            "review decision left a revision of this pull request held: the head it awaits is not \
-             the head that was decided",
-        );
-    }
-    Ok(())
 }
 
 /// What settling a revision's review hold against a pull-request head found.
@@ -1906,8 +1843,6 @@ impl WorkDb {
         // the head it is held for, including a deferral that creates nothing.
         if let Some(revision_id) = input.legacy_task_id.as_deref() {
             record_awaited_review_head_in_tx(&tx, revision_id, &input.target_sha)?;
-            // The head is recorded now, so a review can find the revision.
-            super::held_revision_release::resolve_unplaceable_attention_in_tx(&tx, revision_id)?;
         }
         let mut generation = 1;
         let mut explicit_origin = explicit;

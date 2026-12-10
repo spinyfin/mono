@@ -12,13 +12,46 @@
 //! lookup. That is a defect somewhere upstream (a path that created a review
 //! for the revision without recording the head), and left alone it strands the
 //! revision `active` with nothing in the logs or on the board. After every
-//! decision, [`report_unplaceable_held_revisions_in_tx`] therefore names each
-//! such revision in the log and raises an attention item on it.
+//! decision, [`report_revisions_left_held_in_tx`] logs every revision still
+//! held `active`, raises an attention item on each unplaceable one, and
+//! reconciles any open item on a chain revision that is no longer unplaceable.
+
+use std::collections::HashSet;
 
 use anyhow::Result;
-use rusqlite::Transaction;
+use rusqlite::{Connection, Transaction, params};
 
 use boss_engine_storage_values::attention_kinds::PR_REVIEW_HELD_REVISION_UNPLACEABLE_ATTENTION_KIND;
+
+/// Which terminal review decision just ran against a PR head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeldRevisionDecision {
+    VerdictApplied,
+    BatchTerminal,
+}
+
+impl HeldRevisionDecision {
+    fn log_label(self) -> &'static str {
+        match self {
+            Self::VerdictApplied => "verdict_applied",
+            Self::BatchTerminal => "batch_terminal",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::VerdictApplied => "review verdict applied",
+            Self::BatchTerminal => "review batch failed",
+        }
+    }
+}
+
+struct HeldRevision {
+    revision_id: String,
+    execution_id: Option<String>,
+    awaited_head: Option<String>,
+    pr_head_after: Option<String>,
+}
 
 /// Revision tasks of `cycle_root_id`'s chain, plus the root itself (which the
 /// `kind = 'revision'` filter then excludes), as a bound-parameter list.
@@ -85,80 +118,126 @@ pub(crate) fn held_revision_ids_for_head_in_tx(
     query_ids(tx, &sql, &values)
 }
 
-/// Every `active` revision of the chain that finished its run, carries the
-/// PR, and has no recorded contributed head, so no review decision can ever
-/// find it. A revision with an unfinished run is not held: that run stamps its
-/// own head at its Stop boundary.
-fn unplaceable_held_revision_ids_in_tx(tx: &Transaction<'_>, cycle_root_id: &str) -> Result<Vec<String>> {
-    let ids = chain_task_ids(tx, cycle_root_id)?;
-    let sql = format!(
-        "SELECT t.id FROM tasks t
-         JOIN work_executions we ON we.id = (
+/// Every `active`, PR-bearing revision in `revision_ids` with no unfinished
+/// non-reviewer run, together with its latest completed
+/// `revision_implementation` run and the head it awaits.
+///
+/// A revision with an unfinished run (`kind != 'pr_review'`) is not held: that
+/// run owns the revision and stamps its own head at its Stop boundary.
+fn held_revisions_in_tx(conn: &Connection, revision_ids: &[String]) -> Result<Vec<HeldRevision>> {
+    if revision_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn.prepare(
+        "SELECT t.id, we.id, we.revision_stop_contributed_head, we.pr_head_after
+         FROM tasks t
+         LEFT JOIN work_executions we ON we.id = (
              SELECT latest.id FROM work_executions latest
              WHERE latest.work_item_id = t.id
                AND latest.kind = 'revision_implementation'
                AND latest.status = 'completed'
              ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
          )
-         WHERE t.id IN ({placeholders}) AND t.kind = 'revision'
-           AND t.status = 'active' AND t.deleted_at IS NULL
+         WHERE t.id IN (SELECT value FROM json_each(?1))
+           AND t.kind = 'revision' AND t.status = 'active' AND t.deleted_at IS NULL
            AND t.pr_url IS NOT NULL AND t.pr_url != ''
-           AND (we.revision_stop_contributed_head IS NULL OR we.revision_stop_contributed_head = '')
            AND NOT EXISTS (
-                 SELECT 1 FROM work_executions unfinished
-                 WHERE unfinished.work_item_id = t.id
-                   AND unfinished.kind = 'revision_implementation'
-                   AND unfinished.status NOT IN ('completed', 'abandoned', 'failed', 'cancelled', 'orphaned')
-               )
+               SELECT 1 FROM work_executions pending
+               WHERE pending.work_item_id = t.id AND pending.kind != 'pr_review'
+                 AND pending.status NOT IN ('completed', 'abandoned', 'failed', 'cancelled', 'orphaned')
+           )
          ORDER BY t.id",
-        placeholders = in_list_placeholders(ids.len()),
-    );
-    let values: Vec<&dyn rusqlite::ToSql> = ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-    query_ids(tx, &sql, &values)
+    )?;
+    let rows = statement
+        .query_map(params![super::id_array(revision_ids)], |row| {
+            Ok(HeldRevision {
+                revision_id: row.get(0)?,
+                execution_id: row.get(1)?,
+                awaited_head: row.get(2)?,
+                pr_head_after: row.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
-/// Name, in the log and as an attention item on the revision, every held
-/// revision of the chain that the review decision at `target_sha` could not
-/// have released because it has no recorded contributed head.
+/// Log each revision of `cycle_root_id` that a terminal review decision for
+/// `target_sha` left held `active`, raise an unplaceable-revision attention
+/// item on each one whose latest finished run recorded no awaited head, and
+/// resolve any open unplaceable item on chain revisions that are no longer
+/// unplaceable.
 ///
-/// `decision` says which path was deciding (a verdict, or a failed batch), for
-/// the log and the item body. The item is resolved by the release that finally
-/// moves the revision (see [`resolve_unplaceable_attention_in_tx`]).
-pub(crate) fn report_unplaceable_held_revisions_in_tx(
+/// A held revision is released by the decision for the head recorded on its
+/// latest finished run (see `review_batches::record_awaited_review_head_in_tx`).
+/// One that stays held after a decision for another head is waiting for its own
+/// batch, which is ordinary. One that stays held with no recorded head cannot
+/// be matched by any decision, so it is logged at warn and flagged with an
+/// attention item until it leaves `active` or its awaited head is recorded
+/// (see [`resolve_unplaceable_attention_in_tx`]).
+pub(crate) fn report_revisions_left_held_in_tx(
     tx: &Transaction<'_>,
     cycle_root_id: &str,
     target_sha: &str,
-    decision: &str,
+    decision: HeldRevisionDecision,
 ) -> Result<()> {
-    for revision_id in unplaceable_held_revision_ids_in_tx(tx, cycle_root_id)? {
-        tracing::warn!(
-            revision_id,
+    let revision_ids = super::chain_helpers::collect_chain_revision_ids_including_deleted(tx, cycle_root_id)?;
+    if revision_ids.is_empty() {
+        return Ok(());
+    }
+    let held = held_revisions_in_tx(tx, &revision_ids)?;
+    let decision_label = decision.log_label();
+    let decision_description = decision.description();
+    let mut unplaceable = HashSet::new();
+    for row in &held {
+        tracing::info!(
             cycle_root_id,
-            target_sha,
-            decision,
-            "review decision could not release a held revision: its latest completed run recorded no \
-             contributed head, so no review can match it; raising an attention item",
+            decided_head = target_sha,
+            decision = decision_label,
+            revision_id = row.revision_id,
+            execution_id = row.execution_id.as_deref().unwrap_or("(no finished run)"),
+            awaited_review_head = row.awaited_head.as_deref().unwrap_or("(none recorded)"),
+            pr_head_after = row.pr_head_after.as_deref().unwrap_or("(none recorded)"),
+            "review decision left a revision of this pull request held: the head it awaits is not \
+             the head that was decided",
         );
-        super::workitems::upsert_refreshing_work_item_attention_in_tx(
-            tx,
-            &revision_id,
-            PR_REVIEW_HELD_REVISION_UNPLACEABLE_ATTENTION_KIND,
-            "Revision is still active after its review settled",
-            &format!(
-                "A review of this PR settled at `{target_sha}` ({decision}), but this revision is still held \
-                 `active` waiting for a review decision. Its latest completed run never recorded the PR head it \
-                 pushed, so a review decision cannot tell that this revision is the push it covers and cannot \
-                 release it. Inspect the revision's last run and the PR's review history, then move the \
-                 revision on once its push is known to be reviewed."
-            ),
-        )?;
+        let missing_head = row.awaited_head.as_deref().is_none_or(str::is_empty);
+        if row.execution_id.is_some() && missing_head {
+            unplaceable.insert(row.revision_id.as_str());
+            tracing::warn!(
+                revision_id = row.revision_id,
+                cycle_root_id,
+                target_sha,
+                decision = decision_description,
+                "review decision could not release a held revision: its latest completed run recorded no \
+                 contributed head, so no review can match it; raising an attention item",
+            );
+            super::workitems::upsert_refreshing_work_item_attention_in_tx(
+                tx,
+                &row.revision_id,
+                PR_REVIEW_HELD_REVISION_UNPLACEABLE_ATTENTION_KIND,
+                "Revision is still active after its review settled",
+                &format!(
+                    "A review of this PR settled at `{target_sha}` ({decision_description}), but this revision is \
+                     still held `active` waiting for a review decision. Its latest completed run never recorded the \
+                     PR head it pushed, so a review decision cannot tell that this revision is the push it covers \
+                     and cannot release it. Inspect the revision's last run and the PR's review history, then move \
+                     the revision on once its push is known to be reviewed."
+                ),
+            )?;
+        }
+    }
+    for revision_id in &revision_ids {
+        if !unplaceable.contains(revision_id.as_str()) {
+            resolve_unplaceable_attention_in_tx(tx, revision_id)?;
+        }
     }
     Ok(())
 }
 
 /// Resolve the unplaceable-revision item on `revision_id`, because the
-/// revision has been released or can now be found by the review it awaits.
-pub(crate) fn resolve_unplaceable_attention_in_tx(tx: &Transaction<'_>, revision_id: &str) -> Result<()> {
-    super::resolve_attention_kind_in_tx(tx, revision_id, PR_REVIEW_HELD_REVISION_UNPLACEABLE_ATTENTION_KIND)?;
+/// revision has left `active` (released, moved manually, merged/closed,
+/// archived, or deleted) or can now be found by the review it awaits.
+pub(crate) fn resolve_unplaceable_attention_in_tx(conn: &Connection, revision_id: &str) -> Result<()> {
+    super::resolve_attention_kind_in_tx(conn, revision_id, PR_REVIEW_HELD_REVISION_UNPLACEABLE_ATTENTION_KIND)?;
     Ok(())
 }

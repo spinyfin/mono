@@ -853,6 +853,9 @@ impl WorkDb {
         operation.end()?;
 
         if status_changed && previous_status != task.status {
+            if task.status != TaskStatus::Active {
+                crate::held_revision_release::resolve_unplaceable_attention_in_tx(tx, id)?;
+            }
             cascade_dependents_after_prereq_status_change(pending, tx, id, task.status.as_str(), &task.updated_at)?;
             match task.status {
                 TaskStatus::Done => {

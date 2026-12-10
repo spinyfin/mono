@@ -1,9 +1,8 @@
 //! A revision held for review on a PR whose owning row is outside dispatch
 //! focus, followed from admission to the verdict that settles its push.
 //!
-//! The revision's run ended by declaring delivery, so nothing stamped the
-//! head it pushed. Every batch here is a real admission whose two reviewers
-//! report and whose supervisor's verdict is applied.
+//! Every batch here is a real admission whose two reviewers report and whose
+//! supervisor's verdict is applied.
 
 use boss_protocol::{DispatchFocus, DispatchFocusTargetKind, RequestExecutionInput};
 
@@ -379,7 +378,11 @@ fn fail_the_batch(db: &WorkDb, batch: &boss_protocol::ReviewBatch, reviewers: &[
 fn a_verdict_releases_a_revision_whose_review_was_deferred_for_a_full_pool() {
     let (_dir, db) = open_db();
     let (root_id, revision_id) = delivered_revision_on_in_focus_root(&db);
-    assert_eq!(contributed_head(&db, &revision_id), None, "delivery stamps no head");
+    assert_eq!(
+        contributed_head(&db, &revision_id),
+        None,
+        "fixture starts with no recorded contributed head"
+    );
 
     let occupier = fill_the_pool(&db);
     assert!(matches!(
@@ -483,4 +486,132 @@ fn a_failed_batch_that_cannot_find_its_held_revision_raises_an_attention_item() 
 
     assert_eq!(read_task(&db, &revision_id).status, TaskStatus::Active);
     assert_eq!(open_unplaceable_items(&db), vec![revision_id]);
+}
+
+/// Helper: raise an open `pr_review_held_revision_unplaceable` item on a held
+/// revision by settling a root-only review batch while the revision has no
+/// recorded contributed head.
+fn flag_unplaceable_revision(db: &WorkDb) -> (String, String) {
+    let (root_id, revision_id) = delivered_revision_on_in_focus_root(db);
+    let ReviewBatchDispatch::Created { batch, executions } = db
+        .create_pre_merge_review_batch(batch_input(root_id.clone(), HEAD), REPO)
+        .unwrap()
+    else {
+        panic!("the root's review must be admitted");
+    };
+    review_to_a_clean_verdict(db, &root_id, &batch, &executions);
+    assert_eq!(read_task(db, &revision_id).status, TaskStatus::Active);
+    assert_eq!(open_unplaceable_items(db), vec![revision_id.clone()]);
+    (root_id, revision_id)
+}
+
+/// Releasing a flagged revision through `release_review_hold` (both
+/// unconditional and verdict-gated) clears its unplaceable attention item.
+#[test]
+fn release_review_hold_resolves_unplaceable_attention() {
+    let (_dir, db) = open_db();
+    let (_root_id, revision_id) = flag_unplaceable_revision(&db);
+
+    assert!(db.release_review_hold(&revision_id, None).unwrap());
+    assert_eq!(read_task(&db, &revision_id).status, TaskStatus::InReview);
+    assert!(open_unplaceable_items(&db).is_empty());
+
+    // Verdict-gated release (deferred-admission fallback / run_done path).
+    let (_dir2, db2) = open_db();
+    let (root_id2, revision_id2) = flag_unplaceable_revision(&db2);
+    assert!(db2.release_review_hold(&revision_id2, Some(&root_id2)).unwrap());
+    assert_eq!(read_task(&db2, &revision_id2).status, TaskStatus::InReview);
+    assert!(open_unplaceable_items(&db2).is_empty());
+}
+
+/// Moving a flagged revision off `active` (manual move, archive, delete) or
+/// merging its PR clears the open unplaceable attention item.
+#[test]
+fn manual_move_archive_delete_and_pr_merge_resolve_unplaceable_attention() {
+    // Manual status move (the action the attention body instructs).
+    let (_dir, db) = open_db();
+    let (_root_id, revision_id) = flag_unplaceable_revision(&db);
+    db.update_task(
+        &revision_id,
+        boss_protocol::WorkItemPatch::builder().status("in_review").build(),
+        "human",
+    )
+    .unwrap();
+    assert_eq!(read_task(&db, &revision_id).status, TaskStatus::InReview);
+    assert!(open_unplaceable_items(&db).is_empty());
+
+    // Archive.
+    let (_dir, db) = open_db();
+    let (_root_id, revision_id) = flag_unplaceable_revision(&db);
+    db.update_task(
+        &revision_id,
+        boss_protocol::WorkItemPatch::builder().status("archived").build(),
+        "human",
+    )
+    .unwrap();
+    assert_eq!(read_task(&db, &revision_id).status, TaskStatus::Archived);
+    assert!(open_unplaceable_items(&db).is_empty());
+
+    // Soft-delete.
+    let (_dir, db) = open_db();
+    let (_root_id, revision_id) = flag_unplaceable_revision(&db);
+    db.delete_work_item(&revision_id).unwrap();
+    assert!(open_unplaceable_items(&db).is_empty());
+
+    // PR merge settles the chain and clears the item.
+    let (_dir, db) = open_db();
+    let (root_id, _revision_id) = flag_unplaceable_revision(&db);
+    db.mark_chore_pr_merged(&root_id, PR_URL).unwrap();
+    assert!(open_unplaceable_items(&db).is_empty());
+}
+
+/// `settle_revision_review_hold` records the awaited head even when no batch
+/// exists yet (`NoBatch`) or the batch is still running (`AwaitingBatch`), and
+/// clears any open unplaceable attention item as soon as the head is recorded.
+#[test]
+fn settle_revision_review_hold_resolves_unplaceable_attention_when_recording_head() {
+    let (_dir, db) = open_db();
+    let (_root_id, revision_id) = flag_unplaceable_revision(&db);
+
+    let settlement = db
+        .settle_revision_review_hold(&revision_id, "newer-head-without-batch")
+        .unwrap();
+    assert_eq!(settlement, crate::work::ReviewHoldSettlement::NoBatch);
+    assert_eq!(
+        contributed_head(&db, &revision_id).as_deref(),
+        Some("newer-head-without-batch")
+    );
+    assert!(open_unplaceable_items(&db).is_empty());
+}
+
+/// A revision with an unfinished non-reviewer execution is still being worked
+/// on and must not be flagged as unplaceable when a review decision settles.
+#[test]
+fn revision_with_unfinished_non_reviewer_run_is_not_flagged_unplaceable() {
+    let (_dir, db) = open_db();
+    let (root_id, revision_id) = delivered_revision_on_in_focus_root(&db);
+
+    // Attach an unfinished non-`pr_review` execution (e.g. a CI-remediation run).
+    db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(revision_id.clone())
+            .kind(ExecutionKind::CiRemediation)
+            .status(ExecutionStatus::Running)
+            .build(),
+    )
+    .unwrap();
+
+    let ReviewBatchDispatch::Created { batch, executions } = db
+        .create_pre_merge_review_batch(batch_input(root_id.clone(), HEAD), REPO)
+        .unwrap()
+    else {
+        panic!("the root's review must be admitted");
+    };
+    review_to_a_clean_verdict(&db, &root_id, &batch, &executions);
+
+    assert_eq!(read_task(&db, &revision_id).status, TaskStatus::Active);
+    assert!(
+        open_unplaceable_items(&db).is_empty(),
+        "a revision with an unfinished non-reviewer run is not held unplaceable"
+    );
 }

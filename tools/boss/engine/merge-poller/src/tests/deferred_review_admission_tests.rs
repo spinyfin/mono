@@ -859,7 +859,96 @@ async fn sweep_records_the_head_of_a_revision_deferred_for_a_full_pool() {
     assert_eq!(outcome.review_admission_recovered, 1, "{outcome:?}");
     let batches = db.review_batches_for_cycle_root(&root_id).unwrap();
     assert_eq!(batches.len(), 1);
-    assert_eq!(batches[0].producing_work_item_id.as_deref(), Some(revision_id.as_str()));
-    assert_eq!(batches[0].target_sha, "head-a");
+    let batch = &batches[0];
+    assert_eq!(batch.producing_work_item_id.as_deref(), Some(revision_id.as_str()));
+    assert_eq!(batch.target_sha, "head-a");
     assert!(open_deferred_markers(&db).is_empty());
+
+    // Drive the sweep-created batch all the way to a clean verdict and verify
+    // it releases the held revision with no unplaceable attention item left open.
+    let members = db.review_batch_members(&batch.id).unwrap();
+    let leaf_execs: Vec<String> = members
+        .into_iter()
+        .filter(|m| m.role != boss_protocol::ReviewBatchMemberRole::Supervisor)
+        .filter_map(|m| m.execution_id)
+        .collect();
+    assert_eq!(leaf_execs.len(), 2, "sweep batch must dispatch both leaf reviewers");
+    for reviewer_exec_id in &leaf_execs {
+        db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+            execution_id: reviewer_exec_id,
+            work_item_id: &root_id,
+            kind: boss_protocol::ProposalKind::ReviewReport,
+            payload_json: &format!(
+                r#"{{"batch_id":"{}","target_sha":"head-a","report":{{"batch_id":"{}","pr_url":"{PR_URL}","target_sha":"head-a","phase":"pre_merge","summary":"Clean.","coverage":{{"files_inspected":[],"files_omitted":[],"limitations":[]}},"findings":[]}}}}"#,
+                batch.id, batch.id
+            ),
+            idempotency_key: "report",
+        })
+        .unwrap()
+        .unwrap();
+    }
+    let supervisor_exec_id = db
+        .review_batch_members(&batch.id)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.role == boss_protocol::ReviewBatchMemberRole::Supervisor)
+        .and_then(|m| m.execution_id)
+        .expect("both leaf reports must dispatch the supervisor");
+    let verdict_payload = serde_json::json!({
+        "batch_id": batch.id,
+        "verdict": {
+            "batch_id": batch.id,
+            "pr_url": PR_URL,
+            "target_sha": "head-a",
+            "phase": "pre_merge",
+            "summary": "Clean review.",
+            "revision_warranted": false,
+            "findings": [],
+            "contradictions": [],
+        },
+    })
+    .to_string();
+    let verdict = db
+        .submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+            execution_id: &supervisor_exec_id,
+            work_item_id: &root_id,
+            kind: boss_protocol::ProposalKind::ReviewVerdict,
+            payload_json: &verdict_payload,
+            idempotency_key: "verdict",
+        })
+        .unwrap()
+        .unwrap();
+    let inputs = db.review_verdict_comparison(&verdict.proposal.id).unwrap();
+    db.apply_observed_review_verdict_proposal(
+        &verdict.proposal.id,
+        &crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open).with_head_sha("head-a"),
+        crate::work::ReviewVerdictObservation {
+            head_observation_generation: db.pr_head_observation_generation(&inputs.cycle_root_id).unwrap(),
+            inputs,
+            freshness: Some(crate::work::PreMergeTargetFreshness::Current),
+            deletions: Some(Vec::new()),
+            revision_gate_bar: Default::default(),
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        db.review_batch(&batch.id).unwrap().unwrap().status,
+        boss_protocol::ReviewBatchStatus::Completed
+    );
+    let rev_status: String = db
+        .connect()
+        .unwrap()
+        .query_row("SELECT status FROM tasks WHERE id = ?1", [&revision_id], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rev_status, "in_review");
+    assert!(
+        db.list_open_attention_items_of_kind(
+            boss_engine_storage_values::attention_kinds::PR_REVIEW_HELD_REVISION_UNPLACEABLE_ATTENTION_KIND
+        )
+        .unwrap()
+        .is_empty()
+    );
 }
