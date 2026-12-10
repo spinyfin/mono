@@ -4,15 +4,24 @@ use super::*;
 impl ServerState {
     /// Internal supervisor registration. No RPC setter exists.
     pub fn set_bg_coordinator_pid(&self, pid: Option<libc::pid_t>) {
-        *self.bg_coordinator_pid.lock().expect("background pid mutex poisoned") = pid;
         *self
+            .background
+            .bg_coordinator_pid
+            .lock()
+            .expect("background pid mutex poisoned") = pid;
+        *self
+            .background
             .bg_coordinator_event
             .lock()
             .expect("background event mutex poisoned") = None;
     }
 
     pub fn current_bg_coordinator_pid(&self) -> Option<libc::pid_t> {
-        *self.bg_coordinator_pid.lock().expect("background pid mutex poisoned")
+        *self
+            .background
+            .bg_coordinator_pid
+            .lock()
+            .expect("background pid mutex poisoned")
     }
 
     pub(super) fn coordinator_denial(
@@ -75,6 +84,7 @@ impl ServerState {
                 && (matches!(request, R::ResolveGatekeeperEvent { .. })
                     || (gatekeeper::is_event_mutation(request)
                         && self
+                            .background
                             .bg_coordinator_event
                             .lock()
                             .expect("background event mutex poisoned")

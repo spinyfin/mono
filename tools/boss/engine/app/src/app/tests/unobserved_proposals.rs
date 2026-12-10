@@ -66,7 +66,7 @@ async fn assert_proposal_recovery(command: &str, arguments: &str, output: &str) 
         if let Some(boundary) = incoming.turn_boundary() {
             boundary_seen = true;
             assert_eq!(
-                state.staged_unobserved_commands.list(&execution_id),
+                state.background.staged_unobserved_commands.list(&execution_id),
                 [command],
                 "{arguments}"
             );
@@ -106,6 +106,7 @@ async fn accepted_terminal_proposal_is_not_reprompted() {
     );
     assert_eq!(proposal.state, ProposalState::Applied);
     state
+        .background
         .staged_unobserved_commands
         .record(&execution_id, "boss propose done --outcome blocked");
     assert_eq!(
@@ -130,15 +131,21 @@ async fn proposal_recovery_survives_hold_and_build_wait_narration() {
     );
     let TestHarness { handler, probes, .. } = TestHarness::new(state.work_db.clone(), StubPrDetector::ok(None));
     let handler = handler
-        .with_staged_unobserved_commands(state.staged_unobserved_commands.clone())
+        .with_staged_unobserved_commands(state.background.staged_unobserved_commands.clone())
         .with_hold_registry(state.hold_registry.clone());
     state
+        .background
         .staged_unobserved_commands
         .record(&execution_id, "boss propose wait --reason building --duration 60");
     state.hold_registry.hold(&execution_id, None, 0);
     assert!(matches!(handler.on_stop(&execution_id).await, StopOutcome::Held { .. }));
     assert!(probes.snapshot().is_empty());
-    assert!(state.staged_unobserved_commands.has_unobserved_proposal(&execution_id));
+    assert!(
+        state
+            .background
+            .staged_unobserved_commands
+            .has_unobserved_proposal(&execution_id)
+    );
     assert!(handler.pending_background_nudge_execution_ids().contains(&execution_id));
     state.hold_registry.release(&execution_id);
     assert_eq!(
@@ -147,7 +154,12 @@ async fn proposal_recovery_survives_hold_and_build_wait_narration() {
     );
     assert_eq!(probes.snapshot().len(), 1);
     assert!(probes.snapshot()[0].1.contains("unobserved boss propose"));
-    assert!(!state.staged_unobserved_commands.has_unobserved_proposal(&execution_id));
+    assert!(
+        !state
+            .background
+            .staged_unobserved_commands
+            .has_unobserved_proposal(&execution_id)
+    );
     assert_eq!(state.work_db.execution_run_done_outcome(&execution_id).unwrap(), None);
 }
 
@@ -159,15 +171,17 @@ async fn repeated_abandoned_proposals_through_stop_trip_visible_breaker() {
     let TestHarness { handler, probes, .. } = TestHarness::new(state.work_db.clone(), StubPrDetector::ok(None));
     let handler = handler
         .with_max_unproductive_nudges(2)
-        .with_staged_unobserved_commands(state.staged_unobserved_commands.clone());
+        .with_staged_unobserved_commands(state.background.staged_unobserved_commands.clone());
     for _ in 0..2 {
         state
+            .background
             .staged_unobserved_commands
             .record(&execution_id, "boss propose done --outcome delivered");
         assert_eq!(handler.on_stop(&execution_id).await, StopOutcome::AwaitingInput);
     }
     assert_eq!(probes.snapshot().len(), 2);
     state
+        .background
         .staged_unobserved_commands
         .record(&execution_id, "boss propose done --outcome delivered");
     assert!(matches!(
@@ -204,13 +218,19 @@ async fn debounced_proposal_recovery_is_replayed_without_another_stop() {
     let handler = handler
         .with_nudge_breaker(breaker)
         .with_now_fn(Arc::new(move || *clock_read.lock().unwrap()))
-        .with_staged_unobserved_commands(state.staged_unobserved_commands.clone());
+        .with_staged_unobserved_commands(state.background.staged_unobserved_commands.clone());
     state
+        .background
         .staged_unobserved_commands
         .record(&execution_id, "boss propose done --outcome delivered");
     assert_eq!(handler.on_stop(&execution_id).await, StopOutcome::NudgeDebounced);
     assert!(probes.snapshot().is_empty());
-    assert!(state.staged_unobserved_commands.has_unobserved_proposal(&execution_id));
+    assert!(
+        state
+            .background
+            .staged_unobserved_commands
+            .has_unobserved_proposal(&execution_id)
+    );
     *clock.lock().unwrap() += MIN_RENUDGE_INTERVAL + std::time::Duration::from_secs(1);
     assert_eq!(
         handler.recheck_background_nudge(&execution_id).await,
@@ -266,6 +286,7 @@ async fn accepted_review_guide_finalizes_before_proposal_recovery() {
     assert!(db.get_execution(&execution.id).unwrap().status.is_live());
 
     state
+        .background
         .staged_unobserved_commands
         .record(&execution.id, "boss propose review-guide");
     state.completion_handler.on_stop(&execution.id).await;

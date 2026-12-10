@@ -492,7 +492,7 @@ async fn a_refresh_waiting_on_another_computes_after_it() {
     ready_execution(&state.work_db, "task_first", "1000");
     state.refresh_queued_dispatch();
 
-    let in_progress = state.queued_dispatch_refresh.lock().unwrap();
+    let in_progress = state.background.queued_dispatch_refresh.lock().unwrap();
     let racer = {
         let state = state.clone();
         std::thread::spawn(move || state.refresh_queued_dispatch())

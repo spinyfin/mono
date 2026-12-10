@@ -1997,6 +1997,7 @@ async fn serve_scoped(
     {
         tracing::error!(?error, "background coordinator supervisor could not start");
         server_state
+            .background
             .bg_coordinator
             .lock()
             .expect("background slot mutex poisoned")

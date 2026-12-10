@@ -1498,7 +1498,10 @@ impl ServerState {
     }
 
     fn allocate_probe_id(&self) -> String {
-        format!("probe-{}", self.next_probe_id.fetch_add(1, Ordering::Relaxed))
+        format!(
+            "probe-{}",
+            self.background.next_probe_id.fetch_add(1, Ordering::Relaxed)
+        )
     }
 
     /// Pop the next pending probe for `run_id`, if any, without claiming the

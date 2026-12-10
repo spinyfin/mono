@@ -449,7 +449,11 @@ pub(super) fn dispatch_codex_unobserved_command_on_notification(
         return;
     };
     use boss_engine_completion::codex_unobserved_command::RecordOutcome;
-    match server_state.staged_unobserved_commands.record(run_id, command.trim()) {
+    match server_state
+        .background
+        .staged_unobserved_commands
+        .record(run_id, command.trim())
+    {
         RecordOutcome::Staged => {
             tracing::warn!(
                 execution_id = run_id,
@@ -1016,7 +1020,7 @@ async fn dispatch_live_worker_state_outcome(
                     if !candidates.is_empty() {
                         let finalization_armed =
                             boss_engine_completion::pr_url_capture::is_pr_url_finalization_command_str(&feed.command);
-                        let outcome = server_state.staged_pr_urls.record_command_observations(
+                        let outcome = server_state.background.staged_pr_urls.record_command_observations(
                             run_id,
                             &candidates,
                             finalization_armed,
@@ -1078,7 +1082,7 @@ async fn dispatch_live_worker_state_outcome(
                     let execution_id = run_id;
                     match server_state.work_db.get_execution(execution_id) {
                         Ok(execution) if execution.kind == boss_work_db::ExecutionKind::RevisionImplementation => {
-                            server_state.staged_revision_pushes.record(execution_id);
+                            server_state.background.staged_revision_pushes.record(execution_id);
                             tracing::info!(execution_id, "revision_push_capture: staged push evidence for revision",);
                         }
                         _ => {}
@@ -1105,6 +1109,7 @@ async fn dispatch_live_worker_state_outcome(
                 .unwrap_or("boss propose")
                 .to_owned();
             if server_state
+                .background
                 .staged_proposal_channel_errors
                 .record_if_unset(run_id, &command, &error_text)
             {
@@ -1435,7 +1440,7 @@ pub(super) async fn dispatch_editorial_on_pretooluse(
     };
 
     // Best-effort PR URL from the staged cache.
-    let pr_url = server_state.staged_pr_urls.get(execution_id);
+    let pr_url = server_state.background.staged_pr_urls.get(execution_id);
 
     // Write to DB.
     let insert_result = server_state.work_db.insert_editorial_action(

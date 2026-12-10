@@ -90,6 +90,7 @@ impl ServerState {
 
     fn bg_coordinator_working_directory(&self) -> Option<std::path::PathBuf> {
         if let Some(paths) = self
+            .background
             .bg_coordinator
             .lock()
             .expect("background slot mutex poisoned")
@@ -1850,6 +1851,7 @@ mod tests {
         let custom_root = tempfile::TempDir::new().unwrap();
         let expected = boss_engine_runtime::bg_coordinator::environment::Paths::under(custom_root.path());
         state
+            .background
             .bg_coordinator
             .lock()
             .expect("background slot mutex poisoned")
@@ -1864,6 +1866,7 @@ mod tests {
         let bg_paths = boss_engine_runtime::bg_coordinator::environment::Paths::under(bg_root.path());
         std::fs::create_dir_all(&bg_paths.directory).unwrap();
         state
+            .background
             .bg_coordinator
             .lock()
             .expect("background slot mutex poisoned")

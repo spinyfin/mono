@@ -341,7 +341,7 @@ impl ServerState {
         format!(
             "session-{}-{}",
             self.boot_id,
-            self.next_session_id.fetch_add(1, Ordering::Relaxed)
+            self.background.next_session_id.fetch_add(1, Ordering::Relaxed)
         )
     }
 }

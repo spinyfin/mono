@@ -148,8 +148,19 @@ fn assert_pending_without_latch(
             .keys()
             .any(|key| key.ends_with("/call_1"))
     );
-    assert!(state.staged_unobserved_commands.list(execution_id).is_empty());
-    assert!(!state.staged_unobserved_commands.consume_unresolved(execution_id));
+    assert!(
+        state
+            .background
+            .staged_unobserved_commands
+            .list(execution_id)
+            .is_empty()
+    );
+    assert!(
+        !state
+            .background
+            .staged_unobserved_commands
+            .consume_unresolved(execution_id)
+    );
 }
 
 async fn no_stop_fixture(next: Option<serde_json::Value>) {
@@ -233,8 +244,19 @@ async fn no_stop_boundaries_do_not_stage_or_latch_until_idle_stop() {
         Some(boss_protocol::WorkerEvent::Notification { .. })
     ));
     stage_agy_events(&state, &execution_id, events);
-    assert!(!state.staged_unobserved_commands.list(&execution_id).is_empty());
-    assert!(state.staged_unobserved_commands.consume_unresolved(&execution_id));
+    assert!(
+        !state
+            .background
+            .staged_unobserved_commands
+            .list(&execution_id)
+            .is_empty()
+    );
+    assert!(
+        state
+            .background
+            .staged_unobserved_commands
+            .consume_unresolved(&execution_id)
+    );
 }
 
 #[tokio::test]
@@ -295,8 +317,19 @@ async fn completed_but_failed_empty_error_does_not_latch_or_refuse_no_op() {
         .unwrap();
     assert!(matches!(events.as_slice(), [boss_protocol::WorkerEvent::Stop { .. }]));
     stage_agy_events(&state, &execution_id, events);
-    assert!(state.staged_unobserved_commands.list(&execution_id).is_empty());
-    assert!(!state.staged_unobserved_commands.consume_unresolved(&execution_id));
+    assert!(
+        state
+            .background
+            .staged_unobserved_commands
+            .list(&execution_id)
+            .is_empty()
+    );
+    assert!(
+        !state
+            .background
+            .staged_unobserved_commands
+            .consume_unresolved(&execution_id)
+    );
 
     submitted(
         call_with_peer(
@@ -315,8 +348,19 @@ async fn completed_but_failed_empty_error_does_not_latch_or_refuse_no_op() {
         boss_engine_completion::StopOutcome::NoChangesNeeded { .. }
     ));
     assert!(state.work_db.list_attention_items(&execution_id).unwrap().is_empty());
-    assert!(state.staged_unobserved_commands.list(&execution_id).is_empty());
-    assert!(!state.staged_unobserved_commands.consume_unresolved(&execution_id));
+    assert!(
+        state
+            .background
+            .staged_unobserved_commands
+            .list(&execution_id)
+            .is_empty()
+    );
+    assert!(
+        !state
+            .background
+            .staged_unobserved_commands
+            .consume_unresolved(&execution_id)
+    );
 }
 
 #[tokio::test]
@@ -485,6 +529,7 @@ async fn run_done_no_changes_needed_is_refused_at_stop_after_an_unobserved_comma
     let (server_state, _dir, execution_id, work_item_id) = live_chore_execution();
     let peer_pid = std::process::id() as libc::pid_t;
     server_state
+        .background
         .staged_unobserved_commands
         .record(&execution_id, "bazel test //tools/boss/...");
     let payload = json!({"outcome": "no_changes_needed", "summary": "Already fixed on main"});
@@ -801,6 +846,7 @@ async fn delayed_and_replayed_submit_cannot_revive_a_refused_no_op() {
     assert!(already_submitted);
     assert_eq!(proposal.id, replayed.id);
     state
+        .background
         .staged_unobserved_commands
         .record(&execution_id, "bazel test //tools/boss/engine/...");
     assert_eq!(
@@ -877,6 +923,7 @@ async fn hook_accept_overflow_is_counted_once_and_does_not_rearm_after_staging()
     let (state, _dir, execution_id, _) = live_chore_execution();
     for id in 0..MAX_COMMANDS_PER_EXECUTION {
         state
+            .background
             .staged_unobserved_commands
             .record(&execution_id, &format!("command-{id}"));
     }
@@ -899,10 +946,20 @@ async fn hook_accept_overflow_is_counted_once_and_does_not_rearm_after_staging()
         state.metrics.counter_value("codex.unobserved_command_overflow"),
         Some(1)
     );
-    assert!(state.staged_unobserved_commands.consume_unresolved(&execution_id));
+    assert!(
+        state
+            .background
+            .staged_unobserved_commands
+            .consume_unresolved(&execution_id)
+    );
     // Model a Stop consuming Codex's flag between staging and native fanout.
     super::super::worker_events::dispatch_staged_worker_event_fanout(&state, &incoming).await;
-    assert!(!state.staged_unobserved_commands.consume_unresolved(&execution_id));
+    assert!(
+        !state
+            .background
+            .staged_unobserved_commands
+            .consume_unresolved(&execution_id)
+    );
     assert_eq!(
         state.metrics.counter_value("codex.unobserved_command_overflow"),
         Some(1)

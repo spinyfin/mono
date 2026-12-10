@@ -210,11 +210,13 @@ impl ServerState {
             .unwrap_or_else(|| "medium".to_owned());
         let bg_enabled = self.feature_flags.is_enabled("background_coordinator");
         let bg_busy = self
+            .background
             .bg_coordinator_event
             .lock()
             .expect("background event mutex poisoned")
             .is_some();
         let bg_running = self
+            .background
             .bg_coordinator
             .lock()
             .expect("background slot mutex poisoned")

@@ -55,7 +55,7 @@ impl ServerState {
         // Invalidations spawn one refresh each; without this, a slow refresh
         // that read the queue before a write could store after a fast one that
         // read it after, and broadcast the stale order.
-        let _serialized = self.queued_dispatch_refresh.lock().unwrap();
+        let _serialized = self.background.queued_dispatch_refresh.lock().unwrap();
         if self.has_claimed_dispatch() {
             return false;
         }
@@ -95,21 +95,23 @@ impl ServerState {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        if !self.queued_dispatch_coalesce_state.request() {
+        if !self.background.queued_dispatch_coalesce_state.request() {
             return;
         }
 
         // Armed before the spawn so a task dropped before its first poll
         // (runtime shutdown with the task still queued) still reopens it.
         let weak = Arc::downgrade(self);
-        let mut reopen = ReopenOnDrop::armed(weak.clone(), |s: &ServerState| &s.queued_dispatch_coalesce_state);
+        let mut reopen = ReopenOnDrop::armed(weak.clone(), |s: &ServerState| {
+            &s.background.queued_dispatch_coalesce_state
+        });
         handle.spawn(async move {
             loop {
                 let Some(state) = weak.upgrade() else {
                     return;
                 };
                 state.republish_queued_dispatch_if_changed().await;
-                if !state.queued_dispatch_coalesce_state.finish_pass() {
+                if !state.background.queued_dispatch_coalesce_state.finish_pass() {
                     reopen.disarm();
                     return;
                 }
@@ -136,6 +138,7 @@ impl ServerState {
 
     fn schedule_queued_dispatch_retry(self: &Arc<Self>) {
         if self
+            .background
             .queued_dispatch_retry_pending
             .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
@@ -146,6 +149,7 @@ impl ServerState {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             if let Some(state) = weak.upgrade() {
                 state
+                    .background
                     .queued_dispatch_retry_pending
                     .store(false, std::sync::atomic::Ordering::SeqCst);
                 state.schedule_queued_dispatch_republish();
@@ -156,7 +160,7 @@ impl ServerState {
     /// Ask for [`Self::republish_queued_dispatch_if_changed`] on a spawned
     /// task. For mutation paths that only hold a `&ServerState`.
     pub(super) fn notify_queued_dispatch_may_have_changed(&self) {
-        if let Some(notify) = self.queued_dispatch_changed.get() {
+        if let Some(notify) = self.background.queued_dispatch_changed.get() {
             notify();
         }
     }
@@ -167,7 +171,7 @@ impl ServerState {
         };
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         {
-            let mut scheduled = self.queued_dispatch_wakeup_at.lock().unwrap();
+            let mut scheduled = self.background.queued_dispatch_wakeup_at.lock().unwrap();
             if scheduled.is_some_and(|at| at > now && at <= deadline) {
                 return;
             }

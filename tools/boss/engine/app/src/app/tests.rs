@@ -834,6 +834,7 @@ async fn publish_output_citing_the_origin_pr_first_binds_the_pr_on_the_execution
     dispatch_worker_event_fanout(&server_state, &event).await;
     for _ in 0..200 {
         if server_state
+            .background
             .staged_pr_urls
             .get_entry(&execution_id)
             .is_some_and(|e| e.branch_verified)
@@ -842,7 +843,7 @@ async fn publish_output_citing_the_origin_pr_first_binds_the_pr_on_the_execution
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    let entry = server_state.staged_pr_urls.get_entry(&execution_id).unwrap();
+    let entry = server_state.background.staged_pr_urls.get_entry(&execution_id).unwrap();
     assert!(entry.branch_verified, "capture-time verification must complete");
     assert_eq!(entry.pr_url, SOURCE_CAPTURE_PR_URL);
     assert!(

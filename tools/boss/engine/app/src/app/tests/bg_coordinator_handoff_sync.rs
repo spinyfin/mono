@@ -187,7 +187,7 @@ impl BgCoordinatorObserver for ServerObserver {
         self.0.bind_gatekeeper_event(binding);
     }
     fn unbind(&self, event_id: &str) {
-        let mut active = self.0.bg_coordinator_event.lock().unwrap();
+        let mut active = self.0.background.bg_coordinator_event.lock().unwrap();
         if active.as_ref().is_some_and(|b| b.event_id == event_id) {
             *active = None;
         }

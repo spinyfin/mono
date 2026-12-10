@@ -25,6 +25,7 @@ impl BgCoordinatorObserver for Observer {
         if let Some(state) = self.0.upgrade() {
             let changed = {
                 let current = state
+                    .background
                     .bg_coordinator_event
                     .lock()
                     .expect("background event mutex poisoned");
@@ -43,6 +44,7 @@ impl BgCoordinatorObserver for Observer {
         if let Some(state) = self.0.upgrade() {
             let changed = {
                 let mut active = state
+                    .background
                     .bg_coordinator_event
                     .lock()
                     .expect("background event mutex poisoned");
@@ -63,7 +65,11 @@ impl BgCoordinatorObserver for Observer {
     fn health(&self, failure: Option<String>) {
         if let Some(state) = self.0.upgrade() {
             let changed = {
-                let mut slot = state.bg_coordinator.lock().expect("background slot mutex poisoned");
+                let mut slot = state
+                    .background
+                    .bg_coordinator
+                    .lock()
+                    .expect("background slot mutex poisoned");
                 let changed = slot.health_error != failure;
                 slot.health_error = failure;
                 changed
@@ -78,7 +84,11 @@ impl BgCoordinatorObserver for Observer {
     fn running_session(&self, session: Option<BgRunningSession>) {
         if let Some(state) = self.0.upgrade() {
             let changed = {
-                let mut slot = state.bg_coordinator.lock().expect("background slot mutex poisoned");
+                let mut slot = state
+                    .background
+                    .bg_coordinator
+                    .lock()
+                    .expect("background slot mutex poisoned");
                 let changed = slot.running_session != session;
                 slot.running_session = session;
                 changed
@@ -114,7 +124,8 @@ impl ServerState {
         let paths = self
             .resolve_bg_coordinator_paths(Some(socket))
             .context("background coordinator requires a state directory")?;
-        self.bg_coordinator
+        self.background
+            .bg_coordinator
             .lock()
             .expect("background slot mutex poisoned")
             .paths = Some(paths.clone());
@@ -156,7 +167,11 @@ impl ServerState {
                 .maybe_evaluation_deadline_secs(overrides.evaluation_deadline_secs)
                 .build(),
         );
-        let mut slot = self.bg_coordinator.lock().expect("background slot mutex poisoned");
+        let mut slot = self
+            .background
+            .bg_coordinator
+            .lock()
+            .expect("background slot mutex poisoned");
         slot.supervisor = Some(supervisor);
         slot.wake = Some(wake);
         Ok(())
@@ -164,6 +179,7 @@ impl ServerState {
 
     pub(super) fn wake_bg_coordinator(&self) {
         if let Some(wake) = self
+            .background
             .bg_coordinator
             .lock()
             .expect("background slot mutex poisoned")
@@ -176,6 +192,7 @@ impl ServerState {
 
     pub(super) async fn shutdown_bg_coordinator(&self) {
         let supervisor = self
+            .background
             .bg_coordinator
             .lock()
             .expect("background slot mutex poisoned")
@@ -188,7 +205,11 @@ impl ServerState {
     }
 
     pub(super) fn bg_coordinator_health_issue(&self) -> Option<boss_protocol::EngineHealthIssue> {
-        let slot = self.bg_coordinator.lock().expect("background slot mutex poisoned");
+        let slot = self
+            .background
+            .bg_coordinator
+            .lock()
+            .expect("background slot mutex poisoned");
         slot.health_error
             .as_ref()
             .map(|error| boss_protocol::EngineHealthIssue {
@@ -215,9 +236,9 @@ mod tests {
             spawn_token: "background".into(),
         }));
         observer.unbind("another-event");
-        assert!(state.bg_coordinator_event.lock().unwrap().is_some());
+        assert!(state.background.bg_coordinator_event.lock().unwrap().is_some());
         observer.unbind("event");
-        assert!(state.bg_coordinator_event.lock().unwrap().is_none());
+        assert!(state.background.bg_coordinator_event.lock().unwrap().is_none());
         observer.health(Some(
             "Worker questions pass directly to you while recovery is unavailable. \
              Attempt 1 failed; next retry in 30s (2026-12-07 04:45:00 UTC). \

@@ -7,6 +7,7 @@ impl ServerState {
     /// Internal dispatcher API. A socket caller cannot begin or select a turn.
     pub fn bind_gatekeeper_event(&self, binding: Option<boss_work_db::gatekeeper_guard::GatekeeperBinding>) {
         *self
+            .background
             .bg_coordinator_event
             .lock()
             .expect("background event mutex poisoned") = binding;
@@ -125,6 +126,7 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
     }
     let binding = ctx
         .server_state
+        .background
         .bg_coordinator_event
         .lock()
         .expect("background event mutex poisoned")
