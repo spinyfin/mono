@@ -10,6 +10,7 @@ final class NavigatorKanbanOrderTests: XCTestCase {
         navigatorSection: String,
         sortKey: String,
         ordinal: Int? = nil,
+        projectID: String = "alpha",
         createdAt: String = "2026-12-09T10:00:00Z",
         updatedAt: String = "2026-12-09T10:00:00Z",
         completedAt: String? = nil,
@@ -20,7 +21,7 @@ final class NavigatorKanbanOrderTests: XCTestCase {
         var task = WorkTask(
             id: id,
             productID: NavigatorTestFixture.product.id,
-            projectID: "alpha",
+            projectID: projectID,
             kind: "task",
             name: name,
             description: "",
@@ -215,9 +216,9 @@ final class NavigatorKanbanOrderTests: XCTestCase {
     }
 
     func testLiveDoingUpdatesInvalidateNavigatorOrder() {
-        let tasks = (1...3).map {
-            Self.makeTask(id: "work_\($0)", name: "Work", status: "active",
-                          navigatorSection: "working", sortKey: "\($0)", ordinal: $0)
+        let tasks = (1...3).map { (ordinal: Int) in
+            Self.makeTask(id: "work_\(ordinal)", name: "Work", status: "active",
+                          navigatorSection: "working", sortKey: "\(ordinal)", ordinal: ordinal)
         }
         let model = NavigatorTestFixture.model(tasks)
         func workingIDs() -> [String] {
@@ -239,11 +240,10 @@ final class NavigatorKanbanOrderTests: XCTestCase {
             id: "alpha", name: "Alpha", status: "todo",
             navigatorSection: "backlog", sortKey: "2", ordinal: 99
         )
-        var beta = Self.makeTask(
+        let beta = Self.makeTask(
             id: "beta", name: "Beta", status: "todo",
-            navigatorSection: "backlog", sortKey: "1", ordinal: 1
+            navigatorSection: "backlog", sortKey: "1", ordinal: 1, projectID: "beta"
         )
-        beta.projectID = "beta"
         let completed = Self.makeTask(
             id: "completed", name: "Completed", status: "done",
             navigatorSection: "landed", sortKey: "0", completedAt: "2026-12-09T12:00:00Z"
