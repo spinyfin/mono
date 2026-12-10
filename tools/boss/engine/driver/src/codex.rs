@@ -533,25 +533,7 @@ pub fn codex_homes_root() -> PathBuf {
 /// make [`codex_home_for_run`] resolve to the homes root itself, which teardown
 /// must never delete.
 pub fn sanitize_run_id_for_home(run_id: &str) -> anyhow::Result<String> {
-    if run_id.is_empty() {
-        bail!("empty run_id refused for Boss-owned CODEX_HOME");
-    }
-    // Sanitize path segments: execution ids are already slug-like, but refuse
-    // `..` / separators so a malformed id cannot escape the homes root.
-    let safe: String = run_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if safe.is_empty() {
-        bail!("run_id {run_id:?} sanitized to empty; refused for Boss-owned CODEX_HOME");
-    }
-    Ok(safe)
+    crate::home_paths::sanitize_run_id_for_home_labeled(run_id, "CODEX_HOME")
 }
 
 /// Absolute path of the Boss-owned per-run `CODEX_HOME` for `run_id`.

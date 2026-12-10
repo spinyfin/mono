@@ -99,23 +99,7 @@ pub fn grok_homes_root() -> PathBuf {
 
 /// Sanitize `run_id` to a single path segment under the homes root.
 pub fn sanitize_run_id_for_home(run_id: &str) -> anyhow::Result<String> {
-    if run_id.is_empty() {
-        bail!("empty run_id refused for Boss-owned GROK_HOME");
-    }
-    let safe: String = run_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if safe.is_empty() {
-        bail!("run_id {run_id:?} sanitized to empty; refused for Boss-owned GROK_HOME");
-    }
-    Ok(safe)
+    crate::home_paths::sanitize_run_id_for_home_labeled(run_id, "GROK_HOME")
 }
 
 /// Per-run container: holds `grok-home/` (`GROK_HOME`) and `process-home/` (`HOME`).

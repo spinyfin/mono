@@ -101,23 +101,7 @@ pub fn kiro_homes_root() -> PathBuf {
 }
 
 pub fn sanitize_run_id_for_home(run_id: &str) -> anyhow::Result<String> {
-    if run_id.is_empty() {
-        bail!("empty run_id refused for Boss-owned Kiro HOME");
-    }
-    let safe: String = run_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if safe.is_empty() {
-        bail!("run_id {run_id:?} sanitized to empty; refused for Boss-owned Kiro HOME");
-    }
-    Ok(safe)
+    crate::home_paths::sanitize_run_id_for_home_labeled(run_id, "Kiro HOME")
 }
 
 pub fn kiro_run_container_for_run(run_id: &str) -> anyhow::Result<PathBuf> {
