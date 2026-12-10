@@ -11,7 +11,7 @@ A mirror test keeps a second, hand-maintained copy of production data and assert
 ## Verdict
 
 - **82 mirror findings covering 187 test sites, and 96 borderline findings covering 158.** A finding groups the tests that copy the same thing for the same reason, so one change fixes it. A site is one test function, or one asserting block of a shell test.
-- **The reference test is still red on `main` after its repair merged.** Three pull requests each added the missing names to the hand list. Together they left it with duplicates, and the count assertion now fails with 106 against 102. See M01.
+- **The reference test was still red on `main` (at `25a14353a9ec`) after its repair merged.** Three pull requests each added the missing names to the hand list. Together they left it with duplicates, and the count assertion failed with 106 against 102. The pull request that carries this document removes the surplus lines so the count agrees again. See M01.
 - **20 findings are wrong today.** Each one is failing, cannot fail for the reason it exists, or claims to cover every member of a set that has outgrown its list. They are Tier 1 (M01 to M20).
 - **One root cause explains the largest group in Rust.** `ExecutionKind`, the two `WorkerKind` enums and `WorkerActivity` have no generated list of their variants, so 25 tests type the variants out, and nine of those lists are already short. The fix is a small macro that emits `ALL` from the enum's own variant list, a pattern already used for `TaskKind`, `TaskStatus`, `ExecutionStatus` and `WorkerFailureBasis`.
 - **Only the reference test was seen to break `main`.** The others cost edits instead. Fifteen feature changes have edited the metric-name list (M21) in five weeks, 47 commits have edited the migration list (M22), and several count assertions have been bumped three to five times.
@@ -1051,7 +1051,7 @@ By tier: 20 findings (45 sites) in Tier 1, 42 (105) in Tier 2 and 20 (37) in Tie
 
 ### Top 5 to fix first
 
-1. **The reference test, M01.** It is the only finding that has broken `main`, it is still failing, and it missed the one bug it was written to catch. mono#4588 is the replacement; mono#4589 only repairs the copy again.
+1. **The reference test, M01.** It is the only finding that has broken `main`, it was still failing at `25a14353a9ec`, and it missed the one bug it was written to catch. mono#4588 is the replacement; mono#4589 only repairs the copy again.
 2. **Generate `ALL` for `ExecutionKind`, both `WorkerKind` enums and `WorkerActivity`, then loop over it.** One small macro per enum, the pattern four protocol enums already use, removes the cause of M07, M08, M28 and M32. The same loop fixes M10 and M13, where `ALL` exists and the tests do not use it. Nine of the 25 hand lists are already short, so tests named "every kind" are skipping kinds today.
 3. **The tests that cannot fail for the right reason: M03 and M02.** The first is 17 Swift tests that exercise a copy of the code inside the test file. The second is a security test whose "every item kind" list is typed by hand. Both give assurance that is not there.
 4. **The two largest edit taxes: M21 and M22.** Every new metric and every schema migration is written twice. These two lists change more often than anything else in this document, and the migration copy cannot catch a wrong migration.
