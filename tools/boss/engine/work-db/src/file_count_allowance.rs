@@ -164,6 +164,16 @@ fn load_latest_batch(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, 
     if !table_exists(conn, "work_item_file_count_allowances")? {
         return Ok(HashMap::new());
     }
+    // Most boards have no allowances. Avoid constructing and evaluating a
+    // board-sized IN list when there is nothing to project.
+    let has_allowances: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM work_item_file_count_allowances)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_allowances {
+        return Ok(HashMap::new());
+    }
     let placeholders = vec!["?"; ids.len()].join(",");
     let sql = format!(
         "SELECT a.work_item_id, a.files, a.file_limit, a.execution_id, a.recorded_at
