@@ -185,7 +185,8 @@ final class NavigatorPerformanceTests: XCTestCase {
             { model.workSearchText = query }
         })
         assertNothingRescanned(search, "search_keystroke",
-                               rowComparisons: Self.projectCount * Self.rootsPerProject + Self.mountedRowComparisons)
+                               rowComparisons: Self.projectCount * Self.rootsPerProject + Self.mountedRowComparisons,
+                               derivedIndexRebuilds: true)
         XCTAssertLessThanOrEqual(search[.sectionDerivation, default: 0], 1)
         XCTAssertLessThanOrEqual(search[.taskIndexBuild, default: 0], 1)
     }
@@ -364,12 +365,20 @@ final class NavigatorPerformanceTests: XCTestCase {
     /// deep `WorkTask` compares.
     private func assertNothingRescanned(_ work: [NavigatorWork: Int], _ name: String,
                                         rowComparisons: Int = mountedRowComparisons,
+                                        derivedIndexRebuilds: Bool = false,
                                         file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertLessThanOrEqual(work[.rowComparison, default: 0], rowComparisons, name, file: file, line: line)
         XCTAssertLessThanOrEqual(work[.chromeComparison, default: 0], 100, name, file: file, line: line)
         XCTAssertLessThanOrEqual(work[.navigatorBody, default: 0], 2, name, file: file, line: line)
-        for kind: NavigatorWork in [.deferredIndexBuild, .projectScanStep, .revisionScanStep,
-                                    .boardLayoutBuild, .cardRefresh] {
+        // The deferred-scope index derives from the task index, so a step that
+        // may rebuild the task index (see `derivedIndexRebuilds`) rebuilds it too.
+        var rescans: [NavigatorWork] = [.projectScanStep, .revisionScanStep, .boardLayoutBuild, .cardRefresh]
+        if derivedIndexRebuilds {
+            XCTAssertLessThanOrEqual(work[.deferredIndexBuild, default: 0], 1, name, file: file, line: line)
+        } else {
+            rescans.append(.deferredIndexBuild)
+        }
+        for kind in rescans {
             XCTAssertEqual(work[kind, default: 0], 0, "\(name): \(kind)", file: file, line: line)
         }
     }
