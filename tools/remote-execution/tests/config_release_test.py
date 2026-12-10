@@ -2,9 +2,12 @@
 
 import copy
 import json
+import os
 from pathlib import Path
 import shutil
+import shlex
 import sys
+import subprocess
 from unittest.mock import Mock, patch
 
 import bundle
@@ -224,3 +227,148 @@ class ConfigReleaseMixin:
         self.assertEqual(candidate.state["binary_version"], next_release.name)
         self.assertEqual(candidate.state["config_version"], next_release.name)
         self.assertEqual((candidate.root / "nativelink").read_text(), "new binary")
+
+    def test_registry_growth_snapshots_absences_and_restores_old_snapshot(self):
+        instance = self.linux_transaction()
+        legacy, _ = instance.snapshot()
+        extra = instance.root / "memory.conf"
+        instance.managed["memory.conf"] = (extra, 0o644)
+        files = instance.release / "hosts" / instance.host["name"]
+        (files / "memory.conf").write_text("new memory limit")
+        manifest_path = instance.release / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["files"][f"hosts/{instance.host['name']}/memory.conf"] = bundle.digest(files / "memory.conf")
+        manifest_path.write_text(json.dumps(manifest))
+        instance.deploy()
+        self.assertEqual(extra.read_text(), "new memory limit")
+        previous = instance.state["previous"]
+        self.assertIn("memory.conf", previous["absent_files"])
+        self.assertNotIn("memory.conf", previous["files"])
+        instance.check_snapshot(previous)
+        instance.check_snapshot(legacy)
+        instance.rollback()
+        self.assertFalse(extra.exists())
+        extra.write_text("new memory limit")
+        instance.recover(legacy)
+        self.assertFalse(extra.exists())
+        self.assertEqual((instance.root / "nativelink").read_text(), "previous")
+
+    def test_mac_service_is_published_last_on_install_and_restore(self):
+        instance = self.transaction()
+        legacy, _ = instance.snapshot()
+        with patch.object(install, "atomic", wraps=install.atomic) as write:
+            instance.deploy()
+            destinations = [call.args[0] for call in write.call_args_list
+                            if call.args[0] != instance.state_path]
+            self.assertEqual(destinations[-1], instance.service)
+            for name in install.log_service.FILES:
+                self.assertIn(instance.installed_path(name), destinations[:-1])
+            write.reset_mock()
+            instance.recover(legacy)
+            self.assertEqual(write.call_args_list[-1].args[0], instance.service)
+
+    def controller_artifacts(self, mode):
+        source = Path(config.__file__).parent.parent
+        version = "987-" + "a" * 40
+        output = self.root / mode / version
+        binaries = self.root / "controller-binaries"
+        binaries.mkdir(exist_ok=True)
+        for name in ("nativelink", "release-probe", "LICENSE"):
+            (binaries / name).write_text(name)
+        for platform in {host["platform"] for host in self.fleet["hosts"]}:
+            bundle.pack(source.parents[2], binaries if mode == "binary" else None,
+                        output, version, platform, mode=mode)
+        return output
+
+    def controller_args(self, artifacts, mode):
+        return ["deploy", "--mode", mode, "--artifacts", str(artifacts),
+                "--identity", str(self.root / "identity"),
+                "--known-hosts", str(self.root / "known-hosts"), "--team", "ABCDE12345"]
+
+    def test_controller_main_stages_config_and_skips_unprepared_hosts(self):
+        artifacts = self.controller_artifacts("config")
+        transport = Mock()
+        transport.stage.side_effect = lambda host, archive, version, bootstrap: (
+            Path(host["home"]) / "nativelink/releases" / version)
+        prepared = self.root / "prepared-config"
+        transport.prepare_config.side_effect = lambda host, *_: (
+            prepared if host["name"] == "headcrash" else None)
+        transport.config_changed.return_value = True
+        with patch.object(controller, "controller_state_dir", return_value=self.root), \
+                patch.object(controller, "Scheduler"), \
+                patch.object(controller, "Transport", return_value=transport), \
+                patch.object(controller, "fleet_ready"):
+            controller.main(self.controller_args(artifacts, "config"))
+        self.assertEqual(transport.stage.call_count, len(self.fleet["hosts"]))
+        self.assertTrue(all(call.args[2] == artifacts.name + "-config-input"
+                            for call in transport.stage.call_args_list))
+        self.assertEqual(transport.prepare_config.call_count, len(self.fleet["hosts"]))
+        self.assertEqual([(call.args[0]["name"], call.args[1], call.args[2])
+                          for call in transport.install.call_args_list],
+                         [("headcrash", "preflight", prepared), ("headcrash", "deploy", prepared)])
+        transport.config_changed.assert_called_once()
+        self.assertEqual(transport.config_changed.call_args.args[0]["name"], "headcrash")
+
+    def test_controller_main_rejects_wrong_artifact_mode_in_both_directions(self):
+        for artifact_mode, selected_mode in (("binary", "config"), ("config", "binary")):
+            with self.subTest(artifact_mode=artifact_mode):
+                artifacts = self.controller_artifacts(artifact_mode)
+                with patch.object(controller, "controller_state_dir", return_value=self.root), \
+                        patch.object(controller, "Scheduler"), patch.object(controller, "Transport") as transport:
+                    with self.assertRaisesRegex(RuntimeError, "Artifact mode differs"):
+                        controller.main(self.controller_args(artifacts, selected_mode))
+                transport.return_value.stage.assert_not_called()
+
+    def test_transport_parses_config_status_and_prepare_responses(self):
+        transport = controller.Transport(self.root / "identity", self.root / "known-hosts")
+        host = self.fleet["hosts"][0]
+        release = self.root / "config-input"
+        with patch.object(transport, "command") as command:
+            for changed in (True, False):
+                command.return_value.stdout = json.dumps({"changed": changed})
+                self.assertIs(transport.config_changed(host, release, "ABCDE12345"), changed)
+                self.assertEqual(command.call_args.args[1][3], "config_status")
+                self.assertTrue(command.call_args.kwargs["capture"])
+            for prepared in (str(self.root / "prepared"), None):
+                command.return_value.stdout = json.dumps({"release": prepared})
+                self.assertEqual(transport.prepare_config(host, release, "ABCDE12345"),
+                                 Path(prepared) if prepared else None)
+                self.assertEqual(command.call_args.args[1][3], "prepare_config")
+                self.assertTrue(command.call_args.kwargs["capture"])
+
+    def test_shell_deploy_config_packs_both_platforms_without_binaries(self):
+        repo = Path(config.__file__).parents[4]
+        checkout = self.root / "checkout"
+        steps = checkout / ".buildkite/steps"
+        steps.mkdir(parents=True)
+        shutil.copy2(repo / ".buildkite/steps/nativelink-release.sh", steps)
+        (steps / "boss-signing-env.sh").write_text('_read_secret() { echo fixture; }\n')
+        commands = self.root / "commands"
+        commands.mkdir()
+        log = self.root / "shell-calls.jsonl"
+        record = (f"import json,sys; open({str(log)!r}, 'a').write("
+                  "json.dumps(sys.argv[1:]) + '\\n')")
+        stubs = {
+            "git": "echo " + "a" * 40,
+            "hostname": "echo headcrash",
+            "buildkite-agent": "exit 99",
+            "python3": "exec " + shlex.join([sys.executable, "-c", record]) + ' "$@"',
+        }
+        for name, body in stubs.items():
+            path = commands / name
+            path.write_text("#!/bin/bash\n" + body + "\n")
+            path.chmod(0o755)
+        subprocess.run(["bash", str(steps / "nativelink-release.sh"), "deploy", "config"],
+                       check=True, capture_output=True, text=True,
+                       env={**os.environ, "PATH": str(commands) + os.pathsep + os.environ["PATH"],
+                            "BUILDKITE": "true", "BUILDKITE_BRANCH": "main", "BUILDKITE_PULL_REQUEST": "false",
+                            "BUILDKITE_BUILD_CHECKOUT_PATH": str(checkout), "BUILDKITE_BUILD_NUMBER": "987"})
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(len(calls), 3)
+        for call, platform in zip(calls[:2], ("darwin-arm64", "linux-x86_64")):
+            self.assertEqual(call[:2], [str(checkout / "tools/remote-execution/nativelink/release/bundle.py"), "pack"])
+            self.assertEqual(call[call.index("--mode") + 1], "config")
+            self.assertEqual(call[call.index("--platform") + 1], platform)
+            self.assertNotIn("--binaries", call)
+        self.assertEqual(calls[2][1], "deploy")
+        self.assertEqual(calls[2][calls[2].index("--mode") + 1], "config")

@@ -466,7 +466,9 @@ class Installation:
         shutil.copy2(binary, directory / "nativelink")
         for name in self.snapshot_files() - {"nativelink"}:
             if name != "service" or self.mac:
-                shutil.copy2(self.installed_path(name), directory / name)
+                path = self.installed_path(name)
+                if path.exists():
+                    shutil.copy2(path, directory / name)
         if not self.mac:
             # Restore through a final ExecStart drop-in, leaving all existing
             # host resource limits and service settings intact.
@@ -478,6 +480,7 @@ class Installation:
                   "binary_version": self.state.get("binary_version", self.state.get("version", "imported")),
                   "config_version": self.state.get("config_version", self.state.get("version", "imported")),
                   "files": {p.name: digest(p) for p in directory.iterdir()}}
+        record["absent_files"] = sorted({*self.managed} - set(record["files"]))
         if bootstrap:
             record["bootstrap"] = True
         return record, binary
@@ -494,8 +497,12 @@ class Installation:
         if (directory.parent != self.root / "release-snapshots" or directory.is_symlink()
                 or directory.resolve() != directory or not directory.is_dir()):
             raise RuntimeError("Invalid rollback snapshot directory")
-        expected = self.snapshot_files((directory / "service").read_bytes())
-        if set(record["files"]) != expected or {p.name for p in directory.iterdir()} != expected:
+        expected = set(record["files"])
+        allowed = {"nativelink", *self.managed}
+        absent = set(record.get("absent_files", []))
+        if (not {"nativelink", "service"} <= expected or not expected <= allowed
+                or not absent <= allowed - expected
+                or {p.name for p in directory.iterdir()} != expected):
             raise RuntimeError("Incomplete or unexpected rollback snapshot files")
         for name, checksum in record["files"].items():
             if digest(directory / name) != checksum or (directory / name).is_symlink():
@@ -514,8 +521,10 @@ class Installation:
             # Establish the pipe before publishing either plist: even a reboot
             # mid-install must not let launchd create a regular file in its place.
             log_service.prepare(directory)
-        for name, (destination, mode) in {"nativelink": (self.root / "nativelink", 0o755),
-                                          **self.managed}.items():
+        # Publish the worker service only after all of its dependencies exist.
+        files = {"nativelink": (self.root / "nativelink", 0o755), **self.managed}
+        files["service"] = files.pop("service")
+        for name, (destination, mode) in files.items():
             if name == "nativelink" and preserve_binary:
                 if digest(self.root / name) != digest(directory / name):
                     raise RuntimeError("Config rollout cannot replace the installed binary")
@@ -525,10 +534,10 @@ class Installation:
                 atomic(destination, path.read_bytes(), mode)
                 if digest(destination) != digest(path):
                     raise RuntimeError(f"Installed checksum mismatch: {name}")
-            elif self.mac and name in log_service.FILES:
-                destination.unlink(missing_ok=True)
-            else:
+            elif name in {"nativelink", "service"}:
                 raise RuntimeError(f"Missing managed file: {name}")
+            else:
+                destination.unlink(missing_ok=True)
         if self.mac:
             if not log_service.uses_logger((directory / "service").read_bytes()):
                 log_service.remove_endpoint(self.host["home"])
