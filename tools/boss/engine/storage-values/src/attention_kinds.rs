@@ -623,8 +623,6 @@ mod tests {
     #[test]
     fn every_attention_kind_constant_in_the_crate_is_registered() {
         let declared = [
-            PR_REVIEW_HELD_REVISION_UNPLACEABLE_ATTENTION_KIND,
-            REVIEW_OUTCOMES_NOT_SUBMITTED_ATTENTION_KIND,
             ABANDONED_EXECUTION_BOOKMARK_ATTENTION_KIND,
             ANSWER_AGENT_STRANDED_ATTENTION_KIND,
             PROBE_UNDELIVERED_ATTENTION_KIND,
@@ -726,7 +724,9 @@ mod tests {
             PR_REVIEW_HELD_REVISION_UNPLACEABLE_ATTENTION_KIND,
             REVIEW_OUTCOMES_NOT_SUBMITTED_ATTENTION_KIND,
         ];
+        let mut seen = std::collections::HashSet::new();
         for kind in declared {
+            assert!(seen.insert(kind), "attention kind {kind} is listed twice");
             assert!(lifecycle_for(kind).is_some(), "attention kind {kind} has no lifecycle");
         }
         // `driver_credentials_unavailable` is declared in work-db, not this crate.
