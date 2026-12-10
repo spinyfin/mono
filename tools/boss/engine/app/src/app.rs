@@ -125,6 +125,7 @@ mod ideas;
 pub mod isolation;
 mod launch_environment;
 mod live_status;
+mod live_worker_broadcast;
 mod metrics;
 #[cfg(test)]
 mod mod_order_test;

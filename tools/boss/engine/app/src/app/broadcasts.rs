@@ -295,14 +295,6 @@ impl ServerState {
         })
     }
 
-    /// Push the current live-worker-state snapshot on the
-    /// `worker.live_states` topic. Called whenever the events-socket
-    /// consumer or the spawn flow mutates the registry.
-    pub async fn broadcast_live_worker_states(&self) {
-        let envelope = FrontendEventEnvelope::push(self.live_worker_board_snapshot());
-        self.topic_broker.publish(TOPIC_WORKER_LIVE_STATES, envelope).await;
-    }
-
     /// Push the current GitHub OAuth auth state on the `github.auth` topic.
     /// Called by the auth forwarder on every state transition so subscribed
     /// frontends re-render the issue-sync "GitHub account" section as the

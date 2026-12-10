@@ -41,6 +41,12 @@ impl RepublishCoalescer {
         }
     }
 
+    /// Consume requests accumulated while waiting, immediately before reading
+    /// fresh state. Requests after this point require a trailing pass.
+    pub(super) fn begin_pass(&self) {
+        self.0.store(RUNNING, Ordering::Release);
+    }
+
     /// A pass finished. Returns `true` when another request arrived during
     /// it and the caller must run exactly one more pass (state stays
     /// RUNNING); `false` means the state returned to IDLE.
@@ -134,6 +140,20 @@ mod tests {
         assert!(c.request());
         assert!(!c.finish_pass());
         assert!(c.request());
+    }
+
+    #[test]
+    fn begin_pass_consumes_waiting_requests_but_keeps_later_requests() {
+        let c = RepublishCoalescer::default();
+        assert!(c.request());
+        assert!(!c.request());
+        c.begin_pass();
+        assert!(!c.finish_pass(), "waiting requests were covered by the build");
+        assert!(c.request());
+        c.begin_pass();
+        assert!(!c.request());
+        assert!(c.finish_pass(), "a request after the read needs a trailing build");
+        assert!(!c.finish_pass());
     }
 
     #[test]

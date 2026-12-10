@@ -78,6 +78,8 @@ pub(super) struct BackgroundState {
     /// active refresh pass plus one trailing pass.
     #[builder(default)]
     pub(super) queued_dispatch_coalesce_state: RepublishCoalescer,
+    #[builder(default)]
+    pub(super) live_worker_broadcast: super::live_worker_broadcast::LiveWorkerBroadcast,
     /// Set while a retry of the queued-order refresh is scheduled behind an
     /// outstanding dispatch claim, so a burst of invalidations arms one.
     #[builder(default)]
