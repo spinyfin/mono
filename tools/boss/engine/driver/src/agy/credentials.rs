@@ -127,9 +127,14 @@ pub(super) fn validate_bridge(home: &Path, source: Option<&Path>) -> anyhow::Res
 }
 
 /// Marks launch credential failures that do not establish an admission refusal.
-#[derive(Debug, thiserror::Error)]
-#[error("credential observation inconclusive")]
+#[derive(Debug)]
 struct AdmissionInconclusive;
+
+impl std::fmt::Display for AdmissionInconclusive {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("credential observation inconclusive")
+    }
+}
 
 /// Only admission checks may downgrade transient observations; launches retain
 /// DriverCredentialsUnavailable in the error chain for the credential hold.
