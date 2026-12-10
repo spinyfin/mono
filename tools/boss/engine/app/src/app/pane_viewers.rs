@@ -129,8 +129,8 @@ impl PaneViewers {
 async fn capture_task(state: Arc<ServerState>, run_id: String, wake: Arc<TaskWake>) {
     let topic = pane_capture_topic(&run_id);
     let mut sub_id = subscription_id(&run_id);
-    let mut snapshots = state.pane_viewers.feed.subscribe();
-    let renew_every = Duration::from_millis(state.pane_viewers.renew_every_ms.load(Ordering::SeqCst).max(1));
+    let mut snapshots = state.pane.viewers.feed.subscribe();
+    let renew_every = Duration::from_millis(state.pane.viewers.renew_every_ms.load(Ordering::SeqCst).max(1));
     let mut renew = tokio::time::interval(renew_every);
     renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The first tick is immediate; the first request is made below.
@@ -183,7 +183,7 @@ async fn capture_task(state: Arc<ServerState>, run_id: String, wake: Arc<TaskWak
         if !state.topic_broker.has_subscribers(&topic).await {
             // Leaving is decided under the registry lock, against a fresh
             // look, so a viewer arriving now is not left without a task.
-            let mut running = state.pane_viewers.running.lock().await;
+            let mut running = state.pane.viewers.running.lock().await;
             if state.topic_broker.has_subscribers(&topic).await {
                 continue;
             }
@@ -325,14 +325,14 @@ async fn capture_task(state: Arc<ServerState>, run_id: String, wake: Arc<TaskWak
             }
         }
     }
-    state.pane_viewers.running.lock().await.remove(&run_id);
+    state.pane.viewers.running.lock().await.remove(&run_id);
 }
 
 /// Drop the task from the registry only when nobody is watching. A viewer that
 /// arrives between a terminal publish and this check is attached to a live
 /// task rather than one that is about to return.
 async fn finish_if_unwatched(state: &ServerState, run_id: &str, topic: &str) -> bool {
-    let mut running = state.pane_viewers.running.lock().await;
+    let mut running = state.pane.viewers.running.lock().await;
     if state.topic_broker.has_subscribers(topic).await {
         return false;
     }
@@ -457,7 +457,7 @@ pub(super) fn escape_terminal_text(raw: &str) -> String {
 /// stream's manager is dropped.
 pub(super) fn bridge_hub_stream(state: &Arc<ServerState>, stream: &boss_engine_runtime::hub::HubStream) {
     let mut captures = stream.manager().subscribe_captures();
-    let feed = state.pane_viewers.feed();
+    let feed = state.pane.viewers.feed();
     boss_task_scope::spawn(async move {
         loop {
             match captures.recv().await {
@@ -672,7 +672,7 @@ mod flow_tests {
         if spoke_run {
             state.work_db.reserve_spoke_assignment(RUN, "spoke").unwrap();
         }
-        state.pane_viewers.set_renew_every(Duration::from_millis(40));
+        state.pane.viewers.set_renew_every(Duration::from_millis(40));
         (state, dir)
     }
 
@@ -781,7 +781,7 @@ mod flow_tests {
         let sink = viewer(&state, "viewer-a").await;
         until("the capture to open", || remote.opens() >= 1).await;
 
-        let feed = state.pane_viewers.feed();
+        let feed = state.pane.viewers.feed();
         feed.send(snapshot(&remote, "ready \x1b[31mred\x07\nnext")).unwrap();
         let (capture_state, text, host, truncated, _) = next_capture(&sink).await;
         assert_eq!(capture_state, PaneCaptureState::Live);
@@ -802,7 +802,7 @@ mod flow_tests {
         unsubscribe(&state, "viewer-a").await;
         until("the cancel", || remote.cancels() == 1).await;
         until("the task to end", || {
-            futures_executor_block(state.pane_viewers.active_runs()) == 0
+            futures_executor_block(state.pane.viewers.active_runs()) == 0
         })
         .await;
         let opens = remote.opens();
@@ -819,11 +819,11 @@ mod flow_tests {
     async fn a_second_viewer_gets_the_last_snapshot_without_a_new_host_snapshot() {
         let remote = Remote::new(PaneCaptureOutcome::Accepted);
         let (state, _dir) = state_with(&remote, true);
-        state.pane_viewers.set_renew_every(Duration::from_secs(600));
+        state.pane.viewers.set_renew_every(Duration::from_secs(600));
         let first = viewer(&state, "viewer-a").await;
         until("the capture to open", || remote.opens() >= 1).await;
 
-        state.pane_viewers.feed().send(snapshot(&remote, "idle pane")).unwrap();
+        state.pane.viewers.feed().send(snapshot(&remote, "idle pane")).unwrap();
         assert_eq!(next_capture(&first).await.1, "idle pane");
 
         let second = viewer(&state, "viewer-b").await;
@@ -861,7 +861,7 @@ mod flow_tests {
         until("the capture to open", || remote.opens() >= 1).await;
         let original_sub = remote.latest_subscription();
 
-        state.pane_viewers.feed().send(snapshot(&remote, "x")).unwrap();
+        state.pane.viewers.feed().send(snapshot(&remote, "x")).unwrap();
         assert_eq!(next_capture(&sink).await.1, "x");
 
         *remote.answer.lock().unwrap() = PaneCaptureOutcome::Unreachable("host spoke is not connected".into());
@@ -885,7 +885,7 @@ mod flow_tests {
         let second = viewer(&state, "viewer-b").await;
         assert_eq!(next_capture(&second).await.0, PaneCaptureState::Unreachable);
         assert_eq!(next_capture(&sink).await.0, PaneCaptureState::Unreachable);
-        state.pane_viewers.feed().send(snapshot(&remote, "fresh")).unwrap();
+        state.pane.viewers.feed().send(snapshot(&remote, "fresh")).unwrap();
         assert_eq!(next_capture(&second).await.1, "fresh");
         let (capture_state, text, ..) = next_capture(&sink).await;
         assert_eq!((capture_state, text.as_str()), (PaneCaptureState::Live, "fresh"));
@@ -902,7 +902,7 @@ mod flow_tests {
         let (answer, pending) = tokio::sync::oneshot::channel();
         *remote.pending.lock().unwrap() = Some(pending);
         until("the pending renewal", || remote.pending.lock().unwrap().is_none()).await;
-        state.pane_viewers.feed().send(stale).unwrap();
+        state.pane.viewers.feed().send(stale).unwrap();
         answer.send(PaneCaptureOutcome::Unreachable("offline".into())).unwrap();
         assert_eq!(next_capture(&sink).await.0, PaneCaptureState::Unreachable);
         until("the recovery subscription", || remote.latest_subscription() != old_id).await;
@@ -919,7 +919,7 @@ mod flow_tests {
                 .await
                 .is_err()
         );
-        state.pane_viewers.feed().send(snapshot(&remote, "recovered")).unwrap();
+        state.pane.viewers.feed().send(snapshot(&remote, "recovered")).unwrap();
         assert_eq!(next_capture(&sink).await.1, "recovered");
         let recovery_id = remote.latest_subscription();
         unsubscribe(&state, "viewer-a").await;
@@ -940,7 +940,7 @@ mod flow_tests {
         let (state, _dir) = state_with(&remote, true);
         let first = viewer(&state, "viewer-a").await;
         until("the capture to open", || remote.opens() >= 1).await;
-        state.pane_viewers.feed().send(snapshot(&remote, "stale")).unwrap();
+        state.pane.viewers.feed().send(snapshot(&remote, "stale")).unwrap();
         assert_eq!(next_capture(&first).await.1, "stale");
 
         *remote.answer.lock().unwrap() = PaneCaptureOutcome::Unreachable("host spoke is not connected".into());
@@ -962,18 +962,18 @@ mod flow_tests {
 
         // One of two goes away without unsubscribing.
         state.topic_broker.remove_session("viewer-a").await;
-        state.pane_viewers.viewers_may_have_left().await;
+        state.pane.viewers.viewers_may_have_left().await;
         let opened = remote.opens();
         until("a renewal after one viewer left", || remote.opens() > opened).await;
         assert_eq!(remote.cancels(), 0, "the remaining viewer still needs it");
-        state.pane_viewers.feed().send(snapshot(&remote, "still here")).unwrap();
+        state.pane.viewers.feed().send(snapshot(&remote, "still here")).unwrap();
         assert_eq!(next_capture(&second).await.1, "still here");
 
         state.topic_broker.remove_session("viewer-b").await;
-        state.pane_viewers.viewers_may_have_left().await;
+        state.pane.viewers.viewers_may_have_left().await;
         until("the cancel", || remote.cancels() == 1).await;
         until("the task to end", || {
-            futures_executor_block(state.pane_viewers.active_runs()) == 0
+            futures_executor_block(state.pane.viewers.active_runs()) == 0
         })
         .await;
     }
@@ -1010,7 +1010,7 @@ mod flow_tests {
         *remote.answer.lock().unwrap() = PaneCaptureOutcome::Accepted;
         let opened = remote.opens();
         until("the next renewal", || remote.opens() > opened).await;
-        state.pane_viewers.feed().send(snapshot(&remote, "back")).unwrap();
+        state.pane.viewers.feed().send(snapshot(&remote, "back")).unwrap();
         let (capture_state, text, ..) = next_capture(&sink).await;
         assert_eq!((capture_state, text.as_str()), (PaneCaptureState::Live, "back"));
     }
@@ -1022,12 +1022,12 @@ mod flow_tests {
         let sink = viewer(&state, "viewer-a").await;
         assert_eq!(next_capture(&sink).await.0, PaneCaptureState::Ended);
         assert!(
-            futures_executor_block(state.pane_viewers.active_runs()) > 0,
+            futures_executor_block(state.pane.viewers.active_runs()) > 0,
             "the still-subscribed viewer keeps the task so a later recovery is not lost"
         );
         unsubscribe(&state, "viewer-a").await;
         until("the task to end", || {
-            futures_executor_block(state.pane_viewers.active_runs()) == 0
+            futures_executor_block(state.pane.viewers.active_runs()) == 0
         })
         .await;
     }
@@ -1041,14 +1041,14 @@ mod flow_tests {
         let sink = viewer(&state, "viewer-a").await;
         assert_eq!(next_capture(&sink).await.0, PaneCaptureState::Unreachable);
         assert!(
-            futures_executor_block(state.pane_viewers.active_runs()) > 0,
+            futures_executor_block(state.pane.viewers.active_runs()) > 0,
             "a worker that has not spawned yet must not end the view"
         );
 
         *remote.answer.lock().unwrap() = PaneCaptureOutcome::Accepted;
         let opened = remote.opens();
         until("the next renewal", || remote.opens() > opened).await;
-        state.pane_viewers.feed().send(snapshot(&remote, "started")).unwrap();
+        state.pane.viewers.feed().send(snapshot(&remote, "started")).unwrap();
         let (capture_state, text, ..) = next_capture(&sink).await;
         assert_eq!((capture_state, text.as_str()), (PaneCaptureState::Live, "started"));
     }
@@ -1069,7 +1069,7 @@ mod flow_tests {
         assert!(remote.requests.lock().unwrap().is_empty());
         unsubscribe(&state, "viewer-a").await;
         until("the task to end", || {
-            futures_executor_block(state.pane_viewers.active_runs()) == 0
+            futures_executor_block(state.pane.viewers.active_runs()) == 0
         })
         .await;
     }
@@ -1085,7 +1085,7 @@ mod flow_tests {
         assert!(remote.requests.lock().unwrap().is_empty());
         unsubscribe(&state, "viewer-a").await;
         until("the task to end", || {
-            futures_executor_block(state.pane_viewers.active_runs()) == 0
+            futures_executor_block(state.pane.viewers.active_runs()) == 0
         })
         .await;
     }
@@ -1095,7 +1095,7 @@ mod flow_tests {
         let remote = Remote::new(PaneCaptureOutcome::Accepted);
         let (state, _dir) = state_with(&remote, true);
         // Renewals far apart, so only a wake could cause another request.
-        state.pane_viewers.set_renew_every(Duration::from_secs(600));
+        state.pane.viewers.set_renew_every(Duration::from_secs(600));
         let _sink = viewer(&state, "viewer-a").await;
         until("the capture to open", || remote.opens() >= 1).await;
 
@@ -1104,7 +1104,7 @@ mod flow_tests {
         state.topic_broker.register_session("cli", other).await;
         assert!(state.topic_broker.remove_session("cli").await.is_empty());
         for _ in 0..3 {
-            state.pane_viewers.viewers_may_have_left().await;
+            state.pane.viewers.viewers_may_have_left().await;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(remote.opens(), 1, "a departure is not a join");
@@ -1120,7 +1120,7 @@ mod flow_tests {
     async fn a_replacement_capture_is_never_cancelled_by_the_task_it_replaced() {
         let remote = Remote::new(PaneCaptureOutcome::Accepted);
         let (state, _dir) = state_with(&remote, true);
-        state.pane_viewers.set_renew_every(Duration::from_secs(600));
+        state.pane.viewers.set_renew_every(Duration::from_secs(600));
         let first = viewer(&state, "viewer-a").await;
         until("an open", || remote.opens() >= 1).await;
         let watched = remote.latest_subscription();
@@ -1132,7 +1132,7 @@ mod flow_tests {
             .expect("the old task's cancel never arrived")
             .expect("cancel hold dropped");
         until("the old task to leave the registry", || {
-            futures_executor_block(state.pane_viewers.active_runs()) == 0
+            futures_executor_block(state.pane.viewers.active_runs()) == 0
         })
         .await;
 
@@ -1141,7 +1141,8 @@ mod flow_tests {
         let live = remote.latest_subscription();
         assert_ne!(live, watched, "the replacement uses its own subscription");
         state
-            .pane_viewers
+            .pane
+            .viewers
             .feed()
             .send(snapshot(&remote, "replacement"))
             .unwrap();
@@ -1150,11 +1151,11 @@ mod flow_tests {
         release_cancel.send(()).expect("old cancel still waiting");
         until("the old cancel to finish", || remote.cancels() >= 1).await;
         assert_eq!(
-            futures_executor_block(state.pane_viewers.active_runs()),
+            futures_executor_block(state.pane.viewers.active_runs()),
             1,
             "the replacement is still running after the old cancel completes"
         );
-        state.pane_viewers.feed().send(snapshot(&remote, "still live")).unwrap();
+        state.pane.viewers.feed().send(snapshot(&remote, "still live")).unwrap();
         assert_eq!(next_capture(&replacement).await.1, "still live");
         let cancelled: Vec<String> = remote
             .requests
@@ -1173,7 +1174,7 @@ mod flow_tests {
     async fn a_slow_queue_eviction_cancels_the_capture_without_waiting_for_renewal() {
         let remote = Remote::new(PaneCaptureOutcome::Accepted);
         let (state, _dir) = state_with(&remote, true);
-        state.pane_viewers.set_renew_every(Duration::from_secs(600));
+        state.pane.viewers.set_renew_every(Duration::from_secs(600));
         let sink = viewer(&state, "viewer-a").await;
         until("the capture to open", || remote.opens() >= 1).await;
 
@@ -1214,7 +1215,7 @@ mod flow_tests {
 
         until("the cancel after eviction", || remote.cancels() >= 1).await;
         until("the task to end after eviction", || {
-            futures_executor_block(state.pane_viewers.active_runs()) == 0
+            futures_executor_block(state.pane.viewers.active_runs()) == 0
         })
         .await;
         let opens = remote.opens();
@@ -1226,7 +1227,7 @@ mod flow_tests {
     async fn a_self_publish_slow_queue_eviction_cancels_the_capture_without_waiting_for_renewal() {
         let remote = Remote::new(PaneCaptureOutcome::Accepted);
         let (state, _dir) = state_with(&remote, true);
-        state.pane_viewers.set_renew_every(Duration::from_secs(600));
+        state.pane.viewers.set_renew_every(Duration::from_secs(600));
         let sink = viewer(&state, "viewer-a").await;
         until("the capture to open", || remote.opens() >= 1).await;
 
@@ -1248,11 +1249,11 @@ mod flow_tests {
 
         // The capture task's own snapshot publish is what evicts: no waiter
         // is parked in select when that publish evicts the session.
-        state.pane_viewers.feed().send(snapshot(&remote, "overflow")).unwrap();
+        state.pane.viewers.feed().send(snapshot(&remote, "overflow")).unwrap();
 
         until("the cancel after self-publish eviction", || remote.cancels() >= 1).await;
         until("the task to end after self-publish eviction", || {
-            futures_executor_block(state.pane_viewers.active_runs()) == 0
+            futures_executor_block(state.pane.viewers.active_runs()) == 0
         })
         .await;
         let opens = remote.opens();

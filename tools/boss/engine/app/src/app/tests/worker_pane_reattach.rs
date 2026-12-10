@@ -93,7 +93,7 @@ fn seed_durable_run(server_state: &ServerState, session_name: &str, spawn_token:
 }
 
 pub(super) fn install_tmux_override(server_state: &ServerState) {
-    *server_state.pane_delivery_tmux_override.write().unwrap() = Some(
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(
         Tmux::with_runner_and_socket("/usr/bin/tmux", Arc::new(UnusedRunner), boss_tmux::TEST_SOCKET_PATH).unwrap(),
     );
 }
@@ -481,12 +481,15 @@ async fn refused_reattach_stamps_the_reason_schedules_a_retry_and_a_later_succes
         Some("the app refused the viewer: app internal error: engine requested unknown slot 5"),
     );
     assert!(
-        server_state.viewer_reattach_retry_scheduled.load(Ordering::Relaxed),
+        server_state
+            .pane
+            .viewer_reattach_retry_scheduled
+            .load(Ordering::Relaxed),
         "a failed attach must schedule the bounded re-attach, not wait for an app relaunch",
     );
     // Retire the scheduled retry so it cannot race the explicit re-attach
     // below for the sink.
-    server_state.viewer_reattach_epoch.fetch_add(1, Ordering::Relaxed);
+    server_state.pane.viewer_reattach_epoch.fetch_add(1, Ordering::Relaxed);
 
     let state = server_state.clone();
     let run = run_id.clone();
@@ -635,11 +638,13 @@ async fn execution_read_failure_schedules_a_retry() {
     );
     assert!(
         state
+            .pane
             .viewer_reattach_retry_scheduled
             .load(std::sync::atomic::Ordering::Relaxed)
     );
     assert_eq!(
         state
+            .pane
             .viewer_reattach_retry_attempt
             .load(std::sync::atomic::Ordering::Relaxed),
         1
@@ -665,8 +670,8 @@ async fn app_requested_execution_read_failure_schedules_a_retry() {
         .unwrap();
     let sink = make_session_sink();
     state.register_app_session("session-app".into(), sink.clone()).await;
-    assert!(!state.viewer_reattach_retry_scheduled.load(Ordering::Relaxed));
-    assert_eq!(state.viewer_reattach_retry_attempt.load(Ordering::Relaxed), 0);
+    assert!(!state.pane.viewer_reattach_retry_scheduled.load(Ordering::Relaxed));
+    assert_eq!(state.pane.viewer_reattach_retry_attempt.load(Ordering::Relaxed), 0);
     assert!(!state.reattach_worker_pane_for_run(&run_id).await);
     assert!(
         state.live_worker_states.snapshot()[0]
@@ -677,11 +682,13 @@ async fn app_requested_execution_read_failure_schedules_a_retry() {
     );
     assert!(
         state
+            .pane
             .viewer_reattach_retry_scheduled
             .load(std::sync::atomic::Ordering::Relaxed)
     );
     assert_eq!(
         state
+            .pane
             .viewer_reattach_retry_attempt
             .load(std::sync::atomic::Ordering::Relaxed),
         1
@@ -713,11 +720,13 @@ async fn terminal_execution_does_not_schedule_a_retry() {
     );
     assert!(
         !state
+            .pane
             .viewer_reattach_retry_scheduled
             .load(std::sync::atomic::Ordering::Relaxed)
     );
     assert_eq!(
         state
+            .pane
             .viewer_reattach_retry_attempt
             .load(std::sync::atomic::Ordering::Relaxed),
         0

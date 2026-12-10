@@ -22,7 +22,7 @@ async fn blocking_dialog_refuses_text_interrupt_and_recovery_return_and_fails_ru
             state.worker_registry.register_tmux_run_slot(&run, 1, "boss-dialog");
             register_tmux_identity_for_test(&state, &run, "boss-dialog", TEST_SPAWN_TOKEN);
             let runner = Arc::new(RecordingPaneRunner::new("boss-dialog").capture_text(screen));
-            *state.pane_delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
+            *state.pane.delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
             state.set_tmux_override_for_test(tmux_with_runner(runner.clone()));
             let error = match path {
                 "nudge" => state
@@ -77,7 +77,7 @@ async fn normal_screen_allows_text_interrupt_and_recovery_return() {
         state.worker_registry.register_tmux_run_slot(&run, 1, "boss-clear");
         register_tmux_identity_for_test(&state, &run, "boss-clear", TEST_SPAWN_TOKEN);
         let runner = Arc::new(RecordingPaneRunner::new("boss-clear").echo_last_paste());
-        *state.pane_delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
+        *state.pane.delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
         match path {
             "nudge" => {
                 state.send_input_to_worker(&run, "status?".into()).await.unwrap();
@@ -151,7 +151,7 @@ async fn working_worker_dialog_abandons_mid_turn_and_after_interrupt_probes() {
         } else {
             runner.capture_text(DIALOG)
         });
-        *state.pane_delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
+        *state.pane.delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
         state.set_tmux_override_for_test(tmux_with_runner(runner.clone()));
         let probe = state.queue_probe(run.clone(), "status?".into(), false);
         if interrupt {
@@ -217,7 +217,7 @@ async fn pane_input_uses_spawned_driver_and_fails_closed_for_unknown_identity() 
             RecordingPaneRunner::new("boss-dialog")
                 .capture_text("Do you want to proceed?\n1. Yes\n2. No\nEsc to cancel"),
         );
-        *state.pane_delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
+        *state.pane.delivery_tmux_override.write().unwrap() = Some(tmux_with_runner(runner.clone()));
         state.set_tmux_override_for_test(tmux_with_runner(runner.clone()));
         let error = state.send_pane_text_checked(&run, 1, "status?").await.unwrap_err();
         if unknown {

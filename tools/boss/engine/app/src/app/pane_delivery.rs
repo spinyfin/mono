@@ -414,7 +414,8 @@ impl ServerState {
     /// agent is alive and working.
     pub(super) fn tmux_for_pane_delivery(&self, run_id: &str) -> anyhow::Result<Tmux> {
         if let Some(tmux) = self
-            .pane_delivery_tmux_override
+            .pane
+            .delivery_tmux_override
             .read()
             .expect("pane delivery tmux override lock poisoned")
             .clone()
@@ -446,8 +447,9 @@ impl ServerState {
     /// docs for why a run can have more than one outstanding waiter.
     pub(super) fn register_delivery_waiter(&self, run_id: &str, match_text: &str) -> (u64, oneshot::Receiver<String>) {
         let (tx, rx) = oneshot::channel();
-        let token = self.next_delivery_token.fetch_add(1, Ordering::Relaxed);
-        self.delivery_waiters
+        let token = self.pane.next_delivery_token.fetch_add(1, Ordering::Relaxed);
+        self.pane
+            .delivery_waiters
             .lock()
             .expect("delivery_waiters mutex poisoned")
             .entry(run_id.to_owned())
@@ -467,7 +469,11 @@ impl ServerState {
     /// Only removes the matching token, leaving any other waiters for
     /// the same run untouched.
     pub(super) fn take_delivery_waiter(&self, run_id: &str, token: u64) {
-        let mut guard = self.delivery_waiters.lock().expect("delivery_waiters mutex poisoned");
+        let mut guard = self
+            .pane
+            .delivery_waiters
+            .lock()
+            .expect("delivery_waiters mutex poisoned");
         if let Some(waiters) = guard.get_mut(run_id) {
             waiters.retain(|w| w.token != token);
             if waiters.is_empty() {
@@ -485,7 +491,11 @@ impl ServerState {
     /// run") means an unrelated prompt arriving while a wait is
     /// outstanding cannot steal the waiter for different injected text.
     pub(super) fn resolve_delivery_waiter(&self, run_id: &str, prompt: &str, ingress_seq: Option<u64>) {
-        let mut guard = self.delivery_waiters.lock().expect("delivery_waiters mutex poisoned");
+        let mut guard = self
+            .pane
+            .delivery_waiters
+            .lock()
+            .expect("delivery_waiters mutex poisoned");
         let Some(waiters) = guard.get_mut(run_id) else {
             return;
         };
@@ -1144,7 +1154,7 @@ mod tests {
         server_state
             .worker_registry
             .register_tmux_run_slot(run_id, slot_id, SESSION_NAME);
-        *server_state.pane_delivery_tmux_override.write().unwrap() = Some(
+        *server_state.pane.delivery_tmux_override.write().unwrap() = Some(
             Tmux::with_runner_and_socket(
                 "/usr/bin/tmux",
                 Arc::new(CaptureRunner { output }),

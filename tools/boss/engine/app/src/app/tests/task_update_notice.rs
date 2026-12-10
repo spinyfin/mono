@@ -684,7 +684,7 @@ async fn a_notice_that_was_written_is_not_queued_again() {
     server.worker_registry.register_tmux_run_slot(&run_id, SLOT, "boss-6");
     register_tmux_identity_for_test(&server, &run_id, "boss-6", super::tmux_stub::TEST_SPAWN_TOKEN);
     let runner: Runner = Arc::new(super::tmux_stub::RecordingPaneRunner::new("boss-6").capture_text("❯ \n"));
-    *server.pane_delivery_tmux_override.write().unwrap() = Some(super::tmux_stub::tmux_with_runner(runner.clone()));
+    *server.pane.delivery_tmux_override.write().unwrap() = Some(super::tmux_stub::tmux_with_runner(runner.clone()));
 
     let notice = edit_task(&server, &run_id, described("old scope", "new scope"))
         .await

@@ -44,6 +44,7 @@ impl ServerState {
 
     pub(super) fn extend_probe_deadline(&self, probe_id: &str, deadline: tokio::time::Instant) {
         if let Some(record) = self
+            .pane
             .probe_lifecycle
             .lock()
             .expect("probe_lifecycle mutex poisoned")
@@ -75,9 +76,17 @@ impl ServerState {
         {
             // Match the dispatch lock order. Expiry and confirmation cannot
             // both win, and a queued probe cannot be claimed after expiry.
-            let mut claims = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
-            let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
-            let mut records = self.probe_lifecycle.lock().expect("probe_lifecycle mutex poisoned");
+            let mut claims = self
+                .pane
+                .in_flight_probes
+                .lock()
+                .expect("in_flight_probes mutex poisoned");
+            let mut pending = self.pane.pending_probes.lock().expect("pending_probes mutex poisoned");
+            let mut records = self
+                .pane
+                .probe_lifecycle
+                .lock()
+                .expect("probe_lifecycle mutex poisoned");
             let Some(record) = records.get_mut(probe_id).filter(|record| record.run_id == run_id) else {
                 return ExpireStep::Done;
             };
@@ -124,7 +133,8 @@ impl ServerState {
                 deferred_completion = taken.deferred_completion && !claims.contains_key(run_id);
             }
         }
-        self.probe_worker_signal_resolution
+        self.pane
+            .probe_worker_signal_resolution
             .lock()
             .expect("probe_worker_signal_resolution mutex poisoned")
             .remove(probe_id);
