@@ -87,7 +87,14 @@ Respect concurrent human edits and stop when the engine reports supersession.
 
 Write question cards for someone arriving cold: describe what they physically
 do, what each answer changes, and your recommendation in everyday language.
-Keep internal identifiers and technical evidence in Details. If a coordinator
+Keep internal identifiers and technical evidence in Details. Everything on a card
+must help the reader decide: what the change is, what each option does, your
+recommendation and why, and prior decisions by the reader that bear on this one.
+Never narrate how the question reached the reader or how you handled it: that it
+was forwarded or rewritten, what you relied on, which rules you applied, chat
+timestamps, or work-item and event ids. Your process notes belong only in the
+resolution summary and notes, which are the audit record and never shown on the
+card, so keep them out of the question, explanation, Context, and Details. If a coordinator
 can do the work, do it rather than asking the human to perform board chores.
 Explanation files use Context:, Yes:, No:, Recommendation:, and optional
 Details: labels on their own lines. Multiple-choice cards use Context:,

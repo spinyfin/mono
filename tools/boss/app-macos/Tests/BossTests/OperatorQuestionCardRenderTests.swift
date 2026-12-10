@@ -230,7 +230,7 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
         )
     }
 
-    func testProvenanceCaptionAndOriginalDisclosureRenderIndependently() throws {
+    func testProvenanceNarrativeIsHiddenAndOriginalDisclosureRendersIndependently() throws {
         var first = presentation(text: "Renew the token?")
         first.provenance = OperatorQuestionProvenance(
             gatekeeperEventID: "event", origin: .rewritten, decisionSummary: "Builds need credentials.",
@@ -244,12 +244,13 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
         }
         XCTAssertEqual(try fullQuestion(first, expanded: false), try fullQuestion(second, expanded: false))
         XCTAssertNotEqual(try fullQuestion(first, expanded: true), try fullQuestion(second, expanded: true))
+        // The coordinator's process narrative never paints on the card, in either card style.
         second = first
         second.provenance?.decisionSummary = "Several builds are waiting for a renewed host token."
-        XCTAssertNotEqual(try fullQuestion(first, expanded: false), try fullQuestion(second, expanded: false))
+        XCTAssertEqual(try fullQuestion(first, expanded: false), try fullQuestion(second, expanded: false))
         second.provenance = .init(gatekeeperEventID: "raised", origin: .raisedByCoordinator)
-        XCTAssertNotEqual(try render(first).representation(using: .png, properties: [:]),
-                          try render(second).representation(using: .png, properties: [:]))
+        XCTAssertEqual(try render(first).representation(using: .png, properties: [:]),
+                       try render(second).representation(using: .png, properties: [:]))
     }
 
     // MARK: - Helpers
