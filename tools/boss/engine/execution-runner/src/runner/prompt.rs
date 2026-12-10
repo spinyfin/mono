@@ -1294,9 +1294,8 @@ fn revision_no_op_completion_directive(slim_worker_brief: bool) -> String {
     ));
     out.push_str(&format!(
         "Do NOT declare `no-changes-needed` to abandon a finding you simply find hard, ambiguous, \
-         or are blocked on — if you are blocked, {blocked_pointer} (see \"If you are blocked or the \
-         work is bigger than estimated\" above). This declaration is specifically for a finding you \
-         have determined, after investigation, requires no code change.\n",
+         or are blocked on — if you are blocked, {blocked_pointer} (see \"If you are blocked\" above). \
+         This declaration is specifically for a finding you have determined, after investigation, requires no code change.\n",
     ));
     out
 }

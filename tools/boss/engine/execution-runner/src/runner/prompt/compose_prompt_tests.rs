@@ -2041,6 +2041,18 @@ fn revision_no_op_directive_teaches_no_changes_needed_declaration() {
         "revision prompt must carry the revision-flavoured no-op directive, keyed on the \
          dispatched finding rather than an empty diff:\n{prompt}",
     );
+    assert!(
+        prompt.contains("## If you are blocked\n"),
+        "revision prompt must render the renamed blocked heading:\n{prompt}",
+    );
+    assert!(
+        !prompt.contains("If you are blocked or the"),
+        "revision prompt must not point at the removed combined heading:\n{prompt}",
+    );
+    assert!(
+        prompt.contains("(see \"If you are blocked\" above)"),
+        "revision no-op pointer must name the renamed heading:\n{prompt}",
+    );
 }
 
 #[test]
