@@ -419,10 +419,14 @@ pub struct BlockedProposalPayload {
     pub reason: String,
 }
 
-/// Payload for `ProposalKind::DeferredScope`. Auto-applies to a durable
-/// audit line on the work item plus an attention.
+/// Payload for `ProposalKind::DeferredScope`. Auto-applies to a gated
+/// follow-up work item plus a durable audit line on the originating item.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeferredScopeProposalPayload {
+    /// The review finding this deferral answers. It is what links the
+    /// follow-up to that finding's scope disposition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding: Option<String>,
     pub reason: String,
     pub summary: String,
 }
@@ -1246,7 +1250,7 @@ impl OperatorQuestion {
         let decision_explanation = explanation_before_details(&self.explanation);
         Self::reject_owner_facing_leak(decision_explanation)?;
         match &self.answer_type {
-            OperatorAnswerType::MultipleChoice { choices, options } => {
+            OperatorAnswerType::MultipleChoice { choices, options, .. } => {
                 for choice in choices {
                     Self::reject_owner_facing_leak(choice)?;
                 }
@@ -1669,6 +1673,10 @@ pub enum OperatorAnswerType {
         choices: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         options: Vec<OperatorChoiceOption>,
+        /// Engine-resolved deferral tracking for scope-disposition confirmation cards.
+        /// Boxed so `OperatorAnswerType` and `OperatorQuestion` keep a small stack footprint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope_deferral: Option<Box<ScopeDeferralStatus>>,
     },
     /// One decision card listing multiple items that each independently select
     /// one of `choices`. The answer is [`OperatorAnswer::PerItemChoice`]
@@ -1690,11 +1698,77 @@ pub enum OperatorAnswerType {
     },
 }
 
+/// One engine-created follow-up work item linked on a scope-disposition decision card.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+#[serde(deny_unknown_fields)]
+pub struct ScopeDeferralRecord {
+    /// Canonical work item id (`task_…`).
+    pub id: String,
+    /// Work item id to open in the UI (`task_…`).
+    pub work_item_id: String,
+    /// Title of the follow-up work item.
+    pub summary: String,
+    /// Friendly short identifier (`T<n>`) when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<String>,
+    /// Human-readable status summary (for example `"gated on PR merge"` or `"todo"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Bound pull request URL when the follow-up already owns one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    /// Recorded deferral reason when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Engine-verified deferral tracking attached to a scope-disposition question.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+#[serde(deny_unknown_fields)]
+pub struct ScopeDeferralStatus {
+    /// Disposed findings without a matching engine-owned follow-up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub untracked_findings: Vec<String>,
+    /// True when the worker's explanation, disposition evidence, or PR/task prose
+    /// claimed that deferred work was filed or tracked in a record.
+    #[serde(default)]
+    #[builder(default)]
+    pub claimed_tracking: bool,
+    /// True when the finding asks for something the originating task's brief
+    /// explicitly required ("The original brief required this.").
+    #[serde(default)]
+    #[builder(default)]
+    pub required_by_original_brief: bool,
+    /// Plain-language statement of what Confirm leaves out of this PR.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[builder(default)]
+    pub gives_up: String,
+    /// Plain-language statement of what clicking Confirm does to the deferred work.
+    pub confirm_effect: String,
+    /// Plain-language statement of what clicking Reject does to any linked follow-up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reject_effect: Option<String>,
+    /// Follow-up work item ids (`task_…`) archived when Reject overturned the deferral.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub archived_task_ids: Vec<String>,
+    /// Engine-created follow-up work items resolved by the engine; empty when no follow-up is filed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub records: Vec<ScopeDeferralRecord>,
+}
+
 /// One selectable item on a [`OperatorAnswerType::PerItemChoice`] card.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 #[serde(deny_unknown_fields)]
 pub struct OperatorChoiceItem {
+    /// Engine-resolved tracking for this individual scope decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_deferral: Option<Box<ScopeDeferralStatus>>,
     pub id: String,
     pub label: String,
     /// Severity badge for a review finding (e.g. `critical`, `high`, `medium`,
@@ -1950,7 +2024,27 @@ impl OperatorAnswerType {
     /// Construct a validated-shape multiple-choice answer type from structured options.
     pub fn multiple_choice(options: Vec<OperatorChoiceOption>) -> Self {
         let choices = options.iter().map(|option| option.label.clone()).collect();
-        Self::MultipleChoice { choices, options }
+        Self::MultipleChoice {
+            choices,
+            options,
+            scope_deferral: None,
+        }
+    }
+
+    /// Attach engine-resolved scope-deferral tracking to a multiple-choice card.
+    pub fn with_scope_deferral(mut self, status: ScopeDeferralStatus) -> Self {
+        if let Self::MultipleChoice { scope_deferral, .. } = &mut self {
+            *scope_deferral = Some(Box::new(status));
+        }
+        self
+    }
+
+    /// Engine-resolved scope-deferral tracking, when present on this card.
+    pub fn scope_deferral(&self) -> Option<&ScopeDeferralStatus> {
+        match self {
+            Self::MultipleChoice { scope_deferral, .. } => scope_deferral.as_deref(),
+            _ => None,
+        }
     }
 
     /// Look up the structured option matching `choice`, when present.
@@ -2037,7 +2131,7 @@ impl OperatorAnswerType {
     /// per-item choice question must list at least one unique item and valid choices.
     pub fn validate_for_creation(&self) -> Result<(), String> {
         match self {
-            Self::MultipleChoice { choices, options } => {
+            Self::MultipleChoice { choices, options, .. } => {
                 if options.is_empty() {
                     return Err("every multiple-choice option must declare an explicit executable disposition".into());
                 }
