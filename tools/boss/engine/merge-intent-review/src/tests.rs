@@ -175,14 +175,20 @@ async fn authored_line_change_needs_review_and_names_the_files() {
         )
         .unwrap(),
     );
-    let model = reviewer(
+    let model = reviewer_with_differences(
         "needs_review",
         "Enrolls every driver instead of only the approved drivers.",
+        vec![difference(
+            DifferenceKind::BehaviorChange,
+            "Enrolls every driver instead of only the approved drivers.",
+        )],
+        "Enrollment changed.",
         &["src/feature.rs"],
     );
     let decision = assess_comparison(&comparison, &model).await.unwrap();
     match decision {
-        Decision::NeedsReview(detail) => {
+        Decision::StructuredNeedsReview(review) => {
+            let detail = review.detail;
             assert!(detail.contains("src/feature.rs"), "{detail}");
             assert!(detail.contains("Enrolls every driver"), "{detail}");
             assert!(!detail.contains("Cargo.lock"), "{detail}");
@@ -286,6 +292,9 @@ Files:
         assess_comparison(&comparison, &model).await.unwrap(),
         Decision::StructuredNeedsReview(MergeRepairReview {
             summary: expected.lines().next().unwrap().into(),
+            primary_concern: Some(
+                "The conflict-fix result changes enrollment behavior the original PR change did not include.".into()
+            ),
             items: vec![MergeRepairReviewItem {
                 file: "src/feature.rs".into(),
                 description: "Enrolls every driver instead of only the approved drivers.".into(),
@@ -312,7 +321,7 @@ async fn incomplete_or_invalid_model_output_needs_review() {
     };
     assert!(matches!(
         assess_comparison(&comparison, &model).await.unwrap(),
-        Decision::NeedsReview(ref detail) if detail.contains("emit_repair_review") && detail.contains("src/feature.rs")
+        Decision::StructuredNeedsReview(ref review) if review.summary.contains("could not produce a usable result") && review.items[0].file == "src/feature.rs"
     ));
     assert_eq!(
         parse_decision(
@@ -386,7 +395,9 @@ async fn comparison_size_boundary_preserves_complete_patches_and_fails_closed() 
             assert!(matches!(decision, Decision::Equivalent(_)));
             assert_eq!(*prompts, vec![review_prompt(&serialized)]);
         } else {
-            assert!(matches!(decision, Decision::NeedsReview(ref detail) if detail.contains("too large")));
+            assert!(
+                matches!(decision, Decision::StructuredNeedsReview(ref review) if review.primary_concern.as_deref().is_some_and(|c| c.contains("too large")))
+            );
             assert!(prompts.is_empty());
         }
     }
@@ -613,7 +624,9 @@ async fn claude_errors_preserve_retryability_through_review_mapping() {
         if transient {
             assert!(matches!(result, Err(TransientFailure(_))));
         } else {
-            assert!(matches!(result, Ok(Decision::NeedsReview(_))));
+            assert!(matches!(result, Ok(Decision::StructuredNeedsReview(ref review))
+                if review.summary == "Automatic review could not produce a usable result."
+                    && !review.detail.contains("invalid response JSON")));
         }
         assert_eq!(model.prompts.lock().unwrap().len(), if transient { 1 } else { 3 });
     }
@@ -779,6 +792,7 @@ async fn needs_review_uses_all_authored_changes_despite_model_file_selection() {
             assess_comparison(&comparison, &model).await.unwrap(),
             Decision::StructuredNeedsReview(MergeRepairReview {
                 summary: "Behavior changed".into(),
+                primary_concern: Some("Authored files differ from the approved patch.".into()),
                 items: vec![MergeRepairReviewItem {
                     file: selection.into(),
                     description: "Changed approved behavior.".into()

@@ -17,6 +17,7 @@ extension WorkCardStatus.Tone {
 /// Attention-state workers re-check engine liveness when their details open.
 struct WorkBoardCardStatusRow: View, @MainActor Equatable {
     let statuses: [WorkCardStatus]
+    var repairReviewActions: MergeRepairReviewActions? = nil
     var onCheckWorker: ((WorkCardStatus) -> Void)? = nil
     var onFocusAgent: ((String) -> Void)? = nil
     var onRevealFindings: (() -> Void)? = nil
@@ -28,13 +29,15 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
     var didEvaluateStatus: ((WorkCardStatus.Kind) -> Void)? = nil
     @State private var presented: WorkCardStatus.Kind?
 
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.statuses == rhs.statuses }
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.statuses == rhs.statuses && lhs.repairReviewActions?.workItemID == rhs.repairReviewActions?.workItemID
+    }
 
     var body: some View {
         HStack(spacing: 12) {
             ForEach(statuses) { status in
                 WorkBoardCardStatusButton(
-                    status: status, isPresented: presented == status.id, presented: $presented,
+                    status: status, repairReviewActions: repairReviewActions, isPresented: presented == status.id, presented: $presented,
                     onCheckWorker: onCheckWorker, onFocusAgent: onFocusAgent, onRevealFindings: onRevealFindings,
                     onRevealRevision: onRevealRevision, onRevisionHover: onRevisionHover,
                     onGrantCiFixAttempt: onGrantCiFixAttempt,
@@ -53,6 +56,7 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
 /// existing equality convention and do not participate in rendering equality.
 private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
     let status: WorkCardStatus
+    var repairReviewActions: MergeRepairReviewActions? = nil
     let isPresented: Bool
     @Binding var presented: WorkCardStatus.Kind?
     let onCheckWorker: ((WorkCardStatus) -> Void)?
@@ -66,6 +70,7 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.status == rhs.status && lhs.isPresented == rhs.isPresented
+            && lhs.repairReviewActions?.workItemID == rhs.repairReviewActions?.workItemID
     }
 
     var body: some View {
@@ -98,7 +103,7 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
             set: { if !$0 { presented = nil } }
         )) {
             WorkCardStatusPopoverContent(
-                status: status,
+                status: status, repairReviewActions: repairReviewActions,
                 onFocusAgent: onFocusAgent.map { action in { runId in presented = nil; action(runId) } },
                 onRevealFindings: onRevealFindings.map { action in { presented = nil; action() } },
                 onRevealRevision: onRevealRevision.map { action in { presented = nil; action() } },
@@ -113,6 +118,7 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
 
 struct WorkCardStatusPopoverContent: View {
     let status: WorkCardStatus
+    var repairReviewActions: MergeRepairReviewActions? = nil
     var detailsExpanded: Bool = false
     var onFocusAgent: ((String) -> Void)? = nil
     var onRevealFindings: (() -> Void)? = nil
@@ -132,7 +138,7 @@ struct WorkCardStatusPopoverContent: View {
                     )
                 }
             } else {
-                WorkCardStatusDetail(status: status, detailsExpanded: detailsExpanded)
+                WorkCardStatusDetail(status: status, detailsExpanded: detailsExpanded, repairReviewActions: repairReviewActions)
             }
             ForEach(status.blockerLinks, id: \.url) { blocker in
                 Link(blocker.name, destination: blocker.url)
@@ -260,9 +266,11 @@ struct WorkCardWorkerPopoverBlock: View {
 /// Shared with the isolated capture fixture so it renders the actual popover content.
 struct WorkCardStatusDetail: View {
     let status: WorkCardStatus
+    var repairReviewActions: MergeRepairReviewActions? = nil
     @State private var showingDetails: Bool
 
-    init(status: WorkCardStatus, detailsExpanded: Bool = false) {
+    init(status: WorkCardStatus, detailsExpanded: Bool = false, repairReviewActions: MergeRepairReviewActions? = nil) {
+        self.repairReviewActions = repairReviewActions
         self.status = status
         _showingDetails = State(initialValue: detailsExpanded)
     }
@@ -271,7 +279,7 @@ struct WorkCardStatusDetail: View {
         VStack(alignment: .leading, spacing: 10) {
             popoverHeader
             if let review = status.repairReview {
-                MergeRepairReviewContent(review: review, explanation: status.detail)
+                MergeRepairReviewContent(review: review, explanation: status.detail, prURL: status.link, actions: repairReviewActions)
             }
             if let findingSummary = status.findingSummary, !findingSummary.isEmpty {
                 MergeGateFindingText(findingSummary, textStyle: .callout)

@@ -2339,6 +2339,7 @@ async fn semantic_review_ends_definitive_failures_and_remembers_exact_head_appro
         Decision::NeedsReview("src/feature.rs changes enrollment".into()),
         Decision::NeedsReview("No repair review API key is configured".into()),
         Decision::StructuredNeedsReview(boss_protocol::MergeRepairReview {
+            primary_concern: None,
             summary: "The conflict fix changes enrollment and needs review.".into(),
             items: vec![boss_protocol::MergeRepairReviewItem {
                 file: "src/feature.rs".into(),
