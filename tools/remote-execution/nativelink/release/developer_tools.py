@@ -17,7 +17,7 @@ import time
 
 # Executables written and run by one measurement action.
 BATCH = 100
-# Raw combined daemon CPU budget; calibration limitations and measured figures
+# Raw combined daemon CPU budget; fleet control margins and duration limits
 # are documented in release/README.md, Developer Tools grant check.
 MAX_MS_PER_EXECUTABLE = 10.0
 # Every reading must meet the budget; a quiet outlier cannot erase a failure.
@@ -33,7 +33,7 @@ GRANTED = "granted"
 MISSING = "missing"
 
 FIX = ("add /Users/brianduff/nativelink/nativelink under System Settings > Privacy & Security > "
-       "Developer Tools on the Mac's screen, then restart the worker with "
+       "Developer Tools on the Mac's screen; the grant requires a worker restart, using "
        "`launchctl kickstart -k gui/$(id -u)/com.brianduff.nativelink` "
        "(ci-worker-runbook.md, step J5 and section N8)")
 

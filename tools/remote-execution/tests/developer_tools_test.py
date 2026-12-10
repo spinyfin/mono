@@ -126,13 +126,37 @@ class DecisionTests(unittest.TestCase):
 
 
 class CheckTests(unittest.TestCase):
-    def test_granted_worker_requires_consistently_low_raw_cpu(self):
-        world = Measurement([(0.05, 0.25)] * dt.ATTEMPTS)
-        readings = world.run()
-        self.assertEqual(world.batches, dt.ATTEMPTS)
-        self.assertEqual(len(readings), dt.ATTEMPTS)
-        self.assertLess(readings[0], dt.MAX_MS_PER_EXECUTABLE)
-        self.assertIn("rascal", world.log[0])
+    def fleet_measurement(self, syspolicyd, xprotect, window):
+        # Project each daemon's measured fleet rate onto a ten-second batch.
+        world = Measurement([(0, 0)] * dt.ATTEMPTS)
+        world.samples = [snap(syspolicyd * t / window, xprotect * t / window)
+                         for attempt in range(dt.ATTEMPTS)
+                         for t in (attempt * 15, attempt * 15 + 5, attempt * 15 + 15)]
+        return world
+
+    def test_granted_restarted_fleet_controls_pass_with_wide_margin(self):
+        for syspolicyd, xprotect, window in ((0.3, 0, 134), (0.17, 0.07, 135),
+                                           (0.15, 0.6, 135)):
+            world = self.fleet_measurement(syspolicyd, xprotect, window)
+            readings = world.run()
+            self.assertEqual(world.batches, dt.ATTEMPTS)
+            self.assertEqual(len(readings), dt.ATTEMPTS)
+            self.assertLessEqual(max(readings), dt.MAX_MS_PER_EXECUTABLE / 18 + 1e-9)
+            self.assertIn("rascal", world.log[0])
+
+    def test_not_granted_fleet_controls_fail_with_wide_margin(self):
+        for syspolicyd, xprotect, window in ((41, 76, 114), (62, 184, 186)):
+            world = self.fleet_measurement(syspolicyd, xprotect, window)
+            with self.assertRaises(dt.GrantMissing):
+                world.run(host="gravitas")
+            self.assertEqual(world.batches, dt.ATTEMPTS)
+            reading = dt.ms_per_executable(0, 5, (syspolicyd + xprotect) * 10 / window, 10)
+            self.assertGreater(reading, dt.MAX_MS_PER_EXECUTABLE * 10)
+
+    def test_grant_without_restart_still_fails(self):
+        world = self.fleet_measurement(36, 87, 114)
+        with self.assertRaisesRegex(dt.GrantMissing, "requires a worker restart"):
+            world.run(host="killingtime")
 
     def test_a_quiet_outlier_cannot_erase_a_high_reading(self):
         world = Measurement([(0.05, 2.5), (0.05, 0.2), (0.05, 0.2)])
