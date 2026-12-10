@@ -303,6 +303,15 @@ class BriefDropped(RuntimeError):
         super().__init__(f"submitted brief was dropped by the driver: screen shows {self.marker!r}")
 
 
+class DriverCredentialsUnavailable(RuntimeError):
+    """The driver CLI failed to confirm authentication in the worker home."""
+
+    def __init__(self, driver, reason):
+        self.driver = driver
+        self.reason = reason
+        super().__init__(f"{driver} credentials missing or invalid in worker home: {reason}")
+
+
 # How long after the submit the screen is watched for a drop notice. A drop is
 # reported within seconds; later output is the turn itself.
 POST_SUBMIT_WATCH = 30
@@ -937,7 +946,7 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
                 # Name the startup screen that held delivery back, so the failure
                 # says what the driver was showing instead of only that it was slow.
                 if stage == "ready" and settings_watch is not None and settings_watch.authentication in settings_watch.pending:
-                    raise RuntimeError("agy credentials missing or invalid in worker home: CLI did not confirm authentication before startup deadline")
+                    raise DriverCredentialsUnavailable("agy", "CLI did not confirm authentication before startup deadline")
                 held = next((marker for marker in starting_markers if marker in view.tail()), None)
                 raise TimeoutError({
                     "ready": f"driver did not become ready for initial brief within {readiness_timeout}s"
@@ -1094,7 +1103,7 @@ def run(argv, prompt, markers, starting_markers, readiness_timeout=30, landed_ma
         if not delivered:
             log("driver_exited", exit_code=code)
             if settings_watch is not None and settings_watch.authentication in settings_watch.pending:
-                raise RuntimeError(f"agy credentials missing or invalid in worker home: CLI exited without confirming authentication (exit status {code})")
+                raise DriverCredentialsUnavailable("agy", f"CLI exited without confirming authentication (exit status {code})")
             raise RuntimeError(f"driver exited before receiving the initial brief (exit status {code})")
         if not runtime_verified:
             if not pre_gate._run_check(pre_gate.runtime_check_argv, "first-turn driver verification failed"):
@@ -1200,7 +1209,9 @@ if __name__ == "__main__":
     except Exception as error:
         print(f"boss initial brief delivery failed: {error}", file=sys.stderr)
         log_delivery("failed", reason=str(error),
-                     blocking_dialog_marker=error.marker if isinstance(error, BlockingDialogOnScreen) else None)
+                     blocking_dialog_marker=error.marker if isinstance(error, BlockingDialogOnScreen) else None,
+                     credential_failure={"driver": error.driver, "reason": error.reason}
+                     if isinstance(error, DriverCredentialsUnavailable) else None)
         if (prompt_home() / DELIVERED_MARKER).is_file():
             sys.exit(1)
         write_marker(UNDELIVERED_MARKER)

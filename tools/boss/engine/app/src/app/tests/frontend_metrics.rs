@@ -1,4 +1,5 @@
 use super::*;
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[tokio::test]
 async fn decoded_requests_count_ordered_and_read_lanes_once() {

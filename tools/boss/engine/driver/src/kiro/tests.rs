@@ -743,12 +743,16 @@ fn preflight_classifies_missing_binary_unsupported_version_login_quota_network_a
         );
     }
 
-    // 4. Login missing (`whoami` signed out AND missing auth db) -> LoginMissingOrExpired with `kiro-cli login` remedy
+    // 4. Login missing (`whoami` signed out AND missing auth db) -> LoginMissingOrExpired + DriverCredentialsUnavailable
     {
         let fx = KiroTestFixture::new(Some("whoami_signed_out"), true);
         let err =
             provision_kiro_home_with_kind(&fx.workspace, "brief", "run-auth", ExecutionWorkspaceKind::Cube, false)
                 .unwrap_err();
+        let cred = err
+            .downcast_ref::<crate::DriverCredentialsUnavailable>()
+            .expect("whoami_signed_out must carry DriverCredentialsUnavailable");
+        assert_eq!(cred.driver, "kiro");
         let pre = err
             .chain()
             .find_map(|c| c.downcast_ref::<KiroPreflightError>())
@@ -757,13 +761,34 @@ fn preflight_classifies_missing_binary_unsupported_version_login_quota_network_a
         assert!(pre.message.contains("kiro-cli login"), "{pre}");
         assert!(pre.message.contains(KIRO_LOGIN_REMEDY), "{pre}");
     }
+    {
+        let fx = KiroTestFixture::new(None, false);
+        let err = provision_kiro_home_with_kind(
+            &fx.workspace,
+            "brief",
+            "run-missing-db",
+            ExecutionWorkspaceKind::Cube,
+            false,
+        )
+        .unwrap_err();
+        let cred = err
+            .downcast_ref::<crate::DriverCredentialsUnavailable>()
+            .expect("missing auth db must carry DriverCredentialsUnavailable");
+        assert_eq!(cred.driver, "kiro");
+        let pre = err
+            .chain()
+            .find_map(|c| c.downcast_ref::<KiroPreflightError>())
+            .unwrap();
+        assert_eq!(pre.kind, KiroPreflightFailureKind::LoginMissingOrExpired);
+    }
 
-    // 5. Quota exhausted -> QuotaExhausted
+    // 5. Quota exhausted -> QuotaExhausted (not DriverCredentialsUnavailable)
     {
         let fx = KiroTestFixture::new(Some("whoami_quota"), true);
         let err =
             provision_kiro_home_with_kind(&fx.workspace, "brief", "run-quota", ExecutionWorkspaceKind::Cube, false)
                 .unwrap_err();
+        assert!(!err.is::<crate::DriverCredentialsUnavailable>(), "{err:#}");
         let pre = err
             .chain()
             .find_map(|c| c.downcast_ref::<KiroPreflightError>())
@@ -772,17 +797,43 @@ fn preflight_classifies_missing_binary_unsupported_version_login_quota_network_a
         assert_eq!(pre.worker_error_class(), WorkerErrorClass::QuotaExhausted);
     }
 
-    // 6. Network failure -> NetworkFailure (`Transient`)
+    // 6. Network failure -> NetworkFailure (`Transient`, not DriverCredentialsUnavailable)
     {
         let fx = KiroTestFixture::new(Some("whoami_network"), true);
         let err = provision_kiro_home_with_kind(&fx.workspace, "brief", "run-net", ExecutionWorkspaceKind::Cube, false)
             .unwrap_err();
+        assert!(!err.is::<crate::DriverCredentialsUnavailable>(), "{err:#}");
         let pre = err
             .chain()
             .find_map(|c| c.downcast_ref::<KiroPreflightError>())
             .unwrap();
         assert_eq!(pre.kind, KiroPreflightFailureKind::NetworkFailure);
         assert_eq!(pre.worker_error_class(), WorkerErrorClass::Transient);
+    }
+
+    // 6b. Out-of-band credential recovery probe reflects signed-in vs signed-out state and cleans up its temp home
+    {
+        let _fx = KiroTestFixture::new(Some("whoami_signed_out"), true);
+        let err = super::probe_credentials().unwrap_err();
+        assert!(err.is::<crate::DriverCredentialsUnavailable>(), "{err:#}");
+        assert!(
+            std::fs::read_dir(super::kiro_homes_root())
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|entry| !entry.file_name().to_string_lossy().starts_with("credential-probe-")),
+            "failed credential probe must clean up its temporary container"
+        );
+    }
+    {
+        let _fx = KiroTestFixture::new(None, true);
+        super::probe_credentials().expect("authenticated kiro credential probe must succeed");
+        assert!(
+            std::fs::read_dir(super::kiro_homes_root())
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|entry| !entry.file_name().to_string_lossy().starts_with("credential-probe-")),
+            "successful credential probe must clean up its temporary container"
+        );
     }
 
     // 7. False-positive social-login log line is NEVER classified as permanent login failure on its own

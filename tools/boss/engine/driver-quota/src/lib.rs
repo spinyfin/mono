@@ -549,7 +549,9 @@ mod grok_tests;
 #[cfg(test)]
 mod window_tests;
 
-pub use cache::{DEFAULT_MIN_REFRESH_INTERVAL, DEFAULT_TTL, QuotaCache, QuotaLookup, QuotaProbeSet};
+pub use cache::{
+    CredentialProbeSet, DEFAULT_MIN_REFRESH_INTERVAL, DEFAULT_TTL, QuotaCache, QuotaLookup, QuotaProbeSet,
+};
 pub use probes::grok::{GrokCredentialRefresher, GrokRefreshOutcome};
 
 // ---------------------------------------------------------------------------
@@ -590,6 +592,21 @@ pub trait DriverQuotaProbe: Send + Sync {
             std::time::Instant::now(),
         )
     }
+}
+
+/// Out-of-band host authentication check for credential-hold recovery.
+///
+/// Separate from [`DriverQuotaProbe`] so drivers without a Preferences quota
+/// figure (e.g. `kiro`) can still recover from credential holds, and drivers
+/// whose launch auth check differs from their `/usage` command (e.g. `agy`)
+/// can probe the exact admission check that fails on launch.
+#[async_trait]
+pub trait DriverCredentialProbe: Send + Sync {
+    /// Canonical credential-owner driver slug this probe answers for.
+    fn driver(&self) -> &'static str;
+
+    /// Return `true` only when fresh host authentication succeeds.
+    async fn probe_credentials(&self) -> bool;
 }
 
 /// Current wall-clock time in epoch seconds. Saturates rather than panics on

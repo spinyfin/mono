@@ -202,6 +202,17 @@ pub fn blocking_dialog_marker(home: &Path) -> Option<String> {
     })
 }
 
+/// Structured credential failure reported by the launcher when the driver CLI
+/// failed to confirm authentication before the initial brief was delivered.
+pub fn credential_failure(home: &Path) -> Option<crate::DriverCredentialsUnavailable> {
+    read_delivery_log(home).into_iter().rev().find_map(|step| {
+        let failure = step.fields.get("credential_failure")?.as_object()?;
+        let driver = failure.get("driver")?.as_str()?;
+        let reason = failure.get("reason")?.as_str()?;
+        Some(crate::DriverCredentialsUnavailable::new(driver, reason))
+    })
+}
+
 pub const LAUNCHER: &str = include_str!("initial_prompt.py");
 
 /// Shared by local provisioning and SSH staging.

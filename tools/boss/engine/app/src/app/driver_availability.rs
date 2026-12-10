@@ -155,11 +155,27 @@ fn format_effective(split: Option<&DriverTrafficSplit>) -> String {
     }
 }
 
-async fn recover_credential_holds(work_db: &WorkDb, quota: &boss_engine_driver_quota::QuotaCache) -> Result<bool> {
+async fn recover_credential_holds(work_db: &WorkDb, quota: &Arc<boss_engine_driver_quota::QuotaCache>) -> Result<bool> {
+    let failures = work_db.driver_credential_failures()?;
+    if failures.is_empty() {
+        return Ok(false);
+    }
+    let mut probes = tokio::task::JoinSet::new();
+    for (driver, failure) in failures {
+        let quota = Arc::clone(quota);
+        boss_task_scope::spawn_into(&mut probes, async move {
+            let ok = quota.probe_credentials(&driver).await;
+            (driver, failure.generation, ok)
+        });
+    }
     let mut changed = false;
-    for (driver, failure) in work_db.driver_credential_failures()? {
-        if quota.probe_credentials(&driver).await {
-            changed |= work_db.clear_driver_credential_failure(&driver, &failure.generation)?;
+    while let Some(joined) = probes.join_next().await {
+        match joined {
+            Ok((driver, generation, true)) => {
+                changed |= work_db.clear_driver_credential_failure(&driver, &generation)?;
+            }
+            Ok((_, _, false)) => {}
+            Err(error) => tracing::error!(?error, "driver credential recovery probe task failed"),
         }
     }
     Ok(changed)
@@ -273,6 +289,8 @@ impl ServerState {
                 let mut fallback = tokio::time::interval(Duration::from_secs(60));
                 fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 fallback.tick().await;
+                let (recovery_tx, mut recovery_rx) = tokio::sync::mpsc::channel::<()>(1);
+                let mut recovery_task: Option<tokio::task::JoinHandle<()>> = None;
                 loop {
                     tokio::select! {
                         event = events.recv() => {
@@ -289,9 +307,18 @@ impl ServerState {
                             }
                         }
                         _ = fallback.tick() => {
-                            if let Some(state) = weak_state.upgrade() {
-                                state.recover_driver_credentials().await;
+                            if recovery_task.as_ref().is_none_or(tokio::task::JoinHandle::is_finished)
+                                && let Some(state) = weak_state.upgrade()
+                            {
+                                let tx = recovery_tx.clone();
+                                recovery_task = Some(boss_task_scope::spawn(async move {
+                                    state.recover_driver_credentials().await;
+                                    let _ = tx.try_send(());
+                                }));
                             }
+                        }
+                        Some(()) = recovery_rx.recv() => {
+                            recovery_task = None;
                         }
                     }
                     let Some(state) = weak_state.upgrade() else {
@@ -341,7 +368,7 @@ mod credential_tests {
     async fn background_recovery_keeps_failed_probes_held_and_restores_a_successful_driver() {
         let (_dir, db) = boss_work_db::test_support::open_db();
         let probe = Arc::new(Probe(AtomicBool::new(false)));
-        let quota = QuotaCache::new(vec![probe.clone()]);
+        let quota = Arc::new(QuotaCache::new(vec![probe.clone()]));
         boss_work_db::test_support::record_driver_credential_failure(
             &db,
             &boss_work_db::DriverCredentialsUnavailable::new("agy", "missing"),
@@ -360,5 +387,51 @@ mod credential_tests {
         assert!(recover_credential_holds(&db, &quota).await.unwrap());
         assert!(db.driver_credential_failures().unwrap().is_empty());
         assert!(db.driver_availability().unwrap().blocked.is_empty());
+    }
+
+    struct BarrierCredentialProbe {
+        driver: &'static str,
+        barrier: Arc<tokio::sync::Barrier>,
+    }
+
+    #[async_trait::async_trait]
+    impl boss_engine_driver_quota::DriverCredentialProbe for BarrierCredentialProbe {
+        fn driver(&self) -> &'static str {
+            self.driver
+        }
+        async fn probe_credentials(&self) -> bool {
+            self.barrier.wait().await;
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_probes_multiple_held_drivers_concurrently_including_kiro() {
+        let (_dir, db) = boss_work_db::test_support::open_db();
+        // Both probes must reach the barrier simultaneously; sequential probing would deadlock.
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let quota = Arc::new(QuotaCache::new(Vec::new()).with_credential_probes(vec![
+            Arc::new(BarrierCredentialProbe {
+                driver: "agy",
+                barrier: Arc::clone(&barrier),
+            }),
+            Arc::new(BarrierCredentialProbe {
+                driver: "kiro",
+                barrier,
+            }),
+        ]));
+        for driver in ["agy", "kiro"] {
+            boss_work_db::test_support::record_driver_credential_failure(
+                &db,
+                &boss_work_db::DriverCredentialsUnavailable::new(driver, "missing"),
+            )
+            .unwrap();
+        }
+        let changed = tokio::time::timeout(Duration::from_secs(5), recover_credential_holds(&db, &quota))
+            .await
+            .expect("concurrent credential probes must not deadlock")
+            .unwrap();
+        assert!(changed);
+        assert!(db.driver_credential_failures().unwrap().is_empty());
     }
 }

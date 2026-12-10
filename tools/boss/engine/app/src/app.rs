@@ -12,7 +12,7 @@ use std::time::UNIX_EPOCH;
 use anyhow::{Context, Result, bail};
 use boss_event_bus::{Event, EventBus, EventKind, TopicFilter};
 use boss_timer_wheel::TimerWheel;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command as TokioCommand;
 use tokio::sync::{Mutex, Notify, oneshot};
@@ -52,11 +52,11 @@ use boss_execution_contracts::ExecutionRunner;
 use boss_execution_contracts::{CubeClient, ExecutionPublisher, LifecycleServices, WorkerPool};
 use boss_protocol::{
     DispatchAdmissionEntryPoint, EngineToAppError, EngineToAppRequest, EngineToAppResponse, FocusWorkerPaneInput,
-    FrontendEvent, FrontendEventEnvelope, FrontendRequest, FrontendRequestEnvelope, GitHubAuthStateDto,
-    HostedPaneState, HostedPaneStatus, InvalidationClass, ListHostedPanesInput, OpenDocumentInput, OrgAuthState,
-    RequestExecutionInput, RevealWorkItemInput, TOPIC_DRIVER_TRAFFIC_SPLIT, TOPIC_ENGINE_HEALTH, TOPIC_GITHUB_AUTH,
-    TOPIC_WORK_PRODUCTS, TOPIC_WORKER_LIVE_STATES, TopicEventPayload, comment_topic, editorial_actions_topic,
-    probe_topic, work_product_topic,
+    FrontendEvent, FrontendEventEnvelope, FrontendRequest, GitHubAuthStateDto, HostedPaneState, HostedPaneStatus,
+    InvalidationClass, ListHostedPanesInput, OpenDocumentInput, OrgAuthState, RequestExecutionInput,
+    RevealWorkItemInput, TOPIC_DRIVER_TRAFFIC_SPLIT, TOPIC_ENGINE_HEALTH, TOPIC_GITHUB_AUTH, TOPIC_WORK_PRODUCTS,
+    TOPIC_WORKER_LIVE_STATES, TopicEventPayload, comment_topic, editorial_actions_topic, probe_topic,
+    work_product_topic,
 };
 use boss_work_db::{
     ANSWER_AGENT_RUN_STATUS_FAILED, ActionedAttentionGroup, DuplicateTaskError, ExecutionKind, ExecutionStatus,
@@ -796,9 +796,12 @@ struct ServerState {
     /// short-lived child process (or one HTTPS request) owned by the cache —
     /// it allocates no worker slot, creates no execution row, and opens no
     /// pane, so it can never be mistaken for, or occupy, a dispatch slot.
-    #[builder(default = Arc::new(boss_engine_driver_quota::QuotaCache::new(
-        boss_engine_runtime::grok_quota_refresh::production_probes(),
-    )))]
+    #[builder(default = Arc::new(
+        boss_engine_driver_quota::QuotaCache::new(
+            boss_engine_runtime::grok_quota_refresh::production_probes(),
+        )
+        .with_credential_probes(boss_engine_runtime::grok_quota_refresh::production_credential_probes()),
+    ))]
     driver_quota: Arc<boss_engine_driver_quota::QuotaCache>,
     /// Startup result for the required tmux runtime. The process only ever
     /// uses the resolved path recorded in the ready variant.
@@ -2604,397 +2607,12 @@ impl boss_engine_runtime::external_tracker::reconcile::WorkInvalidationPublisher
 
 mod broker_publisher;
 mod dispatch;
+mod frontend_connection;
 mod read_admission;
 mod read_freshness;
 mod session_queue;
 mod session_write;
 mod work_tree_loads;
 use broker_publisher::BrokerExecutionPublisher;
+use frontend_connection::handle_frontend_connection;
 use session_queue::*;
-
-async fn handle_frontend_connection(
-    stream: UnixStream,
-    server_state: Arc<ServerState>,
-    peer_pid: Option<libc::pid_t>,
-) -> Result<()> {
-    tracing::info!("frontend connected");
-    let work_db = server_state.work_db.clone();
-    let session_id = server_state.allocate_session_id();
-
-    // Classify the peer once, here, rather than per request. The `boss` CLI
-    // opens a connection per invocation so this is still per-command for
-    // workers, while the macOS app — which holds one connection for its
-    // lifetime and sends thousands of requests over it — pays a single
-    // ancestry walk instead of one per frame. Registration happens at
-    // spawn (`spawn_flow.rs` registers the real tmux-reported shell pid
-    // synchronously), before the pane's first `boss` call, so a call
-    // racing that window is the rare case this classifies as `Other` and
-    // keeps `User` tier — the same fail-open direction `PeerClass::Other`
-    // documents for broken lineage.
-    let peer_class = server_state.classify_peer(peer_pid);
-    if let Some(run_id) = peer_class.worker_run_id() {
-        tracing::debug!(
-            session_id = %session_id,
-            peer_pid = ?peer_pid,
-            run_id = %run_id,
-            tier = if peer_class.is_progression() { "progression" } else { "worker" },
-            "frontend connection classified as an agent tier",
-        );
-    }
-    let peer_is_worker = peer_class.is_worker();
-    let peer_is_progression = peer_class.is_progression();
-    let connection_reads = server_state.read_admission.connection();
-    let connection_live_reads = server_state.live_read_admission.connection();
-
-    let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half).lines();
-
-    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
-    let sink = Arc::new(SessionSink::new(shutdown_tx, server_state.metrics.clone()));
-    server_state
-        .topic_broker
-        .register_session(&session_id, sink.clone())
-        .await;
-    let _ = sink.enqueue(FrontendEventEnvelope::push(FrontendEvent::Hello {
-        session_id: session_id.clone(),
-    }));
-
-    let writer_sink = sink.clone();
-    // Read per event rather than snapshotted at connect, so flipping
-    // `worker_rpc_tier` takes effect on connections that are already open —
-    // the same evaluation point the verb gate uses. Without this, killing the
-    // flag would leave every live worker session still sanitized until it
-    // reconnected, which is not what a kill switch means.
-    let writer_flags = server_state.feature_flags.clone();
-    let writer_session_id = session_id.clone();
-    let writer_task = boss_task_scope::spawn(async move {
-        while let Some(mut event) = writer_sink.next().await {
-            // The exposure boundary's single write choke point. Every frame
-            // leaving a worker-classified connection passes through here —
-            // request responses and topic pushes alike — so no handler has
-            // to remember to sanitize, and a verb added later cannot leak a
-            // `transcript_path` by forgetting to. Non-worker connections
-            // short-circuit on `peer_is_worker`, so the app pays nothing but
-            // a bool test per frame.
-            if peer_is_progression || (peer_is_worker && writer_flags.is_enabled("worker_rpc_tier")) {
-                event.payload = sanitize_event_for_worker(event.payload);
-            }
-
-            // If this response has a stashed population-timing trace, complete
-            // it here: the serialize and socket-write costs live on this task,
-            // not the handler's. `None` for every non-population event.
-            let mut trace = event
-                .request_id
-                .as_deref()
-                .and_then(|rid| writer_sink.take_population_trace(rid));
-            if let Some(t) = trace.as_mut() {
-                t.record_queue_wait();
-            }
-
-            if board_progress::write_stage(
-                &writer_sink,
-                &mut write_half,
-                &writer_session_id,
-                trace.as_ref(),
-                boss_metrics::population_timing::segment::SERIALIZE,
-            )
-            .await
-            .is_err()
-            {
-                writer_sink.complete_response_delivery(event.request_id.as_deref(), false);
-                break;
-            }
-
-            let serialize_start = Instant::now();
-            let line = match serde_json::to_string(&event) {
-                Ok(line) => line,
-                Err(err) => {
-                    tracing::error!(?err, "failed to serialize frontend event");
-                    writer_sink.complete_response_delivery(event.request_id.as_deref(), false);
-                    continue;
-                }
-            };
-            if let Some(t) = trace.as_mut() {
-                t.record_serialize(boss_metrics::population_timing::elapsed_ms(serialize_start), line.len());
-            }
-
-            if board_progress::write_stage(
-                &writer_sink,
-                &mut write_half,
-                &writer_session_id,
-                trace.as_ref(),
-                boss_metrics::population_timing::segment::SOCKET_WRITE,
-            )
-            .await
-            .is_err()
-            {
-                writer_sink.complete_response_delivery(event.request_id.as_deref(), false);
-                break;
-            }
-
-            let write_start = Instant::now();
-            let write_failed = writer_sink
-                .write_frame(&mut write_half, &line, &writer_session_id)
-                .await
-                .is_err();
-            if matches!(&event.payload, FrontendEvent::MergeWhenReadyAccepted { .. }) {
-                tracing::info!(request_id = ?event.request_id, elapsed_ms = write_start.elapsed().as_secs_f64() * 1000.0, write_failed, "merge acknowledgement socket write completed");
-            }
-
-            if let Some(mut t) = trace {
-                t.record_plain(
-                    boss_metrics::population_timing::segment::SOCKET_WRITE,
-                    boss_metrics::population_timing::elapsed_ms(write_start),
-                );
-                let total_ms = t.elapsed_ms();
-                t.record_plain(boss_metrics::population_timing::segment::TOTAL, total_ms);
-                t.finish_progress();
-                t.log_if_slow();
-                if let Some(log) = boss_metrics::population_timing::global() {
-                    t.flush(log);
-                }
-            }
-
-            writer_sink.complete_response_delivery(event.request_id.as_deref(), !write_failed);
-            if write_failed {
-                break;
-            }
-        }
-        // Make sure the reader loop wakes if we exited from a write failure
-        // rather than an explicit shutdown.
-        writer_sink.close();
-        writer_sink.trigger_shutdown();
-    });
-
-    // Every exit from the read loop — EOF, peer disconnect, or a genuine
-    // read failure — must reach the teardown below: skipping it would leave
-    // the session registered with the broker (and, for the app, as the live
-    // app session) with nobody left to drain it.
-    let mut read_failure: Option<anyhow::Error> = None;
-    loop {
-        let line_result = tokio::select! {
-            _ = &mut shutdown_rx => {
-                tracing::info!(session_id = %session_id, "session shutdown triggered");
-                break;
-            }
-            // Stop reading requests while the outbound lane is nearly full so
-            // replies are never evicted for a client that is not draining.
-            line = async {
-                sink.wait_for_response_headroom(read_admission::reply_headroom(
-                    &server_state.read_admission,
-                    &server_state.live_read_admission,
-                )).await;
-                reader.next_line().await
-            } => line,
-        };
-        let line = match line_result {
-            Ok(Some(line)) => line,
-            Ok(None) => break,
-            Err(error) if read_error_is_peer_disconnect(&error) => {
-                tracing::info!(session_id = %session_id, %error, "peer closed the socket with frames unread; ending session");
-                break;
-            }
-            Err(error) => {
-                read_failure = Some(anyhow::Error::new(error).context("socket read failed"));
-                break;
-            }
-        };
-        // Population-timing window opens at line receipt, before decode, so
-        // engine-side segments sum to ~the app-observed request duration.
-        let recv_instant = Instant::now();
-        if line.trim().is_empty() {
-            continue;
-        }
-
-        let decode_start = Instant::now();
-        let envelope: FrontendRequestEnvelope = match serde_json::from_str(&line) {
-            Ok(req) => req,
-            Err(err) => {
-                send_push(
-                    &sink,
-                    FrontendEvent::Error {
-                        message: format!("invalid request payload: {err}"),
-                    },
-                );
-                continue;
-            }
-        };
-        let decode_ms = boss_metrics::population_timing::elapsed_ms(decode_start);
-        let request_id = envelope.request_id.clone();
-        let request = envelope.payload;
-        if let FrontendRequest::MergeWhenReady { work_item_id, .. } = &request {
-            tracing::info!(%request_id, %work_item_id, decode_ms, "merge request socket received");
-        }
-        let verb = variant_name(&request);
-        frontend_metrics::record_request(&server_state.metrics, &verb);
-        if let FrontendRequest::RecreateCoordinator {
-            expected_spawn_token, ..
-        } = &request
-        {
-            boss_engine_runtime::audit::record_event(
-                "coordinator_reset_rpc_received",
-                &serde_json::json!({
-                    "ts_epoch_ms": boss_engine_utils::epoch_time::now_epoch_ms(),
-                    "request_id": request_id, "spawn_token": expected_spawn_token,
-                }),
-            );
-        }
-
-        // The worker verb gate, ahead of dispatch: a refused verb never
-        // reaches its handler, so there is no path by which a partially
-        // applied mutation escapes. One gate rather than 171 per-handler
-        // checks — the policy itself is an exhaustive match, so a verb added
-        // later cannot slip through unclassified.
-        let row_scope_denial = server_state.worker_row_scope_denial(&peer_class, &request);
-        if let Some(denial) = server_state
-            .worker_tier_denial(&peer_class, &request)
-            .or(row_scope_denial)
-            .or_else(|| server_state.coordinator_denial(&peer_class, peer_pid, &request))
-        {
-            let handoff_authorization = match &request {
-                FrontendRequest::SetCoordinatorHandoff { authorization, .. } => Some(authorization.as_str()),
-                FrontendRequest::GetCoordinatorHandoff { .. }
-                | FrontendRequest::VerifyCoordinatorResetRequest { .. } => Some(""),
-                _ => None,
-            };
-            if let Some(authorization) = handoff_authorization {
-                let expected = server_state.work_db.coordinator_handoff_authorization().ok().flatten();
-                let caller = coordinator_handoff::rejected_caller(
-                    peer_pid,
-                    expected.as_deref().unwrap_or_default(),
-                    authorization,
-                );
-                boss_engine_runtime::audit::record_event(
-                    "coordinator_handoff_rejected",
-                    &serde_json::json!({
-                        "pid": peer_pid, "caller": caller, "reason": "worker-tier denial",
-                        "run_id": peer_class.worker_run_id(),
-                    }),
-                );
-            }
-            tracing::warn!(
-                session_id = %session_id,
-                run_id = peer_class.worker_run_id().unwrap_or("<unresolved>"),
-                verb = %denial.verb,
-                reason = %denial.reason,
-                "worker-tier RPC denied",
-            );
-            let _ = sink.enqueue(FrontendEventEnvelope::response(
-                request_id.clone(),
-                FrontendEvent::WorkerTierDenied { denial },
-            ));
-            continue;
-        }
-
-        let lane = read_admission::read_lane(&request);
-        let bulk_read = lane == read_admission::ReadLane::Bulk;
-        let read_lane = match lane {
-            read_admission::ReadLane::Bulk => Some((&server_state.read_admission, &connection_reads)),
-            read_admission::ReadLane::Live => Some((&server_state.live_read_admission, &connection_live_reads)),
-            read_admission::ReadLane::Ordered => None,
-        };
-        let waiting_read = if let Some((admission, connection)) = read_lane {
-            match admission.enqueue_as(
-                connection,
-                Some(read_admission::Identity {
-                    session: &session_id,
-                    request: &request_id,
-                    verb: &verb,
-                }),
-            ) {
-                Ok(waiting) => Some(waiting.identify(&session_id, &request_id, verb, read_admission::key_id(&request))),
-                Err(message) => {
-                    tracing::warn!(%session_id, %request_id, ?lane, "read RPC rejected: queue full");
-                    send_response(
-                        &sink,
-                        &request_id,
-                        FrontendEvent::Error {
-                            message: message.into(),
-                        },
-                    );
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-        let ctx = Dispatch::builder()
-            .server_state(server_state.clone())
-            .work_db(work_db.clone())
-            .sink(sink.clone())
-            .session_id(session_id.clone())
-            .request_id(request_id.clone())
-            .maybe_peer_pid(peer_pid)
-            .recv_instant(recv_instant)
-            .decode_ms(decode_ms)
-            .build();
-        // Construct the dispatch future on the heap. Calling the async fn
-        // here would leave its state machine in this connection's poll
-        // frame, which grows with every `FrontendRequest` variant and has
-        // overflowed Linux CI's thread (`control_verbs_test`, then
-        // `held_answer_agent_diagnosed_launch_command_starts_it`).
-        let dispatch_fut =
-            boss_engine_utils::heap_future::on_heap(|| dispatch::dispatch_request(ctx, request, bulk_read));
-        if let Some(waiting) = waiting_read {
-            let sink = sink.clone();
-            let session_id = session_id.clone();
-            boss_task_scope::spawn(async move {
-                match waiting.acquire().await {
-                    Ok(permits) => {
-                        // Synchronous SQLite work must not occupy the async
-                        // runtime threads that serve writes and live status.
-                        // Keep permits inside the blocking job even if its
-                        // client disconnects; cancellation cannot inflate capacity.
-                        let result = boss_task_scope::spawn_blocking_future(async move {
-                            permits.started();
-                            let _permits = permits;
-                            dispatch_fut.await;
-                        })
-                        .await;
-                        if let Err(err) = result {
-                            tracing::error!(?err, %session_id, "read RPC handler failed");
-                            send_response(
-                                &sink,
-                                &request_id,
-                                FrontendEvent::Error {
-                                    message: "read RPC handler failed".into(),
-                                },
-                            );
-                        }
-                    }
-                    Err(rejected) => {
-                        tracing::warn!(%session_id, %request_id, ?lane, wait_ms = recv_instant.elapsed().as_millis() as u64, "read RPC rejected: admission deadline expired");
-                        send_response(
-                            &sink,
-                            &request_id,
-                            FrontendEvent::Error {
-                                message: rejected.message().into(),
-                            },
-                        );
-                        // Only now may the queue slot go back: the reader's
-                        // headroom gate counted this reply through it.
-                        drop(rejected);
-                    }
-                }
-            });
-        } else {
-            dispatch_fut.await;
-        }
-    }
-
-    tracing::info!(session_id = %session_id, "frontend connection reader loop exited; tearing down session");
-    let dropped_topics = server_state.topic_broker.remove_session(&session_id).await;
-    // A disconnected viewer must not keep a remote pane capture alive. A
-    // session that never watched a pane is not worth waking anyone for.
-    if dropped_topics
-        .iter()
-        .any(|topic| boss_protocol::pane_capture_topic_run(topic).is_some())
-    {
-        server_state.pane_viewers.viewers_may_have_left().await;
-    }
-    // Clears the app-session registration iff this was the app (logged there).
-    server_state.drop_app_session_if_matches(&session_id).await;
-    sink.close();
-    let _ = writer_task.await;
-    read_failure.map_or(Ok(()), Err)
-}

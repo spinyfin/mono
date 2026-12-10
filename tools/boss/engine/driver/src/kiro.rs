@@ -87,7 +87,7 @@ pub(crate) use home::KIRO_HOMES_DIR_NAME;
 pub use home::{
     BOSS_WORKER_RULES_FILENAME, KIRO_AUTH_DIR_ENV, KIRO_HOMES_ENV_TEST_LOCK, KIRO_HOMES_ROOT_ENV, KiroRuntimeState,
     assert_kiro_home_safe_to_delete, control_dir_for_run, dump_dir_for_run, kiro_home_for_run, kiro_homes_root,
-    process_home_for_run, provision_kiro_home_with_kind, reclaim_kiro_run,
+    probe_credentials, process_home_for_run, provision_kiro_home_with_kind, reclaim_kiro_run,
 };
 pub use integrity::{
     AUTH_POLICY_FILENAME, FORWARDER_BINARY_FILENAME, HANDSHAKE_BLOCKED_SCREEN_TEXT, INTEGRITY_MANIFEST_FILENAME,
@@ -115,6 +115,9 @@ pub use model_menu::{
 /// worker transcript store. Every caller that resolves, provisions, or grants
 /// access to that directory must agree on it.
 pub const TRANSCRIPT_DRIVER_SLUG: &str = "kiro";
+
+/// Blocking dialog shown by `kiro-cli` when the host account is not logged in.
+pub const LOGIN_DIALOG_MARKER: &str = "You are not logged in. Login now?";
 
 static KIRO_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
     name: "kiro",
@@ -437,8 +440,13 @@ impl AgentDriver for KiroDriver {
             ],
             prompt_prefixes: vec!["›".into()],
             idle_debounce_polls: 2,
-            blocking_dialog_markers: vec!["You are not logged in. Login now?".into(), "requires approval".into()],
+            blocking_dialog_markers: vec![LOGIN_DIALOG_MARKER.into(), "requires approval".into()],
         })
+    }
+
+    fn credential_failure_for_dialog(&self, marker: &str) -> Option<crate::DriverCredentialsUnavailable> {
+        (marker == LOGIN_DIALOG_MARKER)
+            .then(|| crate::DriverCredentialsUnavailable::new("kiro", "CLI requested sign-in"))
     }
 
     fn launcher_starting_markers(&self) -> Vec<String> {
@@ -446,7 +454,7 @@ impl AgentDriver for KiroDriver {
             "Launching...".into(),
             "• Initializing...".into(),
             "Initializing · type to queue a message".into(),
-            "You are not logged in. Login now?".into(),
+            LOGIN_DIALOG_MARKER.into(),
         ]
     }
 

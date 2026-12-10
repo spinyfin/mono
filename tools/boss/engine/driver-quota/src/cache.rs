@@ -38,7 +38,7 @@ use boss_protocol::{
     DRIVER_QUOTA_ORDER, DriverQuotaEntry, DriverQuotaFailureKind, DriverQuotaOutcome, DriverQuotaSnapshot,
 };
 
-use crate::{DEFAULT_PROBE_TIMEOUT, DriverQuotaProbe, now_epoch_s};
+use crate::{DEFAULT_PROBE_TIMEOUT, DriverCredentialProbe, DriverQuotaProbe, now_epoch_s};
 
 /// How long a cycle's results are served without re-probing.
 pub const DEFAULT_TTL: Duration = Duration::from_secs(15 * 60);
@@ -48,6 +48,9 @@ pub const DEFAULT_MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The probes a cache drives, one per implemented driver.
 pub type QuotaProbeSet = Vec<Arc<dyn DriverQuotaProbe>>;
+
+/// Dedicated host-authentication probes for credential-hold recovery.
+pub type CredentialProbeSet = Vec<Arc<dyn DriverCredentialProbe>>;
 
 /// Result of [`QuotaCache::lookup`]: whatever is already cached, plus
 /// whether the caller should start a background cycle.
@@ -59,11 +62,16 @@ pub struct QuotaLookup {
 
 /// Cached provider quota readings plus the policy governing when to re-probe.
 pub struct QuotaCache {
-    probes: QuotaProbeSet,
+    probes: QuotaProbes,
     ttl: Duration,
     min_refresh_interval: Duration,
     probe_timeout: Duration,
     locks: QuotaLocks,
+}
+
+struct QuotaProbes {
+    quota: QuotaProbeSet,
+    credentials: CredentialProbeSet,
 }
 
 /// Snapshot and cycle mutexes, grouped so [`QuotaCache`] stays at five
@@ -87,7 +95,10 @@ impl QuotaCache {
     /// Build a cache over the given probes with the default policy.
     pub fn new(probes: QuotaProbeSet) -> Self {
         Self {
-            probes,
+            probes: QuotaProbes {
+                quota: probes,
+                credentials: Vec::new(),
+            },
             ttl: DEFAULT_TTL,
             min_refresh_interval: DEFAULT_MIN_REFRESH_INTERVAL,
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
@@ -96,6 +107,14 @@ impl QuotaCache {
                 cycle: tokio::sync::Mutex::new(()),
             },
         }
+    }
+
+    /// Attach dedicated credential-recovery probes. These take precedence over
+    /// quota probes in [`Self::probe_credentials`] and do not appear in
+    /// [`Self::snapshot`].
+    pub fn with_credential_probes(mut self, probes: CredentialProbeSet) -> Self {
+        self.probes.credentials = probes;
+        self
     }
 
     /// Return the latest cached snapshot in memory without running a probe or
@@ -110,13 +129,18 @@ impl QuotaCache {
             .clone()
     }
 
-    /// Fresh authenticated provider reading, independent of cached UI figures.
+    /// Fresh authenticated provider check, independent of cached UI figures
+    /// and without waiting on an in-flight Preferences quota cycle.
     /// Unknown, failed, or timed-out probes cannot restore dispatch.
     pub async fn probe_credentials(&self, driver: &str) -> bool {
-        let Some(probe) = self.probes.iter().find(|probe| probe.driver() == driver) else {
+        if let Some(probe) = self.probes.credentials.iter().find(|probe| probe.driver() == driver) {
+            return tokio::time::timeout(self.probe_timeout, probe.probe_credentials())
+                .await
+                .unwrap_or(false);
+        }
+        let Some(probe) = self.probes.quota.iter().find(|probe| probe.driver() == driver) else {
             return false;
         };
-        let _cycle = self.locks.cycle.lock().await;
         matches!(
             tokio::time::timeout(self.probe_timeout, probe.probe()).await,
             Ok(DriverQuotaOutcome::Reading(_))
@@ -161,7 +185,7 @@ impl QuotaCache {
         // anything; a joined in-flight cycle reports its remaining drivers.
         if should_probe {
             snapshot.pending_drivers = if state.pending.is_empty() {
-                pending_slugs(self.probes.iter().map(|probe| probe.driver()))
+                pending_slugs(self.probes.quota.iter().map(|probe| probe.driver()))
             } else {
                 state.pending.clone()
             };
@@ -208,7 +232,7 @@ impl QuotaCache {
                 state.snapshot.refresh_throttled = false;
                 return state.snapshot.clone();
             }
-            state.pending = pending_slugs(self.probes.iter().map(|probe| probe.driver()));
+            state.pending = pending_slugs(self.probes.quota.iter().map(|probe| probe.driver()));
         }
         let new_snapshot = self.run_cycle(&progress).await;
         let mut state = self.locks.state.lock().expect("quota cache mutex poisoned");
@@ -220,7 +244,7 @@ impl QuotaCache {
     /// Run every probe concurrently under its own deadline.
     async fn run_cycle(&self, progress: &impl Fn(DriverQuotaSnapshot)) -> DriverQuotaSnapshot {
         let mut join_set = tokio::task::JoinSet::new();
-        for probe in &self.probes {
+        for probe in &self.probes.quota {
             let probe = Arc::clone(probe);
             let timeout = self.probe_timeout;
             boss_task_scope::spawn_into(&mut join_set, async move {
@@ -361,6 +385,48 @@ mod tests {
         assert!(
             cache.probe_credentials("agy").await,
             "authenticated even when quota is exhausted"
+        );
+    }
+
+    struct DedicatedCredentialProbe {
+        driver: &'static str,
+        ok: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl DriverCredentialProbe for DedicatedCredentialProbe {
+        fn driver(&self) -> &'static str {
+            self.driver
+        }
+        async fn probe_credentials(&self) -> bool {
+            self.ok.load(Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn dedicated_credential_probes_override_quota_probes_and_stay_out_of_snapshots() {
+        let agy_quota = CountingProbe::new("agy", 10.0);
+        let agy_cred = Arc::new(DedicatedCredentialProbe {
+            driver: "agy",
+            ok: std::sync::atomic::AtomicBool::new(false),
+        });
+        let kiro_cred = Arc::new(DedicatedCredentialProbe {
+            driver: "kiro",
+            ok: std::sync::atomic::AtomicBool::new(true),
+        });
+        let cache = QuotaCache::new(vec![agy_quota]).with_credential_probes(vec![agy_cred.clone(), kiro_cred]);
+
+        // agy's dedicated credential probe fails even though the quota probe succeeds.
+        assert!(!cache.probe_credentials("agy").await);
+        agy_cred.ok.store(true, Ordering::SeqCst);
+        assert!(cache.probe_credentials("agy").await);
+
+        // kiro recovers via its dedicated credential probe without appearing in UI quota snapshots.
+        assert!(cache.probe_credentials("kiro").await);
+        let snapshot = cache.snapshot(false).await;
+        assert!(
+            snapshot.entries.iter().all(|entry| entry.driver != "kiro"),
+            "credential-only probes must not pollute quota snapshots"
         );
     }
 

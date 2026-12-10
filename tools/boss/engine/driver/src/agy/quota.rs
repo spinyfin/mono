@@ -10,7 +10,8 @@ use anyhow::Context;
 
 use super::environment::{AgyProcessEnvironment, run_agy_bounded};
 use super::home::{
-    QUOTA_PROBE_RUN_ID, agy_homes_root, agy_run_container_for_run, provision_quota_home, reclaim_quota_probe_container,
+    CREDENTIAL_PROBE_RUN_ID, QUOTA_PROBE_RUN_ID, agy_homes_root, agy_run_container_for_run,
+    provision_credential_probe_home, provision_quota_home, reclaim_quota_probe_container,
 };
 use super::{probe_capture, probe_isolation};
 
@@ -61,6 +62,41 @@ fn classify_probe_error(text: &str) -> QuotaProbeError {
 // A timed-out cache reader must not start a second CLI in the same home
 // while its blocking probe is still being reaped.
 static PROBE_LOCK: Mutex<()> = Mutex::new(());
+static CREDENTIAL_PROBE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Out-of-band credential recovery probe: exercises the same credential seeding
+/// and `agy models` authentication check as worker provisioning, rather than
+/// `/usage`, so recovery agrees with launch admission and cannot flap.
+pub fn probe_credentials() -> anyhow::Result<()> {
+    let _guard = CREDENTIAL_PROBE_LOCK
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("agy credential probe already running"))?;
+    let homes_root = agy_homes_root();
+    std::fs::create_dir_all(&homes_root)?;
+    let workspace = homes_root.join("quota-workspace");
+    crate::runtime_location::outside_checkout(&workspace)?;
+    std::fs::create_dir_all(&workspace)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(homes_root.join("credential-probe.lock"))?;
+    lock.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => anyhow::anyhow!("agy credential probe already running"),
+        std::fs::TryLockError::Error(error) => anyhow::Error::new(error).context("locking agy credential probe"),
+    })?;
+    let container = agy_run_container_for_run(CREDENTIAL_PROBE_RUN_ID)?;
+    reclaim_quota_probe_container(&container)?;
+    let result = provision_credential_probe_home(&workspace).map(|_| ());
+    let cleanup = reclaim_quota_probe_container(&container);
+    match (result, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(err), _) => Err(err),
+        (Ok(()), Err(err)) => Err(err).context("Could not reclaim agy credential probe home"),
+    }
+}
 
 /// No worker slot or model turn: /usage is a local print-mode command.
 /// Errors deliberately omit CLI output, which can contain account details.

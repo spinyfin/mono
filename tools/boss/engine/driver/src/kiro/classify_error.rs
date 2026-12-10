@@ -132,6 +132,18 @@ impl KiroPreflightError {
     pub fn worker_error_class(&self) -> WorkerErrorClass {
         self.kind.worker_error_class()
     }
+
+    /// Convert into an `anyhow::Error`, attaching a typed
+    /// [`crate::DriverCredentialsUnavailable`] when the failure is a missing or
+    /// expired host login so dispatch defers without consuming item retries.
+    pub fn into_anyhow(self) -> anyhow::Error {
+        if self.kind == KiroPreflightFailureKind::LoginMissingOrExpired {
+            let reason = self.message.clone();
+            anyhow::Error::new(self).context(crate::DriverCredentialsUnavailable::new("kiro", reason))
+        } else {
+            anyhow::Error::new(self)
+        }
+    }
 }
 
 impl fmt::Display for KiroPreflightError {
