@@ -217,6 +217,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 0);
+        drop(conn);
         db.record_driver_cli_admission("kiro", Some("refused")).unwrap();
         db.set_driver_cli_admission_enabled(false).unwrap();
         db.record_verified_cli_launch("kiro").unwrap();
