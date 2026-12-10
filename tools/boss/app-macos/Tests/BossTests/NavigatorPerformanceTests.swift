@@ -369,6 +369,92 @@ final class NavigatorPerformanceTests: XCTestCase {
         }
     }
 
+    func testLargeBoardWithRedStateRowsStaysBounded() async throws {
+        let model = largeBoardWithRedStateRows()
+        let probe = NavigatorScrollProbe()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1400, height: 900),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: WorkAreaProbe(model: model).environment(\.navigatorScrollProbe, probe))
+        window.contentView = host
+        defer { window.contentView = nil }
+        try await settle(model, host)
+        model.setWorkViewMode(.navigator)
+        // Expand Needs attention and collapse Ready/Working so red-state rows are mounted in viewport.
+        model.setNavigatorSection(.ready, expanded: false)
+        model.setNavigatorSection(.working, expanded: false)
+        model.setNavigatorSection(.needsAttention, expanded: true)
+        try await settle(model, host)
+        let mounted = NavigatorWorkCounters.shared.drain()
+        XCTAssertGreaterThan(mounted[.rowBody, default: 0], 0, "Red-state rows must be mounted")
+
+        let redRows = model.navigatorSections.first(where: { $0.section == .needsAttention })?.rows ?? []
+        XCTAssertFalse(redRows.isEmpty)
+        let sampleRed = try XCTUnwrap(redRows.first)
+        XCTAssertFalse(
+            model.workCardStatuses(for: sampleRed.task).filter(\.needsHumanAttention).isEmpty,
+            "Fixture needs_attention rows must carry red attention statuses"
+        )
+
+        let ids = Array(redRows.prefix(6).map(\.id))
+        let selection = try await measure("red_rows_select", model, host, ids.map { id in
+            { model.selectWorkCard(id); model.selectNavigatorRoot(id) }
+        })
+        assertNothingRescanned(selection, "red_rows_select")
+        XCTAssertEqual(selection[.sectionDerivation, default: 0], 0)
+        XCTAssertEqual(selection[.taskIndexBuild, default: 0], 0)
+
+        let scope = model.navigatorScopeKey
+        let anchor = try XCTUnwrap(probe.anchors[scope])
+        let scrollIDs = Array(redRows.prefix(12).map(\.id))
+        let scrolling = try await measure("red_rows_scroll", model, host, scrollIDs.map { id in
+            { anchor.wrappedValue = id }
+        })
+        for kind: NavigatorWork in [.modelPublish, .presentationFlush, .chromeComparison,
+                                    .sectionDerivation, .boardLayoutBuild, .cardRefresh] {
+            XCTAssertEqual(scrolling[kind, default: 0], 0, "red_rows_scroll: \(kind)")
+        }
+
+        // Unrelated worker live ticks must not re-render mounted red-state rows or detail header.
+        let ticks = try await measure("red_rows_unrelated_ticks", model, host, (0..<5).map { step in
+            {
+                model.liveWorkerStates.update(states: (0..<10).map { idx in
+                    WorkerLiveState(
+                        slotId: idx + 1, runId: "unrelated-\(idx)", model: "fixture", shellPid: 0,
+                        lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil, activity: .working,
+                        liveStatus: "tick \(step)", liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true
+                    )
+                })
+            }
+        })
+        for kind: NavigatorWork in [.rowBody, .detailBody, .navigatorBody] {
+            XCTAssertEqual(ticks[kind, default: 0], 0, "red_rows_unrelated_ticks: \(kind)")
+        }
+    }
+
+    private func largeBoardWithRedStateRows() -> ChatViewModel {
+        let model = largeBoard()
+        for (projectID, var tasks) in model.tasksByProjectID {
+            for index in tasks.indices where tasks[index].navigator?.root?.knownSection == .needsAttention {
+                tasks[index].status = "in_review"
+                tasks[index].shortID = 1000 + index
+                switch index % 3 {
+                case 0:
+                    tasks[index].ciRequiredState = "fail"
+                    tasks[index].blockedReason = "ci_failure_exhausted"
+                case 1:
+                    tasks[index].prMergeableState = "conflicting"
+                default:
+                    tasks[index].aiReviewState = "not_reviewed"
+                    tasks[index].reviewBlockedCategory = "review_gave_up"
+                }
+            }
+            model.tasksByProjectID[projectID] = tasks
+        }
+        model.invalidateWorkCache()
+        model.presentationUpdates.flush()
+        return model
+    }
+
     func testHiddenBoardCatchesUpWhenShownAgain() throws {
         var card = NavigatorTestFixture.task("card", section: "backlog", project: "alpha")
         card.status = "todo"

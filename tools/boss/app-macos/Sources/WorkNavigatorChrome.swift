@@ -67,33 +67,72 @@ struct NavigatorChromeValue: Equatable {
     }
 }
 
-/// One navigator row's live "worker is working" bit. The row observes this
-/// instead of the whole `LiveWorkerStateStore`, so a tick from any other
-/// worker never invalidates it. Only rows in the Working section track live
-/// state, and the value is published only when it flips.
+/// Per-row presentation state for a mounted navigator row: its live "worker is
+/// working" bit plus any red (`needsHumanAttention`) status icons derived from
+/// `WorkCardStatus.build`. Each row observes only this state (never the whole
+/// app model or `LiveWorkerStateStore`), and values publish only on change.
 @MainActor
 final class NavigatorRowLiveState: ObservableObject {
     @Published private(set) var isWorkerActive = false
+    @Published private(set) var attentionStatuses: [WorkCardStatus] = []
     private var row: NavigatorRow
     private weak var model: ChatViewModel?
+    /// Non-observing handle for popover action dispatch.
+    var actionModel: ChatViewModel? { model }
     private var subscription: AnyCancellable?
+    private var lastLiveState: WorkerLiveState?
+    private var lastAttached: [WorkerLiveState] = []
+    private var lastWorkerCheck: LiveWorkerStateStore.CheckState?
 
     init(model: ChatViewModel, row: NavigatorRow) {
         self.model = model
         self.row = row
-        refresh()
-        subscription = model.presentationUpdates.cards.sink { [weak self] _ in self?.refresh() }
+        refresh(mode: .data)
+        subscription = model.presentationUpdates.cards.sink { [weak self, weak model] mode in
+            guard let self, let model else { return }
+            if mode == .data, let changed = model.presentationUpdates.changedCardIDs, !changed.contains(self.row.id) {
+                return
+            }
+            self.refresh(mode: mode)
+        }
     }
 
     func setRow(_ row: NavigatorRow) {
         self.row = row
-        refresh()
+        refresh(mode: .data)
     }
 
-    private func refresh() {
+    private func refresh(mode: WorkPresentationUpdates.CardRefreshMode) {
         guard let model else { return }
-        let next = row.projection.knownSection == .working
+        let task = model.task(withID: row.id) ?? row.task
+        if mode == .clockTick
+            && task.prURL == nil
+            && model.recentlyClearedCIPRs.isEmpty
+            && model.recentlyClearedConflictPRs.isEmpty {
+            return
+        }
+        let nextActive = row.projection.knownSection == .working
             && NavigatorRowPresentation.isWorkerActive(row: row, liveStates: model.liveWorkerStates.byRunID)
-        if next != isWorkerActive { isWorkerActive = next }
+        let column = task.boardColumn
+        let resolved = model.attachedWorkersForStatus(for: task, column: column)
+        if mode == .liveOnly
+            && nextActive == isWorkerActive
+            && resolved.live == lastLiveState
+            && resolved.attached == lastAttached
+            && resolved.check == lastWorkerCheck {
+            return
+        }
+        lastLiveState = resolved.live
+        lastAttached = resolved.attached
+        lastWorkerCheck = resolved.check
+        let nextAttention = model.workCardStatuses(
+            for: task,
+            column: column,
+            liveState: resolved.live,
+            attachedWorkers: resolved.attached,
+            workerCheck: resolved.check
+        ).filter(\.needsHumanAttention)
+        if nextActive != isWorkerActive { isWorkerActive = nextActive }
+        if nextAttention != attentionStatuses { attentionStatuses = nextAttention }
     }
 }

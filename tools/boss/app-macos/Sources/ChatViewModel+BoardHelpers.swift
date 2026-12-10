@@ -69,6 +69,7 @@ extension ChatViewModel {
     /// are still changing the PR. Run-id and terminated filtering happen in
     /// `WorkCardAttachedWorkers.merge`.
     func attachedRevisionLiveStates(forParentTaskID parentID: String) -> [WorkerLiveState] {
+        guard !liveWorkerStates.byRunID.isEmpty else { return [] }
         let folded = inReviewRevisions(forParentTaskID: parentID)
         let active = activeRevisions(forParentID: parentID)
         var seen = Set<String>()
@@ -415,6 +416,72 @@ extension ChatViewModel {
         ciRemediations.first {
             $0.workItemID == taskID && ($0.status == "pending" || $0.status == "running")
         }
+    }
+
+    /// Shared attached-worker resolution for both Kanban cards and Navigator
+    /// status surfaces so worker/reviewer/revision icons always agree.
+    func attachedWorkersForStatus(
+        for task: WorkTask,
+        column: WorkBoardColumnKey
+    ) -> (live: WorkerLiveState?, attached: [WorkerLiveState], check: LiveWorkerStateStore.CheckState?) {
+        guard !liveWorkerStates.byRunID.isEmpty else { return (nil, [], nil) }
+        let live = (column == .doing || column == .review) ? workerLiveState(forTaskID: task.id) : nil
+        let reviewers = (column == .doing || column == .review)
+            ? WorkBoardSectionItemsView.reviewWorkers(for: task, index: presentationUpdates.reviewersByPR)
+            : []
+        let revisionWorkers = (column == .doing || column == .review)
+            ? attachedRevisionLiveStates(forParentTaskID: task.id)
+            : []
+        let attached = WorkCardAttachedWorkers.merge(
+            liveState: live, reviewers: reviewers, revisionWorkers: revisionWorkers
+        )
+        let checkTarget = attached.first(where: \.needsAttention) ?? attached.first ?? live
+        let check = checkTarget.flatMap { liveWorkerStates.checksByRunID[$0.runId] }
+        return (live, attached, check)
+    }
+
+    /// Build the five kanban card status entries for `task` using the same
+    /// inputs `workCardSnapshot` feeds into `WorkCardStatus.build`.
+    func workCardStatuses(
+        for task: WorkTask,
+        column: WorkBoardColumnKey? = nil,
+        liveState: WorkerLiveState? = nil,
+        attachedWorkers: [WorkerLiveState]? = nil,
+        workerCheck: LiveWorkerStateStore.CheckState? = nil
+    ) -> [WorkCardStatus] {
+        let effectiveColumn = column ?? task.boardColumn
+        let resolvedWorkers: (live: WorkerLiveState?, attached: [WorkerLiveState], check: LiveWorkerStateStore.CheckState?)
+        if let attachedWorkers {
+            let checkTarget = attachedWorkers.first(where: \.needsAttention) ?? attachedWorkers.first ?? liveState
+            let check = workerCheck ?? checkTarget.flatMap { liveWorkerStates.checksByRunID[$0.runId] }
+            resolvedWorkers = (liveState, attachedWorkers, check)
+        } else {
+            resolvedWorkers = attachedWorkersForStatus(for: task, column: effectiveColumn)
+        }
+        let runtime = (effectiveColumn == .doing || effectiveColumn == .review || task.status == "blocked")
+            ? taskRuntime(for: task.id) : nil
+        let inReviewRevisions: [WorkCardRevisionRollup] = (
+            inReviewRevisions(forParentTaskID: task.id) + doneRevisions(forParentTaskID: task.id)
+        )
+        .sorted { ($0.revisionSeq ?? 0) < ($1.revisionSeq ?? 0) }
+        .map(WorkCardRevisionRollup.init(revision:))
+        let targetPR = task.prURL ?? task.revisionParentPrUrl
+        let ciRepairStatus = targetPR.flatMap { pr in
+            ciRemediations.first { $0.prURL == pr }?.status
+        }
+        let context = WorkCardSnapshotContext(
+            column: effectiveColumn,
+            runtime: runtime,
+            liveState: resolvedWorkers.live,
+            attachedWorkers: resolvedWorkers.attached,
+            workerCheck: resolvedWorkers.check,
+            showsConflictClearedBadge: showsConflictClearedBadge(forPR: task.prURL),
+            showsCIAutoFixedBadge: showsCIAutoFixedBadge(forPR: task.prURL),
+            ciFailureBadge: ciFailureBadge(forPR: task.prURL),
+            ciRepairStatus: ciRepairStatus,
+            inReviewRevisions: inReviewRevisions
+        )
+        return WorkCardStatus.build(task: task, context: context)
     }
 
     // MARK: - Work card snapshot (observation-detach / design entry 6)

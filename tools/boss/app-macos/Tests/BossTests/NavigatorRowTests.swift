@@ -365,6 +365,180 @@ final class NavigatorRowTests: XCTestCase {
         XCTAssertEqual(model.navigatorSections[0].rows.map(\.id), ["ready"])
     }
 
+    func testNavigatorRowAttentionStatusesShowOnlyRedStates() throws {
+        // Non-red clean PR: zero attention icons.
+        var clean = NavigatorTestFixture.task("clean", section: "ready")
+        clean.status = "in_review"
+        clean.ciRequiredState = "success"
+        clean.prMergeableState = "mergeable"
+        clean.aiReviewState = "reviewed_all_clear"
+
+        // Non-red amber/blue states (CI running, AI findings, deferred conflict): zero attention icons.
+        var nonRed = NavigatorTestFixture.task("non-red", section: "working")
+        nonRed.status = "in_review"
+        nonRed.ciRequiredState = "in_progress"
+        nonRed.aiReviewState = "reviewed_with_findings"
+        nonRed.prMergeableState = "conflicting"
+        nonRed.conflictResolutionDeferred = true
+
+        // Red states across all 5 status slots.
+        var allRed = NavigatorTestFixture.task("all-red", section: "needs_attention")
+        allRed.status = "in_review"
+        allRed.shortID = 99
+        allRed.ciRequiredState = "fail"
+        allRed.blockedReason = "ci_failure_exhausted"
+        allRed.aiReviewState = "not_reviewed"
+        allRed.reviewBlockedCategory = "review_gave_up"
+        allRed.prMergeableState = "conflicting"
+        allRed.hasInProgressRevision = true
+        allRed.inProgressRevisionStatus = StatusReasonSummary(
+            tone: "attention", summary: "needs attention", detail: "Blocked on decision"
+        )
+
+        let model = NavigatorTestFixture.model([clean, nonRed, allRed])
+        let runtime = WorkTaskRuntime(
+            workItemID: allRed.id, executionStatus: "running", runStatus: "running",
+            executionID: "exec-hung", dispatchRetryAt: nil, dispatchWaitReason: nil, dispatchWaitSince: nil
+        )
+        let hung = WorkerLiveState(
+            name: "Spock", slotId: 1, runId: "exec-hung", model: "fixture", shellPid: 0,
+            lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil, activity: .working,
+            liveStatus: "Hung", liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true,
+            hungSince: "2026-12-09T00:00:00Z", workItemId: allRed.id
+        )
+        model.taskRuntimesByID[allRed.id] = runtime
+        model.liveWorkerStates.update(states: [hung])
+        model.presentationUpdates.flush()
+
+        func rowState(for task: WorkTask) throws -> NavigatorRowLiveState {
+            let row = NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil)
+            return NavigatorRowLiveState(model: model, row: row)
+        }
+
+        XCTAssertTrue(try rowState(for: clean).attentionStatuses.isEmpty,
+                      "Clean green states must add no extra row icons")
+        XCTAssertTrue(try rowState(for: nonRed).attentionStatuses.isEmpty,
+                      "Amber/blue non-red states must add no extra row icons")
+
+        let redState = try rowState(for: allRed)
+        XCTAssertEqual(redState.attentionStatuses.map(\.id), [.ci, .aiReview, .merge, .worker, .revision])
+        XCTAssertTrue(redState.attentionStatuses.allSatisfy(\.needsHumanAttention))
+        XCTAssertEqual(redState.attentionStatuses, model.workCardStatuses(for: allRed).filter(\.needsHumanAttention),
+                       "Row attention icons must come from the exact same WorkCardStatus rule as kanban cards")
+
+        let redRow = NavigatorRow(task: allRed, projection: try XCTUnwrap(allRed.navigator?.root), matchingAskID: nil)
+        let redPresentation = NavigatorRowPresentation(
+            row: redRow, project: "Mono", width: 360, isWorkerActive: false,
+            attentionStatuses: redState.attentionStatuses
+        )
+        XCTAssertFalse(redPresentation.showsHealthIcon,
+                       "Duplicate legacy health glyph is suppressed when red status icon already shows it")
+        let rowView = WorkNavigatorRow(
+            row: redRow, project: "Mono", width: 360, isSelected: false, isWorkerActive: false,
+            attentionStatuses: redState.attentionStatuses, model: model
+        ).frame(width: 360).background(Color(nsColor: .windowBackgroundColor))
+        let host = NSHostingView(rootView: rowView)
+        host.frame = NSRect(origin: .zero, size: host.fittingSize)
+        XCTAssertEqual(host.bounds.height, 30, accuracy: 1, "Red-state icons must keep row height compact")
+        try capture(host, name: "navigator-row-red-icons")
+    }
+
+    func testDetailHeaderUsesSharedStatusesRevisionsAndIsolatesLiveUpdates() throws {
+        var root = NavigatorTestFixture.task("root", section: "needs_attention", project: "alpha")
+        root.status = "in_review"
+        root.shortID = 4480
+        root.priority = "high"
+        root.effortLevel = "medium"
+        root.reasoning = "investigation"
+        root.ciRequiredState = "success"
+        root.aiReviewState = "reviewed_with_findings"
+        root.prMergeableState = "conflicting"
+        root.hasInProgressRevision = true
+
+        let revisions: [WorkTask] = (1...5).map { seq in
+            var rev = NavigatorTestFixture.task("rev-\(seq)", project: "alpha", rootID: root.id)
+            rev.name = "Revision \(seq) title"
+            rev.parentTaskId = root.id
+            rev.revisionSeq = seq
+            rev.revisionParentPrUrl = root.prURL
+            rev.status = seq == 5 ? "blocked" : "in_review"
+            rev.blockedReason = seq == 5 ? "human" : nil
+            return rev
+        }
+
+        let model = NavigatorTestFixture.model([root] + revisions)
+        model.setWorkViewMode(.navigator)
+        model.selectWorkCard(root.id)
+        model.selectNavigatorRoot(root.id)
+        model.presentationUpdates.flush()
+
+        let detailState = NavigatorDetailState(model: model)
+        XCTAssertEqual(detailState.value.statuses, model.workCardStatuses(for: root))
+        XCTAssertEqual(detailState.value.statuses.map(\.id), [.ci, .aiReview, .merge, .worker, .revision])
+        XCTAssertEqual(detailState.value.revisions.map(\.revisionSeq), [1, 2, 3, 4, 5])
+        XCTAssertEqual(detailState.value.revisions.last?.blockedReason, "human")
+
+        // Collapse behavior: defaults to 3 visible rows, expands to all 5.
+        let collapsed = WorkCardRevisionsList.visibleRevisions(
+            from: detailState.value.revisions,
+            collapsedLimit: WorkCardRevisionsList.defaultHeaderCollapsedLimit,
+            isExpanded: false
+        )
+        XCTAssertEqual(collapsed.map(\.id), ["rev-1", "rev-2", "rev-3"])
+        let expanded = WorkCardRevisionsList.visibleRevisions(
+            from: detailState.value.revisions,
+            collapsedLimit: WorkCardRevisionsList.defaultHeaderCollapsedLimit,
+            isExpanded: true
+        )
+        XCTAssertEqual(expanded.map(\.id), ["rev-1", "rev-2", "rev-3", "rev-4", "rev-5"])
+
+        // Selecting a revision updates Navigator document selection and tab.
+        model.navigator.tab = .history
+        model.selectNavigatorRoot(root.id, askID: "rev-2")
+        model.navigator.tab = .activity
+        XCTAssertEqual(model.navigator.tab, .activity)
+        XCTAssertEqual(model.navigatorDocument(for: root.id), .historical)
+        XCTAssertEqual(model.navigatorDocumentTask(for: root).id, "rev-2")
+
+        // Unrelated live worker ticks must not republish NavigatorDetailState,
+        // while a hung worker for the selected root must update the worker status to red.
+        var publications = 0
+        let subscription = detailState.objectWillChange.sink { publications += 1 }
+        model.liveWorkerStates.update(states: [WorkerLiveState(
+            slotId: 9, runId: "unrelated-run", model: "fixture", shellPid: 0, lastEventAt: nil,
+            currentTool: nil, lastToolEndedAt: nil, activity: .working, liveStatus: "tick",
+            liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true
+        )])
+        model.presentationUpdates.flush()
+        XCTAssertEqual(publications, 0, "Unrelated worker ticks must not invalidate detail header")
+
+        model.taskRuntimesByID[root.id] = WorkTaskRuntime(
+            workItemID: root.id, executionStatus: "running", runStatus: "running",
+            executionID: "selected-run", dispatchRetryAt: nil, dispatchWaitReason: nil, dispatchWaitSince: nil
+        )
+        model.liveWorkerStates.update(states: [WorkerLiveState(
+            name: "Data", slotId: 1, runId: "selected-run", model: "fixture", shellPid: 0,
+            lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil, activity: .working,
+            liveStatus: "Hung", liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true,
+            hungSince: "2026-12-09T00:00:00Z", workItemId: root.id
+        )])
+        model.presentationUpdates.flush()
+        XCTAssertGreaterThanOrEqual(publications, 1)
+        XCTAssertEqual(detailState.value.statuses.first(where: { $0.id == .worker })?.tone, .attention)
+        withExtendedLifetime(subscription) {}
+
+        // Render detail header cleanly at narrow and wide widths.
+        for width: CGFloat in [320, 800] {
+            let host = NSHostingView(
+                rootView: WorkNavigatorDetail(model: model)
+                    .frame(width: width, height: 500)
+                    .background(Color(nsColor: .windowBackgroundColor))
+            )
+            host.frame = NSRect(x: 0, y: 0, width: width, height: 500)
+            try capture(host, name: "navigator-detail-header-\(Int(width))")
+        }
+    }
+
     private func capture<V: View>(_ host: NSHostingView<V>, name: String) throws {
         if host.appearance == nil {
             host.appearance = NSAppearance(named: .aqua)

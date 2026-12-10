@@ -12,16 +12,56 @@ struct NavigatorDetailValue: Equatable {
     let tab: NavigatorDetailSlot
     let actionCount: Int
     let familyIDs: [String]
+    let statuses: [WorkCardStatus]
+    let revisions: [WorkCardRevisionRollup]
+    let isRequestingMerge: Bool
 
     @MainActor init(model: ChatViewModel) {
         root = model.navigatorSelectedTask
-        familyIDs = root.map { model.navigatorFamily(of: $0).map(\.id) } ?? []
+        let family = root.map { model.navigatorFamily(of: $0) } ?? []
+        familyIDs = family.map(\.id)
         projectName = root.flatMap { model.projectName(for: $0.projectID) }
         notice = model.navigatorSelectionNotice
         canReveal = root.map { model.task(withID: $0.id) != nil && $0.deletedAt == nil && $0.status != "archived" } ?? false
         tabs = WorkNavigatorDetail.visibleTabs(model: model)
         tab = model.navigator.tab
         actionCount = root.map { WorkNavigatorAttention.entries(model: model, root: $0).count } ?? 0
+        statuses = root.map { model.workCardStatuses(for: $0) } ?? []
+        revisions = root.map { selected in
+            family
+                .filter { $0.id != selected.id }
+                .sorted { lhs, rhs in
+                    let lSeq = lhs.revisionSeq ?? Int.max
+                    let rSeq = rhs.revisionSeq ?? Int.max
+                    if lSeq != rSeq { return lSeq < rSeq }
+                    if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+                    return lhs.id < rhs.id
+                }
+                .map(WorkCardRevisionRollup.init(revision:))
+        } ?? []
+        isRequestingMerge = root.map { model.mergingWhenReadyIDs.contains($0.id) } ?? false
+    }
+}
+
+/// Observes chrome plus live/clock ticks for the selected detail header so the
+/// shared status row stays fresh (e.g. hung workers) without re-rendering on
+/// unrelated model updates.
+@MainActor
+final class NavigatorDetailState: ObservableObject {
+    @Published private(set) var value: NavigatorDetailValue
+    private var subscriptions: Set<AnyCancellable> = []
+
+    init(model: ChatViewModel) {
+        value = NavigatorDetailValue(model: model)
+        let refresh = { [weak self, weak model] in
+            guard let self, let model else { return }
+            let next = NavigatorDetailValue(model: model)
+            if next != value { value = next }
+        }
+        model.presentationUpdates.chrome.sink { refresh() }.store(in: &subscriptions)
+        model.presentationUpdates.cards.sink { mode in
+            if mode == .liveOnly || mode == .clockTick { refresh() }
+        }.store(in: &subscriptions)
     }
 }
 

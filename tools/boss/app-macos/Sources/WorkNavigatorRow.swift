@@ -6,6 +6,31 @@ struct NavigatorRowPresentation {
     let width: CGFloat
 
     var isWorkerActive = false
+    /// Red (`needsHumanAttention`) status icons derived from `WorkCardStatus.build`.
+    var attentionStatuses: [WorkCardStatus] = []
+
+    /// Standalone fallback for view/unit tests that construct a row without a model.
+    static func defaultAttentionStatuses(for task: WorkTask) -> [WorkCardStatus] {
+        WorkCardStatus.build(
+            task: task,
+            context: WorkCardSnapshotContext(column: task.boardColumn)
+        ).filter(\.needsHumanAttention)
+    }
+
+    /// Suppress the legacy trailing health glyph when an interactive red status
+    /// icon already surfaces that exact failure on the row.
+    var showsHealthIcon: Bool {
+        guard let health else { return false }
+        let attentionKinds = Set(attentionStatuses.map(\.id))
+        switch health.label {
+        case "Merge conflict", "Review changes requested":
+            return !attentionKinds.contains(.merge)
+        case "CI failed":
+            return !attentionKinds.contains(.ci)
+        default:
+            return true
+        }
+    }
 
     /// Live workers use the execution id as their run key. The projection's
     /// runId identifies a work_runs spawn attempt, not a live worker.
@@ -113,11 +138,20 @@ struct WorkNavigatorRow: View {
     let width: CGFloat
     let isSelected: Bool
     let isWorkerActive: Bool
+    /// Precomputed red (`needsHumanAttention`) statuses from per-row state.
+    /// Nil falls back to `WorkCardStatus.build` for standalone view tests.
+    var attentionStatuses: [WorkCardStatus]? = nil
+    /// Non-observing; popover action dispatch only.
+    var model: ChatViewModel? = nil
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let presentation = NavigatorRowPresentation(row: row, project: project, width: width, isWorkerActive: isWorkerActive)
+        let resolvedAttention = attentionStatuses ?? NavigatorRowPresentation.defaultAttentionStatuses(for: row.task)
+        let presentation = NavigatorRowPresentation(
+            row: row, project: project, width: width,
+            isWorkerActive: isWorkerActive, attentionStatuses: resolvedAttention
+        )
         HStack(spacing: 6) {
             // The status-dot column is always reserved so kind icons and titles
             // share one left edge across every section.
@@ -146,6 +180,11 @@ struct WorkNavigatorRow: View {
             if presentation.showsSecondaryIndicators, row.projection.revisions.open > 0 {
                 Text("↻ \(row.projection.revisions.open)").font(.caption).fixedSize()
             }
+            if !resolvedAttention.isEmpty {
+                attentionIconsRow(resolvedAttention)
+                    .fixedSize()
+                    .accessibilityIdentifier("navigator-row-attention-statuses")
+            }
             if let shortID = row.task.shortID {
                 Text("T" + String(shortID))
                     .font(.system(.caption2, design: .monospaced))
@@ -153,7 +192,7 @@ struct WorkNavigatorRow: View {
                     .lineLimit(1)
                     .fixedSize()
             }
-            if let health = presentation.health {
+            if presentation.showsHealthIcon, let health = presentation.health {
                 Image(systemName: health.symbol)
                     .foregroundStyle(health.tint.color)
                     .help(presentation.healthFacts.joined(separator: ", "))
@@ -169,34 +208,99 @@ struct WorkNavigatorRow: View {
         .background(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
         .clipShape(RoundedRectangle(cornerRadius: 5))
         .contentShape(Rectangle())
-        .accessibilityElement(children: .ignore)
+        .accessibilityElement(children: resolvedAttention.isEmpty ? .ignore : .contain)
         .accessibilityLabel(presentation.accessibilityLabel)
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
         .help(presentation.accessibilityLabel)
     }
+
+    @ViewBuilder
+    private func attentionIconsRow(_ statuses: [WorkCardStatus]) -> some View {
+        if let model {
+            WorkBoardCardStatusRow.forNavigator(
+                statuses: statuses,
+                task: row.task,
+                model: model,
+                style: .compact,
+                trailingSpacer: false
+            )
+            .equatable()
+        } else {
+            WorkBoardCardStatusRow(
+                statuses: statuses,
+                style: .compact,
+                trailingSpacer: false
+            )
+            .equatable()
+        }
+    }
 }
 
 /// Mounts a row with its own live-state value; the surrounding list never
-/// observes live worker traffic.
-struct WorkNavigatorObservedRow: View {
+/// observes live worker traffic. Action closures stay outside `==` so
+/// `.equatable()` avoids extra `NavigatorRow` comparisons during list updates.
+struct WorkNavigatorObservedRow: View, @MainActor Equatable {
     let row: NavigatorRow
     let project: String?
     let width: CGFloat
     let isSelected: Bool
+    var focus: FocusState<NavigatorFocus?>.Binding? = nil
+    var onSelect: (() -> Void)? = nil
     @StateObject private var live: NavigatorRowLiveState
 
-    init(row: NavigatorRow, project: String?, width: CGFloat, isSelected: Bool, model: ChatViewModel) {
+    init(
+        row: NavigatorRow,
+        project: String?,
+        width: CGFloat,
+        isSelected: Bool,
+        model: ChatViewModel,
+        focus: FocusState<NavigatorFocus?>.Binding? = nil,
+        onSelect: (() -> Void)? = nil
+    ) {
         self.row = row
         self.project = project
         self.width = width
         self.isSelected = isSelected
+        self.focus = focus
+        self.onSelect = onSelect
         _live = StateObject(wrappedValue: NavigatorRowLiveState(model: model, row: row))
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.isSelected == rhs.isSelected
+            && lhs.width == rhs.width
+            && lhs.project == rhs.project
+            && lhs.row == rhs.row
     }
 
     var body: some View {
         NavigatorWorkCounters.shared.record(.rowBody)
-        return WorkNavigatorRow(row: row, project: project, width: width, isSelected: isSelected,
-                         isWorkerActive: live.isWorkerActive)
-            .onChange(of: row.projection) { _, _ in live.setRow(row) }
+        let base = WorkNavigatorRow(
+            row: row,
+            project: project,
+            width: width,
+            isSelected: isSelected,
+            isWorkerActive: live.isWorkerActive,
+            attentionStatuses: live.attentionStatuses,
+            model: live.actionModel
+        )
+        .contentShape(Rectangle())
+        .onTapGesture { onSelect?() }
+        .onKeyPress(.space) {
+            guard let onSelect else { return .ignored }
+            onSelect()
+            return .handled
+        }
+        .onChange(of: row.projection) { _, _ in live.setRow(row) }
+        return Group {
+            if let focus {
+                base
+                    .focusable()
+                    .focused(focus, equals: .row(row.id))
+                    .onKeyPress(.return) { focus.wrappedValue = .detail; return .handled }
+            } else {
+                base
+            }
+        }
     }
 }

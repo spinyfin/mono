@@ -142,6 +142,8 @@ struct WorkCardStatus: Equatable, Identifiable {
     var tone: Tone
     let symbol: String
     var summary: String
+    /// True when this status renders in the red needs-human-attention state on kanban cards.
+    var needsHumanAttention: Bool { tone == .attention }
     var popoverTitle: String? = nil
     var iconDescription: String? = nil
     var iconLabel: String { iconDescription ?? summary }

@@ -79,10 +79,8 @@ struct WorkBoardCardFooter: View, @MainActor Equatable {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if slice.hasInReviewRevisions {
-                Divider().padding(.vertical, 2)
-                ForEach(slice.inReviewRevisions) { revision in
-                    RevisionRollupLine(revision: revision)
-                }
+                WorkCardRevisionsList(revisions: slice.inReviewRevisions, showsTopDivider: true)
+                    .equatable()
             }
             HStack(alignment: .center, spacing: 6) {
                 if let prURL = slice.hasPRRow ? slice.prURL : slice.revisionParentPrUrl, !prURL.isEmpty {

@@ -175,6 +175,10 @@ enum BossRevealCapture {
             BossAgentPaneActivityCapture.start(path: path)
             return
         }
+        if state == "navigator-header-status" {
+            BossNavigatorHeaderStatusCapture.start(path: path, updateModel: updateModel)
+            return
+        }
         if state.hasPrefix("navigator-activity-") {
             BossNavigatorActivityCapture.start(path: path, state: state, updateModel: updateModel)
             return

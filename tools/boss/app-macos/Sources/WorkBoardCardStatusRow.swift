@@ -16,7 +16,14 @@ extension WorkCardStatus.Tone {
 /// Status is always in CI / AI review / merge / worker / revision order.
 /// Attention-state workers re-check engine liveness when their details open.
 struct WorkBoardCardStatusRow: View, @MainActor Equatable {
+    enum Style: Equatable {
+        case regular
+        case compact
+    }
+
     let statuses: [WorkCardStatus]
+    var style: Style = .regular
+    var trailingSpacer: Bool = true
     var repairReviewActions: MergeRepairReviewActions? = nil
     var onCheckWorker: ((WorkCardStatus) -> Void)? = nil
     var onFocusAgent: ((String) -> Void)? = nil
@@ -30,14 +37,17 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
     @State private var presented: WorkCardStatus.Kind?
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.statuses == rhs.statuses && lhs.repairReviewActions?.workItemID == rhs.repairReviewActions?.workItemID
+        lhs.statuses == rhs.statuses
+            && lhs.style == rhs.style
+            && lhs.trailingSpacer == rhs.trailingSpacer
+            && lhs.repairReviewActions?.workItemID == rhs.repairReviewActions?.workItemID
     }
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: style == .compact ? 4 : 12) {
             ForEach(statuses) { status in
                 WorkBoardCardStatusButton(
-                    status: status, repairReviewActions: repairReviewActions, isPresented: presented == status.id, presented: $presented,
+                    status: status, style: style, repairReviewActions: repairReviewActions, isPresented: presented == status.id, presented: $presented,
                     onCheckWorker: onCheckWorker, onFocusAgent: onFocusAgent, onRevealFindings: onRevealFindings,
                     onRevealRevision: onRevealRevision, onRevisionHover: onRevisionHover,
                     onGrantCiFixAttempt: onGrantCiFixAttempt,
@@ -45,8 +55,55 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
                 )
                 .equatable()
             }
-            Spacer(minLength: 0)
+            if trailingSpacer && style == .regular {
+                Spacer(minLength: 0)
+            }
         }
+    }
+}
+
+extension WorkBoardCardStatusRow {
+    /// Wire the shared kanban status icon row for Navigator surfaces (detail
+    /// header and compact row attention icons) using the same popover actions.
+    @MainActor
+    static func forNavigator(
+        statuses: [WorkCardStatus],
+        task: WorkTask,
+        model: ChatViewModel,
+        style: Style = .regular,
+        trailingSpacer: Bool = true,
+        isRequestingMerge: Bool = false
+    ) -> WorkBoardCardStatusRow {
+        let onRevealFindings: (() -> Void)? = (task.aiReviewState == "reviewed_with_findings"
+            || task.aiReviewBadge?.findingsMarkdown != nil)
+            ? {
+                model.openAIReviewFindings(
+                    revisionID: task.aiReviewFindingsRevisionId,
+                    findingsMarkdown: task.aiReviewBadge?.findingsMarkdown
+                )
+            }
+            : nil
+        let repairActions: MergeRepairReviewActions? = (task.boardColumn == .review
+            && task.isMergeWhenReadyEligible
+            && !isRequestingMerge)
+            ? model.repairReviewActions(for: task)
+            : nil
+        return WorkBoardCardStatusRow(
+            statuses: statuses,
+            style: style,
+            trailingSpacer: trailingSpacer,
+            repairReviewActions: repairActions,
+            onCheckWorker: { model.recheckWorker($0) },
+            onFocusAgent: { model.focusAgentFromWorkCard($0) },
+            onRevealFindings: onRevealFindings,
+            onRevealRevision: {
+                let revision = model.mostRecentActiveRevision(forParentID: task.id)
+                model.selectWorkCard(task.id)
+                model.selectNavigatorRoot(task.id, askID: revision?.id)
+                model.navigator.tab = revision != nil ? .activity : .history
+            },
+            onGrantCiFixAttempt: { model.grantCiFixAttempt(workItemID: $0) }
+        )
     }
 }
 
@@ -56,6 +113,7 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
 /// existing equality convention and do not participate in rendering equality.
 private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
     let status: WorkCardStatus
+    let style: WorkBoardCardStatusRow.Style
     var repairReviewActions: MergeRepairReviewActions? = nil
     let isPresented: Bool
     @Binding var presented: WorkCardStatus.Kind?
@@ -69,29 +127,33 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.status == rhs.status && lhs.isPresented == rhs.isPresented
+        lhs.status == rhs.status
+            && lhs.style == rhs.style
+            && lhs.isPresented == rhs.isPresented
             && lhs.repairReviewActions?.workItemID == rhs.repairReviewActions?.workItemID
     }
 
     var body: some View {
         let _ = didEvaluateStatus?(status.id)
+        let isCompact = style == .compact
         Button {
             presented = status.id
             if status.id == .worker { onCheckWorker?(status) }
         } label: {
             Image(systemName: status.symbol)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: isCompact ? 11 : 13, weight: .semibold))
                 .foregroundStyle(status.tone.color)
                 // The default layer pulse leaves filled enclosed glyphs visually static.
                 // Pulse the whole symbol consistently for every progress status.
                 .symbolEffect(.pulse.wholeSymbol, options: .repeating, isActive: status.tone == .progress && !reduceMotion)
                 .overlay(alignment: .topTrailing) {
                     if let badge = status.iconBadgeText {
-                        Text(badge).font(.system(size: 8, weight: .bold))
-                            .padding(2).background(.background, in: Circle()).offset(x: 5, y: -5)
+                        Text(badge).font(.system(size: isCompact ? 7 : 8, weight: .bold))
+                            .padding(isCompact ? 1.5 : 2).background(.background, in: Circle())
+                            .offset(x: isCompact ? 4 : 5, y: isCompact ? -4 : -5)
                     }
                 }
-                .frame(width: 24, height: 18)
+                .frame(width: isCompact ? 16 : 24, height: isCompact ? 16 : 18)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
