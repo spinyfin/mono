@@ -727,6 +727,10 @@ const NOT_UPKEEP: &[(&str, &str)] = &[
         "fail-open timeout safety net that surfaces overdue pending_gatekeeper questions so none are stranded invisible; mints no execution or upkeep",
     ),
     (
+        "promote_overdue_gatekeeper_events_with_basis",
+        "the same fail-open timeout safety net with a selectable deadline basis (enqueue or pickup); mints no execution or upkeep",
+    ),
+    (
         "list_short_id_candidates",
         "read-only short-id lookup for chat/UI reveal disambiguation (must include parked rows so they stay revealable); mints no execution or upkeep",
     ),
@@ -899,7 +903,7 @@ mod followup_triage_tests {
     }
 
     fn claim(db: &WorkDb) -> GatekeeperBinding {
-        db.enqueue_pending_followup_batches().unwrap();
+        db.enqueue_pending_followup_batches(usize::MAX).unwrap();
         let events = db.gatekeeper_digest(None, 20).unwrap().events;
         let queued: Vec<_> = events
             .iter()

@@ -1,21 +1,49 @@
-//! Deterministic fail-open promoter for `gatekeeper_events`.
+//! Deterministic fail-open promoter for `gatekeeper_events`, plus the paced
+//! follow-up backlog enqueuer.
 //!
 //! Runs on [`crate::sweep_loop::spawn_sweep_loop`] every 15 seconds and once on
-//! engine boot (crash recovery). Any `gatekeeper_events` row still in `queued`
-//! past `queued_deadline_secs` (180 s default) or `evaluating` past
-//! `evaluation_deadline_secs` (300 s default) — or any active event when
-//! `background_coordinator` is disabled or the background coordinator is
-//! unavailable — is atomically promoted to `passthrough` so no worker question
-//! is ever dropped or stranded.
+//! engine boot (crash recovery). Any active `gatekeeper_events` row that
+//! outlives its deadline — or any active event when `background_coordinator`
+//! is disabled or the background coordinator is unavailable — is atomically
+//! promoted to `passthrough` so no worker question is ever dropped or
+//! stranded.
+//!
+//! # Deadlines
+//!
+//! Two bounds exist, and which instant they count from depends on the
+//! `gatekeeper_pickup_deadlines` flag:
+//!
+//! * **Flag off (default).** `queued_deadline_secs` (180 s) bounds a queued,
+//!   never-evaluated event from enqueue; `evaluation_deadline_secs` (300 s)
+//!   bounds an evaluating or requeued event from enqueue.
+//! * **Flag on.** `queue_bound_secs` (900 s) bounds a queued event from
+//!   enqueue; it is the safety net for a dead or stuck coordinator, not a
+//!   pacing budget. `evaluation_deadline_secs` (300 s) starts when the
+//!   coordinator picks the event up (`started_at`), so queue time never counts
+//!   against evaluation and a burst the coordinator is still draining is not
+//!   passed through untriaged.
+//!
+//! Both bounds fail open to `passthrough_timeout`; an event is never dropped
+//! and never left queued forever.
+//!
+//! # Backlog pacing
+//!
+//! When `bg_coordinator_followup_triage` is on, pending follow-up groups are
+//! enqueued oldest first, topping the active `followup_proposals` set up to
+//! `followup_backlog_max_active` each pass rather than all at once. Live events
+//! are never paced and the dispatcher claims them ahead of follow-up events
+//! (see `WorkDb::active_bg_coordinator_events`). Batch progress is logged at
+//! `info` so a flush is visible in the engine log.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use boss_feature_flags::FeatureFlagsStore;
-use boss_protocol::GATEKEEPER_TIMEOUT_SWEEP_INTERVAL_SECS;
+use boss_feature_flags::{FeatureFlagsStore, GATEKEEPER_PICKUP_DEADLINES_FLAG};
+use boss_protocol::{GATEKEEPER_TIMEOUT_SWEEP_INTERVAL_SECS, GatekeeperEventState, GatekeeperTriggerKind};
 
 use crate::work::{
-    GATEKEEPER_EVALUATION_DEADLINE_SECS, GATEKEEPER_QUEUED_DEADLINE_SECS, GatekeeperPromotionSummary,
+    FOLLOWUP_BACKLOG_MAX_ACTIVE_EVENTS, FollowupBacklogProgress, GATEKEEPER_EVALUATION_DEADLINE_SECS,
+    GATEKEEPER_QUEUE_BOUND_SECS, GATEKEEPER_QUEUED_DEADLINE_SECS, GatekeeperDeadlineBasis, GatekeeperPromotionSummary,
     GatekeeperStartupReconciliation, WorkDb,
 };
 
@@ -27,31 +55,85 @@ fn default_available() -> AvailabilityCheck {
     Arc::new(|| false)
 }
 
+/// Running totals for one follow-up backlog drain, from the first pass that
+/// found backlog until nothing is waiting or active.
+struct BacklogDrain {
+    started_at: i64,
+    enqueued: usize,
+    timed_out_queue_bound: usize,
+    timed_out_evaluation_deadline: usize,
+    last_logged: Option<(usize, usize, usize, usize, usize)>,
+}
+
 #[derive(bon::Builder)]
 pub struct GatekeeperTimeoutSweep {
     pub work_db: Arc<WorkDb>,
     pub feature_flags: Arc<FeatureFlagsStore>,
+    /// Queued deadline from enqueue, used when `gatekeeper_pickup_deadlines`
+    /// is off.
     #[builder(default = GATEKEEPER_QUEUED_DEADLINE_SECS)]
     pub queued_deadline_secs: i64,
+    /// Queue bound from enqueue, used when `gatekeeper_pickup_deadlines` is on.
+    #[builder(default = GATEKEEPER_QUEUE_BOUND_SECS)]
+    pub queue_bound_secs: i64,
+    /// Evaluation deadline: from enqueue when `gatekeeper_pickup_deadlines`
+    /// is off, from coordinator pickup when it is on.
     #[builder(default = GATEKEEPER_EVALUATION_DEADLINE_SECS)]
     pub evaluation_deadline_secs: i64,
+    /// Maximum active (`queued` plus `evaluating`) follow-up events the
+    /// backlog enqueuer keeps at once.
+    #[builder(default = FOLLOWUP_BACKLOG_MAX_ACTIVE_EVENTS)]
+    pub followup_backlog_max_active: usize,
     #[builder(default = default_available())]
     pub is_available: AvailabilityCheck,
     pub on_cancel: Option<CancelHook>,
     pub on_promoted: Option<PromotedHook>,
     pub publisher: Option<Arc<dyn boss_execution_contracts::ExecutionPublisher>>,
+    #[builder(skip)]
+    backlog_drain: Mutex<Option<BacklogDrain>>,
 }
 
-struct SweepOutcome(usize);
+/// What one sweep pass did, split by which bound fired.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SweepReport {
+    /// Total events promoted to passthrough, for any reason.
+    pub promoted: usize,
+    /// Events that failed open from `queued` (queue deadline or queue bound).
+    pub timed_out_queued: usize,
+    /// Events that failed open from `evaluating`.
+    pub timed_out_evaluating: usize,
+}
 
-impl crate::sweep_loop::SweepOutcome for SweepOutcome {
+impl SweepReport {
+    fn from_promoted(promoted: &[GatekeeperPromotionSummary]) -> Self {
+        let mut report = Self {
+            promoted: promoted.len(),
+            ..Self::default()
+        };
+        for summary in promoted {
+            if summary.disposition != boss_protocol::GatekeeperDisposition::PassthroughTimeout {
+                continue;
+            }
+            match summary.prior_state {
+                GatekeeperEventState::Queued => report.timed_out_queued += 1,
+                GatekeeperEventState::Evaluating => report.timed_out_evaluating += 1,
+                _ => {}
+            }
+        }
+        report
+    }
+}
+
+impl crate::sweep_loop::SweepOutcome for SweepReport {
     fn has_activity(&self) -> bool {
-        self.0 > 0
+        self.promoted > 0
     }
 
     fn log(&self) {
         tracing::warn!(
-            promoted = self.0,
+            promoted = self.promoted,
+            timed_out_queued = self.timed_out_queued,
+            timed_out_evaluating = self.timed_out_evaluating,
             "gatekeeper timeout sweep: promoted active events to fail-open passthrough",
         );
     }
@@ -70,7 +152,7 @@ pub fn spawn_loop_with_interval(
         let sweep = sweep.clone();
         async move {
             let now = boss_engine_utils::epoch_time::now_epoch_secs();
-            SweepOutcome(sweep.run_pass(now).await)
+            sweep.run_pass_report(now).await
         }
     })
 }
@@ -83,6 +165,23 @@ impl GatekeeperTimeoutSweep {
                 .is_enabled(boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG)
         } else {
             self.feature_flags.is_enabled("background_coordinator")
+        }
+    }
+
+    /// Deadline basis, queue bound and evaluation deadline for this pass.
+    fn deadlines(&self) -> (GatekeeperDeadlineBasis, i64, i64) {
+        if self.feature_flags.is_enabled(GATEKEEPER_PICKUP_DEADLINES_FLAG) {
+            (
+                GatekeeperDeadlineBasis::Pickup,
+                self.queue_bound_secs,
+                self.evaluation_deadline_secs,
+            )
+        } else {
+            (
+                GatekeeperDeadlineBasis::Enqueue,
+                self.queued_deadline_secs,
+                self.evaluation_deadline_secs,
+            )
         }
     }
 
@@ -107,10 +206,12 @@ impl GatekeeperTimeoutSweep {
         }
 
         let mut disabled_promoted = self.promote_disabled_feature_events();
-        let mut reconciliation = match self.work_db.reconcile_gatekeeper_events_on_startup(
+        let (basis, queued_bound, evaluation_deadline) = self.deadlines();
+        let mut reconciliation = match self.work_db.reconcile_gatekeeper_events_on_startup_with_basis(
             now_epoch,
-            self.queued_deadline_secs,
-            self.evaluation_deadline_secs,
+            basis,
+            queued_bound,
+            evaluation_deadline,
         ) {
             Ok(reconciliation) => reconciliation,
             Err(err) => {
@@ -137,11 +238,8 @@ impl GatekeeperTimeoutSweep {
                     .retain(|e| !promoted_ids.contains(e.id.as_str()));
                 reconciliation.promoted.extend(followup_promoted);
             }
-        } else if let Err(err) = self.work_db.enqueue_pending_followup_batches() {
-            tracing::warn!(
-                ?err,
-                "gatekeeper startup recovery: failed to enqueue pending follow-up batches"
-            );
+        } else {
+            self.enqueue_followup_backlog(now_epoch, &reconciliation.promoted);
         }
         disabled_promoted.append(&mut reconciliation.promoted);
         reconciliation.promoted = disabled_promoted;
@@ -159,31 +257,35 @@ impl GatekeeperTimeoutSweep {
     /// Execute one sweep pass at `now_epoch`. Returns the number of events
     /// promoted to passthrough.
     pub async fn run_pass(&self, now_epoch: i64) -> usize {
+        self.run_pass_report(now_epoch).await.promoted
+    }
+
+    /// Execute one sweep pass at `now_epoch` and report what fired.
+    pub async fn run_pass_report(&self, now_epoch: i64) -> SweepReport {
         let promoted = if !self.is_any_gatekeeper_active() {
             match self.work_db.promote_all_active_gatekeeper_events_unavailable() {
                 Ok(promoted) => promoted,
                 Err(err) => {
                     tracing::error!(?err, "gatekeeper timeout sweep: unavailable promotion failed");
-                    return 0;
+                    return SweepReport::default();
                 }
             }
         } else {
             let mut promoted = self.promote_disabled_feature_events();
-            promoted = match self.work_db.promote_overdue_gatekeeper_events(
+            let (basis, queued_bound, evaluation_deadline) = self.deadlines();
+            match self.work_db.promote_overdue_gatekeeper_events_with_basis(
                 now_epoch,
-                self.queued_deadline_secs,
-                self.evaluation_deadline_secs,
+                basis,
+                queued_bound,
+                evaluation_deadline,
             ) {
-                Ok(mut overdue) => {
-                    promoted.append(&mut overdue);
-                    promoted
-                }
+                Ok(mut overdue) => promoted.append(&mut overdue),
                 Err(err) => {
                     tracing::error!(?err, "gatekeeper timeout sweep: overdue promotion failed");
                     self.notify_promoted(&promoted).await;
-                    return promoted.len();
+                    return SweepReport::from_promoted(&promoted);
                 }
-            };
+            }
             if !self.is_followup_triage_active() {
                 match self.work_db.promote_active_followup_gatekeeper_events_unavailable() {
                     Ok(followup_promoted) => promoted.extend(followup_promoted),
@@ -194,16 +296,99 @@ impl GatekeeperTimeoutSweep {
                         );
                     }
                 }
-            } else if let Err(err) = self.work_db.enqueue_pending_followup_batches() {
-                tracing::warn!(
-                    ?err,
-                    "gatekeeper timeout sweep: failed to enqueue pending follow-up batches"
-                );
+            } else {
+                // After the overdue promotion above, so events that just failed
+                // open free their slots for the next batch.
+                self.enqueue_followup_backlog(now_epoch, &promoted);
             }
             promoted
         };
         self.notify_promoted(&promoted).await;
-        promoted.len()
+        SweepReport::from_promoted(&promoted)
+    }
+
+    /// Enqueue the next paced batch of pending follow-up groups and log drain
+    /// progress. `promoted` is what this pass already failed open, used to
+    /// attribute timeouts to the bound that fired.
+    fn enqueue_followup_backlog(&self, now_epoch: i64, promoted: &[GatekeeperPromotionSummary]) {
+        let progress = match self
+            .work_db
+            .enqueue_pending_followup_batches(self.followup_backlog_max_active)
+        {
+            Ok(progress) => progress,
+            Err(err) => {
+                tracing::warn!(
+                    ?err,
+                    "gatekeeper timeout sweep: failed to enqueue pending follow-up batches"
+                );
+                return;
+            }
+        };
+        self.record_backlog_progress(now_epoch, &progress, promoted);
+    }
+
+    fn record_backlog_progress(
+        &self,
+        now_epoch: i64,
+        progress: &FollowupBacklogProgress,
+        promoted: &[GatekeeperPromotionSummary],
+    ) {
+        let (mut timed_out_queue, mut timed_out_evaluation) = (0usize, 0usize);
+        for summary in promoted {
+            if summary.trigger_kind != GatekeeperTriggerKind::FollowupProposals
+                || summary.disposition != boss_protocol::GatekeeperDisposition::PassthroughTimeout
+            {
+                continue;
+            }
+            match summary.prior_state {
+                GatekeeperEventState::Queued => timed_out_queue += 1,
+                GatekeeperEventState::Evaluating => timed_out_evaluation += 1,
+                _ => {}
+            }
+        }
+        let mut guard = self.backlog_drain.lock().expect("backlog drain mutex poisoned");
+        if guard.is_none() && progress.enqueued.is_empty() && progress.remaining == 0 {
+            return;
+        }
+        let drain = guard.get_or_insert_with(|| BacklogDrain {
+            started_at: now_epoch,
+            enqueued: 0,
+            timed_out_queue_bound: 0,
+            timed_out_evaluation_deadline: 0,
+            last_logged: None,
+        });
+        drain.enqueued += progress.enqueued.len();
+        drain.timed_out_queue_bound += timed_out_queue;
+        drain.timed_out_evaluation_deadline += timed_out_evaluation;
+        let evaluated = self
+            .work_db
+            .count_followup_events_resolved_since(drain.started_at)
+            .unwrap_or(0);
+        let snapshot = (
+            drain.enqueued,
+            progress.remaining,
+            evaluated,
+            drain.timed_out_queue_bound,
+            drain.timed_out_evaluation_deadline,
+        );
+        let finished = progress.remaining == 0 && progress.active == 0;
+        if drain.last_logged != Some(snapshot) || finished {
+            tracing::info!(
+                enqueued_now = progress.enqueued.len(),
+                enqueued_total = drain.enqueued,
+                active = progress.active,
+                remaining_backlog = progress.remaining,
+                evaluated = evaluated,
+                timed_out_queue_bound = drain.timed_out_queue_bound,
+                timed_out_evaluation_deadline = drain.timed_out_evaluation_deadline,
+                finished,
+                "gatekeeper follow-up backlog batch progress",
+            );
+            drain.last_logged = Some(snapshot);
+        }
+        if finished {
+            *guard = None;
+        }
     }
 
     fn is_any_gatekeeper_active(&self) -> bool {
@@ -267,6 +452,9 @@ impl GatekeeperTimeoutSweep {
         }
     }
 }
+
+#[cfg(test)]
+mod backlog_tests;
 
 #[cfg(test)]
 mod tests {

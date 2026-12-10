@@ -264,8 +264,12 @@ pub const GATEKEEPER_STORM_WINDOW_SECS: i64 = 60 * 60;
 /// traces before enabling `background_coordinator`.
 pub const DEFAULT_GATEKEEPER_QUEUED_DEADLINE_SECS: i64 = 180;
 
-/// Evaluating deadline (seconds, measured from `created_at`) before an
-/// in-flight gatekeeper evaluation fails open.
+/// Evaluating deadline (seconds) before an in-flight gatekeeper evaluation
+/// fails open. Measured from `created_at` by default; when
+/// `gatekeeper_pickup_deadlines` is enabled it is measured from `started_at`
+/// (the moment the background coordinator picked the event up) instead, and
+/// time spent queued is bounded separately by
+/// [`DEFAULT_GATEKEEPER_QUEUE_BOUND_SECS`].
 ///
 /// Provisional fixture-calibrated default (`300`s): calibrated from the
 /// real-table fixture baseline peak question-to-answer / `task_status_audit`
@@ -275,6 +279,28 @@ pub const DEFAULT_GATEKEEPER_QUEUED_DEADLINE_SECS: i64 = 180;
 /// unit tests and must be verified during acceptance before enabling
 /// `background_coordinator`.
 pub const DEFAULT_GATEKEEPER_EVALUATION_DEADLINE_SECS: i64 = 300;
+
+/// Queue bound (seconds, measured from `created_at`) before a *queued*
+/// gatekeeper event fails open when pickup-based deadlines are enabled
+/// (`gatekeeper_pickup_deadlines`).
+///
+/// This is the safety net for a dead or stuck coordinator, not a pacing
+/// budget: an event only waits this long if nothing picked it up at all. It is
+/// deliberately much longer (`900`s, five times
+/// [`DEFAULT_GATEKEEPER_QUEUED_DEADLINE_SECS`]) so a burst the coordinator is
+/// still working through is not passed through untriaged. The evaluation
+/// deadline ([`DEFAULT_GATEKEEPER_EVALUATION_DEADLINE_SECS`]) is a separate
+/// bound that starts at pickup (`started_at`).
+pub const DEFAULT_GATEKEEPER_QUEUE_BOUND_SECS: i64 = 900;
+
+/// Maximum number of `followup_proposals` gatekeeper events (`queued` plus
+/// `evaluating`) the backlog sweep keeps active at once.
+///
+/// When many follow-up groups become eligible together (the triage flag turning
+/// on, an engine restart, a backlog sweep), the sweep tops the active set up to
+/// this size, oldest group first, each pass instead of enqueuing everything.
+/// `4` keeps the last queued event within a few coordinator turns of pickup.
+pub const DEFAULT_FOLLOWUP_BACKLOG_MAX_ACTIVE_EVENTS: usize = 4;
 
 /// Cadence (seconds) of `gatekeeper_timeout_sweep`.
 pub const GATEKEEPER_TIMEOUT_SWEEP_INTERVAL_SECS: u64 = 15;

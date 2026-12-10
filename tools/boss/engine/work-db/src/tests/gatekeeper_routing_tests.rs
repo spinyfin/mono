@@ -2836,14 +2836,24 @@ fn enqueue_pending_followup_batches_picks_up_existing_open_groups_and_does_not_r
     assert!(db.list_gatekeeper_events_for_item(&origin.id).unwrap().is_empty());
 
     // Once triage is enabled, the sweep picks up the pending batch once.
-    let first = db.enqueue_pending_followup_batches().unwrap();
+    let first = db.enqueue_pending_followup_batches(usize::MAX).unwrap().enqueued;
     assert_eq!(first.len(), 1);
-    assert!(db.enqueue_pending_followup_batches().unwrap().is_empty());
+    assert!(
+        db.enqueue_pending_followup_batches(usize::MAX)
+            .unwrap()
+            .enqueued
+            .is_empty()
+    );
 
     // If that event fails open (passthrough), the sweep does NOT re-enqueue in a loop.
     db.promote_gatekeeper_event_passthrough(&first[0], GatekeeperDisposition::PassthroughTimeout)
         .unwrap();
-    assert!(db.enqueue_pending_followup_batches().unwrap().is_empty());
+    assert!(
+        db.enqueue_pending_followup_batches(usize::MAX)
+            .unwrap()
+            .enqueued
+            .is_empty()
+    );
 }
 
 #[path = "gatekeeper_withdrawal_tests.rs"]
