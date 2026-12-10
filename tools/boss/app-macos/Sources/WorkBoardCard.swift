@@ -185,6 +185,7 @@ struct WorkBoardCardItem: View {
                 onOpenTerminal: onOpenTerminal,
                 onPresentMergeConfirmation: { model.presentInitialMergeConfirmation(for: task.id) },
                 onMergeWhenReady: onMergeWhenReady,
+                repairReviewActions: snapshot.showsMergeWhenReady && !isRequestingMerge ? model.repairReviewActions(for: task) : nil,
                 isRequestingMerge: isRequestingMerge,
                 onOpenReviewGuide: onOpenReviewGuide,
                 onRetryReviewGuide: onRetryReviewGuide,
@@ -488,6 +489,7 @@ struct WorkBoardCardView: View, @MainActor Equatable {
     var onPresentMergeConfirmation: (() -> Void)? = nil
     /// Invoked after the user confirms "Merge When Ready".
     var onMergeWhenReady: (() -> Void)? = nil
+    var repairReviewActions: MergeRepairReviewActions? = nil
     var isRequestingMerge = false
     /// Invoked when the user taps the review-guide document button. `nil`
     /// hides it (also gated by `snapshot.reviewGuidePresentation`).
@@ -590,6 +592,7 @@ struct WorkBoardCardView: View, @MainActor Equatable {
             .equatable()
             WorkBoardCardStatusRow(
                 statuses: snap.statuses,
+                repairReviewActions: repairReviewActions,
                 onCheckWorker: onCheckWorker,
                 onFocusAgent: onFocusAgent,
                 onRevealFindings: onRevealAIReviewFindings,

@@ -252,8 +252,9 @@ Name the changed behavior, not merely that files or SHAs changed. Review all fil
 Write a plain-language one-sentence verdict (at most 180 characters, no lists, no colon or semicolon, no before patch or after patch jargon). Sentence punctuation followed by whitespace ends a sentence unless inside backticks; dots within paths or versions do not. \
 Say the conflict fix or before/after the fix, never use patch-comparison jargon. \
 List each affected file as its own item with file (an exact path from the PR), \
-and detail (one short clause, at most 140 characters) \
-with kind removed_test, changed_test, reverted_docs, behavior_change, or other \
+and detail (one short clause, at most 140 characters including spaces, punctuation and backticks). \
+Put longer explanations in primary_concern, not in detail. Never put before patch or after patch in a detail. \
+Use kind removed_test, changed_test, reverted_docs, behavior_change, or other \
 (dropped or changed tests, reverted docs, behavior changes). Put the main reason a \
 person should look in primary_concern (empty when equivalent). Wrap test names, \
 function names and SHAs in backticks within detail text. Keep file fields as bare \
@@ -318,7 +319,7 @@ async fn assess_comparison(
         let error = match reviewer.review(prompt).await {
             StructuredCallOutcome::Success(reply) => match parse_decision(&reply, comparison) {
                 Ok(decision) => return Ok(decision),
-                Err(error) => format!("{error} {}", unvalidated_reply(&reply)),
+                Err(error) => error,
             },
             StructuredCallOutcome::InvalidOutput(error) => error,
             other if other.is_transient() => return Err(TransientFailure(other.detail())),
@@ -330,7 +331,15 @@ async fn assess_comparison(
             }
         };
         if attempt == MALFORMED_REPLY_RETRIES {
-            return Ok(Decision::NeedsReview(with_changed_files(error, &changed_files)));
+            return Ok(Decision::StructuredNeedsReview(MergeRepairReview {
+                summary: "Automatic review could not produce a usable result.".into(),
+                primary_concern: Some("Automatic review could not produce a usable result after three attempts. Merging is paused because the conflict fix has not been verified.".into()),
+                items: changed_files.iter().map(|file| MergeRepairReviewItem {
+                    file: file.clone(),
+                    description: "Changed since approval; compare the conflict fix with the approved behavior".into(),
+                }).collect(),
+                detail: "The automatic reviewer repeatedly returned an unusable explanation. Inspect the listed changes against the approved behavior, then accept the fix and request the merge or request a revision.".into(),
+            }));
         }
         prompt = format!(
             "{original_prompt}\n\nThe previous reply failed validation. Correct it and call {TOOL_NAME} again. \
@@ -481,6 +490,7 @@ fn parse_decision(reply: &Reply, comparison: &RangeDiff) -> Result<Decision, Str
     }
     let mut review = MergeRepairReview {
         summary: verdict.into(),
+        primary_concern: (!reply.primary_concern.trim().is_empty()).then(|| reply.primary_concern.trim().into()),
         items: reply
             .differences
             .iter()
@@ -497,8 +507,10 @@ fn parse_decision(reply: &Reply, comparison: &RangeDiff) -> Result<Decision, Str
         review.items.iter().map(|item| &item.file).collect::<HashSet<_>>().len()
     );
     let summary = std::mem::replace(&mut review.summary, fallback_summary.clone());
-    if !review.is_valid() {
-        return Err("Repair review must use short per-file descriptions and valid file paths.".into());
+    for item in &review.items {
+        if let Some(error) = item.validation_error() {
+            return Err(error);
+        }
     }
     review.summary = summary;
     if !review.is_valid() {
@@ -560,17 +572,6 @@ fn format_explanation(reply: &Reply, authored_files: &[String]) -> String {
             lines.join("\n")
         }
     }
-}
-
-fn unvalidated_reply(reply: &Reply) -> String {
-    let decision = match reply.decision {
-        Verdict::Equivalent => "equivalent",
-        Verdict::NeedsReview => "needs_review",
-    };
-    format!(
-        "Unvalidated model reply: decision={decision}, {}",
-        serde_json::to_string(reply).expect("serializable reply")
-    )
 }
 
 #[cfg(test)]

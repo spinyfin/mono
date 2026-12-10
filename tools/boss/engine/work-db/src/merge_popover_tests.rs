@@ -87,7 +87,7 @@ fn current_conflict_wins_over_historical_resolution_and_review() {
     assert_eq!(actual.summary, "Merge: conflict needs attention");
     assert_eq!(
         actual.detail,
-        "The pull request could not merge because of a conflict. Resolve the conflict, then request the merge again."
+        "The pull request conflicts with its base branch.\nOpen the pull request’s conflict list and compare both versions of each listed file. Resolve the conflicts, then request the merge again."
     );
     assert!(!actual.detail.contains("0610e17"));
     assert!(!actual.detail.contains("cleared"));
@@ -285,7 +285,10 @@ fn merge_review_preserves_full_finding_and_removes_presentation_prefixes() {
     assert_eq!(result.summary, "Merge: review needed");
     assert_eq!(
         result.detail,
-        "The conflict fix needs your review before merging.\nReview these changes, then request the merge again."
+        format!(
+            "{}\nCompare the conflict-fix commits with the approved changes. Accept the fix and request the merge, or request a revision.",
+            finding.trim()
+        )
     );
     let review = result.repair_review.as_ref().unwrap();
     assert!(review.items.is_empty());
@@ -660,6 +663,7 @@ fn persisted_review_payload_is_bound_to_the_reviewed_head() {
     drop(conn);
     db.claim_merge_repair_review("request", "repaired").unwrap();
     let review = boss_protocol::MergeRepairReview {
+        primary_concern: Some("The fix allows requests that the approved changes rejected.".into()),
         summary: "The conflict fix changed behavior in 20 files and needs your review before merging.".into(),
         items: (0..20)
             .map(|i| boss_protocol::MergeRepairReviewItem {
@@ -686,8 +690,8 @@ fn persisted_review_payload_is_bound_to_the_reviewed_head() {
     assert_eq!(
         payload["detail"],
         format!(
-            "{}\nReview these changes, then request the merge again.",
-            review.summary
+            "{}\nInspect the file differences below. Accept the fix and request the merge, or request a revision.",
+            review.primary_concern.as_deref().unwrap()
         )
     );
     assert_eq!(payload["repair_review"]["items"].as_array().unwrap().len(), 20);
@@ -730,7 +734,9 @@ fn unclassified_review_does_not_claim_a_conflict_fix() {
     let result = resolve(&task, None);
     assert_eq!(
         result.detail,
-        "The latest changes need your review before merging.\nReview these changes, then request the merge again."
+        format!(
+            "{detail}\nCompare the conflict-fix commits with the approved changes. Accept the fix and request the merge, or request a revision."
+        )
     );
     assert_eq!(result.repair_review.unwrap().detail, detail);
 }
@@ -751,7 +757,7 @@ fn unspecified_review_again_cause_is_neutral_and_actionable() {
     assert!(
         result
             .detail
-            .contains("Review these changes, then request the merge again.")
+            .contains("Accept the fix and request the merge, or request a revision.")
     );
 }
 
@@ -1078,4 +1084,82 @@ fn ended_request_does_not_hide_a_hold_on_an_unreviewed_head() {
         let result = resolve(&task, Some(&runtime));
         assert_eq!(result.summary, "Merge: AI review has not started", "{review_state}");
     }
+}
+
+#[test]
+fn legacy_invalid_model_output_never_reaches_merge_ui() {
+    for raw in [
+        r#"Repair review must use short per-file descriptions and valid file paths. Unvalidated model reply: decision=needs_review, {"decision":"needs_review","verdict":"secret raw reply"}"#,
+        r#"tool input did not match the expected schema. Unvalidated model output: {"decision":"needs_review"}"#,
+    ] {
+        let mut task = card();
+        intent(
+            &mut task,
+            "needs_review",
+            Some(&format!("Review before merging: {raw}")),
+        );
+        let result = resolve(&task, None);
+        let wire = serde_json::to_string(&result).unwrap();
+        assert!(result.detail.contains("could not produce a usable result"));
+        assert!(result.detail.contains("Merging is paused"));
+        assert!(!wire.contains("Unvalidated model"));
+        assert!(!wire.contains("secret raw reply"));
+        assert!(!wire.contains("decision"));
+    }
+}
+
+#[test]
+fn conflict_and_blocked_states_identify_the_failure_and_where_to_look() {
+    let mut task = card();
+    task.pr_mergeable_state = Some("conflicting".into());
+    task.blocked_reason = Some("merge_conflict".into());
+    task.blocked_detail = Some("Both branches changed src/enrollment.rs enrollment rules.".into());
+    let result = resolve(&task, None);
+    assert!(result.detail.contains("src/enrollment.rs"));
+    assert!(result.detail.contains("conflict list"));
+    task.pr_mergeable_state = Some("mergeable".into());
+    intent(&mut task, "invalidated", None);
+    task.merge_intent.as_mut().unwrap().reason = Some(MERGE_INTENT_REASON_BLOCKED.into());
+    task.blocked_detail = Some("The repair needs a decision about enrollment rules.".into());
+    let result = resolve(&task, None);
+    assert!(result.detail.contains("decision about enrollment rules"));
+    assert!(result.detail.contains("blocking question or failure"));
+}
+
+#[test]
+fn blocked_and_failed_repairs_preserve_the_specific_reason() {
+    let mut task = card();
+    task.has_in_progress_revision = true;
+    task.in_revision_blocked_only = true;
+    task.in_progress_revision_status = Some(Box::new(
+        boss_protocol::StatusReasonSummary::builder()
+            .tone("attention")
+            .summary("A choice is needed")
+            .detail("Choose whether src/enrollment.rs keeps the new enrollment rule.")
+            .build(),
+    ));
+    let result = resolve(&task, None);
+    assert!(result.detail.contains("src/enrollment.rs"));
+    assert!(result.detail.contains("Open the blocked revision"));
+    task.has_in_progress_revision = false;
+    task.merge_queue_detail =
+        Some(r#"{"source":"conflict_resolution","paused_label":"Automatic conflict resolution failed."}"#.into());
+    task.blocked_reason = Some("merge_conflict".into());
+    task.blocked_detail = Some("The two enrollment rules in src/enrollment.rs could not be reconciled.".into());
+    let result = resolve(&task, None);
+    assert!(result.detail.contains("Automatic conflict resolution failed"));
+    assert!(result.detail.contains("src/enrollment.rs could not be reconciled"));
+    assert!(result.detail.contains("Open the conflict revision"));
+}
+
+#[test]
+fn conflict_messages_do_not_reuse_unrelated_block_details() {
+    let mut task = card();
+    task.pr_mergeable_state = Some("conflicting".into());
+    task.blocked_reason = Some("ci_failure".into());
+    task.blocked_detail = Some("An earlier check could not download its dependencies.".into());
+    assert!(!resolve(&task, None).detail.contains("download"));
+    task.merge_queue_detail =
+        Some(r#"{"source":"conflict_resolution","paused_label":"Automatic conflict resolution failed."}"#.into());
+    assert!(!resolve(&task, None).detail.contains("download"));
 }

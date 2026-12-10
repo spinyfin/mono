@@ -86,6 +86,8 @@ pub const MERGE_INTENT_REASON_REMERGE_UNANSWERED: &str = "remerge_unanswered";
 #[serde(deny_unknown_fields)]
 pub struct MergeRepairReview {
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_concern: Option<String>,
     pub items: Vec<MergeRepairReviewItem>,
     pub detail: String,
 }
@@ -99,10 +101,22 @@ pub struct MergeRepairReviewItem {
 
 impl MergeRepairReview {
     pub fn fallback(detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        // Old attempts stored rejected model output in their human explanation.
+        // Never forward that output to a card or detail window on read.
+        let detail = if detail.contains("Unvalidated model reply:")
+            || detail.contains("Unvalidated model output:")
+            || detail.trim_start().starts_with('{')
+        {
+            "Automatic review could not produce a usable result. Merging is paused because the conflict fix has not been verified. Compare the conflict-fix commits with the approved changes, then accept the fix and request the merge or request a revision.".into()
+        } else {
+            detail
+        };
         Self {
             summary: "The conflict fix needs your review before merging.".into(),
+            primary_concern: (!detail.trim().is_empty()).then(|| detail.clone()),
             items: Vec::new(),
-            detail: detail.into(),
+            detail,
         }
     }
 
@@ -111,12 +125,24 @@ impl MergeRepairReview {
         compact_review_text(&self.summary, 180)
             && !self.summary.contains([';', ':'])
             && summary_sentence_count(&self.summary) <= 1
-            && self.items.iter().all(|item| {
-                !item.file.is_empty()
-                    && item.file.chars().count() <= 512
-                    && !item.file.contains(['\n', '\r', '`'])
-                    && compact_review_text(&item.description, 140)
-            })
+            && self.items.iter().all(|item| item.validation_error().is_none())
+    }
+}
+
+impl MergeRepairReviewItem {
+    /// Field-specific feedback lets the reviewer fix a clause without losing evidence.
+    pub fn validation_error(&self) -> Option<String> {
+        if self.file.is_empty() || self.file.chars().count() > 512 || self.file.contains(['\n', '\r', '`']) {
+            return Some("Use a bare repository path of at most 512 characters for each difference.".into());
+        }
+        if !compact_review_text(&self.description, 140) {
+            return Some(format!(
+                "Difference for {} must be a non-empty single line of at most 140 characters (received {}), without before/after patch jargon. Shorten the clause, retaining the specific behavior change.",
+                self.file,
+                self.description.chars().count()
+            ));
+        }
+        None
     }
 }
 

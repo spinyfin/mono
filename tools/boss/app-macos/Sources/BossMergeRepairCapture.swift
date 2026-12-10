@@ -13,7 +13,8 @@ enum BossMergeRepairCapture {
                 .init(file: oversized ? String(repeating: "long_path/", count: 100) + "file.rs" : "tools/boss/engine/work-db/src/feature_\(index).rs",
                       description: oversized ? String(repeating: "Changed which requests can resume. ", count: 100) : "Allows previously rejected requests to resume")
             },
-            detail: "Full review evidence stays in the detail view. " + String(repeating: "Additional comparison evidence. ", count: 100)
+            detail: "Compare the changed request handling with the original approval.",
+            primaryConcern: "The conflict fix allows requests that the approved changes rejected."
         )
     }
 
@@ -24,13 +25,21 @@ enum BossMergeRepairCapture {
                             deletedAt: nil, createdAt: "", updatedAt: "")
         let review = review(count: count, oversized: oversized)
         task.mergePopoverStatus = WorkMergePopoverStatus(
-            repairReview: review, summary: "Merge: review needed", detail: review.summary + "\nReview these changes, then request the merge again.", tone: "attention"
+            repairReview: review, summary: "Merge: review needed", detail: (review.primaryConcern ?? review.summary) + "\nInspect the file differences below. Accept the fix and request the merge, or request a revision.", tone: "attention"
         )
         return WorkCardStatus.build(task: task, context: WorkCardSnapshotContext(column: .review)).first { $0.id == .merge }!
     }
 
     static func start(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
+        if CommandLine.arguments.contains("--capture-merge-review-details") {
+            let detailWindow = MergeRepairReviewWindow.makeWindow(
+                review: reportedReview, prURL: URL(string: "https://github.com/spinyfin/mono/pull/4502"),
+                actions: MergeRepairReviewActions(workItemID: "fixture", presentConfirmation: {}, merge: {}, requestRevision: {})
+            )
+            capture(detailWindow, path: path)
+            return
+        }
         let view = VStack(alignment: .leading, spacing: 16) {
             Text("Conflict fix review popovers").font(.title2.bold())
             HStack(alignment: .top, spacing: 16) {
@@ -50,6 +59,28 @@ enum BossMergeRepairCapture {
                                      styleMask: [.titled], backing: .buffered, defer: false)
         captureWindow.title = "Boss [agent capture]"
         captureWindow.contentView = NSHostingView(rootView: view)
+        capture(captureWindow, path: path)
+    }
+
+    static var reportedReview: WorkMergeRepairReview {
+        let paths = ["tools/boss/protocol/src/types/task.rs", "tools/boss/app-macos/Sources/Models.swift",
+                     "tools/boss/app-macos/Sources/WorkCardStatus.swift", "tools/boss/engine/work-db/src/merge_popover.rs",
+                     "tools/boss/engine/work-db/src/merge_popover_tests.rs", "tools/boss/engine/merge-intent-review/src/omitted_patch_tests.rs"]
+        let descriptions = ["Retains `repair_review` on `MergePopoverStatus`",
+                            "Keeps decoding the structured repair-review payload",
+                            "Keeps structured review presentation on merge icons",
+                            "Keeps populating structured repair-review details",
+                            "Retains coverage for structured review payloads",
+                            "Retains tests that expect structured repair reviews"]
+        return WorkMergeRepairReview(
+            summary: "The conflict fix retained structured repair reviews.",
+            items: zip(paths, descriptions).map { .init(file: $0.0, description: $0.1) },
+            detail: "Check whether retaining this field and its rendering is intended before accepting the conflict fix.",
+            primaryConcern: "The conflict fix kept main’s repair review field and rendering, which this PR removed."
+        )
+    }
+
+    private static func capture(_ captureWindow: NSWindow, path: String) {
         window = captureWindow
         DispatchQueue.main.asyncAfter(deadline: .now() + BossCaptureArgs.shared.captureAfter) {
             do {

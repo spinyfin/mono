@@ -23,18 +23,20 @@ final class MergeRepairReviewTests: XCTestCase {
         XCTAssertEqual(detail.tabbingMode, .disallowed)
     }
 
-    func testEnginePayloadCarriesItemsAndKeepsRawTextOutOfPopoverProse() throws {
+    func testEnginePayloadCarriesConcernAndPerFileEvidence() throws {
         let review = try XCTUnwrap(WorkMergePopoverStatus.parse([
             "summary": "Merge: review needed", "detail": "The conflict fix needs review.", "tone": "attention",
             "repair_review": ["summary": "The conflict fix needs review.", "items": [
                 ["file": "src/feature.rs", "description": "Allows more requests"],
-            ], "detail": "The AFTER patch contains raw model evidence."],
+            ], "detail": "The conflict fix changes request handling.", "primary_concern": "Previously rejected requests can resume."],
         ])?.repairReview)
         XCTAssertEqual(review.items.first?.file, "src/feature.rs")
-        XCTAssertEqual(review.detail, "The AFTER patch contains raw model evidence.")
+        XCTAssertEqual(review.detail, "The conflict fix changes request handling.")
+        XCTAssertEqual(review.primaryConcern, "Previously rejected requests can resume.")
         for count in [1, 5, 20] {
             let status = BossMergeRepairCapture.status(count: count)
-            XCTAssertTrue(status.detail.contains("Review these changes, then request the merge again."))
+            XCTAssertTrue(status.detail.contains("Accept the fix and request the merge, or request a revision."))
+            XCTAssertTrue(status.detail.contains("allows requests"))
             XCTAssertNil(status.findingSummary)
             XCTAssertTrue(status.findingDetails.isEmpty)
             XCTAssertEqual(status.repairReview?.visibleItems.count, min(5, count))
@@ -68,4 +70,52 @@ final class MergeRepairReviewTests: XCTestCase {
         XCTAssertLessThanOrEqual(abs(heights[2] - heights[1]), 40, "twenty items add only the remaining-count row")
         XCTAssertLessThan(heights[3], heights[1], "a huge item cannot become a text wall")
     }
+    func testFileLinksPointAtSpecificDiffsInThePullRequest() throws {
+        let item = WorkMergeRepairReview.Item(file: "src/feature.rs", description: "Changes enrollment")
+        let url = try XCTUnwrap(item.diffURL(prURL: URL(string: "https://github.com/example/repo/pull/42")))
+        XCTAssertEqual(url.path, "/example/repo/pull/42/files")
+        XCTAssertEqual(url.fragment, "diff-47b1fd015f1608a25132b6d4786cc415eba1290eba28719287d0fd7f2915d0b7")
+        XCTAssertNil(item.diffURL(prURL: nil))
+        XCTAssertNil(item.diffURL(prURL: URL(string: "file:///tmp/not-a-pr")))
+    }
+
+    func testReportedReviewDetailRendersConcernFilesAndDecisionControls() throws {
+        let review = BossMergeRepairCapture.reportedReview
+        XCTAssertEqual(review.items.count, 6)
+        XCTAssertTrue(try XCTUnwrap(review.primaryConcern).contains("which this PR removed"))
+        let window = MergeRepairReviewWindow.makeWindow(
+            review: review, prURL: URL(string: "https://github.com/spinyfin/mono/pull/4502"),
+            actions: MergeRepairReviewActions(workItemID: "fixture", presentConfirmation: {}, merge: {}, requestRevision: {})
+        )
+        defer { window.close() }
+        let view = try XCTUnwrap(window.contentView)
+        view.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        XCTAssertGreaterThan(bitmap.pixelsWide, 600)
+        XCTAssertGreaterThan(bitmap.pixelsHigh, 400)
+    }
+
+    func testDecisionActionsUseExistingMergeAndRevisionFlowAndRejectStaleReview() throws {
+        let model = ChatViewModel(socketPath: "/tmp/boss-repair-review-\(UUID().uuidString).sock")
+        var task = WorkTask(id: "repair", productID: "product", projectID: nil,
+                            kind: "chore", name: "Review fix", description: "", status: "in_review",
+                            priority: "medium", ordinal: nil, prURL: "https://github.com/example/repo/pull/1",
+                            deletedAt: nil, createdAt: "", updatedAt: "")
+        model.choresByProductID = ["product": [task]]
+        model.engine.simulateConnectedForTesting = true
+        var sends = 0
+        model.engine.outboundRecorder = { _ in sends += 1 }
+        let actions = model.repairReviewActions(for: task)
+        actions.requestRevision()
+        XCTAssertEqual(model.revisionComposerTaskID, task.id)
+        actions.merge()
+        XCTAssertEqual(sends, 1)
+        task.prURL = "https://github.com/example/repo/pull/2"
+        model.choresByProductID = ["product": [task]]
+        actions.merge()
+        XCTAssertEqual(sends, 1)
+        XCTAssertTrue(try XCTUnwrap(model.workErrorMessage).contains("Reopen the merge details"))
+    }
+
 }

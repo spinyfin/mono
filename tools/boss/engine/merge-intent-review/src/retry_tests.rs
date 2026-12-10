@@ -74,7 +74,7 @@ async fn malformed_replies_retry_with_feedback_and_can_return_equivalent() {
 }
 
 #[tokio::test]
-async fn persistent_malformed_replies_hold_with_unvalidated_verdict() {
+async fn persistent_malformed_replies_hold_without_exposing_model_output() {
     for (malformed, error) in [
         (reply(" \n ", &["feature.rs"]), "one-line verdict"),
         (reply(" Safe ", &[]), "affected files"),
@@ -84,22 +84,19 @@ async fn persistent_malformed_replies_hold_with_unvalidated_verdict() {
             "missing tool",
         ),
     ] {
-        let decoded = matches!(malformed, StructuredCallOutcome::Success(_));
         let model = Reviewer {
             replies: Mutex::new(VecDeque::from(vec![malformed; 3])),
             prompts: Mutex::new(vec![]),
         };
-        let Decision::NeedsReview(reason) = assess_comparison(&comparison(), &model).await.unwrap() else {
+        let Decision::StructuredNeedsReview(review) = assess_comparison(&comparison(), &model).await.unwrap() else {
             panic!("malformed output must never authorize a merge")
         };
-        assert!(reason.contains(error), "{reason}");
-        if decoded {
-            assert!(
-                reason.contains("Unvalidated model reply: decision=equivalent"),
-                "{reason}"
-            );
-            assert!(reason.contains("\"verdict\":"), "{reason}");
-        }
+        assert_eq!(review.summary, "Automatic review could not produce a usable result.");
+        assert_eq!(review.items[0].file, "feature.rs");
+        let wire = serde_json::to_string(&review).unwrap();
+        assert!(!wire.contains("Unvalidated model"));
+        assert!(!wire.contains("verdict"));
+        assert!(model.prompts.lock().unwrap()[1].contains(error));
         assert_eq!(model.prompts.lock().unwrap().len(), 3);
         assert!(model.replies.lock().unwrap().is_empty());
     }
@@ -139,6 +136,7 @@ Files:
         assess_comparison(&comparison(), &model).await.unwrap(),
         Decision::StructuredNeedsReview(MergeRepairReview {
             summary: expected.lines().next().unwrap().into(),
+            primary_concern: Some("Enrollment no longer matches the original PR change.".into()),
             items: vec![MergeRepairReviewItem {
                 file: "feature.rs".into(),
                 description: "Changes behavior".into(),
@@ -171,7 +169,7 @@ async fn transport_and_rate_limit_failures_during_retry_stay_transient() {
 }
 
 #[test]
-fn schema_constrains_verdict_and_files_and_preserves_raw_detail() {
+fn schema_constrains_verdict_and_files() {
     let properties = &repair_review_schema()["properties"];
     assert_eq!(properties["verdict"]["minLength"], 1);
     assert_eq!(properties["verdict"]["pattern"], "^[^\\r\\n]+$");
@@ -186,18 +184,11 @@ fn schema_constrains_verdict_and_files_and_preserves_raw_detail() {
         ])
     );
     assert_eq!(properties["files"]["minItems"], 1);
-    let StructuredCallOutcome::Success(reply) = reply(&format!(" {} ", "é".repeat(400)), &[]) else {
-        unreachable!()
-    };
-    let detail = unvalidated_reply(&reply);
-    // Raw diagnostics are retained for the attempt detail, never the intent sentence.
-    assert!(detail.contains(&"é".repeat(400)));
-    assert!(!MergeRepairReview::fallback(&detail).summary.contains(&"é".repeat(400)));
     assert_eq!(properties["verdict"]["maxLength"], 180);
 }
 
 #[tokio::test]
-async fn prose_partial_and_overlong_replies_fail_closed_and_preserve_details() {
+async fn prose_partial_and_overlong_replies_fail_closed_without_raw_details() {
     let base = json!({
         "decision": "needs_review", "verdict": "The conflict fix changes enrollment and needs review.",
         "differences": [{"kind": "behavior_change", "file": "feature.rs", "detail": "Enrolls every driver"}],
@@ -238,14 +229,14 @@ async fn prose_partial_and_overlong_replies_fail_closed_and_preserve_details() {
             replies: Mutex::new(VecDeque::from(vec![outcome; 3])),
             prompts: Mutex::new(vec![]),
         };
-        let Decision::NeedsReview(detail) = assess_comparison(&comparison(), &reviewer).await.unwrap() else {
+        let Decision::StructuredNeedsReview(review) = assess_comparison(&comparison(), &reviewer).await.unwrap() else {
             panic!("invalid reply must require review")
         };
-        let fallback = MergeRepairReview::fallback(&detail);
-        assert_eq!(fallback.summary, "The conflict fix needs your review before merging.");
-        assert!(fallback.items.is_empty());
-        assert_eq!(fallback.detail, detail);
-        assert!(!detail.is_empty());
+        assert!(review.is_valid());
+        assert_eq!(review.items[0].file, "feature.rs");
+        assert!(!review.detail.contains(&raw));
+        assert!(!review.detail.contains("decision"));
+        assert_eq!(reviewer.prompts.lock().unwrap().len(), 3);
     }
 }
 
@@ -285,4 +276,58 @@ fn ordinary_verdicts_preserve_equivalence_and_per_file_evidence() {
             assert_eq!(review.summary, verdict);
         }
     }
+}
+
+#[tokio::test]
+async fn retained_review_fields_validate_and_overlong_clauses_are_corrected() {
+    // A conflict fix can retain review fields that the approved PR removed.
+    // Valid repository paths must survive correction of an overlong clause.
+    let paths = [
+        "tools/boss/protocol/src/types/task.rs",
+        "tools/boss/app-macos/Sources/Models.swift",
+        "tools/boss/app-macos/Sources/WorkCardStatus.swift",
+        "tools/boss/engine/work-db/src/merge_popover.rs",
+        "tools/boss/engine/work-db/src/merge_popover_tests.rs",
+        "tools/boss/engine/merge-intent-review/src/omitted_patch_tests.rs",
+    ];
+    let patch = |content| {
+        json!({"merge_base_commit": {"sha": "base"}, "files": paths.iter().map(|path|
+        json!({"filename": path, "status": "modified", "patch": format!("@@ -1 +1 @@\n-old\n+{content}"), "additions": 1, "deletions": 1})
+    ).collect::<Vec<_>>()})
+    };
+    let comparison = RangeDiff::new(
+        source::parse_diff(&patch("approved"), "approved").unwrap(),
+        source::parse_diff(&patch("repaired"), "repaired").unwrap(),
+    );
+    let reply = Reply {
+        decision: Verdict::NeedsReview,
+        verdict: "The conflict fix retains the `repair_review` field on `MergePopoverStatus` and structured review rendering logic from main that the approved PR removed.".into(),
+        differences: paths.iter().enumerate().map(|(index, path)| Difference {
+            file: (*path).into(), kind: if index < 4 { DifferenceKind::BehaviorChange } else { DifferenceKind::ChangedTest },
+            detail: "Keeps the structured repair review that the approved PR removed".into(),
+        }).collect(),
+        primary_concern: "The conflict fix kept main’s repair review field and rendering, which this PR removed.".into(),
+        files: paths.iter().map(|path| (*path).into()).collect(),
+    };
+    let Decision::StructuredNeedsReview(expected) = parse_decision(&reply, &comparison).unwrap() else {
+        panic!("valid repository paths and compact descriptions must survive")
+    };
+    assert_eq!(expected.items.len(), 6);
+    let mut long = reply.clone();
+    long.differences[0].detail = "Retains the repair review field and its structured rendering. ".repeat(3);
+    let reviewer = Reviewer {
+        replies: Mutex::new(VecDeque::from([
+            StructuredCallOutcome::Success(long),
+            StructuredCallOutcome::Success(reply),
+        ])),
+        prompts: Mutex::new(vec![]),
+    };
+    assert_eq!(
+        assess_comparison(&comparison, &reviewer).await.unwrap(),
+        Decision::StructuredNeedsReview(expected)
+    );
+    let prompts = reviewer.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains(paths[0]));
+    assert!(prompts[1].contains("at most 140 characters (received 186)"));
 }

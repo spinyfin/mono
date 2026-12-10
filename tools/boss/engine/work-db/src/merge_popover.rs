@@ -78,11 +78,16 @@ fn repair_review_status(raw: &str) -> MergePopoverStatus {
 }
 
 fn review_status(review: boss_protocol::MergeRepairReview) -> MergePopoverStatus {
+    let inspect = if review.items.is_empty() {
+        "Compare the conflict-fix commits with the approved changes."
+    } else {
+        "Inspect the file differences below."
+    };
     MergePopoverStatus {
         summary: "Merge: review needed".into(),
         detail: format!(
-            "{}\nReview these changes, then request the merge again.",
-            review.summary
+            "{}\n{inspect} Accept the fix and request the merge, or request a revision.",
+            review.primary_concern.as_deref().unwrap_or(&review.summary)
         ),
         tone: "attention".into(),
         repair_review: Some(review),
@@ -111,6 +116,11 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
         );
     }
     let queue = task.merge_queue_state.as_deref();
+    let conflict_detail = task
+        .blocked_detail
+        .as_deref()
+        .filter(|_| task.blocked_reason.as_deref() == Some("merge_conflict"))
+        .unwrap_or("");
     let queue_detail = task
         .merge_queue_detail
         .as_deref()
@@ -189,8 +199,12 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
             "Boss updated the branch, but required checks still failed. Review the failing checks, then request the merge again.".to_owned()
         } else {
             with_action(
-                field("paused_label").unwrap_or("Automatic conflict resolution stopped."),
-                "Review the conflict resolution on the card, then request the merge again.",
+                &format!(
+                    "{} {}",
+                    field("paused_label").unwrap_or("Automatic conflict resolution stopped."),
+                    conflict_detail
+                ),
+                "Open the conflict revision and read its failure explanation and affected files. Resolve the remaining conflicts, then request the merge again.",
             )
         };
         return status("Merge: paused", &detail, "attention");
@@ -220,7 +234,10 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
         }
         return status(
             "Merge: conflict needs attention",
-            "The pull request could not merge because of a conflict. Resolve the conflict, then request the merge again.",
+            &with_action(
+                &format!("The pull request conflicts with its base branch. {}", conflict_detail),
+                "Open the pull request’s conflict list and compare both versions of each listed file. Resolve the conflicts, then request the merge again.",
+            ),
             "attention",
         );
     }
@@ -228,7 +245,13 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
         return if task.in_revision_blocked_only {
             status(
                 "Merge: changes need attention",
-                "Work on the requested changes is blocked. Open the revision to see what needs your attention.",
+                &with_action(
+                    task.in_progress_revision_status
+                        .as_deref()
+                        .map(|reason| reason.detail.as_deref().unwrap_or(&reason.summary))
+                        .unwrap_or("Work on the requested changes is blocked."),
+                    "Open the blocked revision and read its question or failure explanation. Resolve that issue so the repair can continue.",
+                ),
                 "attention",
             )
         } else {
@@ -491,7 +514,9 @@ pub(crate) fn resolve_ended_intent(
             };
             return status(
                 "Merge: review needed",
-                format!("{cause}\nReview these changes, then request the merge again."),
+                format!(
+                    "{cause}\nCompare commits added since your merge request with the approved changes, then request the merge again."
+                ),
                 "attention",
             );
         }
@@ -558,8 +583,13 @@ pub(crate) fn resolve_ended_intent(
         Some(MERGE_INTENT_REASON_BLOCKED) => {
             return status(
                 "Merge: request ended",
-                "The merge request ended because this item became blocked.\nUnblock this item, then request the merge again."
-                    .into(),
+                with_action(
+                    &format!(
+                        "The merge request ended because this item became blocked. {}",
+                        task.blocked_detail.as_deref().unwrap_or("")
+                    ),
+                    "Read the blocking question or failure on this card and its revision. Unblock this item after resolving that issue, then request the merge again.",
+                ),
                 "attention",
             );
         }
@@ -645,7 +675,7 @@ fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
         if lower.contains("the pr changed") || lower.contains("changed since the merge was requested") {
             return status(
                 "Merge: review needed",
-                "The pull request changed after the merge was requested.\nReview these changes, then request the merge again."
+                "The pull request changed after the merge was requested.\nCompare commits added since your merge request with the approved changes, then request the merge again."
                     .into(),
             );
         }
@@ -751,14 +781,14 @@ fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
         if lower.contains("repair review did not finish") {
             return status(
                 "Merge: review needed",
-                "Automatic review of the repair did not finish.\nReview these changes, then request the merge again."
+                "Automatic review of the repair did not finish, so the conflict fix has not been verified.\nCompare the conflict-fix commits with the approved behavior. Accept the fix and request the merge, or request a revision."
                     .into(),
             );
         }
         if lower.contains("repair review failed three times") {
             return status(
                 "Merge: review needed",
-                "Automatic review of the repair failed.\nReview these changes, then request the merge again.".into(),
+                "Automatic review of the repair failed after three attempts, so the conflict fix has not been verified.\nCompare the conflict-fix commits with the approved behavior. Accept the fix and request the merge, or request a revision.".into(),
             );
         }
         return repair_review_status(rest);
