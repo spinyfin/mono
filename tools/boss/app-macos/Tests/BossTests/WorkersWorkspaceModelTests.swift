@@ -309,7 +309,7 @@ final class WorkersWorkspaceModelAttachSlotRoutingTests: XCTestCase {
             }
         }
         XCTAssertEqual(Set(model.listHostedPanes().map(\.slotId)), Set(41...44))
-        guard case .failure(.internalFailure) = model.attachWorkerPane(makeAttachRequest(slot: 61)) else {
+        guard case .failure(.internalFailure) = model.attachWorkerPane(makeAttachRequest(slot: 69)) else {
             return XCTFail("slots outside every allocated range must be rejected")
         }
     }
@@ -616,14 +616,14 @@ final class WorkersWorkspaceModelPageTests: XCTestCase {
 
     func testUpperMainSlotsAreAcceptedAndOtherGapsRejected() {
         let model = WorkersWorkspaceModel()
-        for (index, slot) in [16, 17, 24, 25, 40, 41, 44, 45, 52, 53, 60].enumerated() {
+        for (index, slot) in [16, 17, 24, 25, 40, 41, 44, 45, 52, 53, 60, 61, 68].enumerated() {
             let result = model.attachWorkerPane(makeAttachRequest(slot: slot, runId: "run-ok-\(index)"))
             guard case .success = result else {
                 XCTFail("expected .success attaching slot \(slot), got \(result)")
                 return
             }
         }
-        for (index, slot) in [0, 61, 100, 199].enumerated() {
+        for (index, slot) in [0, 69, 100, 199].enumerated() {
             let result = model.attachWorkerPane(makeAttachRequest(slot: slot, runId: "run-bad-\(index)"))
             guard case .failure(.internalFailure) = result else {
                 XCTFail("expected .internalFailure attaching slot \(slot), got \(result)")
@@ -632,10 +632,10 @@ final class WorkersWorkspaceModelPageTests: XCTestCase {
         }
     }
 
-    func testIsMainSlotCoversExactlyTheTwoMainRanges() {
+    func testIsMainSlotCoversRegularAndOverflowRanges() {
         let main = (0...255).filter { WorkersWorkspaceModel.isMainSlot($0) }
-        XCTAssertEqual(main, Array(1...16) + Array(45...60))
-        XCTAssertEqual(main.count, WorkersWorkspaceModel.workerSlotCount)
+        XCTAssertEqual(main, Array(1...16) + Array(45...68))
+        XCTAssertEqual(main.count, WorkersWorkspaceModel.workerSlotCount + 8)
     }
 
     func testConfigureSlotsPublishesEnginePoolSizes() {

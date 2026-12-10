@@ -1328,3 +1328,11 @@ fn kiro_tail_without_sensitive_call_withholds_result_in_both_renderers() {
         assert!(rendered.contains("output withheld"), "{rendered}");
     }
 }
+
+#[test]
+fn agents_list_labels_overflow_slots() {
+    for slot in [60, 61, 68, 69, 200] {
+        let line = format_live_state_short(&worker(slot, "overflow-run", "Riker"), TmuxListEvidence::Missing);
+        assert_eq!(line.contains("overflow=true"), (61..=68).contains(&slot));
+    }
+}

@@ -27,9 +27,9 @@ fn every_legacy_slot_round_trips_and_classifies() {
 }
 
 #[test]
-fn upper_main_slots_decode_to_main_indexes_17_through_32() {
+fn upper_main_and_overflow_slots_round_trip() {
     let main = WorkerSlotPool::Local(DispatchPool::Main);
-    for slot in 45u8..=60 {
+    for slot in 45u8..=68 {
         let identity = WorkerSlotIdentity::from_legacy_slot(slot).unwrap();
         assert_eq!(identity.pool, main);
         assert_eq!(identity.index.get(), u32::from(slot) - 28);
@@ -51,19 +51,19 @@ fn upper_main_slots_decode_to_main_indexes_17_through_32() {
     ] {
         assert_eq!(WorkerSlotIdentity::from_legacy_slot(slot).unwrap().pool, pool, "{slot}");
     }
-    // Main index 33 has no legacy slot; it must not alias another range.
-    assert_eq!(WorkerSlotIdentity::new(main, 33).unwrap().to_legacy_slot(), None);
+    // Main index 41 has no legacy slot; it must not alias another range.
+    assert_eq!(WorkerSlotIdentity::new(main, 41).unwrap().to_legacy_slot(), None);
 }
 
 #[test]
 fn invalid_and_overlapping_legacy_values_are_rejected() {
-    for slot in std::iter::once(0).chain(61..200) {
+    for slot in std::iter::once(0).chain(69..200) {
         assert_eq!(WorkerSlotIdentity::from_legacy_slot(slot), None);
     }
     for id in [
         "",
         "worker-0",
-        "worker-33",
+        "worker-41",
         "worker-64",
         "worker-199",
         "worker-256",
@@ -107,11 +107,21 @@ fn canonical_indexes_are_positive_and_independent_of_legacy_capacity() {
                     pool == other
                 );
             }
-            if pool != WorkerSlotPool::Remote || index > 56 {
+            if (pool != WorkerSlotPool::Remote || index > 56)
+                && (pool != WorkerSlotPool::Local(DispatchPool::Main) || index > 40)
+            {
                 assert_eq!(identity.to_legacy_slot(), None);
                 assert_eq!(identity.to_legacy_worker_id(), None);
             }
         }
     }
     assert!(serde_json::from_str::<WorkerSlotIdentity>(r#"{"pool":{"local":"main"},"index":0}"#).is_err());
+}
+
+#[test]
+fn overflow_slot_label_boundaries() {
+    for slot in 0..=255 {
+        assert_eq!(is_overflow_slot(slot), (61..=68).contains(&slot));
+    }
+    assert_eq!(MAX_WORKER_OVERFLOW, 8);
 }

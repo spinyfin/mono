@@ -845,7 +845,9 @@ enum AgentsAction {
         agent: String,
     },
     /// Launch a worker session for a given work item without going
-    /// through the coordinator's auto-dispatch path.
+    /// through the coordinator's auto-dispatch path. At main-pool capacity,
+    /// uses one of eight overflow slots; fails if all eight are occupied.
+    /// Other pools retain their existing hard caps.
     Launch {
         #[arg(value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
         work_item_id: String,
@@ -855,8 +857,8 @@ enum AgentsAction {
         /// unavailable; never falls back to another host.
         #[arg(long)]
         host: Option<String>,
-        /// When the worker pool is at its hard cap, wait for a free slot
-        /// instead of failing. Never bypasses the cap.
+        /// Wait for a regular slot instead of using main-pool overflow.
+        /// Retries at the pool hard cap until a slot frees or --timeout expires.
         #[arg(long)]
         wait_for_slot: bool,
         /// With --wait-for-slot, give up after this many seconds.

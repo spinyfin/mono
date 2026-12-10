@@ -1938,6 +1938,8 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
         explicit_start,
         audit_actor: _,
         audit_basis,
+        // Overflow belongs to this request only, never to durable admission.
+        allow_overflow: _,
         // Placement is a coordinator concern. The coordinator validates and
         // installs this onto the one execution after this transaction has
         // created or refreshed it; it must never become a work-item field.

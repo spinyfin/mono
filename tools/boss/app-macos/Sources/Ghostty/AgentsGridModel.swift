@@ -375,10 +375,12 @@ final class AgentsGridModel: ObservableObject {
         automationPoolSize: Int,
         reviewPoolSize: Int
     ) -> String {
-        let main = states.filter { $0.pool == "main" }.count
+        let overflow = states.filter { WorkersWorkspaceModel.overflowSlotRange.contains($0.slotId) }.count
+        let main = states.filter { $0.pool == "main" && !WorkersWorkspaceModel.overflowSlotRange.contains($0.slotId) }.count
         let automation = states.filter { $0.pool == "automation" }.count
         let review = states.filter { $0.pool == "review" }.count
         return "Interactive \(main)/\(interactivePoolSize) · Automation \(automation)/\(automationPoolSize) · Review \(review)/\(reviewPoolSize)"
+            + (overflow > 0 ? " · Overflow \(overflow)/8" : "")
     }
 
     private func scheduleQuietApply() {

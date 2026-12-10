@@ -796,9 +796,8 @@ pub struct RequestExecutionInput {
     /// (the default), `RequestExecution` is the soft "queue this and
     /// dispatch when a slot frees up" verb. With `force = true`
     /// (`bossctl agents launch`), the engine grows the worker pool by
-    /// one slot — bounded by the hard cap `MAX_WORKER_POOL_SIZE` — so
-    /// the work item starts immediately even when every configured
-    /// slot is busy.
+    /// one slot up to its regular hard cap. [`Self::allow_overflow`] also
+    /// permits bounded main-pool overflow when every regular slot is busy.
     ///
     /// Distinct from [`Self::bypass_dispatch_pause`]: this bit is
     /// pool-growth only and never touches the dispatch pause; the two
@@ -806,6 +805,12 @@ pub struct RequestExecutionInput {
     #[serde(default)]
     #[builder(default)]
     pub force: bool,
+
+    /// Allow up to eight main-pool overflow slots for this explicit launch.
+    /// Requires `force`; never inherited by background dispatch or retries.
+    #[serde(default)]
+    #[builder(default)]
+    pub allow_overflow: bool,
 
     /// Bypass an active *operator*-originated global dispatch pause for
     /// this request only — see

@@ -17,6 +17,8 @@ final class WorkersWorkspaceModel: ObservableObject {
     /// so the automation/review/progression slot ids never moved when the main
     /// pool grew past 16.
     static let upperMainSlotRange = 45...60
+    /// Eight slots reserved for explicit CLI launches at main-pool capacity.
+    static let overflowSlotRange = 61...68
     /// Automation pool occupies slot IDs immediately above the lower main range.
     /// Matches MAX_AUTOMATION_POOL_SIZE in coordinator.rs.
     static let automationSlotCount = 8
@@ -239,9 +241,9 @@ final class WorkersWorkspaceModel: ObservableObject {
     }
 
     /// Whether `slotId` is one of the engine's main-pool slot ids: 1...16 or
-    /// 45...60. The slot ids between them belong to other pools.
+    /// 45...68, including overflow. The slots between belong to other pools.
     static func isMainSlot(_ slotId: Int) -> Bool {
-        lowerMainSlotRange.contains(slotId) || upperMainSlotRange.contains(slotId)
+        lowerMainSlotRange.contains(slotId) || upperMainSlotRange.contains(slotId) || overflowSlotRange.contains(slotId)
     }
 
     func viewer(forRunId runId: String) -> WorkerSlot? {

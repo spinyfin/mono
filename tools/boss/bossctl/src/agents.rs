@@ -1404,13 +1404,8 @@ where
     }
 }
 
-/// Skip-the-queue spawn for `bossctl agents launch <work-item-id>`. Maps to
-/// `RequestExecution { force: true, .. }`: the engine grows the worker pool by
-/// one slot up to the hard cap when every configured slot is busy and
-/// dispatches the work item immediately, rather than letting the
-/// auto-dispatcher defer until a slot frees up. With `wait_for_slot`, a
-/// refusal at the hard cap is retried until a slot frees or the timeout
-/// expires; the cap itself is never bypassed.
+/// Explicit launch: use bounded main-pool overflow unless the caller opts to
+/// wait for a regular slot. Other pools retain their existing hard caps.
 pub(crate) async fn agents_launch(
     socket_path: &Option<String>,
     json: bool,
@@ -1435,6 +1430,7 @@ pub(crate) async fn agents_launch(
             .maybe_preferred_workspace_id(preferred_workspace_id)
             .maybe_requested_host_id(host)
             .force(true)
+            .allow_overflow(wait_for_slot.is_none())
             .build(),
     };
     let response = launch_with_retry(
@@ -2300,6 +2296,9 @@ fn format_live_state_short(state: &LiveWorkerState, tmux: TmuxListEvidence<'_>) 
         work_item,
         work_item_name,
     );
+    if boss_protocol::worker_identity::is_overflow_slot(state.slot_id) {
+        line.push_str("  overflow=true");
+    }
     // The same product / task / PR the app's pane header shows, as resolved by
     // the engine (a review-guide run resolves to its root task and PR).
     line.push_str(&format!(
