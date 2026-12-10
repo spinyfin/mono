@@ -232,8 +232,27 @@ pub(crate) fn lockfile_module_pin(lockfile: &str, module: &str) -> String {
                 }
             }
         }
-        if let Some(version) = root.get("lockFileVersion") {
-            if !objects.is_empty() {
+        if !objects.is_empty() {
+            // Registry MODULE.bazel hashes also witness the direct repository,
+            // independently of its extension's generated downloads.
+            for (section, value) in root {
+                if section == "moduleExtensions" {
+                    continue;
+                }
+                if let Some(entries) = value.as_object() {
+                    let matching: std::collections::BTreeMap<_, _> = entries
+                        .iter()
+                        .filter(|(key, _)| key.contains(&format!("/modules/{module}/")))
+                        .collect();
+                    if !matching.is_empty() {
+                        objects.insert(
+                            section.clone(),
+                            serde_json::to_value(matching).expect("JSON values serialize"),
+                        );
+                    }
+                }
+            }
+            if let Some(version) = root.get("lockFileVersion") {
                 objects.insert("lockFileVersion".into(), version.clone());
             }
         }
@@ -1138,6 +1157,7 @@ mod tests {
     fn nested_extension_digest_and_download_changes_invalidate_the_pin() {
         let original = serde_json::json!({
             "lockFileVersion": 28,
+            "registryFileHashes": {"https://bcr.bazel.build/modules/buildifier_prebuilt/7.3.1/MODULE.bazel": "module-sha"},
             "moduleExtensions": {
                 "@@buildifier_prebuilt+//:defs.bzl%buildifier_prebuilt_deps_extension": {
                     "general": {
@@ -1152,6 +1172,7 @@ mod tests {
         });
         let key = |value: &serde_json::Value, name| lockfile_module_pin(&value.to_string(), name);
         for pointer in [
+            "/registryFileHashes/https:~1~1bcr.bazel.build~1modules~1buildifier_prebuilt~17.3.1~1MODULE.bazel",
             "/moduleExtensions/@@buildifier_prebuilt+~1~1:defs.bzl%buildifier_prebuilt_deps_extension/general/bzlTransitiveDigest",
             "/moduleExtensions/@@buildifier_prebuilt+~1~1:defs.bzl%buildifier_prebuilt_deps_extension/general/usagesDigest",
             "/moduleExtensions/@@buildifier_prebuilt+~1~1:defs.bzl%buildifier_prebuilt_deps_extension/general/generatedRepoSpecs/buildifier_darwin_arm64/attributes/sha256",
