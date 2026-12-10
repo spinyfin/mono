@@ -2629,6 +2629,7 @@ fn resolved_effort_value_and_source_cover_every_execution_kind() {
         &registry,
         &make_member(ReviewBatchMemberRole::ClaudeReviewer),
         Some(&TaskKind::Chore),
+        false,
         None,
     )
     .unwrap();
@@ -2639,6 +2640,7 @@ fn resolved_effort_value_and_source_cover_every_execution_kind() {
         &registry,
         &make_member(ReviewBatchMemberRole::PostMergeReviewer),
         Some(&TaskKind::Chore),
+        false,
         None,
     )
     .unwrap();
@@ -2649,6 +2651,7 @@ fn resolved_effort_value_and_source_cover_every_execution_kind() {
         &registry,
         &make_member(ReviewBatchMemberRole::Supervisor),
         Some(&TaskKind::Chore),
+        false,
         None,
     )
     .unwrap();

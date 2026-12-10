@@ -165,6 +165,37 @@ pub(crate) fn extract_spawn_effort_from_event(
 /// Idempotent startup backfill for `work_executions.(effort_value, effort_source)`
 /// from durable `pane_spawned` events (`executions/<id>/dispatch.jsonl` first,
 /// then `dispatch-events/current.jsonl*` for any remaining candidates).
+/// Spawns the startup backfill as a background task and logs its outcome.
+pub(super) fn spawn_execution_effort_backfill(work_db: Arc<WorkDb>, dispatch_event_root: PathBuf) {
+    boss_task_scope::spawn(async move {
+        match boss_work_db::db_diagnostics::spawn_blocking(move || {
+            backfill_execution_effort_from_dispatch_events(&work_db, &dispatch_event_root)
+        })
+        .await
+        {
+            Ok(Ok((0, remaining))) => {
+                tracing::debug!(
+                    remaining_unknown = remaining,
+                    "execution effort backfill: no historical rows updated",
+                );
+            }
+            Ok(Ok((updated, remaining))) => {
+                tracing::info!(
+                    updated,
+                    remaining_unknown = remaining,
+                    "execution effort backfill: reconstructed historical effort values from dispatch events",
+                );
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(?err, "execution effort backfill: failed; skipping");
+            }
+            Err(err) => {
+                tracing::warn!(?err, "execution effort backfill: blocking task failed; skipping");
+            }
+        }
+    });
+}
+
 /// Returns `(backfilled_count, remaining_unknown_count)`.
 pub(crate) fn backfill_execution_effort_from_dispatch_events(
     work_db: &WorkDb,
