@@ -81,6 +81,10 @@ class ParsingTests(unittest.TestCase):
         with self.assertRaisesRegex(dt.MeasurementUnavailable, "backwards"):
             dt.cpu_seconds(snap(2.0), snap(1.0))
 
+    def test_each_counter_must_be_monotonic_even_when_the_total_increases(self):
+        with self.assertRaisesRegex(dt.MeasurementUnavailable, "backwards"):
+            dt.cpu_seconds(snap(10.0, 2.0), snap(20.0, 1.0))
+
     def test_sample_ps_reports_a_ps_failure_as_unavailable(self):
         failed = subprocess.CompletedProcess([], 1, stdout="", stderr="ps: operation not permitted")
         with patch.object(dt.subprocess, "run", return_value=failed):
@@ -94,45 +98,61 @@ class ParsingTests(unittest.TestCase):
 
 
 class DecisionTests(unittest.TestCase):
-    def test_background_cpu_is_removed_before_dividing_by_executables(self):
-        # 1.0 s over 10 s of batch, with 0.1 s/s of background: 0 net.
-        self.assertEqual(dt.ms_per_executable(0.5, 5.0, 1.0, 10.0), 0.0)
-        # 2.5 s over 10 s, with 0.01 s/s of background: 2.4 s net over 100.
-        self.assertAlmostEqual(dt.ms_per_executable(0.05, 5.0, 2.5, 10.0), 24.0)
+    def test_background_cpu_cannot_reduce_the_raw_batch_reading(self):
+        # A busy baseline must not subtract away the assessment signal.
+        self.assertEqual(dt.ms_per_executable(0.5, 5.0, 1.0, 10.0), 10.0)
+        # The same raw batch result applies regardless of baseline variation.
+        self.assertAlmostEqual(dt.ms_per_executable(0.05, 5.0, 2.5, 10.0), 25.0)
         with self.assertRaises(dt.MeasurementUnavailable):
             dt.ms_per_executable(0.0, 0.0, 1.0, 10.0)
 
-    def test_budget_is_inclusive_and_best_reading_wins(self):
+    def test_budget_is_inclusive_and_every_reading_must_pass(self):
         self.assertEqual(dt.judge([dt.MAX_MS_PER_EXECUTABLE]), dt.GRANTED)
         self.assertEqual(dt.judge([dt.MAX_MS_PER_EXECUTABLE + 0.1]), dt.MISSING)
-        self.assertEqual(dt.judge([30.0, 4.0, 25.0]), dt.GRANTED)
+        self.assertEqual(dt.judge([30.0, 4.0, 25.0]), dt.MISSING)
         self.assertEqual(dt.judge([30.0, 12.0, 25.0]), dt.MISSING)
 
     def test_no_reading_is_never_a_pass(self):
         with self.assertRaises(dt.MeasurementUnavailable):
             dt.judge([])
-
-    def test_budget_separates_the_measured_cases(self):
-        # Measured 2026-12-10 on one Mac: assessments running cost 22.9-26.3 ms
-        # per fresh executable; writing the same executables without launching
-        # them (the noise the grant does not remove) cost 0.8-2 ms.
-        self.assertGreater(22.9, dt.MAX_MS_PER_EXECUTABLE * 2)
-        self.assertLess(2.0 * 3, dt.MAX_MS_PER_EXECUTABLE)
+    def test_raw_budget_classifies_the_historical_samples(self):
+        # README historical samples are not confirmed granted/denied controls.
+        for cpu in (2.29, 2.37, 2.63):
+            self.assertGreater(dt.ms_per_executable(0.05, 5.0, cpu, 10.0),
+                               dt.MAX_MS_PER_EXECUTABLE)
+        for cpu in (0.08, 0.20):
+            self.assertLess(dt.ms_per_executable(0.05, 5.0, cpu, 10.0) * 3,
+                            dt.MAX_MS_PER_EXECUTABLE)
 
 
 class CheckTests(unittest.TestCase):
-    def test_granted_worker_passes_on_the_first_quiet_reading(self):
-        world = Measurement([(0.05, 0.25)])
+    def test_granted_worker_requires_consistently_low_raw_cpu(self):
+        world = Measurement([(0.05, 0.25)] * dt.ATTEMPTS)
         readings = world.run()
-        self.assertEqual(world.batches, 1)
-        self.assertEqual(len(readings), 1)
+        self.assertEqual(world.batches, dt.ATTEMPTS)
+        self.assertEqual(len(readings), dt.ATTEMPTS)
         self.assertLess(readings[0], dt.MAX_MS_PER_EXECUTABLE)
         self.assertIn("rascal", world.log[0])
 
-    def test_busy_first_reading_is_retried_and_a_quiet_one_passes(self):
-        world = Measurement([(0.05, 2.5), (0.05, 0.2)])
-        self.assertEqual(len(world.run()), 2)
-        self.assertEqual(world.batches, 2)
+    def test_a_quiet_outlier_cannot_erase_a_high_reading(self):
+        world = Measurement([(0.05, 2.5), (0.05, 0.2), (0.05, 0.2)])
+        with self.assertRaises(dt.GrantMissing):
+            world.run()
+
+    def test_busy_and_varying_baselines_cannot_hide_an_ungranted_batch(self):
+        for background in (1.5, 0.25, 0.01):
+            world = Measurement([(background, 2.5)] * dt.ATTEMPTS)
+            with self.assertRaises(dt.GrantMissing):
+                world.run()
+
+    def test_xprotect_disappearance_or_replacement_fails_the_check(self):
+        for replacement in (None, 201):
+            world = Measurement([(0.05, 0.25)])
+            world.samples[1][("XprotectService", 200)] = 1.0
+            if replacement:
+                world.samples[2][("XprotectService", replacement)] = 0.1
+            with self.assertRaisesRegex(dt.MeasurementUnavailable, "exited"):
+                world.run()
 
     def test_ungranted_worker_is_named_with_the_fix_after_every_attempt(self):
         world = Measurement([(0.05, 2.5)] * dt.ATTEMPTS)
