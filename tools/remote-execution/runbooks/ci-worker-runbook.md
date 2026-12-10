@@ -1735,6 +1735,8 @@ Slots: start at the value for the host's class and raise only after a day of rea
   - `OOMScoreAdjust = 300`
   - RAM guard: `MemoryMax <= total_ram_gib - (3 + 2 * agents + (8 if host == 'headcrash' else 0))` (for example, `headcrash` at 16 slots on ~61 GiB with 2 agents gets `32G`/`36G`, `empiricist` at 20 slots on 57 GiB gets `40G`/`44G`, and `zoologist` at 3 slots on 14 GiB gets `6G`/`8G`).
 
+  `ethicsgradient` departs from the per-slot rule on purpose. At 24 slots the rule gives `48G`/`52G`, which fails the RAM guard on its ~60 GiB with 4 agents (budget 49). The repo owner decided on 2026-12-09 to raise it from 20 to 24 slots and keep the limits that were in place at 20 slots: `MemoryHigh=36G`, `MemoryMax=40G`. Measurement over about 80 minutes, including a burst with all 20 slots busy, showed whole-host RAM used p95 26 GB and max 43 GB, with the worker at its 36G soft limit but mostly reclaimable file cache, no OOM kills and negligible memory stalls. Run J14 there with `SLOTS=24 MEMORY_HIGH_GIB=36 MEMORY_MAX_GIB=40`; the RAM guard still applies to the override (40 <= 60 - (3 + 2 \* 4) = 49). Re-measure after a full day of CI at 24 slots and again after the host moves to the 10G switch, then revisit these values. The Buildkite agents' `16G`/`20G` cap is unchanged.
+
   During onboarding, this reads `slots` from `~/nativelink/bootstrap-host.json` written in J13. When changing slots later (N2), pass `SLOTS=<new-slots>` before the command.
 
   ```sh
@@ -1758,6 +1760,10 @@ Slots: start at the value for the host's class and raise only after a day of rea
   budget = ram_gib - reserve
   high = 2 * slots
   hard = high + min(4, max(2, slots // 4))
+  # Measured per-host departure from the per-slot rule (see the ethicsgradient note above).
+  if os.environ.get('MEMORY_HIGH_GIB') or os.environ.get('MEMORY_MAX_GIB'):
+      high, hard = int(os.environ['MEMORY_HIGH_GIB']), int(os.environ['MEMORY_MAX_GIB'])
+      assert 0 < high < hard, (high, hard)
   assert hard <= budget, f'MemoryMax={hard}G exceeds RAM budget {budget}G (ram={ram_gib}G, reserve={reserve}G, slots={slots}, agents={agents})'
   conf = home / '.config/systemd/user/nativelink-worker.service.d/memory.conf'
   conf.write_text(f'[Service]\nMemoryHigh={high}G\nMemoryMax={hard}G\nOOMScoreAdjust=300\n')

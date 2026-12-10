@@ -139,7 +139,8 @@
       "home": "/home/bduff",
       "hub_host": "rbe.local",
       "remote_cache_compression": true,
-      "slots": 20,
+      "slots": 24,
+      "previous_slots": 20,
       "store_cap": 150000000000,
       "data": "/mnt/ssd/nativelink-linux-worker/v1.8"
     },
