@@ -446,7 +446,7 @@ impl ServerState {
     /// docs for why a run can have more than one outstanding waiter.
     pub(super) fn register_delivery_waiter(&self, run_id: &str, match_text: &str) -> (u64, oneshot::Receiver<String>) {
         let (tx, rx) = oneshot::channel();
-        let token = self.next_delivery_token.fetch_add(1, Ordering::Relaxed);
+        let token = self.background.next_delivery_token.fetch_add(1, Ordering::Relaxed);
         self.delivery_waiters
             .lock()
             .expect("delivery_waiters mutex poisoned")

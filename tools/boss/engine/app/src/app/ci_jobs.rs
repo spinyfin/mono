@@ -975,7 +975,11 @@ pub(super) async fn handle_bg_retry_ci_job(
 
     // Per-PR/job lock: PR probe and job resolution already ran without it,
     // and a slow provider on this job cannot block a retry of a different job.
-    let retry_lock = ctx.server_state.bg_ci_retry_locks.lock_for(&pr_url, &resolved.job_key);
+    let retry_lock = ctx
+        .server_state
+        .background
+        .bg_ci_retry_locks
+        .lock_for(&pr_url, &resolved.job_key);
     let _guard = retry_lock.lock().await;
 
     // Validate active-event PR scope and rate limit BEFORE touching Buildkite.

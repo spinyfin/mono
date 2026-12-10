@@ -75,6 +75,7 @@ pub(crate) mod attachments;
 mod attentions;
 mod automations;
 mod background_confinement;
+mod background_state;
 mod bg_coordinator;
 mod blocking_dialog;
 mod board_progress;
@@ -181,6 +182,7 @@ pub use server::{
     BgCoordinatorOverrides, ServeOverrides, process_is_alive, run, serve, serve_with_merge_probe, serve_with_overrides,
 };
 
+use background_state::BackgroundState;
 use coordinator_state::CoordinatorState;
 use tmux_state::TmuxState;
 // Re-import so child modules can access IsolationPaths via `use super::*`.
@@ -682,10 +684,6 @@ struct ServerState {
     /// Provider log reader / per-job retry factory for `ReadCiJobLog` and `RetryCiJob`.
     #[builder(default = ci_jobs::default_ci_log_reader_factory())]
     ci_log_reader: ci_jobs::DynamicCiLogReaderFactory,
-    /// Per-PR/job locks for background coordinator CI retries. Serializes
-    /// reserve-then-retry of the same job without blocking other jobs.
-    #[builder(default)]
-    bg_ci_retry_locks: ci_jobs::BgCiRetryLocks,
     /// Engine-wide bound on `boss pr status --refresh` live probes — see
     /// [`pr_status::PrStatusRefreshBudget`]. Defaults to an empty (fresh)
     /// window via `#[builder(default)]`; not threaded through the
@@ -797,32 +795,14 @@ struct ServerState {
     #[builder(default)]
     coordinator: CoordinatorState,
     tmux: TmuxState,
+    /// Background-coordinator trust roots, completion staging caches, queued-dispatch
+    /// refresh machinery, and id counters.
+    #[builder(default)]
+    background: BackgroundState,
     /// Queued-card dispatch order last pushed in a live-worker board snapshot,
     /// so a ready-queue change re-pushes the board only when the order moved.
     #[builder(default)]
     published_queued_dispatch: StdMutex<std::collections::BTreeMap<String, boss_protocol::QueuedDispatch>>,
-    /// Held across a whole recompute-and-store of the queued order, so a
-    /// computation that read the queue earlier can never store after one that
-    /// read it later.
-    #[builder(default)]
-    queued_dispatch_refresh: StdMutex<()>,
-    /// Single-flight state (IDLE / RUNNING / DIRTY) coalescing
-    /// fire-and-forget queued-dispatch invalidation bursts onto at most one
-    /// active refresh pass plus one trailing pass.
-    #[builder(default)]
-    queued_dispatch_coalesce_state: republish_coalescer::RepublishCoalescer,
-    /// Set while a retry of the queued-order refresh is scheduled behind an
-    /// outstanding dispatch claim, so a burst of invalidations arms one.
-    #[builder(default)]
-    queued_dispatch_retry_pending: std::sync::atomic::AtomicBool,
-    /// Epoch second of the pending timer that re-evaluates the queued order
-    /// when a backed-off row's `dispatch_not_before` passes.
-    #[builder(default)]
-    queued_dispatch_wakeup_at: StdMutex<Option<i64>>,
-    /// Late-bound hook that re-publishes the queued order on a spawned task,
-    /// for mutation paths that hold only a `&ServerState`.
-    #[builder(default)]
-    queued_dispatch_changed: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     /// Per-slot trigger fan-in for the live-status summarizer. Started
     /// when `spawn_flow` calls `start_live_status_slot`; torn down
     /// in `release_worker_pane`.
@@ -883,39 +863,6 @@ struct ServerState {
     /// Serializes and coalesces all org/SSO probes.
     #[builder(default)]
     org_recheck: Arc<github_auth::OrgRecheck>,
-    /// Primary-path `execution_id → pr_url` staging cache. Populated
-    /// by [`dispatch_live_worker_state`] from `PostToolUse` Bash
-    /// hooks that surface a `gh pr create` (or `view` / `edit`)
-    /// URL in `tool_response.stdout`. Read by
-    /// [`WorkerCompletionHandler::on_stop`] (and `recheck_for_pr`)
-    /// on the matching Stop to skip the `jj log` + `gh api` PR
-    /// reconstruction entirely.
-    ///
-    /// Shared with the completion handler via
-    /// [`WorkerCompletionHandler::with_staged_pr_urls`] so writes
-    /// here and reads in `on_stop` see the same map.
-    staged_pr_urls: Arc<boss_engine_completion::pr_url_capture::StagedPrUrlCache>,
-    /// In-memory set of `revision_implementation` execution IDs that ran a
-    /// `jj git push` command since their last Stop boundary. Shared with the
-    /// completion handler so `on_stop_inner`'s SHA-delta gate can confirm
-    /// the revision was the one that moved the PR head.
-    staged_revision_pushes: Arc<boss_engine_completion::pr_url_capture::StagedRevisionPushCache>,
-    /// In-memory `execution_id → error` staging map for `boss propose`
-    /// submissions that failed. Populated by the `PostToolUse` hook
-    /// dispatcher; consumed by the completion handler's
-    /// `proposal_channel_error` pass, which files an attention and
-    /// increments `worker_proposals.channel_error`. See
-    /// [`boss_engine_completion::proposal_channel_error`].
-    staged_proposal_channel_errors: Arc<boss_engine_completion::proposal_channel_error::ProposalChannelErrorTracker>,
-    /// In-memory `execution_id → abandoned commands` staging map for Codex
-    /// `command_execution` items whose `item.started` was observed with no
-    /// matching `item.completed` before the turn boundary. Populated by the
-    /// worker-event dispatcher from a `WorkerEvent::Notification` carrying
-    /// [`boss_engine_driver::codex::UNOBSERVED_COMMAND_MARKER`]; shared with the
-    /// completion handler so `on_stop`'s unobserved-command pass and its
-    /// `no-changes-needed` refusal gate see the same state. See
-    /// [`boss_engine_completion::codex_unobserved_command`].
-    staged_unobserved_commands: Arc<boss_engine_completion::codex_unobserved_command::UnobservedCommandTracker>,
     /// Per-execution deny counter for the editorial PreToolUse loop guard
     /// (design R3). State is in-memory only; a restart resets it to zero,
     /// which is the safe direction (worst case a worker gets three fresh
@@ -973,7 +920,6 @@ struct ServerState {
     /// without setting it still get a real (non-zero) boot id.
     #[builder(default = boot_id_millis())]
     boot_id: u64,
-    next_session_id: AtomicU64,
     work_revision: Arc<AtomicU64>,
     #[builder(default)]
     work_tree_loads: work_tree_loads::WorkTreeLoads,
@@ -995,14 +941,6 @@ struct ServerState {
     /// includes this pid as an ancestor is treated as the Boss tier
     /// for RPC authorization.
     boss_pid: StdMutex<Option<libc::pid_t>>,
-    /// Engine-owned background session trust root; never supplied by an RPC.
-    #[builder(default)]
-    bg_coordinator_pid: StdMutex<Option<libc::pid_t>>,
-    /// The single turn selected by the engine, never by RPC input.
-    #[builder(default)]
-    bg_coordinator_event: StdMutex<Option<boss_work_db::gatekeeper_guard::GatekeeperBinding>>,
-    #[builder(default)]
-    bg_coordinator: StdMutex<bg_coordinator::BackgroundSlot>,
     /// Run ids whose terminal-execution contradiction is currently being
     /// resolved (see
     /// [`crate::app::worker_events::converge_terminal_execution_contradiction`]).
@@ -1071,22 +1009,6 @@ struct ServerState {
     /// registration for the same run no longer drops the first.
     #[builder(default)]
     delivery_waiters: StdMutex<HashMap<String, Vec<DeliveryWaiter>>>,
-    /// Mint tokens for [`Self::delivery_waiters`] entries so
-    /// `take_delivery_waiter` can remove exactly the waiter a given
-    /// `inject_pane_text_verified` call registered, even when other
-    /// waiters for the same run are concurrently outstanding.
-    #[builder(default)]
-    next_delivery_token: AtomicU64,
-    /// Monotonic counter stamped at entry to each `dispatch_staged_worker_event_fanout`
-    /// pass so post-interrupt probe writes can distinguish an earlier turn's
-    /// still-draining `Stop` fan-out from the boundary produced after the write.
-    #[builder(default)]
-    next_fanout_seq: AtomicU64,
-    /// Monotonic counter used to mint probe ids (`probe-{n}`). Probe
-    /// ids only need to be unique for the lifetime of one engine
-    /// process — they correlate a `ProbeRun` request with its
-    /// follow-up `ProbeReplied` push, and clients don't persist them.
-    next_probe_id: AtomicU64,
     /// Currently-registered app session, if any. Engine→app requests
     /// are routed only to this session.
     app_session: Arc<Mutex<Option<AppSessionHandle>>>,
@@ -1532,12 +1454,7 @@ impl ServerState {
         // `PaneSpawnRunner` below.
         let pane_releaser = Arc::new(ServerStatePaneReleaser::default());
         let probe_queuer = Arc::new(ServerStateProbeQueuer::default());
-        let staged_pr_urls = Arc::new(boss_engine_completion::pr_url_capture::StagedPrUrlCache::new());
-        let staged_revision_pushes = Arc::new(boss_engine_completion::pr_url_capture::StagedRevisionPushCache::new());
-        let staged_proposal_channel_errors =
-            Arc::new(boss_engine_completion::proposal_channel_error::ProposalChannelErrorTracker::new());
-        let staged_unobserved_commands =
-            Arc::new(boss_engine_completion::codex_unobserved_command::UnobservedCommandTracker::new());
+        let background = BackgroundState::new();
 
         // Resolve the Boss state root early — both the feature-flags
         // store (loaded below, before the completion handler is
@@ -1740,11 +1657,11 @@ impl ServerState {
             boss_engine_runtime::completion_adapters::completion_collaborators(),
         )
         .with_dispatch_events(dispatch_events.clone())
-        .with_staged_pr_urls(staged_pr_urls.clone())
+        .with_staged_pr_urls(background.staged_pr_urls.clone())
         .with_live_worker_states(live_worker_states_for_completion.clone())
-        .with_staged_revision_pushes(staged_revision_pushes.clone())
-        .with_staged_proposal_channel_errors(staged_proposal_channel_errors.clone())
-        .with_staged_unobserved_commands(staged_unobserved_commands.clone())
+        .with_staged_revision_pushes(background.staged_revision_pushes.clone())
+        .with_staged_proposal_channel_errors(background.staged_proposal_channel_errors.clone())
+        .with_staged_unobserved_commands(background.staged_unobserved_commands.clone())
         .with_feature_flags(feature_flags_for_handler)
         .with_merge_probe(ci_probe)
         .with_merge_queue_timeline(Arc::new(MergePollerQueueTimeline))
@@ -1935,6 +1852,7 @@ impl ServerState {
                     AgentJsonlProgressManager::new().with_metrics(metrics_registry.clone()),
                 ))
                 .tmux(TmuxState::new(&cfg.work, tmux_override))
+                .background(background)
                 .coordinator(CoordinatorState::new(
                     &cfg.work,
                     coordinator_handoff_timeout_override,
@@ -1985,10 +1903,6 @@ impl ServerState {
                 .maybe_guidance_fetches(guidance_fetches_override)
                 .maybe_org_recheck(org_recheck_override)
                 .design_docs(design_docs_for_state)
-                .staged_pr_urls(staged_pr_urls)
-                .staged_revision_pushes(staged_revision_pushes)
-                .staged_proposal_channel_errors(staged_proposal_channel_errors)
-                .staged_unobserved_commands(staged_unobserved_commands)
                 .editorial_deny_tracker(Arc::new(boss_engine_runtime::editorial_hook::DenyTracker::new()))
                 .maybe_anthropic_api_key(anthropic_api_key)
                 .cube_resolution_error(std::sync::RwLock::new(cube_resolution_error))
@@ -1999,13 +1913,11 @@ impl ServerState {
                 .syspolicyd_health(Arc::new(
                     boss_engine_runtime::syspolicyd_monitor::SyspolicydHealth::new(),
                 ))
-                .next_session_id(AtomicU64::new(1))
                 .work_revision(work_revision)
                 .app_pid(StdMutex::new(app_pid))
                 .boss_pid(StdMutex::new(None))
                 .pending_probes(StdMutex::new(HashMap::new()))
                 .in_flight_probes(StdMutex::new(HashMap::new()))
-                .next_probe_id(AtomicU64::new(1))
                 .app_session(Arc::new(Mutex::new(None)))
                 .attach_pane_lock(Arc::new(Mutex::new(())))
                 .ipc_logger(ipc_logger)
@@ -2074,7 +1986,10 @@ impl ServerState {
                 state.schedule_queued_dispatch_republish();
             }
         });
-        let _ = server_state.queued_dispatch_changed.set(queue_changed.clone());
+        let _ = server_state
+            .background
+            .queued_dispatch_changed
+            .set(queue_changed.clone());
         publisher_impl.set_queue_changed(move || queue_changed());
         // Restore the dispatch focus set before the first scheduler kick, so
         // a restart never lets out-of-scope rows through while focus is on.
@@ -2400,11 +2315,11 @@ impl ServerState {
     }
 
     pub(super) fn next_fanout_seq(&self) -> u64 {
-        self.next_fanout_seq.fetch_add(1, Ordering::AcqRel) + 1
+        self.background.next_fanout_seq.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     pub(super) fn current_fanout_seq(&self) -> u64 {
-        self.next_fanout_seq.load(Ordering::Acquire)
+        self.background.next_fanout_seq.load(Ordering::Acquire)
     }
 
     fn current_work_revision(&self) -> u64 {
