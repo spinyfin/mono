@@ -498,7 +498,10 @@ extension EngineClient {
             dispatchWaitLabel: payload["dispatch_wait_label"] as? String,
             dispatchFailures: (payload["dispatch_failures"] as? [[String: Any]] ?? [])
                 .compactMap(DispatchFailureAttempt.init),
-            queuedDisplay: (payload["queued_display"] as? [String: Any]).flatMap(QueuedDisplay.init)
+            queuedDisplay: (payload["queued_display"] as? [String: Any]).flatMap(QueuedDisplay.init),
+            nextActor: payload["next_actor"] as? String,
+            waitChain: (payload["wait_chain"] as? [[String: Any]] ?? [])
+                .compactMap(WaitBlockerRef.init(payload:))
         )
     }
 

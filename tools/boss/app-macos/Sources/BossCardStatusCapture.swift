@@ -505,7 +505,7 @@ enum BossCardStatusCapture {
     static func startWaitReasons(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
 
-        // 1. Dependency-blocked revision (isse#260 waiting on isse#259 in review).
+        // 1. Review card whose findings revision is blocked on a mergeable PR.
         var depTask = WorkTask(
             id: "wr-1", productID: "fixture", projectID: "project", kind: "chore",
             name: "Rebase PR onto main", description: "", status: "in_review",
@@ -521,20 +521,42 @@ enum BossCardStatusCapture {
         depTask.inRevisionBlockedOnly = true
         depTask.inProgressRevisionStatus = StatusReasonSummary(
             tone: "pending",
-            summary: "Waiting for isse#259 to merge (dependency)",
-            detail: "Add parser support — isse#259 (in review)",
+            summary: "Waiting on mono#4339 'Check design_investigation_model in effort compatibility test': ready to merge (your move)",
+            detail: "'Fix review findings' waits on mono#4339 'Check design_investigation_model in effort compatibility test'",
             blockers: [
                 WaitBlockerRef(
-                    workItemID: "task_dep_259",
+                    workItemID: "task_dep_4339",
                     productID: "fixture",
-                    shortID: 259,
-                    title: "Add parser support",
+                    shortID: 4339,
+                    title: "Check design_investigation_model in effort compatibility test",
                     status: "in_review",
-                    prURL: "https://github.com/brianduff/isse/pull/259",
-                    prLabel: "isse#259",
-                    stateLabel: "in review"
+                    prURL: "https://github.com/spinyfin/mono/pull/4339",
+                    prLabel: "mono#4339",
+                    stateLabel: "ready to merge",
+                    nextActor: "human"
                 ),
-            ]
+            ],
+            waitChain: [
+                WaitBlockerRef(
+                    workItemID: "task_findings",
+                    productID: "fixture",
+                    title: "Fix review findings",
+                    status: "blocked",
+                    stateLabel: "waiting on dependency"
+                ),
+                WaitBlockerRef(
+                    workItemID: "task_dep_4339",
+                    productID: "fixture",
+                    shortID: 4339,
+                    title: "Check design_investigation_model in effort compatibility test",
+                    status: "in_review",
+                    prURL: "https://github.com/spinyfin/mono/pull/4339",
+                    prLabel: "mono#4339",
+                    stateLabel: "ready to merge",
+                    nextActor: "human"
+                ),
+            ],
+            nextActor: "human"
         )
         let depSnap = WorkCardSnapshot.build(
             task: depTask,

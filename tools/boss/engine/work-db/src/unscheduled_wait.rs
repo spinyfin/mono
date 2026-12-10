@@ -134,6 +134,25 @@ pub(super) fn classify(
     conn: &Connection,
     candidates: &[Candidate<'_>],
     counter: Option<&StatementCounter<'_>>,
+    walk: super::queued_wait::RootWalk,
+) -> Result<(HashMap<String, DispatchWait>, ClassifyCost)> {
+    classify_with_diagnostics(conn, candidates, counter, walk, true)
+}
+
+/// The dependency walk describes roots; it does not expose dispatch anomalies.
+pub(super) fn classify_for_walk(
+    conn: &Connection,
+    candidates: &[Candidate<'_>],
+) -> Result<HashMap<String, DispatchWait>> {
+    classify_with_diagnostics(conn, candidates, None, super::queued_wait::RootWalk::Skip, false).map(|(waits, _)| waits)
+}
+
+fn classify_with_diagnostics(
+    conn: &Connection,
+    candidates: &[Candidate<'_>],
+    counter: Option<&StatementCounter<'_>>,
+    walk: super::queued_wait::RootWalk,
+    diagnostics: bool,
 ) -> Result<(HashMap<String, DispatchWait>, ClassifyCost)> {
     let mut waits = HashMap::new();
     let ids: Vec<&str> = candidates.iter().map(|candidate| candidate.task.id.as_str()).collect();
@@ -218,7 +237,9 @@ pub(super) fn classify(
         idle_active: measured(counter, idle_active.len(), || {
             classify_idle_active(conn, &idle_active, &mut waits)
         })?,
-        review: measured(counter, review.len(), || classify_review(conn, &review, &mut waits))?,
+        review: measured(counter, review.len(), || {
+            classify_review(conn, &review, &mut waits, walk)
+        })?,
         holds,
     };
     name_deferred_conflicts(conn, &mut waits)?;
@@ -231,7 +252,9 @@ pub(super) fn classify(
             execution_status: candidate.latest.map(ExecutionStatus::as_str),
         })
         .collect();
-    super::wait_diagnostics::log_unclassified(conn, &unexplained);
+    if diagnostics {
+        super::wait_diagnostics::log_unclassified(conn, &unexplained);
+    }
     Ok((waits, cost))
 }
 
@@ -278,9 +301,9 @@ fn name_deferred_conflicts(conn: &Connection, waits: &mut HashMap<String, Dispat
 
 /// The review branch for one item, whatever its status: the classification
 /// of a run parked waiting for review.
-pub(super) fn review_wait(conn: &Connection, task: &Task) -> Result<DispatchWait> {
+pub(super) fn review_wait(conn: &Connection, task: &Task, walk: super::queued_wait::RootWalk) -> Result<DispatchWait> {
     let mut waits = HashMap::new();
-    classify_review(conn, &[task], &mut waits)?;
+    classify_review(conn, &[task], &mut waits, walk)?;
     name_deferred_conflicts(conn, &mut waits)?;
     Ok(waits
         .remove(&task.id)
@@ -288,10 +311,14 @@ pub(super) fn review_wait(conn: &Connection, task: &Task) -> Result<DispatchWait
 }
 
 /// [`review_wait`] for a set of items.
-pub(super) fn review_waits(conn: &Connection, tasks: &[&Task]) -> Result<HashMap<String, DispatchWait>> {
+pub(super) fn review_waits(
+    conn: &Connection,
+    tasks: &[&Task],
+    walk: super::queued_wait::RootWalk,
+) -> Result<HashMap<String, DispatchWait>> {
     let mut waits = HashMap::new();
     if !tasks.is_empty() {
-        classify_review(conn, tasks, &mut waits)?;
+        classify_review(conn, tasks, &mut waits, walk)?;
         name_deferred_conflicts(conn, &mut waits)?;
     }
     Ok(waits)
@@ -758,6 +785,8 @@ fn classify_idle_active(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<
     for task in tasks {
         if let Some(code) = holds.of(task) {
             name(waits, task, code);
+        } else if task.deferred || holds.deferred.contains(&task.id) {
+            name(waits, task, DISPATCH_WAIT_REASON_DEFERRED);
         } else if task.dispatch_failed_reason.is_some() {
             name(waits, task, DISPATCH_WAIT_REASON_DISPATCH_FAILED);
         } else {
@@ -884,7 +913,12 @@ fn name_focus_held_reviews(
 /// An item in review, or one whose latest run is parked waiting for review:
 /// which of a human, a review batch, a findings revision, a review
 /// reservation or the merge it is waiting for.
-fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<String, DispatchWait>) -> Result<()> {
+fn classify_review(
+    conn: &Connection,
+    tasks: &[&Task],
+    waits: &mut HashMap<String, DispatchWait>,
+    walk: super::queued_wait::RootWalk,
+) -> Result<()> {
     const HUMAN_REVIEW: &str = DISPATCH_WAIT_REASON_HUMAN_REVIEW;
     let holds = RowHolds::load(conn, &ids_of(tasks))?;
     let mut rest = Vec::new();
@@ -1064,6 +1098,7 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
     let others = TaskBrief::load(conn, &others)?;
 
     let mut undecided = Vec::new();
+    let mut walk_ids: Vec<(&str, &str)> = Vec::new();
     for task in rest {
         let review = reviews.get(&roots[&task.id]);
         let outcome = review
@@ -1093,6 +1128,7 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
             name(waits, task, HUMAN_REVIEW);
         } else if revision_pending {
             name(waits, task, DISPATCH_WAIT_REASON_REVISION_PENDING);
+            walk_ids.push((task.id.as_str(), roots[&task.id].as_str()));
         } else if task.review_required_state.as_deref() == Some("changes_requested")
             || review.is_some_and(|review| review.state == AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS)
         {
@@ -1123,6 +1159,7 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
         }
     }
     if undecided.is_empty() {
+        apply_wait_roots(conn, waits, &walk_ids, walk)?;
         return Ok(());
     }
 
@@ -1180,17 +1217,42 @@ fn classify_review(conn: &Connection, tasks: &[&Task], waits: &mut HashMap<Strin
     let outstanding = family_work_among(conn, &owners)?;
     for task in merging {
         let (revision, reviewer) = outstanding.get(&roots[&task.id]).copied().unwrap_or_default();
-        name(
-            waits,
-            task,
-            if revision {
-                DISPATCH_WAIT_REASON_REVISION_PENDING
-            } else if reviewer {
-                DISPATCH_WAIT_REASON_REVIEW_BATCH
-            } else {
-                DISPATCH_WAIT_REASON_AWAITING_MERGE
-            },
-        );
+        if revision {
+            name(waits, task, DISPATCH_WAIT_REASON_REVISION_PENDING);
+            walk_ids.push((task.id.as_str(), roots[&task.id].as_str()));
+        } else {
+            name(
+                waits,
+                task,
+                if reviewer {
+                    DISPATCH_WAIT_REASON_REVIEW_BATCH
+                } else {
+                    DISPATCH_WAIT_REASON_AWAITING_MERGE
+                },
+            );
+        }
+    }
+    apply_wait_roots(conn, waits, &walk_ids, walk)?;
+    Ok(())
+}
+
+/// Overlay walked root-blocker captions onto waits that currently stop at an
+/// unfinished findings revision. No statements when `walk_ids` is empty.
+fn apply_wait_roots(
+    conn: &Connection,
+    waits: &mut HashMap<String, DispatchWait>,
+    walk_ids: &[(&str, &str)],
+    walk: super::queued_wait::RootWalk,
+) -> Result<()> {
+    if walk == super::queued_wait::RootWalk::Skip || walk_ids.is_empty() {
+        return Ok(());
+    }
+    let owners: Vec<&str> = walk_ids.iter().map(|(_, owner)| *owner).collect();
+    let resolved = super::wait_root::resolve_among(conn, &owners)?;
+    for (id, owner) in walk_ids {
+        if let Some(wait) = waits.get_mut(*id) {
+            wait.apply_root(&resolved[*owner]);
+        }
     }
     Ok(())
 }

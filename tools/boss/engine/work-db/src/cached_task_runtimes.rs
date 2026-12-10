@@ -1,7 +1,7 @@
 use super::board_runtime_cache::{BoardRuntimeCache, CachedRuntime};
 use super::db_diagnostics::StatementCounter;
-use super::dispatch_helpers::{RuntimeCacheCost, RuntimePassCost, RuntimePhaseCost, compute_task_runtime};
-use super::queued_wait::ReviewNaming;
+use super::dispatch_helpers::{RuntimeCacheCost, RuntimePassCost, RuntimePhaseCost, compute_task_runtime_with_walk};
+use super::queued_wait::{ReviewNaming, RootWalk};
 use super::*;
 use std::time::Instant;
 
@@ -51,12 +51,22 @@ pub(crate) fn collect_task_runtimes_cached(
         cards: cache_cost.misses,
         ..RuntimePhaseCost::default()
     };
+    let ids: Vec<&str> = items.iter().map(|(id, _)| *id).collect();
+    let walked = super::dispatch_helpers::wait_roots_for_board(conn, &ids)?;
     for (((id, epoch), hit), expires_at) in items.iter().zip(lookup.hits).zip(lookup.expiries) {
         let (runtime, cacheable, expires_at) = match hit {
             Some(runtime) => (runtime, true, expires_at),
             None => {
                 let miss = Instant::now();
-                let result = compute_task_runtime(conn, id, &mut computed.statements, now, ReviewNaming::Deferred)?;
+                let result = compute_task_runtime_with_walk(
+                    conn,
+                    id,
+                    &mut computed.statements,
+                    now,
+                    ReviewNaming::Deferred,
+                    RootWalk::Skip,
+                    walked.get(*id),
+                )?;
                 computed.millis += miss.elapsed().as_secs_f64() * 1000.0;
                 if result.cacheable {
                     fresh.push((

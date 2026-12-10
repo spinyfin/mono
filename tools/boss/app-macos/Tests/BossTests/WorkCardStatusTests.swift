@@ -1953,6 +1953,30 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertNil(WorkCardWaitingMetadata.blockerTitleLine(untitled))
     }
 
+    func testWaitChainLineJoinsHopsWithWaitsOn() {
+        let findings = WaitBlockerRef(
+            workItemID: "task_findings",
+            productID: "fixture",
+            title: "Fix review findings",
+            status: "blocked"
+        )
+        let root = WaitBlockerRef(
+            workItemID: "task_dep",
+            productID: "fixture",
+            title: "Check design_investigation_model in effort compatibility test",
+            status: "in_review",
+            prLabel: "mono#4339",
+            stateLabel: "ready to merge",
+            nextActor: "human"
+        )
+        XCTAssertNil(WorkCardWaitingMetadata.chainLine([]))
+        XCTAssertNil(WorkCardWaitingMetadata.chainLine([root]))
+        XCTAssertEqual(
+            WorkCardWaitingMetadata.chainLine([findings, root]),
+            "'Fix review findings' waits on mono#4339 'Check design_investigation_model in effort compatibility test'"
+        )
+    }
+
     func testRevisionQueuedSummaryDoesNotSayReasonUnknown() {
         var card = task()
         card.hasInProgressRevision = true

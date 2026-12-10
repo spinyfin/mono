@@ -21,7 +21,7 @@ use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_WAITING_DEPENDENCY, ReviewHeadReview, UnexplainedWait, dispatch_wait_phrase,
     failure_backoff_wait_label, is_unlabelled_wait_code, review_head_wait_label,
 };
-use boss_protocol::{DispatchFailureAttempt, DispatchWaitBlocker};
+use boss_protocol::{DispatchFailureAttempt, DispatchWaitBlocker, WaitBlockerRef};
 
 #[derive(Default, bon::Builder)]
 #[builder(on(String, into))]
@@ -44,6 +44,11 @@ pub(super) struct DispatchWait {
     /// paint it as given instead of wrapping "Queued —".
     #[builder(default)]
     pub complete_caption: bool,
+    /// Who acts next on the root blocker (`boss` / `human` / `external`).
+    pub next_actor: Option<String>,
+    /// Compact wait chain from the immediate parent to the root blocker.
+    #[builder(default)]
+    pub wait_chain: Vec<WaitBlockerRef>,
 }
 
 impl DispatchWait {
@@ -85,6 +90,27 @@ impl DispatchWait {
     pub(super) fn is_unclassified(&self) -> bool {
         self.reason.as_deref() == Some(DISPATCH_WAIT_REASON_UNCLASSIFIED)
     }
+
+    /// Overlay the walked root blocker onto this wait. Keeps the reason code
+    /// and replaces the caption, blocker, chain, and next actor. A no-op when
+    /// the walk found nothing (the item has no successors to follow).
+    pub(super) fn apply_root(&mut self, resolved: &super::wait_root::WaitRoot) {
+        if resolved.is_empty() {
+            return;
+        }
+        let caption = resolved.caption();
+        if caption.is_empty() {
+            return;
+        }
+        self.label = Some(caption);
+        self.complete_caption = true;
+        self.next_actor = resolved.next_actor();
+        self.wait_chain = resolved.chain_refs();
+        if let Some(blocker) = resolved.first_blocker() {
+            self.blocker = Some(blocker);
+        }
+        self.reads_other_items = true;
+    }
 }
 
 /// `T<n>` / `P<n>` for a blocker that has a short id.
@@ -105,10 +131,23 @@ pub(crate) enum ReviewNaming {
     Deferred,
 }
 
+/// Whether a `waiting_dependency` classification walks to the root blocker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RootWalk {
+    /// Overlay the walked caption, chain, and next actor.
+    Apply,
+    /// Classify the wait code only. The unexplained-wait heartbeat does not
+    /// need the caption. Heartbeat `queued_displays` also skips: walking
+    /// each pending run, even batched, grows with extra `blocks` edges and
+    /// blows the VM-step pin. Board compute applies the walk; a heartbeat
+    /// invalidation refetches through that path.
+    Skip,
+}
+
 /// Classify a pending execution, including its claimed startup phase.
 /// Live and finished runs never inherit an old dispatch hold.
 pub(super) fn for_execution(conn: &Connection, execution: Option<&WorkExecution>, now: i64) -> Result<DispatchWait> {
-    for_execution_naming(conn, execution, now, ReviewNaming::Inline)
+    for_execution_naming(conn, execution, now, ReviewNaming::Inline, RootWalk::Apply)
 }
 
 /// [`for_execution`] with the naming of a review-parked run chosen by the
@@ -118,6 +157,7 @@ pub(super) fn for_execution_naming(
     execution: Option<&WorkExecution>,
     now: i64,
     review: ReviewNaming,
+    walk: RootWalk,
 ) -> Result<DispatchWait> {
     let Some(execution) = execution else {
         return Ok(DispatchWait::default());
@@ -140,10 +180,10 @@ pub(super) fn for_execution_naming(
             };
             Ok(DispatchWait::named(reason))
         }
-        ExecutionStatus::WaitingDependency => for_gated(conn, execution),
-        ExecutionStatus::Ready | ExecutionStatus::Queued => for_ready(conn, execution, now),
+        ExecutionStatus::WaitingDependency => for_gated(conn, execution, walk),
+        ExecutionStatus::Ready | ExecutionStatus::Queued => for_ready(conn, execution, now, walk),
         ExecutionStatus::WaitingReview if review == ReviewNaming::Deferred => Ok(DispatchWait::default()),
-        ExecutionStatus::WaitingReview => review_wait(conn, &execution.work_item_id),
+        ExecutionStatus::WaitingReview => review_wait(conn, &execution.work_item_id, walk),
         // The set-based pass that names review cards also says when a merge
         // wait hides a deferred conflict; a single-item read asks here.
         ExecutionStatus::WaitingMerge if review == ReviewNaming::Deferred => {
@@ -170,7 +210,7 @@ pub(super) fn for_execution_naming(
 /// waiting behind an unmet prerequisite, behind its project's order, or (with
 /// automatic start off) for an explicit start. Anything else is a row nothing
 /// will promote.
-fn for_gated(conn: &Connection, execution: &WorkExecution) -> Result<DispatchWait> {
+fn for_gated(conn: &Connection, execution: &WorkExecution, walk: RootWalk) -> Result<DispatchWait> {
     // Reuse dispatch's revision-aware satisfaction rules, including same-PR
     // sequencing. A missing prerequisite row still gates.
     let mut wait = if let Some(id) = deps::gating_prereqs_for(conn, &execution.work_item_id)?.first() {
@@ -188,6 +228,9 @@ fn for_gated(conn: &Connection, execution: &WorkExecution) -> Result<DispatchWai
         }
     };
     wait.reads_other_items = true;
+    if walk == RootWalk::Apply && wait.reason.as_deref() == Some(DISPATCH_WAIT_REASON_WAITING_DEPENDENCY) {
+        wait.apply_root(&super::wait_root::resolve(conn, &execution.work_item_id)?);
+    }
     Ok(wait)
 }
 
@@ -208,7 +251,7 @@ fn is_startup_phase_code(reason: &str) -> bool {
 
 /// A `ready` row waits out a dispatch deadline, sits behind a hold the
 /// scheduler recorded on its last pass, or has not been reached by a pass yet.
-fn for_ready(conn: &Connection, execution: &WorkExecution, now: i64) -> Result<DispatchWait> {
+fn for_ready(conn: &Connection, execution: &WorkExecution, now: i64, walk: RootWalk) -> Result<DispatchWait> {
     if let Some(epoch) = execution
         .dispatch_not_before
         .as_deref()
@@ -239,7 +282,7 @@ fn for_ready(conn: &Connection, execution: &WorkExecution, now: i64) -> Result<D
                 wait.reads_other_items = true;
                 return Ok(wait);
             }
-            None => return recorded_ready(conn, execution, reason),
+            None => return recorded_ready(conn, execution, reason, walk),
         }
     }
     Ok(unheld(execution))
@@ -248,12 +291,12 @@ fn for_ready(conn: &Connection, execution: &WorkExecution, now: i64) -> Result<D
 /// A recorded hold, with a composed caption when a pending PR review is held
 /// by dispatch focus. The reason stays the scheduler's own code; the phrase
 /// names that hold (and outstanding CI) for the card.
-fn recorded_ready(conn: &Connection, execution: &WorkExecution, reason: &str) -> Result<DispatchWait> {
+fn recorded_ready(conn: &Connection, execution: &WorkExecution, reason: &str, walk: RootWalk) -> Result<DispatchWait> {
     if execution.kind == ExecutionKind::PrReview && reason == DISPATCH_WAIT_REASON_FOCUS_MODE {
         // These fallbacks read task, batch, verdict and focus state that the
         // board runtime epoch does not version, so the result must not be cached.
         if unscheduled_wait::review_targets_earlier_pre_merge_head(conn, execution)? {
-            let mut wait = review_wait(conn, &execution.work_item_id)?;
+            let mut wait = review_wait(conn, &execution.work_item_id, walk)?;
             wait.reads_other_items = true;
             return Ok(wait);
         }
@@ -364,13 +407,19 @@ fn not_before_wait(conn: &Connection, execution: &WorkExecution) -> Result<Dispa
             .reads_other_items(true)
             .build());
     }
-    Ok(DispatchWait::named(
-        if source.as_deref() == Some(DISPATCH_WAIT_REASON_HOST_LEASE_PARK) {
-            DISPATCH_WAIT_REASON_HOST_LEASE_PARK
-        } else {
-            DISPATCH_WAIT_REASON_NOT_BEFORE
-        },
-    ))
+    Ok(DispatchWait::named(not_before_reason(source.as_deref())))
+}
+
+/// Classify a future dispatch hold from the scheduler's source, shared with
+/// batched wait-root classification.
+pub(super) fn not_before_reason(source: Option<&str>) -> &'static str {
+    match source {
+        Some(DISPATCH_WAIT_REASON_DRIVER_QUOTA) => DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+        Some(DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT) => DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
+        Some(DISPATCH_WAIT_REASON_FAILURE_BACKOFF) => DISPATCH_WAIT_REASON_FAILURE_BACKOFF,
+        Some(DISPATCH_WAIT_REASON_HOST_LEASE_PARK) => DISPATCH_WAIT_REASON_HOST_LEASE_PARK,
+        _ => DISPATCH_WAIT_REASON_NOT_BEFORE,
+    }
 }
 
 fn nonempty_text(value: Option<String>) -> Option<String> {
@@ -545,14 +594,15 @@ pub(super) fn for_unscheduled(
             execution_id,
         }],
         None,
+        RootWalk::Apply,
     )?;
     Ok(waits.remove(&task.id))
 }
 
 /// The wait of a run parked waiting for review, named from its item's row.
-fn review_wait(conn: &Connection, id: &str) -> Result<DispatchWait> {
+fn review_wait(conn: &Connection, id: &str, walk: RootWalk) -> Result<DispatchWait> {
     match query_task(conn, id)? {
-        Some(task) => unscheduled_wait::review_wait(conn, &task),
+        Some(task) => unscheduled_wait::review_wait(conn, &task, walk),
         None => Ok(DispatchWait::named(DISPATCH_WAIT_REASON_UNCLASSIFIED)),
     }
 }
@@ -590,7 +640,7 @@ pub(super) fn annotate_unscheduled_many<'a>(
                 execution_id: runtime.execution_id.as_deref(),
             })
             .collect();
-        unscheduled_wait::classify(conn, &candidates, counter)?
+        unscheduled_wait::classify(conn, &candidates, counter, RootWalk::Apply)?
     };
     for (task, runtime) in &mut cards {
         if let Some(wait) = waits.remove(&task.id) {
@@ -606,6 +656,9 @@ pub(super) fn annotate_unscheduled_many<'a>(
             }
             runtime.dispatch_wait_reason = wait.reason;
             runtime.dispatch_wait_label = wait.label;
+            runtime.dispatch_wait_blocker = wait.blocker.map(Box::new);
+            runtime.next_actor = wait.next_actor;
+            runtime.wait_chain = wait.wait_chain;
         }
     }
     Ok(cost)
@@ -757,7 +810,8 @@ impl WorkDb {
         parked.sort_unstable();
         parked.dedup();
         let parked_tasks = query_tasks(&conn, &parked)?;
-        let parked_waits = unscheduled_wait::review_waits(&conn, &parked_tasks.iter().collect::<Vec<_>>())?;
+        let parked_waits =
+            unscheduled_wait::review_waits(&conn, &parked_tasks.iter().collect::<Vec<_>>(), RootWalk::Skip)?;
         let pending_count = pending.len();
         for execution in pending {
             let reason = if execution.status == ExecutionStatus::WaitingReview {
@@ -767,7 +821,7 @@ impl WorkDb {
                     .is_none_or(DispatchWait::is_unclassified)
                     .then(|| DISPATCH_WAIT_REASON_UNCLASSIFIED.to_owned())
             } else {
-                let wait = for_execution(&conn, Some(&execution), now)?;
+                let wait = for_execution_naming(&conn, Some(&execution), now, ReviewNaming::Inline, RootWalk::Skip)?;
                 let awaiting = wait.reason.as_deref() == Some(DISPATCH_WAIT_REASON_AWAITING_DISPATCH);
                 (wait.is_unclassified() || awaiting).then(|| wait.reason.unwrap_or_default())
             };
@@ -842,7 +896,7 @@ impl WorkDb {
                 execution_id: execution_id.as_deref(),
             })
             .collect();
-        let (classified, cost) = unscheduled_wait::classify(&conn, &candidates, Some(&counter))?;
+        let (classified, cost) = unscheduled_wait::classify(&conn, &candidates, Some(&counter), RootWalk::Skip)?;
         for (task, _, _) in &unscheduled {
             if classified.get(&task.id).is_some_and(DispatchWait::is_unclassified) {
                 waits.push(UnexplainedWait {

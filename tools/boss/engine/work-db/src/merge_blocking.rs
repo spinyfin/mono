@@ -14,8 +14,8 @@ use boss_protocol::{
     MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT, MERGE_BLOCKING_KIND_RESOLVING_CONFLICT, MERGE_INTENT_ACTIVE,
     MERGE_INTENT_INVALIDATED, MERGE_INTENT_LAPSED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_BLOCKED,
     MERGE_INTENT_REASON_CHANGES_REQUESTED, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_PARKED,
-    MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, MERGE_NEXT_ACTOR_BOSS, MERGE_NEXT_ACTOR_HUMAN, MergeBlockingState,
-    MergeIntent, Task, TaskKind, TaskStatus,
+    MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, MergeBlockingState, MergeIntent, NEXT_ACTOR_BOSS, NEXT_ACTOR_HUMAN,
+    Task, TaskKind, TaskStatus,
 };
 use rusqlite::{Connection, params_from_iter};
 
@@ -951,7 +951,7 @@ fn resolve_ended_merge_intent(
             badge_label: "Merge paused".to_owned(),
             tooltip: format!("{status_line}\n{next_step}"),
             status_line,
-            next_actor: Some(MERGE_NEXT_ACTOR_BOSS.to_owned()),
+            next_actor: Some(NEXT_ACTOR_BOSS.to_owned()),
             next_step: Some(next_step),
             popover_title: Some("Merge paused: re-review pending".to_owned()),
         };
@@ -981,7 +981,7 @@ fn resolve_ended_merge_intent(
             badge_label: "Merge paused".to_owned(),
             tooltip: format!("{status_line}\n{next_step}"),
             status_line,
-            next_actor: Some(MERGE_NEXT_ACTOR_BOSS.to_owned()),
+            next_actor: Some(NEXT_ACTOR_BOSS.to_owned()),
             next_step: Some(next_step),
             popover_title: Some("Merge paused: revision in progress".to_owned()),
         };
@@ -1054,7 +1054,7 @@ fn resolve_ended_merge_intent(
         badge_label: "Merge blocked".to_owned(),
         tooltip: format!("{status_line}\n{next_step}"),
         status_line,
-        next_actor: Some(MERGE_NEXT_ACTOR_HUMAN.to_owned()),
+        next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
         next_step: Some(next_step),
         popover_title: Some(popover_title.to_owned()),
     }
@@ -1075,7 +1075,7 @@ fn stopped_conflict(task: &Task) -> MergeBlockingState {
         badge_label: "Conflict — needs a human".to_owned(),
         status_line: "Automatic conflict resolution stopped — needs a human".to_owned(),
         tooltip,
-        next_actor: Some(MERGE_NEXT_ACTOR_HUMAN.to_owned()),
+        next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
         next_step: Some("Your action: resolve the merge conflict manually, then merge again.".to_owned()),
         popover_title: None,
     }
@@ -1241,7 +1241,7 @@ fn waiting_after_conflict(task: &Task) -> MergeBlockingState {
             badge_label: "Merge blocked".to_owned(),
             status_line: status.clone(),
             tooltip: status,
-            next_actor: Some(MERGE_NEXT_ACTOR_HUMAN.to_owned()),
+            next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
             next_step: Some(format!("Your action: {action}")),
             popover_title: None,
         };
@@ -1258,7 +1258,7 @@ fn waiting_after_conflict(task: &Task) -> MergeBlockingState {
         badge_label: "Merge requested".to_owned(),
         status_line: status.to_owned(),
         tooltip: status.to_owned(),
-        next_actor: Some(MERGE_NEXT_ACTOR_BOSS.to_owned()),
+        next_actor: Some(NEXT_ACTOR_BOSS.to_owned()),
         next_step: Some("Boss will request the merge again when the repaired pull request is ready.".to_owned()),
         popover_title: None,
     }
@@ -1270,7 +1270,7 @@ fn resolving_conflict(standing_request: bool) -> MergeBlockingState {
         badge_label: "Resolving conflict".to_owned(),
         status_line: "Resolving merge conflict".to_owned(),
         tooltip: "Boss is handling this merge conflict automatically.".to_owned(),
-        next_actor: Some(MERGE_NEXT_ACTOR_BOSS.to_owned()),
+        next_actor: Some(NEXT_ACTOR_BOSS.to_owned()),
         next_step: Some(if standing_request {
             "Nothing for you to do: Boss will retry the merge after the automatic resolution passes checks and review."
         } else {
@@ -1286,7 +1286,7 @@ fn conflict() -> MergeBlockingState {
         badge_label: "Conflict".to_owned(),
         status_line: "Pull request has merge conflicts".to_owned(),
         tooltip: "This pull request has merge conflicts with its base branch.".to_owned(),
-        next_actor: Some(MERGE_NEXT_ACTOR_HUMAN.to_owned()),
+        next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
         next_step: Some("Your action: resolve the merge conflict, then merge again.".to_owned()),
         popover_title: None,
     }
@@ -1300,7 +1300,7 @@ fn deferred_conflict() -> MergeBlockingState {
         tooltip:
             "This pull request has merge conflicts with its base branch. Resolution waits until someone asks to merge."
                 .to_owned(),
-        next_actor: Some(MERGE_NEXT_ACTOR_HUMAN.to_owned()),
+        next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
         next_step: Some("Your action: request a merge when you are ready for Boss to resolve conflicts.".to_owned()),
         popover_title: None,
     }
@@ -1312,7 +1312,7 @@ fn queue_rejected(status_line: &str, tooltip: &str, next_step: &str) -> MergeBlo
         badge_label: "Queue rejected".to_owned(),
         status_line: status_line.to_owned(),
         tooltip: tooltip.to_owned(),
-        next_actor: Some(MERGE_NEXT_ACTOR_HUMAN.to_owned()),
+        next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
         next_step: Some(next_step.to_owned()),
         popover_title: None,
     }
@@ -1324,7 +1324,7 @@ fn queue_rejected_conflict() -> MergeBlockingState {
         badge_label: "Queue rejected: conflict".to_owned(),
         status_line: "Merge queue rejected due to a merge conflict".to_owned(),
         tooltip: "The merge queue rejected this pull request because of a merge conflict.".to_owned(),
-        next_actor: Some(MERGE_NEXT_ACTOR_HUMAN.to_owned()),
+        next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
         next_step: Some("Your action: resolve the merge conflict, then merge again.".to_owned()),
         popover_title: None,
     }
@@ -1336,7 +1336,7 @@ fn queue_rejected_ci() -> MergeBlockingState {
         badge_label: "Queue rejected: CI".to_owned(),
         status_line: "Merge queue rejected due to failing checks".to_owned(),
         tooltip: "The merge queue evicted this pull request because required checks failed.".to_owned(),
-        next_actor: Some(MERGE_NEXT_ACTOR_HUMAN.to_owned()),
+        next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
         next_step: Some("Your action: fix the failing checks and merge again.".to_owned()),
         popover_title: None,
     }

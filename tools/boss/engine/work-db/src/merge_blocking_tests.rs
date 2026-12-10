@@ -318,11 +318,7 @@ fn conflict_eviction_tracks_automatic_revision_through_retry_and_failure() {
         let resolving = expected == MERGE_BLOCKING_KIND_RESOLVING_CONFLICT;
         assert_eq!(
             state.next_actor.as_deref(),
-            Some(if resolving {
-                MERGE_NEXT_ACTOR_BOSS
-            } else {
-                MERGE_NEXT_ACTOR_HUMAN
-            })
+            Some(if resolving { NEXT_ACTOR_BOSS } else { NEXT_ACTOR_HUMAN })
         );
         if resolving {
             assert!(state.tooltip.contains("automatically"));
@@ -534,7 +530,7 @@ fn failed_repairs_own_revision_requires_execution_after_failure() {
                         "{attempt_status}/{revision_status}/{execution_status}/{created_at}"
                     );
                     if attempt_status == "failed" && !restarted {
-                        assert_eq!(state.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_HUMAN));
+                        assert_eq!(state.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
                     }
                 }
             }
@@ -759,7 +755,7 @@ fn repaired_conflict_names_gates_that_need_human_action() {
             "reviewed_all_clear",
             false,
             false,
-            MERGE_NEXT_ACTOR_HUMAN,
+            NEXT_ACTOR_HUMAN,
             "checks failed",
         ),
         (
@@ -767,7 +763,7 @@ fn repaired_conflict_names_gates_that_need_human_action() {
             "reviewed_with_findings",
             false,
             false,
-            MERGE_NEXT_ACTOR_HUMAN,
+            NEXT_ACTOR_HUMAN,
             "findings",
         ),
         (
@@ -775,7 +771,7 @@ fn repaired_conflict_names_gates_that_need_human_action() {
             "not_reviewed",
             false,
             false,
-            MERGE_NEXT_ACTOR_HUMAN,
+            NEXT_ACTOR_HUMAN,
             "review needed",
         ),
         (
@@ -783,7 +779,7 @@ fn repaired_conflict_names_gates_that_need_human_action() {
             "reviewed_with_findings",
             true,
             false,
-            MERGE_NEXT_ACTOR_BOSS,
+            NEXT_ACTOR_BOSS,
             "repair review",
         ),
         (
@@ -791,7 +787,7 @@ fn repaired_conflict_names_gates_that_need_human_action() {
             "reviewed_all_clear",
             true,
             true,
-            MERGE_NEXT_ACTOR_HUMAN,
+            NEXT_ACTOR_HUMAN,
             "checks failed",
         ),
         (
@@ -799,7 +795,7 @@ fn repaired_conflict_names_gates_that_need_human_action() {
             "reviewed_all_clear",
             false,
             false,
-            MERGE_NEXT_ACTOR_BOSS,
+            NEXT_ACTOR_BOSS,
             "required checks",
         ),
         (
@@ -807,17 +803,10 @@ fn repaired_conflict_names_gates_that_need_human_action() {
             "review_queued",
             false,
             false,
-            MERGE_NEXT_ACTOR_BOSS,
+            NEXT_ACTOR_BOSS,
             "repair review",
         ),
-        (
-            "fail",
-            "review_queued",
-            false,
-            false,
-            MERGE_NEXT_ACTOR_HUMAN,
-            "checks failed",
-        ),
+        ("fail", "review_queued", false, false, NEXT_ACTOR_HUMAN, "checks failed"),
     ] {
         let mut task = base_task();
         task.ci_required_state = Some(ci.into());
@@ -1246,7 +1235,7 @@ fn repaired_conflict_waits_for_checks_then_rearm_updates_a_warm_board_immediatel
     ).unwrap();
     let unrecorded = card().merge_blocking_state.unwrap();
     assert_eq!(unrecorded.kind, MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT);
-    assert_eq!(unrecorded.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_HUMAN));
+    assert_eq!(unrecorded.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
     db.connect()
         .unwrap()
         .execute(
@@ -1262,7 +1251,7 @@ fn repaired_conflict_waits_for_checks_then_rearm_updates_a_warm_board_immediatel
     assert!(loaded[&id].has_finished_conflict_resolution);
     let waiting = card();
     let badge = waiting.merge_blocking_state.unwrap();
-    assert_eq!(badge.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_BOSS));
+    assert_eq!(badge.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
     assert!(badge.status_line.contains("waiting for required checks"));
     assert!(!waiting.ready_for_review);
     db.connect()
@@ -1663,7 +1652,7 @@ fn ended_merge_intent_with_running_findings_revision_projects_merge_paused() {
     assert_eq!(state.kind, MERGE_BLOCKING_KIND_MERGE_PAUSED);
     assert!(!state.blocks_review_progress());
     assert_eq!(state.badge_label, "Merge paused");
-    assert_eq!(state.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_BOSS));
+    assert_eq!(state.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
     assert_eq!(
         state.popover_title.as_deref(),
         Some("Merge paused: revision in progress")
@@ -1692,7 +1681,7 @@ fn ended_merge_intent_with_rereview_pending_projects_merge_paused() {
 
     let state = resolve(&t, None).expect("merge_paused state");
     assert_eq!(state.kind, MERGE_BLOCKING_KIND_MERGE_PAUSED);
-    assert_eq!(state.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_BOSS));
+    assert_eq!(state.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
     assert_eq!(state.popover_title.as_deref(), Some("Merge paused: re-review pending"));
     assert_eq!(
         state.next_step.as_deref(),
@@ -1715,7 +1704,7 @@ fn ended_merge_intent_human_reasons_state_your_action() {
     t.in_revision_blocked_only = true;
     let state = resolve(&t, None).expect("merge_blocked state");
     assert_eq!(state.kind, MERGE_BLOCKING_KIND_MERGE_BLOCKED);
-    assert_eq!(state.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_HUMAN));
+    assert_eq!(state.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
     assert_eq!(
         state.next_step.as_deref(),
         Some("Your action: review the result, then merge again.")
@@ -1731,7 +1720,7 @@ fn ended_merge_intent_human_reasons_state_your_action() {
     ));
     let parked = resolve(&t, None).unwrap();
     assert_eq!(parked.kind, MERGE_BLOCKING_KIND_MERGE_BLOCKED);
-    assert_eq!(parked.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_HUMAN));
+    assert_eq!(parked.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
     assert!(parked.next_step.as_deref().unwrap().starts_with("Your action: "));
 
     // Needs review -> human acts next.
@@ -1742,7 +1731,7 @@ fn ended_merge_intent_human_reasons_state_your_action() {
     ));
     let needs_review = resolve(&t, None).unwrap();
     assert_eq!(needs_review.kind, MERGE_BLOCKING_KIND_MERGE_BLOCKED);
-    assert_eq!(needs_review.next_actor.as_deref(), Some(MERGE_NEXT_ACTOR_HUMAN));
+    assert_eq!(needs_review.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
     assert_eq!(
         needs_review.popover_title.as_deref(),
         Some("Merge blocked: review needed")

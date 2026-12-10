@@ -273,7 +273,7 @@ fn every_waiting_state_yields_a_named_reason() {
     ));
     assert_eq!(
         gated.dispatch_wait_label.as_deref(),
-        Some("waiting for \"prerequisite\" (queued, dependency)")
+        Some("Waiting on 'prerequisite': queued (Boss)")
     );
     assert_eq!(gated.dispatch_wait_blocker.unwrap().work_item_id, prerequisite.id);
 

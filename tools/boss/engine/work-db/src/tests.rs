@@ -589,6 +589,7 @@ mod t01;
 mod t02;
 mod t03;
 mod t04;
+mod wait_root_tests;
 // t05 was split by functionality into the descriptively-named sibling
 // modules below (project design-doc/audit, resolve_repo, effort/model,
 // schema migrations, short_id allocator, work-item writes, CI remediation).

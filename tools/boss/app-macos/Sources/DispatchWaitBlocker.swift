@@ -10,6 +10,8 @@ struct DispatchWaitBlocker: Hashable {
     let prURL: String?
     let prLabel: String?
     let stateLabel: String?
+    /// Who acts next on this blocker: `"boss"`, `"human"`, or `"external"`.
+    let nextActor: String?
 
     init(
         workItemID: String,
@@ -19,7 +21,8 @@ struct DispatchWaitBlocker: Hashable {
         title: String? = nil,
         prURL: String? = nil,
         prLabel: String? = nil,
-        stateLabel: String? = nil
+        stateLabel: String? = nil,
+        nextActor: String? = nil
     ) {
         self.workItemID = workItemID
         self.productID = productID
@@ -29,6 +32,7 @@ struct DispatchWaitBlocker: Hashable {
         self.prURL = prURL
         self.prLabel = prLabel
         self.stateLabel = stateLabel
+        self.nextActor = nextActor
     }
 
     init?(payload: [String: Any]) {
@@ -42,7 +46,8 @@ struct DispatchWaitBlocker: Hashable {
             title: payload["title"] as? String,
             prURL: payload["pr_url"] as? String,
             prLabel: payload["pr_label"] as? String,
-            stateLabel: payload["state_label"] as? String
+            stateLabel: payload["state_label"] as? String,
+            nextActor: payload["next_actor"] as? String
         )
     }
 
@@ -61,6 +66,8 @@ struct WaitBlockerRef: Hashable {
     let prURL: String?
     let prLabel: String?
     let stateLabel: String?
+    /// Who acts next on this hop: `"boss"`, `"human"`, or `"external"`.
+    let nextActor: String?
 
     init(
         workItemID: String,
@@ -71,7 +78,8 @@ struct WaitBlockerRef: Hashable {
         status: String,
         prURL: String? = nil,
         prLabel: String? = nil,
-        stateLabel: String? = nil
+        stateLabel: String? = nil,
+        nextActor: String? = nil
     ) {
         self.workItemID = workItemID
         self.productID = productID
@@ -82,6 +90,7 @@ struct WaitBlockerRef: Hashable {
         self.prURL = prURL
         self.prLabel = prLabel
         self.stateLabel = stateLabel
+        self.nextActor = nextActor
     }
 
     init?(payload: [String: Any]) {
@@ -99,7 +108,8 @@ struct WaitBlockerRef: Hashable {
             status: status,
             prURL: payload["pr_url"] as? String,
             prLabel: payload["pr_label"] as? String,
-            stateLabel: payload["state_label"] as? String
+            stateLabel: payload["state_label"] as? String,
+            nextActor: payload["next_actor"] as? String
         )
     }
 }
@@ -111,6 +121,8 @@ struct StatusReasonSummary: Hashable {
     let summary: String
     let detail: String?
     let blockers: [WaitBlockerRef]
+    let waitChain: [WaitBlockerRef]
+    let nextActor: String?
     let reasonUnknown: Bool
 
     init(
@@ -118,12 +130,16 @@ struct StatusReasonSummary: Hashable {
         summary: String,
         detail: String? = nil,
         blockers: [WaitBlockerRef] = [],
+        waitChain: [WaitBlockerRef] = [],
+        nextActor: String? = nil,
         reasonUnknown: Bool = false
     ) {
         self.tone = tone
         self.summary = summary
         self.detail = detail
         self.blockers = blockers
+        self.waitChain = waitChain
+        self.nextActor = nextActor
         self.reasonUnknown = reasonUnknown
     }
 
@@ -134,11 +150,15 @@ struct StatusReasonSummary: Hashable {
         else { return nil }
         let blockers = (payload["blockers"] as? [[String: Any]] ?? [])
             .compactMap(WaitBlockerRef.init(payload:))
+        let waitChain = (payload["wait_chain"] as? [[String: Any]] ?? [])
+            .compactMap(WaitBlockerRef.init(payload:))
         return Self(
             tone: tone,
             summary: summary,
             detail: payload["detail"] as? String,
             blockers: blockers,
+            waitChain: waitChain,
+            nextActor: payload["next_actor"] as? String,
             reasonUnknown: (payload["reason_unknown"] as? Bool) ?? false
         )
     }

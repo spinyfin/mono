@@ -1060,6 +1060,7 @@ mod status_reason;
 pub mod sweep_handles;
 mod unscheduled_wait;
 mod wait_diagnostics;
+mod wait_root;
 pub mod work_dependencies;
 pub use feedback_target::FeedbackTarget;
 mod connection_wait;
