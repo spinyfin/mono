@@ -4,6 +4,7 @@ use boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_CLI_A
 use std::collections::{BTreeMap, BTreeSet};
 const KEY: &str = "driver_cli_admission";
 const LAUNCH_KEY: &str = "driver_cli_launch_refusals";
+const RETRY_KEY: &str = "driver_cli_launch_retry_after";
 const FLAG: &str = "driver_cli_admission_enabled";
 
 pub(crate) fn refusals(conn: &Connection) -> Result<BTreeMap<String, String>> {
@@ -13,7 +14,16 @@ pub(crate) fn refusals(conn: &Connection) -> Result<BTreeMap<String, String>> {
     if enabled.as_deref() == Some("false") {
         return Ok(BTreeMap::new());
     }
-    load(conn)
+    let mut entries = load_key(conn, KEY)?;
+    let retry_after = load_key(conn, RETRY_KEY)?;
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    entries.extend(load_key(conn, LAUNCH_KEY)?.into_iter().filter(|(driver, _)| {
+        retry_after
+            .get(driver)
+            .and_then(|v| v.parse::<i64>().ok())
+            .is_none_or(|deadline| now < deadline)
+    }));
+    Ok(entries)
 }
 fn load(conn: &Connection) -> Result<BTreeMap<String, String>> {
     let mut entries = load_key(conn, KEY)?;
@@ -48,13 +58,24 @@ impl WorkDb {
     pub fn record_driver_cli_admission(&self, driver: &str, refusal: Option<&str>) -> Result<()> {
         self.update_cli_admission(driver, refusal, true, KEY)
     }
+    /// Successful launches only update enabled admission and only clear stored refusals.
+    pub fn record_verified_cli_launch(&self, driver: &str) -> Result<()> {
+        if self.driver_cli_admission_enabled()? {
+            self.record_driver_cli_admission(driver, None)?;
+        }
+        Ok(())
+    }
     fn update_cli_admission(&self, driver: &str, refusal: Option<&str>, clear_launch: bool, key: &str) -> Result<()> {
         let mut conn = self.connect()?;
+        if refusal.is_none() && !load(&conn)?.contains_key(driver) {
+            return Ok(());
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previously_refused = load(&tx)?.contains_key(driver);
         write_entry(&tx, key, driver, refusal)?;
         if clear_launch {
             write_entry(&tx, LAUNCH_KEY, driver, None)?;
+            write_entry(&tx, RETRY_KEY, driver, None)?;
         }
         if previously_refused && !load(&tx)?.contains_key(driver) {
             release_admission_waits(&tx)?;
@@ -63,16 +84,29 @@ impl WorkDb {
         Ok(())
     }
     /// A CLI/auth probe cannot establish that an unsupported KAS has recovered.
-    /// Preserve its evidence until a successful launch (with admission disabled)
-    /// verifies the agent server, or an explicit admission reset is requested.
+    /// Retained verifier diagnostics carry the same evidence across process boundaries.
+    /// Surface recovery instructions with the refusal until a verified launch or reset.
     pub fn record_launch_only_cli_refusal(&self, driver: &str, error: &anyhow::Error) -> Result<bool> {
-        let launch_only = error.chain().any(|cause| {
-            cause
-                .downcast_ref::<boss_engine_driver::kiro::classify_error::KiroPreflightError>()
-                .is_some_and(|error| error.requires_launch_verification)
-        });
+        let diagnostics = format!("{error:#}");
+        let recovered = (driver == "kiro")
+            .then(|| boss_engine_driver::kiro::classify_error::launch_refusal_from_diagnostics(&diagnostics))
+            .flatten();
+        let launch_only = recovered.is_some()
+            || error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<boss_engine_driver::kiro::classify_error::KiroPreflightError>()
+                    .is_some_and(|error| error.requires_launch_verification)
+            });
         if launch_only {
-            self.update_cli_admission(driver, Some(&format!("{error:#}")), false, LAUNCH_KEY)?;
+            let reason = format!(
+                "{diagnostics}; Recovery: repair Kiro/KAS on this Mac. Boss will allow Kiro to verify recovery on its next launch after a five-minute hold; other drivers retain their admission protection."
+            );
+            let mut conn = self.connect()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            write_entry(&tx, LAUNCH_KEY, driver, Some(&reason))?;
+            let retry_after = (boss_engine_utils::epoch_time::now_epoch_secs() + 300).to_string();
+            write_entry(&tx, RETRY_KEY, driver, Some(&retry_after))?;
+            tx.commit()?;
         }
         Ok(launch_only)
     }
@@ -151,8 +185,8 @@ fn write_entry(conn: &Connection, key: &str, driver: &str, refusal: Option<&str>
     let mut entries = load_key(conn, key)?;
     if let Some(reason) = refusal {
         entries.insert(driver.into(), reason.into());
-    } else {
-        entries.remove(driver);
+    } else if entries.remove(driver).is_none() {
+        return Ok(());
     }
     conn.execute(
         "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -170,6 +204,25 @@ fn release_admission_waits(conn: &Connection) -> Result<()> {
 mod tests {
     use super::*;
     use crate::test_support::open_db;
+    #[test]
+    fn successful_launch_without_refusal_does_not_create_metadata() {
+        let (_dir, db) = open_db();
+        db.record_verified_cli_launch("kiro").unwrap();
+        let conn = db.connect().unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM metadata WHERE key IN (?1, ?2)",
+                params![KEY, LAUNCH_KEY],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        db.record_driver_cli_admission("kiro", Some("refused")).unwrap();
+        db.set_driver_cli_admission_enabled(false).unwrap();
+        db.record_verified_cli_launch("kiro").unwrap();
+        assert_eq!(db.driver_cli_refusals().unwrap()["kiro"], "refused");
+    }
+
     #[tokio::test]
     async fn disabled_admission_does_not_even_resolve_the_driver() {
         let (_dir, db) = open_db();
@@ -200,14 +253,21 @@ mod tests {
     }
 
     #[test]
-    fn kas_refusal_survives_periodic_checks_and_flag_toggle_until_verified_launch() {
+    fn kas_refusal_survives_probes_and_retries_after_hold_until_verified_launch() {
         let (_dir, db) = open_db();
-        let error = boss_engine_driver::kiro::classify_error::KiroPreflightError::unsupported_agent_server_version(
-            "KiroCLI/3.8.1 KAS/0.1.0",
+        let error = anyhow::anyhow!(
+            "PromptNotDelivered: configuration integrity check failed before brief delivery: unsupported Kiro/KAS version\nBOSS_KIRO_LAUNCH_REFUSAL={{\"kind\": \"unsupported_agent_server_version\", \"observed\": \"KiroCLI/3.8.1 KAS/0.1.0\"}}"
         );
-        let error = anyhow::Error::new(error).context("launch refused");
         assert!(db.record_launch_only_cli_refusal("kiro", &error).unwrap());
         let before = db.driver_cli_refusals().unwrap();
+        let availability = db.driver_availability().unwrap();
+        assert!(
+            availability
+                .exclusions
+                .iter()
+                .any(|reason| reason.contains("Recovery:"))
+        );
+
         db.record_cli_admission_observation("kiro", Ok(())).unwrap();
         db.record_cli_admission_observation(
             "kiro",
@@ -215,13 +275,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(db.driver_cli_refusals().unwrap(), before);
-        // Disabling admission permits a real launch to verify the repaired KAS.
+        // Toggling admission alone must not discard launch evidence.
         db.set_driver_cli_admission_enabled(false).unwrap();
         assert!(db.relevant_driver_cli_refusals().unwrap().is_empty());
         db.set_driver_cli_admission_enabled(true).unwrap();
         assert_eq!(db.driver_cli_refusals().unwrap(), before);
-        db.record_driver_cli_admission("kiro", None).unwrap();
-        assert!(db.driver_cli_refusals().unwrap().is_empty());
+        db.record_cli_admission_observation("kiro", Ok(())).unwrap();
+        db.record_driver_cli_admission("grok", Some("signed out")).unwrap();
+        // Expire only Kiro's hold, allowing a verifying launch with admission still on.
+        write_entry(&db.connect().unwrap(), RETRY_KEY, "kiro", Some("0")).unwrap();
+        assert!(!refusals(&db.connect().unwrap()).unwrap().contains_key("kiro"));
+        assert_eq!(db.driver_cli_refusals().unwrap()["kiro"], before["kiro"]);
+        assert_eq!(refusals(&db.connect().unwrap()).unwrap()["grok"], "signed out");
+        // Another refusal renews the hold without losing admission for other drivers.
+        assert!(db.record_launch_only_cli_refusal("kiro", &error).unwrap());
+        assert!(refusals(&db.connect().unwrap()).unwrap().contains_key("kiro"));
+        write_entry(&db.connect().unwrap(), RETRY_KEY, "kiro", Some("0")).unwrap();
+        db.record_verified_cli_launch("kiro").unwrap();
+        assert!(!db.driver_cli_refusals().unwrap().contains_key("kiro"));
+        assert_eq!(db.driver_cli_refusals().unwrap()["grok"], "signed out");
     }
 
     #[test]

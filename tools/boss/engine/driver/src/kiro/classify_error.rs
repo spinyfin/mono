@@ -163,6 +163,22 @@ impl fmt::Display for KiroPreflightError {
 
 impl std::error::Error for KiroPreflightError {}
 
+/// Recover launch-only evidence from verifier stderr retained by local, host and spoke launchers.
+/// JSON is decoded from the marker onward so surrounding runner diagnostics are harmless.
+pub fn launch_refusal_from_diagnostics(raw: &str) -> Option<KiroPreflightError> {
+    let (_, payload) = raw.split_once("BOSS_KIRO_LAUNCH_REFUSAL=")?;
+    let value = serde_json::Deserializer::from_str(payload)
+        .into_iter::<serde_json::Value>()
+        .next()?
+        .ok()?;
+    if value["kind"].as_str()? != "unsupported_agent_server_version" {
+        return None;
+    }
+    Some(KiroPreflightError::unsupported_agent_server_version(
+        value["observed"].as_str()?,
+    ))
+}
+
 /// Remove known benign log noise so social-provider logins are never misclassified as signed out.
 pub fn strip_false_positive_auth_lines(raw: &str) -> String {
     let mut kept = Vec::new();

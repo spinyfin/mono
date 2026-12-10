@@ -393,7 +393,7 @@ impl ExecutionCoordinator {
                 // below frees the pool slot idempotently.
             }
             Ok(outcome) => {
-                if let Err(error) = self.work_db.record_driver_cli_admission(&streak_key.driver, None) {
+                if let Err(error) = self.work_db.record_verified_cli_launch(&streak_key.driver) {
                     tracing::warn!(?error, "successful launch admission could not be stored");
                 }
                 // The spawn got past every pre-start step, which ends any

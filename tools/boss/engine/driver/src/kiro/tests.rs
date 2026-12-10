@@ -1652,6 +1652,12 @@ async fn startup_failures_withhold_brief_through_real_entry_point_and_launcher()
 
         let diag = initial_prompt::startup_failure_diagnostics(&delivery_home).unwrap();
         assert!(diag.contains(expected_substr), "mode={mode} diag={diag}");
+        let launch_refusal = super::classify_error::launch_refusal_from_diagnostics(&diag);
+        assert_eq!(
+            launch_refusal.is_some_and(|error| error.requires_launch_verification),
+            mode.starts_with("kas_") || mode == "wrong_kas",
+            "mode={mode} diag={diag}"
+        );
 
         if mode == "tui_signed_out" {
             assert!(diag.contains("kiro-cli login"), "login remedy missing: {diag}");
