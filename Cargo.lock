@@ -884,6 +884,7 @@ dependencies = [
  "boss-backoff",
  "boss-ci-log-reader",
  "boss-claude-client",
+ "boss-command-runner",
  "boss-dispatch-events",
  "boss-engine-driver",
  "boss-engine-effort",
@@ -1535,6 +1536,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bon",
  "boss-dispatch-events",
  "boss-engine-effort",
  "boss-engine-metrics-registry",

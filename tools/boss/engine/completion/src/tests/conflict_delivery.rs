@@ -412,8 +412,9 @@ async fn a_conflict_revision_retired_on_stop_releases_the_queue_slot_for_resubmi
     verifier.set_head_oid(Ok("head".into())).await;
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
-        .with_branch_verifier(verifier)
-        .with_merge_probe(Arc::new(FixedMergeabilityProbe {
+        .with_branch_verifier(published_verifier(verifier, Ok("head")))
+        .with_merge_probe(Arc::new(HeadProbe {
+            head: "head",
             mergeability: OpenPrMergeability::Clean,
         }));
 
@@ -538,8 +539,11 @@ async fn queue_eviction_conflict_delivery_gate_requires_head_movement() {
     mark_attempt_queue_eviction(&db, &attempt);
     let execution = db.get_execution(&execution_id).unwrap();
 
+    let verifier = StubBranchVerifier::ok("my-feature");
+    verifier.set_head_oid(Ok("head-rebased".into())).await;
     let handler_moved = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
+        .with_branch_verifier(published_verifier(verifier, Ok("head-rebased")))
         .with_merge_probe(Arc::new(ShaMergeabilityProbe {
             mergeability: OpenPrMergeability::Clean,
             head_ref_oid: "head-rebased".into(),
@@ -552,8 +556,11 @@ async fn queue_eviction_conflict_delivery_gate_requires_head_movement() {
         } if head == "head-rebased"
     ));
 
+    let verifier = StubBranchVerifier::ok("my-feature");
+    verifier.set_head_oid(Ok("head-before".into())).await;
     let handler_unmoved = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
+        .with_branch_verifier(published_verifier(verifier, Ok("head-before")))
         .with_merge_probe(Arc::new(ShaMergeabilityProbe {
             mergeability: OpenPrMergeability::Clean,
             head_ref_oid: "head-before".into(),
@@ -563,7 +570,7 @@ async fn queue_eviction_conflict_delivery_gate_requires_head_movement() {
     assert!(
         matches!(
             outcome,
-            ConflictDeliveryDecision::Failed(StopOutcome::RunDoneDeclaredWithoutDelivery { ref detail })
+            ConflictDeliveryDecision::Failed(StopOutcome::ConflictDeliveryUnverified { ref detail })
                 if detail.contains("head-before")
         ),
         "unmoved head on queue-evicted delivery must fail: {outcome:?}",
@@ -582,8 +589,11 @@ async fn queue_eviction_conflict_no_op_rejects_advanced_base_and_allows_unchange
         let (_dir, db, _, _, _, execution_id, attempt) = conflict_revision_fixture(workspace.path(), pr, "head-before");
         mark_attempt_queue_eviction(&db, &attempt);
         declare_no_changes_needed(&db, &execution_id);
+        let verifier = StubBranchVerifier::ok("my-feature");
+        verifier.set_head_oid(Ok("head-before".into())).await;
         let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
             .handler
+            .with_branch_verifier(published_verifier(verifier, Ok("head-before")))
             .with_merge_probe(Arc::new(ShaMergeabilityProbe {
                 mergeability: OpenPrMergeability::Clean,
                 head_ref_oid: "head-before".into(),
@@ -601,7 +611,7 @@ async fn queue_eviction_conflict_no_op_rejects_advanced_base_and_allows_unchange
             );
         } else {
             assert!(
-                matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { ref detail } if detail.contains("base branch has since advanced")),
+                matches!(outcome, StopOutcome::ConflictDeliveryUnverified { ref detail } if detail.contains("base branch has since advanced")),
                 "advanced base must reject no-op: {outcome:?}",
             );
             assert_eq!(db.get_execution(&execution_id).unwrap().status, ExecutionStatus::Failed);

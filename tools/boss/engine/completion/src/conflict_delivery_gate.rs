@@ -109,12 +109,8 @@ impl WorkerCompletionHandler {
         };
         let result = tokio::time::timeout(super::run_done_declaration::DECLARED_DELIVERY_NETWORK_BUDGET, async {
             if !conflict_revision {
-                return conflict_stop_gate::verify_conflict_cleared(
-                    &probe,
-                    pr_url,
-                    self.conflict_unknown_backoff,
-                )
-                .await;
+                return conflict_stop_gate::verify_conflict_cleared(&probe, pr_url, self.conflict_unknown_backoff)
+                    .await;
             }
             let expected_head = match attempt {
                 Some(attempt) => self
@@ -170,8 +166,14 @@ impl WorkerCompletionHandler {
                     };
                 }
             }
-            Ok(ConflictClearance::Merged) => { self.nudge_breaker.forget(&retry_key); return ConflictDeliveryDecision::Merged; },
-            Ok(ConflictClearance::ClosedUnmerged) => { self.nudge_breaker.forget(&retry_key); return ConflictDeliveryDecision::ClosedUnmerged; },
+            Ok(ConflictClearance::Merged) => {
+                self.nudge_breaker.forget(&retry_key);
+                return ConflictDeliveryDecision::Merged;
+            }
+            Ok(ConflictClearance::ClosedUnmerged) => {
+                self.nudge_breaker.forget(&retry_key);
+                return ConflictDeliveryDecision::ClosedUnmerged;
+            }
             Ok(ConflictClearance::StillConflicting {
                 raw_mergeable,
                 raw_merge_state_status,
@@ -180,7 +182,12 @@ impl WorkerCompletionHandler {
             Ok(ConflictClearance::Unavailable) => "GitHub mergeability could not be verified (probe failed)".into(),
             Err(_) => "GitHub mergeability verification timed out".into(),
         };
-        if conflict_revision && !matches!(result, Ok(ConflictClearance::StillConflicting { .. })) {
+        if conflict_revision
+            && matches!(
+                result,
+                Ok(ConflictClearance::Indeterminate | ConflictClearance::Unavailable) | Err(_)
+            )
+        {
             let retry = !matches!(
                 self.nudge_breaker.record(&retry_key, "unsettled", 3, (self.now_fn)(),),
                 crate::nudge_breaker::NudgeDecision::Trip { .. }

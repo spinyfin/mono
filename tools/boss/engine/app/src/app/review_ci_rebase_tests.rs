@@ -142,13 +142,14 @@ struct RebaseCube {
 impl RebaseCube {
     fn clean_pushed() -> Arc<Self> {
         Arc::new(Self {
-            outcome: Mutex::new(RebaseOutcome {
-                clean: true,
-                pushed: true,
-                conflicted_files: Vec::new(),
-                linearized_commits: 0,
-                linearize_decline: None,
-            }),
+            outcome: Mutex::new(
+                RebaseOutcome::builder()
+                    .clean(true)
+                    .pushed(true)
+                    .conflicted_files(Vec::new())
+                    .linearized_commits(0)
+                    .build(),
+            ),
             rebase_calls: AtomicUsize::new(0),
             deletion_tripwire: Mutex::new(Vec::new()),
             rebase_gate: None,
@@ -159,13 +160,14 @@ impl RebaseCube {
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let cube = Arc::new(Self {
-            outcome: Mutex::new(RebaseOutcome {
-                clean: true,
-                pushed: true,
-                conflicted_files: Vec::new(),
-                linearized_commits: 0,
-                linearize_decline: None,
-            }),
+            outcome: Mutex::new(
+                RebaseOutcome::builder()
+                    .clean(true)
+                    .pushed(true)
+                    .conflicted_files(Vec::new())
+                    .linearized_commits(0)
+                    .build(),
+            ),
             rebase_calls: AtomicUsize::new(0),
             deletion_tripwire: Mutex::new(Vec::new()),
             rebase_gate: Some((entered.clone(), release.clone())),
@@ -175,13 +177,14 @@ impl RebaseCube {
 
     fn clean_pushed_with_deletions(deleted_files: Vec<&str>) -> Arc<Self> {
         Arc::new(Self {
-            outcome: Mutex::new(RebaseOutcome {
-                clean: true,
-                pushed: true,
-                conflicted_files: Vec::new(),
-                linearized_commits: 0,
-                linearize_decline: None,
-            }),
+            outcome: Mutex::new(
+                RebaseOutcome::builder()
+                    .clean(true)
+                    .pushed(true)
+                    .conflicted_files(Vec::new())
+                    .linearized_commits(0)
+                    .build(),
+            ),
             rebase_calls: AtomicUsize::new(0),
             deletion_tripwire: Mutex::new(deleted_files.into_iter().map(str::to_owned).collect()),
             rebase_gate: None,
@@ -190,13 +193,15 @@ impl RebaseCube {
 
     fn conflicting(files: Vec<&str>) -> Arc<Self> {
         Arc::new(Self {
-            outcome: Mutex::new(RebaseOutcome {
-                clean: false,
-                pushed: false,
-                conflicted_files: files.into_iter().map(str::to_owned).collect(),
-                linearized_commits: 0,
-                linearize_decline: Some("conflicted_head".to_owned()),
-            }),
+            outcome: Mutex::new(
+                RebaseOutcome::builder()
+                    .clean(false)
+                    .pushed(false)
+                    .conflicted_files(files.into_iter().map(str::to_owned).collect())
+                    .linearized_commits(0)
+                    .linearize_decline("conflicted_head".to_owned())
+                    .build(),
+            ),
             rebase_calls: AtomicUsize::new(0),
             deletion_tripwire: Mutex::new(Vec::new()),
             rebase_gate: None,

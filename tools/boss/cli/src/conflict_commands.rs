@@ -201,4 +201,3 @@ pub(crate) struct EngineConflictsHotspotsArgs {
     #[arg(long)]
     pub(crate) top: Option<u32>,
 }
-
