@@ -2,6 +2,49 @@ use super::*;
 use std::{fs, time::Duration};
 
 #[test]
+fn kiro_startup_terminal_replies_pass_before_brief_but_keystrokes_do_not() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("initial_prompt.py"), LAUNCHER).unwrap();
+    let output = std::process::Command::new("python3")
+        .args(["-I", "-c", KIRO_STARTUP_REPLAY])
+        .arg(temp.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+const KIRO_STARTUP_REPLAY: &str = r#"
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location('launcher', pathlib.Path(sys.argv[1]) / 'initial_prompt.py')
+launcher = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(launcher)
+# Kiro 3.8.2 clears the screen, probes cursor/status, enables focus reporting,
+# and requests the background color before the integrity handshake completes.
+startup = b'\x1b[2J\x1b[6n\x1b[5n\x1b[?1004h\x1b]11;?\x07'
+view = launcher.TerminalTail()
+view.feed(startup)
+assert view.tail() == b''
+assert [launcher.REPLIES[q[1]] for q in launcher.QUERIES.finditer(startup)] == [b'\x1b[1;1R', b'\x1b[0n']
+replies = b'\x1b[24;80R\x1b[0n\x1b[I\x1b[O\x1b]11;rgb:0000/0000/0000\x07'
+for stream in (replies, b'\x1b[3n'):
+    for split in range(len(stream) + 1):
+        before, pending, refused = launcher.take_terminal_replies(stream[:split], b'')
+        assert not refused, (stream, split)
+        after, pending, refused = launcher.take_terminal_replies(stream[split:], pending)
+        assert not refused and not pending and before + after == stream, (stream, split)
+    forwarded, pending = b'', b''
+    for byte in stream:
+        part, pending, refused = launcher.take_terminal_replies(bytes([byte]), pending)
+        assert not refused
+        forwarded += part
+    assert forwarded == stream and not pending
+for index in range(len(replies) + 1):
+    assert launcher.take_terminal_replies(replies[:index] + b'x' + replies[index:], b'')[2]
+for invalid in (b'\x1b[1n', b'\x1b[4n', b'\x1b[1I', b'\x1b[2J', b'\x1b[A', b'\x1b[?1004h'):
+    assert launcher.take_terminal_replies(invalid, b'')[2], invalid
+"#;
+
+#[test]
 fn relay_forwards_typed_input_while_the_driver_keeps_writing_after_delivery() {
     exercise_queued_output(false);
 }
