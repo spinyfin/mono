@@ -189,7 +189,10 @@ To add an experiment: create a per-file declaration with `EXPERIMENT`,
 `EXPERIMENT_PRIORITY` and flags with category `experiments` (a test fails if the two
 registries disagree), and add its section to the operator doc. A key names one
 treatment for its whole life: change a threshold under a new key, and never
-reuse a key. Adopted or dropped experiments move to `RETIRED_EXPERIMENTS`
+reuse a key. Retire an experiment by adding `src/retired/<key>.rs` with a
+`pub const RETIRED: RetiredExperiment` and a `pub const ORDER: u32` for its
+retirement order. Bazel and the Cargo fallback collect these files into
+`RETIRED_EXPERIMENTS`
 (dropping one removes its treatment, flags, and registry entry);
 `boss cost experiment <key>` still reports recorded arms and says the
 experiment is retired.
