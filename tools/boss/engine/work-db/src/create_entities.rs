@@ -341,6 +341,44 @@ impl WorkDb {
         self.create_chore_as_actor(input, boss_protocol::LAST_STATUS_ACTOR_ENGINE)
     }
 
+    /// Resolve or create a flag cleanup atomically, regardless of its chosen
+    /// permanent value or subsequent title edits. The source marker survives
+    /// restarts and serializes concurrent confirmations from different clients.
+    pub fn flag_cleanup_task(
+        &self,
+        product_id: &str,
+        flag: &str,
+        input: Option<CreateChoreInput>,
+    ) -> Result<Option<Task>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let source = format!("{}{flag}", boss_protocol::CREATED_VIA_FLAG_CLEANUP_PREFIX);
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT id FROM tasks WHERE product_id = ?1 AND created_via = ?2
+             AND status NOT IN ('done', 'archived') AND deleted_at IS NULL
+             ORDER BY created_at, id LIMIT 1",
+                params![product_id, source],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let task = if let Some(id) = existing {
+            query_task(&tx, &id)?
+        } else if let Some(mut input) = input {
+            anyhow::ensure!(input.product_id == product_id, "cleanup product mismatch");
+            input.created_via = Some(source);
+            Some(insert_chore_in_tx_as_actor(
+                &tx,
+                input,
+                boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+            )?)
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(task)
+    }
+
     /// Like [`Self::create_chore`] with the resolved caller tier; only
     /// `'human'` may create the row at `critical`.
     pub fn create_chore_as_actor(&self, input: CreateChoreInput, actor: &str) -> Result<Task> {

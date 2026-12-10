@@ -147,6 +147,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
             on_heap(|| products::handle_evaluate_editorial_rules(ctx, r))
         }
         r @ FrontendRequest::ExecutionTranscript { .. } => on_heap(|| executions::handle_execution_transcript(ctx, r)),
+        r @ FrontendRequest::FeatureFlagCleanup { .. } => on_heap(|| engine_meta::flag_cleanup::handle(ctx, r)),
         r @ FrontendRequest::FindWorkItemsByPr { .. } => on_heap(|| work_items::handle_find_work_items_by_pr(ctx, r)),
         r @ FrontendRequest::FocusWorkerPane { .. } => on_heap(|| panes::handle_focus_worker_pane(ctx, r)),
         r @ FrontendRequest::GenerateReviewGuide { .. } => {

@@ -9,6 +9,26 @@ use crate::health_wire::{EngineHealthIssue, EngineHealthReport, SpawnFailureStre
 use crate::metrics_wire::MetricLiveEntry;
 
 #[test]
+fn flag_cleanup_preview_and_confirmation_round_trip() {
+    assert!(crate::is_known_created_via(&format!(
+        "{}ci_as_build",
+        crate::CREATED_VIA_FLAG_CLEANUP_PREFIX
+    )));
+    for keep in [None, Some(true), Some(false)] {
+        let request = FrontendRequest::FeatureFlagCleanup {
+            name: "ci_as_build_ab_split".into(),
+            keep_enabled: keep,
+            app_local_enabled: None,
+        };
+        let parsed: FrontendRequest = serde_json::from_value(serde_json::to_value(request).unwrap()).unwrap();
+        assert!(matches!(parsed, FrontendRequest::FeatureFlagCleanup { keep_enabled, .. } if keep_enabled == keep));
+        let contract = crate::request_contract(&parsed);
+        assert_eq!(contract.worker, crate::WorkerAccess::Runtime);
+        assert_eq!(contract.progression, crate::ProgressionAccess::Deny);
+    }
+}
+
+#[test]
 fn list_feature_flags_request_round_trips() {
     let original = FrontendRequest::ListFeatureFlags;
     let json = serde_json::to_string(&original).unwrap();

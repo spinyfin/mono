@@ -1,6 +1,22 @@
 import Foundation
 
 extension ChatViewModel {
+    var isFlagCleanupEnabled: Bool {
+        engineSettings.first { $0.key == "coordinator.direct_developer_mode" }?.enabled == true
+    }
+
+    @discardableResult
+    func requestFlagCleanup(name: String, keepEnabled: Bool? = nil, appLocalEnabled: Bool? = nil) -> String? {
+        guard isFlagCleanupEnabled else { return nil }
+        flagCleanupErrors.removeValue(forKey: name)
+        var request: [String: Any] = ["type": "feature_flag_cleanup", "name": name]
+        if let keepEnabled { request["keep_enabled"] = keepEnabled }
+        if let appLocalEnabled { request["app_local_enabled"] = appLocalEnabled }
+        let requestID = engine.sendLine(request)
+        if let requestID { flagCleanupRequests[requestID] = name }
+        return requestID
+    }
+
     // MARK: - Feature flags and metrics
 
     /// Ask the engine for a fresh snapshot of every registered metric.

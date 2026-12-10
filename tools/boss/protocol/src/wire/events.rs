@@ -1001,6 +1001,15 @@ pub enum FrontendEvent {
     /// progress push.
     #[worker(passthrough)]
     ExternalTrackerSyncStarted { product_id: String },
+    /// Cleanup preview or the existing/new chore to reveal. No runtime secrets.
+    #[worker(passthrough)]
+    FeatureFlagCleanup {
+        name: String,
+        current_state: String,
+        suggested_enabled: Option<bool>,
+        task_id: Option<String>,
+        product_id: String,
+    },
     /// Response to [`FrontendRequest::SetFeatureFlag`]: the engine has
     /// updated and persisted the named flag to `enabled`. Receiving
     /// this event is the debug pane's "reload confirmed" signal — the

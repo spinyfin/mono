@@ -2,6 +2,73 @@ import XCTest
 @testable import Boss
 
 final class FeatureFlagFilterTests: XCTestCase {
+    @MainActor
+    func testCleanupRepliesAndErrorsBelongToTheirRequest() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-cleanup-replies-\(UUID().uuidString).sock")
+        model.flagCleanupRequests["cleanup-request"] = "editorial_controls"
+        model.applyEventForTest(.workError(message: "Unrelated failure", requestId: "other-request"))
+        XCTAssertTrue(model.flagCleanupErrors.isEmpty)
+        model.applyEventForTest(.workError(message: "Flag changed", requestId: "cleanup-request"))
+        XCTAssertEqual(model.flagCleanupErrors["editorial_controls"], "Flag changed")
+        XCTAssertNil(model.flagCleanupRequests["cleanup-request"])
+        model.flagCleanupRequests["retry"] = "editorial_controls"
+        let filed = FlagCleanupPreview(
+            name: "editorial_controls", currentState: "OFF", suggestedEnabled: false,
+            taskID: "cleanup-chore", productID: "boss"
+        )
+        model.applyEventForTest(.featureFlagCleanup(filed, requestId: "retry"))
+        XCTAssertEqual(model.flagCleanupResponses["editorial_controls"]?.taskID, "cleanup-chore")
+        XCTAssertNil(model.flagCleanupRequests["retry"])
+        XCTAssertNil(model.flagCleanupErrors["editorial_controls"])
+    }
+
+    func testCleanupVisibilityUsesDeveloperModeAndExperimentRegistration() {
+        let experiments = [ExperimentListEntry(key: "ci_as_build", state: "split")]
+        for name in ["editorial_controls", "ci_as_build", "boss.uiStalls.monitoring"] {
+            XCTAssertFalse(FlagCleanupPreview.showsButton(name: name, developmentMode: false, experiments: experiments))
+            XCTAssertTrue(FlagCleanupPreview.showsButton(name: name, developmentMode: true, experiments: experiments))
+        }
+        XCTAssertFalse(FlagCleanupPreview.showsButton(
+            name: "ci_as_build_ab_split", developmentMode: true, experiments: experiments
+        ))
+    }
+
+    @MainActor
+    func testCleanupViewModelDefaultsOffAndFollowsExistingSetting() {
+        let model = ChatViewModel(socketPath: "/tmp/boss-flag-cleanup-test-\(UUID().uuidString).sock")
+        XCTAssertFalse(model.isFlagCleanupEnabled)
+        model.engineSettings = [EngineSetting(
+            key: "coordinator.direct_developer_mode", description: "",
+            defaultEnabled: false, enabled: true
+        )]
+        XCTAssertTrue(model.isFlagCleanupEnabled)
+    }
+
+    func testCleanupDialogStatesDecodeAndDescribePermanentBehavior() {
+        for enabled in [true, false] {
+            let preview = FlagCleanupPreview.parse([
+                "name": "editorial_controls", "current_state": enabled ? "ON" : "OFF",
+                "suggested_enabled": enabled, "product_id": "boss",
+            ])
+            XCTAssertEqual(preview?.suggestedEnabled, enabled)
+            XCTAssertTrue(preview?.explanation.contains(enabled ? "permanently ON" : "permanently OFF") == true)
+            XCTAssertNil(preview?.taskID)
+        }
+        let split = FlagCleanupPreview.parse([
+            "name": "ci_as_build", "current_state": "Split between ON and OFF groups",
+            "suggested_enabled": NSNull(), "product_id": "boss",
+        ])
+        XCTAssertNil(split?.suggestedEnabled)
+        XCTAssertTrue(split?.explanation.contains("Choose whether to keep it on or off") == true)
+        let existing = FlagCleanupPreview.parse([
+            "name": "ci_as_build", "current_state": "OFF",
+            "task_id": "cleanup-chore", "product_id": "boss",
+        ])
+        XCTAssertEqual(existing?.taskID, "cleanup-chore")
+        XCTAssertTrue(existing?.explanation.contains("already open") == true)
+        XCTAssertNil(FlagCleanupPreview.parse(["name": "incomplete"]))
+    }
+
     private let flags: [FeatureFlag] = [
         FeatureFlag(
             name: "detect_pr_cold_fallback",

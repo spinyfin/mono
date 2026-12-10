@@ -407,6 +407,9 @@ pub fn default_unknown_created_via() -> String {
 pub const CREATED_VIA_CLI: &str = "cli";
 pub const CREATED_VIA_BOSSCTL: &str = "bossctl";
 pub const CREATED_VIA_MAC_APP: &str = "mac_app";
+/// Human-confirmed flag cleanup chores; the suffix is the canonical flag or
+/// experiment key, used to recognize an open cleanup after title edits.
+pub const CREATED_VIA_FLAG_CLEANUP_PREFIX: &str = "feature-flag-cleanup:";
 pub const CREATED_VIA_ENGINE_AUTO: &str = "engine_auto";
 pub const CREATED_VIA_EXTERNAL_TRACKER_SYNC: &str = "external_tracker_sync";
 pub const CREATED_VIA_UNKNOWN: &str = "unknown";
@@ -519,6 +522,7 @@ pub const KNOWN_CREATED_VIA: &[&str] = &[
 /// a warning is logged at the insert site.
 pub fn is_known_created_via(value: &str) -> bool {
     KNOWN_CREATED_VIA.contains(&value)
+        || value.starts_with(CREATED_VIA_FLAG_CLEANUP_PREFIX)
         || value.starts_with(CREATED_VIA_CONFLICT_RECOVERY_PREFIX)
         || value.starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX)
         || value.starts_with(CREATED_VIA_CI_FIX_PREFIX)

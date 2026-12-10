@@ -1497,6 +1497,17 @@ fn tag_cases() -> Vec<TagCase> {
         },
         // --- Feature flags & settings ---
         TagCase {
+            label: "FeatureFlagCleanup",
+            event: FrontendEvent::FeatureFlagCleanup {
+                name: "editorial_controls".into(),
+                current_state: "OFF".into(),
+                suggested_enabled: Some(false),
+                task_id: None,
+                product_id: "boss".into(),
+            },
+            expected_tag: "feature_flag_cleanup",
+        },
+        TagCase {
             label: "FeatureFlagsList",
             event: FrontendEvent::FeatureFlagsList {
                 flags: vec![],
@@ -2400,6 +2411,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::WorkerTierDenied { .. }
         | FrontendEvent::UnpopulateProjectResult { .. }
         | FrontendEvent::FeatureFlagsList { .. }
+        | FrontendEvent::FeatureFlagCleanup { .. }
         | FrontendEvent::FeatureFlagSet { .. }
         | FrontendEvent::EngineVersionResult { .. }
         | FrontendEvent::EngineHealthResult { .. }

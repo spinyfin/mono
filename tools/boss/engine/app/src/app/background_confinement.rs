@@ -28,7 +28,8 @@ impl ServerState {
             || (peer_pid.is_none() && self.current_bg_coordinator_pid().is_some());
         let human_only = matches!(
             request,
-            R::SetFeatureFlag { .. }
+            R::FeatureFlagCleanup { .. }
+                | R::SetFeatureFlag { .. }
                 | R::UnsetFeatureFlag { .. }
                 | R::SetDriverTrafficSplit { .. }
                 | R::SetCodexSolPercentage { .. }

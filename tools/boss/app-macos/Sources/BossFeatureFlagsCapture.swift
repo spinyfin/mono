@@ -13,6 +13,27 @@ enum BossFeatureFlagsCapture {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let model = ChatViewModel(paths: BossEnginePaths.production())
         model.featureFlags = fixtureFlags
+        let cleanupState = ProcessInfo.processInfo.arguments.first {
+            $0.hasPrefix("--capture-flag-cleanup=")
+        }.map { String($0.dropFirst("--capture-flag-cleanup=".count)) }
+        if let cleanupState {
+            model.engineSettings = [EngineSetting(
+                key: "coordinator.direct_developer_mode", description: "",
+                defaultEnabled: false, enabled: cleanupState != "normal"
+            )]
+            model.featureFlagExperiments = [
+                ExperimentListEntry(key: "ci_fix_standard_tier", state: "split"),
+            ]
+            if cleanupState != "rows" && cleanupState != "normal" {
+                model.flagCleanupResponses["ci_fix_standard_tier"] = FlagCleanupPreview(
+                    name: "ci_fix_standard_tier",
+                    currentState: cleanupState == "split" ? "Split between ON and OFF groups" : "OFF",
+                    suggestedEnabled: cleanupState == "split" ? nil : false,
+                    taskID: cleanupState == "existing" ? "cleanup-chore" : nil,
+                    productID: "boss"
+                )
+            }
+        }
         let query = FeatureFlagFilter.Query(text: "ci fix")
         let matched = FeatureFlagFilter.matching(model.featureFlags, query: query)
         precondition(matched.map(\.name) == [
@@ -26,10 +47,15 @@ enum BossFeatureFlagsCapture {
             defer: false
         )
         captureWindow.title = "Boss [agent capture]"
+        let content = Group {
+            if let cleanupState, cleanupState != "rows" && cleanupState != "normal" {
+                FlagCleanupDialog(name: "ci_fix_standard_tier", refreshOnAppear: false)
+            } else {
+                FeatureFlagsViewer(initialQuery: query, refreshOnAppear: false)
+            }
+        }
         captureWindow.contentView = NSHostingView(
-            rootView: FeatureFlagsViewer(initialQuery: query, refreshOnAppear: false)
-                .environmentObject(model)
-                .frame(width: 640, height: 720)
+            rootView: content.environmentObject(model).frame(width: 640, height: 720)
         )
         window = captureWindow
         captureWindow.contentView?.layoutSubtreeIfNeeded()
