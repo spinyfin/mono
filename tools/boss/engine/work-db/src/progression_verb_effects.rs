@@ -823,25 +823,25 @@ pub(super) fn archive_revision(
             "never the item itself; ask the owner if the item should go".into(),
         ));
     }
-    let revision = query_task(conn, &target)?
-        .filter(|task| task.kind == TaskKind::Revision)
-        .ok_or_else(|| ProgressionVerbRefusal::NotAChainRevision { target: target.clone() })?;
     let root = chain_root(conn, &ctx.item.id)?;
-    if chain_root(conn, &revision.id)? != root {
-        return Err(ProgressionVerbRefusal::NotAChainRevision { target }.into());
-    }
-    if revision.deleted_at.is_some() || revision.status.is_terminal() {
-        return Err(precondition(format!("{target} is already `{}`", revision.status)));
-    }
-    if let Some((execution, status)) = live_or_pending_execution_except(conn, &revision.id, None)? {
-        return Err(ProgressionVerbRefusal::LiveExecution {
-            verb: verb.to_string(),
-            item: revision.id,
-            execution,
-            status,
+    let revision = match crate::operator_disposition::archivable_chain_revision(conn, &ctx.item.id, &target)? {
+        Ok(revision) => revision,
+        Err(crate::operator_disposition::RevisionArchiveRefusal::NotAChainRevision) => {
+            return Err(ProgressionVerbRefusal::NotAChainRevision { target }.into());
         }
-        .into());
-    }
+        Err(crate::operator_disposition::RevisionArchiveRefusal::AlreadyFinished(status)) => {
+            return Err(precondition(format!("{target} is already `{status}`")));
+        }
+        Err(crate::operator_disposition::RevisionArchiveRefusal::LiveExecution { execution, status }) => {
+            return Err(ProgressionVerbRefusal::LiveExecution {
+                verb: verb.to_string(),
+                item: target,
+                execution,
+                status,
+            }
+            .into());
+        }
+    };
     let parent_green =
         query_task(conn, &root)?.is_some_and(|root| root.ci_required_state.as_deref() == Some("success"));
     let finished = revision.status == TaskStatus::InReview

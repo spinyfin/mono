@@ -74,7 +74,7 @@ Stored cross-PR observations follow. Engine probes below supply recent main-bran
 ## Open attentions
 
 - attn_ID on=task_ID kind=churn_guard_parked title=Parked by churn guard — 4 recent failures
-  The `pr_review_recovery` sweep stopped auto-redispatching this work item: it produced 4 terminal pr_review executions within the trailing 1h window (threshold 3), which usually means something structural is broken (a bad host, a repo/config issue) rather than a one-off blip.  Failing executions: (could not resolve the failing execution ids)  This clears automatically once the window drains below the threshold and the next sweep pass redispatches successfully. To bypass the guard and retry immediately, run `bossctl work start task_ID`.
+  The `pr_review_recovery` sweep stopped auto-redispatching this work item: it produced 4 terminal pr_review executions within the trailing 1h window (threshold 3), which usually means something structural is broken (a bad host, a repo/config issue) rather than a one-off blip.  Failing executions: (could not resolve the failing execution ids)  This clears automatically once the window drains below the threshold and the next sweep pass redispatches successfully. To bypass the guard and retry immediately, start the work item again from its card (or drag it to Doing).
 
 ## Operator questions
 
@@ -178,7 +178,7 @@ You are a restricted unstick agent. You hold no code checkout. Diagnose this stu
 
 Should the API return 404 or 410 for retired ids? I need the owner to pick.
 - dispatch_failed_reason: deliberate_park
-- dispatch_failed_error: The `orphan_sweep` sweep is holding this work item in Backlog because its worker's most recent execution ended in a deliberate park — either it declared itself blocked (`boss propose done --outcome blocked`) or the auto-nudge breaker gave up waiting for a response — and the attention item raised at the time is still open. This is not a failure: the worker did its job and is waiting on a decision. Review the open attention item, then run `bossctl work start task_ID` (or drag the card to Doing) to resume it.
+- dispatch_failed_error: The `orphan_sweep` sweep is holding this work item in Backlog because its worker's most recent execution ended in a deliberate park — either it declared itself blocked or the auto-nudge breaker gave up waiting for a response — and the attention item raised at the time is still open. This is not a failure: the worker did its job and is waiting on a decision. Review the open attention item, then start the work item from its card (or drag it to Doing) to resume it.
 - pr_url: (none)
 
 ## Ledger (last 3 status changes and the row that entered the stuck state)
@@ -207,7 +207,7 @@ Should the API return 404 or 410 for retired ids? I need the owner to pick.
 
 Producer: declared_blocked
 
-Engine sweep note (not the worker's words): The `orphan_sweep` sweep is holding this work item in Backlog because its worker's most recent execution ended in a deliberate park — either it declared itself blocked (`boss propose done --outcome blocked`) or the auto-nudge breaker gave up waiting for a response — and the attention item raised at the time is still open. This is not a failure: the worker did its job and is waiting on a decision. Review the open attention item, then run `bossctl work start task_ID` (or drag the card to Doing) to resume it.
+Engine sweep note (not the worker's words): The `orphan_sweep` sweep is holding this work item in Backlog because its worker's most recent execution ended in a deliberate park — either it declared itself blocked or the auto-nudge breaker gave up waiting for a response — and the attention item raised at the time is still open. This is not a failure: the worker did its job and is waiting on a decision. Review the open attention item, then start the work item from its card (or drag it to Doing) to resume it.
 
 Verbatim:
 

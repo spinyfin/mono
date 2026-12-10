@@ -64,6 +64,69 @@ pub(crate) fn revision_pushed_head_for_attempt(
         .optional()?)
 }
 
+/// Reset CI remediation attempts on `work_item_id` inside an open transaction.
+/// Returns `None` when the row is missing, `Some(was_exhausted)` otherwise.
+pub(crate) fn retry_ci_remediation_in_tx(
+    conn: &Connection,
+    work_item_id: &str,
+    now: &str,
+    actor: &str,
+) -> Result<Option<bool>> {
+    let row: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT status, blocked_reason FROM tasks
+              WHERE id = ?1 AND deleted_at IS NULL",
+            params![work_item_id],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?;
+    let Some((status, blocked_reason)) = row else {
+        return Ok(None);
+    };
+    conn.execute(
+        "UPDATE tasks
+            SET ci_attempts_used = 0,
+                updated_at       = ?2
+          WHERE id = ?1
+            AND deleted_at IS NULL",
+        params![work_item_id, now],
+    )?;
+    let was_exhausted = matches!(
+        (status.as_deref(), blocked_reason.as_deref()),
+        (Some("blocked"), Some("ci_failure_exhausted"))
+    );
+    if was_exhausted {
+        crate::task_status_audit::execute(
+            conn,
+            "retry_ci_remediation_for_work_item",
+            actor,
+            "UPDATE tasks
+                SET status             = 'in_review',
+                    blocked_reason     = NULL,
+                    blocked_attempt_id = NULL,
+                    last_status_actor  = ?3,
+                    updated_at         = ?2
+              WHERE id = ?1
+                AND status = 'blocked'
+                AND blocked_reason = 'ci_failure_exhausted'
+                AND deleted_at IS NULL",
+            params![work_item_id, now, actor],
+        )?;
+    }
+    // The exhaustion signal outlives the scalar blocked state: a progression
+    // question parks the item as `awaiting_operator_answer`, so the signal is
+    // the record of CI exhaustion at answer time.
+    let cleared_signals = conn.execute(
+        "UPDATE task_blocked_signals
+            SET cleared_at = ?2
+          WHERE work_item_id = ?1
+            AND reason = 'ci_failure_exhausted'
+            AND cleared_at IS NULL",
+        params![work_item_id, now],
+    )?;
+    Ok(Some(was_exhausted || cleared_signals > 0))
+}
+
 pub(crate) fn mark_ci_remediation_succeeded_in_tx(
     conn: &Connection,
     attempt_id: &str,
@@ -1370,70 +1433,12 @@ impl WorkDb {
     pub fn retry_ci_remediation_for_work_item(&self, work_item_id: &str) -> Result<Option<(CiBudgetSnapshot, bool)>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // Confirm the parent exists (and capture its current
-        // blocked_reason). A missing parent → Ok(None) so the CLI can
-        // surface "unknown work item" without conflating with the
-        // counter-reset-only path.
-        let row: Option<(Option<String>, Option<String>)> = tx
-            .query_row(
-                "SELECT status, blocked_reason FROM tasks
-                  WHERE id = ?1 AND deleted_at IS NULL",
-                params![work_item_id],
-                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
-            )
-            .optional()?;
-        let Some((status, blocked_reason)) = row else {
+        let now = now_string();
+        let Some(was_exhausted) = retry_ci_remediation_in_tx(&tx, work_item_id, &now, "engine")? else {
             tx.commit()?;
             return Ok(None);
         };
-        let now = now_string();
-        // Always reset the counter — repeated retry calls are
-        // idempotent at the counter level.
-        tx.execute(
-            "UPDATE tasks
-                SET ci_attempts_used = 0,
-                    updated_at       = ?2
-              WHERE id = ?1
-                AND deleted_at IS NULL",
-            params![work_item_id, now],
-        )?;
         crate::merge_intent_continuation::clear_ci_budget_exhausted_on_card(&tx, work_item_id)?;
-        let was_exhausted = matches!(
-            (status.as_deref(), blocked_reason.as_deref()),
-            (Some("blocked"), Some("ci_failure_exhausted"))
-        );
-        if was_exhausted {
-            // Clear the parent's exhaustion: status → in_review, drop
-            // blocked_reason / blocked_attempt_id. The merge-poller's
-            // next sweep observes CI=Failing and re-enters the
-            // detection flow naturally.
-            crate::task_status_audit::execute(
-                &tx,
-                "retry_ci_remediation_for_work_item",
-                "engine",
-                "UPDATE tasks
-                    SET status             = 'in_review',
-                        blocked_reason     = NULL,
-                        blocked_attempt_id = NULL,
-                        last_status_actor  = 'engine',
-                        updated_at         = ?2
-                  WHERE id = ?1
-                    AND status = 'blocked'
-                    AND blocked_reason = 'ci_failure_exhausted'
-                    AND deleted_at IS NULL",
-                params![work_item_id, now],
-            )?;
-            // Clear the matching blocked-signal row so the side table
-            // reflects the parent's transition out of the blocked set.
-            tx.execute(
-                "UPDATE task_blocked_signals
-                    SET cleared_at = ?2
-                  WHERE work_item_id = ?1
-                    AND reason = 'ci_failure_exhausted'
-                    AND cleared_at IS NULL",
-                params![work_item_id, now],
-            )?;
-        }
         // Compute the post-update budget snapshot for the response.
         let per_pr_override: Option<i64> = tx
             .query_row(
