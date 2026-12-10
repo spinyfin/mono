@@ -82,6 +82,38 @@ async fn no_such_session_releases_the_pool_slot_after_a_refused_reap() {
     assert!(runner.calls().iter().all(|args| args[2] == "show-environment"));
 }
 
+/// Default hook ingress and lifecycle capture share the same tails and locks.
+#[tokio::test]
+async fn server_state_run_cost_capture_shares_tails_with_process_capture_by_default() {
+    let (temp, db) = boss_work_db::test_support::open_db();
+    let cfg = Arc::new(RuntimeConfig::from_parts(
+        boss_engine_runtime::config::WorkConfig::builder()
+            .cwd(temp.path().to_path_buf())
+            .db_path(temp.path().join("state.db"))
+            .build(),
+        None,
+    ));
+    let state = ServerState::new_arc_with_app_pid_and_merge_probe(
+        cfg,
+        None,
+        None,
+        ServerStateOverrides {
+            work_db: Some(db),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(std::ptr::eq(
+        state.run_cost_capture.as_ref(),
+        boss_engine_runtime::run_cost::process_run_cost_capture(),
+    ));
+    let (isolated, _dir) = test_server_state();
+    assert!(!std::ptr::eq(
+        isolated.run_cost_capture.as_ref(),
+        boss_engine_runtime::run_cost::process_run_cost_capture(),
+    ));
+}
+
 #[tokio::test]
 async fn terminal_run_retains_confinement_when_teardown_is_refused() {
     let (state, _dir) = test_server_state();
@@ -1781,17 +1813,22 @@ async fn agy_open_turn_usage_is_captured_after_interrupt_before_kill() {
     );
 }
 
-/// Grok `StopFailure` is remapped to a Notification, which is not a turn
-/// boundary; the delayed post-hook capture must still fold `turn_completed`
-/// written after the hook returns.
-#[tokio::test]
-async fn grok_stop_failure_notification_captures_delayed_turn_completed() {
-    use std::time::Duration;
-
+/// Grok `StopFailure` / `StopCancelled` are remapped to Notification, which
+/// is not a turn boundary; the delayed post-hook capture must still fold
+/// `turn_completed` written after the hook returns. The test waits for the
+/// tracked delayed-recapture task to finish via `drain_delayed_recapture`,
+/// then asserts the folded usage.
+async fn grok_stop_notification_captures_delayed_turn_completed(
+    chore_name: &str,
+    session_dir_name: &str,
+    message: &str,
+    prompt_id: &str,
+    stop_reason: &str,
+) {
     let (state, dir) = test_server_state();
     let db = state.work_db.as_ref();
     let product_id = create_product(db);
-    let work_item_id = create_active_chore(db, &product_id, "grok stop failure capture");
+    let work_item_id = create_active_chore(db, &product_id, chore_name);
     let execution_id = create_old_execution(db, &work_item_id);
     db.record_execution_launch_config(&execution_id, "grok", "grok-4.6", None)
         .unwrap();
@@ -1805,7 +1842,7 @@ async fn grok_stop_failure_notification_captures_delayed_turn_completed() {
     )
     .unwrap();
 
-    let session_dir = dir.path().join("grok-session-stop-failure");
+    let session_dir = dir.path().join(session_dir_name);
     std::fs::create_dir_all(&session_dir).unwrap();
     let updates_path = session_dir.join("updates.jsonl");
     std::fs::write(&updates_path, "").unwrap();
@@ -1816,7 +1853,7 @@ async fn grok_stop_failure_notification_captures_delayed_turn_completed() {
         &boss_engine_driver::GrokDriver::default(),
         boss_protocol::WorkerEvent::Notification {
             session_id: "s-1".into(),
-            message: "grok StopFailure: rate_limit".into(),
+            message: message.into(),
         },
         Some(execution_id.clone()),
         Some(updates_path.to_string_lossy().into_owned()),
@@ -1834,10 +1871,10 @@ async fn grok_stop_failure_notification_captures_delayed_turn_completed() {
     .await;
     std::fs::write(
         &updates_path,
-        format!("{}\n", grok_turn_completed_line("prompt-fail", "error")),
+        format!("{}\n", grok_turn_completed_line(prompt_id, stop_reason)),
     )
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    state.run_cost_capture.drain_delayed_recapture(&execution_id).await;
 
     assert_eq!(
         read_run_usage_fields(db, &execution_id),
@@ -1848,6 +1885,30 @@ async fn grok_stop_failure_notification_captures_delayed_turn_completed() {
             .cache_read_tokens(13440)
             .rounds(2)
             .build(),
-        "delayed turn_completed after StopFailure must be captured"
+        "delayed turn_completed after {message} must be captured"
     );
+}
+
+#[tokio::test]
+async fn grok_stop_failure_notification_captures_delayed_turn_completed() {
+    grok_stop_notification_captures_delayed_turn_completed(
+        "grok stop failure capture",
+        "grok-session-stop-failure",
+        "grok StopFailure: rate_limit",
+        "prompt-fail",
+        "error",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn grok_stop_cancelled_notification_captures_delayed_turn_completed() {
+    grok_stop_notification_captures_delayed_turn_completed(
+        "grok stop cancelled capture",
+        "grok-session-stop-cancelled",
+        "grok StopCancelled: user_interrupt",
+        "prompt-cancel",
+        "cancelled",
+    )
+    .await;
 }

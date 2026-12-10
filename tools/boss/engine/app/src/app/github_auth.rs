@@ -7,6 +7,19 @@
 
 use super::*;
 
+/// Shared HTTP client for the GitHub OAuth device flow. Installs the rustls
+/// ring crypto provider lazily (the first TLS handshake panics otherwise,
+/// mirroring `live_status::http_client`) and applies a per-request timeout —
+/// the device-flow poll loop manages its own cadence, so this only bounds an
+/// individual round-trip, never the overall flow.
+pub(super) fn github_oauth_http_client() -> reqwest::Client {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("reqwest::Client build should not fail with default config")
+}
+
 pub(super) async fn handle_git_hub_auth_start(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         server_state,

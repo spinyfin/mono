@@ -340,11 +340,14 @@ impl WorkDb {
     /// record cannot erase a value captured by an earlier hook. A snapshot
     /// rebuilt after transcript replacement assigns every field verbatim,
     /// including NULL, so values removed from the new generation cannot
-    /// survive. The one exception is `model`: it is cleared when the snapshot
-    /// is `model_mixed`, and otherwise stores only a transcript-observed name
-    /// (`NULL` when none was observed, including when the snapshot carried
-    /// Claude Code's `<synthetic>` placeholder). Reports fall back to the
-    /// execution's launch model at read time. Cache-write TTL splits
+    /// survive. The one exception is `model`: it is set to the mixed sentinel
+    /// when the snapshot is `model_mixed` so mixed-model runs are never priced
+    /// at one rate. Otherwise a full replacement stores the transcript-observed
+    /// name, or `NULL` when none was observed (including when the snapshot
+    /// carried Claude Code's `<synthetic>` placeholder); readers then fall back
+    /// to the execution's launch model and flag `model_from_launch_tuple`, so an
+    /// inferred model stays distinguishable from an observed one. Incremental
+    /// snapshots still coalesce an observed name onto the stored value. Cache-write TTL splits
     /// additionally carry an observed/known signal because NULL also means
     /// "usage observed but the provider omitted its TTL breakdown". The
     /// context-shape columns (first-call context and cache write, peak
@@ -399,7 +402,7 @@ impl WorkDb {
                      ELSE usage_unavailable
                  END,
                  model = CASE
-                     WHEN ?14 = 1 THEN NULL
+                     WHEN ?14 = 1 THEN ?15
                      WHEN ?12 = 1 THEN NULLIF(?2, '<synthetic>')
                      ELSE COALESCE(NULLIF(?2, '<synthetic>'), NULLIF(model, '<synthetic>'))
                  END,
@@ -454,7 +457,7 @@ impl WorkDb {
             snapshot.full_replacement,
             snapshot.usage_unavailable,
             snapshot.model_mixed,
-            execution_id,
+            boss_protocol::MIXED_MODEL_SENTINEL,
             snapshot.first_call_context_tokens,
             snapshot.first_call_cache_write_tokens,
             snapshot.peak_context_tokens,

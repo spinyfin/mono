@@ -581,6 +581,7 @@ enum TokenUsageFormatter {
         case "subagents_excluded": return "subagents excluded"
         case "synthetic_model": return "<synthetic>"
         case "model_from_launch_tuple": return "model from launch"
+        case "model_mixed": return "mixed models"
         case "tokens_partial": return detail.map { "partial (\($0))" } ?? "partial classes"
         case "usage_unavailable": return detail ?? "not recorded"
         case "unpriced_model": return "unpriced model"
@@ -609,6 +610,8 @@ enum TokenUsageFormatter {
             return "The observed model is the literal <synthetic> marker."
         case "model_from_launch_tuple":
             return "No model was observed; the launched alias is shown instead."
+        case "model_mixed":
+            return "More than one model was observed in this run, so it is not priced at a single model's rate."
         case "tokens_partial":
             if let detail = caveat.detail, !detail.isEmpty {
                 return "Some token classes were not reported (\(detail)); known classes are a floor."

@@ -308,19 +308,6 @@ struct Dispatch {
 
 pub use isolation::{LEGACY_PID_PATH, LEGACY_SOCKET_PATH, default_pid_path, default_socket_path};
 
-/// Shared HTTP client for the GitHub OAuth device flow. Installs the rustls
-/// ring crypto provider lazily (the first TLS handshake panics otherwise,
-/// mirroring `live_status::http_client`) and applies a per-request timeout —
-/// the device-flow poll loop manages its own cadence, so this only bounds an
-/// individual round-trip, never the overall flow.
-fn github_oauth_http_client() -> reqwest::Client {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .expect("reqwest::Client build should not fail with default config")
-}
-
 /// Milliseconds since the Unix epoch, used to seed [`ServerState::boot_id`].
 /// Saturates rather than panics on a clock set before 1970 — an id
 /// collision on a broken clock is not this function's problem to solve.
@@ -583,6 +570,8 @@ struct ServerStateOverrides {
     design_docs: Option<Arc<boss_engine_design_docs::DesignDocsService>>,
     read_admission: Option<Arc<read_admission::ReadAdmission>>,
     live_read_admission: Option<Arc<read_admission::ReadAdmission>>,
+    /// Run-cost capture override; `None` uses `transcript_persist::run_cost_capture_for_app`.
+    run_cost_capture: Option<Arc<boss_engine_runtime::run_cost::RunCostCapture>>,
     /// Global limiter for on-demand coordinator guidance fetches. `None` uses
     /// `coordinator_guidance::MAX_CONCURRENT_FETCHES` permits.
     guidance_fetches: Option<Arc<tokio::sync::Semaphore>>,
@@ -1392,6 +1381,7 @@ impl ServerState {
             design_docs: design_docs_override,
             read_admission: read_admission_override,
             live_read_admission: live_read_admission_override,
+            run_cost_capture: run_cost_capture_override,
             guidance_fetches: guidance_fetches_override,
             org_recheck: org_recheck_override,
             merge_probe: merge_probe_override,
@@ -1700,7 +1690,7 @@ impl ServerState {
         // Backed by the OS keychain; the forwarder spawned in `serve` restores
         // any persisted token at boot and pushes state transitions to the app.
         let (github_auth_controller, _github_auth_rx) = GitHubAuthController::with_store(
-            DeviceFlow::production(github_oauth_http_client()),
+            DeviceFlow::production(github_auth::github_oauth_http_client()),
             Arc::new(KeychainTokenStore::new()),
         );
         let github_auth_for_state = Arc::new(github_auth_controller);
@@ -2018,7 +2008,9 @@ impl ServerState {
                 .transcript_path_cache(Arc::new(
                     boss_engine_runtime::live_status_loop::TranscriptPathCache::new(),
                 ))
-                .run_cost_capture(Arc::new(boss_engine_runtime::run_cost::RunCostCapture::new()))
+                .run_cost_capture(
+                    run_cost_capture_override.unwrap_or_else(transcript_persist::run_cost_capture_for_app),
+                )
                 .read_admission(read_admission_override.unwrap_or_default())
                 .maybe_live_read_admission(live_read_admission_override)
                 .maybe_guidance_fetches(guidance_fetches_override)

@@ -184,3 +184,40 @@ fn tool_calls_json_starts_null_persists_survives_partial_snapshots_and_clears_on
     .unwrap();
     assert_eq!(stored_tool_calls(&db, &run_id), None);
 }
+
+fn stored_model(db: &WorkDb, run_id: &str) -> Option<String> {
+    db.connect()
+        .unwrap()
+        .query_row("SELECT model FROM work_runs WHERE id = ?1", [run_id], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn full_replacement_persists_null_for_unobserved_model_and_sentinel_for_mixed() {
+    let (db, execution_id, run_id) = running_execution();
+    db.set_run_cost_snapshot(
+        &execution_id,
+        RunCostSnapshot {
+            full_replacement: true,
+            input_tokens: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(stored_model(&db, &run_id), None, "inferred model stays NULL");
+
+    db.set_run_cost_snapshot(
+        &execution_id,
+        RunCostSnapshot {
+            full_replacement: true,
+            model_mixed: true,
+            input_tokens: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        stored_model(&db, &run_id).as_deref(),
+        Some(boss_protocol::MIXED_MODEL_SENTINEL)
+    );
+}

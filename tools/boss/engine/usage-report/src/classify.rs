@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use boss_protocol::{
     DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DRIVER_SLUG_KIRO,
-    DriverSource, ExecutionKind, InputConvention, RunCoverage, RunToolCalls, SpendClass, TokenClasses, UsageCaveat,
-    UsageDimension, coordinator_usage_kind_label, is_coordinator_usage_kind,
+    DriverSource, ExecutionKind, InputConvention, MIXED_MODEL_SENTINEL, RunCoverage, RunToolCalls, SpendClass,
+    TokenClasses, UsageCaveat, UsageDimension, coordinator_usage_kind_label, is_coordinator_usage_kind,
 };
 
 use crate::end_reason::{EndReason, EndReasonInput, classify_end_reason};
@@ -32,6 +32,7 @@ pub mod caveat {
     pub const SUBAGENTS_EXCLUDED: &str = "subagents_excluded";
     /// The run's model is the literal `<synthetic>` marker some rows carry.
     pub const SYNTHETIC_MODEL: &str = "synthetic_model";
+    pub const MODEL_MIXED: &str = "model_mixed";
     /// No model was observed; the execution's launched alias stands in.
     pub const MODEL_FROM_LAUNCH_TUPLE: &str = "model_from_launch_tuple";
     /// The provider reported usage for some token classes but not others.
@@ -645,15 +646,17 @@ pub fn effective_run_model<'a>(run_model: Option<&'a str>, execution_model: Opti
         .or_else(|| run_model.filter(|m| !m.is_empty()))
 }
 
-/// Model used for rate-table pricing: replaces `<synthetic>` with the
-/// execution's launch model when known, while keeping `None` (`model_mixed` or
-/// unrecorded) unpriced so mixed-model runs are never priced at one model's rate.
+/// Model used for rate-table pricing: replaces `<synthetic>` and a missing
+/// observed model with the execution's launch model when known, while a
+/// mixed-model run (persisted as [`MIXED_MODEL_SENTINEL`]) stays unpriced so
+/// it is never priced at one model's rate.
 pub fn priceable_run_model<'a>(run_model: Option<&'a str>, execution_model: Option<&'a str>) -> Option<&'a str> {
+    let launch = || execution_model.filter(|em| !em.is_empty() && *em != SYNTHETIC_MODEL);
     match run_model.filter(|m| !m.is_empty()) {
-        Some(m) if m == SYNTHETIC_MODEL => execution_model
-            .filter(|em| !em.is_empty() && *em != SYNTHETIC_MODEL)
-            .or(Some(m)),
-        other => other,
+        Some(MIXED_MODEL_SENTINEL) => None,
+        Some(m) if m == SYNTHETIC_MODEL => launch().or(Some(m)),
+        Some(m) => Some(m),
+        None => launch(),
     }
 }
 
@@ -716,6 +719,9 @@ pub(crate) fn visit_run_caveats(
     }
     if input.run_model == Some(SYNTHETIC_MODEL) {
         visit(caveat::SYNTHETIC_MODEL, &|| input.execution_model.map(str::to_owned));
+    }
+    if input.run_model == Some(MIXED_MODEL_SENTINEL) {
+        visit(caveat::MODEL_MIXED, &|| None);
     }
     if input.run_model.is_none() && input.execution_model.is_some() {
         visit(caveat::MODEL_FROM_LAUNCH_TUPLE, &|| {

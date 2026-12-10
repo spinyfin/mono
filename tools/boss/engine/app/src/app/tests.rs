@@ -57,6 +57,9 @@ pub(super) fn test_server_state() -> (Arc<ServerState>, tempfile::TempDir) {
 pub(super) fn test_server_state_with_overrides(
     mut overrides: ServerStateOverrides,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
+    overrides
+        .run_cost_capture
+        .get_or_insert_with(|| Arc::new(boss_engine_runtime::run_cost::RunCostCapture::new()));
     // Copy the storage fixture's immutable, fully migrated schema instead of
     // replaying every migration for every server (480 times in the question
     // matrix alone). Each fixture still owns its own on-disk WAL database.
