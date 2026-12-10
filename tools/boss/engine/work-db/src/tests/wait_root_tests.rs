@@ -1055,3 +1055,6 @@ fn active_project_root_does_not_claim_to_be_awaiting_dispatch() {
     assert_eq!(root.state_label, "active");
     assert_eq!(root.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
 }
+
+#[path = "wait_root_actor_tests.rs"]
+mod actors;

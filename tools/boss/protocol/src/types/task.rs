@@ -90,10 +90,6 @@ pub const MERGE_BLOCKING_KIND_MERGE_BLOCKED: &str = "merge_blocked";
 /// step (e.g. a findings revision or re-review is queued/running).
 pub const MERGE_BLOCKING_KIND_MERGE_PAUSED: &str = "merge_paused";
 
-/// Who must act next to unblock or advance the merge (`MergeBlockingState::next_actor`).
-pub const MERGE_NEXT_ACTOR_BOSS: &str = "boss";
-pub const MERGE_NEXT_ACTOR_HUMAN: &str = "human";
-
 /// `tasks.blocked_reason` stamped when worker recovery gave up and parked the
 /// item for a person.
 pub const BLOCKED_REASON_EXECUTION_RECOVERY_FAILED: &str = "execution_recovery_failed";
@@ -1806,12 +1802,7 @@ pub struct DispatchWaitBlocker {
     pub next_actor: Option<String>,
 }
 
-/// Who must act next to unblock a waiting card: `"boss"`, `"human"`, or
-/// `"external"` (CI, a merge queue, or a provider wait). Merge-blocked
-/// popovers do not share these constants yet; mono#4312 is still open and
-/// introduces `MergeBlockingState.next_actor` separately. After that PR
-/// merges, cards and popovers should use one set of next-actor constants
-/// and the same decisions (a follow-up on the wait-root walk).
+/// Who must act next to unblock a waiting card or advance a merge.
 pub const NEXT_ACTOR_BOSS: &str = "boss";
 /// The person using Boss: merge, answer a question, or clear a hold.
 pub const NEXT_ACTOR_HUMAN: &str = "human";

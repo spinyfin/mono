@@ -136,6 +136,24 @@ pub(super) fn classify(
     counter: Option<&StatementCounter<'_>>,
     walk: super::queued_wait::RootWalk,
 ) -> Result<(HashMap<String, DispatchWait>, ClassifyCost)> {
+    classify_with_diagnostics(conn, candidates, counter, walk, true)
+}
+
+/// The dependency walk describes roots; it does not expose dispatch anomalies.
+pub(super) fn classify_for_walk(
+    conn: &Connection,
+    candidates: &[Candidate<'_>],
+) -> Result<HashMap<String, DispatchWait>> {
+    classify_with_diagnostics(conn, candidates, None, super::queued_wait::RootWalk::Skip, false).map(|(waits, _)| waits)
+}
+
+fn classify_with_diagnostics(
+    conn: &Connection,
+    candidates: &[Candidate<'_>],
+    counter: Option<&StatementCounter<'_>>,
+    walk: super::queued_wait::RootWalk,
+    diagnostics: bool,
+) -> Result<(HashMap<String, DispatchWait>, ClassifyCost)> {
     let mut waits = HashMap::new();
     let ids: Vec<&str> = candidates.iter().map(|candidate| candidate.task.id.as_str()).collect();
     let mut hold_messages = HashMap::new();
@@ -234,7 +252,9 @@ pub(super) fn classify(
             execution_status: candidate.latest.map(ExecutionStatus::as_str),
         })
         .collect();
-    super::wait_diagnostics::log_unclassified(conn, &unexplained);
+    if diagnostics {
+        super::wait_diagnostics::log_unclassified(conn, &unexplained);
+    }
     Ok((waits, cost))
 }
 

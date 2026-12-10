@@ -92,6 +92,11 @@ pub(super) fn report_due_for_test(work_item_id: &str, now: i64) -> bool {
     report_due((work_item_id.to_owned(), None, None), now)
 }
 
+#[cfg(test)]
+pub(super) fn was_reported_for_test(work_item_id: &str) -> bool {
+    REPORTED.lock().unwrap().keys().any(|(id, _, _)| id == work_item_id)
+}
+
 /// Log each distinct anomaly once, on first exposure. Read as a set so logging
 /// does not add a query per board card, and only for anomalies not yet reported.
 pub(super) fn log_unclassified(conn: &Connection, items: &[Unclassified<'_>]) {

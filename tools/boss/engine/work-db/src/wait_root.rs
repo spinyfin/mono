@@ -199,6 +199,7 @@ struct NodeRow {
     review_required_state: Option<String>,
     deleted: bool,
     wait: Option<super::queued_wait::DispatchWait>,
+    merge_blocking: Option<Box<boss_protocol::MergeBlockingState>>,
 }
 
 /// A live or pending execution used to classify a hop.
@@ -577,11 +578,22 @@ fn classified_hop(node: &NodeRow, live: Option<&LiveExec>) -> WaitHop {
     let (state, actor) = classify_state(node, live);
     let mut hop = node.hop.clone();
     hop.state_label = state;
-    hop.next_actor = Some(actor.to_owned());
+    hop.next_actor = (!actor.is_empty()).then(|| actor.to_owned());
     hop
 }
 
 fn classify_state(node: &NodeRow, live: Option<&LiveExec>) -> (String, &'static str) {
+    if node.hop.status == "in_review"
+        && let Some(state) = &node.merge_blocking
+    {
+        let actor = match state.next_actor.as_deref() {
+            Some(NEXT_ACTOR_BOSS) => NEXT_ACTOR_BOSS,
+            Some(NEXT_ACTOR_HUMAN) => NEXT_ACTOR_HUMAN,
+            Some(NEXT_ACTOR_EXTERNAL) => NEXT_ACTOR_EXTERNAL,
+            _ => "",
+        };
+        return (state.status_line.clone(), actor);
+    }
     if let Some(live) = live {
         return classify_live(live);
     }
@@ -664,6 +676,8 @@ fn actor_for_wait_reason(reason: &str) -> &'static str {
         | boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED => {
             NEXT_ACTOR_HUMAN
         }
+        "run_ended" | "repo_unresolved" | "pr_open" => NEXT_ACTOR_HUMAN,
+        "unclassified" | "" => "",
         _ => NEXT_ACTOR_BOSS,
     }
 }
@@ -714,6 +728,7 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
                 autostart: row.get::<_, i64>(12)? != 0,
                 deleted: row.get(13)?,
                 wait: None,
+                merge_blocking: None,
             },
         ))
     })?;
@@ -723,6 +738,49 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
     }
 
     let tasks = super::query_ensure::query_tasks(conn, ids)?;
+    let mut review_tasks: Vec<_> = tasks
+        .iter()
+        .filter(|task| task.status == TaskStatus::InReview)
+        .cloned()
+        .collect();
+    if !review_tasks.is_empty() {
+        let owners: Vec<_> = review_tasks.iter().map(|task| task.id.as_str()).collect();
+        let sql = format!(
+            "{} SELECT id FROM family",
+            review_family_cte("SELECT value FROM json_each(?1)", ReviewKey::Owner)
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let family_ids = stmt
+            .query_map([id_array(&owners)], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        review_tasks = super::query_ensure::query_tasks(conn, &family_ids)?;
+        super::revision_helpers::attach_in_progress_revision_flag(&mut review_tasks, &mut []);
+    }
+    super::revision_helpers::attach_ai_reviewing_flag(conn, &mut review_tasks, &mut [])?;
+    super::revision_helpers::attach_ai_review_state(conn, &mut review_tasks, &mut [])?;
+    super::merge_blocking::attach(conn, &mut review_tasks, &mut [], "wait_root");
+    for task in review_tasks {
+        if let Some(node) = rows.get_mut(&task.id) {
+            node.merge_blocking = task.merge_blocking_state;
+        }
+    }
+    // Same latest non-progression selection as the dispatch heartbeat, in one
+    // id-driven batch rather than a query for each hop.
+    let mut stmt = conn.prepare(
+        "SELECT e.work_item_id, e.id, e.status FROM json_each(?1) item
+         JOIN work_executions e ON e.id = (SELECT latest.id FROM work_executions latest
+                       WHERE latest.work_item_id = item.value AND latest.kind <> 'progression'
+                       ORDER BY latest.status = 'abandoned', latest.created_at DESC, latest.id DESC LIMIT 1)",
+    )?;
+    let latest = stmt
+        .query_map([id_array(ids)], |row| {
+            let raw: String = row.get(2)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                (row.get::<_, String>(1)?, parse_text_column::<ExecutionStatus>(2, &raw)?),
+            ))
+        })?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
     let idle: Vec<_> = tasks
         .iter()
         .filter(|task| matches!(task.status, TaskStatus::Todo | TaskStatus::Active))
@@ -731,12 +789,11 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
         .iter()
         .map(|task| super::unscheduled_wait::Candidate {
             task,
-            latest: None,
-            execution_id: None,
+            latest: latest.get(&task.id).map(|(_, status)| status),
+            execution_id: latest.get(&task.id).map(|(id, _)| id.as_str()),
         })
         .collect();
-    let (mut waits, _) =
-        super::unscheduled_wait::classify(conn, &candidates, None, super::queued_wait::RootWalk::Skip)?;
+    let mut waits = super::unscheduled_wait::classify_for_walk(conn, &candidates)?;
     // A todo row can be paused before a pending execution has been minted.
     // Use the scheduler's batched pause evaluator, including its exemptions.
     let queued: Vec<_> = idle
@@ -797,6 +854,7 @@ fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow
                 review_required_state: None,
                 deleted: false,
                 wait: None,
+                merge_blocking: None,
             },
         ))
     })?;
