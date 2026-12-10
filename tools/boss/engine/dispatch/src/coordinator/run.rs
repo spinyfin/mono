@@ -393,6 +393,9 @@ impl ExecutionCoordinator {
                 // below frees the pool slot idempotently.
             }
             Ok(outcome) => {
+                if let Err(error) = self.work_db.record_driver_cli_admission(&streak_key.driver, None) {
+                    tracing::warn!(?error, "successful launch admission could not be stored");
+                }
                 // The spawn got past every pre-start step, which ends any
                 // pre-start failure streak for this (driver, worker kind)
                 // and resolves its alert. Recorded first so nothing below
@@ -754,15 +757,20 @@ impl ExecutionCoordinator {
                     )
                     .await;
 
-                // Recheck after every pre-start refusal: the driver-owned check preserves
-                // admission diagnostics without classifying transport or pane errors as quota.
-                let admission_db = self.work_db.clone();
-                let admission_driver = streak_key.driver.clone();
-                match tokio::task::spawn_blocking(move || admission_db.refresh_driver_cli_admission(&admission_driver))
-                    .await
-                {
-                    Ok(Ok(())) => {}
-                    result => tracing::warn!(?result, "CLI admission recheck failed"),
+                // Preserve launch-only evidence before a CLI/auth recheck can clear it.
+                // The recheck checks the runtime admission setting and bounds its await.
+                let admission = async {
+                    if !self.work_db.driver_cli_admission_enabled()? {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    if !self.work_db.record_launch_only_cli_refusal(&streak_key.driver, &err)? {
+                        self.work_db.refresh_driver_cli_admission(&streak_key.driver).await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(error) = admission {
+                    tracing::warn!(?error, "CLI admission recheck failed");
                 }
 
                 // Count the failure towards its (driver, worker kind) streak.

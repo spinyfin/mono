@@ -71,6 +71,8 @@ impl KiroPreflightFailureKind {
 pub struct KiroPreflightError {
     pub kind: KiroPreflightFailureKind,
     pub message: String,
+    /// Only a real launch can verify recovery from an agent-server version refusal.
+    pub requires_launch_verification: bool,
 }
 
 impl KiroPreflightError {
@@ -78,6 +80,7 @@ impl KiroPreflightError {
         Self {
             kind,
             message: message.into(),
+            requires_launch_verification: false,
         }
     }
 
@@ -106,6 +109,12 @@ impl KiroPreflightError {
                 "kiro admission refused (unsupported_version): observed {observed}; requires kiro-cli >= {ADMITTED_KIRO_CLI_VERSION} (same major) / KAS >= {ADMITTED_KAS_VERSION} (same major)"
             ),
         )
+    }
+
+    pub fn unsupported_agent_server_version(observed: impl fmt::Display) -> Self {
+        let mut error = Self::unsupported_version(observed);
+        error.requires_launch_verification = true;
+        error
     }
 
     pub fn login_missing(detail: impl fmt::Display) -> Self {

@@ -322,15 +322,7 @@ fn assert_session_store_writable(
     Ok(())
 }
 
-/// Run the Grok OAuth probe and assert its affirmation, tolerating exactly
-/// one race: the probe's own invocation of `grok models` can refresh an
-/// expired-but-refreshable shared token as a side effect, so that first run
-/// renders its authentication banner from the pre-refresh state even though
-/// the credential is valid by the time the process exits. Detected by
-/// fingerprinting the credential file before and after the probe — never by
-/// assuming a failure implies a refresh — and bounded to a single re-probe:
-/// no observed rewrite means no retry, so a genuine logout or an expired
-/// refresh token still fails on the first assertion, exactly as before.
+/// Check host login without provisioning a worker.
 pub(super) fn check_cli_admission() -> anyhow::Result<()> {
     check_cli_admission_with(&RealPreflightRunner, &super::home::resolve_grok_auth_source())
 }
@@ -353,6 +345,15 @@ fn check_cli_admission_with(runner: &dyn PreflightRunner, auth: &Path) -> anyhow
     assert_grok_oauth_with_reprobe(runner, scratch.path(), &environment)
 }
 
+/// Run the Grok OAuth probe and assert its affirmation, tolerating exactly
+/// one race: the probe's own invocation of `grok models` can refresh an
+/// expired-but-refreshable shared token as a side effect, so that first run
+/// renders its authentication banner from the pre-refresh state even though
+/// the credential is valid by the time the process exits. Detected by
+/// fingerprinting the credential file before and after the probe — never by
+/// assuming a failure implies a refresh — and bounded to a single re-probe:
+/// no observed rewrite means no retry, so a genuine logout or an expired
+/// refresh token still fails on the first assertion, exactly as before.
 fn assert_grok_oauth_with_reprobe(
     runner: &dyn PreflightRunner,
     workspace: &Path,

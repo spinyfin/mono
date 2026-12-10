@@ -628,9 +628,17 @@ pub(super) async fn observe_cli_admission(state: &super::ServerState) {
     if !state.feature_flags.is_enabled(flag) {
         return;
     }
+    let relevant = match state.work_db.relevant_cli_admission_drivers() {
+        Ok(drivers) => drivers,
+        Err(error) => {
+            tracing::warn!(?error, "CLI admission relevance query failed");
+            return;
+        }
+    };
     let registry = boss_engine_driver::DriverRegistry::shared();
     let probes: Vec<_> = registry
         .slugs()
+        .filter(|driver| relevant.contains(*driver))
         .map(|driver| {
             let probe = tokio::task::spawn_blocking(move || registry.require(driver)?.check_cli_admission());
             (driver, probe)
@@ -640,6 +648,9 @@ pub(super) async fn observe_cli_admission(state: &super::ServerState) {
     for (driver, probe) in probes {
         match tokio::time::timeout_at(deadline, probe).await {
             Ok(Ok(observation)) => {
+                if !state.feature_flags.is_enabled(flag) {
+                    return;
+                }
                 if let Err(error) = state.work_db.record_cli_admission_observation(driver, observation) {
                     tracing::warn!(driver, ?error, "CLI admission observation could not be stored");
                 }

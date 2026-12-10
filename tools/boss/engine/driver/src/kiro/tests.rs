@@ -845,8 +845,10 @@ fn preflight_classifies_missing_binary_unsupported_version_login_quota_network_a
         let line = format!(
             r#"{{"message":"userAgent.gate.decided {{\"customUserAgent\":\"KiroCLI/{cli_ver} KAS/{kas_ver}\"}}"}}"#
         );
+        let refusal = verify_kas_version_in_log(&line).unwrap_err();
+        assert!(refusal.requires_launch_verification);
         assert_eq!(
-            verify_kas_version_in_log(&line).unwrap_err().kind,
+            refusal.kind,
             KiroPreflightFailureKind::UnsupportedVersion,
             "expected KiroCLI/{cli_ver} KAS/{kas_ver} to be refused"
         );
@@ -2261,6 +2263,7 @@ fn cli_admission_checks_version_and_login_without_provisioning_a_worker() {
             .find_map(|cause| cause.downcast_ref::<KiroPreflightError>())
             .unwrap();
         assert_eq!(refusal.kind, expected);
+        assert!(crate::is_definite_cli_refusal(&error));
     }
 }
 
@@ -2273,4 +2276,12 @@ fn admission_network_failure_is_inconclusive() {
         KiroPreflightFailureKind::NetworkFailure
     );
     assert!(!crate::is_definite_cli_refusal(&error));
+}
+
+#[test]
+fn admission_missing_binary_is_a_definite_refusal() {
+    let _fixture = KiroTestFixture::with_bin_override(None, true, Some("/nonexistent/kiro-cli"));
+    let error = KiroDriver::default().check_cli_admission().unwrap_err();
+    assert!(error.is::<KiroNotInstalled>());
+    assert!(crate::is_definite_cli_refusal(&error));
 }
