@@ -154,7 +154,7 @@ fn live_lane_is_exactly_the_audited_local_only_set() {
     }
     // Non-audited reads and writes must not land on Live. Covering bulk,
     // ordered, and payload-dependent arms catches a stray Live assignment
-    // outside the macro list.
+    // outside the `live_read` arms.
     for request in [
         FrontendRequest::TrunkStatus,
         FrontendRequest::GitHubAuthStatus,
@@ -483,10 +483,11 @@ fn proposal_actions_are_ordered_replayable_and_denied_to_agents() {
     }
 }
 
-// Frozen before splitting the grouped contract arms. Compare each variant's
-// expression, including payload branches, independently of arm order/formatting.
+// Compare the per-variant contract snapshot, including payload branches,
+// ignoring arm order, whitespace and comments. Adding a request or changing
+// its contract requires updating CONTRACT_SNAPSHOT.
 #[test]
-fn per_variant_contract_matches_the_original_table() {
+fn per_variant_contract_matches_snapshot() {
     fn compact(source: &str) -> String {
         source
             .lines()
@@ -507,22 +508,24 @@ fn per_variant_contract_matches_the_original_table() {
     for pair in names.windows(2) {
         assert!(pair[0] < pair[1], "contract arms must be unique and sorted: {pair:?}");
     }
-    let actual: Vec<_> = rows
+    let mut actual: Vec<_> = rows
         .iter()
         .map(|row| compact(row.trim().trim_end_matches(',')))
         .collect();
-    let expected = ORIGINAL_CONTRACT_TABLE
+    let mut expected = CONTRACT_SNAPSHOT
         .split("\nR::")
         .skip(1)
         .map(|row| compact(row.trim().trim_end_matches(',')))
         .collect::<Vec<_>>();
+    actual.sort();
+    expected.sort();
     assert_eq!(actual.len(), expected.len(), "request variant inventory changed");
     for (actual, expected) in actual.iter().zip(&expected) {
         assert_eq!(actual, expected, "per-variant replay/admission/access contract changed");
     }
 }
 
-const ORIGINAL_CONTRACT_TABLE: &str = r#"
+const CONTRACT_SNAPSHOT: &str = r#"
 R::AbandonCiRemediation { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::AbandonConflictResolution { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::AcceptDeferredScopeAttention { .. } => ordered_unreplayable(
