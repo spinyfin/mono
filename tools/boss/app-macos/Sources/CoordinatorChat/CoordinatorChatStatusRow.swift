@@ -181,12 +181,7 @@ struct CoordinatorChatStatusRow: View {
                         .accessibilityIdentifier("coordinator-chat-status-queued")
                 }
 
-                if let agents = summary.runningAgentsLabel {
-                    Text("· \(agents)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("coordinator-chat-running-agents")
-                }
+                CoordinatorChatRunningAgentsButton(model: model, label: summary.runningAgentsLabel)
 
                 Spacer(minLength: 8)
 

@@ -111,6 +111,20 @@ extension CoordinatorChatModel {
 }
 
 extension CoordinatorChatAgentItem {
+    /// "45s" / "3m 5s".
+    static func formatDuration(seconds: UInt64) -> String {
+        seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m \(seconds % 60)s"
+    }
+
+    /// "<title> · <status>" for the most recently updated tool call in an
+    /// agent's own items, or nil when it has not called a tool yet.
+    static func latestToolTitle(in items: [CoordinatorChatItem]) -> String? {
+        guard let latest = items.filter({ if case .toolCall = $0.kind { return true }; return false })
+            .max(by: { $0.updatedSeq < $1.updatedSeq }),
+            case let .toolCall(tool) = latest.kind else { return nil }
+        return "\(tool.title) · \(tool.status.displayLabel)"
+    }
+
     static func descendants(of item: CoordinatorChatItem, in items: [CoordinatorChatItem]) -> [CoordinatorChatItem] {
         guard let agent = item.agent else { return [] }
         var owners: Set<String> = [agent.sessionId]
@@ -207,13 +221,11 @@ struct CoordinatorChatAgentRow: View {
     }
 
     private var latestToolTitle: String? {
-        guard let latest = items.filter({ if case .toolCall = $0.kind { return true }; return false }).max(by: { $0.updatedSeq < $1.updatedSeq }),
-              case let .toolCall(tool) = latest.kind else { return nil }
-        return "\(tool.title) · \(tool.status.displayLabel)"
+        CoordinatorChatAgentItem.latestToolTitle(in: items)
     }
 
     private func format(seconds: UInt64) -> String {
-        seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m \(seconds % 60)s"
+        CoordinatorChatAgentItem.formatDuration(seconds: seconds)
     }
 
     private func elapsed(at now: Date) -> String {
