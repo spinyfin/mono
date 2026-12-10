@@ -217,11 +217,6 @@ pub const ATTENTION_LIFECYCLES: &[AttentionLifecycle] = &[
         "Remote completion artifacts could not be collected. A later run cannot prove those earlier artifacts were recovered.",
     ),
     entry(
-        ATTENTION_KIND_PR_BINDING_REPAIR,
-        ClearedBy::ProducerReconciles,
-        "The PR binding repair sweep resolves this attention after it repairs or confirms the owning task's PR binding.",
-    ),
-    entry(
         WORKSPACE_POSITIONING_REFUSED,
         ClearedBy::ProducerReconciles,
         "The positioning-refusal recheck sweep probes the live PR state each pass and clears the hold with its attention once cube would accept it; an explicit launch also clears both.",
