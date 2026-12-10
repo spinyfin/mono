@@ -209,10 +209,21 @@ _CHROME_SHARD_SRCS = [
     "Tests/BossTests/MarkdownDocumentChromeTests.swift",
 ]
 
-_RENDER_SHARD_SRCS = [
+_LARGE_MESSAGE_RENDER_SHARD_SRCS = [
     "Tests/BossTests/CoordinatorLargeMessageRenderTests.swift",
+]
+
+_RENDER_SHARD_SRCS = [
     "Tests/BossTests/MarkdownTableOverflowTests.swift",
     "Tests/BossTests/RevisionFooterRenderTests.swift",
+]
+
+_SECONDARY_WINDOW_CONTROLS_SHARD_SRCS = [
+    "Tests/BossTests/SecondaryWindowControlsTests.swift",
+]
+
+_COORDINATOR_CHAT_CODE_BLOCK_COPY_SHARD_SRCS = [
+    "Tests/BossTests/CoordinatorChatCodeBlockCopyTests.swift",
 ]
 
 # Shared by the navigator shards. Not a test target of its own.
@@ -456,6 +467,66 @@ swift_library(
 )
 
 macos_unit_test(
+    name = "BossTestsLargeMessageRender",
+    size = "small",
+    env = XCODE_TEST_ENV,
+    infoplists = _BOSS_TESTS_INFOPLISTS,
+    minimum_os_version = "15.0",
+    runner = "//tools/test-sandbox:macos_direct_test_runner",
+    deps = [":boss_mac_app_tests_large_message_render_lib"],
+)
+
+swift_library(
+    name = "boss_mac_app_tests_large_message_render_lib",
+    testonly = True,
+    srcs = _LARGE_MESSAGE_RENDER_SHARD_SRCS + _BOSS_TESTS_PRINCIPAL_SRCS,
+    copts = ["-DTEXTUAL_ENABLE_TEXT_SELECTION"],
+    linkopts = _COVERAGE_LINKOPTS,
+    module_name = "BossTestsLargeMessageRender",
+    deps = [":boss_mac_app_lib"],
+)
+
+macos_unit_test(
+    name = "BossTestsSecondaryWindowControls",
+    size = "small",
+    env = XCODE_TEST_ENV,
+    infoplists = _BOSS_TESTS_INFOPLISTS,
+    minimum_os_version = "15.0",
+    runner = "//tools/test-sandbox:macos_direct_test_runner",
+    deps = [":boss_mac_app_tests_secondary_window_controls_lib"],
+)
+
+swift_library(
+    name = "boss_mac_app_tests_secondary_window_controls_lib",
+    testonly = True,
+    srcs = _SECONDARY_WINDOW_CONTROLS_SHARD_SRCS + _BOSS_TESTS_PRINCIPAL_SRCS,
+    copts = ["-DTEXTUAL_ENABLE_TEXT_SELECTION"],
+    linkopts = _COVERAGE_LINKOPTS,
+    module_name = "BossTestsSecondaryWindowControls",
+    deps = [":boss_mac_app_lib"],
+)
+
+macos_unit_test(
+    name = "BossTestsCoordinatorChatCodeBlockCopy",
+    size = "small",
+    env = XCODE_TEST_ENV,
+    infoplists = _BOSS_TESTS_INFOPLISTS,
+    minimum_os_version = "15.0",
+    runner = "//tools/test-sandbox:macos_direct_test_runner",
+    deps = [":boss_mac_app_tests_coordinator_chat_code_block_copy_lib"],
+)
+
+swift_library(
+    name = "boss_mac_app_tests_coordinator_chat_code_block_copy_lib",
+    testonly = True,
+    srcs = _COORDINATOR_CHAT_CODE_BLOCK_COPY_SHARD_SRCS + _BOSS_TESTS_PRINCIPAL_SRCS,
+    copts = ["-DTEXTUAL_ENABLE_TEXT_SELECTION"],
+    linkopts = _COVERAGE_LINKOPTS,
+    module_name = "BossTestsCoordinatorChatCodeBlockCopy",
+    deps = [":boss_mac_app_lib"],
+)
+
+macos_unit_test(
     name = "BossTestsRender",
     size = "small",
     env = XCODE_TEST_ENV,
@@ -555,7 +626,7 @@ genrule(
 app_test_shards(
     srcs = glob(
         ["Tests/BossTests/**/*.swift"],
-        exclude = _CHROME_SHARD_SRCS + _RENDER_SHARD_SRCS + _NAVIGATOR_SHARD_SRCS + _NAVIGATOR_ATTENTION_SHARD_SRCS + _NAVIGATOR_PERFORMANCE_SHARD_SRCS + _NAVIGATOR_SUPPORT_SRCS + _COMMENTS_TRANSCRIPT_SHARD_SRCS + _COORDINATOR_CHAT_FOLLOW_SHARD_SRCS + _SHARD1_SRCS + _SHARD2_SRCS + _BOSS_TESTS_PRINCIPAL_SRCS,
+        exclude = _CHROME_SHARD_SRCS + _LARGE_MESSAGE_RENDER_SHARD_SRCS + _RENDER_SHARD_SRCS + _SECONDARY_WINDOW_CONTROLS_SHARD_SRCS + _COORDINATOR_CHAT_CODE_BLOCK_COPY_SHARD_SRCS + _NAVIGATOR_SHARD_SRCS + _NAVIGATOR_ATTENTION_SHARD_SRCS + _NAVIGATOR_PERFORMANCE_SHARD_SRCS + _NAVIGATOR_SUPPORT_SRCS + _COMMENTS_TRANSCRIPT_SHARD_SRCS + _COORDINATOR_CHAT_FOLLOW_SHARD_SRCS + _SHARD1_SRCS + _SHARD2_SRCS + _BOSS_TESTS_PRINCIPAL_SRCS,
     ),
     linkopts = _COVERAGE_LINKOPTS,
     principal_srcs = _BOSS_TESTS_PRINCIPAL_SRCS,

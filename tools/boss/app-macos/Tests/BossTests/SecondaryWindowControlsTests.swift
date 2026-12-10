@@ -171,9 +171,10 @@ final class SecondaryWindowControlsTests: XCTestCase {
     }
 
     func testAllSecondaryWindowsApplyIndependentConfigurationAndControls() {
-        let oldPolicy = NSApp.activationPolicy()
-        _ = NSApp.setActivationPolicy(.regular)
-        defer { _ = NSApp.setActivationPolicy(oldPolicy) }
+        let app = NSApplication.shared
+        let oldPolicy = app.activationPolicy()
+        _ = app.setActivationPolicy(.regular)
+        defer { _ = app.setActivationPolicy(oldPolicy) }
 
         let model = ChatViewModel(socketPath: "/tmp/boss-sec-win-\(UUID().uuidString).sock")
         let defaults = UserDefaults(suiteName: "test.secondary.windows.\(UUID().uuidString)")!
