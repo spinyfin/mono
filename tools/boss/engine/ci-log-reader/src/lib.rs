@@ -33,6 +33,7 @@ use tokio::process::Command;
 
 pub mod bandaid;
 pub mod failure_detail;
+pub mod incomplete_build;
 pub mod transient;
 
 pub use boss_github::CiProvider;
@@ -127,14 +128,13 @@ pub trait CiLogReader: Send + Sync {
             .collect())
     }
 
-    /// Re-trigger a failed job. The `id` argument is the
-    /// provider-appropriate parent identifier — the **build id** for
-    /// Buildkite (`bk build retry <build-id>`) and the **run id** for
-    /// GitHub Actions (`gh run rerun <run-id> --failed`). Callers
+    /// Re-trigger a failed build/run. The `id` argument is the
+    /// provider-appropriate parent identifier — the **build number** for
+    /// Buildkite (`POST /pipelines/<slug>/builds/<n>/rebuild`, returning the
+    /// rebuilt build's `web_url`) and the **run id** for GitHub Actions
+    /// (`gh run rerun <run-id> --failed`, returning the same run id). Callers
     /// extract the correct id from the failing check's `target_url`
     /// using [`parse_buildkite_build_id`] / [`parse_gha_run_id`].
-    /// Returns a provider-emitted identifier for the new run/build
-    /// (or the same id, for GHA, which re-uses the run id).
     async fn retrigger(&self, id: &str) -> Result<String>;
 
     /// Identifier-bearing CLI invocation hint the worker prompt
@@ -292,8 +292,18 @@ impl CiLogReader for BuildkiteLogReader {
     }
 
     async fn retrigger(&self, id: &str) -> Result<String> {
-        let out = run_capture(&self.binary, &["build", "retry", id]).await?;
-        Ok(out.trim().to_owned())
+        let endpoint = if self.build_url.is_some() {
+            let metadata = self.load_validated_metadata().await?;
+            format!("{}/rebuild", buildkite_build_api_path(&metadata.web_url)?)
+        } else {
+            format!("/pipelines/{}/builds/{id}/rebuild", self.pipeline_slug)
+        };
+        let output = run_capture(&self.binary, &["api", &endpoint, "--method", "POST"]).await?;
+        let response: serde_json::Value = serde_json::from_str(&output).context("parsing rebuilt Buildkite build")?;
+        response["web_url"]
+            .as_str()
+            .map(str::to_owned)
+            .context("rebuilt build has no web_url")
     }
 
     fn worker_cli_invocation_hint(&self, job_id: &str) -> String {
@@ -2017,8 +2027,8 @@ if [ "$1" = "job" ] && [ "$2" = "log" ]; then
         "coordinates: pipeline=$4 build=$6 job=$7"
     exit 0
 fi
-if [ "$1" = "build" ] && [ "$2" = "retry" ]; then
-    echo "new-build-id-$3-retried"
+if [ "$1" = "api" ] && [ "$2" = "/pipelines/mypipeline/builds/123/rebuild" ] && [ "$3" = "--method" ] && [ "$4" = "POST" ]; then
+    echo '{"number":124,"web_url":"https://buildkite.com/myorg/mypipeline/builds/124"}'
     exit 0
 fi
 if [ "$1" = "fail-on-purpose" ]; then
@@ -2072,7 +2082,7 @@ exit 2
             let bk = write_script(dir.path(), "bk", FAKE_BK);
             let reader = BuildkiteLogReader::with_binary(bk.to_str().unwrap(), "mypipeline", "1329");
             let id = reader.retrigger("123").await.unwrap();
-            assert_eq!(id, "new-build-id-123-retried");
+            assert_eq!(id, "https://buildkite.com/myorg/mypipeline/builds/124");
         }
 
         #[tokio::test]
@@ -2244,6 +2254,10 @@ if [ "$1" = "api" ] && [ "$2" = "/pipelines/mono/builds/7" ]; then
     printf '%s\n' '{"number":7,"branch":"feature","state":"failed","web_url":"https://buildkite.com/flunge/mono/builds/7","jobs":[{"type":"script","id":"j1","state":"failed","exit_status":3}]}'
     exit 0
 fi
+if [ "$1" = "api" ] && [ "$2" = "/pipelines/mono/builds/7/rebuild" ] && [ "$3" = "--method" ] && [ "$4" = "POST" ]; then
+    echo '{"number":8,"web_url":"https://buildkite.com/flunge/mono/builds/8"}'
+    exit 0
+fi
 if [ "$1" = "job" ] && [ "$2" = "retry" ] && [ "$3" = "--yes" ] && [ "$4" = "--no-input" ] && [ "$5" = "j1" ]; then
     echo "Retried job j1 -> https://buildkite.com/flunge/mono/builds/7#j2"
     exit 0
@@ -2263,6 +2277,13 @@ exit 2
         assert!(out.ends_with("#j2"), "{out}");
         assert!(retry_buildkite_job(binary, "other").await.is_err());
         assert!(retry_buildkite_job(binary, "  ").await.is_err());
+        let reader = reader_for_with_binaries(
+            CiProvider::Buildkite,
+            "https://buildkite.com/flunge/mono/builds/7",
+            binary,
+            "unused-gh",
+        );
+        assert!(reader.retrigger("7").await.unwrap().contains("builds/8"));
     }
 }
 

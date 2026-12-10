@@ -212,6 +212,7 @@ with tempfile.TemporaryDirectory() as directory:
         'bossctl ci retry --pr mono#4336 --job bazel-build-test --reason "CI host disk full"',
         'bossctl ci retry --pr mono#4336 --job bazel-build-test --reason "CI host disk full" --json',
         'bossctl ci retry --help',
+        'bossctl ci retry --pr mono#4336 --reason "Build failed without a failed job"',
     ]:
         assert bash(command), command
     for command in ['boss task show x && gh pr merge 1', 'gh api -X POST repos/x/y',

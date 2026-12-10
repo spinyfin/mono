@@ -39,11 +39,15 @@ struct StubCiLogReader {
     retried_job_ids: Arc<StdMutex<Vec<String>>>,
 }
 
-#[derive(Default)]
+#[derive(Default, bon::Builder)]
+#[builder(on(String, into))]
 struct ReaderBehavior {
     metadata_missing: std::sync::atomic::AtomicBool,
     retry_delay: bool,
     retry_error: bool,
+    retry_not_allowed: bool,
+    ci_clean: bool,
+    ci_in_flight: bool,
     on_retry: StdMutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
@@ -78,11 +82,14 @@ impl CiLogReader for StubCiLogReader {
             std::future::pending::<()>().await;
         }
         anyhow::ensure!(!self.behavior.retry_error, "provider refused retry");
+        anyhow::ensure!(!self.behavior.retry_not_allowed, "job is not retryable");
         Ok(format!("https://buildkite.com/spinyfin/mono/builds/500#{job_id}-retry"))
     }
 
-    async fn retrigger(&self, id: &str) -> anyhow::Result<String> {
-        Ok(id.to_owned())
+    async fn retrigger(&self, _id: &str) -> anyhow::Result<String> {
+        self.retry_calls.fetch_add(1, Ordering::SeqCst);
+        self.retried_job_ids.lock().unwrap().push("rebuild".into());
+        Ok("https://buildkite.com/spinyfin/mono/builds/501".into())
     }
 
     fn worker_cli_invocation_hint(&self, job_id: &str) -> String {
@@ -169,6 +176,20 @@ impl BgCiFixture {
             other_pr_url.clone(),
             failing_probe(&other_pr_url, "sha-head-99", failures),
         );
+
+        if behavior.ci_clean || behavior.ci_in_flight {
+            let ci = if behavior.ci_clean {
+                OpenPrCiStatus::Clean
+            } else {
+                OpenPrCiStatus::InFlight
+            };
+            for probe in probes.values_mut() {
+                probe.state = PrLifecycleState::Open(OpenPrStatus {
+                    mergeability: OpenPrMergeability::Clean,
+                    ci: ci.clone(),
+                });
+            }
+        }
 
         let retry_calls = Arc::new(AtomicUsize::new(0));
         let retried_job_ids = Arc::new(StdMutex::new(Vec::new()));
@@ -746,4 +767,316 @@ mod retry_safety {
         let detail = fx.state.work_db.gatekeeper_event_detail("gk_ci").unwrap();
         assert_eq!(detail.event.state, boss_protocol::GatekeeperEventState::Evaluating);
     }
+}
+
+fn build_failure() -> RequiredCheckFailure {
+    RequiredCheckFailure::builder()
+        .name("buildkite/mono")
+        .conclusion("FAILURE")
+        .target_url("https://buildkite.com/spinyfin/mono/builds/500")
+        .provider(CiProvider::Buildkite)
+        .build()
+}
+
+#[tokio::test]
+async fn no_failed_job_build_returns_metadata_rebuilds_and_limits_aliases() {
+    let mut passed = bk_job("job-passed", "test", "host", 0);
+    passed.outcome.state = "passed".into();
+    let fx = BgCiFixture::new("", vec![build_failure()], vec![passed]);
+    let log = fx.send(json!({"type": "read_ci_job_log", "pr": "mono#42"})).await;
+    assert_eq!(log["type"], "ci_job_log", "{log}");
+    assert_eq!(log["log"]["classification"]["verdict"], "infra");
+    let evidence = log["log"]["classification"]["evidence"].as_str().unwrap();
+    assert!(
+        evidence.contains("state=failed") && evidence.contains("job-passed") && evidence.contains("state=passed"),
+        "{evidence}"
+    );
+    let conditions = fx.state.work_db.list_active_ci_infra_classifications().unwrap();
+    assert_eq!(conditions.len(), 1);
+    assert_eq!(
+        conditions[0].matched_signature.as_deref(),
+        Some("build_without_failed_job")
+    );
+    let retry = fx
+        .send(json!({"type": "retry_ci_job", "pr": "mono#42", "reason": "No failed command"}))
+        .await;
+    assert_eq!(retry["type"], "ci_job_retried", "{retry}");
+    assert_eq!(*fx.retried_job_ids.lock().unwrap(), vec!["rebuild"]);
+    let duplicate = fx
+        .send(json!({"type": "retry_ci_job", "pr": "mono#42", "job": "job-passed", "reason": "alias"}))
+        .await;
+    assert_eq!(duplicate["reason"], "rate_limited", "{duplicate}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+    let actions = fx.state.work_db.list_gatekeeper_actions_for_event("gk_ci").unwrap();
+    let action = actions
+        .iter()
+        .find(|a| a.action_kind == GatekeeperActionKind::RetryCiJob)
+        .unwrap();
+    assert!(action.detail_json.contains("build_without_failed_job"));
+    assert!(action.detail_json.contains("501"));
+    let binding = GatekeeperBinding {
+        event_id: "gk_ci".into(),
+        spawn_token: "spawn-ci".into(),
+    };
+    let successor = "build:https://buildkite.com/spinyfin/mono/builds/501";
+    let error = fx
+        .state
+        .work_db
+        .check_bg_ci_retry_allowed(&binding, &fx.pr_url, successor)
+        .unwrap_err();
+    assert!(error.to_string().contains("Rate limit"), "{error}");
+    let conn = fx.state.work_db.connect().unwrap();
+    conn.execute("UPDATE gatekeeper_actions SET created_at = CAST(strftime('%s','now') AS INTEGER) - 3601 WHERE action_kind = 'retry_ci_job'", []).unwrap();
+    drop(conn);
+    fx.state
+        .work_db
+        .check_bg_ci_retry_allowed(&binding, &fx.pr_url, successor)
+        .unwrap();
+    let again = fx
+        .send(json!({"type": "retry_ci_job", "pr": "mono#42", "reason": "hour elapsed"}))
+        .await;
+    assert_eq!(again["type"], "ci_job_retried", "{again}");
+}
+
+#[tokio::test]
+async fn no_failed_job_retries_interrupted_job_and_rebuilds_on_provider_rejection() {
+    for reject_job in [false, true] {
+        let mut job = bk_job("job-expired", "test", "host", 0);
+        job.outcome.state = "expired".into();
+        job.outcome.exit_status = None;
+        let fx = BgCiFixture::with_behavior(
+            "",
+            vec![build_failure()],
+            vec![job],
+            Arc::new(ReaderBehavior {
+                retry_not_allowed: reject_job,
+                ..Default::default()
+            }),
+        );
+        let reply = fx
+            .send(json!({"type": "retry_ci_job", "pr": "mono#42", "reason": "expired"}))
+            .await;
+        assert_eq!(reply["type"], "ci_job_retried", "{reply}");
+        let expected = if reject_job {
+            vec!["job-expired", "rebuild"]
+        } else {
+            vec!["job-expired"]
+        };
+        assert_eq!(*fx.retried_job_ids.lock().unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn failed_command_cannot_use_build_recovery() {
+    let fx = BgCiFixture::new(
+        DETERMINISTIC_TEST_LOG,
+        vec![build_failure()],
+        vec![bk_job("bad", "test", "host", 1)],
+    );
+    let reply = fx
+        .send(json!({"type": "retry_ci_job", "pr": "mono#42", "reason": "no selector"}))
+        .await;
+    assert_ne!(reply["type"], "ci_job_retried", "{reply}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn incomplete_build_ambiguous_retry_failure_never_rebuilds_or_repeats() {
+    for hangs in [false, true] {
+        let mut job = bk_job("interrupted", "test", "host", 0);
+        job.outcome.state = "canceled".into();
+        job.outcome.exit_status = None;
+        let fx = BgCiFixture::with_behavior(
+            "",
+            vec![build_failure()],
+            vec![job],
+            Arc::new(ReaderBehavior {
+                retry_delay: hangs,
+                retry_error: !hangs,
+                ..Default::default()
+            }),
+        );
+        let request = json!({"type": "retry_ci_job", "pr": "mono#42", "reason": "interrupted"});
+        let reply = fx.send(request.clone()).await;
+        assert_eq!(reply["type"], "work_error", "{reply}");
+        assert_eq!(*fx.retried_job_ids.lock().unwrap(), vec!["interrupted"]);
+        let again = fx.send(request).await;
+        assert_eq!(again["reason"], "rate_limited", "{again}");
+        assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+        let actions = fx.state.work_db.list_gatekeeper_actions_for_event("gk_ci").unwrap();
+        let action = actions
+            .iter()
+            .find(|a| a.action_kind == GatekeeperActionKind::RetryCiJob)
+            .unwrap();
+        let detail: Value = serde_json::from_str(&action.detail_json).unwrap();
+        assert_eq!(detail["status"], if hangs { "pending" } else { "failed" });
+        let binding = GatekeeperBinding {
+            event_id: "gk_ci".into(),
+            spawn_token: "spawn-ci".into(),
+        };
+        let error = fx
+            .state
+            .work_db
+            .check_bg_ci_retry_allowed(
+                &binding,
+                &fx.pr_url,
+                "build:https://buildkite.com/spinyfin/mono/builds/501",
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("Rate limit"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn green_pr_cannot_rebuild_from_stored_failure_history() {
+    let failure = build_failure();
+    let fx = BgCiFixture::with_behavior(
+        "",
+        vec![failure.clone()],
+        vec![],
+        Arc::new(ReaderBehavior {
+            ci_clean: true,
+            ..Default::default()
+        }),
+    );
+    fx.state
+        .work_db
+        .insert_ci_remediation(boss_work_db::CiRemediationInsertInput {
+            product_id: fx.item.product_id.clone(),
+            work_item_id: fx.item.parent_task_id.clone().unwrap(),
+            pr_url: fx.pr_url.clone(),
+            pr_number: 42,
+            head_branch: "feature".into(),
+            head_sha_at_trigger: "sha-head-42".into(),
+            attempt_kind: "fix".into(),
+            consumes_budget: 1,
+            failed_checks:
+                json!([{ "name": failure.name, "conclusion": failure.conclusion, "target_url": failure.target_url }])
+                    .to_string(),
+            failure_kind: "pr_branch_ci".into(),
+            before_commit_sha: None,
+        })
+        .unwrap()
+        .expect("stored failure");
+    let log = fx.send(json!({"type": "read_ci_job_log", "pr": "mono#42"})).await;
+    assert_eq!(log["type"], "ci_job_log", "stored log remains readable: {log}");
+    assert!(
+        fx.state
+            .work_db
+            .list_active_ci_infra_classifications()
+            .unwrap()
+            .is_empty(),
+        "ci log on a clean PR must not record an awaiting_infra_retry row"
+    );
+    let reply = fx
+        .send(json!({"type": "retry_ci_job", "pr": "mono#42", "reason": "old failed build"}))
+        .await;
+    assert!(reply.to_string().contains("not currently failing"), "{reply}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn in_flight_probe_allows_explicit_job_retry_and_skips_incomplete_build_recording() {
+    // 1. An InFlight PR with stored failure history for an incomplete build:
+    //    `ci log` must not persist an `awaiting_infra_retry` row, and no-`--job`
+    //    build recovery must be refused.
+    let failure = build_failure();
+    let fx_incomplete = BgCiFixture::with_behavior(
+        "",
+        vec![failure.clone()],
+        vec![],
+        Arc::new(ReaderBehavior {
+            ci_in_flight: true,
+            ..Default::default()
+        }),
+    );
+    fx_incomplete
+        .state
+        .work_db
+        .insert_ci_remediation(boss_work_db::CiRemediationInsertInput {
+            product_id: fx_incomplete.item.product_id.clone(),
+            work_item_id: fx_incomplete.item.parent_task_id.clone().unwrap(),
+            pr_url: fx_incomplete.pr_url.clone(),
+            pr_number: 42,
+            head_branch: "feature".into(),
+            head_sha_at_trigger: "sha-head-42".into(),
+            attempt_kind: "fix".into(),
+            consumes_budget: 1,
+            failed_checks:
+                json!([{ "name": failure.name, "conclusion": failure.conclusion, "target_url": failure.target_url }])
+                    .to_string(),
+            failure_kind: "pr_branch_ci".into(),
+            before_commit_sha: None,
+        })
+        .unwrap()
+        .expect("stored failure");
+    let log = fx_incomplete
+        .send(json!({"type": "read_ci_job_log", "pr": "mono#42"}))
+        .await;
+    assert_eq!(log["type"], "ci_job_log", "{log}");
+    assert!(
+        fx_incomplete
+            .state
+            .work_db
+            .list_active_ci_infra_classifications()
+            .unwrap()
+            .is_empty(),
+        "ci log on an InFlight PR must not insert awaiting_infra_retry"
+    );
+    let refused = fx_incomplete
+        .send(json!({"type": "retry_ci_job", "pr": "mono#42", "reason": "in flight rebuild"}))
+        .await;
+    assert!(refused.to_string().contains("not currently failing"), "{refused}");
+    assert_eq!(fx_incomplete.retry_calls.load(Ordering::SeqCst), 0);
+
+    // 2. An InFlight PR where one job is already running and another job from
+    //    stored failures is still failed with an infra error: explicit `--job`
+    //    retry must still succeed.
+    let job_failure = bk_failure("buildkite/mono/bazel-build-test", "job-still-failed");
+    let mut running_job = bk_job("job-retrying", "checks", "host", 0);
+    running_job.outcome.state = "running".into();
+    running_job.outcome.exit_status = None;
+    let fx_job = BgCiFixture::with_behavior(
+        DISK_FULL_LOG,
+        vec![job_failure.clone()],
+        vec![running_job, bk_job("job-still-failed", "bazel-build-test", "host", 1)],
+        Arc::new(ReaderBehavior {
+            ci_in_flight: true,
+            ..Default::default()
+        }),
+    );
+    fx_job
+        .state
+        .work_db
+        .insert_ci_remediation(boss_work_db::CiRemediationInsertInput {
+            product_id: fx_job.item.product_id.clone(),
+            work_item_id: fx_job.item.parent_task_id.clone().unwrap(),
+            pr_url: fx_job.pr_url.clone(),
+            pr_number: 42,
+            head_branch: "feature".into(),
+            head_sha_at_trigger: "sha-head-42".into(),
+            attempt_kind: "fix".into(),
+            consumes_budget: 1,
+            failed_checks: json!([{
+                "name": job_failure.name,
+                "conclusion": job_failure.conclusion,
+                "target_url": job_failure.target_url,
+                "provider_job_id": "job-still-failed",
+            }])
+            .to_string(),
+            failure_kind: "pr_branch_ci".into(),
+            before_commit_sha: None,
+        })
+        .unwrap()
+        .expect("stored job failure");
+    let retried = fx_job
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "job-still-failed",
+            "reason": "disk full while sibling job is in flight"
+        }))
+        .await;
+    assert_eq!(retried["type"], "ci_job_retried", "{retried}");
+    assert_eq!(*fx_job.retried_job_ids.lock().unwrap(), vec!["job-still-failed"]);
 }

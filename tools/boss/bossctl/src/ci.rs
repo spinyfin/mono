@@ -17,18 +17,19 @@ pub(crate) enum CiAction {
         #[arg(long)]
         job: Option<String>,
     },
-    /// Retry a failing CI job on a PR via the engine's Buildkite access.
+    /// Retry a failing CI job or a failed build with no failed command.
     ///
     /// For the unattended background coordinator, retries are permitted only
     /// when the failure is infrastructure-classified, rate-limited to once per
-    /// PR/job per hour, and audited in the gatekeeper digest.
+    /// PR/job (or build) per hour, and audited in the gatekeeper digest.
     Retry {
         /// Pull request reference: `<repo#n>`, `<owner/repo#n>`, or full GitHub PR URL.
         #[arg(long)]
         pr: String,
-        /// Job/check name, step key, or provider job id to retry.
+        /// Job/check name, step key, or provider job id. Omit only for a failed
+        /// build with no failed command: retry interrupted jobs or rebuild.
         #[arg(long)]
-        job: String,
+        job: Option<String>,
         /// Short explanation of why the job is being retried (recorded in audit).
         #[arg(long)]
         reason: String,
@@ -53,7 +54,11 @@ pub(crate) async fn run(socket_path: &Option<String>, json: bool, action: CiActi
         }
         CiAction::Retry { pr, job, reason } => {
             let reply = client
-                .send_request(&FrontendRequest::RetryCiJob { pr, job, reason })
+                .send_request(&FrontendRequest::RetryCiJob {
+                    pr,
+                    job: job.unwrap_or_default(),
+                    reason,
+                })
                 .await
                 .context("retrying CI job")?;
             match reply {
@@ -153,8 +158,14 @@ pub(crate) fn render_retry(receipt: &CiJobRetryReceipt, json: bool) -> Result<St
     if json {
         return serde_json::to_string_pretty(receipt).context("serializing CI job retry receipt");
     }
+    let target =
+        if receipt.matched_signature.as_deref() == Some(boss_engine::ci_log_reader::incomplete_build::SIGNATURE) {
+            "build"
+        } else {
+            "job"
+        };
     let mut out = format!(
-        "Retried CI job `{}` (`{}`) on {}\n",
+        "Retried CI {target} `{}` (`{}`) on {}\n",
         receipt.job_name, receipt.job_id, receipt.pr_url
     );
     if let Some(retry_id) = receipt.retry_job_id.as_deref() {
@@ -235,11 +246,24 @@ mod tests {
                 action: CiAction::Retry { pr, job, reason },
             } => {
                 assert_eq!(pr, "mono#4336");
-                assert_eq!(job, "bazel-build-test");
+                assert_eq!(job.as_deref(), Some("bazel-build-test"));
                 assert_eq!(reason, "CI host disk full");
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn retry_without_job_selects_incomplete_build() {
+        let cli =
+            crate::Cli::try_parse_from(["bossctl", "ci", "retry", "--pr", "mono#42", "--reason", "No failed job"])
+                .unwrap();
+        assert!(matches!(
+            cli.command,
+            crate::Command::Ci {
+                action: CiAction::Retry { job: None, .. }
+            }
+        ));
     }
 
     #[test]

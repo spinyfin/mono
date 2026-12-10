@@ -291,6 +291,7 @@ macro_rules! remaining_requests {
             /// `bossctl ci retry`. Replies with [`crate::CiJobRetryReceipt`].
             RetryCiJob {
                 pr: String,
+                #[serde(default)]
                 job: String,
                 reason: String,
             },

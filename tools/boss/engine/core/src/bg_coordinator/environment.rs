@@ -38,8 +38,19 @@ failure is classified as infrastructure (for example host disk full, agent lost,
 or Bazel remote/cache/environmental error), retry the job with
 `bossctl ci retry --pr <repo#n> --job <name> --reason "<text>"` and resolve the
 event with `boss gatekeeper resolve <event-id> --outcome answer --summary "..."`
-without escalating to the human. If the failure is not infrastructure-classified
-(or retry is refused or rate-limited), do not retry; escalate to the human.
+without escalating to the human. A failed/canceled build with no failed command
+is infrastructure failure even when all Bazel targets passed. `ci log` returns
+build/job-state metadata in this case. Retry with `bossctl ci retry --pr <repo#n>
+--reason "Build failed without a failed job"` (omit --job). The engine retries
+interrupted jobs or rebuilds, reserves one attempt per PR/build per hour, and
+audits the result. After success, answer the blocker with the retry result and
+instruct the worker to wait for the new CI result. Never treat red as green,
+suppress the blocker, or request an empty commit. Raise a human card for this
+case only if the retry allowance is exhausted and CI is still red; first verify
+the current result. Cards must name the decision needed, not the coordinator's
+process or an instruction to press Rebuild. For other failures, if the failure is
+not infrastructure-classified (or retry is refused or rate-limited), do not
+retry; escalate to the human.
 
 For `followup_proposals` events (batches of worker follow-up proposals staged on
 an originating work item), triage every open proposal in the batch before

@@ -452,6 +452,14 @@ fn check_bg_ci_retry_pr_scope(conn: &Connection, event: &boss_protocol::Gatekeep
 fn check_bg_ci_retry_rate_limit(conn: &Connection, pr_url: &str, job_key: &str, now_epoch: i64) -> Result<()> {
     let canonical_pr = boss_github::pr_url::canonical_pr_url(pr_url).unwrap_or_else(|| pr_url.to_ascii_lowercase());
     let normalized_job = job_key.trim().to_ascii_lowercase();
+    // A rebuild's new number inherits its predecessor's reservation. While
+    // the result is unknown, fail closed for that pipeline: a timed-out POST
+    // may already have created the next build.
+    let build_scope = normalized_job
+        .strip_prefix("build:https://buildkite.com/")
+        .and_then(|_| normalized_job.rsplit_once("/builds/"))
+        .map(|(scope, _)| scope)
+        .unwrap_or("");
     let cutoff = now_epoch.saturating_sub(BG_CI_RETRY_RATE_LIMIT_WINDOW_SECS);
     let last_retry_at: Option<i64> = conn
         .query_row(
@@ -460,8 +468,11 @@ fn check_bg_ci_retry_rate_limit(conn: &Connection, pr_url: &str, job_key: &str, 
               WHERE action_kind = 'retry_ci_job'
                 AND CAST(created_at AS INTEGER) > ?1
                 AND LOWER(COALESCE(json_extract(detail_json, '$.pr_url'), '')) = ?2
-                AND LOWER(COALESCE(json_extract(detail_json, '$.job_key'), '')) = ?3",
-            params![cutoff, canonical_pr, normalized_job],
+                AND (LOWER(COALESCE(json_extract(detail_json, '$.job_key'), '')) = ?3
+                     OR LOWER(COALESCE(json_extract(detail_json, '$.retry_build_key'), '')) = ?3
+                     OR (?4 != '' AND LOWER(COALESCE(json_extract(detail_json, '$.build_scope'), '')) = ?4
+                         AND COALESCE(json_extract(detail_json, '$.status'), 'pending') != 'succeeded'))",
+            params![cutoff, canonical_pr, normalized_job, build_scope],
             |row| row.get(0),
         )
         .optional()?

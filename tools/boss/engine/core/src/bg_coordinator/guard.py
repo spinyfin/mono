@@ -125,7 +125,7 @@ def permitted(payload, root):
             allowed_flags = {"--pr", "--job", "--reason", "--json", "--no-retry", "--help"}
             flags = [arg.split("=", 1)[0] for arg in rest[2:] if arg.startswith("-")]
             return all(flag in allowed_flags for flag in flags) and (
-                "--help" in flags or {"--pr", "--job", "--reason"}.issubset(flags)
+                "--help" in flags or {"--pr", "--reason"}.issubset(flags)
             )
         return False
     if name == "cube":
