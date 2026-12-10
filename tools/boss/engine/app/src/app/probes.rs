@@ -96,6 +96,91 @@ async fn deliver_owned_nudge(
 }
 
 impl ProbeQueuer for ServerStateProbeQueuer {
+    fn clear_pending_turn_boundary_probes(&self, run_id: &str, reason: &str) -> bool {
+        self.server.get().and_then(Weak::upgrade).is_some_and(|server| {
+            !server
+                .drain_pending_probes_matching(run_id, ProbeDeliveryState::Dropped, reason, |probe| {
+                    probe.requires_turn_boundary
+                })
+                .is_empty()
+        })
+    }
+
+    fn has_pending_turn_boundary_probe(&self, run_id: &str) -> bool {
+        self.server
+            .get()
+            .and_then(Weak::upgrade)
+            .is_some_and(|server| server.has_pending_turn_boundary_probe(run_id))
+    }
+
+    fn retry_pending_turn_boundary_probe(&self, run_id: &str) {
+        let Some(server) = self.server.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        if !server.has_pending_turn_boundary_probe(run_id) {
+            return;
+        }
+        if server
+            .wait_registry
+            .active(run_id, boss_engine_utils::epoch_time::now_epoch_secs())
+            .is_some()
+        {
+            return;
+        }
+        if !server
+            .live_worker_states
+            .declaration_activity_for_run(run_id)
+            .is_some_and(|activity| activity.at_turn_boundary && !activity.tool_in_flight)
+        {
+            return;
+        }
+        if server.has_blocking_probe_for_declaration(run_id) {
+            return;
+        }
+        let run_id = run_id.to_owned();
+        boss_task_scope::spawn(async move {
+            super::worker_events::dispatch_probe_now(&server, &run_id).await;
+        });
+    }
+
+    fn can_queue_turn_boundary_probe(&self, run_id: &str) -> bool {
+        self.server.get().and_then(Weak::upgrade).is_some_and(|server| {
+            !server.has_pending_probe(run_id)
+                && !server.has_blocking_probe_for_declaration(run_id)
+                && server
+                    .live_worker_states
+                    .declaration_activity_for_run(run_id)
+                    .is_some_and(|activity| activity.at_turn_boundary)
+        })
+    }
+
+    fn queue_probe_at_turn_boundary(&self, run_id: &str, text: &str) -> bool {
+        let Some(server) = self.server.get().and_then(Weak::upgrade) else {
+            return false;
+        };
+        if server.has_pending_probe(run_id) || server.has_blocking_probe_for_declaration(run_id) {
+            return false;
+        }
+        server.queue_probe_inner(
+            run_id.to_owned(),
+            text.to_owned(),
+            false,
+            false,
+            QueueOptions {
+                origin: ProbeOrigin::Requested,
+                interrupt: false,
+                requires_turn_boundary: true,
+            },
+        );
+        let run_id = run_id.to_owned();
+        // This path never takes interrupt ownership. Reservation checks the
+        // real turn state again, including when a resumed hook races us.
+        boss_task_scope::spawn(async move {
+            super::worker_events::dispatch_probe_now(&server, &run_id).await;
+        });
+        true
+    }
+
     fn queue_probe(&self, run_id: &str, text: &str) {
         let Some(weak) = self.server.get() else {
             tracing::warn!(run_id, "probe queuer called before server state was bound");
@@ -462,6 +547,14 @@ impl ProbeDispatchOutcome {
     }
 }
 
+/// Delivery options for [`BossServer::queue_probe_inner`], grouped to keep
+/// its argument list small.
+pub(super) struct QueueOptions {
+    pub(super) origin: ProbeOrigin,
+    pub(super) interrupt: bool,
+    pub(super) requires_turn_boundary: bool,
+}
+
 /// Who is behind a queued probe. It decides one thing: whether delivering the
 /// probe may cut short the reply turn of a probe the worker is already
 /// answering.
@@ -497,7 +590,8 @@ impl ProbeOrigin {
 }
 
 /// One queued probe that has not yet been dispatched into the worker.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
 pub(super) struct PendingProbe {
     pub(super) probe_id: String,
     pub(super) text: String,
@@ -505,6 +599,9 @@ pub(super) struct PendingProbe {
     /// Preserve the caller's delivery contract across competing dispatchers.
     pub(super) interrupt: bool,
     pub(super) deadline: tokio::time::Instant,
+    /// The probe is a completion question that waits for a real turn boundary.
+    #[builder(default)]
+    pub(super) requires_turn_boundary: bool,
 }
 
 /// What [`ServerState::queue_task_update_probe`] did with an edit.
@@ -527,6 +624,10 @@ pub(super) enum TaskUpdateQueued {
 #[derive(Debug, Clone, bon::Builder)]
 #[builder(on(String, into))]
 pub(super) struct InFlightProbe {
+    /// A delivered declaration ask may yield its reply slot to the next
+    /// bounded ask while the worker remains at Stop, retaining its reply.
+    #[builder(default)]
+    requires_turn_boundary: bool,
     /// A Stop reader holds this snapshot; keep it tracked until that read settles.
     #[builder(default)]
     reply_reading: bool,
@@ -1053,7 +1154,17 @@ impl ServerState {
     /// `PostToolUse`, then at every `Stop`). One probe is delivered per
     /// reply cycle: see [`Self::has_in_flight_probe`].
     pub fn queue_probe(&self, run_id: String, text: String, urgent: bool) -> String {
-        self.queue_probe_inner(run_id, text, urgent, false, ProbeOrigin::Requested, false)
+        self.queue_probe_inner(
+            run_id,
+            text,
+            urgent,
+            false,
+            QueueOptions {
+                origin: ProbeOrigin::Requested,
+                interrupt: false,
+                requires_turn_boundary: false,
+            },
+        )
     }
 
     /// Queue one of the engine's own messages — see [`ProbeOrigin`]. It joins
@@ -1064,7 +1175,17 @@ impl ServerState {
         // A parked worker can become busy before any dispatcher claims the
         // nudge. Preserve the existing busy-worker policy across that race.
         let interrupt = self.run_mid_turn_pane_input(&run_id) == boss_engine_driver::MidTurnPaneInput::Buffers;
-        self.queue_probe_inner(run_id, text, false, false, origin, interrupt)
+        self.queue_probe_inner(
+            run_id,
+            text,
+            false,
+            false,
+            QueueOptions {
+                origin,
+                interrupt,
+                requires_turn_boundary: false,
+            },
+        )
     }
 
     /// Queue a `[task-update]` notice for `edit`, or fold `edit` into the
@@ -1158,13 +1279,15 @@ impl ServerState {
                     .deadline_budget(budget)
                     .build(),
             );
-        pending.entry(run_id.to_owned()).or_default().push_back(PendingProbe {
-            probe_id: probe_id.clone(),
-            text,
-            origin: ProbeOrigin::TaskUpdate(edit),
-            interrupt: false,
-            deadline,
-        });
+        pending.entry(run_id.to_owned()).or_default().push_back(
+            PendingProbe::builder()
+                .probe_id(probe_id.clone())
+                .text(text)
+                .origin(ProbeOrigin::TaskUpdate(edit))
+                .interrupt(false)
+                .deadline(deadline)
+                .build(),
+        );
         self.watch_probe_deadline(run_id, &probe_id, deadline);
         Some(TaskUpdateQueued::Queued(probe_id))
     }
@@ -1193,7 +1316,17 @@ impl ServerState {
         urgent: bool,
         interrupt: bool,
     ) -> String {
-        self.queue_probe_inner(run_id, text, urgent, true, ProbeOrigin::Requested, interrupt)
+        self.queue_probe_inner(
+            run_id,
+            text,
+            urgent,
+            true,
+            QueueOptions {
+                origin: ProbeOrigin::Requested,
+                interrupt,
+                requires_turn_boundary: false,
+            },
+        )
     }
 
     pub(super) fn queue_probe_inner(
@@ -1202,9 +1335,13 @@ impl ServerState {
         text: String,
         urgent: bool,
         resolves_worker_signal: bool,
-        origin: ProbeOrigin,
-        interrupt: bool,
+        options: QueueOptions,
     ) -> String {
+        let QueueOptions {
+            origin,
+            interrupt,
+            requires_turn_boundary,
+        } = options;
         let now = tokio::time::Instant::now();
         let budget = if interrupt {
             super::probe_deadline::PROBE_DELIVERY_TIMEOUT
@@ -1214,13 +1351,14 @@ impl ServerState {
         let deadline = now + budget;
         let max_deadline = now + super::probe_deadline::PROBE_MAX_DELIVERY_LIFETIME;
         let probe_id = self.allocate_probe_id();
-        let probe = PendingProbe {
-            probe_id: probe_id.clone(),
-            text,
-            origin,
-            interrupt,
-            deadline,
-        };
+        let probe = PendingProbe::builder()
+            .probe_id(probe_id.clone())
+            .text(text)
+            .origin(origin)
+            .interrupt(interrupt)
+            .deadline(deadline)
+            .requires_turn_boundary(requires_turn_boundary)
+            .build();
         // Urgency lives on the queue (position) and on the lifecycle record
         // below (`ProbeRecord::urgent`, what `bossctl probe-status` reports).
         // It is deliberately not carried on the pending entry: nothing after
@@ -1437,6 +1575,85 @@ impl ServerState {
         (refreshed < previous_deadline).then_some(refreshed)
     }
 
+    pub(super) fn next_probe_requires_turn_boundary(&self, run_id: &str) -> bool {
+        self.pending_probes
+            .lock()
+            .expect("pending_probes mutex poisoned")
+            .get(run_id)
+            .and_then(|queue| queue.front())
+            .is_some_and(|probe| probe.requires_turn_boundary)
+    }
+
+    pub(super) fn has_pending_turn_boundary_probe(&self, run_id: &str) -> bool {
+        self.pending_probes
+            .lock()
+            .expect("pending_probes mutex poisoned")
+            .get(run_id)
+            .is_some_and(|queue| queue.iter().any(|probe| probe.requires_turn_boundary))
+    }
+
+    pub(super) fn has_non_boundary_pending_probe(&self, run_id: &str) -> bool {
+        self.pending_probes
+            .lock()
+            .expect("pending_probes mutex poisoned")
+            .get(run_id)
+            .is_some_and(|queue| queue.iter().any(|probe| !probe.requires_turn_boundary))
+    }
+
+    fn turn_boundary_probe_is_deliverable(&self, run_id: &str) -> bool {
+        self.wait_registry
+            .active(run_id, boss_engine_utils::epoch_time::now_epoch_secs())
+            .is_none()
+            && self
+                .live_worker_states
+                .declaration_activity_for_run(run_id)
+                .is_some_and(|activity| activity.at_turn_boundary)
+    }
+
+    fn declaration_reply_can_yield(&self, held: &InFlightProbe) -> bool {
+        held.requires_turn_boundary
+            && !held.reply_reading
+            && self
+                .probe_lifecycle
+                .lock()
+                .expect("probe_lifecycle mutex poisoned")
+                .get(&held.probe_id)
+                .is_some_and(|record| {
+                    // A parked-pane write stays `Injected` after its submission is
+                    // confirmed, and then only awaits the reply like `Consumed`.
+                    let submitted_write =
+                        record.state == ProbeDeliveryState::Injected && record.submitted == Some(true);
+                    (awaits_reply_after_submission(record.state) || submitted_write) && record.submitted != Some(false)
+                })
+    }
+
+    fn has_blocking_probe_for_declaration(&self, run_id: &str) -> bool {
+        self.in_flight_probes
+            .lock()
+            .expect("in_flight_probes mutex poisoned")
+            .get(run_id)
+            .is_some_and(|held| !self.declaration_reply_can_yield(held))
+    }
+
+    pub(super) fn probe_delivery_slot_blocked(&self, run_id: &str) -> bool {
+        let boundary_ok = self.turn_boundary_probe_is_deliverable(run_id);
+        let next_is_boundary = self
+            .pending_probes
+            .lock()
+            .expect("pending_probes mutex poisoned")
+            .get(run_id)
+            .and_then(|queue| {
+                queue
+                    .iter()
+                    .find(|probe| !probe.requires_turn_boundary || boundary_ok)
+                    .map(|probe| probe.requires_turn_boundary)
+            });
+        match next_is_boundary {
+            Some(true) => self.has_blocking_probe_for_declaration(run_id),
+            Some(false) | None => self.has_in_flight_probe(run_id),
+        }
+    }
+
     /// Claim the next queued probe for `run_id` **and** the run's single
     /// in-flight slot in one atomic step, or return `None` if either is
     /// unavailable.
@@ -1467,19 +1684,32 @@ impl ServerState {
         offset_bytes: u64,
     ) -> Option<PendingProbe> {
         let mut in_flight = self.in_flight_probes.lock().expect("in_flight_probes mutex poisoned");
-        if in_flight.contains_key(run_id) {
-            return None;
-        }
         let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
         let queue = pending.get_mut(run_id)?;
-        let mut probe = queue.pop_front()?;
+        let boundary_ok = self.turn_boundary_probe_is_deliverable(run_id);
+        let position = queue
+            .iter()
+            .position(|probe| !probe.requires_turn_boundary || boundary_ok)?;
+        let claiming_boundary = queue.get(position)?.requires_turn_boundary;
+        if let Some(held) = in_flight.get(run_id)
+            && (!claiming_boundary || !self.declaration_reply_can_yield(held))
+        {
+            return None;
+        }
+        let mut probe = queue.remove(position)?;
         if queue.is_empty() {
             pending.remove(run_id);
         }
         let tighter_deadline = self.refresh_reserved_probe_deadline(&mut probe);
+        let mut previous_reply = in_flight.remove(run_id).map(Box::new);
+        if let Some(previous) = previous_reply.as_deref_mut() {
+            previous.end_offset = Some(offset_bytes);
+        }
         in_flight.insert(
             run_id.to_owned(),
             InFlightProbe::builder()
+                .requires_turn_boundary(probe.requires_turn_boundary)
+                .maybe_previous_reply(previous_reply)
                 .probe_id(&probe.probe_id)
                 .maybe_transcript_path(transcript_path)
                 .offset_bytes(offset_bytes)
@@ -1573,6 +1803,11 @@ impl ServerState {
         let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
         let queue = pending.get_mut(run_id)?;
         let position = queue.iter().position(|probe| probe.probe_id == probe_id)?;
+        // Completion questions never enter the interrupting delivery path,
+        // even if another caller attempts to claim their specific id.
+        if queue.get(position)?.requires_turn_boundary {
+            return None;
+        }
         // Engine messages go out in queue order: one may not overtake an
         // earlier one. A delivery somebody explicitly asked for keeps its
         // priority; the refused probe is delivered at the next boundary.
@@ -1778,18 +2013,31 @@ impl ServerState {
     /// Leaves any already-injected in-flight probe untouched: those are past
     /// the queue and their outcome is settled by the reply path.
     pub(super) fn drain_pending_probes(&self, run_id: &str, state: ProbeDeliveryState, detail: &str) -> Vec<String> {
+        self.drain_pending_probes_matching(run_id, state, detail, |_| true)
+    }
+
+    fn drain_pending_probes_matching(
+        &self,
+        run_id: &str,
+        state: ProbeDeliveryState,
+        detail: &str,
+        matches: impl Fn(&PendingProbe) -> bool,
+    ) -> Vec<String> {
         debug_assert!(
             state.is_undeliverable(),
             "draining a queued probe means it will never be delivered; \
              {} is not an undeliverable state",
             state.as_str(),
         );
-        let drained = self
-            .pending_probes
-            .lock()
-            .expect("pending_probes mutex poisoned")
-            .remove(run_id)
-            .unwrap_or_default();
+        let drained = {
+            let mut pending = self.pending_probes.lock().expect("pending_probes mutex poisoned");
+            let queued = pending.remove(run_id).unwrap_or_default();
+            let (drained, retained): (VecDeque<_>, VecDeque<_>) = queued.into_iter().partition(matches);
+            if !retained.is_empty() {
+                pending.insert(run_id.to_owned(), retained);
+            }
+            drained
+        };
         let mut ids = Vec::with_capacity(drained.len());
         for probe in drained {
             tracing::warn!(

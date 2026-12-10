@@ -346,8 +346,11 @@ impl ServerState {
                 text,
                 false,
                 false,
-                super::probes::ProbeOrigin::Requested,
-                true,
+                super::probes::QueueOptions {
+                    origin: super::probes::ProbeOrigin::Requested,
+                    interrupt: true,
+                    requires_turn_boundary: false,
+                },
             );
             let delivery = super::probe_interrupt::deliver_probe_interrupting(self, run_id, &probe_id).await;
             if delivery.state.is_delivered()

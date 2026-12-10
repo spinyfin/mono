@@ -5,9 +5,7 @@ use std::pin::Pin;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Instant;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use boss_event_bus::{Event, EventBus, EventKind, TopicFilter};
@@ -135,6 +133,7 @@ mod pr_status;
 mod probe_deadline;
 mod probe_dispatch;
 mod probe_interrupt;
+mod probe_reply_text;
 pub(crate) mod probes;
 mod process_signals;
 mod products;
