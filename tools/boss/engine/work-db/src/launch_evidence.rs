@@ -59,6 +59,10 @@ pub struct LaunchEvidenceInput<'a> {
     pub applications: &'a TreatmentApplications,
     pub transport: &'a str,
     pub instruction_payload: Option<&'a str>,
+    #[builder(default)]
+    pub instruction_payloads: &'a [boss_protocol::LaunchInstructionPayload],
+    #[builder(default)]
+    pub experiment_directives: &'a [boss_protocol::LaunchExperimentDirective],
     pub launch_options: Option<&'a boss_protocol::LaunchOptionsSummary>,
 }
 
@@ -76,6 +80,8 @@ pub struct LaunchEvidenceSummary {
     pub arms: Option<String>,
     pub applications: TreatmentApplications,
     pub instruction_payload: Option<String>,
+    pub instruction_payloads: Option<Vec<boss_protocol::LaunchInstructionPayload>>,
+    pub experiment_directives: Option<Vec<boss_protocol::LaunchExperimentDirective>>,
     pub launch_options: Option<boss_protocol::LaunchOptionsSummary>,
 }
 
@@ -119,6 +125,8 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
             applications TEXT NOT NULL,
             prompt_pruned_at TEXT,
             instruction_payload TEXT,
+            instruction_payloads TEXT,
+            experiment_directives TEXT,
             launch_options TEXT
         );
         CREATE INDEX IF NOT EXISTS worker_launch_evidence_execution ON worker_launch_evidence(execution_id, id);",
@@ -136,21 +144,26 @@ pub(super) fn migrate_instructions_and_options(conn: &Connection) -> Result<()> 
     Ok(())
 }
 
-fn parse_launch_applications(execution_id: &str, launch_id: i64, raw: &str) -> Option<TreatmentApplications> {
-    match serde_json::from_str(raw) {
-        Ok(applications) => Some(applications),
-        Err(err) => {
-            tracing::warn!(%execution_id, launch_id, %err, "unreadable launch applications JSON");
-            None
-        }
+pub(super) fn migrate_instruction_channels(conn: &Connection) -> Result<()> {
+    if !crate::schema_init::table_has_column(conn, "worker_launch_evidence", "instruction_payloads")? {
+        conn.execute_batch("ALTER TABLE worker_launch_evidence ADD COLUMN instruction_payloads TEXT")?;
     }
+    if !crate::schema_init::table_has_column(conn, "worker_launch_evidence", "experiment_directives")? {
+        conn.execute_batch("ALTER TABLE worker_launch_evidence ADD COLUMN experiment_directives TEXT")?;
+    }
+    Ok(())
 }
 
-fn parse_launch_options(execution_id: &str, launch_id: i64, raw: &str) -> Option<boss_protocol::LaunchOptionsSummary> {
+fn parse_launch_json<T: serde::de::DeserializeOwned>(
+    execution_id: &str,
+    launch_id: i64,
+    kind: &str,
+    raw: &str,
+) -> Option<T> {
     match serde_json::from_str(raw) {
-        Ok(options) => Some(options),
+        Ok(parsed) => Some(parsed),
         Err(err) => {
-            tracing::warn!(%execution_id, launch_id, %err, "unreadable launch options JSON");
+            tracing::warn!(%execution_id, launch_id, kind, %err, "unreadable launch evidence JSON");
             None
         }
     }
@@ -180,7 +193,7 @@ pub(crate) fn latest_launch_applications_on(
     let mut latest = BTreeMap::new();
     for (execution_id, launch_id, applications) in rows {
         // Unreadable outcomes read as missing evidence, not as "applied".
-        if let Some(applications) = parse_launch_applications(&execution_id, launch_id, &applications) {
+        if let Some(applications) = parse_launch_json(&execution_id, launch_id, "applications", &applications) {
             latest.insert(execution_id, (launch_id, applications));
         }
     }
@@ -205,11 +218,13 @@ impl WorkDb {
             .filter(|options| !options.is_empty())
             .map(serde_json::to_string)
             .transpose()?;
+        let instruction_payloads_json = serde_json::to_string(input.instruction_payloads)?;
+        let experiment_directives_json = serde_json::to_string(input.experiment_directives)?;
         conn.execute(
             "INSERT INTO worker_launch_evidence
-             (execution_id, run_id, driver, model, transport, created_at, prompt, arms, applications, prompt_bytes, instruction_payload, launch_options)
+             (execution_id, run_id, driver, model, transport, created_at, prompt, arms, applications, prompt_bytes, instruction_payload, instruction_payloads, experiment_directives, launch_options)
              VALUES (?1, (SELECT id FROM work_runs WHERE execution_id = ?1 AND status = 'active'
-                          ORDER BY rowid DESC LIMIT 1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                          ORDER BY rowid DESC LIMIT 1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 input.execution_id,
                 input.driver,
@@ -221,6 +236,8 @@ impl WorkDb {
                 serde_json::to_string(input.applications)?,
                 input.prompt.len() as i64,
                 input.instruction_payload,
+                instruction_payloads_json,
+                experiment_directives_json,
                 launch_options_json,
             ],
         )?;
@@ -246,7 +263,7 @@ impl WorkDb {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             "SELECT id, run_id, driver, model, transport, created_at, prompt_bytes, arms, applications, prompt_pruned_at,
-                    instruction_payload, launch_options
+                    instruction_payload, instruction_payloads, experiment_directives, launch_options
              FROM worker_launch_evidence WHERE execution_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![execution_id, before.unwrap_or(i64::MAX), limit], |row| {
@@ -263,20 +280,30 @@ impl WorkDb {
                     applications: BTreeMap::new(),
                     prompt_pruned_at: row.get(9)?,
                     instruction_payload: row.get(10)?,
+                    instruction_payloads: None,
+                    experiment_directives: None,
                     launch_options: None,
                 },
                 row.get::<_, String>(8)?,
                 row.get::<_, Option<String>>(11)?,
+                row.get::<_, Option<String>>(12)?,
+                row.get::<_, Option<String>>(13)?,
             ))
         })?;
         let mut summaries = Vec::new();
         for row in rows {
-            let (mut summary, applications, launch_options) = row?;
+            let (mut summary, applications, instruction_payloads, experiment_directives, launch_options) = row?;
             summary.applications =
-                parse_launch_applications(execution_id, summary.launch_id, &applications).unwrap_or_default();
+                parse_launch_json(execution_id, summary.launch_id, "applications", &applications).unwrap_or_default();
+            summary.instruction_payloads = instruction_payloads
+                .as_deref()
+                .and_then(|raw| parse_launch_json(execution_id, summary.launch_id, "instruction_payloads", raw));
+            summary.experiment_directives = experiment_directives
+                .as_deref()
+                .and_then(|raw| parse_launch_json(execution_id, summary.launch_id, "experiment_directives", raw));
             summary.launch_options = launch_options
                 .as_deref()
-                .and_then(|raw| parse_launch_options(execution_id, summary.launch_id, raw));
+                .and_then(|raw| parse_launch_json(execution_id, summary.launch_id, "launch_options", raw));
             summaries.push(summary);
         }
         let has_history = !summaries.is_empty()

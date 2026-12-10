@@ -49,6 +49,8 @@ pub(super) use tool_use::{
     TERSE_WORKER_OUTPUT_DIRECTIVE, driver_has_worker_instruction_channel_in, with_blocking_waits_evidence,
     with_terse_worker_output_rule, worker_output_channel,
 };
+#[cfg(test)]
+pub(super) use tool_use::{with_terse_worker_output_rule_in, worker_output_channel_in};
 
 #[derive(bon::Builder)]
 pub(super) struct ExecutionPromptParams<'a> {

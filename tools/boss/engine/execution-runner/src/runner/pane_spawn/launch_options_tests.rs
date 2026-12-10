@@ -144,20 +144,71 @@ fn only_a_treated_standard_worker_with_an_instruction_channel_gets_the_directive
             "{slug}"
         );
     }
+    // A StubDriver with descriptor.harness == HARNESS_CLAUDE that does NOT
+    // override instruction_channel() must agree across launch options,
+    // payloads, channel classification, and experiment directives: all use
+    // the prompt fallback so launch evidence cannot falsely claim a channel.
     let mut descriptor = crate::driver::test_support::stub_descriptor();
     descriptor.name = "claude-alias";
     descriptor.harness = crate::driver::HARNESS_CLAUDE;
-    let registry = registry.with_driver(
+    let registry = registry
+        .with_driver(
+            "claude-alias",
+            std::sync::Arc::new(crate::driver::test_support::StubDriver::new(
+                descriptor,
+                crate::driver::CapabilitySet::new([]),
+            )),
+        )
+        .with_driver(
+            "claude-alias-driver",
+            std::sync::Arc::new(crate::driver::claude::ClaudeDriver),
+        );
+    let stub_driver = registry.require("claude-alias").unwrap();
+    let stub_options = worker_launch_options_in(&registry, "claude-alias", true, &treated_arms);
+    assert_eq!(stub_options.worker_output_directive, None);
+    assert!(stub_driver.launch_instruction_payloads(&stub_options).is_empty());
+    let stub_channel = crate::runner::prompt::worker_output_channel_in(
+        &registry,
+        true,
         "claude-alias",
-        std::sync::Arc::new(crate::driver::test_support::StubDriver::new(
-            descriptor,
-            crate::driver::CapabilitySet::new([]),
-        )),
+        &ExecutionKind::ChoreImplementation,
     );
+    assert_eq!(stub_channel, Some(crate::effort::WORKER_OUTPUT_CHANNEL_PROMPT));
+    let mut stub_apps = crate::work::TreatmentApplications::new();
+    stub_apps.insert(
+        TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT.to_owned(),
+        crate::work::TreatmentApplication::applied(stub_channel),
+    );
+    let stub_directives = super::launch_experiment_directives(stub_driver.as_ref(), &stub_apps);
+    assert_eq!(stub_directives.len(), 1);
+    assert_eq!(stub_directives[0].channel, crate::effort::WORKER_OUTPUT_CHANNEL_PROMPT);
+
+    // A driver alias backed by ClaudeDriver (which overrides
+    // instruction_channel()) agrees on "--append-system-prompt" everywhere.
+    let alias_driver = registry.require("claude-alias-driver").unwrap();
+    let alias_options = worker_launch_options_in(&registry, "claude-alias-driver", true, &treated_arms);
     assert_eq!(
-        worker_launch_options_in(&registry, "claude-alias", true, &treated_arms).worker_output_directive,
+        alias_options.worker_output_directive,
         Some(crate::runner::prompt::TERSE_WORKER_OUTPUT_DIRECTIVE)
     );
+    let alias_payloads = alias_driver.launch_instruction_payloads(&alias_options);
+    assert_eq!(alias_payloads.len(), 1);
+    assert_eq!(alias_payloads[0].channel, "--append-system-prompt");
+    let alias_channel = crate::runner::prompt::worker_output_channel_in(
+        &registry,
+        true,
+        "claude-alias-driver",
+        &ExecutionKind::ChoreImplementation,
+    );
+    assert_eq!(alias_channel, Some(crate::effort::WORKER_OUTPUT_CHANNEL_INSTRUCTIONS));
+    let mut alias_apps = crate::work::TreatmentApplications::new();
+    alias_apps.insert(
+        TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT.to_owned(),
+        crate::work::TreatmentApplication::applied(alias_channel),
+    );
+    let alias_directives = super::launch_experiment_directives(alias_driver.as_ref(), &alias_apps);
+    assert_eq!(alias_directives.len(), 1);
+    assert_eq!(alias_directives[0].channel, "--append-system-prompt");
     // The retired prompt-placement key no longer treats anything.
     assert_eq!(
         worker_launch_options(

@@ -673,6 +673,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: host_timing::migrate,
         },
         Migration {
+            id: "20261206_0620_launch_evidence_instruction_channels".into(),
+            legacy_version: None,
+            apply: launch_evidence::migrate_instruction_channels,
+        },
+        Migration {
             id: "20261204_1815_launch_evidence_instructions_and_options".into(),
             legacy_version: None,
             apply: launch_evidence::migrate_instructions_and_options,
@@ -1635,6 +1640,39 @@ mod tests {
             dup.is_err(),
             "partial unique index must reject a second granted extra attempt on the same PR"
         );
+        drop(dir);
+    }
+
+    #[test]
+    fn launch_evidence_instruction_channels_migration_adds_columns_on_upgrade() {
+        let (dir, db) = crate::test_support::open_db();
+        let path = db.path().to_path_buf();
+        {
+            let conn = db.connect().unwrap();
+            assert!(super::super::table_has_column(&conn, "worker_launch_evidence", "instruction_payloads").unwrap());
+            assert!(super::super::table_has_column(&conn, "worker_launch_evidence", "experiment_directives").unwrap());
+            conn.execute_batch(
+                "ALTER TABLE worker_launch_evidence DROP COLUMN instruction_payloads;
+                 ALTER TABLE worker_launch_evidence DROP COLUMN experiment_directives;
+                 DELETE FROM schema_migrations WHERE id = '20261206_0620_launch_evidence_instruction_channels';",
+            )
+            .unwrap();
+            assert!(!super::super::table_has_column(&conn, "worker_launch_evidence", "instruction_payloads").unwrap());
+            assert!(!super::super::table_has_column(&conn, "worker_launch_evidence", "experiment_directives").unwrap());
+        }
+        drop(db);
+        let upgraded = crate::WorkDb::open(path).unwrap();
+        let conn = upgraded.connect().unwrap();
+        assert!(super::super::table_has_column(&conn, "worker_launch_evidence", "instruction_payloads").unwrap());
+        assert!(super::super::table_has_column(&conn, "worker_launch_evidence", "experiment_directives").unwrap());
+        let applied: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261206_0620_launch_evidence_instruction_channels'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(applied, 1);
         drop(dir);
     }
 }

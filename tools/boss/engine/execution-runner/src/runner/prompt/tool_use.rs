@@ -92,33 +92,14 @@ pub(super) fn with_terse_worker_output_directive(prompt: String) -> String {
     super::insert_under_opening_line(prompt, &format!("\n{TERSE_WORKER_OUTPUT_DIRECTIVE}\n"))
 }
 
-/// Whether a CLI `harness` has a developer/system instruction channel that
-/// carries the terse worker output directive outside the prompt body: Claude's
-/// `--append-system-prompt`, Codex's `developer_instructions` and Grok's
-/// `--rules`. The Antigravity harness has only a rules-root `AGENTS.md`, which
-/// this directive does not use, so every driver on that harness keeps the
-/// prompt-top placement.
-pub(in crate::runner) fn harness_has_worker_instruction_channel(harness: &str) -> bool {
-    matches!(
-        harness,
-        crate::driver::HARNESS_CLAUDE | crate::driver::HARNESS_CODEX | crate::driver::HARNESS_GROK
-    )
-}
-
 /// Whether `driver` has a developer/system instruction channel that carries
-/// the terse worker output directive outside the prompt body. Resolves the
-/// driver's [`crate::driver::DriverDescriptor::harness`] through the shared
-/// registry, falling back to `driver` itself for unregistered test names.
-pub(in crate::runner) fn driver_has_worker_instruction_channel(driver: &str) -> bool {
-    driver_has_worker_instruction_channel_in(crate::driver::DriverRegistry::shared(), driver)
-}
-
+/// the terse worker output directive outside the prompt body, determined
+/// solely from [`crate::driver::AgentDriver::instruction_channel`].
 pub(in crate::runner) fn driver_has_worker_instruction_channel_in(
     registry: &crate::driver::DriverRegistry,
     driver: &str,
 ) -> bool {
-    let harness = registry.get(driver).map_or(driver, |d| d.descriptor().harness);
-    harness_has_worker_instruction_channel(harness)
+    registry.get(driver).is_some_and(|d| d.instruction_channel().is_some())
 }
 
 /// Which channel carries the terse worker output rule for this launch, as
@@ -129,10 +110,19 @@ pub(in crate::runner) fn worker_output_channel(
     driver: &str,
     kind: &boss_protocol::ExecutionKind,
 ) -> Option<&'static str> {
+    worker_output_channel_in(crate::driver::DriverRegistry::shared(), treated, driver, kind)
+}
+
+pub(in crate::runner) fn worker_output_channel_in(
+    registry: &crate::driver::DriverRegistry,
+    treated: bool,
+    driver: &str,
+    kind: &boss_protocol::ExecutionKind,
+) -> Option<&'static str> {
     if !treated || super::worker_kind_for_execution(kind) != super::WorkerKind::Standard {
         return None;
     }
-    Some(if driver_has_worker_instruction_channel(driver) {
+    Some(if driver_has_worker_instruction_channel_in(registry, driver) {
         crate::effort::WORKER_OUTPUT_CHANNEL_INSTRUCTIONS
     } else {
         crate::effort::WORKER_OUTPUT_CHANNEL_PROMPT
@@ -150,8 +140,18 @@ pub(in crate::runner) fn with_terse_worker_output_rule(
     driver: &str,
     kind: &boss_protocol::ExecutionKind,
 ) -> String {
+    with_terse_worker_output_rule_in(crate::driver::DriverRegistry::shared(), prompt, treated, driver, kind)
+}
+
+pub(in crate::runner) fn with_terse_worker_output_rule_in(
+    registry: &crate::driver::DriverRegistry,
+    prompt: String,
+    treated: bool,
+    driver: &str,
+    kind: &boss_protocol::ExecutionKind,
+) -> String {
     if treated
-        && !driver_has_worker_instruction_channel(driver)
+        && !driver_has_worker_instruction_channel_in(registry, driver)
         && super::worker_kind_for_execution(kind) == super::WorkerKind::Standard
     {
         with_terse_worker_output_directive(prompt)

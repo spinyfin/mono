@@ -278,6 +278,22 @@ pub(super) fn prompt_text(
                     }
                 }
             }
+            if let Some(directives) = launch.experiment_directives.as_deref().filter(|d| !d.is_empty()) {
+                outln!(out, "experiment directives:");
+                for directive in directives {
+                    let version = directive
+                        .version
+                        .as_deref()
+                        .map(|v| format!(" ({v})"))
+                        .unwrap_or_default();
+                    outln!(
+                        out,
+                        "  {}{version}: channel {}",
+                        directive.experiment,
+                        directive.channel
+                    );
+                }
+            }
             if let Some(options) = launch.launch_options.as_ref().filter(|options| !options.is_empty()) {
                 outln!(out, "launch options:");
                 if options.lean_environment {
@@ -290,11 +306,37 @@ pub(super) fn prompt_text(
                     outln!(out, "  skip_prepush_checkleft_gate: true");
                 }
             }
-            if let Some(instructions) = launch.instruction_payload.as_deref().filter(|text| !text.is_empty()) {
-                outln!(out, "--- driver instructions ---");
+            if let Some(payloads) = launch.instruction_payloads.as_deref().filter(|p| !p.is_empty()) {
+                for entry in payloads {
+                    outln!(out, "Launch instructions (driver channel: {}):", entry.channel);
+                    out.push_str(&entry.payload);
+                    if !entry.payload.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+            } else if let Some(instructions) = launch.instruction_payload.as_deref().filter(|text| !text.is_empty()) {
+                outln!(out, "Launch instructions (driver channel: unknown):");
                 out.push_str(instructions);
                 if !instructions.ends_with('\n') {
                     out.push('\n');
+                }
+            } else {
+                let inlined_in_prompt = launch
+                    .experiment_directives
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|d| d.channel == "prompt")
+                    || launch
+                        .applications
+                        .values()
+                        .any(|a| a.applied && a.channel.as_deref() == Some("prompt"));
+                if inlined_in_prompt {
+                    outln!(out, "Launch instructions: none (directives inlined in prompt body)");
+                } else if launch.instruction_payloads.is_some() {
+                    outln!(out, "Launch instructions: none");
+                } else {
+                    outln!(out, "Launch instructions: none recorded");
                 }
             }
         }

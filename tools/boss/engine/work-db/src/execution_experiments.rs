@@ -87,6 +87,8 @@ impl WorkDb {
             arms: launch.arms.as_deref().and_then(execution_launch_config::parse_arm_set),
             applications: protocol_applications(&launch.applications),
             instruction_payload: launch.instruction_payload,
+            instruction_payloads: launch.instruction_payloads,
+            experiment_directives: launch.experiment_directives,
             launch_options: launch.launch_options,
         };
         Ok(LaunchPromptView {
