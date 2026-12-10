@@ -163,7 +163,13 @@ pub(super) async fn handle_update_automation(ctx: Dispatch, req: FrontendRequest
                 server_state
                     .event_bus
                     .publish(boss_event_bus::Event::AutomationMutation);
-                send_response(&sink, &request_id, automation_updated_event(&work_db, automation))
+                let product_id = automation.product_id.clone();
+                let event = automation_updated_event(&work_db, automation);
+                server_state
+                    .publisher
+                    .publish_frontend_event_on_product(&product_id, event.clone())
+                    .await;
+                send_response(&sink, &request_id, event)
             }
             Err(err) => send_work_error(&sink, &request_id, &err),
         }
@@ -187,7 +193,13 @@ pub(super) async fn handle_enable_automation(ctx: Dispatch, req: FrontendRequest
                 server_state
                     .event_bus
                     .publish(boss_event_bus::Event::AutomationMutation);
-                send_response(&sink, &request_id, automation_updated_event(&work_db, automation))
+                let product_id = automation.product_id.clone();
+                let event = automation_updated_event(&work_db, automation);
+                server_state
+                    .publisher
+                    .publish_frontend_event_on_product(&product_id, event.clone())
+                    .await;
+                send_response(&sink, &request_id, event)
             }
             Err(err) => send_work_error(&sink, &request_id, &err),
         }
@@ -211,7 +223,13 @@ pub(super) async fn handle_disable_automation(ctx: Dispatch, req: FrontendReques
                 server_state
                     .event_bus
                     .publish(boss_event_bus::Event::AutomationMutation);
-                send_response(&sink, &request_id, automation_updated_event(&work_db, automation))
+                let product_id = automation.product_id.clone();
+                let event = automation_updated_event(&work_db, automation);
+                server_state
+                    .publisher
+                    .publish_frontend_event_on_product(&product_id, event.clone())
+                    .await;
+                send_response(&sink, &request_id, event)
             }
             Err(err) => send_work_error(&sink, &request_id, &err),
         }
@@ -230,16 +248,27 @@ pub(super) async fn handle_delete_automation(ctx: Dispatch, req: FrontendRequest
         unreachable!()
     };
     {
+        // Capture the product before deletion removes the routing information.
+        let product_id = match work_db.get_automation(&id) {
+            Ok(automation) => automation.map(|automation| automation.product_id),
+            Err(err) => {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+        };
         match work_db.delete_automation(&id) {
             Ok(()) => {
                 server_state
                     .event_bus
                     .publish(boss_event_bus::Event::AutomationMutation);
-                send_response(
-                    &sink,
-                    &request_id,
-                    FrontendEvent::AutomationDeleted { automation_id: id },
-                )
+                let event = FrontendEvent::AutomationDeleted { automation_id: id };
+                if let Some(product_id) = product_id {
+                    server_state
+                        .publisher
+                        .publish_frontend_event_on_product(&product_id, event.clone())
+                        .await;
+                }
+                send_response(&sink, &request_id, event)
             }
             Err(err) => send_work_error(&sink, &request_id, &err),
         }

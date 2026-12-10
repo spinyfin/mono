@@ -1,7 +1,7 @@
 use super::*;
 use crate::app::automations::{
-    handle_create_automation, handle_disable_automation, handle_get_automation, handle_list_automations,
-    handle_update_automation,
+    handle_create_automation, handle_delete_automation, handle_disable_automation, handle_get_automation,
+    handle_list_automations, handle_update_automation,
 };
 use boss_engine_runtime::test_support::{create_product, seed_daily_automation};
 use boss_protocol::{AutomationPatch, AutomationRun, AutomationTrigger, CreateAutomationInput};
@@ -220,4 +220,74 @@ async fn automations_list_batches_newest_run_per_automation() {
     assert_eq!(last_runs.len(), 1, "only the automation that fired has a last run");
     assert_eq!(last_runs[&fired.id].detail.as_deref(), Some("newest run"));
     assert!(!last_runs.contains_key(&idle.id));
+}
+
+/// Exercise the real handler -> publisher -> subscribed-session path. The
+/// observer subscribes only to its board, never to an Automations page.
+#[tokio::test]
+async fn rename_and_delete_reach_another_clients_board() {
+    let (state, _dir) = test_server_state();
+    let product_id = create_product(&state.work_db);
+    let automation = seed_daily_automation(&state.work_db, &product_id);
+    let observer = make_session_sink();
+    let unrelated = make_session_sink();
+    for (session, sink, product) in [
+        ("board-observer", observer.clone(), product_id.as_str()),
+        ("other-product", unrelated.clone(), "other-product"),
+    ] {
+        state.topic_broker.register_session(session, sink).await;
+        state
+            .topic_broker
+            .subscribe(session, &[work_product_topic(product)])
+            .await;
+    }
+
+    let initiator = make_session_sink();
+    handle_update_automation(
+        dispatch_for(&state, &initiator),
+        FrontendRequest::UpdateAutomation {
+            id: automation.id.clone(),
+            patch: AutomationPatch::builder().name("new card provenance").build(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        sole_response(&initiator).await,
+        FrontendEvent::AutomationUpdated { .. }
+    ));
+
+    let initiator = make_session_sink();
+    handle_delete_automation(
+        dispatch_for(&state, &initiator),
+        FrontendRequest::DeleteAutomation {
+            id: automation.id.clone(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        sole_response(&initiator).await,
+        FrontendEvent::AutomationDeleted { .. }
+    ));
+
+    observer.close();
+    let renamed = observer.next().await.expect("board must receive the rename");
+    assert!(renamed.request_id.is_none(), "board event must be an unsolicited push");
+    let FrontendEvent::AutomationUpdated {
+        automation: updated, ..
+    } = renamed.payload
+    else {
+        panic!("expected rename push");
+    };
+    assert_eq!(updated.id, automation.id);
+    assert_eq!(updated.name, "new card provenance");
+    let deleted = observer.next().await.expect("board must receive the deletion");
+    assert!(
+        matches!(deleted.payload, FrontendEvent::AutomationDeleted { automation_id } if automation_id == automation.id)
+    );
+    assert!(observer.next().await.is_none());
+    unrelated.close();
+    assert!(
+        unrelated.next().await.is_none(),
+        "other products must not receive automation changes"
+    );
 }
