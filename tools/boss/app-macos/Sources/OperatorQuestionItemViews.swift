@@ -57,6 +57,11 @@ struct OperatorQuestionItemRow: View {
     let item: OperatorChoiceItem
     let subject: OperatorQuestionSubject?
     var choices: [String] = []
+    /// Card rendering: the finding id, severity and question only. The summary,
+    /// file link, recommendation, evidence and explanation are in the question
+    /// window, which `onShowDetails` opens.
+    var compact = false
+    var onShowDetails: (() -> Void)? = nil
     @State private var showingDetail = false
     @State private var showingEvidence = false
 
@@ -82,21 +87,24 @@ struct OperatorQuestionItemRow: View {
             }
             // The per-finding question is the decision this row is asking;
             // keep it larger than the card's generic heading so it is what is read first.
-            Text(item.label)
+            Text(OperatorQuestionSummaryText.attributed(item.label))
                 .font(.headline)
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture { if compact { onShowDetails?() } }
+                .help(compact && onShowDetails != nil ? "Open the full question" : "")
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("operator-question-item-label-\(item.id)")
-            if let summary = item.summary {
-                Text(summary)
+            if !compact, let summary = item.summary {
+                Text(OperatorQuestionSummaryText.attributed(summary))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("operator-question-item-summary-\(item.id)")
             }
-            if item.file != nil || item.sourceURL != nil {
+            if !compact, item.file != nil || item.sourceURL != nil {
                 HStack(spacing: 8) {
                     if let file = item.file {
                         fileView(file)
@@ -113,26 +121,23 @@ struct OperatorQuestionItemRow: View {
                     Spacer(minLength: 0)
                 }
             }
-            if let recommendation = item.recommendation {
+            if !compact, let recommendation = item.recommendation {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
                     if item.recommendedChoice != nil {
                         Image(systemName: "star.fill")
                             .font(.caption2)
                             .foregroundStyle(Color.accentColor)
                             .accessibilityHidden(true)
-                        Text("\(Text("Recommendation: ").bold())\(recommendation)")
-                            .font(.caption)
-                            .foregroundStyle(.primary)
+                        OperatorQuestionMarkdown(markdown: "**Recommendation:** \(recommendation)", fontScale: 11.0 / 13.0)
                     } else {
-                        Text(recommendation)
-                            .font(.caption)
+                        OperatorQuestionMarkdown(markdown: recommendation, fontScale: 11.0 / 13.0)
                             .foregroundStyle(.secondary)
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("operator-question-item-recommendation-\(item.id)")
             }
-            if let evidence = item.evidence {
+            if !compact, let evidence = item.evidence {
                 DisclosureGroup("Worker evidence", isExpanded: $showingEvidence) {
                     Text(evidence)
                         .font(.caption)
@@ -145,16 +150,14 @@ struct OperatorQuestionItemRow: View {
                 .font(.caption)
                 .accessibilityIdentifier("operator-question-item-evidence-toggle-\(item.id)")
             }
-            if let explanation {
+            if compact {
+                EmptyView()
+            } else if let explanation {
                 FindingDecisionContent(explanation: explanation)
             } else if let detail = item.detail {
                 DisclosureGroup("Details", isExpanded: $showingDetail) {
-                    Text(detail)
-                        .font(.caption)
+                    OperatorQuestionMarkdown(markdown: detail, fontScale: 11.0 / 13.0)
                         .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                         .accessibilityIdentifier("operator-question-item-detail-\(item.id)")
                 }
                 .font(.caption)

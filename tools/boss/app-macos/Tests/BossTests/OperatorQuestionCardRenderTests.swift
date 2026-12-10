@@ -66,45 +66,45 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
         XCTAssertGreaterThan(refused, plain)
     }
 
-    func testPopoverRendersRunSummarySeparatelyFromExplanation() throws {
+    func testFullQuestionViewRendersRunSummarySeparatelyFromExplanation() throws {
         var question = presentation()
         question.runSummary = "Prepared migration changes and stopped for authorization."
-        let first = try renderView(OperatorQuestionDetailPopover(question: question, detailsExpanded: true), size: CGSize(width: 340, height: 520))
+        let first = try renderView(OperatorQuestionFullView(question: question, detailsExpanded: true), size: CGSize(width: 560, height: 640))
         question.runSummary = "Validated the migration; all checks passed before asking."
-        let second = try renderView(OperatorQuestionDetailPopover(question: question, detailsExpanded: true), size: CGSize(width: 340, height: 520))
-        XCTAssertFalse(isUniformlyBlank(first), "The popover must render visible content")
+        let second = try renderView(OperatorQuestionFullView(question: question, detailsExpanded: true), size: CGSize(width: 560, height: 640))
+        XCTAssertFalse(isUniformlyBlank(first), "The full-question view must render visible content")
         XCTAssertNotEqual(
             first.representation(using: .png, properties: [:]),
             second.representation(using: .png, properties: [:]),
-            "Changing only the run summary must change the popover"
+            "Changing only the run summary must change the full-question view"
         )
     }
 
-    func testPopoverShowsTheProposedPrerequisiteTask() throws {
+    func testFullQuestionViewShowsTheProposedPrerequisiteTask() throws {
         var question = presentation()
-        let plain = try renderView(OperatorQuestionDetailPopover(question: question, detailsExpanded: true), size: CGSize(width: 340, height: 520))
+        let plain = try renderView(OperatorQuestionFullView(question: question, detailsExpanded: true), size: CGSize(width: 560, height: 640))
         question.prerequisiteTask = PrerequisiteTaskProposal(
             name: "Fix the retention-cleanup fixture race",
             brief: "The shared fixture races retention cleanup. Fix it on main."
         )
-        let proposed = try renderView(OperatorQuestionDetailPopover(question: question, detailsExpanded: true), size: CGSize(width: 340, height: 520))
-        XCTAssertFalse(isUniformlyBlank(proposed), "The popover must render visible content")
+        let proposed = try renderView(OperatorQuestionFullView(question: question, detailsExpanded: true), size: CGSize(width: 560, height: 640))
+        XCTAssertFalse(isUniformlyBlank(proposed), "The full-question view must render visible content")
         XCTAssertNotEqual(
             plain.representation(using: .png, properties: [:]),
             proposed.representation(using: .png, properties: [:]),
-            "A prerequisite proposal must add the task's name and brief to the popover"
+            "A prerequisite proposal must add the task's name and brief to the full-question view"
         )
     }
 
-    func testPopoverCollapsesTechnicalContentByDefault() throws {
+    func testFullQuestionViewCollapsesTechnicalContentByDefault() throws {
         var question = presentation()
-        let plain = try renderView(OperatorQuestionDetailPopover(question: question), size: CGSize(width: 340, height: 520))
+        let plain = try renderView(OperatorQuestionFullView(question: question), size: CGSize(width: 560, height: 640))
         question.runSummary = "Technical run summary that must remain reachable."
         question.prerequisiteTask = PrerequisiteTaskProposal(name: "Prerequisite", brief: "Technical task brief.")
-        let collapsed = try renderView(OperatorQuestionDetailPopover(question: question), size: CGSize(width: 340, height: 520))
+        let collapsed = try renderView(OperatorQuestionFullView(question: question), size: CGSize(width: 560, height: 640))
         let expanded = try renderView(
-            OperatorQuestionDetailPopover(question: question, detailsExpanded: true),
-            size: CGSize(width: 340, height: 520)
+            OperatorQuestionFullView(question: question, detailsExpanded: true),
+            size: CGSize(width: 560, height: 640)
         )
         XCTAssertFalse(isUniformlyBlank(collapsed))
         XCTAssertEqual(plain.representation(using: .png, properties: [:]), collapsed.representation(using: .png, properties: [:]))
@@ -115,20 +115,25 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
         let explanation = "Context:\nEdits can be lost.\nYes:\nResend unsent edits. Small change.\nNo:\nWork stays blocked. Bigger change.\nRecommendation:\nYes, to avoid duplicates.\nDetails:\n"
         let first = presentation(explanation: explanation + "First technical evidence.")
         let second = presentation(explanation: explanation + "Different technical evidence.")
-        let size = CGSize(width: 340, height: 520)
-        let collapsed = try renderView(OperatorQuestionDetailPopover(question: first), size: size)
-        let otherCollapsed = try renderView(OperatorQuestionDetailPopover(question: second), size: size)
-        let expanded = try renderView(OperatorQuestionDetailPopover(question: first, detailsExpanded: true), size: size)
-        let otherExpanded = try renderView(OperatorQuestionDetailPopover(question: second, detailsExpanded: true), size: size)
+        let size = CGSize(width: 560, height: 640)
+        let collapsed = try renderView(OperatorQuestionFullView(question: first), size: size)
+        let otherCollapsed = try renderView(OperatorQuestionFullView(question: second), size: size)
+        let expanded = try renderView(OperatorQuestionFullView(question: first, detailsExpanded: true), size: size)
+        let otherExpanded = try renderView(OperatorQuestionFullView(question: second, detailsExpanded: true), size: size)
         XCTAssertFalse(isUniformlyBlank(collapsed))
         XCTAssertEqual(collapsed.representation(using: .png, properties: [:]), otherCollapsed.representation(using: .png, properties: [:]))
         XCTAssertNotEqual(expanded.representation(using: .png, properties: [:]), otherExpanded.representation(using: .png, properties: [:]))
 
         let changedAnswer = presentation(explanation: explanation.replacingOccurrences(of: "Resend unsent edits.", with: "Ask you to check each edit."))
         XCTAssertNotEqual(
+            try renderView(OperatorQuestionFullView(question: first), size: size).representation(using: .png, properties: [:]),
+            try renderView(OperatorQuestionFullView(question: changedAnswer), size: size).representation(using: .png, properties: [:]),
+            "The full question must display what each answer does before Details is opened"
+        )
+        XCTAssertEqual(
             try render(first).representation(using: .png, properties: [:]),
             try render(changedAnswer).representation(using: .png, properties: [:]),
-            "The card must display the answer meaning before Details is opened"
+            "The card shows only the summary, so the answer meanings must not change it"
         )
     }
 
@@ -155,7 +160,7 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
         XCTAssertNil(OperatorQuestionProvenance.parse(["origin": "future_origin", "gatekeeper_event_id": "event"]))
     }
 
-    func testChoiceConsequencesParseInButtonOrderAndRenderInline() throws {
+    func testChoiceConsequencesParseInButtonOrderAndRenderInFullQuestion() throws {
         let choices = ["Renew token", "Use another host"]
         let text = "Context:\nBuilds are blocked.\nRenew token:\nResume builds on this host.\nUse another host:\nMove waiting builds to the spare.\nRecommendation:\nRenew the token.\nDetails:\nRenew token:\nVerbatim evidence."
         let explanation = try XCTUnwrap(OperatorQuestionExplanation(text, choices: choices))
@@ -169,8 +174,60 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
         first.choices = choices
         var second = presentation(explanation: text.replacingOccurrences(of: "Resume builds on this host.", with: "Resume all waiting builds after renewing credentials."))
         second.choices = choices
-        XCTAssertNotEqual(try render(first).representation(using: .png, properties: [:]),
-                          try render(second).representation(using: .png, properties: [:]))
+        let size = CGSize(width: 560, height: 640)
+        XCTAssertNotEqual(try renderView(OperatorQuestionFullView(question: first), size: size).representation(using: .png, properties: [:]),
+                          try renderView(OperatorQuestionFullView(question: second), size: size).representation(using: .png, properties: [:]),
+                          "The full question must show each answer's consequence")
+        XCTAssertEqual(try render(first).representation(using: .png, properties: [:]),
+                       try render(second).representation(using: .png, properties: [:]),
+                       "The card shows only the summary")
+    }
+
+    func testFullQuestionViewRendersMarkdownInParsedDetails() throws {
+        let markdownDetails = """
+        - **Ended-request early return hiding other states:** the `retry` path skips cleanup
+        - a second bullet
+        """
+        func labeled(_ details: String) -> String {
+            """
+            Context:
+            Builds are blocked.
+            Yes:
+            Resume builds.
+            No:
+            Keep waiting.
+            Recommendation:
+            Yes, to unblock.
+            Details:
+            \(details)
+            """
+        }
+        XCTAssertEqual(try XCTUnwrap(OperatorQuestionExplanation(labeled(markdownDetails))).details, markdownDetails)
+
+        let withMarkdown = presentation(explanation: labeled(markdownDetails))
+        let withPlain = presentation(explanation: labeled(
+            "Ended-request early return hiding other states: the retry path skips cleanup\na second bullet"
+        ))
+        let size = CGSize(width: 560, height: 640)
+        let expandedMarkdown = try renderView(
+            OperatorQuestionFullView(question: withMarkdown, detailsExpanded: true), size: size
+        )
+        let expandedPlain = try renderView(
+            OperatorQuestionFullView(question: withPlain, detailsExpanded: true), size: size
+        )
+        XCTAssertFalse(isUniformlyBlank(expandedMarkdown), "The full-question view must render visible content")
+        XCTAssertNotEqual(
+            expandedMarkdown.representation(using: .png, properties: [:]),
+            expandedPlain.representation(using: .png, properties: [:]),
+            "Parsed Details must paint a bullet list, bold, and a code span, not the same text without those markers"
+        )
+        XCTAssertEqual(
+            try renderView(OperatorQuestionFullView(question: withMarkdown), size: size)
+                .representation(using: .png, properties: [:]),
+            try renderView(OperatorQuestionFullView(question: withPlain), size: size)
+                .representation(using: .png, properties: [:]),
+            "Markdown in Details must stay collapsed until the disclosure is opened"
+        )
     }
 
     func testProvenanceCaptionAndOriginalDisclosureRenderIndependently() throws {
@@ -181,15 +238,15 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
         )
         var second = first
         second.provenance?.originalQuestion = .init(text: "Different original question", explanation: "Different evidence", runSummary: "Different run")
-        func popover(_ question: OperatorQuestionPresentation, expanded: Bool) throws -> Data? {
-            try renderView(OperatorQuestionDetailPopover(question: question, originalExpanded: expanded),
-                           size: CGSize(width: 340, height: 520)).representation(using: .png, properties: [:])
+        func fullQuestion(_ question: OperatorQuestionPresentation, expanded: Bool) throws -> Data? {
+            try renderView(OperatorQuestionFullView(question: question, originalExpanded: expanded),
+                           size: CGSize(width: 560, height: 640)).representation(using: .png, properties: [:])
         }
-        XCTAssertEqual(try popover(first, expanded: false), try popover(second, expanded: false))
-        XCTAssertNotEqual(try popover(first, expanded: true), try popover(second, expanded: true))
+        XCTAssertEqual(try fullQuestion(first, expanded: false), try fullQuestion(second, expanded: false))
+        XCTAssertNotEqual(try fullQuestion(first, expanded: true), try fullQuestion(second, expanded: true))
         second = first
         second.provenance?.decisionSummary = "Several builds are waiting for a renewed host token."
-        XCTAssertNotEqual(try popover(first, expanded: false), try popover(second, expanded: false))
+        XCTAssertNotEqual(try fullQuestion(first, expanded: false), try fullQuestion(second, expanded: false))
         second.provenance = .init(gatekeeperEventID: "raised", origin: .raisedByCoordinator)
         XCTAssertNotEqual(try render(first).representation(using: .png, properties: [:]),
                           try render(second).representation(using: .png, properties: [:]))
@@ -283,8 +340,27 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
         guard one > 0 else {
             throw XCTSkip("host did not lay the view out; offscreen SwiftUI sizing unavailable")
         }
-        // Each extra item adds its summary, file and three choice rows.
-        XCTAssertGreaterThan(three, one + 2 * 90, "every item must show its own set of choice buttons")
+        // Compact extra item: headline (~17pt) + three small choice rows. Each
+        // row is `.controlSize(.small)` with 4pt vertical padding (~19pt) and
+        // 4pt of VStack spacing between rows, plus 5pt between the headline
+        // and the buttons — about 87pt. 60pt is a conservative floor for two
+        // extra items (120pt); a missing item still fails it. A missing single
+        // choice-button row (~19pt) would not, so the identifiers below pin
+        // every button.
+        XCTAssertGreaterThan(three, one + 2 * 60, "every item must show its own set of choice buttons")
+        withAccessibilityTree {
+            let host = NSHostingView(rootView: block(scopePresentation(items: 3)))
+            host.frame = NSRect(x: 0, y: 0, width: width, height: 900)
+            host.layoutSubtreeIfNeeded()
+            for item in 1...3 {
+                for choice in 0...2 {
+                    XCTAssertNotNil(
+                        findIdentifier("operator-question-item-f\(item)-choice-\(choice)", in: host),
+                        "item f\(item) must show choice button \(choice)"
+                    )
+                }
+            }
+        }
     }
 
     func testSelectedChoiceIsDrawnDifferentlyFromUnselected() throws {
@@ -504,6 +580,56 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
         }
         host.cacheDisplay(in: host.bounds, to: rep)
         return rep
+    }
+
+    /// SwiftUI builds its virtual accessibility tree only while an AX client is active
+    /// (same pattern as `FindingDecisionRenderTests`).
+    private func withAccessibilityTree(_ body: () throws -> Void) rethrows {
+        _ = NSApplication.shared.perform(
+            NSSelectorFromString("accessibilitySetValue:forAttribute:"),
+            with: NSNumber(value: true),
+            with: "AXEnhancedUserInterface"
+        )
+        defer {
+            _ = NSApplication.shared.perform(
+                NSSelectorFromString("accessibilitySetValue:forAttribute:"),
+                with: NSNumber(value: false),
+                with: "AXEnhancedUserInterface"
+            )
+        }
+        try body()
+    }
+
+    private func findIdentifier(_ identifier: String, in element: Any) -> NSObject? {
+        guard let node = element as? NSObject else { return nil }
+        if axIdentifier(of: node) == identifier { return node }
+        for child in accessibilityChildren(of: node) {
+            if let match = findIdentifier(identifier, in: child) { return match }
+        }
+        return nil
+    }
+
+    private func axIdentifier(of node: NSObject) -> String? {
+        if let accessible = node as? any NSAccessibilityProtocol {
+            if let value = accessible.accessibilityIdentifier(), !value.isEmpty { return value }
+        }
+        if let value = axProperty("accessibilityIdentifier", of: node) as? String, !value.isEmpty {
+            return value
+        }
+        return nil
+    }
+
+    private func accessibilityChildren(of node: NSObject) -> [Any] {
+        if let accessible = node as? any NSAccessibilityProtocol {
+            return accessible.accessibilityChildren() ?? []
+        }
+        return axProperty("accessibilityChildren", of: node) as? [Any] ?? []
+    }
+
+    private func axProperty(_ name: String, of node: NSObject) -> Any? {
+        let selector = NSSelectorFromString(name)
+        guard node.responds(to: selector) else { return nil }
+        return node.perform(selector)?.takeUnretainedValue()
     }
 
     private func isUniformlyBlank(_ rep: NSBitmapImageRep) -> Bool {

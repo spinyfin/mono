@@ -266,7 +266,7 @@ final class OperatorQuestionKanbanTests: XCTestCase {
     }
 
     /// A "create a prerequisite task" question reads and routes exactly like
-    /// the Yes/No one; the proposal rides along for the "Why?" popover.
+    /// the Yes/No one; the proposal rides along for the full-question sheet.
     func testParseTaskDecodesPrerequisiteTaskQuestion() throws {
         let client = EngineClient(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
         var payload = basePayload()
@@ -379,8 +379,8 @@ final class OperatorQuestionKanbanTests: XCTestCase {
         XCTAssertEqual(OperatorAnswer.yesNo(false).wirePayload["value"] as? Bool, false)
     }
 
-    /// A proposal with no name or brief cannot be displayed behind
-    /// "Why?", so it falls back to the plain blocked card.
+    /// A proposal with no name or brief cannot be displayed in the
+    /// full-question sheet, so it falls back to the plain blocked card.
     func testParseTaskDropsPrerequisiteQuestionMissingItsProposal() throws {
         let client = EngineClient(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
         var payload = basePayload()

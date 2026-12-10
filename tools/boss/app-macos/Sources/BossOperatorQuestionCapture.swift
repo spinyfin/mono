@@ -267,12 +267,12 @@ enum BossOperatorQuestionCapture {
                     }
                 }.frame(width: 300)
                 VStack(alignment: .leading) {
-                    Text("Why? — details collapsed initially").font(.headline)
-                    OperatorQuestionDetailPopover(question: question)
+                    Text("Full question sheet — details collapsed").font(.headline)
+                    OperatorQuestionFullView(question: question)
                 }
                 VStack(alignment: .leading) {
-                    Text("Why? — details expanded").font(.headline)
-                    OperatorQuestionDetailPopover(question: choiceQuestion, detailsExpanded: true, originalExpanded: true)
+                    Text("Full question sheet — details expanded").font(.headline)
+                    OperatorQuestionFullView(question: choiceQuestion, detailsExpanded: true, originalExpanded: true)
                 }
             }
             HStack(alignment: .top, spacing: 32) {
@@ -295,7 +295,7 @@ enum BossOperatorQuestionCapture {
         }
         .padding(24)
         let captureWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1120, height: 2400),
+            contentRect: NSRect(x: 0, y: 0, width: 1560, height: 2400),
             styleMask: [.titled], backing: .buffered, defer: false
         )
         captureWindow.title = "Boss [agent capture]"
