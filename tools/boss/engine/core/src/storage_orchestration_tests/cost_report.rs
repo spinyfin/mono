@@ -240,3 +240,156 @@ async fn capture_to_report_treats_measured_plus_truncated_turn_as_partial_not_co
             .any(|n| n.code == boss_usage_report::duration::note::ACTIVE_COMPLETENESS_UNPROVEN)
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn timing_monitor_restart_ledger_reaches_duration_report_and_wire() {
+    use crate::host_timing::{HostTimingConfig, spawn_with_store};
+    use boss_host_suspension::FakeHostClock;
+    use std::{sync::Arc, time::Duration};
+
+    let (_dir, db) = open_db();
+    let base = db.host_timing_since().unwrap().unwrap() + 1;
+    let product = create_product(&db);
+    let task = create_test_chore(&db, &product, "corrected duration");
+    let execution = create_ready_chore_execution(&db, &task.id);
+    db.record_execution_launch_config(&execution.id, "codex", SOL_MODEL, None)
+        .unwrap();
+    raw(&db)
+        .execute(
+            "UPDATE work_executions SET status='completed', started_at=?2, finished_at=?3, host_id='local' WHERE id=?1",
+            params![execution.id, base.to_string(), (base + 100).to_string()],
+        )
+        .unwrap();
+    let db = Arc::new(db);
+    let clock = FakeHostClock::new("local", "boot", base * 1000);
+    let first = spawn_with_store(
+        Box::new(clock.clone()),
+        HostTimingConfig::default(),
+        Arc::clone(&db),
+        Arc::clone(db.event_bus()),
+    );
+    clock.advance_awake(Duration::from_secs(20));
+    first.record_shutdown("test").await;
+    first.abort();
+    clock.advance_awake(Duration::from_secs(20));
+    clock.advance_asleep(Duration::from_secs(40));
+    let second = spawn_with_store(
+        Box::new(clock.clone()),
+        HostTimingConfig::default(),
+        Arc::clone(&db),
+        Arc::clone(db.event_bus()),
+    );
+    clock.advance_awake(Duration::from_secs(20));
+    second.record_shutdown("test").await;
+    second.abort();
+
+    let records = db.usage_records_for_window(base, base + 1).unwrap();
+    assert!(
+        records.runs.is_empty(),
+        "duration must not depend on token-bearing runs"
+    );
+    let query = boss_usage_report::UsageRowsQuery::builder()
+        .since_epoch_s(base)
+        .until_epoch_s(base + 1)
+        .generated_at_epoch_s(base + 110)
+        .capture_start_epoch_s(0)
+        .retention_max_age_secs(14 * 86_400)
+        .build();
+    let report = boss_usage_report::build_usage_rows_report(&query, &records, None);
+    let json = serde_json::to_string(&boss_protocol::FrontendEvent::TokenUsageRows { report }).unwrap();
+    let boss_protocol::FrontendEvent::TokenUsageRows { report } = serde_json::from_str(&json).unwrap() else {
+        panic!("rows event");
+    };
+    let duration = report.duration.unwrap();
+    assert_eq!(duration.wall.median_ms, Some(100_000.0));
+    assert_eq!(duration.wall_excl_sleep.as_ref().unwrap().median_ms, Some(60_000.0));
+    assert_eq!(
+        duration.wall_excl_sleep_and_engine_down.as_ref().unwrap().median_ms,
+        Some(40_000.0)
+    );
+    assert_eq!(
+        duration.groups[0].wall_excl_sleep.as_ref().unwrap().coverage.measured,
+        1
+    );
+    assert_eq!(duration.timing[0].execution_id, execution.id);
+    assert_eq!(duration.timing[0].timing.engine_unavailable_min_ms, Some(60_000));
+    assert_eq!(duration.host_timing_since_epoch_s, Some(base - 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn report_fetch_maps_null_host_id_to_local_and_skips_reversed_timestamps() {
+    use crate::host_timing::{HostTimingConfig, spawn_with_store};
+    use boss_host_suspension::FakeHostClock;
+    use std::{sync::Arc, time::Duration};
+
+    let (_dir, db) = open_db();
+    let base = db.host_timing_since().unwrap().unwrap() + 1;
+    let product = create_product(&db);
+    let task = create_test_chore(&db, &product, "null host and reversed timestamps");
+
+    let null_host_exec = create_ready_chore_execution(&db, &task.id);
+    db.record_execution_launch_config(&null_host_exec.id, "codex", SOL_MODEL, None)
+        .unwrap();
+    raw(&db)
+        .execute(
+            "UPDATE work_executions SET status='completed', started_at=?2, finished_at=?3, host_id=NULL WHERE id=?1",
+            params![null_host_exec.id, base.to_string(), (base + 100).to_string()],
+        )
+        .unwrap();
+
+    let reversed_exec = create_ready_chore_execution(&db, &task.id);
+    db.record_execution_launch_config(&reversed_exec.id, "codex", SOL_MODEL, None)
+        .unwrap();
+    raw(&db)
+        .execute(
+            "UPDATE work_executions SET status='completed', started_at=?2, finished_at=?3, host_id=NULL WHERE id=?1",
+            params![reversed_exec.id, (base + 50).to_string(), (base + 10).to_string()],
+        )
+        .unwrap();
+
+    let db = Arc::new(db);
+    let clock = FakeHostClock::new(boss_protocol::LOCAL_HOST_ID, "boot", base * 1000);
+    let monitor = spawn_with_store(
+        Box::new(clock.clone()),
+        HostTimingConfig::default(),
+        Arc::clone(&db),
+        Arc::clone(db.event_bus()),
+    );
+    clock.advance_awake(Duration::from_secs(70));
+    clock.advance_asleep(Duration::from_secs(30));
+    monitor.record_shutdown("test").await;
+    monitor.abort();
+
+    let records = db.usage_records_for_window(base, base + 60).unwrap();
+    assert_eq!(records.duration_executions.len(), 2);
+    let reversed_record = records
+        .duration_executions
+        .iter()
+        .find(|e| e.execution_id == reversed_exec.id)
+        .expect("reversed execution present");
+    assert!(
+        reversed_record.timing.is_none(),
+        "reversed timestamps must not produce timing evidence"
+    );
+
+    let query = boss_usage_report::UsageRowsQuery::builder()
+        .since_epoch_s(base)
+        .until_epoch_s(base + 60)
+        .generated_at_epoch_s(base + 110)
+        .capture_start_epoch_s(0)
+        .retention_max_age_secs(14 * 86_400)
+        .build();
+    let report = boss_usage_report::build_usage_rows_report(&query, &records, None);
+    let duration = report.duration.expect("duration section");
+
+    let wall_excl_sleep = duration.wall_excl_sleep.as_ref().expect("sleep-excluded stat");
+    assert_eq!(wall_excl_sleep.median_ms, Some(70_000.0));
+    assert_eq!(wall_excl_sleep.coverage.measured, 1);
+    assert_eq!(wall_excl_sleep.coverage.invalid, 1);
+    assert_eq!(duration.wall.coverage.invalid, 1);
+
+    assert_eq!(duration.timing.len(), 1);
+    assert_eq!(duration.timing[0].execution_id, null_host_exec.id);
+    assert_eq!(duration.timing[0].timing.host_id, boss_protocol::LOCAL_HOST_ID);
+    assert_eq!(duration.timing[0].timing.wall_excl_sleep.point_ms, Some(70_000));
+}

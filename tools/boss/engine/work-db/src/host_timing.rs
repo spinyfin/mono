@@ -20,6 +20,10 @@ use boss_host_suspension::{
 
 use super::*;
 
+#[path = "host_timing_projection.rs"]
+mod projection;
+pub(crate) use projection::{ExecutionTimingWindow, project_execution_timings};
+
 pub(crate) const MIGRATION_ID: &str = "20261206_0408_host_timing";
 
 /// `metadata.key` stamped once when the host-timing tables are created.
@@ -1030,6 +1034,56 @@ fn insert_bracket_for_step_in_tx(
     )
 }
 
+pub(super) fn query_host_suspension_brackets(
+    conn: &Connection,
+    host_id: &str,
+    start_wall_unix_ms: i64,
+    end_wall_unix_ms: i64,
+    limit: Option<i64>,
+) -> Result<Vec<StoredHostTimingBracket>> {
+    let limit = limit.map(clamp_window_limit).unwrap_or(-1);
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {BRACKET_COLUMNS} FROM host_suspension_brackets
+         WHERE host_id = ?1
+           AND window_end_wall_unix_ms >= ?2
+           AND window_start_wall_unix_ms <= ?3
+         ORDER BY window_start_wall_unix_ms ASC, window_end_wall_unix_ms ASC, id ASC
+         LIMIT ?4"
+    ))?;
+    let rows = stmt
+        .query_map(
+            params![host_id, start_wall_unix_ms, end_wall_unix_ms, limit],
+            map_bracket,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(super) fn query_engine_availability_intervals(
+    conn: &Connection,
+    host_id: &str,
+    start_wall_unix_ms: i64,
+    end_wall_unix_ms: i64,
+    limit: Option<i64>,
+) -> Result<Vec<EngineAvailabilityInterval>> {
+    let limit = limit.map(clamp_window_limit).unwrap_or(-1);
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {AVAILABILITY_COLUMNS} FROM engine_availability_intervals
+         WHERE host_id = ?1
+           AND window_end_wall_unix_ms >= ?2
+           AND window_start_wall_unix_ms <= ?3
+         ORDER BY window_start_wall_unix_ms ASC, id ASC
+         LIMIT ?4"
+    ))?;
+    let rows = stmt
+        .query_map(
+            params![host_id, start_wall_unix_ms, end_wall_unix_ms, limit],
+            map_availability,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Unix epoch seconds when host-timing instrumentation was installed, or
@@ -1353,22 +1407,13 @@ impl WorkDb {
     /// including reversed windows caused by backward wall-clock steps.
     pub fn list_host_suspension_brackets(&self, query: HostTimingWindowQuery) -> Result<Vec<StoredHostTimingBracket>> {
         let conn = self.connect()?;
-        let limit = clamp_window_limit(query.limit);
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {BRACKET_COLUMNS} FROM host_suspension_brackets
-             WHERE host_id = ?1
-               AND window_end_wall_unix_ms >= ?2
-               AND window_start_wall_unix_ms <= ?3
-             ORDER BY window_start_wall_unix_ms ASC, id ASC
-             LIMIT ?4"
-        ))?;
-        let rows = stmt
-            .query_map(
-                params![query.host_id, query.start_wall_unix_ms, query.end_wall_unix_ms, limit],
-                map_bracket,
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        query_host_suspension_brackets(
+            &conn,
+            &query.host_id,
+            query.start_wall_unix_ms,
+            query.end_wall_unix_ms,
+            Some(query.limit),
+        )
     }
 
     /// Engine-availability intervals overlapping `[start, end]` for
@@ -1379,22 +1424,13 @@ impl WorkDb {
         query: HostTimingWindowQuery,
     ) -> Result<Vec<EngineAvailabilityInterval>> {
         let conn = self.connect()?;
-        let limit = clamp_window_limit(query.limit);
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {AVAILABILITY_COLUMNS} FROM engine_availability_intervals
-             WHERE host_id = ?1
-               AND window_end_wall_unix_ms >= ?2
-               AND window_start_wall_unix_ms <= ?3
-             ORDER BY window_start_wall_unix_ms ASC, id ASC
-             LIMIT ?4"
-        ))?;
-        let rows = stmt
-            .query_map(
-                params![query.host_id, query.start_wall_unix_ms, query.end_wall_unix_ms, limit],
-                map_availability,
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        query_engine_availability_intervals(
+            &conn,
+            &query.host_id,
+            query.start_wall_unix_ms,
+            query.end_wall_unix_ms,
+            Some(query.limit),
+        )
     }
 }
 

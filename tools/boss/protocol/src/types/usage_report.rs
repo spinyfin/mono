@@ -1076,6 +1076,10 @@ pub enum DurationMetric {
     /// `1000 * (finished_at - started_at)` for a terminal started execution.
     /// Includes host sleep, engine downtime, and every wait after first start.
     RawWall,
+    /// Wall duration with measured host suspension removed.
+    WallExclSleep,
+    /// Diagnostic only: excludes the union of sleep and engine unavailability.
+    WallExclSleepAndEngineDown,
     /// Sum of recorded `agent_active_ms` across every recovered run of one
     /// execution. Only complete measurements enter quantiles.
     CompleteActive,
@@ -1087,6 +1091,8 @@ impl DurationMetric {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::RawWall => "raw_wall",
+            Self::WallExclSleep => "wall_excl_sleep",
+            Self::WallExclSleepAndEngineDown => "wall_excl_sleep_and_engine_down",
             Self::CompleteActive => "complete_active",
             Self::CensoredAge => "censored_age",
         }
@@ -1200,6 +1206,10 @@ pub struct ExecutionDurationGroup {
     pub experiment_arm: String,
     pub pipeline_stage: String,
     pub wall: DurationStatistic,
+    #[serde(rename = "wall_excl_host_sleep", default, skip_serializing_if = "Option::is_none")]
+    pub wall_excl_sleep: Option<DurationStatistic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_excl_sleep_and_engine_down: Option<DurationStatistic>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver_label: Option<String>,
     /// Execution counts and raw-wall statistics broken down by `end_reason` / status.
@@ -1211,8 +1221,8 @@ pub struct ExecutionDurationGroup {
 /// Execution-duration section of [`TokenUsageRowsReport`].
 ///
 /// Optional on the wire so an older engine omits it and an older client
-/// ignores it. Corrected (sleep-excluded) wall is absent until host-timing
-/// evidence exists; clients must not treat omission as zero.
+/// ignores it. Corrected statistics include only adequately covered samples;
+/// clients must not treat missing evidence as zero.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct ExecutionDurationReport {
@@ -1240,9 +1250,81 @@ pub struct ExecutionDurationReport {
     pub outcomes: Vec<ExecutionDurationOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable_reason: Option<String>,
-    /// Sleep-excluded wall. Absent until host-timing evidence exists.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Sleep-excluded wall. Absent on older engines.
+    /// Use a new wire key: legacy clients reserved `wall_excl_sleep` but their
+    /// closed metric enum cannot decode the corrected metric variant.
+    #[serde(rename = "wall_excl_host_sleep", default, skip_serializing_if = "Option::is_none")]
     pub wall_excl_sleep: Option<DurationStatistic>,
+    /// Diagnostic only: detached workers can progress while the engine is down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_excl_sleep_and_engine_down: Option<DurationStatistic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_timing_since_epoch_s: Option<i64>,
+    /// Per-execution bounds and quality, including samples excluded from quantiles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub timing: Vec<ExecutionDurationTimingRow>,
+}
+
+/// Why a correction can or cannot enter completed-duration statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimingQuality {
+    Measured,
+    /// Gaps in clock evidence or bounds wider than the published resolution.
+    Partial,
+    Missing,
+    BeforeCoverage,
+    Discontinuity,
+    QueryLimit,
+    UncertainExit,
+}
+
+impl TimingQuality {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Measured => "measured",
+            Self::Partial => "partial",
+            Self::Missing => "missing",
+            Self::BeforeCoverage => "before_coverage",
+            Self::Discontinuity => "discontinuity",
+            Self::QueryLimit => "query_limit",
+            Self::UncertainExit => "uncertain_exit",
+        }
+    }
+}
+
+/// Millisecond correction and conservative bounds; null is unknown, never zero.
+/// Bounds describe ledger uncertainty, at second-granularity execution anchors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurationCorrection {
+    pub quality: TimingQuality,
+    pub point_ms: Option<u64>,
+    pub lower_bound_ms: Option<u64>,
+    pub upper_bound_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct ExecutionDurationTiming {
+    pub host_id: String,
+    pub coverage_start_epoch_s: Option<i64>,
+    pub covered_ms: u64,
+    pub uncovered_ms: u64,
+    /// Maximum bound width accepted as a point sample (1,000 ms).
+    pub resolution_ms: u64,
+    pub wall_excl_sleep: DurationCorrection,
+    pub wall_excl_sleep_and_engine_down: DurationCorrection,
+    /// Engine-unavailable interval union, before removing its overlap with sleep.
+    pub engine_unavailable_min_ms: Option<u64>,
+    pub engine_unavailable_max_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionDurationTimingRow {
+    pub execution_id: String,
+    pub execution_wall_ms: i64,
+    pub timing: ExecutionDurationTiming,
 }
 
 /// Reply to [`crate::FrontendRequest::GetTokenUsageRows`].

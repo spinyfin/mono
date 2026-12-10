@@ -130,8 +130,112 @@ fn no_samples_are_null_quantiles_not_zero() {
     assert!(report.wall.sum_ms.is_none());
     assert_eq!(report.wall.coverage.eligible, 0);
     assert_eq!(report.wall.coverage.measured, 0);
-    assert!(report.wall_excl_sleep.is_none());
+    let corrected = report.wall_excl_sleep.as_ref().expect("corrected coverage");
+    assert_eq!(corrected.coverage.eligible, 0);
+    assert!(corrected.median_ms.is_none());
     assert_eq!(report.notes[0].code, note::SLEEP_CORRECTION_UNAVAILABLE);
+}
+
+#[test]
+fn corrected_quantiles_only_include_measured_samples_and_preserve_diagnostics() {
+    use boss_protocol::{DurationCorrection, ExecutionDurationTiming, TimingQuality};
+    let mut executions = Vec::new();
+    for (id, quality, point) in [
+        ("zero", TimingQuality::Measured, Some(0)),
+        ("measured", TimingQuality::Measured, Some(40_000)),
+        ("partial", TimingQuality::Partial, None),
+        ("old", TimingQuality::BeforeCoverage, None),
+        ("remote", TimingQuality::Missing, None),
+        ("jump", TimingQuality::Discontinuity, None),
+        ("capped", TimingQuality::QueryLimit, None),
+    ] {
+        let mut execution = exec(
+            id,
+            "task_implementation",
+            "completed",
+            Some(SINCE),
+            Some(SINCE + 100),
+            launch("claude"),
+        );
+        execution.timing = Some(
+            ExecutionDurationTiming::builder()
+                .host_id("local")
+                .coverage_start_epoch_s(SINCE)
+                .covered_ms(100_000)
+                .uncovered_ms(0)
+                .resolution_ms(1000)
+                .wall_excl_sleep(DurationCorrection {
+                    quality,
+                    point_ms: point,
+                    lower_bound_ms: Some(point.unwrap_or(0)),
+                    upper_bound_ms: Some(point.unwrap_or(100_000)),
+                })
+                .wall_excl_sleep_and_engine_down(DurationCorrection {
+                    quality: TimingQuality::UncertainExit,
+                    point_ms: None,
+                    lower_bound_ms: Some(0),
+                    upper_bound_ms: Some(100_000),
+                })
+                .build(),
+        );
+        executions.push(execution);
+    }
+    executions.push(exec(
+        "running",
+        "task_implementation",
+        "running",
+        Some(SINCE),
+        None,
+        launch("claude"),
+    ));
+    executions.push(exec(
+        "never",
+        "task_implementation",
+        "failed",
+        None,
+        None,
+        launch("claude"),
+    ));
+    let mut records = records(executions, vec![]);
+    records.host_timing_since_epoch_s = Some(SINCE);
+    let report = build_execution_duration_report(&query(), &records);
+    let corrected = report.wall_excl_sleep.as_ref().unwrap();
+    assert_eq!(corrected.median_ms, Some(20_000.0));
+    assert_eq!(corrected.p90_ms, Some(40_000.0));
+    assert_eq!(corrected.mean_ms, Some(20_000.0));
+    assert_eq!(corrected.coverage.eligible, 7);
+    assert_eq!(corrected.coverage.measured, 2);
+    assert_eq!(corrected.coverage.partial, 2);
+    assert_eq!(corrected.coverage.missing, 2);
+    assert_eq!(corrected.coverage.invalid, 1);
+    assert_eq!(corrected.coverage.censored, 1);
+    assert_eq!(corrected.coverage.never_started, 1);
+    assert_eq!(report.groups[0].wall_excl_sleep.as_ref(), Some(corrected));
+    assert_eq!(
+        report
+            .wall_excl_sleep_and_engine_down
+            .as_ref()
+            .unwrap()
+            .coverage
+            .partial,
+        7
+    );
+    assert!(
+        report
+            .wall_excl_sleep_and_engine_down
+            .as_ref()
+            .unwrap()
+            .median_ms
+            .is_none()
+    );
+    assert_eq!(report.timing.len(), 7);
+    assert_eq!(report.host_timing_since_epoch_s, Some(SINCE));
+    assert!(
+        !report
+            .notes
+            .iter()
+            .any(|n| n.code == note::SLEEP_CORRECTION_UNAVAILABLE)
+    );
 }
 
 #[test]
