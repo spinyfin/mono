@@ -26,6 +26,7 @@ extension ChatViewModel {
         mergeRequestStartedAt.removeAll()
         mergeRequestIDsByTaskID.removeAll()
         mergeRevisionConfirmationOrigins.removeAll()
+        mergeViewerPresentationIDsByTaskID.removeAll()
     }
 
     /// Generic work errors also answer unrelated board reads. Only the
@@ -68,6 +69,7 @@ extension ChatViewModel {
         mergeRequestStartedAt.removeValue(forKey: taskID)
         mergeRequestIDsByTaskID.removeValue(forKey: taskID)
         mergeRevisionConfirmationOrigins.removeValue(forKey: taskID)
+        mergeViewerPresentationIDsByTaskID.removeValue(forKey: taskID)
         mergeErrorNoticesByTaskID[taskID] = "This PR’s merge request timed out; check the PR on GitHub before trying again."
         mergeRequestLog.error("merge request timed out: task=\(taskID, privacy: .public)")
     }

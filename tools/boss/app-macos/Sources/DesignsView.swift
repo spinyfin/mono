@@ -735,6 +735,7 @@ struct AsyncMarkdownViewerView: View {
     // measured buggy-vs-fixed mount-latency contrast.)
     @EnvironmentObject private var vm: AsyncMarkdownViewerViewModel
     @EnvironmentObject private var chatModel: ChatViewModel
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         // Wrap in Group so `.registeredInWindowMenu()` is applied once
@@ -832,6 +833,7 @@ struct AsyncMarkdownViewerView: View {
         .registeredInWindowMenu()
         .onAppear { chatModel.isReviewGuideViewerWindowOpen = true }
         .onDisappear { chatModel.isReviewGuideViewerWindowOpen = false }
+        .onChange(of: chatModel.reviewGuideViewerCloseRequest) { dismiss() }
         .mergeRevisionConfirmationAlert(model: chatModel, surface: .reviewGuideViewer)
     }
 }

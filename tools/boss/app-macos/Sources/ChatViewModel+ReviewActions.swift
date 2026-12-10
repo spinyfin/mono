@@ -86,6 +86,8 @@ extension ChatViewModel {
         mergingWhenReadyIDs.insert(task.id)
         mergeRevisionConfirmationOrigins[task.id] = origin
         if origin == .board { beginNavigatorReadyMerge(for: task.id) }
+        mergeViewerPresentationIDsByTaskID[task.id] =
+            origin == .reviewGuideViewer && isReviewGuideViewerWindowOpen ? reviewGuideViewerPresentationID : nil
         beginMergeRequestFeedback(for: task.id)
         // A send dropped while disconnected never gets a reply; release the
         // in-flight state now so the control isn't stuck.
@@ -97,6 +99,7 @@ extension ChatViewModel {
             mergingWhenReadyIDs.remove(task.id)
             mergeRequestStartedAt.removeValue(forKey: task.id)
             mergeRevisionConfirmationOrigins.removeValue(forKey: task.id)
+            mergeViewerPresentationIDsByTaskID.removeValue(forKey: task.id)
             mergeErrorNoticesByTaskID[task.id] = "This PR’s merge request could not be sent; reconnect to Boss and try again."
         }
     }
@@ -164,6 +167,7 @@ extension ChatViewModel {
             mergingWhenReadyIDs.remove(workItemID)
             mergeRequestStartedAt.removeValue(forKey: workItemID)
             mergeRevisionConfirmationOrigins.removeValue(forKey: workItemID)
+            mergeViewerPresentationIDsByTaskID.removeValue(forKey: workItemID)
             mergeErrorNoticesByTaskID[workItemID] = "This PR’s merge request could not be sent; reconnect to Boss and try again."
         }
         presentNextQueuedMergeRevisionConfirmationIfNeeded()
@@ -182,6 +186,7 @@ extension ChatViewModel {
         mergingWhenReadyIDs.remove(confirmation.workItemID)
         mergeErrorNoticesByTaskID.removeValue(forKey: workItemID)
         mergeRevisionConfirmationOrigins.removeValue(forKey: confirmation.workItemID)
+        mergeViewerPresentationIDsByTaskID.removeValue(forKey: confirmation.workItemID)
         presentNextQueuedMergeRevisionConfirmationIfNeeded()
     }
 
@@ -214,6 +219,7 @@ extension ChatViewModel {
             pendingMergeRevisionConfirmation = nil
         }
         mergeRevisionConfirmationOrigins.removeValue(forKey: workItemID)
+        mergeViewerPresentationIDsByTaskID.removeValue(forKey: workItemID)
         presentNextQueuedMergeRevisionConfirmationIfNeeded()
     }
 
