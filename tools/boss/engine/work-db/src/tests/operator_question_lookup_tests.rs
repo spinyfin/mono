@@ -91,6 +91,7 @@ fn submit_run_done_question(
             ProposalApplyFlags {
                 pr_created_proposals_seam: false,
                 background_coordinator,
+                ..ProposalApplyFlags::default()
             },
         )
         .unwrap()
