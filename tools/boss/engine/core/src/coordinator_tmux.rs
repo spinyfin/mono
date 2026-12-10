@@ -726,7 +726,9 @@ pub async fn recreate_after_confirmation_with_chat(
             "exceeded".to_owned(),
             size_rotation::COORDINATOR_SIZE_ROTATION_THRESHOLD_LABEL,
         ),
-        CoordinatorRecreateReason::ModelMismatch | CoordinatorRecreateReason::OperatorReset => (
+        CoordinatorRecreateReason::ModelMismatch
+        | CoordinatorRecreateReason::OperatorReset
+        | CoordinatorRecreateReason::AutoUpgrade => (
             "operator_confirmation",
             "operator_confirmation",
             "confirmed".to_owned(),
@@ -1272,7 +1274,13 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
             .context("checking python3 for coordinator terminal input")?;
         crate::driver::initial_prompt::provision(&input_dir, &input_dir, &initial_prompt, &crate::driver::ClaudeDriver)
             .context("provisioning coordinator terminal input")?;
-        let launch = inbox::relay_launch_command_with_effort_and_autocompact(&input_dir, "claude", model, effort, auto_compact_window);
+        let launch = inbox::relay_launch_command_with_effort_and_autocompact(
+            &input_dir,
+            "claude",
+            model,
+            effort,
+            auto_compact_window,
+        );
         format!(
             "{}unset ANTHROPIC_API_KEY; {launch}",
             crate::runner::pane_spawn::path_prepend_clause("BOSS_BIN_DIR")

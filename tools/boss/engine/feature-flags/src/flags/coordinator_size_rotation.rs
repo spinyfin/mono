@@ -1,4 +1,7 @@
-use crate::{ApplicableDrivers, EXPERIMENT_FLAG_CATEGORY, ExperimentFocus, ExperimentLane, ExperimentSpec, FeatureFlagSpec, QualificationSource};
+use crate::{
+    ApplicableDrivers, EXPERIMENT_FLAG_CATEGORY, ExperimentFocus, ExperimentLane, ExperimentSpec, FeatureFlagSpec,
+    QualificationSource,
+};
 
 pub const COORDINATOR_SIZE_ROTATION_EXPERIMENT: &str = "coordinator_size_rotation";
 pub const RANK: u32 = 456;

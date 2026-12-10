@@ -1237,7 +1237,10 @@ impl CoordinatorReset {
                 true
             }
             Err(failure) => {
-                Self::send_error(reply.as_ref(), format!("recreate_coordinator: {}", failure.error_text()));
+                Self::send_error(
+                    reply.as_ref(),
+                    format!("recreate_coordinator: {}", failure.error_text()),
+                );
                 false
             }
         }
@@ -1369,7 +1372,10 @@ async fn replace_coordinator_through_handoff(
         }
         return Err(ReplacementFailure::HandoffNotWritten);
     }
-    if auto_upgrade && let Err(abort_reason) = CoordinatorReset::check_auto_upgrade_quiescent_pre_lock(server_state, expected_spawn_token).await {
+    if auto_upgrade
+        && let Err(abort_reason) =
+            CoordinatorReset::check_auto_upgrade_quiescent_pre_lock(server_state, expected_spawn_token).await
+    {
         CoordinatorReset::record_auto_upgrade_abort(expected_spawn_token, abort_reason);
         return Err(ReplacementFailure::Aborted);
     }
@@ -1404,7 +1410,11 @@ async fn replace_coordinator_through_handoff(
     server_state.sync_coordinator_usage_best_effort(None).await;
     let active_tmux = boss_engine_runtime::coordinator_tmux::resolve_active_handle(tmux, legacy_tmux.as_ref()).await;
     let launch_experiments = coordinator_launch_experiments(&server_state.feature_flags);
-    let desired_backend = if auto_upgrade { boss_protocol::CoordinatorBackend::Chat } else { server_state.coordinator_desired_backend() };
+    let desired_backend = if auto_upgrade {
+        boss_protocol::CoordinatorBackend::Chat
+    } else {
+        server_state.coordinator_desired_backend()
+    };
     let desired_model = server_state.effective_coordinator_model();
     let desired_effort = server_state.effective_coordinator_effort();
     let chat_ctx = server_state.coordinator_chat_launch_context(&guard);
@@ -1429,15 +1439,23 @@ async fn replace_coordinator_through_handoff(
         !fresh_handoff,
     )
     .await;
-    if result.is_err() && let Some(service) = frozen_service {
+    if result.is_err()
+        && let Some(service) = frozen_service
+    {
         service.unfreeze().await;
     }
     match result {
         Ok(outcome) => {
             match outcome.chat_service.clone() {
                 Some(service) => {
-                    server_state.install_coordinator_chat_service(service.clone(), &guard).await;
-                    if let Some(notice_text) = post_upgrade_notice && let Err(error) = service.append_notice(boss_protocol::CoordinatorChatNoticeKind::Info, notice_text).await {
+                    server_state
+                        .install_coordinator_chat_service(service.clone(), &guard)
+                        .await;
+                    if let Some(notice_text) = post_upgrade_notice
+                        && let Err(error) = service
+                            .append_notice(boss_protocol::CoordinatorChatNoticeKind::Info, notice_text)
+                            .await
+                    {
                         tracing::warn!(%error, "coordinator auto-upgrade succeeded but failed to append system notice");
                     }
                 }
@@ -1485,10 +1503,12 @@ pub(super) fn maybe_rotate_coordinator_for_context_size_at(
     use boss_engine_runtime::coordinator_tmux::size_rotation::{SizeRotationDecision, SizeRotationInput};
 
     let observed_context_tokens = server_state
-        .coordinator.usage_recorder
+        .coordinator
+        .usage_recorder
         .observed_context_tokens_for(&record.spawn_token);
     let decision = server_state
-        .coordinator.size_rotation_gate
+        .coordinator
+        .size_rotation_gate
         .lock()
         .expect("coordinator size rotation gate mutex poisoned")
         .evaluate(
@@ -1520,7 +1540,8 @@ pub(super) fn maybe_rotate_coordinator_for_context_size_at(
         }
     };
     if server_state
-        .coordinator.reset_in_flight
+        .coordinator
+        .reset_in_flight
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
@@ -1586,7 +1607,8 @@ async fn rotate_coordinator_for_context_size(
     match replacement {
         Ok(ReplacedCoordinator { outcome, fresh_handoff }) => {
             server_state
-                .coordinator.size_rotation_gate
+                .coordinator
+                .size_rotation_gate
                 .lock()
                 .expect("coordinator size rotation gate mutex poisoned")
                 .record_rotated(started_at_epoch_s);
@@ -1636,7 +1658,8 @@ async fn rotate_coordinator_for_context_size(
                 "coordinator size rotation deferred: session left running"
             );
             server_state
-                .coordinator.size_rotation_gate
+                .coordinator
+                .size_rotation_gate
                 .lock()
                 .expect("coordinator size rotation gate mutex poisoned")
                 .record_failure(started_at_epoch_s);

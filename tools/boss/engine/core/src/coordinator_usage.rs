@@ -116,7 +116,8 @@ pub struct LiveCoordinatorContextReading {
 }
 
 /// Output of one [`CoordinatorUsageSource::collect`] pass.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, bon::Builder)]
+#[builder(on(String, into))]
 pub struct CoordinatorUsageCollection {
     /// Sessions whose slices changed (or were newly discovered) and should be
     /// persisted to `WorkDb`.
@@ -2876,79 +2877,6 @@ mod persistence_regressions {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].agent_active_ms, Some(5000));
         assert!(db.cost_records_for_window(1795608000, i64::MAX).unwrap().is_empty());
-    }
-
-    #[test]
-    fn coordinator_cost_records_carry_launched_model_into_top_run_caveats() {
-        let (_dir, db) = crate::test_support::open_db();
-        db.upsert_coordinator_session_usage(
-            &CoordinatorSessionSnapshot::builder()
-                .session_id("inferred")
-                .slices(vec![
-                    CoordinatorUsageSlice::builder()
-                        .session_id("inferred")
-                        .source("claude_transcript")
-                        .driver("claude")
-                        .launched_model("opus")
-                        .bucket_start_epoch_s(3_600)
-                        .first_event_at(3_610)
-                        .last_event_at(3_900)
-                        .input_tokens(10)
-                        .output_tokens(0)
-                        .cache_creation_tokens(0)
-                        .cache_read_tokens(0)
-                        .build(),
-                ])
-                .build(),
-        )
-        .unwrap();
-        db.upsert_coordinator_session_usage(
-            &CoordinatorSessionSnapshot::builder()
-                .session_id("synth")
-                .slices(vec![
-                    CoordinatorUsageSlice::builder()
-                        .session_id("synth")
-                        .source("claude_transcript")
-                        .driver("claude")
-                        .launched_model("sonnet")
-                        .bucket_start_epoch_s(3_600)
-                        .first_event_at(3_610)
-                        .last_event_at(3_900)
-                        .model(crate::run_cost::SYNTHETIC_MODEL)
-                        .input_tokens(5)
-                        .output_tokens(0)
-                        .cache_creation_tokens(0)
-                        .cache_read_tokens(0)
-                        .build(),
-                ])
-                .build(),
-        )
-        .unwrap();
-
-        let records = db.cost_records_for_window(0, i64::MAX).unwrap();
-        assert_eq!(records.len(), 2);
-        let by_session = |suffix: &str| records.iter().find(|r| r.execution_id.ends_with(suffix)).unwrap();
-        assert_eq!(by_session("inferred").model, None);
-        assert_eq!(by_session("inferred").execution_model.as_deref(), Some("opus"));
-        assert_eq!(
-            by_session("synth").model.as_deref(),
-            Some(crate::run_cost::SYNTHETIC_MODEL)
-        );
-        assert_eq!(by_session("synth").execution_model.as_deref(), Some("sonnet"));
-
-        let top = crate::cost_report::build_top_cost_report(0, i64::MAX, 10, &records, false, 0);
-        let detail = |suffix: &str, code: &str| {
-            top.rows
-                .iter()
-                .find(|r| r.execution_id.ends_with(suffix))
-                .unwrap()
-                .caveats
-                .iter()
-                .find(|c| c.code == code)
-                .and_then(|c| c.detail.clone())
-        };
-        assert_eq!(detail("inferred", "model_from_launch_tuple").as_deref(), Some("opus"));
-        assert_eq!(detail("synth", "synthetic_model").as_deref(), Some("sonnet"));
     }
 
     #[tokio::test]

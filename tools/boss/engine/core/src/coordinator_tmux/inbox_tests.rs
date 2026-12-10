@@ -518,3 +518,18 @@ fn relay_launch_command_appends_autocompact_only_when_requested() {
         "treated launch must append --autocompact '150k' without altering any other flag"
     );
 }
+
+#[test]
+fn relay_launch_command_preserves_effort_with_autocompact() {
+    let input = Path::new("/tmp/boss-session.coordinator-input");
+    let effort = relay_launch_command_with_effort(input, "claude", "opus", Some("high"));
+    let combined = relay_launch_command_with_effort_and_autocompact(
+        input,
+        "claude",
+        "opus",
+        Some("high"),
+        Some(COORDINATOR_AUTO_COMPACT_WINDOW),
+    );
+    assert!(combined.contains("--effort 'high'"));
+    assert_eq!(combined, format!("{effort} --autocompact '150k'"));
+}
