@@ -1248,6 +1248,13 @@ fn tag_cases() -> Vec<TagCase> {
             },
             expected_tag: "run_history",
         },
+        TagCase {
+            label: "ReviewYieldReport",
+            event: FrontendEvent::ReviewYieldReport {
+                report: review_yield_report(),
+            },
+            expected_tag: "review_yield_report",
+        },
         // --- Planner / project lifecycle ---
         TagCase {
             label: "PlannerRunsList",
@@ -2365,6 +2372,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::TokenUsageRows { .. }
         | FrontendEvent::TokenUsageSeries { .. }
         | FrontendEvent::RunHistory { .. }
+        | FrontendEvent::ReviewYieldReport { .. }
         | FrontendEvent::PlannerRunsList { .. }
         | FrontendEvent::PlanProjectResult { .. }
         | FrontendEvent::ReleaseProjectResult { .. }

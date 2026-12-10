@@ -165,6 +165,7 @@ mod comment_commands;
 mod conflict_rebase;
 mod coordinator;
 mod cost_cmds;
+mod cost_review_yield;
 mod data;
 mod decision_commands;
 mod dependency_filter_args;
