@@ -2,6 +2,25 @@
 //! Clearing policy lives in [`super::attention_lifecycle`]; filing stays with producers.
 //! References to producer functions and policy types below refer to engine core.
 
+/// Declares every `work_attention_items.kind` constant and, from the same
+/// list, [`ALL_ATTENTION_KINDS`].
+///
+/// This is the single place an attention kind is declared: the constants and
+/// the slice are generated together, so neither can drift from the other. The
+/// tests in this module require every entry to have an
+/// [`attention_lifecycle::ATTENTION_LIFECYCLES`](super::attention_lifecycle::ATTENTION_LIFECYCLES)
+/// registration and every registration to be declared here. Declare new kinds
+/// inside the invocation below, never as a bare `pub const`.
+macro_rules! declare_attention_kinds {
+    ($($(#[$meta:meta])* pub const $name:ident: &str = $value:literal;)+) => {
+        $($(#[$meta])* pub const $name: &str = $value;)+
+
+        /// Every attention kind declared in this module, in declaration order.
+        pub const ALL_ATTENTION_KINDS: &[&str] = &[$($name),+];
+    };
+}
+
+declare_attention_kinds! {
 /// Filed when a Merge click's rebase-then-merge sequence fails after the card
 /// has already left its CI block, so no card detail can carry the failure.
 /// Lowered when a later merge request is accepted (see
@@ -328,18 +347,6 @@ pub const WORKER_BLOCKED_ATTENTION_KIND: &str = "worker_blocked";
 /// Attention kind filed when a lease is kept because a gate failed.
 pub const LEASE_UNRELEASED_ATTENTION_KIND: &str = "workspace_lease_unreleased";
 
-/// Legacy kept-lease title used as durable retry evidence.
-pub const LEASE_PROCESS_CLEANUP_TITLE: &str = "Workspace recovery needs process cleanup";
-
-/// Legacy kept-lease title used as durable retry evidence.
-pub const LEASE_RELEASE_UNCONFIRMED_TITLE: &str = "Workspace recovery could not release its lease";
-
-/// Legacy kept-lease title used as durable retry evidence.
-pub const LEASE_REMOTE_PROCESS_CLEANUP_TITLE: &str = "Remote workspace recovery needs process cleanup";
-
-/// Legacy kept-lease title used as durable retry evidence.
-pub const LEASE_PRESERVATION_FAILED_TITLE: &str = "Workspace recovery could not preserve unpublished work";
-
 /// Confirms that a release attempt passed the pane gate and was kept by occupancy.
 pub const LEASE_OCCUPANCY_KEPT_ATTENTION_KIND: &str = "workspace_lease_occupancy_kept";
 
@@ -612,124 +619,62 @@ pub const FOREIGN_PR_REFUSED_ATTENTION_KIND: &str = "foreign_pr_binding_refused"
 /// A declared finalize has remained stuck despite retries.
 pub const RUN_DONE_FINALIZE_STUCK_ATTENTION_KIND: &str = "run_done_finalize_stuck";
 
+/// `work_attention_items.kind` filed against each execution held by a durable
+/// driver-credential failure. A fresh authenticated provider probe resolves
+/// it. Declared here, with every other kind, so the lifecycle registry check
+/// covers it; `work-db` re-exports it for the credential-hold code.
+pub const DRIVER_CREDENTIAL_ATTENTION_KIND: &str = "driver_credentials_unavailable";
+}
+
+/// Legacy kept-lease title used as durable retry evidence.
+pub const LEASE_PROCESS_CLEANUP_TITLE: &str = "Workspace recovery needs process cleanup";
+
+/// Legacy kept-lease title used as durable retry evidence.
+pub const LEASE_RELEASE_UNCONFIRMED_TITLE: &str = "Workspace recovery could not release its lease";
+
+/// Legacy kept-lease title used as durable retry evidence.
+pub const LEASE_REMOTE_PROCESS_CLEANUP_TITLE: &str = "Remote workspace recovery needs process cleanup";
+
+/// Legacy kept-lease title used as durable retry evidence.
+pub const LEASE_PRESERVATION_FAILED_TITLE: &str = "Workspace recovery could not preserve unpublished work";
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attention_lifecycle::{ATTENTION_LIFECYCLES, lifecycle_for};
+    use crate::attention_lifecycle::ATTENTION_LIFECYCLES;
+    use std::collections::BTreeSet;
 
-    /// Keep the shared producer constants and lifecycle registry in sync.
-    /// Covers the constants in this module, not constants in other crates.
-    /// Naming each constant catches renames; the count catches extra entries.
+    fn duplicates<'a>(kinds: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+        let mut seen = BTreeSet::new();
+        kinds.into_iter().filter(|kind| !seen.insert(*kind)).collect()
+    }
+
     #[test]
-    fn every_attention_kind_constant_in_the_crate_is_registered() {
-        let declared = [
-            PR_REVIEW_HELD_REVISION_UNPLACEABLE_ATTENTION_KIND,
-            REVIEW_OUTCOMES_NOT_SUBMITTED_ATTENTION_KIND,
-            ABANDONED_EXECUTION_BOOKMARK_ATTENTION_KIND,
-            ANSWER_AGENT_STRANDED_ATTENTION_KIND,
-            PROBE_UNDELIVERED_ATTENTION_KIND,
-            PROGRESS_INGRESS_UNRECOVERABLE_ATTENTION_KIND,
-            UNOBSERVED_COMMAND_ATTENTION_KIND,
-            UNOBSERVED_COMMAND_OVERFLOW_ATTENTION_KIND,
-            FOREIGN_PR_REFUSED_ATTENTION_KIND,
-            RUN_DONE_FINALIZE_STUCK_ATTENTION_KIND,
-            RUN_UNDECLARED_ATTENTION_KIND,
-            RUN_DONE_AUDIT_FLAGGED_ATTENTION_KIND,
-            RUN_DONE_BLOCKED_ATTENTION_KIND,
-            NUDGE_BREAKER_ATTENTION_KIND,
-            REVIEW_RESULT_GIVEUP_ATTENTION_KIND,
-            DRIVER_TERMINAL_ERROR_ATTENTION_KIND,
-            REVISION_NO_OP_ATTENTION_KIND,
-            MID_TURN_REAP_ATTENTION_KIND,
-            REMOTE_COLLECTION_FAILED_ATTENTION_KIND,
-            CHAIN_SERIALIZED_STALL_ATTENTION_KIND,
-            DISPATCH_WAIT_UNCLASSIFIED_ATTENTION_KIND,
-            PANE_SPAWN_FAILED_ATTENTION_KIND,
-            ANSWER_AGENT_READY_AGE_ATTENTION_KIND,
-            ENVELOPE_OVERRUN_ATTENTION_KIND,
-            EXECUTION_BOOKMARK_RECOVERY_FAILED_ATTENTION_KIND,
-            PRESERVED_WORK_NOT_RESTAGED_ATTENTION_KIND,
-            PRESERVED_WORK_ARCHIVED_ATTENTION_KIND,
-            PRESERVED_WORK_NEEDS_INSPECTION_ATTENTION_KIND,
-            LEGACY_STORE_CLEANUP_FAILED_ATTENTION_KIND,
-            REVISION_CHAIN_RECOVERY_BLOCKED_ATTENTION_KIND,
-            EXECUTION_BOOKMARK_CREATE_FAILED_ATTENTION_KIND,
-            EXECUTION_BOOKMARK_RECOVERY_RETIRED_ATTENTION_KIND,
-            HUNG_WORKER_ATTENTION_KIND,
-            HUSK_BREAKER_ATTENTION_KIND,
-            POOL_CLAIM_TEARDOWN_ATTENTION_KIND,
-            PROPOSAL_CHANNEL_ERROR_ATTENTION_KIND,
-            REMOTE_WORKER_DIED_ATTENTION_KIND,
-            DRIVER_START_ATTENTION_KIND,
-            LIVENESS_UNDETERMINABLE_ATTENTION_KIND,
-            SPOKE_ASSIGNMENT_IN_DOUBT_ATTENTION_KIND,
-            SPAWN_CAPABILITY_ATTENTION_KIND,
-            STALE_WORKER_ATTENTION_KIND,
-            TMUX_ADOPTION_SCHEMA_SKEW_ATTENTION_KIND,
-            TMUX_LEGACY_LABEL_SERVER_ATTENTION_KIND,
-            WORKER_ESCALATION_ATTENTION_KIND,
-            WORKER_BLOCKED_ATTENTION_KIND,
-            LEASE_UNRELEASED_ATTENTION_KIND,
-            LEASE_OCCUPANCY_KEPT_ATTENTION_KIND,
-            LEASE_RECOVERY_UNAVAILABLE_ATTENTION_KIND,
-            LEASE_RELEASE_FAILED_ATTENTION_KIND,
-            UNOWNED_OCCUPANTS_RELEASED_ATTENTION_KIND,
-            ATTENTION_KIND_ABANDONED_BRANCH_NO_PR,
-            CI_REMEDIATION_EXHAUSTED_ATTENTION_KIND,
-            DEFERRED_SCOPE_ATTENTION_KIND,
-            DIRECT_MERGE_PUSH_RESTRICTION_ATTENTION_KIND,
-            MERGED_PARENT_DELETION_SIGNOFF_ATTENTION_KIND,
-            PR_REVIEW_DIED_ATTENTION_KIND,
-            QUEUE_CI_CONTRACT_ERROR_ATTENTION_KIND,
-            TRUNK_QUEUE_UNREACHABLE_ATTENTION_KIND,
-            TRUNK_TOKEN_REJECTED_ATTENTION_KIND,
-            TRUNK_QUEUE_NOT_RUNNING_ATTENTION_KIND,
-            TRUNK_QUEUE_ENTRY_CANCELLED_ATTENTION_KIND,
-            TRUNK_QUEUE_MERGE_FAILURE_ATTENTION_KIND,
-            TRUNK_QUEUE_RESUBMIT_STALLED_ATTENTION_KIND,
-            PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
-            PR_REVIEW_BATCH_STALE_ATTENTION_KIND,
-            PR_REVIEW_REPORTED_MEMBER_LIVE_ATTENTION_KIND,
-            REVIEW_VERDICT_BATCH_NOT_APPLYING_ATTENTION_KIND,
-            CHURN_GUARD_PARKED_ATTENTION_KIND,
-            WORKSPACE_POSITIONING_REFUSED,
-            LOCKFILE_REGENERATION_FAILED_ATTENTION_KIND,
-            DISPATCH_STAGE_STALLED_ATTENTION_KIND,
-            ATTENTION_KIND_RECOVERY_PERMANENT,
-            ATTENTION_KIND_RECOVERY_EXHAUSTED,
-            REPO_UNRESOLVED_ATTENTION_KIND,
-            REVISION_ARCHIVED_ATTENTION_KIND,
-            FOLLOWUP_ATTENTION_KIND,
-            QUESTION_ATTENTION_KIND,
-            COMPLETION_WITH_BOUND_PR_ATTENTION_KIND,
-            EXTERNAL_TRACKER_AUTH_FAILED_ATTENTION_KIND,
-            EXTERNAL_TRACKER_TOKEN_REVOKED_ATTENTION_KIND,
-            EXTERNAL_TRACKER_TRANSIENT_ERRORS_ATTENTION_KIND,
-            EXTERNAL_TRACKER_REMOVED_UPSTREAM_ATTENTION_KIND,
-            EXTERNAL_TRACKER_PERMISSION_DENIED_ATTENTION_KIND,
-            LEGACY_PANE_DEATH_RECONCILE_ATTENTION_KIND,
-            REVIEW_DESIGN_DOC_UNRESOLVED_ATTENTION_KIND,
-            ATTENTION_KIND_PR_BINDING_REPAIR,
-            ATTENTION_KIND_PR_BINDING_UNRESOLVED,
-            CI_MERGE_REBASE_FAILED_ATTENTION_KIND,
-            CONFLICT_REMEDIATION_STOPPED_ATTENTION_KIND,
-            PR_BASE_REFUSED,
-            PR_MERGED_UNSUPPORTED_BASE,
-            LEGACY_QUESTION_RESUME_DISPATCH_FAILED_ATTENTION_KIND,
-            DRIVER_ALLOCATION_REFUSED_ATTENTION_KIND,
-            ATTENTION_KIND_ABANDONED_BRANCH_PR_BASE_UNREADABLE,
-            RUN_BUDGET_OVERRUN_ATTENTION_KIND,
-            REVIEW_HELD_BACK_REJECTIONS_ATTENTION_KIND,
-            ENGINE_HEALTH_COORDINATOR_RESTART_ATTENTION_KIND,
-            ENGINE_HEALTH_COORDINATOR_RESTART_CHURN_ATTENTION_KIND,
-            ENGINE_HEALTH_TMUX_ATTENTION_KIND,
-            PR_REVIEW_HELD_REVISION_UNPLACEABLE_ATTENTION_KIND,
-            REVIEW_OUTCOMES_NOT_SUBMITTED_ATTENTION_KIND,
-        ];
-        for kind in declared {
-            assert!(lifecycle_for(kind).is_some(), "attention kind {kind} has no lifecycle");
-        }
-        // `driver_credentials_unavailable` is declared in work-db, not this crate.
-        assert_eq!(declared.len() + 1, ATTENTION_LIFECYCLES.len());
+    fn declared_attention_kinds_are_unique() {
+        let repeated = duplicates(ALL_ATTENTION_KINDS.iter().copied());
+        assert!(
+            repeated.is_empty(),
+            "attention kinds declared more than once: {repeated:?}"
+        );
+    }
+
+    /// `ALL_ATTENTION_KINDS` is generated from the same invocation that
+    /// declares the constants, so this compares the declaration list with the
+    /// lifecycle registry directly: no hand-written list, no count offsets.
+    #[test]
+    fn every_declared_attention_kind_is_registered_and_every_registration_is_declared() {
+        let declared: BTreeSet<&str> = ALL_ATTENTION_KINDS.iter().copied().collect();
+        let registered: BTreeSet<&str> = ATTENTION_LIFECYCLES.iter().map(|entry| entry.kind).collect();
+
+        let unregistered: Vec<_> = declared.difference(&registered).collect();
+        assert!(
+            unregistered.is_empty(),
+            "attention kinds declared in `attention_kinds` but missing from `ATTENTION_LIFECYCLES`: {unregistered:?}",
+        );
+        let undeclared: Vec<_> = registered.difference(&declared).collect();
+        assert!(
+            undeclared.is_empty(),
+            "kinds registered in `ATTENTION_LIFECYCLES` but not declared in `declare_attention_kinds!`: {undeclared:?}",
+        );
     }
 }

@@ -159,7 +159,7 @@ const fn entry(kind: &'static str, cleared_by: ClearedBy, rationale: &'static st
 /// `every_registered_kind_is_declared_once` below pins the table itself.
 pub const ATTENTION_LIFECYCLES: &[AttentionLifecycle] = &[
     entry(
-        "driver_credentials_unavailable",
+        DRIVER_CREDENTIAL_ATTENTION_KIND,
         ClearedBy::ProducerReconciles,
         "A fresh authenticated provider probe clears the driver hold and resolves its execution attentions; another driver starting work is not evidence of recovery.",
     ),
@@ -788,6 +788,14 @@ pub const ATTENTION_LIFECYCLES: &[AttentionLifecycle] = &[
         ClearedBy::HumanDecision,
         "An operator work queue, not a failure signal: pending followup proposals wait for the \
          human batch-accept gesture and outlive their execution by design.",
+    ),
+    entry(
+        EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND,
+        ClearedBy::HumanDecision,
+        "Records that an auto-applied escalation was honoured at `max`, a level normally reserved for \
+         planning. The escalation already took effect and the run was released for redispatch, so no \
+         later run can supply contradicting evidence; the notice exists so a human sees the spend and \
+         can judge whether it was warranted.",
     ),
     entry(
         QUESTION_ATTENTION_KIND,
