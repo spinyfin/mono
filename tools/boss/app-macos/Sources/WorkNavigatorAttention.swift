@@ -13,6 +13,7 @@ struct WorkNavigatorAttention: View {
     }
 
     var body: some View {
+        let _ = NavigatorWorkCounters.shared.record(.attentionBody)
         let entries = Self.entries(for: context)
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -45,13 +46,20 @@ struct WorkNavigatorAttention: View {
                     question: presentation,
                     onAnswer: { context.model.answerOperatorQuestion(for: task, answer: $0) },
                     onDismiss: { context.model.dismissOperatorQuestion(for: task) },
-                    onOpenWorkItem: { context.model.selectNavigatorRoot($0) }
+                    onOpenWorkItem: { context.model.selectNavigatorRoot($0) },
+                    answers: context.drafts?.answers(for: presentation.questionID)
                 )
                 .disabled(context.isReadOnly)
             case .group(let group):
-                OwnedAttentionGroupBody(group: group)
-                    .environmentObject(context.model)
-                    .disabled(context.isReadOnly)
+                if let drafts = context.drafts {
+                    AttentionGroupBody(model: context.model, group: group, promptDrafts: drafts.prompts(for: group))
+                        .environmentObject(context.model)
+                        .disabled(context.isReadOnly)
+                } else {
+                    OwnedAttentionGroupBody(model: context.model, group: group)
+                        .environmentObject(context.model)
+                        .disabled(context.isReadOnly)
+                }
             case .openInput(let activity):
                 NavigatorOpenInputBody(activity: activity, model: context.model)
                     .disabled(context.isReadOnly)
@@ -165,7 +173,7 @@ struct WorkNavigatorAttention: View {
     }
 }
 
-enum NavigatorAttentionEntry: Identifiable {
+enum NavigatorAttentionEntry: Identifiable, Equatable {
     case question(WorkTask, OperatorQuestionPresentation)
     case group(AttentionGroup)
     case openInput(NavigatorActivity)

@@ -4,24 +4,32 @@ import SwiftUI
 /// Section membership and the status explanation come from the engine.
 struct WorkNavigatorReview: View {
     let context: NavigatorDetailContext
-    @ObservedObject private var model: ChatViewModel
-    @ObservedObject private var guides: NavigatorReviewGuideStore
+    private let model: ChatViewModel
+    @StateObject private var activeState: WorkPresentationValue<Bool>
+    @StateObject private var guideState: WorkPresentationValue<NavigatorReviewGuideStore.Reader?>
 
     init(context: NavigatorDetailContext) {
         self.context = context
         model = context.model
-        guides = context.model.navigatorReviewGuides
+        _activeState = StateObject(wrappedValue: WorkPresentationValue(updates: context.model.presentationUpdates) {
+            context.model.navigator.tab == .review
+        })
+        let store = context.model.navigatorReviewGuides
+        let id = context.root.id
+        _guideState = StateObject(wrappedValue: WorkPresentationValue(
+            initial: store.readers[id], publisher: store.$readers.map { $0[id] }
+        ))
     }
 
     static func register(in registry: inout NavigatorDetailRegistry) {
         registry.register(.review) { AnyView(WorkNavigatorReview(context: $0)) }
     }
 
-    private var isActive: Bool { model.navigator.tab == .review }
+    private var isActive: Bool { context.isActive ?? activeState.value }
     var actionsDisabled: Bool { context.isReadOnly || !model.isConnected }
     private var root: WorkTask { context.root }
     private var reader: NavigatorReviewGuideStore.Reader? {
-        guides.readers[root.id].flatMap { $0.prURL == root.prURL ? $0 : nil }
+        guideState.value.flatMap { $0.prURL == root.prURL ? $0 : nil }
     }
     private var content: ReviewGuideVersionContent? { reader?.content }
     private var artifact: CommentArtifactRef? {
@@ -29,6 +37,7 @@ struct WorkNavigatorReview: View {
     }
 
     var body: some View {
+        let _ = NavigatorWorkCounters.shared.record(.reviewBody)
         VStack(alignment: .leading, spacing: 6) {
             actions
             guide
@@ -53,6 +62,7 @@ struct WorkNavigatorReview: View {
             guard isActive else { return }
             if model.attachmentsByTaskID[root.id] == nil { model.loadAttachments(taskId: root.id) }
         }
+        .onDisappear { model.reviewGuideSurfaceClosed(rootTaskID: root.id) }
         .accessibilityIdentifier("navigator-review")
     }
 
@@ -166,12 +176,16 @@ struct WorkNavigatorReview: View {
 struct NavigatorReviewHistory: View {
     let model: ChatViewModel
     let root: WorkTask
-    @ObservedObject private var guides: NavigatorReviewGuideStore
+    @StateObject private var guideState: WorkPresentationValue<NavigatorReviewGuideStore.Reader?>
 
     init(model: ChatViewModel, root: WorkTask) {
         self.model = model
         self.root = root
-        guides = model.navigatorReviewGuides
+        let store = model.navigatorReviewGuides
+        let id = root.id
+        _guideState = StateObject(wrappedValue: WorkPresentationValue(
+            initial: store.readers[id], publisher: store.$readers.map { $0[id] }
+        ))
     }
 
     var body: some View {
@@ -191,7 +205,7 @@ struct NavigatorReviewHistory: View {
     }
 
     var viewedVersions: [ReviewGuideVersionContent] {
-        guard let reader = guides.readers[root.id], reader.prURL == root.prURL else { return [] }
+        guard let reader = guideState.value, reader.prURL == root.prURL else { return [] }
         return reader.versions
     }
 

@@ -8,9 +8,8 @@ struct WorkNavigatorHistory: View {
     private var root: WorkTask { context.root }
     private var family: [WorkTask] { model.navigatorFamily(of: root) }
 
-    // History stays mounted with the selected detail so it can prefetch.
-    // The consumer stays registered while another tab is visible; invalidations
-    // mark the cache stale until this tab is shown, and reconnect reloads it.
+    // The detail owns a data-only prefetch consumer while History is hidden.
+    // This visible consumer enables live invalidations until the tab closes.
     var executionsList: WorkExecutionsList {
         WorkExecutionsList(
             model: model,
@@ -21,6 +20,7 @@ struct WorkNavigatorHistory: View {
     }
 
     var body: some View {
+        let _ = NavigatorWorkCounters.shared.record(.historyBody)
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if let origin = root.followupOriginDescription {

@@ -20,7 +20,7 @@ import Textual
 /// guide freshness — a stale/refreshing/failed guide banner is informational
 /// only and never disables the merge control below it.
 struct ReviewGuideViewerHeader: View {
-    @ObservedObject var chatModel: ChatViewModel
+    let chatModel: ChatViewModel
     @ObservedObject private var drafts: GuideCommentDrafts
 
     /// `findingsInitiallyExpanded` seeds the addendum disclosure. The
@@ -80,6 +80,13 @@ struct ReviewGuideViewerHeader: View {
     }
 
     var body: some View {
+        WorkPresentationContent(model: chatModel, read: {
+            ReviewHeaderValue(model: chatModel, rootID: rootTaskId, seriesID: displayedSeriesId, inline: inlineGuide != nil)
+        }) { _ in content }
+        .id([rootTaskId, displayedSeriesId ?? ""])
+    }
+
+    @ViewBuilder private var content: some View {
         if let task = chatModel.task(withID: rootTaskId) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .center, spacing: 8) {

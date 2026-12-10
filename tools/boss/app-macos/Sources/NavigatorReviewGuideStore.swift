@@ -11,7 +11,7 @@ final class NavigatorReviewGuideStore: ObservableObject {
         case failed(String)
     }
 
-    struct Reader {
+    struct Reader: Equatable {
         let prURL: String?
         let versionID: String
         var requestID: String?

@@ -251,6 +251,106 @@ final class NavigatorPerformanceTests: XCTestCase {
         XCTAssertEqual(model.navigator.scrollByScope[scope], ids[5])
     }
 
+    func testSelectedDetailIgnoresUnrelatedPublishesOnEveryTab() async throws {
+        let model = largeBoard()
+        model.navigationMode = .work
+        model.setWorkViewMode(.navigator)
+        let id = try XCTUnwrap(model.navigatorVisibleRows.first?.id)
+        model.selectNavigatorRoot(id)
+        model.navigator.tabs = Set(NavigatorDetailSlot.allCases)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1400, height: 900),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: WorkAreaProbe(model: model))
+        window.contentView = host
+        defer { window.contentView = nil }
+        try await settle(model, host)
+        let mounted = NavigatorWorkCounters.shared.drain()
+        XCTAssertGreaterThan(mounted[.detailBody, default: 0], 0)
+        XCTAssertGreaterThan(mounted[.activityBody, default: 0], 0)
+        for kind: NavigatorWork in [.attentionBody, .reviewBody, .historyBody] {
+            XCTAssertEqual(mounted[kind, default: 0], 0, "Unvisited tabs must not be built")
+        }
+        for tab in NavigatorDetailSlot.allCases {
+            model.navigator.tab = tab
+            try await settle(model, host)
+            let unrelated = try await measure("detail_unrelated_\(tab)", model, host, (0..<5).map { step in
+                {
+                    model.workErrorMessage = "Unrelated notice \(step)"
+                    model.executionsByTaskID["unrelated"] = []
+                    model.liveWorkerStates.update(states: [WorkerLiveState(
+                        slotId: 1, runId: "unrelated", model: "fixture", shellPid: 0, lastEventAt: nil,
+                        currentTool: nil, lastToolEndedAt: nil, activity: .working, liveStatus: "tick \(step)",
+                        liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true
+                    )])
+                    model.openingReviewTerminalIDs.insert("unrelated-\(step)")
+                    var other = model.task(withID: "p39-t71")!
+                    other.name = "Unrelated task \(step)"
+                    model.applyIncrementalTaskUpdate(other, isChore: false)
+                }
+            })
+            for kind: NavigatorWork in [.detailBody, .activityBody, .attentionBody, .reviewBody, .historyBody, .detailComponentBody] {
+                XCTAssertEqual(unrelated[kind, default: 0], 0, "\(tab): \(kind)")
+            }
+        }
+        var selected = try XCTUnwrap(model.task(withID: id))
+        selected.name = "Updated selected detail"
+        let relevant = try await measure("detail_selected_update", model, host, [{
+            model.applyIncrementalTaskUpdate(selected, isChore: false)
+        }])
+        XCTAssertGreaterThan(relevant[.detailBody, default: 0], 0)
+        XCTAssertGreaterThan(relevant[.historyBody, default: 0], 0)
+        XCTAssertEqual(relevant[.activityBody, default: 0], 0, "Hidden Activity waits until activation")
+        model.navigator.tab = .activity
+        try await settle(model, host)
+        XCTAssertGreaterThan(NavigatorWorkCounters.shared.drain()[.activityBody, default: 0], 0)
+    }
+
+    func testActivitySnapshotTracksLiveStateDraftsAndHiddenUpdates() throws {
+        var root = NavigatorTestFixture.task(section: "backlog")
+        root.status = "todo"
+        let model = NavigatorTestFixture.model([root])
+        model.navigationMode = .work
+        model.setWorkViewMode(.navigator)
+        model.selectNavigatorRoot(root.id)
+        model.navigator.tab = .activity
+        model.isConnected = true
+        let state = NavigatorTabState(model: model, root: root, slot: .activity)
+        model.beginNavigatorBriefEdit(root)
+        model.setNavigatorBriefText(root.id, text: "Unsaved brief")
+        model.presentationUpdates.flush()
+        XCTAssertEqual(state.value.draft?.text, "Unsaved brief")
+        XCTAssertFalse(state.value.readOnly)
+
+        model.liveWorkerStates.update(states: [WorkerLiveState(
+            slotId: 1, runId: "run", model: "fixture", shellPid: 0, lastEventAt: nil,
+            currentTool: nil, lastToolEndedAt: nil, activity: .terminated, liveStatus: nil,
+            liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true
+        )])
+        model.presentationUpdates.flush()
+        XCTAssertEqual(state.value.live["run"]?.activity, .terminated)
+
+        model.navigator.tab = .history
+        model.presentationUpdates.flush()
+        XCTAssertFalse(state.value.active)
+        XCTAssertFalse(state.value.paneActive)
+        var publications = 0
+        let subscription = state.objectWillChange.sink { publications += 1 }
+        root.description = "Updated brief from the engine"
+        model.applyIncrementalTaskUpdate(root, isChore: false)
+        model.isConnected = false
+        model.presentationUpdates.flush()
+        XCTAssertEqual(publications, 0, "Hidden Activity defers its rendering work")
+
+        model.navigator.tab = .activity
+        model.presentationUpdates.flush()
+        XCTAssertEqual(state.value.root.description, root.description)
+        XCTAssertEqual(state.value.draft?.text, "Unsaved brief")
+        XCTAssertTrue(state.value.readOnly)
+        XCTAssertTrue(state.value.active)
+        XCTAssertEqual(publications, 1, "Activation catches up before rendering")
+        withExtendedLifetime(subscription) {}
+    }
+
     /// Allows SwiftUI to diff the rows it has mounted, far below one pass over
     /// the 2,880 on the board.
     private nonisolated static let mountedRowComparisons = 200

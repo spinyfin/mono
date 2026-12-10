@@ -137,7 +137,7 @@ struct AttentionGroupCard: View {
             cardHeader
             if isExpanded {
                 Divider()
-                AttentionGroupBody(group: group, promptDrafts: $promptDrafts, onPromptBinding: onPromptBinding)
+                AttentionGroupBody(model: model, group: group, promptDrafts: $promptDrafts, onPromptBinding: onPromptBinding)
             }
         }
         .onAppear { onExpansionBinding?($isExpanded) }
@@ -281,12 +281,13 @@ struct AttentionGroupCard: View {
 /// layout). `AttentionGroupCard` passes its own store so collapse can
 /// drop the body without losing typed text.
 struct OwnedAttentionGroupBody: View {
+    let model: ChatViewModel
     let group: AttentionGroup
     @State private var promptDrafts: [String: AttentionPromptDraft] = [:]
 
     var body: some View {
         AttentionGroupBody(
-            group: group,
+            model: model, group: group,
             promptDrafts: $promptDrafts
         )
     }
@@ -296,7 +297,7 @@ struct OwnedAttentionGroupBody: View {
 /// the design-doc panel and Navigator Attention all use this so answering
 /// here is the same `AnswerAttention` / `ActionAttentionGroup` path.
 struct AttentionGroupBody: View {
-    @EnvironmentObject private var model: ChatViewModel
+    let model: ChatViewModel
     let group: AttentionGroup
     /// Parent-owned drafts, keyed by attention id. Seeded from the
     /// persisted answer; flushed to the engine on submit.
@@ -307,10 +308,17 @@ struct AttentionGroupBody: View {
     private var answeredCount: Int { members.filter(\.isAnswered).count }
 
     var body: some View {
+        WorkPresentationContent(model: model, read: {
+            AttentionGroupValue(members: members, error: model.attentionAnswerError(forGroup: group.id))
+        }) { _ in content }
+        .id(group.id)
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: 12) {
             ForEach(members) { member in
                 AttentionMemberRow(
-                    group: group,
+                    model: model, group: group,
                     member: member,
                     promptDraft: promptBinding(for: member)
                 )
@@ -425,7 +433,7 @@ struct AttentionPromptDraft: Equatable {
 
 /// One member row: the kind-appropriate inline control plus a skip affordance.
 struct AttentionMemberRow: View {
-    @EnvironmentObject private var model: ChatViewModel
+    let model: ChatViewModel
     let group: AttentionGroup
     let member: Attention
     @Binding var promptDraft: String

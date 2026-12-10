@@ -90,7 +90,7 @@ enum BossNavigatorAttentionCapture {
                     )
                 }
                 labeled("Attention group") {
-                    OwnedAttentionGroupBody(group: group)
+                    OwnedAttentionGroupBody(model: model, group: group)
                         .environmentObject(model)
                 }
             }

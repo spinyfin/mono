@@ -5,6 +5,42 @@ import XCTest
 
 @MainActor
 final class NavigatorAttentionTests: XCTestCase {
+    func testUnsubmittedPromptSurvivesTabUnmount() throws {
+        let group = makeGroup(id: "group", taskID: "root")
+        let root = makeRoot(actions: [attentionAction(id: group.id, task: "root")])
+        let model = model([root], groups: [group])
+        model.setWorkViewMode(.navigator)
+        model.selectNavigatorRoot(root.id)
+        model.navigator.tab = .attention
+        var stores: [NavigatorDetailDrafts] = []
+        var registry = NavigatorDetailRegistry()
+        registry.register(.attention) { context in
+            stores.append(context.drafts!)
+            return AnyView(Text("Attention probe"))
+        }
+        let host = NSHostingView(rootView: WorkNavigatorDetail(model: model, registry: registry))
+        host.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        func settle() {
+            model.presentationUpdates.flush()
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+        settle()
+        let store = try XCTUnwrap(stores.last)
+        store.prompts(for: group).wrappedValue = ["member": AttentionPromptDraft(
+            text: "Unsubmitted answer", base: nil, baseState: "open"
+        )]
+        model.navigator.tab = .history
+        settle()
+        model.navigator.tab = .attention
+        settle()
+        let remounted = try XCTUnwrap(stores.last)
+        XCTAssertGreaterThanOrEqual(stores.count, 2, "Attention must build again after being unmounted")
+        XCTAssertTrue(store === remounted)
+        XCTAssertEqual(remounted.prompts(for: group).wrappedValue["member"]?.text, "Unsubmitted answer")
+        withExtendedLifetime(host) {}
+    }
+
     func testAllAnswerTypesResolveFromEngineActions() throws {
         let yesNo = makeQuestion(id: "oq_yes", type: .yesNo)
         let split = makeQuestion(
@@ -213,7 +249,7 @@ final class NavigatorAttentionTests: XCTestCase {
         let groupModel = model([makeRoot(actions: [attentionAction(id: group.id, task: "root")])],
                                groups: [group], members: [member])
         try capture(
-            OwnedAttentionGroupBody(group: group)
+            OwnedAttentionGroupBody(model: groupModel, group: group)
                 .environmentObject(groupModel),
             name: "navigator-attention-group"
         )
@@ -737,9 +773,9 @@ final class NavigatorAttentionTests: XCTestCase {
         let model = model([makeRoot(actions: [attentionAction(id: group.id, task: "root")])],
                           groups: [group], members: [member])
         let size = CGSize(width: 520, height: 280)
-        let plain = try render(OwnedAttentionGroupBody(group: group).environmentObject(model), size: size)
+        let plain = try render(OwnedAttentionGroupBody(model: model, group: group).environmentObject(model), size: size)
         model.attentionAnswerErrorByGroupID[group.id] = "group is already actioned"
-        let failed = try render(OwnedAttentionGroupBody(group: group).environmentObject(model), size: size)
+        let failed = try render(OwnedAttentionGroupBody(model: model, group: group).environmentObject(model), size: size)
         XCTAssertEqual(redPixels(plain), 0)
         XCTAssertGreaterThan(redPixels(failed), 20)
     }
