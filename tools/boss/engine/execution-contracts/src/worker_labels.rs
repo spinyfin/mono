@@ -1,7 +1,7 @@
 //! Slot display labels for dispatch JSON and `bossctl dispatch diagnose`.
 
 use boss_protocol::DispatchPool;
-use boss_protocol::worker_identity::{WorkerSlotIdentity, WorkerSlotPool};
+use boss_protocol::worker_identity::{WorkerSlotIdentity, WorkerSlotPool, is_overflow_slot};
 
 use crate::{MAX_WORKER_POOL_SIZE, WORKER_PAGE_SIZE};
 
@@ -29,11 +29,14 @@ pub fn worker_page_label(slot_id: u8) -> Option<String> {
 }
 
 /// User-facing pool name for a legacy slot (`"interactive"`, `"automation"`,
-/// `"review"`, `"progression"`, or `"remote"`). Used by
+/// `"overflow"`, `"review"`, `"progression"`, or `"remote"`). Used by
 /// `bossctl dispatch diagnose` to label each slot with its physical pool
 /// (including upper interactive slots 45–60 and remote virtual slots).
 pub fn worker_pool_display_label(slot_id: u8) -> Option<&'static str> {
     let identity = WorkerSlotIdentity::from_legacy_slot(slot_id)?;
+    if is_overflow_slot(slot_id) {
+        return Some("overflow");
+    }
     Some(match identity.pool {
         WorkerSlotPool::Local(DispatchPool::Main) => "interactive",
         WorkerSlotPool::Local(DispatchPool::Automation) => "automation",
@@ -88,6 +91,9 @@ mod tests {
             Some("remote")
         );
         assert_eq!(worker_pool_display_label(0), None);
-        assert_eq!(worker_pool_display_label(61), None);
+        for slot in 61u8..=68 {
+            assert_eq!(worker_pool_display_label(slot), Some("overflow"), "slot {slot}");
+        }
+        assert_eq!(worker_pool_display_label(69), None);
     }
 }
