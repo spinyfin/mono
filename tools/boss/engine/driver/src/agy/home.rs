@@ -278,23 +278,7 @@ pub fn agy_homes_root() -> PathBuf {
 }
 
 pub fn sanitize_run_id_for_home(run_id: &str) -> anyhow::Result<String> {
-    if run_id.is_empty() {
-        bail!("empty run_id refused for Boss-owned agy HOME");
-    }
-    let safe: String = run_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if safe.is_empty() {
-        bail!("run_id {run_id:?} sanitized to empty; refused for Boss-owned agy HOME");
-    }
-    Ok(safe)
+    crate::home_paths::sanitize_run_id_for_home_labeled(run_id, "agy HOME")
 }
 
 pub fn agy_run_container_for_run(run_id: &str) -> anyhow::Result<PathBuf> {

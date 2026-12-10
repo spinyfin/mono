@@ -25,6 +25,7 @@ pub use boundary_control::BoundaryControl;
 
 mod bounded_command;
 mod credentials;
+mod home_paths;
 pub use credentials::DriverCredentialsUnavailable;
 pub mod discovery;
 pub mod experiment_guards;
