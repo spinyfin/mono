@@ -483,7 +483,7 @@ fn resolve_run_launch_wiring(
 }
 
 fn worker_launch_options_in(
-    registry: &crate::driver::DriverRegistry,
+    _registry: &crate::driver::DriverRegistry,
     driver: &str,
     standard_worker: bool,
     arms: &crate::feature_flags::ExperimentArmSet,
@@ -495,42 +495,18 @@ fn worker_launch_options_in(
             && standard_worker
             && arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT))
         .then_some(crate::driver::CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS),
-        worker_output_directive: (standard_worker
-            && super::prompt::driver_has_worker_instruction_channel_in(registry, driver)
-            && arms.is_treated(crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT))
-        .then_some(super::prompt::TERSE_WORKER_OUTPUT_DIRECTIVE),
         skip_prepush_checkleft_gate: false,
         ..crate::driver::LaunchOptions::default()
     }
 }
 
-/// Build the per-launch experiment directives recorded with launch evidence,
-/// owning the single `v{N}` version formatting and channel attribution.
+/// Retired treatments produce no new directive attribution. Historical payloads
+/// remain readable through the generic launch-evidence readers.
 pub fn launch_experiment_directives(
-    driver: &dyn crate::driver::AgentDriver,
-    applications: &crate::work::TreatmentApplications,
+    _driver: &dyn crate::driver::AgentDriver,
+    _applications: &crate::work::TreatmentApplications,
 ) -> Vec<boss_protocol::LaunchExperimentDirective> {
-    let mut directives = Vec::new();
-    if applications
-        .get(crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT)
-        .is_some_and(crate::work::TreatmentApplication::is_applied)
-    {
-        let channel = driver
-            .instruction_channel()
-            .unwrap_or(crate::effort::WORKER_OUTPUT_CHANNEL_PROMPT);
-        directives.push(boss_protocol::LaunchExperimentDirective {
-            experiment: crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT.to_owned(),
-            version: Some(format!(
-                "v{}",
-                crate::feature_flags::experiment_version(
-                    crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT
-                )
-            )),
-            directive: super::prompt::TERSE_WORKER_OUTPUT_DIRECTIVE.to_owned(),
-            channel: channel.to_owned(),
-        });
-    }
-    directives
+    Vec::new()
 }
 
 /// Whether `execution_kind` / `created_via` run the CI-remediation brief: a

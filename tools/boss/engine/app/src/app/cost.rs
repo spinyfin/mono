@@ -515,6 +515,9 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
                     " It was replaced by a new version, so runs under the replacement are reported separately, under `{successor}`."
                 ));
             }
+            if key == boss_feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT {
+                note.push_str(" Retired: failure, called 2026-12-05. Recorded outcome: treatment 39 / control 56 families (binomial p=0.10); tokens per merged family 10.96M / 9.59M; mean tokens per run 17.1M / 10.5M; median tokens per run 10.5M / 8.3M; output tokens per merged family 110,458 / 103,569; cache-read tokens per merged family 19.48M / 18.27M; merge rate 74.1% / 73.2%; first CI pass 88.0% / 84.2%; median time to merge 20h 57m / 23h 50m. Narration was only 3-5% of output, with a cost-saving ceiling around 1%; per-driver groups were below the 15-family comparison gate.");
+            }
             note
         } else {
             format!(
@@ -1314,7 +1317,6 @@ mod tests {
             worker_prompt_holders,
             [
                 "blocking_waits",
-                "terse_worker_output_instructions",
                 "ci_fix_detailed_brief",
                 "ci_as_checkleft",
                 "slim_worker_brief",
@@ -1469,15 +1471,18 @@ mod tests {
             new.outcomes
                 .notes
                 .iter()
-                .all(|note| !note.contains("was closed") && !note.contains("was dropped")),
+                .any(|note| note.contains("was dropped on 2026-12-05")
+                    && note.contains("Retired: failure")
+                    && note.contains("treatment 39 / control 56")
+                    && note.contains("10.96M / 9.59M")),
             "{:?}",
             new.outcomes.notes
         );
         assert!(
             new.experiments
                 .iter()
-                .any(|entry| entry.key == "terse_worker_output_instructions" && entry.state == "off"),
-            "the new experiment is listed and ships off"
+                .all(|entry| entry.key != "terse_worker_output_instructions"),
+            "both retired experiments are absent from the live listing"
         );
     }
 

@@ -16,14 +16,13 @@ pub const AB_SPLIT_FLAG: &str = "ci_as_checkleft_ab_split";
 pub const RANK: u32 = 1000;
 
 /// Lane priority in `ExperimentLane::WorkerPrompt`, after `blocking_waits`
-/// (120), `terse_worker_output_instructions` (130), and
-/// `ci_fix_detailed_brief` (150).
+/// (120) and `ci_fix_detailed_brief` (150).
 pub const EXPERIMENT_PRIORITY: u32 = 160;
 
 pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: KEY,
-    description: "Experiment `ci_as_checkleft` (lane `worker_prompt`, held while `blocking_waits`, \
-        `terse_worker_output_instructions`, or `ci_fix_detailed_brief` is splitting). In local \
+    description: "Experiment `ci_as_checkleft` (lane `worker_prompt`, held while `blocking_waits` or \
+        `ci_fix_detailed_brief` is splitting). In local \
         repositories with Buildkite CI and a root `CHECKS.yaml`/`CHECKS.toml`, treated Standard \
         workers skip the pre-push `checkleft run` gate (both cube's push gate and the PreToolUse \
         push hook, plus the pre-push checkleft rules/prompt instructions), push directly, wait on \
@@ -80,11 +79,7 @@ mod tests {
         let key = crate::flags::ci_as_checkleft::KEY;
         let split_flag = crate::flags::ci_as_checkleft::AB_SPLIT_FLAG;
         let position = |k: &str| EXPERIMENT_REGISTRY.iter().position(|spec| spec.key == k).unwrap();
-        for earlier in [
-            BLOCKING_WAITS_EXPERIMENT,
-            TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
-            CI_FIX_DETAILED_BRIEF_EXPERIMENT,
-        ] {
+        for earlier in [BLOCKING_WAITS_EXPERIMENT, CI_FIX_DETAILED_BRIEF_EXPERIMENT] {
             assert!(
                 position(earlier) < position(key),
                 "{earlier} must precede {key} in worker_prompt lane"
@@ -112,20 +107,12 @@ mod tests {
 
         // Every earlier worker-prompt experiment holds
         // the lane against it so they cannot run simultaneously.
-        for holder in [
-            CI_FIX_DETAILED_BRIEF_EXPERIMENT,
-            TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
-            BLOCKING_WAITS_EXPERIMENT,
-        ] {
+        for holder in [CI_FIX_DETAILED_BRIEF_EXPERIMENT, BLOCKING_WAITS_EXPERIMENT] {
             store.set(holder, true).unwrap();
             assert_eq!(store.experiment_state(key), ExperimentState::Held { holder });
             assert_eq!(store.resolve_experiment_arms(|_| 10).get(key), None);
         }
-        for holder in [
-            BLOCKING_WAITS_EXPERIMENT,
-            TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
-            CI_FIX_DETAILED_BRIEF_EXPERIMENT,
-        ] {
+        for holder in [BLOCKING_WAITS_EXPERIMENT, CI_FIX_DETAILED_BRIEF_EXPERIMENT] {
             store.set(holder, false).unwrap();
         }
 

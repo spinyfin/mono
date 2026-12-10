@@ -186,7 +186,7 @@ mod tests {
                 .0,
             None
         );
-        let arms = r#"{"terse_worker_output_instructions":"treatment"}"#;
+        let arms = r#"{"blocking_waits":"treatment"}"#;
         db.record_execution_launch(
             &crate::work::ExecutionLaunchRecord::builder()
                 .execution_id(&execution.id)
@@ -200,13 +200,13 @@ mod tests {
         assert_eq!(recorded.as_deref(), Some(arms));
         decision(
             &mut applications,
-            crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
+            crate::feature_flags::BLOCKING_WAITS_EXPERIMENT,
             false,
             None,
             "worker_kind",
         );
         assert_eq!(
-            applications[crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT],
+            applications[crate::feature_flags::BLOCKING_WAITS_EXPERIMENT],
             TreatmentApplication::not_applied("launch_experiments_unconfigured")
         );
         assert_eq!(

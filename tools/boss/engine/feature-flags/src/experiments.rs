@@ -811,12 +811,16 @@ impl FeatureFlagsStore {
     /// Rewrite every key of `arms` whose experiment is not running now to
     /// [`ExperimentArm::Stopped`]. A retired (adopted or dropped) experiment's
     /// key keeps its recorded arm because that arm is history. Restarted keys
-    /// become stopped on retry so new launches leave the old comparison.
+    /// become stopped on retry so new launches leave the old comparison. The
+    /// dropped instruction-channel terse experiment also stops on retry because
+    /// new launches no longer deliver its treatment; completed arms stay intact.
     /// See [`ExperimentArmSet::stop_where_not_running`].
     pub fn stop_experiments_not_running(&self, arms: &mut ExperimentArmSet) {
         arms.stop_where_not_running(|key| {
-            retired_experiment(key).is_some_and(|entry| entry.outcome != RetiredExperimentOutcome::Restarted)
-                || self.experiment_state(key).is_running()
+            retired_experiment(key).is_some_and(|entry| {
+                entry.outcome != RetiredExperimentOutcome::Restarted
+                    && key != TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT
+            }) || self.experiment_state(key).is_running()
         });
     }
 }

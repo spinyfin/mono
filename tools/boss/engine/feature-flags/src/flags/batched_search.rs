@@ -17,7 +17,6 @@ mod tests {
             holders,
             [
                 BLOCKING_WAITS_EXPERIMENT,
-                TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
                 CI_FIX_DETAILED_BRIEF_EXPERIMENT,
                 crate::flags::ci_as_checkleft::KEY,
                 SLIM_WORKER_BRIEF_EXPERIMENT,

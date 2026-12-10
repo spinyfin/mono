@@ -64,8 +64,7 @@ mod tests {
     #[test]
     fn slim_worker_brief_is_registered_in_the_prompt_lane_and_ships_inert() {
         let position = |key: &str| EXPERIMENTS.iter().position(|spec| spec.key == key).unwrap();
-        assert!(position(BLOCKING_WAITS_EXPERIMENT) < position(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT));
-        assert!(position(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT) < position(SLIM_WORKER_BRIEF_EXPERIMENT));
+        assert!(position(BLOCKING_WAITS_EXPERIMENT) < position(CI_FIX_DETAILED_BRIEF_EXPERIMENT));
         assert!(position(CI_FIX_DETAILED_BRIEF_EXPERIMENT) < position(SLIM_WORKER_BRIEF_EXPERIMENT));
         assert!(position(crate::flags::ci_as_checkleft::KEY) < position(SLIM_WORKER_BRIEF_EXPERIMENT));
         let spec = EXPERIMENTS
@@ -111,15 +110,15 @@ mod tests {
         assert_eq!(both.get(SLIM_WORKER_BRIEF_EXPERIMENT), None);
         store.set(BLOCKING_WAITS_EXPERIMENT, false).unwrap();
 
-        // terse_worker_output_instructions is registered before slim_worker_brief and holds its lane.
-        store.set(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, true).unwrap();
+        // ci_fix_detailed_brief is registered before slim_worker_brief and holds its lane.
+        store.set(CI_FIX_DETAILED_BRIEF_EXPERIMENT, true).unwrap();
         assert_eq!(
             store.experiment_state(SLIM_WORKER_BRIEF_EXPERIMENT),
             ExperimentState::Held {
-                holder: TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
+                holder: CI_FIX_DETAILED_BRIEF_EXPERIMENT,
             }
         );
-        store.set(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, false).unwrap();
+        store.set(CI_FIX_DETAILED_BRIEF_EXPERIMENT, false).unwrap();
 
         store.set(SLIM_WORKER_BRIEF_AB_SPLIT_FLAG, false).unwrap();
         assert_eq!(

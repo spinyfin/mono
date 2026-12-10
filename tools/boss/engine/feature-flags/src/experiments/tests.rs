@@ -906,6 +906,7 @@ fn every_registered_experiment_uses_its_declared_applicable_drivers() {
         (DELTA_REREVIEW_EXPERIMENT, ApplicableDrivers::All),
         (CODEX_REVIEW_SOL_EXPERIMENT, ApplicableDrivers::All),
         (TERSE_WORKER_OUTPUT_EXPERIMENT, ApplicableDrivers::All),
+        (TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, ApplicableDrivers::All),
         (REVIEW_GUIDE_WHEN_READY_EXPERIMENT, ApplicableDrivers::All),
         (POST_MERGE_REVIEW_SLIM_EXPERIMENT, ApplicableDrivers::All),
         (BATCHED_SEARCH_EXPERIMENT, ApplicableDrivers::All),

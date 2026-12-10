@@ -48,8 +48,6 @@ fn registry_baseline_order_is_pinned() {
             CONFLICT_RESOLUTION_DEFERRAL_FLAG,
             CONFLICT_RESOLUTION_DEFERRAL_AB_SPLIT_FLAG,
             TOKEN_EXPERIMENTS_FLAG,
-            TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
-            TERSE_WORKER_OUTPUT_INSTRUCTIONS_AB_SPLIT_FLAG,
             CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
             CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG,
             CI_FIX_STANDARD_TIER_V2_EXPERIMENT,
@@ -135,7 +133,6 @@ fn experiment_baseline_order_is_pinned() {
         "revision_gate_bar",
         "min_review_changed_lines",
         "blocking_waits",
-        "terse_worker_output_instructions",
     ];
     let keys: Vec<_> = EXPERIMENT_REGISTRY
         .iter()

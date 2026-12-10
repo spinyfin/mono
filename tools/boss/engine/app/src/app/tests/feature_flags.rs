@@ -225,23 +225,13 @@ async fn setting_or_unsetting_an_unknown_flag_is_refused_without_changing_anythi
 
 #[tokio::test]
 async fn the_pane_listing_names_the_experiment_holding_a_lane() {
-    use boss_feature_flags::{
-        BLOCKING_WAITS_EXPERIMENT, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
-    };
+    use boss_feature_flags::{BLOCKING_WAITS_EXPERIMENT, CI_FIX_DETAILED_BRIEF_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG};
 
     let (state, _dir) = test_server_state();
     let sink = make_session_sink();
     set(&state, &sink, "master", TOKEN_EXPERIMENTS_FLAG, true, None).await;
     set(&state, &sink, "holder", BLOCKING_WAITS_EXPERIMENT, true, None).await;
-    set(
-        &state,
-        &sink,
-        "held",
-        TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
-        true,
-        None,
-    )
-    .await;
+    set(&state, &sink, "held", CI_FIX_DETAILED_BRIEF_EXPERIMENT, true, None).await;
 
     crate::app::engine_meta::handle_list_feature_flags(
         dispatch(&state, &sink, "list"),
@@ -252,8 +242,8 @@ async fn the_pane_listing_names_the_experiment_holding_a_lane() {
         FrontendEvent::FeatureFlagsList { experiments, .. } => {
             let held = experiments
                 .iter()
-                .find(|entry| entry.key == TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT)
-                .expect("terse_worker_output_instructions is listed");
+                .find(|entry| entry.key == CI_FIX_DETAILED_BRIEF_EXPERIMENT)
+                .expect("ci_fix_detailed_brief is listed");
             assert_eq!(held.state, "held");
             assert_eq!(held.held_by.as_deref(), Some(BLOCKING_WAITS_EXPERIMENT));
             assert_eq!(held.state_label(), format!("held by {BLOCKING_WAITS_EXPERIMENT}"));

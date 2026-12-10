@@ -42,15 +42,10 @@ use ci_monitoring::ci_monitoring_directive;
 use conflict_ground_truth::{compose_conflict_ground_truth_fragment, conflict_origin};
 use design::{compose_design_directive, compose_design_postmortem_directive};
 pub(super) use revision_rebase::revision_conflict_notice;
+pub(super) use tool_use::with_blocking_waits_evidence;
 #[cfg(test)]
 pub(super) use tool_use::with_blocking_waits_rule;
 use tool_use::worker_wait_protocol_directive;
-pub(super) use tool_use::{
-    TERSE_WORKER_OUTPUT_DIRECTIVE, driver_has_worker_instruction_channel_in, with_blocking_waits_evidence,
-    with_terse_worker_output_rule, worker_output_channel,
-};
-#[cfg(test)]
-pub(super) use tool_use::{with_terse_worker_output_rule_in, worker_output_channel_in};
 
 #[derive(bon::Builder)]
 pub(super) struct ExecutionPromptParams<'a> {

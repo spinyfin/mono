@@ -95,204 +95,26 @@ fn only_a_treated_codex_standard_worker_gets_the_background_terminal_timeout() {
 }
 
 #[test]
-fn only_a_treated_standard_worker_with_an_instruction_channel_gets_the_directive() {
-    let treated_arms = arms_for(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, ExperimentArm::Treatment);
-    for driver in ["claude", "codex", "grok"] {
-        let options = worker_launch_options(driver, true, &treated_arms);
-        assert_eq!(
-            options.worker_output_directive,
-            Some(crate::runner::prompt::TERSE_WORKER_OUTPUT_DIRECTIVE),
-            "{driver}"
-        );
-        // Not a Standard worker: no directive anywhere.
-        assert_eq!(
-            worker_launch_options(driver, false, &treated_arms).worker_output_directive,
-            None,
-            "{driver} non-standard"
-        );
-        for arm in [ExperimentArm::Control, ExperimentArm::Stopped] {
-            assert_eq!(
-                worker_launch_options(
-                    driver,
-                    true,
-                    &arms_for(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, arm)
-                ),
-                worker_launch_options(driver, true, &ExperimentArmSet::new()),
-                "{driver} {arm:?}"
-            );
-        }
-        assert_eq!(
-            worker_launch_options(driver, true, &ExperimentArmSet::new()).worker_output_directive,
-            None,
-            "{driver} unrecorded"
-        );
-    }
-    // Agy has no instruction channel, so its launch line never carries it.
-    assert_eq!(worker_launch_options("agy", true, &treated_arms), Default::default());
-    // Every registered driver whose harness is Antigravity (including a
-    // synthetic second slug sharing that harness) has no instruction channel.
-    let registry = crate::driver::DriverRegistry::default().with_driver(
-        "agy-harness-alias",
-        std::sync::Arc::new(crate::driver::test_support::AgyHarnessAliasDriver::new(
-            "agy-harness-alias",
-        )),
-    );
-    for slug in registry.slugs_for_harness(crate::driver::HARNESS_AGY) {
-        assert_eq!(
-            worker_launch_options_in(&registry, slug, true, &treated_arms),
-            Default::default(),
-            "{slug}"
-        );
-    }
-    // A StubDriver with descriptor.harness == HARNESS_CLAUDE that does NOT
-    // override instruction_channel() must agree across launch options,
-    // payloads, channel classification, and experiment directives: all use
-    // the prompt fallback so launch evidence cannot falsely claim a channel.
-    let mut descriptor = crate::driver::test_support::stub_descriptor();
-    descriptor.name = "claude-alias";
-    descriptor.harness = crate::driver::HARNESS_CLAUDE;
-    let registry = registry
-        .with_driver(
-            "claude-alias",
-            std::sync::Arc::new(crate::driver::test_support::StubDriver::new(
-                descriptor,
-                crate::driver::CapabilitySet::new([]),
-            )),
-        )
-        .with_driver(
-            "claude-alias-driver",
-            std::sync::Arc::new(crate::driver::claude::ClaudeDriver),
-        );
-    let stub_driver = registry.require("claude-alias").unwrap();
-    let stub_options = worker_launch_options_in(&registry, "claude-alias", true, &treated_arms);
-    assert_eq!(stub_options.worker_output_directive, None);
-    assert!(stub_driver.launch_instruction_payloads(&stub_options).is_empty());
-    let stub_channel = crate::runner::prompt::worker_output_channel_in(
-        &registry,
-        true,
-        "claude-alias",
-        &ExecutionKind::ChoreImplementation,
-    );
-    assert_eq!(stub_channel, Some(crate::effort::WORKER_OUTPUT_CHANNEL_PROMPT));
-    let mut stub_apps = crate::work::TreatmentApplications::new();
-    stub_apps.insert(
-        TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT.to_owned(),
-        crate::work::TreatmentApplication::applied(stub_channel),
-    );
-    let stub_directives = super::launch_experiment_directives(stub_driver.as_ref(), &stub_apps);
-    assert_eq!(stub_directives.len(), 1);
-    assert_eq!(stub_directives[0].channel, crate::effort::WORKER_OUTPUT_CHANNEL_PROMPT);
-
-    // A driver alias backed by ClaudeDriver (which overrides
-    // instruction_channel()) agrees on "--append-system-prompt" everywhere.
-    let alias_driver = registry.require("claude-alias-driver").unwrap();
-    let alias_options = worker_launch_options_in(&registry, "claude-alias-driver", true, &treated_arms);
-    assert_eq!(
-        alias_options.worker_output_directive,
-        Some(crate::runner::prompt::TERSE_WORKER_OUTPUT_DIRECTIVE)
-    );
-    let alias_payloads = alias_driver.launch_instruction_payloads(&alias_options);
-    assert_eq!(alias_payloads.len(), 1);
-    assert_eq!(alias_payloads[0].channel, "--append-system-prompt");
-    let alias_channel = crate::runner::prompt::worker_output_channel_in(
-        &registry,
-        true,
-        "claude-alias-driver",
-        &ExecutionKind::ChoreImplementation,
-    );
-    assert_eq!(alias_channel, Some(crate::effort::WORKER_OUTPUT_CHANNEL_INSTRUCTIONS));
-    let mut alias_apps = crate::work::TreatmentApplications::new();
-    alias_apps.insert(
-        TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT.to_owned(),
-        crate::work::TreatmentApplication::applied(alias_channel),
-    );
-    let alias_directives = super::launch_experiment_directives(alias_driver.as_ref(), &alias_apps);
-    assert_eq!(alias_directives.len(), 1);
-    assert_eq!(alias_directives[0].channel, "--append-system-prompt");
-    // The retired prompt-placement key no longer treats anything.
-    assert_eq!(
-        worker_launch_options(
-            "claude",
-            true,
-            &arms_for(
-                crate::feature_flags::TERSE_WORKER_OUTPUT_EXPERIMENT,
-                ExperimentArm::Treatment
-            )
-        ),
-        Default::default()
-    );
-}
-
-/// The directive text as each driver's launch line carries it, per driver
-/// through its real argument builder: Claude `--append-system-prompt`,
-/// Codex `-c developer_instructions=`, Grok `--rules`. Control, stopped and
-/// unrecorded launches carry it nowhere, and an existing instruction
-/// argument is appended to rather than replaced.
-#[test]
-fn launch_lines_carry_the_directive_in_the_instruction_channel_only_when_treated() {
-    use crate::driver::{AgentDriver, SpawnRequest};
-
-    let directive = crate::runner::prompt::TERSE_WORKER_OUTPUT_DIRECTIVE;
-    let request = |model| SpawnRequest {
-        model,
-        effort: Some("high"),
-        settings_path: None,
-        non_opus_auto_mode: false,
-        permission_mode_override: None,
-        run_id: Some("run-launch-line"),
-    };
-    let line = |driver: &str, arms: &ExperimentArmSet| -> String {
-        let options = worker_launch_options(driver, true, arms);
-        match driver {
-            "claude" => {
-                crate::driver::claude::ClaudeDriver
-                    .spawn_invocation_with_options(request("sonnet"), &options)
-                    .command
+fn retired_terse_arms_never_select_a_directive_or_payload() {
+    let registry = crate::driver::DriverRegistry::default();
+    for slug in registry.slugs() {
+        let driver = registry.require(slug).unwrap();
+        for key in [
+            crate::feature_flags::TERSE_WORKER_OUTPUT_EXPERIMENT,
+            TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
+        ] {
+            for arm in [ExperimentArm::Treatment, ExperimentArm::Control, ExperimentArm::Stopped] {
+                for standard in [true, false] {
+                    let options = worker_launch_options_in(&registry, slug, standard, &arms_for(key, arm));
+                    assert_eq!(options.worker_output_directive, None, "{slug} {key} {arm:?}");
+                    assert!(driver.launch_instruction_payloads(&options).is_empty(), "{slug}");
+                    // Even stale applied evidence must not select a new directive.
+                    let applications = [(key.to_owned(), TreatmentApplication::applied(Some("instructions")))]
+                        .into_iter()
+                        .collect();
+                    assert!(super::launch_experiment_directives(driver.as_ref(), &applications).is_empty());
+                }
             }
-            "codex" => {
-                crate::driver::codex::CodexDriver::default()
-                    .spawn_invocation_with_options(request("gpt-5.6-terra"), &options)
-                    .command
-            }
-            "grok" => crate::driver::grok::build_grok_pane_command_with_options(
-                &request("grok-4"),
-                std::path::Path::new("/tmp/ws"),
-                "session-1",
-                &options,
-            ),
-            other => panic!("no launch-line builder for {other}"),
-        }
-    };
-    let treated_arms = arms_for(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, ExperimentArm::Treatment);
-    for (driver, flag) in [
-        ("claude", " --append-system-prompt "),
-        ("codex", " -c 'developer_instructions="),
-        ("grok", " --rules "),
-    ] {
-        let control = line(driver, &ExperimentArmSet::new());
-        assert!(!control.contains("Do not narrate"), "{driver} control: {control}");
-        assert!(!control.contains(flag.trim()), "{driver} control: {control}");
-        for arm in [ExperimentArm::Control, ExperimentArm::Stopped] {
-            assert_eq!(
-                line(driver, &arms_for(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, arm)),
-                control,
-                "{driver} {arm:?}"
-            );
-        }
-        let treated = line(driver, &treated_arms);
-        assert!(treated.contains(flag), "{driver}: {treated}");
-        assert!(
-            treated.contains("Do not narrate between tool calls"),
-            "{driver}: {treated}"
-        );
-        // Everything the control launch line carried is still there.
-        assert!(
-            treated.starts_with(control.trim_end_matches('\n')),
-            "{driver} must append to, not replace, its launch line: {treated}"
-        );
-        if driver != "codex" {
-            // Claude and Grok take the text verbatim as one quoted argument.
-            assert!(treated.contains(&format!("'{directive}'")), "{driver}: {treated}");
         }
     }
 }
@@ -894,16 +716,14 @@ fn extract_launch_channel_payload(command: &str, channel: &str) -> Option<String
 }
 
 #[test]
-fn instruction_channel_payloads_match_driver_launch_line_for_every_driver() {
+fn retired_instruction_treatment_is_absent_from_launch_lines_and_persisted_payloads() {
     use crate::driver::{AgyDriver, DriverRegistry, KiroDriver, SpawnRequest, agy::AgyQuotaGroup};
-    use crate::runner::prompt::{
-        ExecutionPromptParams, compose_execution_prompt, with_terse_worker_output_rule_in, worker_output_channel_in,
-    };
+    use crate::runner::prompt::{ExecutionPromptParams, compose_execution_prompt};
     use crate::work::{
         CreateChoreInput, CreateExecutionInput, LaunchEvidenceInput, LaunchPrompt, StoredLaunchEvidence,
         TreatmentApplication, TreatmentApplications, WorkDb, WorkItem, test_support::create_product,
     };
-    use boss_protocol::{ExecutionKind, LaunchExperimentDirective, LaunchInstructionPayload};
+    use boss_protocol::ExecutionKind;
     use std::sync::Arc;
 
     const ALL_CHANNELS: [&str; 3] = ["--append-system-prompt", "developer_instructions", "--rules"];
@@ -915,12 +735,7 @@ fn instruction_channel_payloads_match_driver_launch_line_for_every_driver() {
         .with_driver("kiro", Arc::new(KiroDriver::default()));
     let treated_arms = arms_for(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, ExperimentArm::Treatment);
     let control_arms = ExperimentArmSet::new();
-    let directive = crate::runner::prompt::TERSE_WORKER_OUTPUT_DIRECTIVE;
-    let expected_version = format!(
-        "v{}",
-        crate::feature_flags::experiment_version(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT)
-    );
-
+    let directive = crate::driver::TERSE_WORKER_OUTPUT_DIRECTIVE;
     for (slug, model, expected_channel) in [
         ("claude", "sonnet", Some("--append-system-prompt")),
         ("codex", "gpt-5.6-terra", Some("developer_instructions")),
@@ -980,11 +795,11 @@ fn instruction_channel_payloads_match_driver_launch_line_for_every_driver() {
                     .pr_template_set(&crate::pr_template::PrTemplateSet::default())
                     .build(),
             );
-            let prompt = with_terse_worker_output_rule_in(&registry, base_prompt, treated, slug, &execution.kind);
+            let prompt = base_prompt;
 
             let mut applications = TreatmentApplications::new();
             if treated {
-                let channel = worker_output_channel_in(&registry, true, slug, &execution.kind);
+                let channel = Some("instructions");
                 applications.insert(
                     TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT.to_owned(),
                     TreatmentApplication::applied(channel),
@@ -1027,71 +842,17 @@ fn instruction_channel_payloads_match_driver_launch_line_for_every_driver() {
                 .as_deref()
                 .expect("recorded experiment_directives");
 
-            match (treated, expected_channel) {
-                (true, Some(channel)) => {
-                    assert_eq!(
-                        persisted_payloads,
-                        &[LaunchInstructionPayload {
-                            channel: channel.to_owned(),
-                            payload: directive.to_owned(),
-                        }],
-                        "{slug}"
-                    );
-                    let extracted = extract_launch_channel_payload(&cmd, &persisted_payloads[0].channel);
-                    assert_eq!(
-                        extracted.as_deref(),
-                        Some(persisted_payloads[0].payload.as_str()),
-                        "{slug}: decoded launch-line payload must equal persisted payload verbatim; cmd={cmd}"
-                    );
-                    assert_eq!(
-                        persisted_directives,
-                        &[LaunchExperimentDirective {
-                            experiment: TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT.to_owned(),
-                            version: Some(expected_version.clone()),
-                            directive: directive.to_owned(),
-                            channel: channel.to_owned(),
-                        }],
-                        "{slug}"
-                    );
-                    assert_eq!(persisted_prompt, prompt, "{slug}");
-                    assert!(!persisted_prompt.contains(directive), "{slug}");
-                }
-                (true, None) => {
-                    assert!(persisted_payloads.is_empty(), "{slug}");
-                    for ch in ALL_CHANNELS {
-                        assert_eq!(
-                            extract_launch_channel_payload(&cmd, ch),
-                            None,
-                            "{slug}: unexpected launch channel {ch} in {cmd}"
-                        );
-                    }
-                    assert_eq!(
-                        persisted_directives,
-                        &[LaunchExperimentDirective {
-                            experiment: TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT.to_owned(),
-                            version: Some(expected_version.clone()),
-                            directive: directive.to_owned(),
-                            channel: crate::effort::WORKER_OUTPUT_CHANNEL_PROMPT.to_owned(),
-                        }],
-                        "{slug}"
-                    );
-                    assert_eq!(persisted_prompt, prompt, "{slug}");
-                    assert!(persisted_prompt.contains(directive), "{slug}");
-                }
-                (false, _) => {
-                    assert!(persisted_payloads.is_empty(), "{slug}");
-                    assert!(persisted_directives.is_empty(), "{slug}");
-                    for ch in ALL_CHANNELS {
-                        assert_eq!(
-                            extract_launch_channel_payload(&cmd, ch),
-                            None,
-                            "{slug} untreated: unexpected launch channel {ch} in {cmd}"
-                        );
-                    }
-                    assert_eq!(persisted_prompt, prompt, "{slug}");
-                    assert!(!persisted_prompt.contains(directive), "{slug}");
-                }
+            assert!(persisted_payloads.is_empty(), "{slug}");
+            assert!(persisted_directives.is_empty(), "{slug}");
+            for ch in ALL_CHANNELS {
+                assert_eq!(
+                    extract_launch_channel_payload(&cmd, ch),
+                    None,
+                    "{slug}: unexpected channel {ch} in {cmd}"
+                );
             }
+            assert_eq!(persisted_prompt, prompt, "{slug}");
+            assert!(!persisted_prompt.contains(directive), "{slug}");
         }
     }
 }
