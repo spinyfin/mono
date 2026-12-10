@@ -715,6 +715,10 @@ const NOT_UPKEEP: &[(&str, &str)] = &[
         "fail-open kill-switch drain when bg_coordinator_followup_triage is disabled at runtime; leaves follow-up groups intact and mints no execution or upkeep",
     ),
     (
+        "promote_active_gatekeeper_events_unavailable_matching",
+        "per-feature-flag fail-open kill-switch drain for worker-question vs CI-judgement gatekeeper events; mints no execution or upkeep",
+    ),
+    (
         "promote_gatekeeper_event_passthrough",
         "single-event fail-open transition by event id (not a candidate listing); mints no execution or upkeep",
     ),

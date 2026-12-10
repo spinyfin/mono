@@ -7,6 +7,44 @@
 
 use serde::{Deserialize, Serialize, Serializer};
 
+/// Classification returned by the background coordinator for an ambiguous CI failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiCoordinatorClassification {
+    Infrastructure,
+    Code,
+    Unclear,
+}
+
+impl CiCoordinatorClassification {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Infrastructure => "infrastructure",
+            Self::Code => "code",
+            Self::Unclear => "unclear",
+        }
+    }
+}
+
+impl std::fmt::Display for CiCoordinatorClassification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for CiCoordinatorClassification {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "infrastructure" => Ok(Self::Infrastructure),
+            "code" => Ok(Self::Code),
+            "unclear" => Ok(Self::Unclear),
+            other => Err(format!("unknown CI classification `{other}`")),
+        }
+    }
+}
+
 /// A resolution can change presentation, but cannot replace a stored answer's
 /// options or bound actions. Raising a new card is a separate operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +70,17 @@ pub enum GatekeeperResolution {
         question: Box<super::proposal::OperatorQuestion>,
         #[serde(default)]
         complete_item_on_yes: bool,
+    },
+    CiClassify {
+        classification: CiCoordinatorClassification,
+    },
+    CiRefund {
+        refund: bool,
+    },
+    CiGrantExtraAttempt {
+        grant: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus: Option<String>,
     },
 }
 
@@ -239,7 +288,7 @@ pub const GATEKEEPER_TIMEOUT_SWEEP_INTERVAL_SECS: u64 = 15;
 /// fail-open so a crash loop cannot pin a worker question forever.
 pub const DEFAULT_MAX_GATEKEEPER_EVALUATION_ATTEMPTS: u32 = 3;
 
-/// What worker signal created a `gatekeeper_events` row.
+/// What worker or engine CI signal created a `gatekeeper_events` row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GatekeeperTriggerKind {
@@ -248,6 +297,9 @@ pub enum GatekeeperTriggerKind {
     DeclaredBlocked,
     LiveBlocked,
     EffortEscalation,
+    CiAmbiguousClassification,
+    CiFairTestJudgement,
+    CiExhaustedBudget,
     FollowupProposals,
 }
 
@@ -258,6 +310,9 @@ impl GatekeeperTriggerKind {
         Self::DeclaredBlocked,
         Self::LiveBlocked,
         Self::EffortEscalation,
+        Self::CiAmbiguousClassification,
+        Self::CiFairTestJudgement,
+        Self::CiExhaustedBudget,
         Self::FollowupProposals,
     ];
 
@@ -268,12 +323,22 @@ impl GatekeeperTriggerKind {
             Self::DeclaredBlocked => "declared_blocked",
             Self::LiveBlocked => "live_blocked",
             Self::EffortEscalation => "effort_escalation",
+            Self::CiAmbiguousClassification => "ci_ambiguous_classification",
+            Self::CiFairTestJudgement => "ci_fair_test_judgement",
+            Self::CiExhaustedBudget => "ci_exhausted_budget",
             Self::FollowupProposals => "followup_proposals",
         }
     }
 
     pub fn is_live_signal(self) -> bool {
         matches!(self, Self::LiveBlocked | Self::EffortEscalation)
+    }
+
+    pub fn is_ci_judgement(self) -> bool {
+        matches!(
+            self,
+            Self::CiAmbiguousClassification | Self::CiFairTestJudgement | Self::CiExhaustedBudget
+        )
     }
 }
 
@@ -293,6 +358,9 @@ impl std::str::FromStr for GatekeeperTriggerKind {
             "declared_blocked" => Ok(Self::DeclaredBlocked),
             "live_blocked" => Ok(Self::LiveBlocked),
             "effort_escalation" => Ok(Self::EffortEscalation),
+            "ci_ambiguous_classification" => Ok(Self::CiAmbiguousClassification),
+            "ci_fair_test_judgement" => Ok(Self::CiFairTestJudgement),
+            "ci_exhausted_budget" => Ok(Self::CiExhaustedBudget),
             "followup_proposals" => Ok(Self::FollowupProposals),
             other => Err(format!("unknown gatekeeper trigger_kind `{other}`")),
         }
@@ -359,6 +427,7 @@ pub enum GatekeeperDisposition {
     ReBriefed,
     Forwarded,
     RaisedCard,
+    Judged,
     SupersededByOperator,
     SupersededByNewerEvent,
     QuestionWithdrawn,
@@ -375,6 +444,7 @@ impl GatekeeperDisposition {
         Self::ReBriefed,
         Self::Forwarded,
         Self::RaisedCard,
+        Self::Judged,
         Self::SupersededByOperator,
         Self::SupersededByNewerEvent,
         Self::QuestionWithdrawn,
@@ -391,6 +461,7 @@ impl GatekeeperDisposition {
             Self::ReBriefed => "re_briefed",
             Self::Forwarded => "forwarded",
             Self::RaisedCard => "raised_card",
+            Self::Judged => "judged",
             Self::SupersededByNewerEvent => "superseded_by_newer_event",
             Self::SupersededByOperator => "superseded_by_operator",
             Self::QuestionWithdrawn => "question_withdrawn",
@@ -434,6 +505,7 @@ impl std::str::FromStr for GatekeeperDisposition {
             "re_briefed" => Ok(Self::ReBriefed),
             "forwarded" => Ok(Self::Forwarded),
             "raised_card" => Ok(Self::RaisedCard),
+            "judged" => Ok(Self::Judged),
             "superseded_by_newer_event" => Ok(Self::SupersededByNewerEvent),
             "superseded_by_operator" => Ok(Self::SupersededByOperator),
             "question_withdrawn" => Ok(Self::QuestionWithdrawn),
@@ -466,6 +538,9 @@ pub enum GatekeeperActionKind {
     RaiseCard,
     RequeueEvent,
     RetryCiJob,
+    ClassifyCiFailure,
+    RefundCiAttempt,
+    GrantCiExtraAttempt,
 }
 
 impl GatekeeperActionKind {
@@ -486,6 +561,9 @@ impl GatekeeperActionKind {
         Self::RaiseCard,
         Self::RequeueEvent,
         Self::RetryCiJob,
+        Self::ClassifyCiFailure,
+        Self::RefundCiAttempt,
+        Self::GrantCiExtraAttempt,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -506,6 +584,9 @@ impl GatekeeperActionKind {
             Self::RaiseCard => "raise_card",
             Self::RequeueEvent => "requeue_event",
             Self::RetryCiJob => "retry_ci_job",
+            Self::ClassifyCiFailure => "classify_ci_failure",
+            Self::RefundCiAttempt => "refund_ci_attempt",
+            Self::GrantCiExtraAttempt => "grant_ci_extra_attempt",
         }
     }
 }
@@ -537,6 +618,9 @@ impl std::str::FromStr for GatekeeperActionKind {
             "raise_card" => Ok(Self::RaiseCard),
             "requeue_event" => Ok(Self::RequeueEvent),
             "retry_ci_job" => Ok(Self::RetryCiJob),
+            "classify_ci_failure" => Ok(Self::ClassifyCiFailure),
+            "refund_ci_attempt" => Ok(Self::RefundCiAttempt),
+            "grant_ci_extra_attempt" => Ok(Self::GrantCiExtraAttempt),
             other => Err(format!("unknown gatekeeper action_kind `{other}`")),
         }
     }

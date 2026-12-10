@@ -11,12 +11,22 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use boss_execution_contracts::ExecutionPublisher;
-use boss_feature_flags::CI_INFRA_FAILURE_RETRY_FLAG;
+use boss_feature_flags::{CI_BG_COORDINATOR_JUDGEMENT_FLAG, CI_INFRA_FAILURE_RETRY_FLAG};
+use boss_protocol::{
+    BG_COORDINATOR_CI_SIGNATURE, CiAmbiguousClassificationRequest, CiCoordinatorClassification,
+    CiCurrentFailureSummary, CiExhaustedBudgetRequest, CiFairTestJudgementRequest, CiJobHistorySummary,
+    CiPriorAttemptSummary, CiRecentJobRun, CiUnclearJobSummary, GatekeeperTriggerKind,
+};
 
 use crate::RequiredCheckFailure;
-use crate::ci_log_reader::transient::{JobEvidence, LOG_TAIL_LINES, Verdict, classify_job, clean_buildkite_log};
+use crate::ci_log_reader::transient::{
+    JobEvidence, LOG_TAIL_LINES, Verdict, classify_job, clean_buildkite_log, is_ambiguous_for_coordinator,
+};
 use crate::ci_log_reader::{BuildkiteJob, CiLogReader, CiLogReaderFactory, CiProvider, parse_buildkite_build_id};
-use crate::work::{CiFailureClassificationInsertInput, CiFailureClassificationPatch, PendingMergeCheck, WorkDb};
+use crate::work::{
+    CiFailureClassificationInsertInput, CiFailureClassificationPatch, CiJudgementLookup, GatekeeperIngressOutcome,
+    PendingMergeCheck, WorkDb, WorkItem,
+};
 #[cfg(test)]
 use boss_ci_log_reader::BuildkiteBuild;
 use boss_ci_log_reader::{
@@ -124,11 +134,13 @@ struct ClassifiedJob {
     log_excerpt: Option<String>,
     prior_retry: Option<boss_protocol::CiFailureClassification>,
     provider_url: String,
+    coordinator_infra_reason: Option<String>,
 }
 
 #[derive(Default)]
 struct CheckTally {
     handled: usize,
+    pending: usize,
     needs_fix: usize,
     unclassifiable: usize,
 }
@@ -167,6 +179,7 @@ fn excluded_checks(failures: &[RequiredCheckFailure], tallies: &HashMap<String, 
         }
         if let Some(tally) = tallies.get(&failure.name)
             && tally.handled > 0
+            && tally.pending == 0
             && tally.needs_fix == 0
             && tally.unclassifiable == 0
         {
@@ -196,18 +209,31 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
     failures: &[RequiredCheckFailure],
     make_reader: CiLogReaderFactory,
 ) -> InfraTriageOutcome {
-    if !publisher.feature_flag_enabled(CI_INFRA_FAILURE_RETRY_FLAG) {
+    let infra_retry_enabled = publisher.feature_flag_enabled(CI_INFRA_FAILURE_RETRY_FLAG);
+    let coordinator_enabled = publisher.feature_flag_enabled(CI_BG_COORDINATOR_JUDGEMENT_FLAG);
+    if !infra_retry_enabled && !coordinator_enabled {
         return InfraTriageOutcome::fallback_empty();
     }
     if failures.is_empty() {
         return InfraTriageOutcome::fallback_empty();
     }
 
+    let task_reader = crate::ci_watch::try_task_ci_log_reader_factory();
+    let build_reader = |provider: CiProvider, url: &str| -> Box<dyn CiLogReader> {
+        match &task_reader {
+            Some(f) => f(provider, url),
+            None => make_reader(provider, url),
+        }
+    };
+
     let sweep_deadline = Instant::now() + PROVIDER_SWEEP_BUDGET;
     let mut infra_retryable: Vec<(ClassifiedJob, Box<dyn CiLogReader>)> = Vec::new();
     let mut non_retryable: Vec<ClassifiedJob> = Vec::new();
     let mut in_flight_retry_count = 0usize;
+    let mut pending_coordinator_count = 0usize;
     let mut unclassifiable_or_prior_fallback = 0usize;
+    let mut saw_concrete_code_failure = false;
+    let mut unclear_jobs: Vec<CiUnclearJobSummary> = Vec::new();
     let mut tallies: HashMap<String, CheckTally> = HashMap::new();
     let mut seen_job_ids: HashSet<String> = HashSet::new();
 
@@ -226,6 +252,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
             match work_db.find_ci_failure_classification_by_job(&candidate.work_item_id, head_sha, job_id) {
                 Ok(Some(existing)) => {
                     if !existing.is_auto_retry() || !is_fresh_epoch_secs(&existing.created_at) {
+                        record_settled_existing_verdict(&existing, &mut saw_concrete_code_failure, &mut unclear_jobs);
                         unclassifiable_or_prior_fallback += 1;
                         record_tally(&mut tallies, &failure.name).needs_fix += 1;
                         seen_job_ids.insert(job_id.to_owned());
@@ -253,7 +280,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
             continue;
         }
 
-        let reader = make_reader(failure.provider, &failure.target_url);
+        let reader = build_reader(failure.provider, &failure.target_url);
         let build = provider_call(sweep_deadline, || reader.read_build_record())
             .await
             .and_then(|res| res.ok())
@@ -352,6 +379,11 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
                                 in_flight_retry_count += 1;
                                 record_tally(&mut tallies, &failure.name).handled += 1;
                             } else {
+                                record_settled_existing_verdict(
+                                    &existing,
+                                    &mut saw_concrete_code_failure,
+                                    &mut unclear_jobs,
+                                );
                                 unclassifiable_or_prior_fallback += 1;
                                 record_tally(&mut tallies, &failure.name).needs_fix += 1;
                             }
@@ -417,37 +449,138 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
                         }
                     };
 
-                    let classified = ClassifiedJob {
+                    let mut classified = ClassifiedJob {
                         check_name: failure.name.clone(),
                         build_id: build_id.clone(),
-                        job_id,
-                        host,
+                        job_id: job_id.clone(),
+                        host: host.clone(),
                         source_job_id,
-                        verdict,
-                        log_excerpt,
+                        verdict: verdict.clone(),
+                        log_excerpt: log_excerpt.clone(),
                         prior_retry,
                         provider_url: failure.target_url.clone(),
+                        coordinator_infra_reason: None,
                     };
 
-                    if classified.prior_retry.is_none() && matches!(classified.verdict, Verdict::Transient { .. }) {
-                        infra_retryable.push((classified, make_reader(failure.provider, &failure.target_url)));
-                    } else {
-                        record_tally(&mut tallies, &failure.name).needs_fix += 1;
-                        non_retryable.push(classified);
+                    if infra_retry_enabled
+                        && classified.prior_retry.is_none()
+                        && matches!(classified.verdict, Verdict::Transient { .. })
+                    {
+                        infra_retryable.push((classified, build_reader(failure.provider, &failure.target_url)));
+                        continue;
                     }
+
+                    let ambiguous = is_ambiguous_for_coordinator(&evidence, &verdict);
+                    if coordinator_enabled && classified.prior_retry.is_none() && ambiguous {
+                        match evaluate_ambiguous_with_coordinator(
+                            work_db,
+                            candidate,
+                            head_sha,
+                            AmbiguousJobContext {
+                                failure,
+                                job_id: &job_id,
+                                job_record: job_record.as_ref(),
+                                evidence: &evidence,
+                                verdict: &verdict,
+                                build_id: build_id.as_deref(),
+                                host: host.as_deref(),
+                                log_excerpt: log_excerpt.as_deref(),
+                            },
+                            reader.as_ref(),
+                            sweep_deadline,
+                        )
+                        .await
+                        {
+                            AmbiguousCoordinatorStep::Pending => {
+                                pending_coordinator_count += 1;
+                                record_tally(&mut tallies, &failure.name).pending += 1;
+                                continue;
+                            }
+                            AmbiguousCoordinatorStep::RetryAsInfra { reason } => {
+                                classified.coordinator_infra_reason = Some(reason);
+                                infra_retryable.push((classified, build_reader(failure.provider, &failure.target_url)));
+                                continue;
+                            }
+                            AmbiguousCoordinatorStep::ClassifiedCode => {
+                                saw_concrete_code_failure = true;
+                                unclassifiable_or_prior_fallback += 1;
+                                record_tally(&mut tallies, &failure.name).needs_fix += 1;
+                                continue;
+                            }
+                            AmbiguousCoordinatorStep::ClassifiedUnclear { reason } => {
+                                unclear_jobs.push(
+                                    CiUnclearJobSummary::builder()
+                                        .job_id(job_id)
+                                        .check_name(failure.name.clone())
+                                        .verdict("unclear")
+                                        .maybe_build_id(build_id.clone())
+                                        .maybe_host(host)
+                                        .maybe_log_excerpt(log_excerpt)
+                                        .reason(reason)
+                                        .build(),
+                                );
+                                unclassifiable_or_prior_fallback += 1;
+                                record_tally(&mut tallies, &failure.name).needs_fix += 1;
+                                continue;
+                            }
+                            AmbiguousCoordinatorStep::Fallback => {}
+                        }
+                    }
+
+                    if !ambiguous && !matches!(classified.verdict, Verdict::Transient { .. }) {
+                        saw_concrete_code_failure = true;
+                    } else if coordinator_enabled {
+                        unclear_jobs.push(
+                            CiUnclearJobSummary::builder()
+                                .job_id(classified.job_id.clone())
+                                .check_name(classified.check_name.clone())
+                                .verdict(classified.verdict.kind())
+                                .maybe_build_id(classified.build_id.clone())
+                                .maybe_host(classified.host.clone())
+                                .maybe_log_excerpt(classified.log_excerpt.clone())
+                                .reason(classified.verdict.summary())
+                                .build(),
+                        );
+                    }
+                    record_tally(&mut tallies, &failure.name).needs_fix += 1;
+                    non_retryable.push(classified);
                 }
             }
         }
     }
 
     let pure_infra_build = (!infra_retryable.is_empty() || in_flight_retry_count > 0)
+        && pending_coordinator_count == 0
         && non_retryable.is_empty()
-        && unclassifiable_or_prior_fallback == 0;
+        && unclassifiable_or_prior_fallback == 0
+        && !saw_concrete_code_failure
+        && unclear_jobs.is_empty();
 
     let mut recorded_any = false;
     let mut any_retry_failed = false;
     let refunded_for_head: Option<String> = if pure_infra_build {
-        match work_db.refund_ci_attempt_for_infra_failure(&candidate.work_item_id, head_sha) {
+        let coordinator_refund = infra_retryable
+            .iter()
+            .find(|(job, _)| job.coordinator_infra_reason.is_some());
+        let refund = if let Some((job, _)) = coordinator_refund {
+            work_db.refund_ci_attempt_for_coordinator_infra_failure(
+                CiFailureClassificationInsertInput::builder()
+                    .product_id(&candidate.product_id)
+                    .work_item_id(&candidate.work_item_id)
+                    .pr_url(&candidate.pr_url)
+                    .head_sha(head_sha)
+                    .check_name(&job.check_name)
+                    .job_id(format!("coordinator-refund:{head_sha}"))
+                    .verdict("infra")
+                    .decision("attempt_refunded")
+                    .matched_signature(BG_COORDINATOR_CI_SIGNATURE)
+                    .maybe_signal_label(job.coordinator_infra_reason.clone())
+                    .build(),
+            )
+        } else {
+            work_db.refund_ci_attempt_for_infra_failure(&candidate.work_item_id, head_sha)
+        };
+        match refund {
             Ok(id) => id,
             Err(err) => {
                 tracing::warn!(
@@ -464,9 +597,13 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
     };
 
     for (job, reader) in infra_retryable {
-        let (matched_signature, signal_label) = match &job.verdict {
-            Verdict::Transient { signal, summary, .. } => (Some(signal.as_str().to_owned()), Some(summary.clone())),
-            _ => (None, Some(job.verdict.summary().to_owned())),
+        let (matched_signature, signal_label) = if let Some(reason) = job.coordinator_infra_reason.as_ref() {
+            (Some(BG_COORDINATOR_CI_SIGNATURE.to_owned()), Some(reason.clone()))
+        } else {
+            match &job.verdict {
+                Verdict::Transient { signal, summary, .. } => (Some(signal.as_str().to_owned()), Some(summary.clone())),
+                _ => (None, Some(job.verdict.summary().to_owned())),
+            }
         };
         let pending = CiFailureClassificationInsertInput::builder()
             .product_id(candidate.product_id.clone())
@@ -675,12 +812,39 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
             .await;
     }
 
+    if pending_coordinator_count > 0 && !saw_concrete_code_failure {
+        return InfraTriageOutcome::HandledByInfraRetry;
+    }
+
     if pure_infra_build && !any_retry_failed {
-        InfraTriageOutcome::HandledByInfraRetry
-    } else {
-        InfraTriageOutcome::FallbackToFix {
-            excluded_check_names: excluded_checks(failures, &tallies),
-        }
+        return InfraTriageOutcome::HandledByInfraRetry;
+    }
+
+    // `ci_fair_test_judgement`: when a budget-consuming CI-fix
+    // attempt pushed `head_sha` and the follow-up build failed unclearly (with
+    // no concrete code failure and no in-flight auto-retry), ask the background
+    // coordinator whether to refund the preceding attempt before `ci_watch`
+    // checks budget exhaustion or spawns the next worker.
+    if coordinator_enabled
+        && in_flight_retry_count == 0
+        && !saw_concrete_code_failure
+        && !unclear_jobs.is_empty()
+        && maybe_defer_for_fair_test_judgement(
+            work_db,
+            candidate,
+            head_sha,
+            failures,
+            &unclear_jobs,
+            &build_reader,
+            sweep_deadline,
+        )
+        .await
+    {
+        return InfraTriageOutcome::HandledByInfraRetry;
+    }
+
+    InfraTriageOutcome::FallbackToFix {
+        excluded_check_names: excluded_checks(failures, &tallies),
     }
 }
 
@@ -729,7 +893,9 @@ pub(crate) async fn reconcile_outstanding_infra_retries(
     head_sha: &str,
     make_reader: CiLogReaderFactory,
 ) {
-    if !publisher.feature_flag_enabled(CI_INFRA_FAILURE_RETRY_FLAG) {
+    if !publisher.feature_flag_enabled(CI_INFRA_FAILURE_RETRY_FLAG)
+        && !publisher.feature_flag_enabled(CI_BG_COORDINATOR_JUDGEMENT_FLAG)
+    {
         return;
     }
     let Ok(rows) = work_db.list_outstanding_infra_retries(&candidate.work_item_id, head_sha) else {
@@ -738,6 +904,7 @@ pub(crate) async fn reconcile_outstanding_infra_retries(
     if rows.is_empty() {
         return;
     }
+    let task_reader = crate::ci_watch::try_task_ci_log_reader_factory();
     let sweep_deadline = Instant::now() + PROVIDER_SWEEP_BUDGET;
     let mut changed = false;
     for (row, stored_url) in rows {
@@ -747,7 +914,10 @@ pub(crate) async fn reconcile_outstanding_infra_retries(
         if remaining_timeout(sweep_deadline).is_none() {
             break;
         }
-        let reader = make_reader(CiProvider::Buildkite, &url);
+        let reader = match &task_reader {
+            Some(f) => f(CiProvider::Buildkite, &url),
+            None => make_reader(CiProvider::Buildkite, &url),
+        };
         let Some(build) = provider_call(sweep_deadline, || reader.read_build_record())
             .await
             .and_then(|res| res.ok())
@@ -793,6 +963,454 @@ pub(crate) async fn reconcile_outstanding_infra_retries(
             .publish_work_item_runtime_changed(&candidate.product_id, &candidate.work_item_id, "ci_failure_classified")
             .await;
     }
+}
+
+fn record_settled_existing_verdict(
+    existing: &boss_protocol::CiFailureClassification,
+    saw_concrete_code_failure: &mut bool,
+    unclear_jobs: &mut Vec<CiUnclearJobSummary>,
+) {
+    match existing.verdict.as_str() {
+        "code" | "deterministic" => {
+            *saw_concrete_code_failure = true;
+        }
+        "unclear" | "indeterminate" => {
+            unclear_jobs.push(
+                CiUnclearJobSummary::builder()
+                    .job_id(existing.job_id.clone())
+                    .check_name(existing.check_name.clone())
+                    .verdict(existing.verdict.clone())
+                    .maybe_build_id(existing.build_id.clone())
+                    .maybe_host(existing.host.clone())
+                    .maybe_log_excerpt(existing.log_excerpt.clone())
+                    .maybe_reason(existing.signal_label.clone())
+                    .build(),
+            );
+        }
+        _ => {}
+    }
+}
+
+#[derive(bon::Builder)]
+struct AmbiguousJobContext<'a> {
+    failure: &'a RequiredCheckFailure,
+    job_id: &'a str,
+    job_record: Option<&'a BuildkiteJob>,
+    evidence: &'a JobEvidence,
+    verdict: &'a Verdict,
+    build_id: Option<&'a str>,
+    host: Option<&'a str>,
+    log_excerpt: Option<&'a str>,
+}
+
+enum AmbiguousCoordinatorStep {
+    Pending,
+    RetryAsInfra { reason: String },
+    ClassifiedCode,
+    ClassifiedUnclear { reason: String },
+    Fallback,
+}
+
+async fn evaluate_ambiguous_with_coordinator(
+    work_db: &WorkDb,
+    candidate: &PendingMergeCheck,
+    head_sha: &str,
+    ctx: AmbiguousJobContext<'_>,
+    reader: &dyn CiLogReader,
+    sweep_deadline: Instant,
+) -> AmbiguousCoordinatorStep {
+    match work_db.find_ci_ambiguous_judgement(&candidate.work_item_id, head_sha, ctx.job_id) {
+        Ok(Some(CiJudgementLookup::Pending { .. })) => return AmbiguousCoordinatorStep::Pending,
+        Ok(Some(ref lookup @ CiJudgementLookup::Resolved { .. })) => {
+            if let Some(resolved) = WorkDb::parse_resolved_ambiguous_judgement(lookup) {
+                return match resolved.classification {
+                    CiCoordinatorClassification::Infrastructure => AmbiguousCoordinatorStep::RetryAsInfra {
+                        reason: resolved.reason,
+                    },
+                    CiCoordinatorClassification::Code => AmbiguousCoordinatorStep::ClassifiedCode,
+                    CiCoordinatorClassification::Unclear => AmbiguousCoordinatorStep::ClassifiedUnclear {
+                        reason: resolved.reason,
+                    },
+                };
+            }
+            return AmbiguousCoordinatorStep::Fallback;
+        }
+        Ok(Some(CiJudgementLookup::Fallback { .. })) => return AmbiguousCoordinatorStep::Fallback,
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                job_id = %ctx.job_id,
+                ?err,
+                "ci_infra_triage: coordinator ambiguous-judgement lookup failed; falling back"
+            );
+            return AmbiguousCoordinatorStep::Fallback;
+        }
+    }
+
+    // Another job's active judgement already owns the item's coordinator slot.
+    // Defer before spending provider time collecting an event we cannot enqueue.
+    if work_db
+        .get_active_gatekeeper_event_for_item(&candidate.work_item_id)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return AmbiguousCoordinatorStep::Pending;
+    }
+
+    let pr_diff_summary = crate::ci_watch::fetch_pr_diff_summary(&candidate.pr_url, sweep_deadline).await;
+    let recent_job_history = gather_job_history(
+        work_db,
+        candidate,
+        &ctx.failure.name,
+        ctx.job_record,
+        Some(reader),
+        pr_diff_summary.head_ref_name.as_deref(),
+        sweep_deadline,
+    )
+    .await;
+    let req = CiAmbiguousClassificationRequest::builder()
+        .job_id(ctx.job_id)
+        .check_name(ctx.failure.name.clone())
+        .deterministic_summary(ctx.verdict.summary())
+        .deterministic_verdict(ctx.verdict.kind())
+        .head_sha(head_sha)
+        .job_state(ctx.evidence.state.clone())
+        .pr_diff_summary(pr_diff_summary)
+        .pr_url(candidate.pr_url.clone())
+        .provider_url(ctx.failure.target_url.clone())
+        .recent_job_history(recent_job_history)
+        .maybe_build_id(ctx.build_id.map(str::to_owned))
+        .maybe_exit_status(ctx.evidence.exit_status)
+        .maybe_host(ctx.host.map(str::to_owned))
+        .maybe_log_excerpt(ctx.log_excerpt.map(str::to_owned))
+        .maybe_signal_reason(ctx.evidence.signal_reason.clone())
+        .build();
+    let Ok(payload_json) = serde_json::to_string(&req) else {
+        return AmbiguousCoordinatorStep::Fallback;
+    };
+    match work_db.enqueue_ci_judgement_event(
+        &candidate.work_item_id,
+        GatekeeperTriggerKind::CiAmbiguousClassification,
+        head_sha,
+        ctx.job_id,
+        &payload_json,
+    ) {
+        Ok(GatekeeperIngressOutcome::Queued { .. } | GatekeeperIngressOutcome::AlreadyActive) => {
+            AmbiguousCoordinatorStep::Pending
+        }
+        Ok(
+            GatekeeperIngressOutcome::Passthrough { .. }
+            | GatekeeperIngressOutcome::Withdrawn { .. }
+            | GatekeeperIngressOutcome::TaskMissing
+            | GatekeeperIngressOutcome::LiveSignalCapped,
+        ) => AmbiguousCoordinatorStep::Fallback,
+        Err(err) => {
+            tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                job_id = %ctx.job_id,
+                ?err,
+                "ci_infra_triage: failed to enqueue ci_ambiguous_classification; falling back"
+            );
+            AmbiguousCoordinatorStep::Fallback
+        }
+    }
+}
+
+async fn maybe_defer_for_fair_test_judgement(
+    work_db: &WorkDb,
+    candidate: &PendingMergeCheck,
+    head_sha: &str,
+    failures: &[RequiredCheckFailure],
+    unclear_jobs: &[CiUnclearJobSummary],
+    build_reader: &(dyn Fn(CiProvider, &str) -> Box<dyn CiLogReader> + Send + Sync),
+    sweep_deadline: Instant,
+) -> bool {
+    let Ok(Some(prior_attempt)) = work_db.find_refundable_ci_attempt_for_head(&candidate.work_item_id, head_sha) else {
+        return false;
+    };
+    match work_db.find_ci_fair_test_judgement(&candidate.work_item_id, head_sha, &prior_attempt.id) {
+        Ok(Some(CiJudgementLookup::Pending { .. })) => return true,
+        Ok(Some(CiJudgementLookup::Resolved { .. } | CiJudgementLookup::Fallback { .. })) => return false,
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                work_item_id = %candidate.work_item_id,
+                attempt_id = %prior_attempt.id,
+                ?err,
+                "ci_infra_triage: fair-test judgement lookup failed; skipping refund prompt"
+            );
+            return false;
+        }
+    }
+    let primary_failure = failures.first();
+    let reader = primary_failure.map(|f| build_reader(f.provider, &f.target_url));
+    let check_name = unclear_jobs
+        .first()
+        .map(|j| j.check_name.as_str())
+        .or_else(|| primary_failure.map(|f| f.name.as_str()))
+        .unwrap_or("CI");
+    let pr_diff_summary = crate::ci_watch::fetch_pr_diff_summary(&candidate.pr_url, sweep_deadline).await;
+    let recent_job_history = gather_job_history(
+        work_db,
+        candidate,
+        check_name,
+        None,
+        reader.as_deref(),
+        pr_diff_summary.head_ref_name.as_deref(),
+        sweep_deadline,
+    )
+    .await;
+    let prior_failed_checks = parse_failed_check_names(&prior_attempt.failed_checks);
+    let revision_summary = prior_attempt
+        .revision_task_id
+        .as_deref()
+        .and_then(|rev_id| work_db.get_work_item(rev_id).ok())
+        .and_then(|item| match item {
+            WorkItem::Task(t) | WorkItem::Chore(t) => t.completion_summary,
+            _ => None,
+        });
+    let req = CiFairTestJudgementRequest::builder()
+        .attempt_id(prior_attempt.id.clone())
+        .attempt_trigger_head_sha(prior_attempt.head_sha_at_trigger)
+        .head_sha(head_sha)
+        .pr_diff_summary(pr_diff_summary)
+        .pr_url(candidate.pr_url.clone())
+        .prior_failed_checks(prior_failed_checks)
+        .recent_job_history(recent_job_history)
+        .unclear_jobs(unclear_jobs.to_vec())
+        .maybe_revision_summary(revision_summary)
+        .maybe_revision_task_id(prior_attempt.revision_task_id)
+        .build();
+    let Ok(payload_json) = serde_json::to_string(&req) else {
+        return false;
+    };
+    matches!(
+        work_db.enqueue_ci_judgement_event(
+            &candidate.work_item_id,
+            GatekeeperTriggerKind::CiFairTestJudgement,
+            head_sha,
+            &prior_attempt.id,
+            &payload_json,
+        ),
+        Ok(GatekeeperIngressOutcome::Queued { .. } | GatekeeperIngressOutcome::AlreadyActive)
+    )
+}
+
+pub(crate) async fn gather_job_history(
+    work_db: &WorkDb,
+    candidate: &PendingMergeCheck,
+    check_name: &str,
+    job_record: Option<&BuildkiteJob>,
+    reader: Option<&dyn CiLogReader>,
+    head_ref_name: Option<&str>,
+    sweep_deadline: Instant,
+) -> CiJobHistorySummary {
+    let mut on_main = Vec::new();
+    let mut on_other_prs = Vec::new();
+    let mut provider_ok = false;
+
+    if let Some(reader) = reader {
+        let current_branch = match provider_call(sweep_deadline, || reader.read_build_record()).await {
+            Some(Ok(Some(build))) => Some(build.branch),
+            _ => None,
+        };
+        let step_key = job_record.and_then(|j| j.step_key.as_deref());
+        let job_name = job_record.and_then(|j| j.name.as_deref()).or(Some(check_name));
+        if let Some(Ok(runs)) =
+            provider_call(sweep_deadline, || reader.read_recent_job_history(step_key, job_name)).await
+        {
+            provider_ok = true;
+            for run in runs {
+                if current_branch.as_deref() == Some(run.branch.as_str()) || head_ref_name == Some(run.branch.as_str())
+                {
+                    continue;
+                }
+                let entry = CiRecentJobRun::builder()
+                    .job_id(run.job_id)
+                    .branch(run.branch.clone())
+                    .state(run.state)
+                    .url(run.web_url.unwrap_or_default())
+                    .maybe_build_id((!run.build_number.is_empty()).then_some(run.build_number))
+                    .maybe_host(run.host)
+                    .build();
+                if run.branch == "main" || run.branch == "master" {
+                    if on_main.len() < 8 {
+                        on_main.push(entry);
+                    }
+                } else if on_other_prs.len() < 8 {
+                    on_other_prs.push(entry);
+                }
+            }
+        }
+    }
+
+    if let Ok(other_rows) =
+        work_db.list_recent_product_ci_classifications(&candidate.product_id, check_name, &candidate.work_item_id, 8)
+    {
+        for row in other_rows {
+            if on_other_prs.len() >= 8 {
+                break;
+            }
+            if !on_other_prs.iter().any(|r| r.job_id == row.job_id) {
+                on_other_prs.push(
+                    CiRecentJobRun::builder()
+                        .job_id(row.job_id)
+                        .branch(row.pr_url.clone())
+                        .state(format!("failed ({})", row.verdict))
+                        .url(row.pr_url)
+                        .maybe_build_id(row.build_id)
+                        .maybe_host(row.host)
+                        .build(),
+                );
+            }
+        }
+    }
+
+    let status = if provider_ok || !on_main.is_empty() || !on_other_prs.is_empty() {
+        "ok"
+    } else {
+        "unavailable"
+    };
+    CiJobHistorySummary::builder()
+        .on_main(on_main)
+        .on_other_prs(on_other_prs)
+        .status(status)
+        .maybe_reason((status == "unavailable").then(|| "provider job history unavailable".to_owned()))
+        .build()
+}
+
+fn parse_failed_check_names(failed_checks_json: &str) -> Vec<String> {
+    let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(failed_checks_json) else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .filter_map(|v| v.get("name").and_then(serde_json::Value::as_str).map(str::to_owned))
+        .collect()
+}
+
+pub(crate) async fn build_exhausted_budget_request(
+    work_db: &WorkDb,
+    candidate: &PendingMergeCheck,
+    head_sha: &str,
+    failures: &[RequiredCheckFailure],
+    used: i64,
+    budget: i64,
+    make_reader: CiLogReaderFactory,
+) -> CiExhaustedBudgetRequest {
+    let sweep_deadline = Instant::now() + PROVIDER_SWEEP_BUDGET;
+    let task_reader = crate::ci_watch::try_task_ci_log_reader_factory();
+    let build_reader = |provider: CiProvider, url: &str| -> Box<dyn CiLogReader> {
+        match &task_reader {
+            Some(f) => f(provider, url),
+            None => make_reader(provider, url),
+        }
+    };
+    let stored_classifications = work_db
+        .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
+        .unwrap_or_default();
+    let mut current_failures = Vec::with_capacity(failures.len());
+    for failure in failures {
+        let matching = stored_classifications.iter().find(|c| {
+            c.head_sha == head_sha
+                && (failure.provider_job_id.as_deref().is_some_and(|id| c.job_id == id) || c.check_name == failure.name)
+        });
+        let mut host = matching.and_then(|c| c.host.clone());
+        let mut log_excerpt = matching.and_then(|c| c.log_excerpt.clone());
+        if log_excerpt.is_none()
+            && let Some(job_id) = failure.provider_job_id.as_deref()
+            && remaining_timeout(sweep_deadline).is_some()
+        {
+            let reader = build_reader(failure.provider, &failure.target_url);
+            if host.is_none() {
+                host = provider_call(sweep_deadline, || reader.read_host(job_id))
+                    .await
+                    .and_then(|r| r.ok())
+                    .and_then(|(h, _)| h)
+                    .filter(|h| !h.is_empty());
+            }
+            if let Some(Ok(raw_tail)) = provider_call(sweep_deadline, || reader.read_log_tail(job_id, 80)).await {
+                let cleaned = clean_buildkite_log(&raw_tail);
+                let trimmed = cleaned.trim();
+                if !trimmed.is_empty() {
+                    log_excerpt = Some(if trimmed.chars().count() <= MAX_EXCERPT_CHARS {
+                        trimmed.to_owned()
+                    } else {
+                        let mut s: String = trimmed.chars().take(MAX_EXCERPT_CHARS).collect();
+                        s.push('…');
+                        s
+                    });
+                }
+            }
+        }
+        current_failures.push(
+            CiCurrentFailureSummary::builder()
+                .check_name(failure.name.clone())
+                .conclusion(failure.conclusion.clone())
+                .target_url(failure.target_url.clone())
+                .maybe_host(host)
+                .maybe_job_id(failure.provider_job_id.clone())
+                .maybe_log_excerpt(log_excerpt)
+                .build(),
+        );
+    }
+
+    let prior_rows = work_db
+        .list_ci_remediations(
+            Some(&candidate.product_id),
+            &[],
+            Some(&candidate.work_item_id),
+            Some(10),
+        )
+        .unwrap_or_default();
+    let prior_attempts: Vec<CiPriorAttemptSummary> = prior_rows
+        .into_iter()
+        .map(|a| {
+            let revision_summary = a
+                .revision_task_id
+                .as_deref()
+                .and_then(|rev_id| work_db.get_work_item(rev_id).ok())
+                .and_then(|item| match item {
+                    WorkItem::Task(t) | WorkItem::Chore(t) => t.completion_summary,
+                    _ => None,
+                });
+            CiPriorAttemptSummary::builder()
+                .attempt_id(a.id)
+                .head_sha_at_trigger(a.head_sha_at_trigger)
+                .status(a.status)
+                .maybe_failure_reason(a.failure_reason)
+                .maybe_head_sha_after(a.head_sha_after)
+                .maybe_revision_summary(revision_summary)
+                .maybe_triage_class(a.triage_class)
+                .build()
+        })
+        .collect();
+
+    let primary = failures.first();
+    let reader = primary.map(|f| build_reader(f.provider, &f.target_url));
+    let pr_diff_summary = crate::ci_watch::fetch_pr_diff_summary(&candidate.pr_url, sweep_deadline).await;
+    let recent_job_history = gather_job_history(
+        work_db,
+        candidate,
+        primary.map(|f| f.name.as_str()).unwrap_or("CI"),
+        None,
+        reader.as_deref(),
+        pr_diff_summary.head_ref_name.as_deref(),
+        sweep_deadline,
+    )
+    .await;
+
+    CiExhaustedBudgetRequest::builder()
+        .attempts_used(used)
+        .current_failures(current_failures)
+        .effective_budget(budget)
+        .head_sha(head_sha)
+        .pr_diff_summary(pr_diff_summary)
+        .pr_url(candidate.pr_url.clone())
+        .prior_attempts(prior_attempts)
+        .recent_job_history(recent_job_history)
+        .build()
 }
 
 #[cfg(test)]

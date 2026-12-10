@@ -50,6 +50,12 @@ impl WorkDb {
         is_live: impl FnOnce(&str) -> bool,
     ) -> Result<GatekeeperMutationResult> {
         self.gatekeeper_transaction(binding, |tx, pending, event| {
+            if event.trigger_kind.is_ci_judgement() {
+                return Err(refuse(
+                    Refusal::Scope,
+                    "CI judgement events permit only the matching gatekeeper resolution.",
+                ));
+            }
             let detail = serde_json::to_value(&request)?;
             let mut release_execution_ids = Vec::new();
             let (response, kind, target) = match request {
@@ -322,6 +328,12 @@ impl WorkDb {
         detail: serde_json::Value,
     ) -> Result<()> {
         self.gatekeeper_transaction(binding, |tx, _, event| {
+            if event.trigger_kind.is_ci_judgement() {
+                return Err(refuse(
+                    Refusal::Scope,
+                    "CI judgement events permit only the matching gatekeeper resolution.",
+                ));
+            }
             let execution_id: String = tx
                 .query_row("SELECT execution_id FROM work_runs WHERE id = ?1", [run_id], |row| {
                     row.get(0)
@@ -402,6 +414,12 @@ impl WorkDb {
 pub const BG_CI_RETRY_RATE_LIMIT_WINDOW_SECS: i64 = 3600;
 
 fn check_bg_ci_retry_pr_scope(conn: &Connection, event: &boss_protocol::GatekeeperEvent, pr_url: &str) -> Result<()> {
+    if event.trigger_kind.is_ci_judgement() {
+        return Err(refuse(
+            Refusal::Scope,
+            "CI judgement events permit only the matching gatekeeper resolution.",
+        ));
+    }
     let mut allowed_prs: Vec<String> = Vec::new();
     if let Some(task) = query_task(conn, &event.work_item_id)?
         && let Some(url) = task.pr_url.filter(|u| !u.trim().is_empty())

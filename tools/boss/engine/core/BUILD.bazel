@@ -540,6 +540,34 @@ rust_test(
 )
 
 rust_test(
+    name = "ci_bg_coordinator_judgement_e2e_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = [
+        "tests/ci_bg_coordinator_judgement_e2e.rs",
+        "tests/common/mod.rs",
+    ],
+    crate_root = "tests/ci_bg_coordinator_judgement_e2e.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    visibility = ["//visibility:private"],
+    deps = [
+        ":engine_lib",
+        "//tools/boss/client",
+        "//tools/boss/engine/coordinator-chat",
+        "//tools/boss/engine/coordinator-chat:mock_host",
+        "//tools/boss/protocol",
+        "//tools/boss/tmux",
+    ] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
     name = "pause_bypass_e2e_test",
     size = "small",
     timeout = "moderate",

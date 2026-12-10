@@ -85,6 +85,174 @@ pub struct CiFailureClassification {
     pub created_at: String,
 }
 
+/// Signature marker stored in `CiFailureClassification::matched_signature` when
+/// the background coordinator (rather than the deterministic signature table)
+/// produced the judgement.
+pub const BG_COORDINATOR_CI_SIGNATURE: &str = "bg_coordinator";
+
+/// One recent job run included in a background-coordinator CI judgement prompt.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CiRecentJobRun {
+    pub job_id: String,
+    pub branch: String,
+    pub state: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+}
+
+/// Bounded recent history of a CI job on `main` and on other PRs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CiJobHistorySummary {
+    #[serde(default)]
+    #[builder(default)]
+    pub on_main: Vec<CiRecentJobRun>,
+    #[serde(default)]
+    #[builder(default)]
+    pub on_other_prs: Vec<CiRecentJobRun>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Bounded summary of a pull request's changed files and line counts for CI judgement.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CiPrDiffSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_ref_name: Option<String>,
+    pub additions: u64,
+    pub changed_files_count: u64,
+    pub deletions: u64,
+    #[serde(default)]
+    #[builder(default)]
+    pub files: Vec<String>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// Payload (`ci_ambiguous_classification`) stored in `gatekeeper_events.original_payload_json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CiAmbiguousClassificationRequest {
+    pub job_id: String,
+    pub check_name: String,
+    pub deterministic_summary: String,
+    pub deterministic_verdict: String,
+    pub head_sha: String,
+    pub job_state: String,
+    pub pr_diff_summary: CiPrDiffSummary,
+    pub pr_url: String,
+    pub provider_url: String,
+    pub recent_job_history: CiJobHistorySummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_status: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_reason: Option<String>,
+}
+
+/// Unclear failing job snapshot included in [`CiFairTestJudgementRequest`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CiUnclearJobSummary {
+    pub job_id: String,
+    pub check_name: String,
+    pub verdict: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Payload (`ci_fair_test_judgement`) stored in `gatekeeper_events.original_payload_json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CiFairTestJudgementRequest {
+    pub attempt_id: String,
+    pub attempt_trigger_head_sha: String,
+    pub head_sha: String,
+    pub pr_diff_summary: CiPrDiffSummary,
+    pub pr_url: String,
+    #[serde(default)]
+    #[builder(default)]
+    pub prior_failed_checks: Vec<String>,
+    pub recent_job_history: CiJobHistorySummary,
+    #[serde(default)]
+    #[builder(default)]
+    pub unclear_jobs: Vec<CiUnclearJobSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_task_id: Option<String>,
+}
+
+/// Prior CI-fix attempt summary included in [`CiExhaustedBudgetRequest`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CiPriorAttemptSummary {
+    pub attempt_id: String,
+    pub head_sha_at_trigger: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage_class: Option<String>,
+}
+
+/// Failing check snapshot included in [`CiExhaustedBudgetRequest`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CiCurrentFailureSummary {
+    pub check_name: String,
+    pub conclusion: String,
+    pub target_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_excerpt: Option<String>,
+}
+
+/// Payload (`ci_exhausted_budget`) stored in `gatekeeper_events.original_payload_json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CiExhaustedBudgetRequest {
+    pub attempts_used: i64,
+    #[serde(default)]
+    #[builder(default)]
+    pub current_failures: Vec<CiCurrentFailureSummary>,
+    pub effective_budget: i64,
+    pub head_sha: String,
+    pub pr_diff_summary: CiPrDiffSummary,
+    pub pr_url: String,
+    #[serde(default)]
+    #[builder(default)]
+    pub prior_attempts: Vec<CiPriorAttemptSummary>,
+    pub recent_job_history: CiJobHistorySummary,
+}
+
 impl CiFailureClassification {
     /// Whether this decision represents an automatic infrastructure retry that
     /// avoided spending a CI-fix attempt.
@@ -93,6 +261,11 @@ impl CiFailureClassification {
             self.decision.as_str(),
             "pending_retry" | "retried" | "retried_and_refunded"
         )
+    }
+
+    /// Whether this record came from a background-coordinator CI judgement.
+    pub fn is_coordinator_judgement(&self) -> bool {
+        self.matched_signature.as_deref() == Some(BG_COORDINATOR_CI_SIGNATURE)
     }
 
     /// Canonical one-line human description of this classification decision.
@@ -107,6 +280,77 @@ impl CiFailureClassification {
 
     /// Compute the canonical one-line human description from the structured fields.
     pub fn format_summary(&self) -> String {
+        let retry_host_note = self
+            .retry_host
+            .as_deref()
+            .or(self.host.as_deref())
+            .filter(|h| !h.is_empty())
+            .map(|h| format!(" ({h})"))
+            .unwrap_or_default();
+        if self.is_coordinator_judgement() {
+            let reason = self
+                .signal_label
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(self.verdict.as_str());
+            return match self.decision.as_str() {
+                "pending_retry" => {
+                    if self.same_host_retry {
+                        format!(
+                            "Background coordinator judged this infrastructure: {reason}; retry requested on same host{retry_host_note}"
+                        )
+                    } else {
+                        format!("Background coordinator judged this infrastructure: {reason}; retry requested")
+                    }
+                }
+                "retried" => {
+                    if self.same_host_retry {
+                        format!(
+                            "Background coordinator judged this infrastructure: {reason}; retried on same host{retry_host_note}"
+                        )
+                    } else {
+                        format!("Background coordinator judged this infrastructure: {reason}; retried")
+                    }
+                }
+                "retried_and_refunded" => {
+                    if self.same_host_retry {
+                        format!(
+                            "Background coordinator judged this infrastructure: {reason}; retried on same host{retry_host_note}, prior attempt refunded"
+                        )
+                    } else {
+                        format!(
+                            "Background coordinator judged this infrastructure: {reason}; retried, prior attempt refunded"
+                        )
+                    }
+                }
+                "fallback_retry_failed" => format!(
+                    "Background coordinator judged this infrastructure: {reason}; retry API call failed, falling back to CI repair"
+                ),
+                "attempt_refunded" => {
+                    format!("Background coordinator refunded prior CI-fix attempt: {reason}")
+                }
+                "attempt_not_refunded" => {
+                    format!("Background coordinator kept prior CI-fix attempt charged: {reason}")
+                }
+                "extra_attempt_granted" => {
+                    if let Some(focus) = self.log_excerpt.as_deref().filter(|s| !s.is_empty()) {
+                        format!("Background coordinator granted one extra repair attempt (focus: {focus}): {reason}")
+                    } else {
+                        format!("Background coordinator granted one extra repair attempt: {reason}")
+                    }
+                }
+                "extra_attempt_declined" => format!(
+                    "Background coordinator declined an extra repair attempt: {reason}; automatic repair exhausted"
+                ),
+                _ => {
+                    if matches!(self.verdict.as_str(), "code" | "deterministic") {
+                        format!("Background coordinator judged this a code failure: {reason}; dispatching CI repair")
+                    } else {
+                        format!("Background coordinator judged this unclear: {reason}; dispatching CI repair")
+                    }
+                }
+            };
+        }
         let host_part = self
             .host
             .as_deref()
@@ -119,13 +363,6 @@ impl CiFailureClassification {
             .or(self.matched_signature.as_deref())
             .filter(|s| !s.is_empty())
             .unwrap_or(self.verdict.as_str());
-        let retry_host_note = self
-            .retry_host
-            .as_deref()
-            .or(self.host.as_deref())
-            .filter(|h| !h.is_empty())
-            .map(|h| format!(" ({h})"))
-            .unwrap_or_default();
         match self.decision.as_str() {
             "pending_retry" => {
                 if self.same_host_retry {
@@ -767,6 +1004,66 @@ mod tests {
         assert_eq!(
             sample_classification("fallback_retry_failed", false, None).format_summary(),
             "Infrastructure failure on rascal (disk full): retry API call failed; falling back to CI repair"
+        );
+    }
+
+    #[test]
+    fn format_summary_renders_background_coordinator_judgements_with_reason() {
+        let infra = CiFailureClassification::builder()
+            .id("cfc_bg_1")
+            .work_item_id("task_1")
+            .pr_url("https://github.com/spinyfin/mono/pull/1")
+            .head_sha("sha-1")
+            .check_name("buildkite/mono/bazel-build-test")
+            .job_id("job-1")
+            .host("rascal")
+            .verdict("infra")
+            .decision("retried")
+            .matched_signature(BG_COORDINATOR_CI_SIGNATURE)
+            .signal_label("network reset fetching crates")
+            .created_at("1700000000")
+            .build();
+        assert_eq!(
+            infra.format_summary(),
+            "Background coordinator judged this infrastructure: network reset fetching crates; retried"
+        );
+
+        let refund = CiFailureClassification::builder()
+            .id("cfc_bg_2")
+            .work_item_id("task_1")
+            .pr_url("https://github.com/spinyfin/mono/pull/1")
+            .head_sha("sha-2")
+            .check_name("buildkite/mono/bazel-build-test")
+            .job_id("fair-test:cir_1")
+            .verdict("unclear")
+            .decision("attempt_refunded")
+            .matched_signature(BG_COORDINATOR_CI_SIGNATURE)
+            .signal_label("runner OOM killed test shard before assertions ran")
+            .refunded_attempt_id("cir_1")
+            .created_at("1700000000")
+            .build();
+        assert_eq!(
+            refund.format_summary(),
+            "Background coordinator refunded prior CI-fix attempt: runner OOM killed test shard before assertions ran"
+        );
+
+        let extra = CiFailureClassification::builder()
+            .id("cfc_bg_3")
+            .work_item_id("task_1")
+            .pr_url("https://github.com/spinyfin/mono/pull/1")
+            .head_sha("sha-3")
+            .check_name("buildkite/mono/bazel-build-test")
+            .job_id("budget-exhausted:sha-3")
+            .verdict("code")
+            .decision("extra_attempt_granted")
+            .matched_signature(BG_COORDINATOR_CI_SIGNATURE)
+            .signal_label("prior attempts edited macOS path while Linux hit E2BIG")
+            .log_excerpt("Linux-only: argv over 128 KiB in permissions_tests.rs:1274; pass the policy path instead of inlining it")
+            .created_at("1700000000")
+            .build();
+        assert_eq!(
+            extra.format_summary(),
+            "Background coordinator granted one extra repair attempt (focus: Linux-only: argv over 128 KiB in permissions_tests.rs:1274; pass the policy path instead of inlining it): prior attempts edited macOS path while Linux hit E2BIG"
         );
     }
 }

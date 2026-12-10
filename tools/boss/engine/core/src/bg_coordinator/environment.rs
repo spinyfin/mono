@@ -69,7 +69,12 @@ closing the event:
 Resolve the event using boss
 gatekeeper resolve: answer coordinator-solvable questions, repair a defective
 brief, link a necessary prerequisite, or forward a rewritten question when the
-human must decide. Cite what you relied on (such as the conversation timestamp
+human must decide. For CI judgement events (`ci_ambiguous_classification`,
+`ci_fair_test_judgement`, `ci_exhausted_budget`), inspect the supplied log
+excerpt, host, job history on `main` and other PRs, prior repair attempts, and PR
+diff summary, then resolve with the single matching outcome (`ci-classify`,
+`ci-refund`, or `ci-extra-attempt`); work-item mutations, CI job retries, probes,
+and notes writes are refused on CI judgement turns. Cite what you relied on (such as the conversation timestamp
 or handoff/guidance entry) in your resolution summary and notes. Use --help for
 the exact command syntax. Confirm every mutation succeeded before resolving. Do
 not silently abandon an event.

@@ -1,14 +1,14 @@
 //! Inspect and resolve the engine's background question evaluations.
 use crate::{CliError, RunContext, connect_for_work, print_entity, unexpected_event};
 use boss_protocol::{
-    FollowupMemberOverride, FrontendEvent, FrontendRequest, GatekeeperFollowupAction, GatekeeperResolution,
-    OperatorAnswer, OperatorAnswerType, OperatorQuestion,
+    CiCoordinatorClassification, FollowupMemberOverride, FrontendEvent, FrontendRequest, GatekeeperFollowupAction,
+    GatekeeperResolution, OperatorAnswer, OperatorAnswerType, OperatorQuestion,
 };
 use clap::{Args, Subcommand, ValueEnum};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum GatekeeperCommand {
-    Resolve(ResolveArgs),
+    Resolve(Box<ResolveArgs>),
     Digest {
         #[arg(long = "product-id")]
         product: Option<String>,
@@ -118,6 +118,16 @@ enum Outcome {
     ReBrief,
     Forward,
     RaiseCard,
+    CiClassify,
+    CiRefund,
+    CiExtraAttempt,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CiClassificationArg {
+    Infrastructure,
+    Code,
+    Unclear,
 }
 
 #[derive(Debug, Args)]
@@ -126,7 +136,9 @@ pub(crate) struct ResolveArgs {
     #[arg(long)]
     outcome: Outcome,
     #[arg(long)]
-    summary: String,
+    summary: Option<String>,
+    #[arg(long)]
+    summary_file: Option<std::path::PathBuf>,
     /// Yes/no, or an existing multiple-choice option label verbatim.
     #[arg(long)]
     answer: Option<String>,
@@ -146,6 +158,21 @@ pub(crate) struct ResolveArgs {
     /// Forwarded cards always retain their stored answer type and bindings.
     #[arg(long)]
     answer_type_file: Option<std::path::PathBuf>,
+    /// Verdict for `ci-classify` (`infrastructure`, `code`, or `unclear`).
+    #[arg(long)]
+    classification: Option<CiClassificationArg>,
+    /// Decision for `ci-refund` (`yes`/`no` or `true`/`false`).
+    #[arg(long)]
+    refund: Option<String>,
+    /// Decision for `ci-extra-attempt` (`yes`/`no` or `true`/`false`).
+    #[arg(long)]
+    grant: Option<String>,
+    /// Single-line diagnosis focus seeded into the extra CI-fix revision brief (`ci-extra-attempt`).
+    #[arg(long)]
+    focus: Option<String>,
+    /// File containing the diagnosis focus line (`ci-extra-attempt`).
+    #[arg(long)]
+    focus_file: Option<std::path::PathBuf>,
 }
 
 fn read_file(path: &std::path::Path) -> Result<String, CliError> {
@@ -156,8 +183,26 @@ fn required<T>(value: Option<T>, flag: &str) -> Result<T, CliError> {
     value.ok_or_else(|| CliError::usage(format!("This outcome requires --{flag}.")))
 }
 
+fn parse_bool_choice(raw: &str, flag: &str) -> Result<bool, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "yes" | "true" | "1" => Ok(true),
+        "no" | "false" | "0" => Ok(false),
+        other => Err(CliError::usage(format!(
+            "Invalid value `{other}` for --{flag}; expected yes, no, true, or false."
+        ))),
+    }
+}
+
 impl ResolveArgs {
     fn request(self) -> Result<FrontendRequest, CliError> {
+        let decision_summary = match (self.summary, self.summary_file) {
+            (Some(_), Some(_)) => {
+                return Err(CliError::usage("Pass either --summary or --summary-file, not both."));
+            }
+            (Some(s), None) => s,
+            (None, Some(path)) => read_file(&path)?.trim().to_owned(),
+            (None, None) => return Err(CliError::usage("Pass --summary or --summary-file.")),
+        };
         let resolution = match self.outcome {
             Outcome::Answer => {
                 let answer = self.answer.map(|value| match value.as_str() {
@@ -205,10 +250,44 @@ impl ResolveArgs {
                     }
                 }
             }
+            Outcome::CiClassify => {
+                let classification = match required(self.classification, "classification")? {
+                    CiClassificationArg::Infrastructure => CiCoordinatorClassification::Infrastructure,
+                    CiClassificationArg::Code => CiCoordinatorClassification::Code,
+                    CiClassificationArg::Unclear => CiCoordinatorClassification::Unclear,
+                };
+                GatekeeperResolution::CiClassify { classification }
+            }
+            Outcome::CiRefund => {
+                let refund = parse_bool_choice(&required(self.refund, "refund")?, "refund")?;
+                GatekeeperResolution::CiRefund { refund }
+            }
+            Outcome::CiExtraAttempt => {
+                let grant = parse_bool_choice(&required(self.grant, "grant")?, "grant")?;
+                let focus = match (self.focus, self.focus_file) {
+                    (Some(_), Some(_)) => {
+                        return Err(CliError::usage("Pass either --focus or --focus-file, not both."));
+                    }
+                    (Some(f), None) => Some(f.trim().to_owned()).filter(|s| !s.is_empty()),
+                    (None, Some(path)) => Some(read_file(&path)?.trim().to_owned()).filter(|s| !s.is_empty()),
+                    (None, None) => None,
+                };
+                if grant && focus.is_none() {
+                    return Err(CliError::usage(
+                        "Granting an extra CI attempt requires --focus or --focus-file.",
+                    ));
+                }
+                if !grant && focus.is_some() {
+                    return Err(CliError::usage(
+                        "Do not pass --focus or --focus-file when --grant is no/false.",
+                    ));
+                }
+                GatekeeperResolution::CiGrantExtraAttempt { grant, focus }
+            }
         };
         Ok(FrontendRequest::ResolveGatekeeperEvent {
             event_id: self.event,
-            decision_summary: self.summary,
+            decision_summary,
             resolution,
         })
     }
@@ -632,5 +711,97 @@ mod tests {
                 && member_id == "prp_3"
                 && question.text == "Approve changing the retention policy follow-up?"
         ));
+    }
+
+    #[test]
+    fn ci_judgement_resolutions_parse_and_validate_focus_requirements() {
+        let GatekeeperCommand::Resolve(classify) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_ci_1",
+            "--outcome",
+            "ci-classify",
+            "--classification",
+            "infrastructure",
+            "--summary",
+            "network reset fetching crates",
+        ]) else {
+            panic!("ci-classify")
+        };
+        assert!(matches!(
+            classify.request().unwrap(),
+            FrontendRequest::ResolveGatekeeperEvent {
+                resolution: GatekeeperResolution::CiClassify {
+                    classification: CiCoordinatorClassification::Infrastructure
+                },
+                ..
+            }
+        ));
+
+        let GatekeeperCommand::Resolve(refund) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_ci_2",
+            "--outcome",
+            "ci-refund",
+            "--refund",
+            "yes",
+            "--summary",
+            "runner OOM did not test fix",
+        ]) else {
+            panic!("ci-refund")
+        };
+        assert!(matches!(
+            refund.request().unwrap(),
+            FrontendRequest::ResolveGatekeeperEvent {
+                resolution: GatekeeperResolution::CiRefund { refund: true },
+                ..
+            }
+        ));
+
+        let GatekeeperCommand::Resolve(extra) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_ci_3",
+            "--outcome",
+            "ci-extra-attempt",
+            "--grant",
+            "yes",
+            "--focus",
+            "Linux-only: argv over 128 KiB in permissions_tests.rs:1274; pass the policy path instead of inlining it",
+            "--summary",
+            "prior attempts missed Linux argv cap",
+        ]) else {
+            panic!("ci-extra-attempt")
+        };
+        assert!(matches!(
+            extra.request().unwrap(),
+            FrontendRequest::ResolveGatekeeperEvent {
+                resolution: GatekeeperResolution::CiGrantExtraAttempt {
+                    grant: true,
+                    focus: Some(ref f),
+                },
+                ..
+            } if f.contains("permissions_tests.rs:1274")
+        ));
+
+        let GatekeeperCommand::Resolve(missing_focus) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_ci_4",
+            "--outcome",
+            "ci-extra-attempt",
+            "--grant",
+            "yes",
+            "--summary",
+            "missing focus",
+        ]) else {
+            panic!("ci-extra-attempt missing focus")
+        };
+        assert!(missing_focus.request().unwrap_err().to_string().contains("--focus"));
     }
 }

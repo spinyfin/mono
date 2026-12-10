@@ -50,6 +50,18 @@ pub struct RecentFailedJob {
     pub job_id: String,
 }
 
+/// One recent execution of a pipeline step on `main` or another PR branch.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct RecentJobRun {
+    pub job_id: String,
+    pub build_number: String,
+    pub branch: String,
+    pub state: String,
+    pub host: Option<String>,
+    pub web_url: Option<String>,
+}
+
 /// Reader + retrigger surface for one CI provider's failing-job
 /// signals. The engine implements one reader per known provider; an
 /// unknown / fallback reader returns errors so the worker can
@@ -90,6 +102,29 @@ pub trait CiLogReader: Send + Sync {
     /// unavailable, not that the target is stable.
     async fn list_recent_failed_jobs(&self) -> Result<Vec<RecentFailedJob>> {
         Err(anyhow!("recent-failure history unavailable"))
+    }
+
+    /// Bounded recent executions (passed and failed) of the named step across
+    /// `main` and other PR branches, excluding the current build when known.
+    async fn read_recent_job_history(
+        &self,
+        _step_key: Option<&str>,
+        _job_name: Option<&str>,
+    ) -> Result<Vec<RecentJobRun>> {
+        let failed = self.list_recent_failed_jobs().await?;
+        Ok(failed
+            .into_iter()
+            .map(|f| RecentJobRun {
+                job_id: f.url.split_once('#').map(|(_, id)| id.to_owned()).unwrap_or_default(),
+                build_number: parse_buildkite_build_id(&f.url)
+                    .or_else(|| parse_gha_run_id(&f.url))
+                    .unwrap_or_default(),
+                branch: f.branch,
+                state: "failed".to_owned(),
+                host: None,
+                web_url: Some(f.url),
+            })
+            .collect())
     }
 
     /// Re-trigger a failed job. The `id` argument is the
@@ -206,6 +241,36 @@ impl CiLogReader for BuildkiteLogReader {
         );
         let output = run_capture(&self.binary, &["api", &path]).await?;
         parse_buildkite_recent_failed_jobs(&output, &self.build_number, crate::failure_detail::MAX_HISTORY_BUILDS)
+    }
+
+    async fn read_recent_job_history(
+        &self,
+        step_key: Option<&str>,
+        job_name: Option<&str>,
+    ) -> Result<Vec<RecentJobRun>> {
+        let mut combined = Vec::new();
+        let main_path = format!("/pipelines/{}/builds?branch=main&per_page=8", self.pipeline_slug);
+        if let Ok(main_out) = run_capture(&self.binary, &["api", &main_path]).await
+            && let Ok(mut main_runs) =
+                parse_buildkite_recent_job_runs(&main_out, &self.build_number, step_key, job_name, 8)
+        {
+            combined.append(&mut main_runs);
+        }
+        let all_path = format!("/pipelines/{}/builds?per_page=12", self.pipeline_slug);
+        if let Ok(all_out) = run_capture(&self.binary, &["api", &all_path]).await
+            && let Ok(other_runs) =
+                parse_buildkite_recent_job_runs(&all_out, &self.build_number, step_key, job_name, 12)
+        {
+            for run in other_runs {
+                if !combined
+                    .iter()
+                    .any(|existing| existing.build_number == run.build_number && existing.branch == run.branch)
+                {
+                    combined.push(run);
+                }
+            }
+        }
+        Ok(combined)
     }
 
     async fn read_host(&self, job_id: &str) -> Result<(Option<String>, Option<String>)> {
@@ -699,6 +764,87 @@ pub fn parse_buildkite_recent_failed_jobs(
             if out.len() >= limit {
                 return Ok(out);
             }
+        }
+    }
+    Ok(out)
+}
+
+/// Parse a Buildkite `GET /pipelines/.../builds` array for recent completed
+/// runs of `step_key` (or `job_name` when `step_key` is absent), skipping
+/// `current_build_number`.
+pub fn parse_buildkite_recent_job_runs(
+    output: &str,
+    current_build_number: &str,
+    step_key: Option<&str>,
+    job_name: Option<&str>,
+    limit: usize,
+) -> Result<Vec<RecentJobRun>> {
+    let builds: serde_json::Value = serde_json::from_str(output).context("parsing Buildkite build history")?;
+    let builds = builds.as_array().context("Buildkite build history is not an array")?;
+    let mut out = Vec::new();
+    let step_key = step_key.map(str::trim).filter(|s| !s.is_empty());
+    let job_name = job_name.map(str::trim).filter(|s| !s.is_empty());
+    for build in builds {
+        let number = build["number"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| build["number"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+        if number.is_empty() || number == current_build_number {
+            continue;
+        }
+        let branch = build["branch"].as_str().unwrap_or_default().to_owned();
+        let web_url = build["web_url"].as_str().unwrap_or_default().to_owned();
+        let Some(jobs) = build["jobs"].as_array() else {
+            continue;
+        };
+        for job in jobs {
+            if let Some(job_type) = job["type"].as_str()
+                && job_type != "script"
+            {
+                continue;
+            }
+            if job["retried"].as_bool().unwrap_or(false) {
+                continue;
+            }
+            let state = job["state"].as_str().unwrap_or_default();
+            if !matches!(state, "passed" | "failed" | "timed_out" | "expired") {
+                continue;
+            }
+            let cand_key = job["step_key"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let cand_name = job["name"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let matched = if let Some(target_key) = step_key {
+                cand_key == Some(target_key)
+            } else if let Some(target_name) = job_name {
+                cand_name == Some(target_name)
+                    || cand_name.is_some_and(|n| target_name.ends_with(n))
+                    || cand_key.is_some_and(|k| target_name.ends_with(k))
+            } else {
+                true
+            };
+            if !matched {
+                continue;
+            }
+            let job_id = job["id"].as_str().unwrap_or_default();
+            let job_url = if !web_url.is_empty() && !job_id.is_empty() {
+                Some(format!("{web_url}#{job_id}"))
+            } else if !web_url.is_empty() {
+                Some(web_url.clone())
+            } else {
+                None
+            };
+            out.push(RecentJobRun {
+                job_id: job_id.to_owned(),
+                build_number: number.clone(),
+                branch: branch.clone(),
+                state: state.to_owned(),
+                host: job["agent"]["name"].as_str().map(str::to_owned),
+                web_url: job_url,
+            });
+            break;
+        }
+        if out.len() >= limit {
+            break;
         }
     }
     Ok(out)

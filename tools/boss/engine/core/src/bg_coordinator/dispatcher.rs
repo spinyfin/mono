@@ -214,7 +214,13 @@ impl BgCoordinatorDispatcher {
             .iter()
             .filter(|event| event.state == GatekeeperEventState::Evaluating)
         {
+            if !self.sweep.is_feature_enabled(event.trigger_kind) {
+                self.observer.bind(None);
+                self.promote(&event.id).await?;
+                continue;
+            }
             if event.coordinator_spawn_token.as_deref() != Some(&session.record.spawn_token) {
+                self.observer.bind(None);
                 self.requeue_after_session_end(&event.id, "background coordinator session ended")
                     .await?;
                 continue;
@@ -266,13 +272,21 @@ impl BgCoordinatorDispatcher {
         // Reload after possible session-end requeues so the replacement
         // generation can claim the event in this drain.
         let events = self.db.active_bg_coordinator_events()?;
-        if claim_queued
-            && let Some(event) = events.iter().find(|event| event.state == GatekeeperEventState::Queued)
-            && let Some(claimed) = self
+        for event in events
+            .iter()
+            .filter(|event| claim_queued && event.state == GatekeeperEventState::Queued)
+        {
+            if !self.sweep.is_feature_enabled(event.trigger_kind) {
+                self.promote(&event.id).await?;
+                continue;
+            }
+            if let Some(claimed) = self
                 .db
                 .mark_gatekeeper_event_evaluating(&event.id, Some(&session.record.spawn_token))?
-        {
-            self.deliver(session, &claimed).await?;
+            {
+                self.deliver(session, &claimed).await?;
+                break;
+            }
         }
         Ok(false)
     }

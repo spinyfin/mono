@@ -150,7 +150,7 @@ pub(crate) fn map_gatekeeper_event(row: &Row<'_>) -> rusqlite::Result<Gatekeeper
         .build())
 }
 
-fn map_gatekeeper_action(row: &Row<'_>) -> rusqlite::Result<GatekeeperAction> {
+pub(crate) fn map_gatekeeper_action(row: &Row<'_>) -> rusqlite::Result<GatekeeperAction> {
     let kind_raw: String = row.get(2)?;
     let action_kind: GatekeeperActionKind = kind_raw
         .parse()
@@ -180,8 +180,8 @@ fn chain_family_item_ids(conn: &Connection, work_item_id: &str) -> Result<Vec<St
     Ok(sorted)
 }
 
-/// Count `gatekeeper_events` rows created for `work_item_id` within the
-/// trailing `window_secs` rolling storm window.
+/// Count worker-sourced `gatekeeper_events` rows created for `work_item_id`
+/// within the trailing `window_secs` rolling storm window.
 pub(crate) fn count_item_events_in_window_in_tx(
     conn: &Connection,
     work_item_id: &str,
@@ -192,6 +192,7 @@ pub(crate) fn count_item_events_in_window_in_tx(
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM gatekeeper_events
          WHERE work_item_id = ?1
+           AND trigger_kind NOT IN ('ci_ambiguous_classification', 'ci_fair_test_judgement', 'ci_exhausted_budget')
            AND CAST(created_at AS INTEGER) > ?2",
         params![work_item_id, cutoff],
         |row| row.get(0),
@@ -839,7 +840,7 @@ pub(crate) fn execution_has_preserved_unparkable_question(conn: &Connection, exe
     )?)
 }
 
-fn insert_gatekeeper_event_row(conn: &Connection, event: &GatekeeperEvent) -> Result<()> {
+pub(crate) fn insert_gatekeeper_event_row(conn: &Connection, event: &GatekeeperEvent) -> Result<()> {
     conn.execute(
         "INSERT INTO gatekeeper_events (
             id, work_item_id, product_id, execution_id, proposal_id, operator_question_id,
@@ -1583,6 +1584,13 @@ fn promote_gatekeeper_event_passthrough_in_tx(
         GatekeeperTriggerKind::LiveBlocked | GatekeeperTriggerKind::EffortEscalation => {
             // The `work_attention_items` row pausing auto-nudges is already filed.
         }
+        GatekeeperTriggerKind::CiAmbiguousClassification
+        | GatekeeperTriggerKind::CiFairTestJudgement
+        | GatekeeperTriggerKind::CiExhaustedBudget => {
+            if let Some(pr_url) = crate::ci_coordinator_judgement::ci_judgement_pr_url(&event) {
+                pending.push(boss_event_bus::Event::PrReconcileRequested { pr_url });
+            }
+        }
         GatekeeperTriggerKind::FollowupProposals => {
             // The pending proposals remain `open` in the originating task's
             // `followup` attention group for human review.
@@ -2009,14 +2017,46 @@ impl WorkDb {
     /// disabled or the background coordinator session is unhealthy / at its
     /// failure ceiling).
     pub fn promote_all_active_gatekeeper_events_unavailable(&self) -> Result<Vec<GatekeeperPromotionSummary>> {
+        self.promote_active_gatekeeper_events_unavailable_filtered(None)
+    }
+
+    /// Atomically promote active `gatekeeper_events` rows matching
+    /// `ci_judgement` (`true` = CI judgement triggers only; `false` = worker
+    /// question/blocker triggers only) to `passthrough_unavailable`.
+    pub fn promote_active_gatekeeper_events_unavailable_matching(
+        &self,
+        ci_judgement: bool,
+    ) -> Result<Vec<GatekeeperPromotionSummary>> {
+        self.promote_active_gatekeeper_events_unavailable_filtered(Some(ci_judgement))
+    }
+
+    fn promote_active_gatekeeper_events_unavailable_filtered(
+        &self,
+        ci_judgement: Option<bool>,
+    ) -> Result<Vec<GatekeeperPromotionSummary>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let active_ids: Vec<String> = {
-            let mut stmt = tx.prepare(
-                "SELECT id FROM gatekeeper_events
-                 WHERE state IN ('queued', 'evaluating')
-                 ORDER BY CAST(created_at AS INTEGER) ASC, id ASC",
-            )?;
+            let sql = match ci_judgement {
+                None => {
+                    "SELECT id FROM gatekeeper_events
+                     WHERE state IN ('queued', 'evaluating')
+                     ORDER BY CAST(created_at AS INTEGER) ASC, id ASC"
+                }
+                Some(true) => {
+                    "SELECT id FROM gatekeeper_events
+                     WHERE state IN ('queued', 'evaluating')
+                       AND trigger_kind IN ('ci_ambiguous_classification', 'ci_fair_test_judgement', 'ci_exhausted_budget')
+                     ORDER BY CAST(created_at AS INTEGER) ASC, id ASC"
+                }
+                Some(false) => {
+                    "SELECT id FROM gatekeeper_events
+                     WHERE state IN ('queued', 'evaluating')
+                       AND trigger_kind NOT IN ('ci_ambiguous_classification', 'ci_fair_test_judgement', 'ci_exhausted_budget')
+                     ORDER BY CAST(created_at AS INTEGER) ASC, id ASC"
+                }
+            };
+            let mut stmt = tx.prepare(sql)?;
             collect_rows(stmt.query_map([], |row| row.get(0))?)?
         };
         if active_ids.is_empty() {

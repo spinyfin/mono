@@ -771,6 +771,30 @@ final class WorkCardStatusTests: XCTestCase {
         let passed = status(task, .ci)
         XCTAssertEqual(passed.tone, .good)
         XCTAssertTrue(passed.detail.contains(sameHostSummary))
+
+        let coordinatorSummary = "Background coordinator judged this infrastructure: network reset fetching crates; retried"
+        task.ciRequiredState = "fail"
+        task.ciRequiredDetail = #"[{"name":"bazel-build-test","conclusion":"FAILURE"}]"#
+        task.ciFailureClassifications = [
+            WorkCiFailureClassification(
+                id: "cfc_3",
+                checkName: "bazel-build-test",
+                buildId: "32157",
+                jobId: "job-2",
+                host: "rascal",
+                verdict: "infra",
+                decision: "retried",
+                matchedSignature: "bg_coordinator",
+                signalLabel: "network reset fetching crates",
+                sameHostRetry: false,
+                refundedAttemptId: nil,
+                displaySummary: coordinatorSummary
+            ),
+        ]
+        XCTAssertTrue(status(task, .ci).detail.contains(coordinatorSummary))
+        task.ciRequiredState = "success"
+        task.ciRequiredDetail = nil
+        XCTAssertTrue(status(task, .ci).detail.contains(coordinatorSummary))
     }
 
     func testReviewDiagnosisAndStatePrecedence() {
