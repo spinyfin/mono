@@ -817,8 +817,24 @@ pub struct FamilyOutcomeMetrics {
     /// Findings of the accepted automated review verdicts before the merge
     /// (all verdicts for an open PR), over every family.
     pub review_findings: u64,
+    /// Informative post-merge review verdicts, over merged families.
+    #[serde(default)]
+    #[builder(default)]
+    pub post_merge_reviews: u64,
+    /// Findings reported by informative post-merge review verdicts, over merged families.
+    #[serde(default)]
+    #[builder(default)]
+    pub post_merge_findings: u64,
     /// Follow-up tasks minted by post-merge reviews, over merged families.
     pub post_merge_followups: u64,
+    /// Post-merge follow-up tasks confirmed real (merged or accepted as done), over merged families.
+    #[serde(default)]
+    #[builder(default)]
+    pub post_merge_followups_confirmed: u64,
+    /// Post-merge follow-up tasks rejected (archived or closed `no_changes_needed` without a PR), over merged families.
+    #[serde(default)]
+    #[builder(default)]
+    pub post_merge_followups_rejected: u64,
     /// Every recorded run of the merged families up to their merge.
     pub merged_cost: super::CostMeasurement,
     pub first_attempt_ci_pass_rate: Option<f64>,
@@ -854,6 +870,15 @@ pub struct FamilyOutcomeMetrics {
     #[serde(default)]
     pub review_findings_per_review: Option<f64>,
     pub post_merge_followups_per_merged_pr: Option<f64>,
+    /// Findings per informative post-merge review verdict; absent when no post-merge review completed.
+    #[serde(default)]
+    pub post_merge_findings_per_review: Option<f64>,
+    /// Confirmed (merged or accepted) post-merge follow-ups per merged PR.
+    #[serde(default)]
+    pub post_merge_followups_confirmed_per_merged_pr: Option<f64>,
+    /// Rejected post-merge follow-ups per merged PR.
+    #[serde(default)]
+    pub post_merge_followups_rejected_per_merged_pr: Option<f64>,
     /// Mean tokens over merged families whose every run was measured; `None`
     /// when no merged family is fully measured.
     pub tokens_per_merged_family: Option<f64>,
@@ -1030,6 +1055,15 @@ pub struct ExperimentOutcomeDeltas {
     pub review_findings_per_review: Option<f64>,
     #[serde(default)]
     pub post_merge_followups_per_merged_pr: Option<f64>,
+    /// Findings per informative post-merge review verdict delta; absent when either arm has no post-merge review.
+    #[serde(default)]
+    pub post_merge_findings_per_review: Option<f64>,
+    /// Confirmed post-merge follow-ups per merged PR delta.
+    #[serde(default)]
+    pub post_merge_followups_confirmed_per_merged_pr: Option<f64>,
+    /// Rejected post-merge follow-ups per merged PR delta.
+    #[serde(default)]
+    pub post_merge_followups_rejected_per_merged_pr: Option<f64>,
     #[serde(default)]
     pub tokens_per_merged_family: Option<f64>,
     #[serde(default)]

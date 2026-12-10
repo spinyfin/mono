@@ -116,6 +116,9 @@ pub(super) fn experiment_outcome_lines(
                 affected_stage_runs_line(stage_runs, has_run_predicate)
             ));
         }
+        if let Some(pm_line) = post_merge_review_line(&arm.outcomes, stage_ref) {
+            lines.push(format!("    {pm_line}"));
+        }
         if let Some(stages) = stage_tokens_line(&arm.outcomes) {
             lines.push(format!("    {stages}"));
         }
@@ -137,6 +140,9 @@ pub(super) fn experiment_outcome_lines(
                     affected_stage_runs_line(stage_runs, has_run_predicate)
                 ));
             }
+            if let Some(pm_line) = post_merge_review_line(&driver.outcomes, stage_ref) {
+                lines.push(format!("      {pm_line}"));
+            }
         }
     }
     if outcomes.experiment.is_some() {
@@ -156,6 +162,9 @@ pub(super) fn experiment_outcome_lines(
                         lines.push(format!("  {run_prefix} {stage} cost delta not comparable: {reason}."));
                     }
                 }
+            }
+            if let Some(pm_delta) = post_merge_review_delta_line(deltas, stage_ref) {
+                lines.push(format!("  {pm_delta}"));
             }
             lines.push(format!("  {}", experiment_delta_line(deltas)));
             lines.push(format!("  {}", experiment_token_delta_line(deltas)));
@@ -186,6 +195,9 @@ pub(super) fn experiment_outcome_lines(
                             driver.driver
                         ));
                     }
+                }
+                if let Some(pm_delta) = post_merge_review_delta_line(deltas, stage_ref) {
+                    lines.push(format!("    first launch on {}: {pm_delta}", driver.driver));
                 }
                 lines.push(format!(
                     "    first launch on {}: {}",
@@ -533,6 +545,52 @@ fn affected_stage_run_deltas_line(
         format_optional_signed_tokens(deltas.median_tokens_per_run),
         format_optional_signed_average(deltas.runs_per_qualifying_family),
     )
+}
+
+fn post_merge_review_line(
+    metrics: &boss_protocol::FamilyOutcomeMetrics,
+    primary_stage: Option<&str>,
+) -> Option<String> {
+    if primary_stage != Some("post_merge_review")
+        && metrics.post_merge_reviews == 0
+        && metrics.post_merge_followups == 0
+    {
+        return None;
+    }
+    let open = metrics
+        .post_merge_followups
+        .saturating_sub(metrics.post_merge_followups_confirmed + metrics.post_merge_followups_rejected);
+    Some(format!(
+        "post-merge review quality: {} reviews, {} findings ({}/review); follow-ups {} ({} confirmed [{}/merged PR], {} rejected [{}/merged PR], {} open)",
+        metrics.post_merge_reviews,
+        metrics.post_merge_findings,
+        format_optional_average(metrics.post_merge_findings_per_review),
+        metrics.post_merge_followups,
+        metrics.post_merge_followups_confirmed,
+        format_optional_average(metrics.post_merge_followups_confirmed_per_merged_pr),
+        metrics.post_merge_followups_rejected,
+        format_optional_average(metrics.post_merge_followups_rejected_per_merged_pr),
+        open,
+    ))
+}
+
+fn post_merge_review_delta_line(
+    deltas: &boss_protocol::ExperimentOutcomeDeltas,
+    primary_stage: Option<&str>,
+) -> Option<String> {
+    if primary_stage != Some("post_merge_review")
+        && deltas.post_merge_findings_per_review.is_none()
+        && deltas.post_merge_followups_confirmed_per_merged_pr.is_none()
+        && deltas.post_merge_followups_rejected_per_merged_pr.is_none()
+    {
+        return None;
+    }
+    Some(format!(
+        "Post-merge review quality (treatment - control): findings/review {}; confirmed follow-ups/merged PR {}; rejected follow-ups/merged PR {}",
+        format_optional_signed_average(deltas.post_merge_findings_per_review),
+        format_optional_signed_average(deltas.post_merge_followups_confirmed_per_merged_pr),
+        format_optional_signed_average(deltas.post_merge_followups_rejected_per_merged_pr),
+    ))
 }
 
 fn format_optional_tokens_f64(value: Option<f64>) -> String {

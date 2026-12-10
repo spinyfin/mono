@@ -1767,6 +1767,35 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn experiment_outcomes_reads_post_merge_review_sonnet_in_post_merge_lane() {
+        let (state, _dir) = test_server_state();
+        let (_, payload) = ask_experiment_opts(
+            &state,
+            Some("post_merge_review_sonnet"),
+            None,
+            None,
+            true,
+            "req-pm-sonnet",
+        )
+        .await;
+        let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
+            panic!("expected ExperimentOutcomesReport, got {payload:?}");
+        };
+        let entry = report
+            .experiments
+            .iter()
+            .find(|e| e.key == "post_merge_review_sonnet")
+            .expect("post_merge_review_sonnet listed");
+        assert_eq!(entry.state, "off");
+        assert_eq!(entry.lane.as_deref(), Some("post_merge_review"));
+        assert!(entry.splits);
+        assert!(entry.applicable_drivers.is_empty());
+        assert_eq!(entry.primary_stage.as_deref(), Some("post_merge_review"));
+        assert!(report.outcomes.reached_stage);
+        assert_eq!(report.outcomes.primary_stage.as_deref(), Some("post_merge_review"));
+    }
+
     #[test]
     fn bg_coordinator_live_record_maps_spawn_identity_fields() {
         let record = boss_work_db::bg_coordinator::BgCoordinatorRecord::builder()

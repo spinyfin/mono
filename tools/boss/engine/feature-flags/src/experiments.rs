@@ -1780,12 +1780,20 @@ mod tests {
             let retired = retired_experiment(key).expect("retired");
             assert_eq!(retired.on, "2026-12-03", "{key}");
             assert_eq!(retired.outcome, RetiredExperimentOutcome::Adopted, "{key}");
+            assert!(
+                EXPERIMENT_REGISTRY.iter().all(|spec| spec.key != key),
+                "retired {key} must not remain in EXPERIMENT_REGISTRY"
+            );
         }
-        assert!(
-            EXPERIMENT_REGISTRY
-                .iter()
-                .all(|spec| spec.lane != Some(ExperimentLane::PostMergeReview)),
-            "post_merge_review lane must be free after retiring post_merge_review_slim"
+        let post_merge_holders: Vec<&str> = EXPERIMENT_REGISTRY
+            .iter()
+            .filter(|spec| spec.lane == Some(ExperimentLane::PostMergeReview))
+            .map(|spec| spec.key)
+            .collect();
+        assert_eq!(
+            post_merge_holders,
+            vec![POST_MERGE_REVIEW_SONNET_EXPERIMENT],
+            "only post_merge_review_sonnet should occupy the post_merge_review lane"
         );
     }
 

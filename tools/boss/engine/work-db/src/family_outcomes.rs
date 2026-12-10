@@ -669,12 +669,20 @@ fn read_family_outcomes_for_ledger(
         mut review_batches,
         mut findings,
         mut accepted_reviews,
+        mut post_merge_reviews,
+        mut post_merge_findings,
         mut followups,
+        mut followups_confirmed,
+        mut followups_rejected,
         mut runs,
         mut post_merge_runs,
         mut run_experiment_matches,
         mut run_investigation_routing_qualification,
     ) = (
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
         HashMap::new(),
         HashMap::new(),
         HashMap::new(),
@@ -780,18 +788,76 @@ fn read_family_outcomes_for_ledger(
                 accepted_reviews.insert(root, accepted_count);
             }
         }
+        {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT b.cycle_root_id, COALESCE(SUM(v.findings_count), 0), COUNT(*)
+                 FROM pr_review_batches b
+                 JOIN pr_review_verdicts v ON v.batch_id = b.id
+                 WHERE b.phase = 'post_merge'
+                   AND v.gate_outcome IN ({accepted})
+                   AND b.cycle_root_id IN (SELECT value FROM json_each(?1))
+                 GROUP BY b.cycle_root_id"
+            ))?;
+            for row in stmt.query_map([&ids], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?, row.get::<_, u64>(2)?))
+            })? {
+                let (root, findings_count, review_count) = row?;
+                post_merge_findings.insert(root.clone(), findings_count);
+                post_merge_reviews.insert(root, review_count);
+            }
+        }
         // A post-merge verdict records the follow-up it minted; one tombstoned as an
-        // orphan of a superseded verdict does not count.
-        followups = count_by_family(
-            conn,
-            "SELECT b.cycle_root_id, COUNT(DISTINCT v.revision_task_id)
-             FROM pr_review_batches b
-             JOIN pr_review_verdicts v ON v.batch_id = b.id
-             JOIN tasks followup ON followup.id = v.revision_task_id AND followup.deleted_at IS NULL
-             WHERE b.phase = 'post_merge' AND b.cycle_root_id IN (SELECT value FROM json_each(?1))
-             GROUP BY b.cycle_root_id",
-            &ids,
-        )?;
+        // orphan of a superseded verdict does not count. Classify each live
+        // follow-up as confirmed (done with a PR, or done without a
+        // `no_changes_needed` close), rejected (archived, or closed
+        // `no_changes_needed` with no PR), or still open.
+        {
+            let mut stmt = conn.prepare(
+                "SELECT b.cycle_root_id,
+                        COUNT(DISTINCT followup.id),
+                        COUNT(DISTINCT CASE
+                            WHEN followup.status = 'done'
+                             AND (
+                                 NULLIF(followup.pr_url, '') IS NOT NULL
+                                 OR NOT EXISTS (
+                                     SELECT 1 FROM work_executions e
+                                     WHERE e.work_item_id = followup.id
+                                       AND e.run_done_outcome = 'no_changes_needed'
+                                 )
+                             )
+                            THEN followup.id END),
+                        COUNT(DISTINCT CASE
+                            WHEN followup.status = 'archived'
+                              OR (
+                                  followup.status = 'done'
+                                  AND NULLIF(followup.pr_url, '') IS NULL
+                                  AND EXISTS (
+                                      SELECT 1 FROM work_executions e
+                                      WHERE e.work_item_id = followup.id
+                                        AND e.run_done_outcome = 'no_changes_needed'
+                                  )
+                              )
+                            THEN followup.id END)
+                 FROM pr_review_batches b
+                 JOIN pr_review_verdicts v ON v.batch_id = b.id
+                 JOIN tasks followup ON followup.id = v.revision_task_id AND followup.deleted_at IS NULL
+                 WHERE b.phase = 'post_merge' AND b.cycle_root_id IN (SELECT value FROM json_each(?1))
+                 GROUP BY b.cycle_root_id",
+            )?;
+            for row in stmt.query_map([&ids], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u64>(1)?,
+                    row.get::<_, u64>(2)?,
+                    row.get::<_, u64>(3)?,
+                ))
+            })? {
+                let (root, total, confirmed, rejected) = row?;
+                followups.insert(root.clone(), total);
+                followups_confirmed.insert(root.clone(), confirmed);
+                followups_rejected.insert(root, rejected);
+            }
+        }
         if include_runs {
             let loaded = match (
                 experiment,
@@ -842,7 +908,11 @@ fn read_family_outcomes_for_ledger(
                 .review_batches(review_batches.remove(&root).unwrap_or(0))
                 .findings(findings.remove(&root).unwrap_or(0))
                 .accepted_reviews(accepted_reviews.remove(&root).unwrap_or(0))
+                .post_merge_reviews(post_merge_reviews.remove(&root).unwrap_or(0))
+                .post_merge_findings(post_merge_findings.remove(&root).unwrap_or(0))
                 .followups(followups.remove(&root).unwrap_or(0))
+                .post_merge_followups_confirmed(followups_confirmed.remove(&root).unwrap_or(0))
+                .post_merge_followups_rejected(followups_rejected.remove(&root).unwrap_or(0))
                 .runs(runs.remove(&root).unwrap_or_default())
                 .post_merge_runs(post_merge_runs.remove(&root).unwrap_or_default())
                 .run_experiment_matches(run_experiment_matches.remove(&root).unwrap_or_default())

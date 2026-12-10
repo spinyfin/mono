@@ -1352,3 +1352,120 @@ fn experiment_comparison_records_matches_separate_reads() {
         assert_eq!(format!("{shared_events:?}"), format!("{separate_events:?}"));
     }
 }
+
+#[test]
+fn post_merge_review_findings_and_followup_dispositions_are_counted() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let (root, first) = family(
+        &db,
+        &product,
+        "root",
+        Some(r#"{"post_merge_review_sonnet":"treatment"}"#),
+    );
+    set_times(&db, &first.id, 10);
+    merge(&db, &root.id, 50);
+
+    // Seed five post-merge follow-ups across every disposition state:
+    // 1. merged PR (`done` + pr_url) -> confirmed
+    // 2. human-accepted (`done`, no pr_url, no `no_changes_needed`) -> confirmed
+    // 3. archived -> rejected
+    // 4. closed `no_changes_needed` without a PR -> rejected
+    // 5. still open (`in_review`) -> neither confirmed nor rejected
+    let merged_fu = create_test_chore(&db, &product, "confirmed merged");
+    let accepted_fu = create_test_chore(&db, &product, "confirmed accepted");
+    let archived_fu = create_test_chore(&db, &product, "rejected archived");
+    let noop_fu = create_test_chore(&db, &product, "rejected noop");
+    let open_fu = create_test_chore(&db, &product, "still open");
+    let noop_exec = create_ready_chore_execution(&db, &noop_fu.id);
+
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'done', pr_url = 'https://github.com/acme/widget/pull/999' WHERE id = ?1",
+        [&merged_fu.id],
+    )
+    .unwrap();
+    conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&accepted_fu.id])
+        .unwrap();
+    conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?1", [&archived_fu.id])
+        .unwrap();
+    conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&noop_fu.id])
+        .unwrap();
+    conn.execute(
+        "UPDATE work_executions SET run_done_outcome = 'no_changes_needed' WHERE id = ?1",
+        [&noop_exec.id],
+    )
+    .unwrap();
+    conn.execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&open_fu.id])
+        .unwrap();
+
+    for (idx, (batch_id, verdict_id, findings_count, outcome, fu_id)) in [
+        (
+            "pm1",
+            "v1",
+            2,
+            crate::REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
+            Some(merged_fu.id.as_str()),
+        ),
+        (
+            "pm2",
+            "v2",
+            1,
+            crate::REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
+            Some(accepted_fu.id.as_str()),
+        ),
+        (
+            "pm3",
+            "v3",
+            3,
+            crate::REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
+            Some(archived_fu.id.as_str()),
+        ),
+        (
+            "pm4",
+            "v4",
+            1,
+            crate::REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
+            Some(noop_fu.id.as_str()),
+        ),
+        (
+            "pm5",
+            "v5",
+            2,
+            crate::REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
+            Some(open_fu.id.as_str()),
+        ),
+        ("pm6", "v6", 0, crate::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN, None),
+        // Non-informative verdict must not count toward post-merge reviews/findings.
+        ("pm7", "v7", 9, crate::REVIEW_GATE_OUTCOME_GAVE_UP, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ts = (60 + idx).to_string();
+        conn.execute(
+            "INSERT INTO pr_review_batches (id, cycle_root_id, base_sha, classification_json, created_at, phase, pr_number, pr_url, status, target_sha, updated_at)
+             VALUES (?1, ?2, 'b', '{}', ?3, 'post_merge', 1, ?4, 'completed', ?5, ?3)",
+            params![batch_id, root.id, ts, PR, format!("sha_{idx}")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pr_review_verdicts (id, execution_id, work_item_id, findings_count, gate_outcome, created_at, batch_id, revision_task_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![verdict_id, first.id, root.id, findings_count, outcome, ts, batch_id, fu_id],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let records = db
+        .family_outcome_records(Some("post_merge_review_sonnet"), None, None)
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record.post_merge_reviews, 6);
+    assert_eq!(record.post_merge_findings, 9);
+    assert_eq!(record.followups, 5);
+    assert_eq!(record.post_merge_followups_confirmed, 2);
+    assert_eq!(record.post_merge_followups_rejected, 2);
+}

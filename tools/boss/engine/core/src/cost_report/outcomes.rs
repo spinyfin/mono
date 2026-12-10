@@ -481,6 +481,18 @@ fn compute_deltas(
             treatment.post_merge_followups_per_merged_pr,
             control.post_merge_followups_per_merged_pr,
         ))
+        .maybe_post_merge_findings_per_review(delta(
+            treatment.post_merge_findings_per_review,
+            control.post_merge_findings_per_review,
+        ))
+        .maybe_post_merge_followups_confirmed_per_merged_pr(delta(
+            treatment.post_merge_followups_confirmed_per_merged_pr,
+            control.post_merge_followups_confirmed_per_merged_pr,
+        ))
+        .maybe_post_merge_followups_rejected_per_merged_pr(delta(
+            treatment.post_merge_followups_rejected_per_merged_pr,
+            control.post_merge_followups_rejected_per_merged_pr,
+        ))
         .maybe_tokens_per_merged_family(delta(
             treatment.tokens_per_merged_family,
             control.tokens_per_merged_family,
@@ -719,6 +731,10 @@ fn metrics_scoped(
     let revisions_all: u64 = cohort.iter().map(|family| family.revisions).sum();
     let revisions_before_merge: u64 = merged.iter().map(|family| family.revisions).sum();
     let followups = merged.iter().map(|family| family.followups).sum();
+    let post_merge_reviews: u64 = merged.iter().map(|family| family.post_merge_reviews).sum();
+    let post_merge_findings: u64 = merged.iter().map(|family| family.post_merge_findings).sum();
+    let post_merge_followups_confirmed: u64 = merged.iter().map(|family| family.post_merge_followups_confirmed).sum();
+    let post_merge_followups_rejected: u64 = merged.iter().map(|family| family.post_merge_followups_rejected).sum();
     let review_batches = cohort.iter().map(|family| family.review_batches).sum();
     let findings = cohort.iter().map(|family| family.findings).sum();
     let accepted_reviews = cohort.iter().map(|family| family.accepted_reviews).sum();
@@ -804,7 +820,11 @@ fn metrics_scoped(
         .revisions(revisions_all)
         .review_batches(review_batches)
         .review_findings(findings)
+        .post_merge_reviews(post_merge_reviews)
+        .post_merge_findings(post_merge_findings)
         .post_merge_followups(followups)
+        .post_merge_followups_confirmed(post_merge_followups_confirmed)
+        .post_merge_followups_rejected(post_merge_followups_rejected)
         .merged_cost(cost.finish())
         .maybe_first_attempt_ci_pass_rate(ratio(passes, observed))
         .maybe_ci_fix_loops_per_family(ratio(ci_fix_loops, families))
@@ -817,6 +837,9 @@ fn metrics_scoped(
         .maybe_review_findings_per_pr(ratio(findings, families))
         .maybe_review_findings_per_review(ratio(findings, accepted_reviews))
         .maybe_post_merge_followups_per_merged_pr(ratio(followups, merged_families))
+        .maybe_post_merge_findings_per_review(ratio(post_merge_findings, post_merge_reviews))
+        .maybe_post_merge_followups_confirmed_per_merged_pr(ratio(post_merge_followups_confirmed, merged_families))
+        .maybe_post_merge_followups_rejected_per_merged_pr(ratio(post_merge_followups_rejected, merged_families))
         .maybe_tokens_per_merged_family(ratio(measured_tokens, measured_families))
         .maybe_median_tokens_per_merged_family(median(&mut family_tokens.clone()))
         .maybe_trimmed_mean_tokens_per_merged_family(trimmed_mean(&mut family_tokens, TRIM_EACH_SIDE))
@@ -2832,5 +2855,77 @@ mod tests {
             .find(|entry| entry.stage == "pre_merge_review")
             .unwrap();
         assert!((review.mean_estimated_usd_per_merged_family.unwrap() - 6.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn post_merge_review_sonnet_outcomes_report_stage_cost_findings_and_followup_dispositions() {
+        let mut families = Vec::new();
+        for i in 0..MIN_COMPARABLE_FAMILIES_PER_ARM {
+            let mut t = family(&[arm_val(TREATMENT)]);
+            t.runs = vec![priced_staged_run("filed_work", "claude-sonnet-5-5", 1_000_000, 0, 0, 0)];
+            t.post_merge_runs = vec![priced_staged_run(
+                "post_merge_review",
+                "claude-sonnet-5-5",
+                1_000_000,
+                0,
+                0,
+                0,
+            )]; // $2
+            t.post_merge_reviews = 1;
+            t.post_merge_findings = 2;
+            t.followups = 1;
+            t.post_merge_followups_confirmed = u64::from(i < 9); // 9/15 = 0.60
+            t.post_merge_followups_rejected = u64::from(i >= 12); // 3/15 = 0.20
+            families.push(t);
+
+            let mut c = family(&[arm_val(CONTROL)]);
+            c.runs = vec![priced_staged_run("filed_work", "claude-sonnet-5-5", 1_000_000, 0, 0, 0)];
+            c.post_merge_runs = vec![priced_staged_run(
+                "post_merge_review",
+                "claude-opus-5-5",
+                1_000_000,
+                0,
+                0,
+                0,
+            )]; // $4
+            c.post_merge_reviews = 1;
+            c.post_merge_findings = 3;
+            c.followups = 1;
+            c.post_merge_followups_confirmed = u64::from(i < 12); // 12/15 = 0.80
+            c.post_merge_followups_rejected = u64::from(i >= 13); // 2/15 = 0.1333...
+            families.push(c);
+        }
+
+        let report = build_experiment_outcomes_with_options(
+            &families,
+            &ExperimentOutcomesOptions {
+                experiment: Some("post_merge_review_sonnet"),
+                primary_stage: Some("post_merge_review"),
+                guardrail: Some(boss_feature_flags::GuardrailSample::QualifyingRuns),
+                ..Default::default()
+            },
+        );
+        assert!(report.comparable);
+        let t = &arm(&report, TREATMENT).outcomes;
+        let c = &arm(&report, CONTROL).outcomes;
+        assert_eq!(t.post_merge_reviews, 15);
+        assert_eq!(t.post_merge_findings, 30);
+        assert_eq!(t.post_merge_findings_per_review, Some(2.0));
+        assert_eq!(t.post_merge_followups, 15);
+        assert_eq!(t.post_merge_followups_confirmed, 9);
+        assert_eq!(t.post_merge_followups_rejected, 3);
+        assert!((t.post_merge_followups_confirmed_per_merged_pr.unwrap() - 0.6).abs() < 1e-9);
+        assert!((t.post_merge_followups_rejected_per_merged_pr.unwrap() - 0.2).abs() < 1e-9);
+
+        assert_eq!(c.post_merge_findings_per_review, Some(3.0));
+        assert!((c.post_merge_followups_confirmed_per_merged_pr.unwrap() - 0.8).abs() < 1e-9);
+
+        let deltas = report.deltas.as_ref().unwrap();
+        assert!((deltas.post_merge_findings_per_review.unwrap() - -1.0).abs() < 1e-9);
+        assert!((deltas.post_merge_followups_confirmed_per_merged_pr.unwrap() - -0.2).abs() < 1e-9);
+        assert!((deltas.post_merge_followups_rejected_per_merged_pr.unwrap() - (1.0 / 15.0)).abs() < 1e-9);
+        let stage_deltas = deltas.affected_stage_runs.as_ref().unwrap();
+        assert!((stage_deltas.mean_estimated_usd_per_run.unwrap() - -2.0).abs() < 1e-6);
+        assert!((stage_deltas.median_estimated_usd_per_run.unwrap() - -2.0).abs() < 1e-6);
     }
 }
