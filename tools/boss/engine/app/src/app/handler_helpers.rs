@@ -187,7 +187,8 @@ pub(super) fn build_engine_health_report(server_state: &Arc<ServerState>) -> bos
 
     issues.extend(
         server_state
-            .tmux_health_issues
+            .tmux
+            .health_issues
             .read()
             .expect("tmux health lock poisoned")
             .clone(),
@@ -225,7 +226,8 @@ pub(super) fn build_engine_health_report(server_state: &Arc<ServerState>) -> bos
     }
 
     let tmux_preflight = server_state
-        .tmux_preflight
+        .tmux
+        .preflight
         .read()
         .expect("tmux preflight lock poisoned")
         .clone();

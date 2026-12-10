@@ -353,7 +353,8 @@ pub(super) async fn deliver_authorization(
     }
     let accepted: anyhow::Result<AcceptedAuthorization> = async {
         let program = match &*state
-            .tmux_preflight
+            .tmux
+            .preflight
             .read()
             .map_err(|_| anyhow::anyhow!("tmux preflight lock poisoned"))?
         {

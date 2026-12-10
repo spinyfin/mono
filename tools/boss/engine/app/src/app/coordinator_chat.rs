@@ -88,7 +88,7 @@ impl ServerState {
                 return Some(root);
             }
         }
-        boss_engine_runtime::coordinator_tmux::chat_backend::chat_generation_store_root(&self.tmux_socket_path).ok()
+        boss_engine_runtime::coordinator_tmux::chat_backend::chat_generation_store_root(&self.tmux.socket_path).ok()
     }
 
     /// The currently attached live [`ChatService`], if the coordinator runs on

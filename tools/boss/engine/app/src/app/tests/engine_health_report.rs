@@ -16,7 +16,7 @@ async fn tmux_warning_is_in_the_health_wire_report_and_clears_when_fixed() {
         );
     }
     for version in ["tmux 3.6a", "tmux master", "unparseable", "tmux 3.8"] {
-        *state.tmux_health_issues.write().unwrap() =
+        *state.tmux.health_issues.write().unwrap() =
             boss_engine_runtime::tmux_health::version_warning("Installed tmux", version)
                 .into_iter()
                 .collect();
@@ -143,7 +143,7 @@ async fn abandoned_merge_detection_pass_is_on_the_health_report_until_a_pass_fin
 #[tokio::test]
 async fn engine_health_report_flags_missing_anthropic_api_key() {
     let (state, _dir) = test_server_state();
-    *state.tmux_preflight.write().unwrap() = boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready {
+    *state.tmux.preflight.write().unwrap() = boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready {
         program: std::path::PathBuf::from("/usr/local/bin/tmux"),
         version: boss_tmux::MINIMUM_VERSION,
     };
@@ -194,7 +194,7 @@ async fn engine_health_report_is_empty_when_api_key_present() {
     let cfg = Arc::new(RuntimeConfig::from_parts(work, Some(agent)));
     let state =
         ServerState::new_arc_with_app_pid_and_merge_probe(cfg, None, None, ServerStateOverrides::default()).unwrap();
-    *state.tmux_preflight.write().unwrap() = boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready {
+    *state.tmux.preflight.write().unwrap() = boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready {
         program: std::path::PathBuf::from("/usr/local/bin/tmux"),
         version: boss_tmux::MINIMUM_VERSION,
     };
@@ -211,7 +211,7 @@ async fn engine_health_report_is_empty_when_api_key_present() {
 #[tokio::test]
 async fn engine_health_report_flags_unavailable_tmux() {
     let (state, _dir) = test_server_state();
-    *state.tmux_preflight.write().unwrap() = boss_engine_runtime::tmux_preflight::TmuxPreflight::Unavailable {
+    *state.tmux.preflight.write().unwrap() = boss_engine_runtime::tmux_preflight::TmuxPreflight::Unavailable {
         reason: "tmux 3.2 is required".to_owned(),
     };
 
@@ -558,7 +558,7 @@ async fn engine_health_report_flags_unresolved_cube_without_blaming_api_key() {
     let cfg = Arc::new(RuntimeConfig::from_parts(work, Some(agent)));
     let state =
         ServerState::new_arc_with_app_pid_and_merge_probe(cfg, None, None, ServerStateOverrides::default()).unwrap();
-    *state.tmux_preflight.write().unwrap() = boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready {
+    *state.tmux.preflight.write().unwrap() = boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready {
         program: std::path::PathBuf::from("/usr/local/bin/tmux"),
         version: boss_tmux::MINIMUM_VERSION,
     };
@@ -589,7 +589,7 @@ fn quota_signal(message: &str, reset: i64) -> boss_engine_driver::ProviderLimitS
 #[tokio::test]
 async fn engine_health_report_one_quota_notice_per_exhausted_driver() {
     let (state, _dir) = test_server_state();
-    *state.tmux_preflight.write().unwrap() = boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready {
+    *state.tmux.preflight.write().unwrap() = boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready {
         program: std::path::PathBuf::from("/usr/local/bin/tmux"),
         version: boss_tmux::MINIMUM_VERSION,
     };

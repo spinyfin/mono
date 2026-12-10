@@ -172,7 +172,8 @@ impl boss_engine_runtime::husk_pane_sweep::HuskPaneSweepSource for ServerState {
     async fn list_husk_candidates(&self) -> Option<Vec<boss_engine_runtime::tmux_adoption::UntrackedTmuxSession>> {
         #[cfg(test)]
         let resolved = self
-            .tmux_override
+            .tmux
+            .test_override
             .lock()
             .unwrap()
             .clone()
@@ -211,7 +212,7 @@ impl boss_engine_runtime::husk_pane_sweep::HuskPaneSweepSource for ServerState {
         // Same addressing + quoting `Tmux::operator_prefix` uses for a
         // socket handle. Built from this engine's socket path rather than
         // a dummy `Tmux` (resolving a binary is unnecessary for a prefix).
-        boss_tmux::operator_prefix_for_socket(&self.tmux_socket_path)
+        boss_tmux::operator_prefix_for_socket(&self.tmux.socket_path)
     }
 
     async fn retire_husk(&self, session: &boss_engine_runtime::tmux_adoption::UntrackedTmuxSession) {
@@ -764,7 +765,7 @@ async fn serve_scoped(
     pre_bind.mark("local_capability_probe_spawned");
 
     let tmux_preflight =
-        boss_engine_runtime::tmux_preflight::TmuxPreflight::probe_with_socket(&server_state.tmux_socket_path).await;
+        boss_engine_runtime::tmux_preflight::TmuxPreflight::probe_with_socket(&server_state.tmux.socket_path).await;
     if let Some(reason) = tmux_preflight.unavailable_reason() {
         tracing::error!(%reason, "tmux preflight failed; refusing all new local dispatches");
         server_state
@@ -778,7 +779,8 @@ async fn serve_scoped(
         clear_tmux_preflight_health_notices(&server_state).await;
     }
     *server_state
-        .tmux_preflight
+        .tmux
+        .preflight
         .write()
         .expect("tmux preflight lock poisoned") = tmux_preflight;
     server_state.start_tmux_health_monitor().await;

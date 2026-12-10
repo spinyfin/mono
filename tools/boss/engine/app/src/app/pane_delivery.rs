@@ -421,13 +421,13 @@ impl ServerState {
         {
             return Ok(tmux);
         }
-        let preflight = self.tmux_preflight.read().expect("tmux preflight lock poisoned");
+        let preflight = self.tmux.preflight.read().expect("tmux preflight lock poisoned");
         let (boss_engine_runtime::tmux_preflight::TmuxPreflight::Ready { program, .. }
         | boss_engine_runtime::tmux_preflight::TmuxPreflight::ReadyUnknown { program }) = &*preflight
         else {
             anyhow::bail!("tmux is unavailable for pane delivery")
         };
-        let socket_tmux = Tmux::from_path_with_socket(program.clone(), self.tmux_socket_path.clone())
+        let socket_tmux = Tmux::from_path_with_socket(program.clone(), self.tmux.socket_path.clone())
             .context("creating tmux pane-delivery controller")?;
         let server_label = self
             .work_db
