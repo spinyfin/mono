@@ -36,6 +36,9 @@ pub mod failure_detail;
 pub mod incomplete_build;
 pub mod transient;
 
+/// Bound on an individual GitHub/Buildkite CLI call made by CI recovery.
+pub const PROVIDER_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 pub use boss_github::CiProvider;
 pub use failure_detail::{
     CONTROL_EXCERPT_LINES, CollectedFailureDetail, FailureDetail, JobDetail, RecentTargetFailure, TargetDetail,
@@ -966,7 +969,7 @@ fn parse_buildkite_step_keys(output: &str, url: &str) -> Result<std::collections
     Ok(parse_validated_buildkite_build(output, url)?
         .jobs
         .into_iter()
-        .filter_map(|(_, job)| {
+        .filter_map(|job| {
             let key = job.step_key.filter(|k| !k.trim().is_empty())?;
             Some((job.id, key))
         })
@@ -1155,7 +1158,10 @@ async fn run_capture(binary: &str, args: &[&str]) -> Result<String> {
 #[builder(on(String, into))]
 pub struct BuildkiteJob {
     pub id: String,
-    /// Buildkite job type (`script`, `trigger`, `waiter`, …). Empty means script.
+    /// Buildkite job type (`script`, `trigger`, `waiter`, …). Empty is treated
+    /// as script: Buildkite always sends `type` on current payloads, and the
+    /// retry/selector consumers historically treated a missing type as a
+    /// command job rather than dropping the row.
     #[builder(default)]
     pub job_type: String,
     /// Display label (`:white_check_mark: checks`).
@@ -1170,6 +1176,14 @@ pub struct BuildkiteJob {
     pub finished_at: Option<String>,
     pub outcome: JobOutcome,
     pub retry: JobRetry,
+}
+
+impl BuildkiteJob {
+    /// Command jobs the retry, triage, and selector paths may act on.
+    /// Empty `job_type` counts as script.
+    pub fn is_script(&self) -> bool {
+        self.job_type.is_empty() || self.job_type == "script"
+    }
 }
 
 /// How a job ended: the structured fields the transient classifier reads
@@ -1206,6 +1220,13 @@ impl BuildkiteBuild {
     pub fn job(&self, job_id: &str) -> Option<&BuildkiteJob> {
         self.jobs.iter().find(|j| j.id == job_id)
     }
+
+    /// Script jobs only. Retry, triage, and selector consumers must iterate
+    /// this view: [`Self::jobs`] also holds trigger / waiter / block steps so
+    /// incomplete-build recovery can veto a failed child build.
+    pub fn script_jobs(&self) -> impl Iterator<Item = &BuildkiteJob> {
+        self.jobs.iter().filter(|job| job.is_script())
+    }
 }
 
 /// `bk` is scoped to its configured organization, so the API path is
@@ -1237,15 +1258,10 @@ async fn fetch_validated_buildkite_build(binary: &str, url: &str) -> Result<Vali
 ///
 /// Keeps every job that has an id, including trigger / waiter / block
 /// steps. Incomplete-build recovery needs the unfiltered list so a failed
-/// trigger is not mistaken for infrastructure; per-job retry still acts
-/// only on `script` jobs.
+/// trigger is not mistaken for infrastructure. Retry, triage, and selector
+/// consumers iterate [`BuildkiteBuild::script_jobs`] rather than `jobs`.
 pub fn parse_buildkite_build(output: &str, url: &str) -> Result<BuildkiteBuild> {
     Ok(jobs_from_validated(parse_validated_buildkite_build(output, url)?))
-}
-
-fn with_job_type(job_type: String, mut job: BuildkiteJob) -> BuildkiteJob {
-    job.job_type = job_type;
-    job
 }
 
 fn jobs_from_validated(parsed: ValidatedBuildkiteBuild) -> BuildkiteBuild {
@@ -1255,11 +1271,7 @@ fn jobs_from_validated(parsed: ValidatedBuildkiteBuild) -> BuildkiteBuild {
         branch: parsed.branch,
         state: parsed.state,
         web_url: parsed.web_url,
-        jobs: parsed
-            .jobs
-            .into_iter()
-            .map(|(job_type, job)| with_job_type(job_type, job))
-            .collect(),
+        jobs: parsed.jobs,
     }
 }
 
@@ -1289,28 +1301,25 @@ fn parse_validated_buildkite_build(output: &str, url: &str) -> Result<ValidatedB
         .context("missing jobs")?
         .iter()
         .filter_map(|job| {
-            Some((
-                job["type"].as_str().unwrap_or_default().to_owned(),
-                BuildkiteJob {
-                    id: job["id"].as_str()?.to_owned(),
-                    job_type: job["type"].as_str().unwrap_or_default().to_owned(),
-                    name: job["name"].as_str().map(str::to_owned),
-                    step_key: job["step_key"].as_str().map(str::to_owned),
-                    command: job["command"].as_str().map(str::to_owned),
-                    agent_name: job["agent"]["name"].as_str().map(str::to_owned),
-                    started_at: job["started_at"].as_str().map(str::to_owned),
-                    finished_at: job["finished_at"].as_str().map(str::to_owned),
-                    outcome: JobOutcome {
-                        state: job["state"].as_str().unwrap_or_default().to_owned(),
-                        exit_status: job["exit_status"].as_i64(),
-                        signal_reason: job["signal_reason"].as_str().map(str::to_owned),
-                    },
-                    retry: JobRetry {
-                        superseded: job["retried"].as_bool().unwrap_or(false),
-                        source_job_id: job["retry_source"]["job_id"].as_str().map(str::to_owned),
-                    },
+            Some(BuildkiteJob {
+                id: job["id"].as_str()?.to_owned(),
+                job_type: job["type"].as_str().unwrap_or_default().to_owned(),
+                name: job["name"].as_str().map(str::to_owned),
+                step_key: job["step_key"].as_str().map(str::to_owned),
+                command: job["command"].as_str().map(str::to_owned),
+                agent_name: job["agent"]["name"].as_str().map(str::to_owned),
+                started_at: job["started_at"].as_str().map(str::to_owned),
+                finished_at: job["finished_at"].as_str().map(str::to_owned),
+                outcome: JobOutcome {
+                    state: job["state"].as_str().unwrap_or_default().to_owned(),
+                    exit_status: job["exit_status"].as_i64(),
+                    signal_reason: job["signal_reason"].as_str().map(str::to_owned),
                 },
-            ))
+                retry: JobRetry {
+                    superseded: job["retried"].as_bool().unwrap_or(false),
+                    source_job_id: job["retry_source"]["job_id"].as_str().map(str::to_owned),
+                },
+            })
         })
         .collect();
     let hosts = build["jobs"]
@@ -1356,7 +1365,7 @@ struct ValidatedBuildkiteBuild {
     branch: String,
     state: String,
     web_url: String,
-    jobs: Vec<(String, BuildkiteJob)>,
+    jobs: Vec<BuildkiteJob>,
     hosts: std::collections::HashMap<String, (Option<String>, Option<String>)>,
 }
 
@@ -1390,8 +1399,7 @@ pub fn follow_retry_chain<'a>(build: &'a BuildkiteBuild, start_job_id: &str) -> 
     let mut hops = 0usize;
     while current.retry.superseded && hops < 16 {
         let Some(next) = build
-            .jobs
-            .iter()
+            .script_jobs()
             .find(|j| j.retry.source_job_id.as_deref() == Some(current.id.as_str()))
         else {
             break;
@@ -2214,6 +2222,10 @@ exit 2
         assert_eq!(build.number, 21619);
         assert_eq!(build.branch, "boss/exec_18ded62e4bfc9058_21c");
         assert_eq!(build.jobs.len(), 5, "trigger and waiter jobs are kept");
+        assert_eq!(
+            build.script_jobs().map(|j| j.id.as_str()).collect::<Vec<_>>(),
+            vec!["01a15a8c-97ac-4218-a4c3-e2d4edcfa502", "new-job", "lost"]
+        );
         assert_eq!(build.job("w1").unwrap().job_type, "waiter");
         assert_eq!(build.job("trig").unwrap().job_type, "trigger");
         let original = build.job("01a15a8c-97ac-4218-a4c3-e2d4edcfa502").unwrap();
@@ -2236,6 +2248,20 @@ exit 2
     #[test]
     fn parse_build_rejects_another_organizations_echo() {
         assert!(parse_buildkite_build(BUILD_JSON, "https://buildkite.com/other/mono/builds/21619").is_err());
+    }
+
+    #[test]
+    fn untyped_job_counts_as_script() {
+        let json = r#"{
+            "number": 1,
+            "branch": "main",
+            "state": "failed",
+            "web_url": "https://buildkite.com/flunge/mono/builds/1",
+            "jobs": [{"id": "untyped", "name": "checks", "state": "failed"}]
+        }"#;
+        let build = parse_buildkite_build(json, "https://buildkite.com/flunge/mono/builds/1").unwrap();
+        assert!(build.job("untyped").unwrap().is_script());
+        assert_eq!(build.script_jobs().count(), 1);
     }
 
     #[test]

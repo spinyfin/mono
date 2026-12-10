@@ -7,13 +7,14 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex as StdMutex;
-use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use boss_ci_log_reader::failure_detail::parse_job;
 use boss_ci_log_reader::incomplete_build;
 use boss_ci_log_reader::transient::{JobEvidence, LOG_TAIL_LINES, Verdict, classify_job, clean_buildkite_log};
-use boss_ci_log_reader::{BuildkiteBuild, BuildkiteJob, CiLogReader, parse_buildkite_build_id, tail_lines};
+use boss_ci_log_reader::{
+    BuildkiteBuild, BuildkiteJob, CiLogReader, PROVIDER_CALL_TIMEOUT, parse_buildkite_build_id, tail_lines,
+};
 use boss_github::{CiProvider, RequiredCheckFailure, pr_url};
 use boss_protocol::{
     CiFailureClassification, CiJobFailureClassification, CiJobLogExcerpt, CiJobRetryReceipt, CiJobTargetDetail,
@@ -27,9 +28,6 @@ use boss_ci_log_reader::{
 };
 
 use super::*;
-
-/// Bound on individual external GitHub/Buildkite CLI calls made by CI verbs.
-const PROVIDER_CALL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Per-PR/job async mutexes so two retries of the same job serialize around
 /// reserve-then-retry without blocking retries of a different job behind a
@@ -386,8 +384,7 @@ async fn resolve_target_job(
                 continue;
             };
             let matches: Vec<_> = build
-                .jobs
-                .iter()
+                .script_jobs()
                 .filter(|j| !j.retry.superseded && selector_matches_bk_job(j, sel))
                 .cloned()
                 .collect();
@@ -461,8 +458,7 @@ async fn resolve_target_job(
             failure.name.rsplit_once('/').map(|(_, suffix)| suffix),
         ];
         let matches: Vec<_> = b
-            .jobs
-            .iter()
+            .script_jobs()
             .filter(|j| {
                 !j.retry.superseded
                     && is_terminal_failure_state(&j.outcome.state)

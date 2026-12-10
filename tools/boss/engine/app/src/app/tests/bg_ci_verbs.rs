@@ -1103,3 +1103,28 @@ async fn in_flight_probe_allows_explicit_job_retry_and_skips_incomplete_build_re
     assert_eq!(retried["type"], "ci_job_retried", "{retried}");
     assert_eq!(*fx_job.retried_job_ids.lock().unwrap(), vec!["job-still-failed"]);
 }
+
+#[tokio::test]
+async fn failed_trigger_beside_failing_script_is_not_selected_or_retried() {
+    let mut trigger = bk_job("trig-id", "trigger-downstream", "host", 1);
+    trigger.job_type = "trigger".into();
+    trigger.outcome.exit_status = None;
+    let script = bk_job("script-id", "bazel-build-test", "rascal", 36);
+    let failure = RequiredCheckFailure::builder()
+        .name("buildkite/mono")
+        .conclusion("FAILURE")
+        .target_url("https://buildkite.com/spinyfin/mono/builds/500")
+        .provider(CiProvider::Buildkite)
+        .build();
+    let fx = BgCiFixture::new(DISK_FULL_LOG, vec![failure], vec![script, trigger]);
+    let script_reply = fx
+        .send(json!({"type": "retry_ci_job", "pr": "mono#42", "job": "bazel-build-test", "reason": "Disk full"}))
+        .await;
+    assert_eq!(script_reply["type"], "ci_job_retried", "{script_reply}");
+    assert_eq!(*fx.retried_job_ids.lock().unwrap(), vec!["script-id"]);
+    let trigger_reply = fx
+        .send(json!({"type": "retry_ci_job", "pr": "mono#42", "job": "trigger-downstream", "reason": "Disk full"}))
+        .await;
+    assert_ne!(trigger_reply["type"], "ci_job_retried", "{trigger_reply}");
+    assert_eq!(*fx.retried_job_ids.lock().unwrap(), vec!["script-id"]);
+}

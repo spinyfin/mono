@@ -22,7 +22,9 @@ use crate::RequiredCheckFailure;
 use crate::ci_log_reader::transient::{
     JobEvidence, LOG_TAIL_LINES, Verdict, classify_job, clean_buildkite_log, is_ambiguous_for_coordinator,
 };
-use crate::ci_log_reader::{BuildkiteJob, CiLogReader, CiLogReaderFactory, CiProvider, parse_buildkite_build_id};
+use crate::ci_log_reader::{
+    BuildkiteJob, CiLogReader, CiLogReaderFactory, CiProvider, PROVIDER_CALL_TIMEOUT, parse_buildkite_build_id,
+};
 use crate::work::{
     CiFailureClassificationInsertInput, CiFailureClassificationPatch, CiJudgementLookup, GatekeeperIngressOutcome,
     PendingMergeCheck, WorkDb, WorkItem,
@@ -32,12 +34,8 @@ use boss_ci_log_reader::{
     parse_retry_job_id,
 };
 
-/// Bound on individual Buildkite CLI calls (`bk api`, `bk job log`, `bk job retry`)
-/// so a slow provider never stalls a merge-poller sweep.
-const PROVIDER_CALL_TIMEOUT: Duration = Duration::from_secs(20);
-
 /// Cap on provider time spent classifying one PR head in a single sweep.
-const PROVIDER_SWEEP_BUDGET: Duration = Duration::from_secs(45);
+const PROVIDER_SWEEP_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// Maximum age of an un-superseded auto-retry record before we stop waiting on
 /// GitHub to flip the check state and fall back to normal CI-fix handling.
@@ -358,7 +356,9 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
             if let Some(ref b) = build
                 && let Some(tip) = follow_retry_chain(b, raw_id)
             {
-                if is_in_flight_or_passed_state(&tip.outcome.state) {
+                if !tip.is_script() {
+                    ResolvedJobs::Unclassifiable
+                } else if is_in_flight_or_passed_state(&tip.outcome.state) {
                     ResolvedJobs::InFlight {
                         tip: Some(Box::new(tip.clone())),
                         source_id: raw_id.to_owned(),
@@ -371,8 +371,7 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
             }
         } else if let Some(ref b) = build {
             let matching: Vec<&BuildkiteJob> = b
-                .jobs
-                .iter()
+                .script_jobs()
                 .filter(|j| {
                     !j.retry.superseded
                         && failure
@@ -425,6 +424,9 @@ pub(crate) async fn triage_infra_failures_before_dispatch(
             }
             ResolvedJobs::Jobs(jobs) => {
                 for (job_id, job_record) in jobs {
+                    if job_record.as_ref().is_some_and(|job| !job.is_script()) {
+                        continue;
+                    }
                     if !seen_job_ids.insert(job_id.clone()) {
                         continue;
                     }

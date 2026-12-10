@@ -1,10 +1,8 @@
 //! Failed builds without a failing command need infrastructure recovery.
 
-use std::time::Duration;
-
 use anyhow::{Result, anyhow, ensure};
 
-use crate::{BuildkiteBuild, CiLogReader, is_terminal_failure_state};
+use crate::{BuildkiteBuild, CiLogReader, PROVIDER_CALL_TIMEOUT, is_terminal_failure_state};
 
 pub const SIGNATURE: &str = "build_without_failed_job";
 pub const SIGNAL_LABEL: &str = "Build failed without a failed command";
@@ -13,12 +11,6 @@ pub const DECISION: &str = "awaiting_infra_retry";
 /// Distinctive timeout marker so callers can leave an audit row pending
 /// (fail closed) instead of recording a definite provider failure.
 pub const PROVIDER_TIMEOUT_HINT: &str = "timed out calling CI provider";
-
-const PROVIDER_CALL_TIMEOUT: Duration = Duration::from_secs(20);
-
-fn is_script_job(job: &crate::BuildkiteJob) -> bool {
-    job.job_type.is_empty() || job.job_type == "script"
-}
 
 /// Whether a non-superseded job vetoes whole-build infrastructure recovery.
 ///
@@ -30,14 +22,21 @@ fn is_script_job(job: &crate::BuildkiteJob) -> bool {
 /// the code under test, whereas an unstarted `timed_out`/`expired`/`canceled`
 /// job never ran a command.
 ///
-/// A failed trigger step is a child-build failure, which may be a real code
-/// failure even when every script job on this build passed.
+/// A `failed` trigger, or a trigger that started and then `timed_out`, is a
+/// child-build failure and vetoes recovery even when every script job on this
+/// build passed. An unstarted canceled or expired trigger never launched a
+/// child build, so it is treated like an unstarted script job and does not
+/// veto on its own.
 fn job_vetoes_build_recovery(job: &crate::BuildkiteJob) -> bool {
     if job.retry.superseded {
         return false;
     }
-    if job.job_type == "trigger" && is_terminal_failure_state(&job.outcome.state) {
-        return true;
+    if job.job_type == "trigger" {
+        if job.outcome.state == "failed" {
+            return true;
+        }
+        let started = job.started_at.as_deref().is_some_and(|s| !s.trim().is_empty());
+        return started && job.outcome.state == "timed_out";
     }
     if matches!(job.outcome.state.as_str(), "running" | "assigned" | "accepted") {
         return true;
@@ -160,15 +159,23 @@ pub async fn retry(reader: &dyn CiLogReader, build: &BuildkiteBuild) -> Result<S
     let jobs: Vec<_> = build
         .jobs
         .iter()
-        .filter(|job| is_script_job(job) && !job.retry.superseded && is_terminal_failure_state(&job.outcome.state))
+        .filter(|job| job.is_script() && !job.retry.superseded && is_terminal_failure_state(&job.outcome.state))
         .collect();
     let mut outputs = Vec::new();
+    let mut skip_remaining: Option<String> = None;
     for job in jobs {
+        if let Some(reason) = skip_remaining.as_ref() {
+            outputs.push(format!("not retried: {}: {reason}", job.id));
+            continue;
+        }
         match timed_provider_call(reader.retry_job(&job.id)).await {
             Ok(output) => outputs.push(output),
             Err(err) => {
                 if !outputs.is_empty() {
-                    return Ok(outputs.join("\n"));
+                    let reason = format!("{err:#}");
+                    outputs.push(format!("not retried: {}: {reason}", job.id));
+                    skip_remaining = Some(reason);
+                    continue;
                 }
                 if job_retry_rejected(&format!("{err:#}")) && !is_provider_timeout(&err) {
                     break;
@@ -332,6 +339,66 @@ mod tests {
     }
 
     #[test]
+    fn unstarted_canceled_trigger_does_not_veto_recovery() {
+        let build = BuildkiteBuild {
+            state: "canceled".into(),
+            number: 13,
+            web_url: "https://buildkite.com/spinyfin/mono/builds/13".into(),
+            jobs: vec![
+                BuildkiteJob {
+                    id: "script".into(),
+                    job_type: "script".into(),
+                    outcome: JobOutcome {
+                        state: "canceled".into(),
+                        exit_status: None,
+                        signal_reason: None,
+                    },
+                    ..Default::default()
+                },
+                BuildkiteJob {
+                    id: "trig".into(),
+                    job_type: "trigger".into(),
+                    outcome: JobOutcome {
+                        state: "canceled".into(),
+                        exit_status: None,
+                        signal_reason: None,
+                    },
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(
+            evidence(&build).is_some(),
+            "an unstarted canceled trigger never launched a child build"
+        );
+    }
+
+    #[test]
+    fn started_timed_out_trigger_vetoes_recovery() {
+        let build = BuildkiteBuild {
+            state: "failed".into(),
+            number: 14,
+            jobs: vec![BuildkiteJob {
+                id: "trig".into(),
+                job_type: "trigger".into(),
+                started_at: Some("2026-12-09T10:00:00Z".into()),
+                outcome: JobOutcome {
+                    state: "timed_out".into(),
+                    exit_status: None,
+                    signal_reason: None,
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(
+            evidence(&build).is_none(),
+            "a started timed_out trigger is a child-build timeout"
+        );
+    }
+
+    #[test]
     fn scope_from_key_matches_scope_key_and_rejects_step_keys() {
         let build = BuildkiteBuild {
             web_url: "https://buildkite.com/spinyfin/mono/builds/501#job".into(),
@@ -441,6 +508,7 @@ mod tests {
             .unwrap();
         assert!(output.contains("#a-retry"), "{output}");
         assert!(!output.contains("builds/337"), "{output}");
+        assert!(output.contains("not retried: second: job is not retryable"), "{output}");
         assert_eq!(
             *reader.retried.lock().expect("retried"),
             vec!["first".to_owned(), "second".to_owned()]
