@@ -1667,6 +1667,10 @@ mod floor_tests {
             super::super::schema_gatekeeper::FOLLOWUP_MATERIALIZATIONS_MIGRATION_ID,
             Box::new(|c| super::super::schema_gatekeeper::migrate_followup_materializations(c).unwrap()),
         ));
+        steps.push((
+            "20261209_2320_prerequisite_decision_state",
+            Box::new(|c| super::super::prerequisite_decisions::migrate(c).unwrap()),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);

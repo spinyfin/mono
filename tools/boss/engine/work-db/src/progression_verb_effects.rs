@@ -949,7 +949,8 @@ pub(super) fn unblock(conn: &Connection, pending: &mut PendingEvents, ctx: &Verb
             &item.id,
             &now_string(),
             PROGRESSION,
-        )?;
+        )?
+        .is_unblocked();
         if !lifted {
             return Err(precondition(format!(
                 "{} changed underneath the unblock; nothing was written",

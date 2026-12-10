@@ -834,6 +834,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: finding_dispositions::migrate,
         },
         Migration {
+            id: "20261209_2320_prerequisite_decision_state".into(),
+            legacy_version: None,
+            apply: crate::prerequisite_decisions::migrate,
+        },
+        Migration {
             id: "20261204_2310_preserve_gatekeeper_questions".into(),
             legacy_version: None,
             apply: schema_gatekeeper::migrate_preserve_questions,

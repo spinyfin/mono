@@ -176,6 +176,7 @@ fn park_item_on_question(conn: &Connection, execution: &WorkExecution) -> Result
     } else {
         "awaiting_operator_answer"
     };
+    crate::prerequisite_decisions::capture_prior(conn, execution)?;
     park_awaiting_reason(
         conn,
         &execution.work_item_id,
@@ -407,6 +408,12 @@ impl WorkDb {
         )?;
         let updated = query_execution(&tx, execution_id).require("execution", execution_id)?;
         stage_execution_terminal(&mut pending, &tx, execution_id, &updated.work_item_id)?;
+        if disposition == ProgressionDisposition::Asked {
+            // Completion may race the interval between filing and parking the
+            // question. Recheck after the asking run is terminal, so a released
+            // dependent can receive its continuation immediately.
+            maybe_engine_unblock_dependent(&mut pending, &tx, &updated.work_item_id, &now)?;
+        }
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(Some(ProgressionCompletion {
             execution: updated,

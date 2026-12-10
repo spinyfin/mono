@@ -347,6 +347,9 @@ fn plan(conn: &Connection, item: &Task, action: &OwnerAction) -> Result<std::res
             let Some(pr_url) = task.pr_url.clone().filter(|url| !url.trim().is_empty()) else {
                 return Ok(Err(format!("{target} has no pull request to merge")));
             };
+            if task.status == TaskStatus::Done {
+                return Ok(Ok(Plan::AlreadyDone(format!("{target} is already done"))));
+            }
             if task.status != TaskStatus::InReview {
                 return Ok(Err(format!(
                     "{target} is `{}`, not in review, so its pull request is not up for a merge request",

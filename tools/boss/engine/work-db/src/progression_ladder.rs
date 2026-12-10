@@ -750,7 +750,7 @@ impl<T> Default for LadderPass<T> {
 /// answer can put it back.
 #[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
-struct PriorState {
+pub(crate) struct PriorState {
     status: String,
     blocked_reason: Option<String>,
     blocked_detail: Option<String>,
@@ -765,7 +765,7 @@ struct PriorState {
     basis: Option<String>,
 }
 
-fn capture_prior(conn: &Connection, item_id: &str) -> Result<PriorState> {
+pub(crate) fn capture_prior(conn: &Connection, item_id: &str) -> Result<PriorState> {
     let mut prior = conn.query_row(
         "SELECT status, blocked_reason, blocked_detail, blocked_attempt_id, autostart,
                 dispatch_failed_reason, dispatch_failed_error, CAST(dispatch_failed_at AS TEXT), last_status_actor
@@ -804,7 +804,7 @@ fn capture_prior(conn: &Connection, item_id: &str) -> Result<PriorState> {
 /// statement (SQLite reads `'now'` once per statement, triggers included), not
 /// from a clock read taken earlier: a second ticking over in between would
 /// leave the waiver one second older than the state and silently void it.
-fn restore_prior(
+pub(crate) fn restore_prior(
     conn: &Connection,
     item_id: &str,
     prior: Option<&PriorState>,
@@ -827,7 +827,7 @@ fn restore_prior(
                 attribution.actor,
                 "UPDATE tasks SET autostart = ?2, updated_at = ?3
                  WHERE id = ?1 AND deleted_at IS NULL
-                   AND status = 'blocked' AND blocked_reason = 'awaiting_operator_answer'",
+                   AND status = 'blocked' AND blocked_reason IN ('awaiting_operator_answer', 'awaiting_gatekeeper')",
                 params![item_id, prior.autostart, now],
             )?;
             crate::task_status_audit::execute(
@@ -841,7 +841,7 @@ fn restore_prior(
                      progression_grace_waived_at = CASE WHEN ?11 THEN strftime('%s','now')
                                                         ELSE progression_grace_waived_at END
                  WHERE id = ?1 AND deleted_at IS NULL
-                   AND status = 'blocked' AND blocked_reason = 'awaiting_operator_answer'",
+                   AND status = 'blocked' AND blocked_reason IN ('awaiting_operator_answer', 'awaiting_gatekeeper')",
                 params![
                     item_id,
                     prior.status,

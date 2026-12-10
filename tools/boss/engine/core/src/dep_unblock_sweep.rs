@@ -45,7 +45,7 @@ use std::time::Duration;
 use crate::metrics::Registry;
 #[cfg(test)]
 use crate::work::TaskStatus;
-use crate::work::WorkDb;
+use crate::work::{DependencyUnblockOutcome, WorkDb};
 
 /// Interval between sweep passes.
 pub const DEP_UNBLOCK_SWEEP_INTERVAL_SECS: u64 = 30;
@@ -63,12 +63,15 @@ pub fn register_metrics(registry: &Registry) {
 }
 
 /// Counters from one sweep pass.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, bon::Builder)]
 pub struct DepUnblockSweepOutcome {
     /// Number of dependency-blocked tasks evaluated this pass.
     pub rows_evaluated: usize,
     /// Number of tasks that were unblocked (all prereqs now satisfied).
     pub rows_unblocked: usize,
+    /// Number of tasks whose obsolete prerequisite decision card was
+    /// reconciled while another hold or gate kept the task from unblocking.
+    pub rows_decisions_reconciled: usize,
     /// Seconds since `updated_at` for the longest-stale evaluated row.
     /// Zero when `rows_evaluated == 0`.
     pub longest_stale_secs: u64,
@@ -92,6 +95,7 @@ impl crate::sweep_loop::SweepOutcome for DepUnblockSweepOutcome {
         tracing::info!(
             rows_evaluated = self.rows_evaluated,
             rows_unblocked = self.rows_unblocked,
+            rows_decisions_reconciled = self.rows_decisions_reconciled,
             rows_stuck_promoted = self.rows_stuck_promoted,
             same_chain_edges_cleared = self.same_chain_edges_cleared,
             longest_stale_secs = self.longest_stale_secs,
@@ -164,8 +168,8 @@ pub async fn run_one_pass(work_db: &WorkDb) -> DepUnblockSweepOutcome {
             outcome.longest_stale_secs = stale_secs;
         }
 
-        match work_db.try_unblock_dependency_if_resolved(&work_item_id) {
-            Ok(true) => {
+        match work_db.try_reconcile_dependency_if_resolved(&work_item_id) {
+            Ok(DependencyUnblockOutcome::Unblocked) => {
                 tracing::info!(
                     work_item_id = %work_item_id,
                     stale_secs,
@@ -173,7 +177,15 @@ pub async fn run_one_pass(work_db: &WorkDb) -> DepUnblockSweepOutcome {
                 );
                 outcome.rows_unblocked += 1;
             }
-            Ok(false) => {}
+            Ok(DependencyUnblockOutcome::DecisionReconciled) => {
+                tracing::info!(
+                    work_item_id = %work_item_id,
+                    stale_secs,
+                    "dep-unblock sweep: reconciled obsolete prerequisite decision card",
+                );
+                outcome.rows_decisions_reconciled += 1;
+            }
+            Ok(DependencyUnblockOutcome::Nothing) => {}
             Err(err) => {
                 tracing::warn!(
                     work_item_id = %work_item_id,
