@@ -495,6 +495,20 @@ fn claude_md_routes_revision_blocking_prs_to_prerequisite_and_later_work_to_foll
         "worker rules must keep followup-task as the non-blocking path; got:\n{rendered}",
     );
     assert!(
+        rendered.contains("end the run with `\"$BOSS_BIN\" propose done --outcome blocked --summary \"<blocker>\"`"),
+        "worker rules, seam on: must steer a blocked guard/policy/decision to the CLI; got:\n{rendered}",
+    );
+    assert!(
+        !rendered.contains("[blocked]"),
+        "worker rules, seam on: must not teach the legacy marker; got:\n{rendered}",
+    );
+}
+
+#[test]
+fn claude_md_steers_blocked_progress_to_propose_blocked() {
+    let input = sample_input();
+    let rendered = claude_md_for(&input);
+    assert!(
         rendered.contains("propose blocked --reason"),
         "worker rules must steer a blocked guard/policy/decision to propose blocked; got:\n{rendered}",
     );

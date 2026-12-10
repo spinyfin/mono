@@ -1624,7 +1624,7 @@ async fn run_propose_submit(ctx: &RunContext, command: ProposeCommand) -> Result
             CliError::engine_unavailable(format!("boss propose lost the engine connection mid-request: {err}"))
         })?;
 
-    match response {
+    let result = match response {
         FrontendEvent::WorkerGatewayResult { status, value } => {
             crate::propose::print_gateway_result(ctx, &status, &value)
         }
@@ -1662,7 +1662,27 @@ async fn run_propose_submit(ctx: &RunContext, command: ProposeCommand) -> Result
             Err(CliError::application(message))
         }
         other => Err(unexpected_event("propose", &other)),
+    };
+    result.map_err(|error| proposal_next_action(kind, error))
+}
+
+/// Preserve the original failure and exit status while making a refused finish actionable.
+fn proposal_next_action(kind: ProposalKind, mut error: CliError) -> CliError {
+    if kind == ProposalKind::RunDone
+        && let CliError::Usage(message) | CliError::Application(message) = &mut error
+    {
+        message.push_str(
+            "\nNext action: correct the reported arguments or verification evidence and retry. \
+                 If you cannot proceed, finish with `\"$BOSS_BIN\" propose done --outcome blocked \
+                 --summary \"<refused command, exit code, error output, and blocker>\"`; include the \
+                 question flags when a human decision is needed. For a merge-queue job that no accepted \
+                 evidence command covers, start the summary with `evidence-unavailable:` and omit \
+                 --queue-ci-evidence-file. Only if that blocked declaration cannot be accepted, run \
+                 `\"$BOSS_BIN\" propose blocked --reason \"<the same detail>\"`, which records \
+                 attention and does not end the run. Never substitute a printed marker for a proposal.",
+        );
     }
+    error
 }
 
 async fn run_propose_list(

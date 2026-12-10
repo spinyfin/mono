@@ -184,9 +184,9 @@ fn rendered_prompt_uses_engine_owned_binary_invocations() {
     }
 }
 
-/// Completion declarations retain their gate; blocker proposals are always taught.
+/// Legacy read-path flags must not restore marker teaching.
 #[test]
-fn run_done_seam_on_teaches_blocked_proposals_and_question_exception() {
+fn run_done_seam_on_worker_signal_seam_off_teaches_summary_and_blocked_verb() {
     let ws = bazel_workspace();
     let prompt = compose_execution_prompt(
         ExecutionPromptParams::builder()
@@ -208,7 +208,7 @@ fn run_done_seam_on_teaches_blocked_proposals_and_question_exception() {
     );
     assert!(
         prompt.contains("propose blocked"),
-        "run_done directive must teach propose blocked:\n{prompt}",
+        "worker_signal seam off: run_done directive must still teach propose blocked:\n{prompt}",
     );
     assert!(
         !prompt.contains("a `[blocked] reason=\"...\"` marker alone records"),
@@ -277,12 +277,12 @@ fn run_done_seam_on_teaches_blocked_proposals_and_question_exception() {
         "file-count guidance must rule out the wrong routes for a split:\n{prompt}",
     );
     assert!(
-        prompt.contains("File `\"$BOSS_BIN\" propose blocked --reason \"...\"` alongside it (before this call), unless the declaration carries a question"),
-        "must record blockers before terminal declarations except for questions:\n{prompt}",
+        !prompt.contains("[blocked]"),
+        "worker_signal seam off: must not teach the legacy marker:\n{prompt}",
     );
     assert!(
         prompt.contains("`\"$BOSS_BIN\" propose blocked --reason \"...\"` alone records"),
-        "while-continuing must teach synchronous blocker recording:\n{prompt}",
+        "worker_signal seam off: while-continuing must teach the CLI:\n{prompt}",
     );
 }
 
@@ -402,8 +402,8 @@ fn both_seams_on_forbid_companion_propose_blocked_for_typed_questions() {
             .build(),
     );
     assert!(
-        prompt.contains("unless the declaration carries a question as described below"),
-        "the companion propose blocked instruction must exempt question-bearing declarations:\n{prompt}",
+        !prompt.contains("alongside it (before this call)"),
+        "a terminal declaration must not require a companion attention:\n{prompt}",
     );
     assert!(
         prompt.contains(
@@ -524,7 +524,7 @@ fn revision_prepush_gate_allows_evidenced_unattributable_push_when_run_done_seam
     );
     assert!(
         prompt.contains("propose blocked"),
-        "revision run_done text must teach propose blocked:\n{prompt}",
+        "worker_signal seam off: revision run_done text must still teach propose blocked:\n{prompt}",
     );
 }
 

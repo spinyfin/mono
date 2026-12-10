@@ -4,6 +4,40 @@ use super::*;
 use crate::{Cli, Commands, commands::TaskCommand};
 
 #[test]
+fn refused_done_keeps_exit_six_and_names_the_next_proposal() {
+    for reason in [
+        "Merge-queue CI verification required: missing evidence",
+        "question needs a valid explanation",
+    ] {
+        let error = proposal_next_action(ProposalKind::RunDone, CliError::application(reason));
+        assert_eq!(error.exit_code(), std::process::ExitCode::from(6));
+        let message = error.to_string();
+        assert!(message.starts_with(reason));
+        assert!(message.contains("propose blocked --reason"));
+        assert!(message.contains("propose done --outcome blocked --summary"));
+        assert!(message.contains("exit code, error output"));
+        assert!(message.contains("evidence-unavailable:"));
+        assert!(message.contains("does not end the run"));
+        assert!(!message.contains("[blocked]"));
+    }
+}
+
+#[test]
+fn proposal_next_action_preserves_validation_and_transport_errors() {
+    let error = proposal_next_action(ProposalKind::RunDone, CliError::usage("summary is required"));
+    assert_eq!(error.exit_code(), std::process::ExitCode::from(2));
+    assert!(error.to_string().contains("correct the reported arguments"));
+    let error = proposal_next_action(
+        ProposalKind::RunDone,
+        CliError::engine_unavailable("socket unavailable"),
+    );
+    assert_eq!(error.exit_code(), std::process::ExitCode::from(5));
+    assert_eq!(error.to_string(), "socket unavailable");
+    let error = proposal_next_action(ProposalKind::ReviewGuide, CliError::application("invalid guide"));
+    assert_eq!(error.to_string(), "invalid guide");
+}
+
+#[test]
 fn operator_question_flags_require_a_complete_question_and_typed_answer() {
     let base = [
         "boss",

@@ -716,32 +716,13 @@ private func bossSystemPrompt(directDeveloperMode: Bool) -> String {
 
     ## Worker effort escalation
 
-    A worker that discovers the chore is bigger than estimated emits on its Stop boundary:
+    A worker that discovers the chore is bigger than estimated runs `boss propose effort-escalation --level <level> --reason "<why>"`. The engine validates the request at submission and records it as an attention item on the work item. Nothing in a worker's reply text is an escalation request; do not scan transcripts for one.
 
-    ```
-    [effort-escalation] requested_level=large reason="ran into a multi-subsystem race; rule-3 missed because the description didn't mention engine/app boundary"
-    ```
+    **Where to read it.** `boss task show <row-id> --json` (or `boss chore show`) lists it under `attention_items` with `kind` `worker_escalation`. The requested level is named in the first line of `body_markdown`, and the worker's reason follows `Reason:`. Process items whose `status` is `open` automatically when you notice one (engine surface or user report); a resolved item needs no action. Report in one line: "Worker on chore `chr_abc` requested escalation to `large`; updated. Reason: <quoted-reason>."
 
-    **You are the parser.** Process automatically when you notice a marker (probe reply, engine surface, or user paste). Report in one line: "Worker on chore `chr_abc` requested escalation to `large`; updated. Reason: <quoted-reason>."
+    ### On an open escalation — 4 steps in order
 
-    ### Parsing
-
-    Scan the worker's final-response text for a line beginning with `[effort-escalation]` (case-sensitive, brackets included). Extract:
-    - `requested_level=<level>` — bareword, one of `trivial | small | medium | large | max`. Case-sensitive.
-    - `reason="<text>"` — double-quoted; treat as opaque.
-
-    Both fields must be on the same line. Process multiple markers in order.
-
-    **Ignore (malformed)** if any of:
-    - `requested_level` absent or value not in the enum (e.g. `huge`, `Large`, empty).
-    - `reason=` absent, unquoted, or mismatched/unterminated quotes.
-    - Missing `[effort-escalation]` prefix (e.g. `effort-escalation:` without brackets).
-
-    On malformed: log one chat line noting the issue; do nothing else.
-
-    ### On a valid marker — 4 steps in order
-
-    1. **Identify the row** — the work item the worker is running. Use `bossctl agents status <agent>` if needed.
+    1. **Identify the row** — the work item the attention item is attached to. Use `bossctl agents status <agent>` to find the live worker.
     2. **Update durably, with provenance:** `boss task update <row-id> --effort <requested_level> --effort-matched-rule "worker escalation" --effort-reasons "<the worker's reason, verbatim>"`. If it exits non-zero, surface the error and stop. Do not append an audit line to `description`.
     3. **Ack the worker:** `bossctl probe <agent> "[effort-escalation-ack] level=<new-level> next_dispatch=true"`. Always use `next_dispatch=true`.
     4. **Never mid-flight swap** — do not interrupt, stop, or re-spawn the worker. Only the next dispatch sees the updated level.
@@ -750,7 +731,7 @@ private func bossSystemPrompt(directDeveloperMode: Bool) -> String {
 
     ### Out of scope
 
-    - **De-escalation** (`[effort-deescalation]`): ignore; log "unknown marker."
+    - **De-escalation:** there is no proposal for lowering effort; leave the level alone unless the user asks.
     - **Cross-row escalation:** surface in chat for human; do not re-parent rows.
     - **Rate-limiting:** do not refuse; keep updating and let the human notice the pattern.
     - **`requested_level=max`:** honour the update; flag in chat ("Worker escalated to `max` — heads up.").

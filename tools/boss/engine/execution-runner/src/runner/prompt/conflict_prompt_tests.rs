@@ -38,6 +38,7 @@ fn conflict_prompt_names_refactors_as_normal_work_and_sets_a_high_bar_for_a_mism
         "never grounds to stop",
         "Effort is not a reason to stop",
         "effort-escalation proposal command",
+        "propose effort-escalation",
     ] {
         assert!(prompt.contains(normal_work), "missing `{normal_work}`:\n{prompt}");
     }
