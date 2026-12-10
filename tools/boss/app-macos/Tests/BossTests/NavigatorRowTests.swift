@@ -8,6 +8,7 @@ final class NavigatorRowTests: XCTestCase {
     func testRegisteredBodyRetainsLocalStateAcrossMovementAndTabChanges() {
         let model = NavigatorTestFixture.model([NavigatorTestFixture.task()])
         model.selectWorkCard("root")
+        model.navigator.tab = .activity
         var appearances: [UUID] = []
         var readOnlyValues: [Bool] = []
         var registry = NavigatorDetailRegistry()

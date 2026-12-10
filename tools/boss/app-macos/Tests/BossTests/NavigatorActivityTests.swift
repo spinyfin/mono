@@ -83,7 +83,7 @@ final class NavigatorActivityTests: XCTestCase {
         model.setWorkViewMode(.navigator)
         XCTAssertEqual(model.navigatorSelectedActivity(for: root)?.runId, "run")
         model.applyEventForTest(.workerLiveStatesList(states: [liveState(runId: "run", activity: .working)]))
-        var view = WorkNavigatorActivity(context: context(model), workspace: nil)
+        var view = WorkNavigatorAgent(context: context(model), workspace: nil)
         XCTAssertEqual(view.variant, .working)
         XCTAssertTrue(view.isLiveSelected)
         XCTAssertFalse(view.selectedExecutionEnded)
@@ -94,7 +94,7 @@ final class NavigatorActivityTests: XCTestCase {
         moved.description = root.description
         NavigatorTestFixture.snapshot(model, [moved])
         model.applyEventForTest(.workerLiveStatesList(states: [liveState(runId: "run-2", slotId: 4, activity: .working)]))
-        view = WorkNavigatorActivity(context: context(model), workspace: nil)
+        view = WorkNavigatorAgent(context: context(model), workspace: nil)
         XCTAssertEqual(model.navigatorSelectedActivity(for: model.navigatorSelectedTask!)?.executionId, "execution")
         XCTAssertEqual(model.navigatorSelectedActivity(for: model.navigatorSelectedTask!)?.runId, "run")
         XCTAssertEqual(model.navigatorSelectedActivity(for: model.navigatorSelectedTask!)?.taskId, "revision")
@@ -112,7 +112,7 @@ final class NavigatorActivityTests: XCTestCase {
             model.selectWorkCard("root")
             model.setWorkViewMode(.navigator)
             model.applyEventForTest(.workerLiveStatesList(states: [liveState(runId: "run", activity: activity)]))
-            let view = WorkNavigatorActivity(context: context(model), workspace: nil)
+            let view = WorkNavigatorAgent(context: context(model), workspace: nil)
             XCTAssertTrue(view.isLiveSelected, "\(activity) should stay live")
             XCTAssertFalse(view.selectedRunEnded, "\(activity) should not end the run")
         }
@@ -122,7 +122,7 @@ final class NavigatorActivityTests: XCTestCase {
             model.selectWorkCard("root")
             model.setWorkViewMode(.navigator)
             model.applyEventForTest(.workerLiveStatesList(states: [liveState(runId: "run", activity: activity)]))
-            let view = WorkNavigatorActivity(context: context(model), workspace: nil)
+            let view = WorkNavigatorAgent(context: context(model), workspace: nil)
             XCTAssertFalse(view.isLiveSelected, "\(activity) is not live")
             XCTAssertTrue(view.selectedRunEnded, "\(activity) ends the run")
         }
@@ -141,7 +141,7 @@ final class NavigatorActivityTests: XCTestCase {
             model.selectWorkCard("root")
             model.setWorkViewMode(.navigator)
             model.applyEventForTest(.workerLiveStatesList(states: [liveState(runId: "unrelated", activity: .working)]))
-            let view = WorkNavigatorActivity(context: context(model), workspace: nil)
+            let view = WorkNavigatorAgent(context: context(model), workspace: nil)
             XCTAssertEqual(view.variant, expected, "section=\(section) wait=\(wait ?? "nil")")
             XCTAssertFalse(view.isLiveSelected)
             XCTAssertFalse(view.selectedExecutionEnded)
@@ -359,7 +359,7 @@ final class NavigatorActivityTests: XCTestCase {
         XCTAssertEqual(model.navigatorSelectedActivity(for: model.navigatorSelectedTask!)?.runId, "run-one")
         model.setNavigatorActivity(executionID: "two", rootID: root.id)
         XCTAssertEqual(model.navigatorSelectedActivity(for: model.navigatorSelectedTask!)?.runId, "run-two")
-        XCTAssertTrue(WorkNavigatorActivity(context: context(model), workspace: nil).showsActivityPickerRow)
+        XCTAssertTrue(WorkNavigatorAgent(context: context(model), workspace: nil).showsActivityPickerRow)
     }
 
     func testAskLabelUsesEngineRevisionSeqAndOrigin() {
@@ -407,7 +407,7 @@ final class NavigatorActivityTests: XCTestCase {
         model.setWorkViewMode(.navigator)
         let landed = activityTask(section: "landed", merge: true)
         NavigatorTestFixture.snapshot(model, [landed])
-        let view = WorkNavigatorActivity(context: context(model), workspace: nil)
+        let view = WorkNavigatorAgent(context: context(model), workspace: nil)
         XCTAssertEqual(view.endedNotice, "Execution ended")
     }
 
@@ -422,7 +422,7 @@ final class NavigatorActivityTests: XCTestCase {
             ["execution_id": "execution-2", "task_id": "revision", "run_id": "run-2"],
         ])
         NavigatorTestFixture.snapshot(model, [moved])
-        var view = WorkNavigatorActivity(context: context(model), workspace: nil)
+        var view = WorkNavigatorAgent(context: context(model), workspace: nil)
         XCTAssertEqual(view.endedNotice, "Execution ended; new revision available")
 
         for section in ["backlog", "backlog-failed"] {
@@ -430,7 +430,7 @@ final class NavigatorActivityTests: XCTestCase {
                 ? activityTask(section: "backlog", waitKind: "waiting_dependency")
                 : activityTask(section: "backlog", waitKind: "failed", failed: true)
             NavigatorTestFixture.snapshot(model, [resting])
-            view = WorkNavigatorActivity(context: context(model), workspace: nil)
+            view = WorkNavigatorAgent(context: context(model), workspace: nil)
             XCTAssertEqual(view.endedNotice, "Execution ended", section)
         }
     }
@@ -491,12 +491,12 @@ final class NavigatorActivityTests: XCTestCase {
         model.setWorkViewMode(.navigator)
         let remote = liveState(runId: "run", activity: .working, hostId: "spoke-1")
         model.applyEventForTest(.workerLiveStatesList(states: [remote]))
-        let view = WorkNavigatorActivity(context: context(model), workspace: nil)
+        let view = WorkNavigatorAgent(context: context(model), workspace: nil)
         let activity = model.navigatorSelectedActivity(for: root)!
         XCTAssertEqual(view.remoteHost(for: activity), "spoke-1")
         XCTAssertTrue(view.hasAgentPane)
         model.applyEventForTest(.workerLiveStatesList(states: [liveState(runId: "run", activity: .working)]))
-        XCTAssertNil(WorkNavigatorActivity(context: context(model), workspace: nil).remoteHost(for: activity))
+        XCTAssertNil(WorkNavigatorAgent(context: context(model), workspace: nil).remoteHost(for: activity))
     }
 
     func testDraftOnDefaultCurrentAskSurvivesClearAndAdvance() {
@@ -555,7 +555,7 @@ final class NavigatorActivityTests: XCTestCase {
         var revision = NavigatorTestFixture.task("revision", rootID: "root")
         revision.dispatchFailedReason = "cube_workspace_lease_failed"
         NavigatorTestFixture.snapshot(model, [failedRoot, revision])
-        let view = WorkNavigatorActivity(context: context(model), workspace: nil)
+        let view = WorkNavigatorActivity(context: context(model))
         XCTAssertEqual(model.navigatorSelectedActivity(for: model.navigatorSelectedTask!)?.taskId, "root")
         XCTAssertEqual(view.failingTask.id, "revision")
     }

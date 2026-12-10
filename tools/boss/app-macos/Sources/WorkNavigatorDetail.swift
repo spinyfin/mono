@@ -192,7 +192,8 @@ struct NavigatorFallbackDetail: View {
 
     private var unavailable: String {
         switch slot {
-        case .activity: "Inline brief editing and agent terminal are not available in Navigator yet."
+        case .activity: "Inline brief editing is not available in Navigator yet."
+        case .agent: "The agent pane is not available in Navigator yet."
         case .attention: "Inline question answers are not available in Navigator yet. Use Kanban for worker questions or open Notifications for project questions."
         case .review: "Inline review guide is not available in Navigator yet. Diff viewer is a placeholder."
         case .history: "Revision and execution history is not available in Navigator yet."

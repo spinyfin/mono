@@ -35,7 +35,7 @@ final class NavigatorLayoutTests: XCTestCase {
     func testActivityRowOnlyExistsForChoicesOrEndedNotice() {
         let root = NavigatorTestFixture.task()
         let model = model([root])
-        XCTAssertFalse(WorkNavigatorActivity(context: context(model), workspace: nil).showsActivityPickerRow)
+        XCTAssertFalse(WorkNavigatorAgent(context: context(model), workspace: nil).showsActivityPickerRow)
         model.setNavigatorActivity(executionID: "execution", rootID: root.id)
         var resting = root
         resting.navigator = NavigatorProjection.parse([
@@ -46,7 +46,7 @@ final class NavigatorLayoutTests: XCTestCase {
             ],
         ])
         NavigatorTestFixture.snapshot(model, [resting])
-        let ended = WorkNavigatorActivity(context: context(model), workspace: nil)
+        let ended = WorkNavigatorAgent(context: context(model), workspace: nil)
         XCTAssertNotNil(ended.endedNotice)
         XCTAssertTrue(ended.showsActivityPickerRow)
     }
@@ -55,13 +55,10 @@ final class NavigatorLayoutTests: XCTestCase {
         let model = model([NavigatorTestFixture.task()])
         let context = context(model)
         let workspace = WorkersWorkspaceModel()
-        let view = WorkNavigatorActivity(context: context, workspace: workspace)
+        let view = WorkNavigatorAgent(context: context, workspace: workspace)
         XCTAssertFalse(view.hasAgentPane)
-        XCTAssertFalse(WorkNavigatorActivity(context: context, workspace: nil).hasAgentPane)
+        XCTAssertFalse(WorkNavigatorAgent(context: context, workspace: nil).hasAgentPane)
         let selected = try XCTUnwrap(model.navigatorSelectedActivity(for: context.root))
-        let layout = NavigatorLocalAgentLayout(context: context, selected: selected, ended: false,
-                                              isLive: true, isActive: true, workspace: workspace)
-        XCTAssertFalse(layout.hasAgentPane)
         var requested: [String] = []
         workspace.onViewerAttachRequested = { requested.append($0) }
         let slot = WorkNavigatorTerminalSlot(selected: selected, ended: false, isLive: true,
@@ -73,17 +70,16 @@ final class NavigatorLayoutTests: XCTestCase {
             tmuxSocketPath: "/state/boss/tmux.sock", summary: nil, taskTitle: nil
         ))
         let session = try XCTUnwrap(workspace.viewer(forRunId: "run")?.session)
-        XCTAssertFalse(layout.hasAgentPane, "A viewer without a host still uses a slim row")
+        XCTAssertFalse(view.hasAgentPane, "A viewer without a host still uses a slim row")
         let host = GhosttyTerminalHostView(
             runtime: GhosttyRuntime.shared, session: session, launchSpec: session.launchSpec,
             paneMonitorEnabled: false, surfaceCreationEnabled: false
         )
         session.hostView = host
         session.terminalReady = true
-        XCTAssertTrue(layout.hasAgentPane)
         XCTAssertTrue(view.hasAgentPane)
         session.hostView = nil
-        XCTAssertFalse(layout.hasAgentPane)
+        XCTAssertFalse(view.hasAgentPane)
         XCTAssertEqual(slot.presentation, .unavailable)
         _ = workspace.attachWorkerPane(EngineAttachRequest(
             runId: "run", slotId: 1, sessionName: "boss-1-run",
@@ -97,7 +93,7 @@ final class NavigatorLayoutTests: XCTestCase {
         root.navigator = nil
         let model = model([root])
         let context = NavigatorDetailContext(model: model, root: root, ask: nil, isReadOnly: false)
-        XCTAssertFalse(WorkNavigatorActivity(context: context, workspace: WorkersWorkspaceModel()).hasAgentPane)
+        XCTAssertFalse(WorkNavigatorAgent(context: context, workspace: WorkersWorkspaceModel()).hasAgentPane)
     }
 
     func testCollapsedWorkspaceLayoutsRenderAtNarrowAndWideWidths() throws {
@@ -109,7 +105,10 @@ final class NavigatorLayoutTests: XCTestCase {
             let workspace = WorkersWorkspaceModel()
             for width in [400, 900] {
                 for dark in [false, true] {
-                    let host = NSHostingView(rootView: WorkNavigatorActivity(context: context(model), workspace: workspace)
+                    let host = NSHostingView(rootView: VStack(spacing: 0) {
+                        WorkNavigatorActivity(context: context(model))
+                        WorkNavigatorAgent(context: context(model), workspace: workspace)
+                    }
                         .padding(12).frame(width: CGFloat(width), height: 600)
                         .background(Color(nsColor: .windowBackgroundColor))
                         .environment(\.colorScheme, dark ? .dark : .light))

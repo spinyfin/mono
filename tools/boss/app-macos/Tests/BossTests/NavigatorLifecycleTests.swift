@@ -24,10 +24,16 @@ final class NavigatorLifecycleTests: XCTestCase {
         return task
     }
 
-    private func view(_ model: ChatViewModel, workspace: WorkersWorkspaceModel) -> WorkNavigatorActivity {
-        WorkNavigatorActivity(context: NavigatorDetailContext(
+    private func view(_ model: ChatViewModel, workspace: WorkersWorkspaceModel) -> WorkNavigatorAgent {
+        WorkNavigatorAgent(context: NavigatorDetailContext(
             model: model, root: model.navigatorSelectedTask!, ask: nil, isReadOnly: false
         ), workspace: workspace)
+    }
+
+    private func failureView(_ model: ChatViewModel) -> WorkNavigatorActivity {
+        WorkNavigatorActivity(context: NavigatorDetailContext(
+            model: model, root: model.navigatorSelectedTask!, ask: nil, isReadOnly: false
+        ))
     }
 
     func testActivityActivationUsesNavigationModeWorkModeAndTab() {
@@ -35,12 +41,15 @@ final class NavigatorLifecycleTests: XCTestCase {
         model.selectWorkCard("root")
         model.setWorkViewMode(.navigator)
         model.navigationMode = .work
-        model.navigator.tab = .activity
+        model.navigator.tab = .agent
         let workspace = WorkersWorkspaceModel()
         XCTAssertTrue(view(model, workspace: workspace).isSlotActive)
+        model.navigator.tab = .activity
+        XCTAssertFalse(view(model, workspace: workspace).isSlotActive, "Only the Agent tab drives pane attach and watch")
+        model.navigator.tab = .agent
         model.navigator.tab = .history
         XCTAssertFalse(view(model, workspace: workspace).isSlotActive)
-        model.navigator.tab = .activity
+        model.navigator.tab = .agent
         model.setWorkViewMode(.kanban)
         XCTAssertFalse(view(model, workspace: workspace).isSlotActive)
         model.setWorkViewMode(.navigator)
@@ -334,12 +343,11 @@ final class NavigatorLifecycleTests: XCTestCase {
                             executionID: execution, dispatchWaitReason: nil, dispatchWaitSince: nil)
         }
         model.taskRuntimesByID["root"] = runtime("root", execution: "attempt-b", status: "failed")
-        let workspace = WorkersWorkspaceModel()
-        XCTAssertEqual(view(model, workspace: workspace).failureTranscript.preselectExecutionId, "attempt-b")
+        XCTAssertEqual(failureView(model).failureTranscript.preselectExecutionId, "attempt-b")
         let revision = NavigatorTestFixture.task("revision", rootID: "root")
         NavigatorTestFixture.snapshot(model, [root(current: "revision"), revision])
         model.taskRuntimesByID["revision"] = runtime("revision", execution: "revision-run", status: "orphaned")
-        XCTAssertEqual(view(model, workspace: workspace).failureTranscript.taskId, "revision")
-        XCTAssertEqual(view(model, workspace: workspace).failureTranscript.preselectExecutionId, "revision-run")
+        XCTAssertEqual(failureView(model).failureTranscript.taskId, "revision")
+        XCTAssertEqual(failureView(model).failureTranscript.preselectExecutionId, "revision-run")
     }
 }

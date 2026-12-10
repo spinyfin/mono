@@ -21,7 +21,7 @@ enum NavigatorSection: String, CaseIterable, Identifiable, Decodable {
 }
 
 enum NavigatorDetailSlot: String, CaseIterable, Identifiable {
-    case activity, review, attention, history
+    case activity, agent, review, attention, history
     var id: String { rawValue }
     var title: String { rawValue.capitalized }
     func title(actionCount: Int) -> String {
@@ -187,7 +187,7 @@ struct WorkNavigatorState {
     var retainedTask: WorkTask?
     var selectedAtSection: NavigatorSection?
     var tab: NavigatorDetailSlot = .activity
-    var tabs: Set<NavigatorDetailSlot> = [.activity, .history]
+    var tabs: Set<NavigatorDetailSlot> = [.activity, .agent, .history]
     var askID: String?
     var historicalDocumentByRoot: [String: String] = [:]
     var collapsedByScope: [String: Set<NavigatorSection>] = [:]
