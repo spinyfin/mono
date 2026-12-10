@@ -111,6 +111,9 @@ async fn execution_query_lists_a_pre_start_failure_under_its_allocated_driver() 
     let engine = TestEngine::spawn().await?;
     let mut client = BossClient::connect_socket(engine.socket_str()).await?;
     let db = engine.db()?;
+    // Exercise launch-time refusal history with admission protection disabled;
+    // allocation must not depend on whether this test host has Kiro installed.
+    db.set_driver_cli_admission_enabled(false)?;
     let product = create_product(&mut client, "Kiro listing").await?;
     let chore = create_chore_with(
         &mut client,

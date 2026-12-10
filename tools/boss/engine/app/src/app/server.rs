@@ -418,23 +418,16 @@ pub struct ServeOverrides {
 /// Observe drivers concurrently, without letting a late blocking probe mutate state.
 /// The caller owns the startup dispatch hold; the frontend never awaits this work.
 async fn observe_cli_admission(state: &ServerState) {
-    if !state
-        .feature_flags
-        .is_enabled(boss_feature_flags::DRIVER_CLI_ADMISSION_FLAG)
-    {
+    let flag = boss_feature_flags::DRIVER_CLI_ADMISSION_FLAG;
+    if !state.feature_flags.is_enabled(flag) {
         return;
     }
-    let probes: Vec<_> = boss_engine_driver::DriverRegistry::shared()
+    let registry = boss_engine_driver::DriverRegistry::shared();
+    let probes: Vec<_> = registry
         .slugs()
         .map(|driver| {
-            (
-                driver,
-                tokio::task::spawn_blocking(move || {
-                    boss_engine_driver::DriverRegistry::shared()
-                        .require(driver)?
-                        .check_cli_admission()
-                }),
-            )
+            let probe = tokio::task::spawn_blocking(move || registry.require(driver)?.check_cli_admission());
+            (driver, probe)
         })
         .collect();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
