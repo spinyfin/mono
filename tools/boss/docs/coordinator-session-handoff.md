@@ -186,7 +186,7 @@ Inbox delivery records `coordinator_inbox_delivery_stage` for registration read,
 
 ### Manual verification targets
 
-`coordinator_inbox_live_test`, `coordinator_inbox_real_model_test`, and `coordinator_chat_handoff_live_test` are `manual` targets, excluded from the wildcard suite. `hermetic_test_wrapper.sh` intentionally strips `ANTHROPIC_API_KEY`, so `coordinator_inbox_real_model_test` and `coordinator_chat_handoff_live_test` (which exercises a non-forced reset with a fresh handoff on the real ACP adapter under an isolated engine) are also tagged `requires-credentials` and excluded from worker pre-push affected-test gates, while the credential-free `coordinator_inbox_live_test` remains selectable when affected.
+`coordinator_inbox_live_test`, `coordinator_inbox_real_model_test`, and `coordinator_chat_handoff_live_test` are `manual` targets, excluded from the wildcard suite. `hermetic_test_wrapper.sh` intentionally strips `ANTHROPIC_API_KEY`, so `coordinator_inbox_real_model_test` and `coordinator_chat_handoff_live_test` (which exercises a non-forced reset with a fresh handoff on the real ACP adapter under an isolated engine) are also tagged `requires-credentials` and excluded from worker pre-push affected-test gates, while the credential-free `coordinator_inbox_live_test` remains selectable when affected. It is tagged `no-remote-exec` to run locally with the installed host Claude and tmux binaries, avoiding remote uploads of the host Claude binary.
 
 ## What coordinator usage shows about resets and compaction
 
