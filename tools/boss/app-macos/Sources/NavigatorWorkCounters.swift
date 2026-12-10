@@ -9,6 +9,7 @@ enum NavigatorWork: Int, CaseIterable, Sendable {
     case taskIndexBuild, deferredIndexBuild
     case projectScanStep, revisionScanStep
     case boardLayoutBuild, cardRefresh
+    case modelPublish, presentationFlush
 }
 
 final class NavigatorWorkCounters: Sendable {

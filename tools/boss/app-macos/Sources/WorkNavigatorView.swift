@@ -104,10 +104,7 @@ struct WorkNavigatorView: View, @MainActor Equatable {
                         }
                         .scrollTargetLayout().padding(.horizontal, 4)
                     }
-                    .scrollPosition(id: Binding(
-                        get: { model.navigator.scrollByScope[scope] },
-                        set: { model.navigator.scrollByScope[scope] = $0 }
-                    ), anchor: .top)
+                    .modifier(WorkNavigatorScrollPosition(model: model, scope: scope))
                     .onAppear {
                         if let id = model.navigatorRevealRootID {
                             proxy.scrollTo(id)

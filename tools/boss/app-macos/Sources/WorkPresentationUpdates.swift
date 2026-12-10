@@ -29,6 +29,7 @@ final class WorkPresentationUpdates {
         self.model = model
         reviewersByPR = WorkBoardSectionItemsView.reviewerIndex(states: Array(model.liveWorkerStates.byRunID.values))
         model.objectWillChange.sink { [weak self] in
+            NavigatorWorkCounters.shared.record(.modelPublish)
             self?.chromeDirty = true
             self?.schedule()
         }.store(in: &subscriptions)
@@ -171,6 +172,9 @@ final class WorkPresentationUpdates {
         let rebuildCards = cardsDirty
         let rebuildClock = clockTickDirty
         let rebuildLive = liveDirty
+        if rebuildChrome || rebuildCards || rebuildLive {
+            NavigatorWorkCounters.shared.record(.presentationFlush)
+        }
         chromeDirty = false
         cardsDirty = false
         clockTickDirty = false
