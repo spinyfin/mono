@@ -37,6 +37,20 @@ If you hit this check, **fix the text at the root**. Do not add a
 bypass, exclusion, or allowlist entry for the check. That is the same
 root-cause rule as the section below.
 
+## Testing: no mirror tests
+
+Do not write mirror tests. A mirror test restates production data or structure in a second, hand-maintained copy and asserts the two agree. Examples: a hand-written list of constants compared against a registry; a count assertion, especially one with an offset like `len() + 1`; a test that re-lists enum variants, flag names, routes or config keys.
+
+Mirror tests are harmful twice over: a correct change fails until someone also updates the copy, and a real bug (something added but never registered) passes silently because the copy was never updated either. Real example: `attention_kinds::tests::every_attention_kind_constant_in_the_crate_is_registered` in `tools/boss/engine/storage-values` compared a hand-written list plus 1 against the registry length. It broke `main` after two PRs correctly added and registered kinds, and it missed a kind that had never been registered.
+
+Instead, do one of the following:
+
+- Keep one source of truth (for example a macro or table that generates both the items and the list of all items) and check that the two sets match.
+- Make the invariant compile-time, for example with exhaustive matches.
+- Test behaviour, not inventory.
+
+If a mirror seems unavoidable, derive the expected set from the same source; never write it out by hand. Automated PR reviewers flag a newly added mirror test as a finding.
+
 ## Operational docs workers should know
 
 Boss operational, forensic, recovery, and runbook docs live in [`tools/boss/docs/operational-docs.md`](tools/boss/docs/operational-docs.md) — read that index before guessing how an engine, app, or worker subsystem behaves.
