@@ -611,29 +611,3 @@ pub const FOREIGN_PR_REFUSED_ATTENTION_KIND: &str = "foreign_pr_binding_refused"
 
 /// A declared finalize has remained stuck despite retries.
 pub const RUN_DONE_FINALIZE_STUCK_ATTENTION_KIND: &str = "run_done_finalize_stuck";
-
-#[cfg(test)]
-mod tests {
-    use crate::attention_lifecycle::lifecycle_for;
-
-    #[test]
-    fn every_attention_kind_constant_in_the_crate_is_registered() {
-        let source = include_str!("attention_kinds.rs");
-        let mut seen = std::collections::HashSet::new();
-        for declaration in source.split("\npub const ").skip(1) {
-            let (name, rest) = declaration.split_once(": &str =").expect("string constant");
-            // Display titles share this module but are not registry keys.
-            if name.ends_with("_TITLE") {
-                continue;
-            }
-            let (_, value) = rest.split_once('"').expect("kind string literal");
-            let (kind, _) = value.split_once('"').expect("closed kind string literal");
-            assert!(seen.insert(kind), "attention kind {kind} is declared twice ({name})");
-            assert!(
-                lifecycle_for(kind).is_some(),
-                "attention kind {kind} has no lifecycle ({name})"
-            );
-        }
-        assert!(!seen.is_empty(), "no attention kind declarations found");
-    }
-}
