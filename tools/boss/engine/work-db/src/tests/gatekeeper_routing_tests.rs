@@ -2622,6 +2622,7 @@ fn followup_proposals_batch_delivery_accept_dedup_reject_forward_and_audit() {
             &binding,
             &p1.proposal.id,
             boss_protocol::GatekeeperFollowupAction::Accept {
+                shape: crate::tests::small_followup_shape(),
                 overrides: boss_protocol::FollowupMemberOverride::builder()
                     .name("Harden parser timeout bounds")
                     .description("Cap regex backtracking and add unit tests.")
@@ -2674,6 +2675,7 @@ fn followup_proposals_batch_delivery_accept_dedup_reject_forward_and_audit() {
         &binding,
         &p4.proposal.id,
         boss_protocol::GatekeeperFollowupAction::Accept {
+            shape: crate::tests::small_followup_shape(),
             overrides: Default::default(),
             reason: None,
         },
@@ -2686,6 +2688,7 @@ fn followup_proposals_batch_delivery_accept_dedup_reject_forward_and_audit() {
             &binding,
             &p2.proposal.id,
             boss_protocol::GatekeeperFollowupAction::Accept {
+                shape: crate::tests::small_followup_shape(),
                 overrides: Default::default(),
                 reason: None,
             },
@@ -2728,6 +2731,7 @@ fn followup_proposals_batch_delivery_accept_dedup_reject_forward_and_audit() {
             &binding,
             &p3.proposal.id,
             boss_protocol::GatekeeperFollowupAction::Forward {
+                shape: crate::tests::small_followup_shape(),
                 question: Box::new(card_question.clone()),
                 overrides: Default::default(),
             },

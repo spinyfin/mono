@@ -84,6 +84,20 @@ pub enum GatekeeperResolution {
     },
 }
 
+/// Source-checked sizing recorded before accepting or forwarding a follow-up.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FollowupShapeAssessment {
+    /// Estimated implementation PRs, including ordered phases / crate migrations.
+    pub estimated_pr_count: u32,
+    /// Total changed-file footprint before splitting into PRs.
+    pub estimated_file_count: u32,
+    /// Per-PR target with margin below the repository's hard file-count limit.
+    pub single_pr_file_target: u32,
+    /// Source evidence, repository sizing guidance, and proposed split boundaries.
+    pub rationale: String,
+}
+
 /// Per-proposal triage action executed by the background coordinator during an
 /// active `followup_proposals` gatekeeper event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +106,7 @@ pub enum GatekeeperFollowupAction {
     /// Accept the proposal (creating a parked task/chore with `autostart = false`
     /// through the shared batch-accept creation path, with optional edits).
     Accept {
+        shape: FollowupShapeAssessment,
         #[serde(default)]
         overrides: super::attention::FollowupMemberOverride,
         #[serde(default)]
@@ -103,6 +118,7 @@ pub enum GatekeeperFollowupAction {
     /// Forward the proposal to the human as an open Kanban decision card for a
     /// judgment call (policy/architecture change, unclear value, conflicts).
     Forward {
+        shape: FollowupShapeAssessment,
         question: Box<super::proposal::OperatorQuestion>,
         #[serde(default)]
         overrides: super::attention::FollowupMemberOverride,

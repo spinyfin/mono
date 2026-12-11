@@ -1014,6 +1014,27 @@ pub(super) fn apply_item_answer_in_tx(
                     boss_protocol::ProposalDecider::Human,
                 )?;
             }
+            if task.kind == TaskKind::Design
+                && let Some(project_id) = &task.project_id
+            {
+                let project = query_project(tx, project_id)?.context("Missing forwarded follow-up project")?;
+                let basis = "human declined forwarded follow-up proposal";
+                tx.execute(
+                    "UPDATE projects SET status = 'archived', updated_at = ?2, last_status_actor = ?3,
+                     status_basis = ?4 WHERE id = ?1",
+                    params![project_id, ctx.now, attribution.actor, basis],
+                )?;
+                record_project_status_audit(
+                    tx,
+                    project_id,
+                    project.status,
+                    ProjectStatus::Archived,
+                    attribution.actor,
+                    basis,
+                    ctx.now,
+                )?;
+                cascade_dependents_after_prereq_status_change(pending, tx, project_id, "archived", ctx.now)?;
+            }
             archive_reason = Some("human declined forwarded follow-up proposal".to_owned());
         }
         (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo)
