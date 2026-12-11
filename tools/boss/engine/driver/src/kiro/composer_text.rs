@@ -70,7 +70,7 @@ fn dropped(c: char) -> bool {
 }
 
 /// Return `text` in a form Kiro's composer delivers to `UserPromptSubmit`
-/// byte for byte. Idempotent.
+/// byte for byte. Idempotent. Tabs are intentionally flattened to spaces.
 pub fn composer_stable(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut column = 0usize;

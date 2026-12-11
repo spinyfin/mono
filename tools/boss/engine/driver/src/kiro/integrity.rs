@@ -218,14 +218,7 @@ def write_private_json(target: Path, obj: dict) -> None:
 def record_rejection(control: Path, reason: str) -> None:
     """Best effort: keep why a prompt was refused where the launcher looks."""
     try:
-        lock_fd = os.open(control / "input-admission.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(lock_fd, "r+") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            path = control / "input-admission.json"
-            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW)) as source:
-                state = json.load(source)
-            state["rejection"] = reason
-            write_private_json(path, state)
+        write_private_json(control / "prompt-rejection.json", {{"reason": reason[:1024]}})
     except Exception:
         pass
 
@@ -309,6 +302,7 @@ def main() -> int:
                         + ")"
                     )
                 if reason:
+                    record_rejection(control, reason)
                     state["rejection"] = reason
                     write_private_json(path, state)
                     sys.stderr.write(reason + "\n")
@@ -2488,10 +2482,10 @@ def verify_first_turn(manifest, ws_key, session_id):
         # rejection, so a recorded one is Boss's prompt hook refusing it.
         # Kiro shows only "See the hook output for details"; carry the hook's
         # own output into the launch failure instead of waiting it out.
-        admission = Path(manifest["control_dir"]) / "input-admission.json"
+        diagnostic = Path(manifest["control_dir"]) / "prompt-rejection.json"
         try:
-            check_private_entry(admission)
-            rejection = json.loads(admission.read_text()).get("rejection")
+            check_private_entry(diagnostic)
+            rejection = json.loads(diagnostic.read_text()).get("reason")
         except (OSError, ValueError):
             rejection = None
         if rejection:
@@ -2530,6 +2524,7 @@ def main() -> int:
             verify_first_turn(manifest, ws_key, session_id)
         if args.phase == "post-handshake":
             verify_post_handshake(manifest, ws_key, session_id)
+            (Path(manifest["control_dir"]) / "prompt-rejection.json").unlink(missing_ok=True)
             # The launcher is now running and about to release its brief.
             # Planning alone must never reopen a stopped session's admission.
             control = Path(manifest["control_dir"])

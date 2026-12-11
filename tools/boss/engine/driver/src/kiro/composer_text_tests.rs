@@ -98,3 +98,21 @@ fn output_is_a_fixed_point_with_no_tabs_carriage_returns_or_escapes() {
         );
     }
 }
+
+#[test]
+fn adversarial_escape_sequences_are_idempotent() {
+    for text in [
+        "nested \u{1b}\u{1b}[31mred",
+        "split \u{1b}\u{200b}[31mred",
+        "unterminated \u{1b}]0;title",
+        "unterminated \u{1b}]0;title\u{1b}",
+        "incomplete \u{1b}[31",
+        "lone \u{1b}",
+        "controls \u{1b}\u{0}[31m\tend",
+        "nested OSC \u{1b}]title\u{1b}]other\u{07}end",
+    ] {
+        let once = composer_stable(text);
+        assert_eq!(composer_stable(&once), once, "not idempotent for {text:?}");
+        assert!(!once.contains(['\t', '\r', '\u{1b}']), "{once:?}");
+    }
+}

@@ -3,6 +3,7 @@
 //! way kiro-cli's composer does.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::process::Output;
 
 use super::home::KiroRuntimeState;
@@ -100,4 +101,28 @@ async fn rejected_brief_reports_the_prompt_hook_reason_in_the_launch_failure() {
         "rejection must not record prompt text: {diagnostics}"
     );
     assert!(!launch.runtime.tmp_dir.join("delivered-prompts.txt").exists());
+}
+
+#[tokio::test]
+async fn damaged_admission_state_reports_the_hook_exception_without_prompt_text() {
+    for (mode, error_type) in [
+        ("corrupt_admission", "JSONDecodeError"),
+        ("remove_admission", "FileNotFoundError"),
+    ] {
+        let fx = KiroTestFixture::new(Some(mode), true);
+        let brief = "PRIVATE_DAMAGED_ADMISSION_BRIEF_SENTINEL";
+        let launch = launch(&fx, mode, brief).await;
+        let stderr = String::from_utf8_lossy(&launch.output.stderr);
+        assert_eq!(launch.output.status.code(), Some(1), "{stderr}");
+        let diagnostics = initial_prompt::startup_failure_diagnostics(&launch.delivery_home).unwrap();
+        let artifact = launch.runtime.control_dir.join("prompt-rejection.json");
+        let reason = fs::read_to_string(&artifact).unwrap();
+        assert_eq!(fs::metadata(&artifact).unwrap().permissions().mode() & 0o777, 0o600);
+        for text in [&*stderr, &diagnostics, &reason] {
+            assert!(text.contains(error_type), "{text}");
+            assert!(!text.contains(brief), "{text}");
+            assert!(!text.contains("timed out"), "{text}");
+        }
+        assert!(!launch.runtime.tmp_dir.join("delivered-prompts.txt").exists());
+    }
 }
