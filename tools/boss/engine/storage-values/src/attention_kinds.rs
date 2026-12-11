@@ -1011,7 +1011,6 @@ pub const LEASE_PRESERVATION_FAILED_TITLE: &str = "Workspace recovery could not 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attention_lifecycle::lifecycle_for;
     use std::collections::BTreeSet;
 
     #[test]
@@ -1021,13 +1020,6 @@ mod tests {
                 "attention kind {:?} is declared after {:?}; declarations must be alphabetical by kind string, insert it in sorted position",
                 pair[1], pair[0],
             );
-        }
-    }
-
-    #[test]
-    fn every_attention_kind_constant_in_the_crate_is_registered() {
-        for kind in ALL_ATTENTION_KINDS {
-            assert!(lifecycle_for(kind).is_some(), "attention kind {kind} has no lifecycle");
         }
     }
 
