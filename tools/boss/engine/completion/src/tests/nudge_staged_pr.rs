@@ -211,15 +211,19 @@ async fn pr_recheck_staged_url_retires_no_pr_intent_at_breaker_cap() {
         "pr-recheck staged-URL arm must hold for a declaration; got {outcome:?}",
     );
     assert_eq!(breaker.counts(&execution_id), None);
-    assert!(
-        !handler.pending_background_nudge_execution_ids().contains(&execution_id),
-        "pr-recheck must forget the retained produce-a-PR intent",
-    );
-    let replay = handler.recheck_background_nudge(&execution_id).await;
+    let retained = handler.background_children_tracker.intent(&execution_id).unwrap();
     assert_eq!(
-        replay, None,
-        "with the intent retired, a later background recheck must be a no-op; got {replay:?}",
+        retained.fingerprint,
+        format!("run_done_undeclared:{execution_id}"),
+        "the declaration question must replace the obsolete produce-a-PR intent",
     );
+    assert_eq!(retained.bound_pr_url.as_deref(), Some(PR_URL));
+    let replay = handler.recheck_background_nudge(&execution_id).await;
+    assert!(
+        matches!(replay, Some(StopOutcome::AwaitingRunDoneDeclaration { .. })),
+        "the recheck must retain the completion question without replaying no_pr; got {replay:?}",
+    );
+    assert_eq!(breaker.counts(&execution_id), None);
 }
 
 /// A breaker trip that happens while a PR is staged must name that PR. The

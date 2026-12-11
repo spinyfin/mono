@@ -530,26 +530,16 @@ impl WorkerCompletionHandler {
         }
     }
 
-    /// Whether `outcome` means [`Self::nudge_or_park`] actually put a probe
-    /// on the run's FIFO. Every suppression/park/debounce outcome returns
-    /// `false`; anything else is the caller's `proceed_outcome`, which is
-    /// only ever returned from the `NudgeDecision::Proceed` arm — the one
-    /// arm that calls `queue_probe`.
-    ///
-    /// Spelled as an exhaustive match rather than a negated list so a new
-    /// suppression outcome added later fails to compile here instead of
-    /// silently being treated as "a probe was queued" and triggering a
-    /// delivery for a probe that does not exist.
+    /// Outcomes that retain a nudge for delivery. Terminal PR transitions
+    /// and errors are not queued probes: the declaration ladder can now
+    /// close a recorded PR producer when its breaker trips.
     fn nudge_queued_a_probe(outcome: &StopOutcome) -> bool {
-        !matches!(
+        matches!(
             outcome,
-            StopOutcome::NudgeDebounced
-                | StopOutcome::NudgeBreakerParked { .. }
-                | StopOutcome::BackgroundChildrenPending { .. }
-                | StopOutcome::BuildWaitPending { .. }
-                | StopOutcome::EscalationPending { .. }
-                | StopOutcome::Held { .. }
-                | StopOutcome::WorkerWaitPending { .. }
+            StopOutcome::AwaitingInput
+                | StopOutcome::AwaitingRunDoneDeclaration { .. }
+                | StopOutcome::StalePr { .. }
+                | StopOutcome::EmptyDiffPr { .. }
         )
     }
 
@@ -573,6 +563,16 @@ impl WorkerCompletionHandler {
             if !execution.status.is_live() {
                 self.background_children_tracker.forget(execution_id);
                 return None;
+            }
+            if self
+                .work_db
+                .execution_run_done_outcome(execution_id)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                self.background_children_tracker.forget(execution_id);
+                return Some(Box::pin(self.recheck_for_pr(execution_id)).await);
             }
             return Some(
                 self.await_run_done_declaration(&execution, intent.bound_pr_url.as_deref()?, false)

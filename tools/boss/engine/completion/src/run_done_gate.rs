@@ -14,9 +14,9 @@ impl WorkerCompletionHandler {
     /// stamp `run_undeclared_at` and file a distinct attention so the
     /// ending is legible as "we never found out" rather than as a success.
     ///
-    /// Never finalizes and never reaps. The only terminal-ish outcome it
-    /// can reach is a park, which leaves the execution `waiting_human` for
-    /// a human to redirect or re-dispatch.
+    /// A primary producer that recorded its bound PR closes into the normal
+    /// review flow after unanswered asks. Other runs park for direction;
+    /// an inherited PR alone is not evidence of a revision's contribution.
     pub(super) async fn await_run_done_declaration(
         &self,
         execution: &crate::work::WorkExecution,
@@ -29,6 +29,22 @@ impl WorkerCompletionHandler {
         // both reach — so a later quiet sweep cannot replay a stale
         // `no_pr` intent while we hold for a run_done declaration.
         self.retire_produce_pr_nudge(&execution.id);
+        // Binding a PR removes the produce-a-PR intent. Retain this question
+        // even during the initial silence window: an idle prompt emits no
+        // further Stop to advance the ladder.
+        self.background_children_tracker.record_intent(
+            &execution.id,
+            BackgroundNudgeIntent {
+                probe_text: crate::run_done_backstop::PROBE_DECLARE_DONE.to_owned(),
+                fingerprint: format!("run_done_undeclared:{}", execution.id),
+                bound_pr_url: Some(bound_pr_url.to_owned()),
+                proceed_outcome: StopOutcome::AwaitingRunDoneDeclaration {
+                    reason: "waiting for a declaration".to_owned(),
+                },
+                activity_watermark: self.background_activity_probe.activity_watermark(&execution.id),
+                hold: NudgeHold::Debounced,
+            },
+        );
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         if let Some(wait) = self.wait_registry.active(&execution.id, now) {
             // This is the machine-readable answer to our question. Start a
@@ -242,9 +258,12 @@ impl WorkerCompletionHandler {
         }
     }
 
-    /// An unanswered completion question is not evidence of worker failure.
-    /// Keep the lease and pane attached and make the missing answer visible.
+    /// Hand a recorded primary PR to review; otherwise keep the lease and
+    /// pane attached and make the missing answer visible.
     pub(super) async fn park_undeclared_run(&self, execution: &crate::work::WorkExecution, count: u32) -> StopOutcome {
+        if let Some(outcome) = self.close_recorded_pr_after_unanswered_asks(execution, count).await {
+            return outcome;
+        }
         let reason = format!("Run has not declared completion after {count} asks; awaiting human direction");
         if let Err(err) = self.work_db.set_execution_awaiting_human(&execution.id, true) {
             tracing::error!(execution_id = %execution.id, ?err, "run_done backstop: could not park execution");

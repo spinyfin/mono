@@ -1079,9 +1079,10 @@ impl WorkDb {
     }
 
     /// Executions whose bound chore is still `active` with no `pr_url`,
-    /// whose execution row is `waiting_human` (i.e., the worker spawned,
-    /// hit a Stop boundary, and is now idle), and that have a recorded
-    /// `workspace_path` for PR detection.
+    /// or whose own applied PR declaration still needs completion handling.
+    /// Both live execution statuses are included; the completion handler
+    /// checks driver activity before asking an idle worker to declare done.
+    /// A recorded `workspace_path` is required for PR detection.
     ///
     /// This is the fallback set for the merge poller's PR-open recheck:
     /// the on-Stop hook is the primary detection path but it can miss
@@ -1117,7 +1118,10 @@ impl WorkDb {
                AND t.deleted_at IS NULL
                AND t.kind IN ({CHORE_LIKE_KINDS_SQL}, 'revision')
                AND t.status = 'active'
-               AND (t.pr_url IS NULL OR t.pr_url = '')
+               AND (t.pr_url IS NULL OR t.pr_url = '' OR EXISTS (
+                   SELECT 1 FROM worker_proposals p
+                   WHERE p.execution_id = we.id AND p.kind = 'pr_created' AND p.state = 'applied'
+               ))
              ORDER BY we.created_at ASC",
         ))?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;

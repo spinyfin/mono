@@ -64,6 +64,161 @@ fn expire_silence(
         .record(execution_id, now - HORIZON - 1, HORIZON);
 }
 
+fn recorded_pr_harness(
+    db: Arc<WorkDb>,
+    execution_id: &str,
+) -> (TestHarness, Arc<crate::live_worker_state::LiveWorkerStateRegistry>) {
+    let (mut harness, states) = armed_harness(db, execution_id);
+    harness
+        .handler
+        .feature_flags
+        .set("pr_created_proposals_seam", true)
+        .unwrap();
+    // Simulate restart: no staged URL or retained nudge intent survives.
+    harness.handler = harness
+        .handler
+        .with_staged_pr_urls(Arc::new(crate::pr_url_capture::StagedPrUrlCache::new()));
+    states.register_spawn(1, execution_id, "agy", 42, None);
+    (harness, states)
+}
+
+fn record_pr(db: &WorkDb, execution_id: &str, chore_id: &str) {
+    let payload = serde_json::json!({"pr_url": PR_URL}).to_string();
+    let result = db
+        .submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+            execution_id,
+            work_item_id: chore_id,
+            kind: ProposalKind::PrCreated,
+            payload_json: &payload,
+            idempotency_key: "record-pr",
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.proposal.state, ProposalState::Applied);
+}
+
+#[tokio::test]
+async fn bound_pr_idle_without_done_is_rechecked_nudged_and_closed_to_review() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, chore_id, execution_id) = fixture(workspace.path());
+    record_pr(&db, &execution_id, &chore_id);
+    let (mut harness, states) = recorded_pr_harness(db.clone(), &execution_id);
+    // Exercise the direct review transition without an automated review hold.
+    harness.handler = harness.handler.with_max_review_cycles(0);
+    states.apply_event(1, &stop());
+    assert!(
+        db.list_executions_pending_pr_detection()
+            .unwrap()
+            .contains(&execution_id)
+    );
+    assert!(harness.handler.pending_background_nudge_execution_ids().is_empty());
+    // The durable sweep finds the bound PR after a restart, even without
+    // another Stop callback. PR creation itself does not complete the run.
+    assert!(matches!(
+        harness.handler.recheck_for_pr(&execution_id).await,
+        StopOutcome::AwaitingRunDoneDeclaration { .. }
+    ));
+    assert!(harness.probes.snapshot().is_empty());
+    assert!(
+        harness
+            .handler
+            .pending_background_nudge_execution_ids()
+            .contains(&execution_id)
+    );
+    expire_silence(&harness.handler, &states, &execution_id);
+    for count in 1..=3 {
+        assert!(matches!(
+            harness.handler.recheck_background_nudge(&execution_id).await,
+            Some(StopOutcome::AwaitingRunDoneDeclaration { .. })
+        ));
+        assert_eq!(harness.probes.snapshot().len(), count);
+        assert!(harness.probes.snapshot()[count - 1].1.contains("boss propose done"));
+        assert!(db.get_execution(&execution_id).unwrap().status.is_live());
+    }
+    let closed = harness.handler.recheck_background_nudge(&execution_id).await;
+    assert!(matches!(closed, Some(StopOutcome::PrDetected { .. })), "{closed:?}");
+    let execution = db.get_execution(&execution_id).unwrap();
+    assert_eq!(execution.status, ExecutionStatus::Completed);
+    assert!(execution.finished_at.is_some());
+    assert!(db.execution_run_undeclared(&execution_id).unwrap());
+    assert_eq!(db.execution_run_done_outcome(&execution_id).unwrap(), None);
+    match db.get_work_item(&chore_id).unwrap() {
+        WorkItem::Chore(task) => {
+            assert_eq!(task.status, TaskStatus::InReview);
+            assert_eq!(task.pr_url.as_deref(), Some(PR_URL));
+        }
+        other => panic!("expected chore, got {other:?}"),
+    }
+    assert_eq!(harness.pane.calls.lock().await.len(), 1);
+    assert_eq!(harness.cube.release_calls.lock().await.len(), 1);
+    assert!(
+        !db.list_executions_pending_pr_detection()
+            .unwrap()
+            .contains(&execution_id)
+    );
+    assert!(harness.handler.pending_background_nudge_execution_ids().is_empty());
+    assert!(
+        db.list_attention_items(&execution_id)
+            .unwrap()
+            .iter()
+            .any(|item| item.kind == RUN_UNDECLARED_ATTENTION_KIND && item.title.contains("review"))
+    );
+}
+
+#[tokio::test]
+async fn recorded_pr_closure_preserves_automated_review_policy() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, chore_id, execution_id) = fixture(workspace.path());
+    record_pr(&db, &execution_id, &chore_id);
+    let (harness, states) = recorded_pr_harness(db.clone(), &execution_id);
+    states.apply_event(1, &stop());
+    expire_silence(&harness.handler, &states, &execution_id);
+    for _ in 0..3 {
+        harness.handler.recheck_for_pr(&execution_id).await;
+    }
+    assert!(matches!(
+        harness.handler.recheck_for_pr(&execution_id).await,
+        StopOutcome::ReviewerEnqueued { .. }
+    ));
+    assert_eq!(
+        db.get_execution(&execution_id).unwrap().status,
+        ExecutionStatus::Completed
+    );
+    assert_eq!(harness.pane.calls.lock().await.len(), 1);
+    assert_eq!(harness.cube.release_calls.lock().await.len(), 1);
+    assert!(harness.handler.pending_background_nudge_execution_ids().is_empty());
+}
+
+#[tokio::test]
+async fn recorded_pr_worker_can_keep_working_or_declare_a_wait_after_publication() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, chore_id, execution_id) = fixture(workspace.path());
+    record_pr(&db, &execution_id, &chore_id);
+    let (harness, states) = recorded_pr_harness(db.clone(), &execution_id);
+    states.apply_event(1, &post_tool());
+    expire_silence(&harness.handler, &states, &execution_id);
+    for _ in 0..5 {
+        harness.handler.recheck_for_pr(&execution_id).await;
+    }
+    assert!(harness.probes.snapshot().is_empty());
+    states.apply_event(1, &stop());
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    harness
+        .handler
+        .wait_registry
+        .declare(&execution_id, "CI running".into(), None, 1800, now)
+        .unwrap();
+    for _ in 0..5 {
+        assert!(matches!(
+            harness.handler.recheck_for_pr(&execution_id).await,
+            StopOutcome::WorkerWaitPending { .. }
+        ));
+    }
+    assert!(harness.probes.snapshot().is_empty());
+    assert!(harness.pane.calls.lock().await.is_empty());
+    assert!(db.get_execution(&execution_id).unwrap().status.is_live());
+}
+
 #[tokio::test]
 async fn armed_pr_with_continuous_tools_never_asks_or_spends_strikes() {
     let workspace = tempdir().unwrap();
