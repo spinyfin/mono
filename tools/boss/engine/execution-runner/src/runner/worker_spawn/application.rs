@@ -14,7 +14,8 @@ pub(crate) fn initial(arms: &ExperimentArmSet) -> TreatmentApplications {
                 ExperimentArm::Control => "control",
                 ExperimentArm::Stopped => "stopped",
                 ExperimentArm::NotApplicable => "driver_not_applicable",
-                ExperimentArm::Treatment => match key {
+                ExperimentArm::NotEligible => "not_eligible",
+                ExperimentArm::Treatment | ExperimentArm::Unsplit => match key {
                     crate::feature_flags::REVISION_GATE_BAR_EXPERIMENT
                     | crate::feature_flags::MIN_REVIEW_CHANGED_LINES_EXPERIMENT => "not_a_launch_phase_treatment",
                     crate::feature_flags::POST_MERGE_REVIEW_SLIM_EXPERIMENT
@@ -64,7 +65,7 @@ pub(crate) fn for_launch(
             let stored = ExperimentArmSet::decode(&text)?;
             let mut applications = initial(&stored);
             for (key, arm) in stored.iter() {
-                if arm == ExperimentArm::Treatment && !crate::feature_flags::is_retired_experiment(key) {
+                if arm.is_treated() && !crate::feature_flags::is_retired_experiment(key) {
                     applications.insert(
                         key.to_owned(),
                         TreatmentApplication::not_applied("launch_experiments_unconfigured"),
@@ -87,8 +88,8 @@ pub(crate) fn decision(
     reason: &str,
 ) {
     if let Some(outcome) = applications.get_mut(key) {
-        // Preserve assignment-level exclusions. Only treatment draws reach gates.
-        if matches!(outcome, TreatmentApplication::NotApplied { reason } if matches!(reason.as_str(), "control" | "stopped" | "driver_not_applicable"))
+        // Preserve assignment-level exclusions. Only treated families reach gates.
+        if matches!(outcome, TreatmentApplication::NotApplied { reason } if matches!(reason.as_str(), "control" | "stopped" | "driver_not_applicable" | "not_eligible"))
         {
             return;
         }
@@ -253,6 +254,7 @@ mod tests {
             (ExperimentArm::Control, "control"),
             (ExperimentArm::Stopped, "stopped"),
             (ExperimentArm::NotApplicable, "driver_not_applicable"),
+            (ExperimentArm::NotEligible, "not_eligible"),
         ] {
             let mut arms = ExperimentArmSet::new();
             arms.insert(BLOCKING_WAITS_EXPERIMENT, arm);
@@ -261,6 +263,24 @@ mod tests {
             assert_eq!(
                 outcomes[BLOCKING_WAITS_EXPERIMENT],
                 TreatmentApplication::not_applied(reason)
+            );
+        }
+    }
+
+    #[test]
+    fn a_family_treated_without_a_split_reaches_the_gates_like_a_treatment_family() {
+        for arm in [ExperimentArm::Treatment, ExperimentArm::Unsplit] {
+            let mut arms = ExperimentArmSet::new();
+            arms.insert(BLOCKING_WAITS_EXPERIMENT, arm);
+            let mut outcomes = initial(&arms);
+            assert_eq!(
+                outcomes[BLOCKING_WAITS_EXPERIMENT],
+                TreatmentApplication::not_applied("no_launch_treatment")
+            );
+            decision(&mut outcomes, BLOCKING_WAITS_EXPERIMENT, true, Some("prompt"), "");
+            assert_eq!(
+                outcomes[BLOCKING_WAITS_EXPERIMENT],
+                TreatmentApplication::applied(Some("prompt"))
             );
         }
     }

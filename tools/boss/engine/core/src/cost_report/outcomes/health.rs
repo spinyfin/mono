@@ -45,6 +45,73 @@ fn binomial_p(treatment: u64, control: u64, p: f64) -> Option<f64> {
     Some((tail / total).min(1.0))
 }
 
+/// The exact sample-ratio test of `treatment` against `control` families. The
+/// overall cohort, each driver and each driver-and-product stratum all go
+/// through this, so they count and warn alike.
+fn sample_ratio(treatment: u64, control: u64, options: &ExperimentOutcomesOptions<'_>) -> ExperimentSampleRatio {
+    let p = options
+        .expected_treatment_share
+        .unwrap_or(f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0);
+    let p_value = binomial_p(treatment, control, p);
+    ExperimentSampleRatio {
+        treatment_families: treatment,
+        control_families: control,
+        expected_treatment_share: p,
+        two_sided_p_value: p_value,
+        warning: p_value.is_some_and(|p| p < 0.01),
+    }
+}
+
+/// Product label for a family whose product the caller could not name.
+const UNKNOWN_PRODUCT: &str = "unknown";
+
+/// The sample-ratio test repeated within each first-driver and product
+/// stratum, one line per stratum.
+///
+/// The arms can be level overall while one driver or one product holds mostly
+/// treatment families; an outcome delta then measures the driver or product
+/// mix as much as the treatment. Every stratum with a family in either arm is
+/// listed, level or not, and counted exactly as the cohort sample ratio counts
+/// it. Empty when the caller named no products, or the experiment has no
+/// control arm to test against.
+pub(super) fn stratum_balance_notes(
+    families: &[FamilyOutcomeRecord],
+    options: &ExperimentOutcomesOptions<'_>,
+) -> Vec<String> {
+    let Some(products) = options.family_products else {
+        return Vec::new();
+    };
+    let mut strata: BTreeMap<(&str, &str), [u64; 2]> = BTreeMap::new();
+    for family in families {
+        let arm = match enrolment(family, options.applicable_drivers) {
+            Enrolment::Arm(TREATMENT) => 0,
+            Enrolment::Arm(CONTROL) => 1,
+            _ => continue,
+        };
+        let driver = family.first_driver.as_deref().unwrap_or(UNKNOWN_DRIVER);
+        let product = products
+            .get(&family.family_root)
+            .map_or(UNKNOWN_PRODUCT, String::as_str);
+        strata.entry((driver, product)).or_default()[arm] += 1;
+    }
+    strata
+        .into_iter()
+        .filter_map(|((driver, product), [treatment, control])| {
+            let ratio = sample_ratio(treatment, control, options);
+            let p_value = ratio.two_sided_p_value?;
+            Some(format!(
+                "Balance (first_driver={driver}, product={product}): treatment {treatment} / control {control} families; expected {:.0}% treatment; two-sided binomial p={p_value:.6}{}",
+                ratio.expected_treatment_share * 100.0,
+                if ratio.warning {
+                    " — WARNING: sample-ratio mismatch (p < 0.01)"
+                } else {
+                    ""
+                },
+            ))
+        })
+        .collect()
+}
+
 pub(super) fn build(
     families: &[FamilyOutcomeRecord],
     options: &ExperimentOutcomesOptions<'_>,
@@ -319,6 +386,8 @@ fn cohort(
             Enrolment::NotEnrolled => "not_enrolled",
             Enrolment::NotRecorded => "not_recorded",
             Enrolment::NotApplicable => "not_applicable",
+            Enrolment::NotEligible => "not_eligible",
+            Enrolment::Unsplit => "unsplit",
         };
         // Launch records are unordered: only attribute a unique recorded arm.
         let recorded: BTreeSet<_> = family
@@ -336,19 +405,9 @@ fn cohort(
         };
         *excluded.entry((arm, reason)).or_insert(0) += 1;
     }
-    let p = options
-        .expected_treatment_share
-        .unwrap_or(f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0);
-    let p_value = binomial_p(counts[0], counts[1], p);
     ExperimentCohortHealth {
         driver: driver.map(str::to_owned),
-        sample_ratio: ExperimentSampleRatio {
-            treatment_families: counts[0],
-            control_families: counts[1],
-            expected_treatment_share: p,
-            two_sided_p_value: p_value,
-            warning: p_value.is_some_and(|p| p < 0.01),
-        },
+        sample_ratio: sample_ratio(counts[0], counts[1], options),
         arms,
         excluded: excluded
             .into_iter()
@@ -551,6 +610,137 @@ mod tests {
         let ratio = report.health.unwrap().overall.sample_ratio;
         assert_eq!(ratio.two_sided_p_value, None);
         assert!(!ratio.warning);
+    }
+
+    /// The arms are level overall, but each driver holds mostly one arm: the
+    /// shape that made a pooled time-to-merge delta a driver effect.
+    #[test]
+    fn balance_is_tested_within_each_driver_and_product_stratum() {
+        const WARNING: &str = " — WARNING: sample-ratio mismatch (p < 0.01)";
+        let mut records = Vec::new();
+        let mut products = BTreeMap::new();
+        let mut add = |arm: &str, driver: &str, product: Option<&str>, families: usize| {
+            for _ in 0..families {
+                let mut record = family(false, None);
+                record.family_root = format!("root-{}", records.len());
+                record.launch_arms = vec![RecordedLaunchArm::Arm(arm.into())];
+                record.first_driver = Some(driver.into());
+                if let Some(product) = product {
+                    products.insert(record.family_root.clone(), product.to_owned());
+                }
+                records.push(record);
+            }
+        };
+        add(TREATMENT, "claude", Some("boss"), 57);
+        add(CONTROL, "claude", Some("boss"), 26);
+        add(TREATMENT, "codex", Some("boss"), 26);
+        add(CONTROL, "codex", Some("boss"), 57);
+        add(TREATMENT, "codex", Some("isse"), 3);
+        add(CONTROL, "codex", Some("isse"), 2);
+        // In neither arm, so in no stratum either.
+        add("unsplit", "codex", Some("isse"), 9);
+        add("not_eligible", "grok", Some("appoint"), 4);
+        // A family whose product nobody could name is still counted.
+        add(TREATMENT, "agy", None, 1);
+
+        let balance = |options: &ExperimentOutcomesOptions<'_>| -> Vec<String> {
+            super::super::build_experiment_outcomes_with_options(&records, options)
+                .notes
+                .into_iter()
+                .filter(|note| note.starts_with("Balance ("))
+                .collect()
+        };
+        let options = ExperimentOutcomesOptions {
+            experiment: Some("example"),
+            family_products: Some(&products),
+            ..Default::default()
+        };
+        let report = super::super::build_experiment_outcomes_with_options(&records, &options);
+        let overall = &report.health.as_ref().unwrap().overall.sample_ratio;
+        assert_eq!((overall.treatment_families, overall.control_families), (87, 85));
+        assert!(!overall.warning, "the arms are level overall");
+        assert_eq!(
+            balance(&options),
+            [
+                "Balance (first_driver=agy, product=unknown): treatment 1 / control 0 families; expected 50% treatment; two-sided binomial p=1.000000".to_owned(),
+                format!("Balance (first_driver=claude, product=boss): treatment 57 / control 26 families; expected 50% treatment; two-sided binomial p=0.000878{WARNING}"),
+                format!("Balance (first_driver=codex, product=boss): treatment 26 / control 57 families; expected 50% treatment; two-sided binomial p=0.000878{WARNING}"),
+                "Balance (first_driver=codex, product=isse): treatment 3 / control 2 families; expected 50% treatment; two-sided binomial p=1.000000".to_owned(),
+            ]
+        );
+        // Without products there are no strata to name, and without a control
+        // arm there is nothing to test.
+        let unnamed = ExperimentOutcomesOptions {
+            family_products: None,
+            ..options.clone()
+        };
+        assert!(balance(&unnamed).is_empty());
+        let never_split = ExperimentOutcomesOptions {
+            expected_treatment_share: Some(1.0),
+            ..options.clone()
+        };
+        assert!(balance(&never_split).is_empty());
+    }
+
+    #[test]
+    fn families_in_neither_arm_are_reported_by_reason_and_stay_out_of_the_sample_ratio() {
+        let recorded = |arm: &str, driver: &str| {
+            let mut record = family(false, None);
+            record.launch_arms = vec![RecordedLaunchArm::Arm(arm.into()); 2];
+            record.first_driver = Some(driver.into());
+            record
+        };
+        let mut records = Vec::new();
+        for _ in 0..12 {
+            records.push(recorded(TREATMENT, "claude"));
+            records.push(recorded(CONTROL, "claude"));
+        }
+        records.extend((0..7).map(|_| recorded("not_eligible", "codex")));
+        records.extend((0..5).map(|_| recorded("unsplit", "claude")));
+        let report = super::super::build_experiment_outcomes_with_options(
+            &records,
+            &ExperimentOutcomesOptions {
+                experiment: Some("example"),
+                ..Default::default()
+            },
+        );
+        let health = report.health.as_ref().unwrap();
+        let ratio = &health.overall.sample_ratio;
+        assert_eq!((ratio.treatment_families, ratio.control_families), (12, 12));
+        assert!(!ratio.warning);
+        let left_out = |cohort: &ExperimentCohortHealth| -> Vec<(String, String, u64)> {
+            cohort
+                .excluded
+                .iter()
+                .map(|e| (e.arm.clone(), e.reason.clone(), e.families))
+                .collect()
+        };
+        assert_eq!(
+            left_out(&health.overall),
+            vec![
+                ("unassigned".to_owned(), "not_eligible".to_owned(), 7),
+                ("unassigned".to_owned(), "unsplit".to_owned(), 5),
+            ]
+        );
+        let codex = health
+            .by_driver
+            .iter()
+            .find(|cohort| cohort.driver.as_deref() == Some("codex"))
+            .unwrap();
+        assert_eq!(
+            left_out(codex),
+            vec![("unassigned".to_owned(), "not_eligible".to_owned(), 7)]
+        );
+        // Neither kind is folded into another count, and both are spelled out.
+        assert_eq!(report.mixed_families, 0);
+        assert_eq!(report.not_applicable_families, 0);
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|note| note.starts_with("Not eligible: 7 families"))
+        );
+        assert!(report.notes.iter().any(|note| note.starts_with("Unsplit: 5 families")));
     }
     #[test]
     fn known_binomial_probabilities() {

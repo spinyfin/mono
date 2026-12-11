@@ -1366,6 +1366,7 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
                 pure_rebase_gate.post_head,
                 // The `min_review_changed_lines` experiment raises the threshold for a treated family.
                 super::pr_transition::effective_min_review_changed_lines(
+                    work_db,
                     feature_flags,
                     &cycle_root_id,
                     min_review_changed_lines,

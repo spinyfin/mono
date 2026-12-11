@@ -3,11 +3,21 @@
 //! Resolved before the prompt is composed, so what the worker is told and what
 //! the launch record says come from the same set. The flags crate supplies the
 //! pure rules (which experiments are running, which arm a bucket draws); this
-//! module supplies the two facts those rules cannot know: the execution's PR
-//! family, and whether the execution has launched before.
+//! module supplies the facts those rules cannot know: the execution's PR
+//! family, what that family has already recorded, and whether the execution has
+//! launched before.
 //!
-//! - **First launch.** The arms are drawn from the flags as they are now, by the
-//!   family's bucket for each running experiment.
+//! - **First launch.** For each experiment running now, the execution records
+//!   the arm its PR family already holds. A family holds the arm its first
+//!   launch under the experiment recorded, for as long as the experiment runs:
+//!   turning the split flag off or on moves no family. Only a family that holds
+//!   no arm is assigned one, and in a fixed order: a first-launch driver outside
+//!   the experiment's applicable drivers records `not_applicable`; a family that
+//!   cannot run the treatment records `not_eligible`; otherwise the arm comes
+//!   from the family's bucket, or is `unsplit` when a splitting experiment is
+//!   treating every family. Applicability and eligibility never read the
+//!   bucket, and the bucket reads only the experiment key and the family, so no
+//!   arm depends on the driver, product, effort or time of a launch.
 //! - **Later run of an execution that recorded arms.** The stored set is reused,
 //!   so the record stays true across a retry, with one change: a key whose
 //!   experiment is no longer running becomes `stopped`, whichever arm it held,
@@ -25,8 +35,28 @@
 //! worst, records "nothing was running". An experiment never changes a worker on
 //! the strength of state this module could not read.
 
-use crate::feature_flags::{ExperimentArmSet, FeatureFlagsStore};
+use std::path::Path;
+
+use crate::feature_flags::{ExperimentArm, ExperimentArmSet, FeatureFlagsStore};
 use crate::work::{StoredExperimentArms, WorkDb, WorkExecution, experiment_bucket};
+
+/// Whether a PR family launching from `workspace_path` can run `key`'s
+/// treatment at all.
+///
+/// This is asked once, when the family is first assigned, and before its arm is
+/// drawn: a family that cannot run the treatment is enrolled in neither arm and
+/// records `not_eligible`. Asking only the treated launches instead would leave
+/// the same families counted as control and dropped from treatment, which skews
+/// the arms by repository. An experiment with no repository requirement is
+/// open to every family.
+pub(crate) fn family_eligible(key: &str, workspace_path: &Path, remote_workspace: bool) -> bool {
+    match key {
+        crate::feature_flags::flags::ci_as_checkleft::KEY => {
+            super::prompt::ci_as_checkleft::eligible(workspace_path, remote_workspace)
+        }
+        _ => true,
+    }
+}
 
 /// The arm set `execution` launches under now, given the driver this launch
 /// resolved to (`launch_driver`).
@@ -35,9 +65,9 @@ use crate::work::{StoredExperimentArms, WorkDb, WorkExecution, experiment_bucket
 /// first launched execution's driver (`pr_family_outcomes.first_driver`, or
 /// `launch_driver` when this is the family's first launch). A family whose
 /// first launch runs on a driver outside an experiment's applicable set
-/// records [`crate::feature_flags::ExperimentArm::NotApplicable`] instead of drawing an arm, and
+/// records [`ExperimentArm::NotApplicable`] instead of drawing an arm, and
 /// later executions in that family inherit the same applicability so mixed
-/// multi-driver families stay consistent.
+/// multi-driver families stay consistent. Every family is eligible.
 #[cfg(test)]
 pub(crate) fn resolve_launch_experiment_arms(
     flags: &FeatureFlagsStore,
@@ -45,19 +75,26 @@ pub(crate) fn resolve_launch_experiment_arms(
     execution: &WorkExecution,
     launch_driver: &str,
 ) -> ExperimentArmSet {
-    resolve_launch_experiment_arms_with_driver(flags, work_db, execution, || {
-        Ok::<_, std::convert::Infallible>(launch_driver.to_owned())
-    })
+    resolve_launch_experiment_arms_with_driver(
+        flags,
+        work_db,
+        execution,
+        |_| true,
+        || Ok::<_, std::convert::Infallible>(launch_driver.to_owned()),
+    )
     .unwrap_or_else(|never| match never {})
 }
 
 /// Like [`resolve_launch_experiment_arms`], but resolves the launch driver
 /// lazily — only when this execution has not launched before and its PR family
-/// does not already have a recorded `first_driver`.
+/// does not already have a recorded `first_driver` — and asks `eligible`
+/// whether the family can run an experiment's treatment (see
+/// [`family_eligible`]) when the family is first assigned.
 pub(crate) fn resolve_launch_experiment_arms_with_driver<F, E>(
     flags: &FeatureFlagsStore,
     work_db: &WorkDb,
     execution: &WorkExecution,
+    eligible: impl Fn(&str) -> bool,
     resolve_launch_driver: F,
 ) -> Result<ExperimentArmSet, E>
 where
@@ -75,7 +112,7 @@ where
         }
     };
     match stored {
-        StoredExperimentArms::NotLaunched => draw_arms(flags, work_db, execution, resolve_launch_driver),
+        StoredExperimentArms::NotLaunched => family_arms(flags, work_db, execution, eligible, resolve_launch_driver),
         StoredExperimentArms::Unrecorded => Ok(ExperimentArmSet::new()),
         StoredExperimentArms::Recorded(text) => match ExperimentArmSet::decode(&text) {
             Ok(mut arms) => {
@@ -95,10 +132,13 @@ where
     }
 }
 
-fn draw_arms<F, E>(
+/// The arms an execution's first launch records: what its PR family already
+/// holds, and a first assignment for each running experiment it holds none in.
+fn family_arms<F, E>(
     flags: &FeatureFlagsStore,
     work_db: &WorkDb,
     execution: &WorkExecution,
+    eligible: impl Fn(&str) -> bool,
     resolve_launch_driver: F,
 ) -> Result<ExperimentArmSet, E>
 where
@@ -106,6 +146,18 @@ where
 {
     match work_db.experiment_family_root(execution) {
         Ok(family) => {
+            let held = match work_db.experiment_family_recorded_arms(&family) {
+                Ok(held) => held,
+                Err(error) => {
+                    tracing::warn!(
+                        execution_id = %execution.id,
+                        family_root = %family,
+                        error = %format!("{error:#}"),
+                        "could not read the arms the PR family already holds; launching without experiments",
+                    );
+                    return Ok(ExperimentArmSet::new());
+                }
+            };
             let family_driver = match work_db.experiment_family_first_driver(&family) {
                 Ok(Some(driver)) => driver,
                 Ok(None) => resolve_launch_driver()?,
@@ -119,7 +171,12 @@ where
                     return Ok(ExperimentArmSet::new());
                 }
             };
-            Ok(flags.resolve_experiment_arms_for_driver(&family_driver, |key| experiment_bucket(&family, key)))
+            Ok(flags.resolve_family_experiment_arms(
+                &family_driver,
+                |key| held.get(key).and_then(|arm| ExperimentArm::parse(arm)),
+                eligible,
+                |key| experiment_bucket(&family, key),
+            ))
         }
         Err(error) => {
             tracing::warn!(
@@ -137,8 +194,7 @@ where
 mod tests {
     use super::*;
     use crate::feature_flags::{
-        CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm,
-        TOKEN_EXPERIMENTS_FLAG,
+        CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
     };
     use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
     use crate::work::ExecutionLaunchRecord;
@@ -204,9 +260,13 @@ mod tests {
             .unwrap()
             .execute_batch("DROP TABLE pr_family_outcomes")
             .unwrap();
-        let arms = resolve_launch_experiment_arms_with_driver(&flags, &db, &execution, || {
-            Err("a failed first-driver read must not resolve the launch driver")
-        })
+        let arms = resolve_launch_experiment_arms_with_driver(
+            &flags,
+            &db,
+            &execution,
+            |_| true,
+            || Err("a failed first-driver read must not resolve the launch driver"),
+        )
         .unwrap();
         assert_eq!(arms.encode(), "{}");
     }
@@ -284,16 +344,61 @@ mod tests {
         }
     }
 
+    /// Nothing is randomised while the split is off, so a family first
+    /// assigned then is treated without joining the treatment arm.
     #[test]
-    fn with_the_split_off_every_first_launch_is_treated() {
+    fn with_the_split_off_every_first_launch_is_treated_and_in_neither_arm() {
         let (_db_dir, db) = open_db();
         let (_flags_dir, flags) = flags();
         flags.set(KEY, true).unwrap();
         flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
         for _ in 0..8 {
             let arms = resolve(&flags, &db, &execution(&db));
-            assert_eq!(arms.get(KEY), Some(ExperimentArm::Treatment));
+            assert_eq!(arms.get(KEY), Some(ExperimentArm::Unsplit));
+            assert!(arms.is_treated(KEY));
         }
+    }
+
+    /// A family that cannot run the treatment is enrolled in neither arm,
+    /// whichever arm its bucket would have drawn, and its later launches keep
+    /// that answer even from a workspace that could run it.
+    #[test]
+    fn a_family_that_cannot_run_the_treatment_records_not_eligible_in_place_of_either_arm() {
+        let (_db_dir, db) = open_db();
+        let (_flags_dir, flags) = flags();
+        flags.set(SPLIT_KEY, true).unwrap();
+        flags.set(KEY, true).unwrap();
+        let product = create_product(&db);
+        let mut drawn = std::collections::BTreeSet::new();
+        for index in 0..24 {
+            let root = create_test_chore(&db, &product, format!("ineligible family {index}"));
+            let first = create_ready_chore_execution(&db, &root.id);
+            drawn.insert(experiment_bucket(&root.id, SPLIT_KEY) < 50);
+            let ineligible_here = |key: &str| key != SPLIT_KEY;
+            let first_arms = resolve_launch_experiment_arms_with_driver(&flags, &db, &first, ineligible_here, || {
+                Ok::<_, std::convert::Infallible>("claude".to_owned())
+            })
+            .unwrap_or_else(|never| match never {});
+            assert_eq!(first_arms.get(SPLIT_KEY), Some(ExperimentArm::NotEligible));
+            assert!(!first_arms.is_treated(SPLIT_KEY));
+            // Eligibility is per experiment: the other one still draws.
+            assert_eq!(first_arms.get(KEY), Some(drawn_arm(&first)));
+            launch(&db, &first, &first_arms);
+
+            let later = db
+                .create_execution(
+                    boss_protocol::CreateExecutionInput::builder()
+                        .work_item_id(&root.id)
+                        .kind(boss_protocol::ExecutionKind::PrReview)
+                        .repo_remote_url("git@github.com:o/r.git")
+                        .build(),
+                )
+                .unwrap();
+            let later_arms = resolve(&flags, &db, &later);
+            assert_eq!(later_arms.get(SPLIT_KEY), Some(ExperimentArm::NotEligible));
+            assert_eq!(later_arms.get(KEY), first_arms.get(KEY));
+        }
+        assert_eq!(drawn.len(), 2, "the families span both sides of the draw");
     }
 
     #[test]
@@ -419,6 +524,8 @@ mod tests {
         arms.insert("beta", ExperimentArm::Treatment);
         arms.insert("gamma", ExperimentArm::Stopped);
         arms.insert("delta", ExperimentArm::NotApplicable);
+        arms.insert("epsilon", ExperimentArm::Unsplit);
+        arms.insert("zeta", ExperimentArm::NotEligible);
         let execution = execution(&db);
         launch(&db, &execution, &arms);
         assert_eq!(
@@ -538,7 +645,7 @@ mod tests {
         let first_arms = resolve_launch_experiment_arms(&flags, &db, &first, "claude");
         assert_eq!(
             first_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
-            Some(ExperimentArm::Treatment)
+            Some(ExperimentArm::Unsplit)
         );
         launch_on(&db, &first, "claude", &first_arms);
 
@@ -557,7 +664,7 @@ mod tests {
         let later_arms = resolve_launch_experiment_arms(&flags, &db, &later, "codex");
         assert_eq!(
             later_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
-            Some(ExperimentArm::Treatment)
+            Some(ExperimentArm::Unsplit)
         );
     }
 
@@ -615,6 +722,338 @@ mod tests {
         assert_eq!(
             later_arms.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT),
             first_arms.get(CI_FIX_STANDARD_TIER_V2_EXPERIMENT)
+        );
+    }
+
+    /// The all-driver, splitting experiment the population tests run.
+    const SPLIT_KEY: &str = crate::feature_flags::flags::ci_as_checkleft::KEY;
+
+    /// One synthetic PR family: the stratum it sits in and what each of its
+    /// launches recorded for [`SPLIT_KEY`], in launch order.
+    struct SyntheticFamily {
+        driver: &'static str,
+        product: &'static str,
+        effort: Option<boss_protocol::EffortLevel>,
+        root_id: String,
+        recorded: Vec<&'static str>,
+    }
+
+    impl SyntheticFamily {
+        /// Start a family in `product_id` and record its first launch.
+        fn start(
+            flags: &FeatureFlagsStore,
+            db: &WorkDb,
+            driver: &'static str,
+            (product, product_id): (&'static str, &str),
+            effort: Option<boss_protocol::EffortLevel>,
+        ) -> Self {
+            // Chore names must be unique within a product.
+            static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let root = create_test_chore(db, product_id, format!("synthetic family {serial}"));
+            let first = create_ready_chore_execution(db, &root.id);
+            let mut family = Self {
+                driver,
+                product,
+                effort,
+                root_id: root.id,
+                recorded: Vec::new(),
+            };
+            family.record_launch(flags, db, &first, driver);
+            family
+        }
+
+        /// Launch one more execution of the family, on `driver`.
+        fn launch_again(&mut self, flags: &FeatureFlagsStore, db: &WorkDb, driver: &'static str) {
+            let later = db
+                .create_execution(
+                    boss_protocol::CreateExecutionInput::builder()
+                        .work_item_id(&self.root_id)
+                        .kind(boss_protocol::ExecutionKind::PrReview)
+                        .repo_remote_url("git@github.com:o/r.git")
+                        .build(),
+                )
+                .unwrap();
+            self.record_launch(flags, db, &later, driver);
+        }
+
+        fn record_launch(&mut self, flags: &FeatureFlagsStore, db: &WorkDb, execution: &WorkExecution, driver: &str) {
+            let arms = resolve_launch_experiment_arms(flags, db, execution, driver);
+            db.record_execution_launch(&ExecutionLaunchRecord {
+                execution_id: &execution.id,
+                driver,
+                model: "opus",
+                effort_level: self.effort,
+                experiment_arms: Some(&arms.encode()),
+            })
+            .unwrap();
+            self.recorded
+                .push(arms.get(SPLIT_KEY).map_or("none", ExperimentArm::as_str));
+        }
+
+        /// How a readout counts the family: the value every launch agrees on,
+        /// or `mixed`.
+        fn counted_as(&self) -> &'static str {
+            let first = self.recorded[0];
+            if self.recorded.iter().all(|arm| *arm == first) {
+                first
+            } else {
+                "mixed"
+            }
+        }
+    }
+
+    /// `(treatment, control)` family counts overall and within each driver,
+    /// product and effort stratum.
+    fn arm_counts<'a>(
+        families: impl IntoIterator<Item = &'a SyntheticFamily>,
+    ) -> std::collections::BTreeMap<String, (u32, u32)> {
+        let mut counts = std::collections::BTreeMap::new();
+        for family in families {
+            let strata = [
+                "all families".to_owned(),
+                format!("driver={}", family.driver),
+                format!("product={}", family.product),
+                format!(
+                    "effort={}",
+                    family.effort.map_or("unset", boss_protocol::EffortLevel::as_str)
+                ),
+            ];
+            for stratum in strata {
+                let entry: &mut (u32, u32) = counts.entry(stratum).or_default();
+                match family.counted_as() {
+                    "treatment" => entry.0 += 1,
+                    "control" => entry.1 += 1,
+                    _ => {}
+                }
+            }
+        }
+        counts
+    }
+
+    fn render_counts(counts: &std::collections::BTreeMap<String, (u32, u32)>) -> String {
+        counts
+            .iter()
+            .map(|(stratum, (treatment, control))| format!("  {stratum}: treatment {treatment} / control {control}\n"))
+            .collect()
+    }
+
+    /// Turning the split off (the step that adopts a treatment) and back on
+    /// must leave every arm as it was. Families in flight keep the arm of their
+    /// first launch, and families that start while nothing is being split join
+    /// neither arm, so no driver, product or effort stratum drifts.
+    ///
+    /// The arrivals during the unsplit window are deliberately concentrated on
+    /// one driver, outside the main product and with no effort set: work
+    /// drifts that way over time, which is how an assignment that depends on
+    /// when a family launched shows up as a skew by driver and product.
+    #[test]
+    fn turning_the_split_off_and_on_changes_no_arm_in_any_driver_product_or_effort_stratum() {
+        let (_db_dir, db) = open_db();
+        let (_flags_dir, flags) = flags();
+        flags.set(SPLIT_KEY, true).unwrap();
+        let split_flag = crate::feature_flags::ab_split_flag_name(SPLIT_KEY);
+        let products = ["boss", "isse", "flunge", "appoint"].map(|name| {
+            let repo = format!("https://github.com/test/{name}");
+            (
+                name,
+                crate::test_support::create_test_product_with_repo(&db, name, Some(&repo)).id,
+            )
+        });
+
+        // While the split is on, families start in every stratum.
+        let mut in_flight = Vec::new();
+        for driver in ["claude", "codex", "agy", "grok"] {
+            for &(product, ref product_id) in &products {
+                for effort in [
+                    None,
+                    Some(boss_protocol::EffortLevel::Small),
+                    Some(boss_protocol::EffortLevel::Large),
+                ] {
+                    for _ in 0..4 {
+                        in_flight.push(SyntheticFamily::start(
+                            &flags,
+                            &db,
+                            driver,
+                            (product, product_id),
+                            effort,
+                        ));
+                    }
+                }
+            }
+        }
+        let while_split = arm_counts(&in_flight);
+        for family in &in_flight {
+            let bucket = experiment_bucket(&family.root_id, SPLIT_KEY);
+            let drawn = if bucket < 50 { "treatment" } else { "control" };
+            assert_eq!(
+                family.recorded,
+                [drawn],
+                "a split draws the arm from the family's bucket"
+            );
+        }
+
+        // The split is turned off. Every family in flight launches again, on
+        // another driver, and new families arrive.
+        flags.set(&split_flag, false).unwrap();
+        for family in &mut in_flight {
+            family.launch_again(&flags, &db, "claude");
+        }
+        let mut arrivals = Vec::new();
+        for &(product, ref product_id) in &products[1..] {
+            for _ in 0..12 {
+                arrivals.push(SyntheticFamily::start(&flags, &db, "agy", (product, product_id), None));
+            }
+        }
+
+        // The split is turned back on, and every family launches once more.
+        flags.set(&split_flag, true).unwrap();
+        for family in in_flight.iter_mut().chain(&mut arrivals) {
+            family.launch_again(&flags, &db, "codex");
+        }
+
+        let changed: Vec<String> = in_flight
+            .iter()
+            .chain(&arrivals)
+            .filter(|family| family.counted_as() == "mixed")
+            .map(|family| format!("{} {} {:?}", family.driver, family.product, family.recorded))
+            .collect();
+        let after = arm_counts(in_flight.iter().chain(&arrivals));
+        assert!(
+            changed.is_empty() && after == while_split,
+            "arms moved when the split was turned off and on.\n\
+             while split:\n{}after the split was turned off and on:\n{}\
+             {} of {} families recorded more than one value, for example {:?}",
+            render_counts(&while_split),
+            render_counts(&after),
+            changed.len(),
+            in_flight.len() + arrivals.len(),
+            changed.first(),
+        );
+        for family in &arrivals {
+            assert_eq!(
+                family.recorded,
+                ["unsplit", "unsplit"],
+                "a family that starts while nothing is split is treated but in neither arm"
+            );
+        }
+
+        // A readout tests the arms within each driver and product, so it must
+        // be able to name the product of every one of these families.
+        let roots: Vec<&str> = in_flight
+            .iter()
+            .chain(&arrivals)
+            .map(|family| family.root_id.as_str())
+            .collect();
+        let named = db.experiment_family_products(&roots).unwrap();
+        assert_eq!(named.len(), roots.len());
+        for family in in_flight.iter().chain(&arrivals) {
+            assert_eq!(named.get(&family.root_id).map(String::as_str), Some(family.product));
+        }
+    }
+
+    /// The arm a family with nothing recorded is assigned on its first launch.
+    fn first_assignment(
+        flags: &FeatureFlagsStore,
+        family_root: &str,
+        driver: &str,
+        eligible: bool,
+    ) -> Option<ExperimentArm> {
+        flags
+            .resolve_family_experiment_arms(
+                driver,
+                |_| None,
+                |_| eligible,
+                |key| experiment_bucket(family_root, key),
+            )
+            .get(SPLIT_KEY)
+    }
+
+    /// Assignment over a large population is balanced within every driver,
+    /// product and effort stratum, and within every driver-by-product cell.
+    ///
+    /// The family ids are fixed, so the counts are the same on every run. Each
+    /// stratum must sit within four standard deviations of an even split, which
+    /// a fair draw misses about once in sixteen thousand strata.
+    #[test]
+    fn assignment_over_a_large_population_is_balanced_within_each_driver_product_and_effort_stratum() {
+        const DRIVERS: [&str; 4] = ["claude", "codex", "agy", "grok"];
+        const PRODUCTS: [&str; 4] = ["boss", "isse", "flunge", "appoint"];
+        const EFFORTS: [&str; 4] = ["unset", "small", "medium", "large"];
+        // The one product whose repository cannot run the treatment.
+        const INELIGIBLE_PRODUCT: &str = "appoint";
+        const FAMILIES_PER_CELL: u32 = 500;
+
+        let (_flags_dir, flags) = flags();
+        flags.set(SPLIT_KEY, true).unwrap();
+
+        let mut arms: std::collections::BTreeMap<String, (u32, u32)> = std::collections::BTreeMap::new();
+        let mut not_eligible: std::collections::BTreeMap<bool, u32> = std::collections::BTreeMap::new();
+        let mut serial = 0u32;
+        for driver in DRIVERS {
+            for product in PRODUCTS {
+                for effort in EFFORTS {
+                    for _ in 0..FAMILIES_PER_CELL {
+                        serial += 1;
+                        let family = format!("task_synthetic_{serial:06}");
+                        let eligible = product != INELIGIBLE_PRODUCT;
+                        let arm = first_assignment(&flags, &family, driver, eligible);
+                        // The arm is a function of the family alone: no other
+                        // driver would have assigned a different one.
+                        for other in DRIVERS {
+                            assert_eq!(first_assignment(&flags, &family, other, eligible), arm, "{family}");
+                        }
+                        if !eligible {
+                            assert_eq!(arm, Some(ExperimentArm::NotEligible), "{family}");
+                            *not_eligible
+                                .entry(experiment_bucket(&family, SPLIT_KEY) < 50)
+                                .or_default() += 1;
+                            continue;
+                        }
+                        let strata = [
+                            "all families".to_owned(),
+                            format!("driver={driver}"),
+                            format!("product={product}"),
+                            format!("effort={effort}"),
+                            format!("driver={driver} product={product}"),
+                        ];
+                        for stratum in strata {
+                            let entry = arms.entry(stratum).or_default();
+                            match arm {
+                                Some(ExperimentArm::Treatment) => entry.0 += 1,
+                                Some(ExperimentArm::Control) => entry.1 += 1,
+                                other => panic!("{family} drew {other:?}"),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let within_four_sigma = |treatment: u32, control: u32| {
+            let families = f64::from(treatment + control);
+            (f64::from(treatment) - families / 2.0).abs() <= 2.0 * families.sqrt()
+        };
+        // 1 overall + 4 drivers + 3 eligible products + 4 efforts + 12 cells.
+        assert_eq!(arms.len(), 24);
+        for (stratum, &(treatment, control)) in &arms {
+            assert!(
+                within_four_sigma(treatment, control),
+                "{stratum} is out of balance: treatment {treatment} / control {control}\n{}",
+                render_counts(&arms),
+            );
+        }
+        // Ineligible families leave both arms alike: as many would have drawn
+        // treatment as control.
+        let (would_be_treatment, would_be_control) = (not_eligible[&true], not_eligible[&false]);
+        assert_eq!(
+            would_be_treatment + would_be_control,
+            FAMILIES_PER_CELL * 16,
+            "every family of the ineligible product is not eligible"
+        );
+        assert!(
+            within_four_sigma(would_be_treatment, would_be_control),
+            "eligibility removed {would_be_treatment} would-be treatment and {would_be_control} would-be control families",
         );
     }
 }

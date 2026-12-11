@@ -37,7 +37,7 @@ const MAX_OUTPUT_TOKENS: u32 = 16_000;
 /// Per-attempt timeout. A full-length reply takes minutes to stream.
 const CALL_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// The arm `root_task_id`'s PR family draws in `review_guide_single_call`, or
+/// The arm `root_task_id`'s PR family holds in `review_guide_single_call`, or
 /// `None` when the experiment is not running or the family cannot be resolved.
 pub fn review_guide_single_call_arm(
     work_db: &WorkDb,
@@ -57,7 +57,7 @@ pub fn review_guide_single_call_arm(
 /// keeps the agent session. A family with no usable credential is not treated
 /// at all, rather than admitted and failed.
 pub fn single_call_model(work_db: &WorkDb, feature_flags: &FeatureFlagsStore, root_task_id: &str) -> Option<String> {
-    if review_guide_single_call_arm(work_db, feature_flags, root_task_id) != Some(ExperimentArm::Treatment) {
+    if !review_guide_single_call_arm(work_db, feature_flags, root_task_id).is_some_and(ExperimentArm::is_treated) {
         return None;
     }
     match provider().resolve(UtilityTask::ReviewGuide) {

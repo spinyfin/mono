@@ -43,10 +43,49 @@ pub fn delta_rereview_decision(
     }
 }
 
-/// Whether `key` treats the PR family rooted at `cycle_root_id` right now. Resolved through the
-/// flags store's policy-decision helper so it agrees with the arm the family's launches record.
-fn family_is_treated(feature_flags: &crate::feature_flags::FeatureFlagsStore, cycle_root_id: &str, key: &str) -> bool {
-    feature_flags.is_experiment_treated(key, crate::work::experiment_bucket(cycle_root_id, key))
+/// The arm the PR family rooted at `family_root_id` holds in the experiment `key`, for a decision
+/// made away from a worker launch; `None` when the experiment is not running.
+///
+/// A family keeps the arm its first launch recorded, so that record is read first: a decision
+/// made here must not treat a family its launches count as control (or the reverse) because the
+/// split flag moved in between. Only a family that has recorded nothing is resolved from the live
+/// flags and its bucket, which is the arm its first launch would record.
+///
+/// A failed read falls back to the flags and the bucket. While an experiment is splitting that
+/// is the same arm, so the fallback cannot move a family between the comparison arms.
+pub fn family_experiment_arm(
+    work_db: &crate::work::WorkDb,
+    feature_flags: &crate::feature_flags::FeatureFlagsStore,
+    family_root_id: &str,
+    key: &str,
+) -> Option<crate::feature_flags::ExperimentArm> {
+    let recorded = match work_db.experiment_family_recorded_arms(family_root_id) {
+        Ok(held) => held
+            .get(key)
+            .and_then(|arm| crate::feature_flags::ExperimentArm::parse(arm)),
+        Err(error) => {
+            tracing::warn!(
+                family_root_id,
+                key,
+                ?error,
+                "could not read the arm the PR family holds; resolving it from the flags and the family's bucket",
+            );
+            None
+        }
+    };
+    feature_flags.family_experiment_arm(key, recorded, crate::work::experiment_bucket(family_root_id, key))
+}
+
+/// Whether `key` treats the PR family rooted at `cycle_root_id`: the arm the family holds, so
+/// the decision agrees with what the family's launches record.
+fn family_is_treated(
+    work_db: &crate::work::WorkDb,
+    feature_flags: &crate::feature_flags::FeatureFlagsStore,
+    cycle_root_id: &str,
+    key: &str,
+) -> bool {
+    family_experiment_arm(work_db, feature_flags, cycle_root_id, key)
+        .is_some_and(crate::feature_flags::ExperimentArm::is_treated)
 }
 
 /// How severe a finding in an always-on category must be to mint a revision for the PR family
@@ -56,10 +95,12 @@ fn family_is_treated(feature_flags: &crate::feature_flags::FeatureFlagsStore, cy
 /// Both gate callers resolve through this — the batch/supervisor apply path in the engine core
 /// and the legacy single-reviewer path in `finalize_passes` — so they cannot disagree.
 pub fn revision_gate_bar_for_family(
+    work_db: &crate::work::WorkDb,
     feature_flags: &crate::feature_flags::FeatureFlagsStore,
     cycle_root_id: &str,
 ) -> boss_pr_review::AlwaysOnCategoryBar {
     if family_is_treated(
+        work_db,
         feature_flags,
         cycle_root_id,
         crate::feature_flags::REVISION_GATE_BAR_EXPERIMENT,
@@ -78,11 +119,13 @@ pub fn revision_gate_bar_for_family(
 /// The skip gate itself never skips a PR's first review, so raising the threshold cannot change
 /// that.
 pub fn effective_min_review_changed_lines(
+    work_db: &crate::work::WorkDb,
     feature_flags: &crate::feature_flags::FeatureFlagsStore,
     cycle_root_id: &str,
     configured: u64,
 ) -> u64 {
     if family_is_treated(
+        work_db,
         feature_flags,
         cycle_root_id,
         crate::feature_flags::MIN_REVIEW_CHANGED_LINES_EXPERIMENT,

@@ -30,7 +30,14 @@ pub(crate) fn parse_run_experiment_matches(text: &str) -> (Option<Vec<String>>, 
 /// strings because this crate has no dependency on the flags crate; the
 /// runner's tests round-trip every arm through the writer so the two cannot
 /// drift apart unnoticed.
-const ARM_VALUES: [&str; 4] = ["control", "treatment", "stopped", "not_applicable"];
+const ARM_VALUES: [&str; 6] = [
+    "control",
+    "treatment",
+    "stopped",
+    "not_applicable",
+    "unsplit",
+    "not_eligible",
+];
 const ARM_STOPPED: &str = "stopped";
 
 /// Everything the launch record stores for one execution, written together in
@@ -43,8 +50,8 @@ pub struct ExecutionLaunchRecord<'a> {
     pub effort_level: Option<EffortLevel>,
     /// Canonical text of the experiment arm set this launch ran under
     /// (`boss_feature_flags::ExperimentArmSet::encode`): a JSON object from
-    /// experiment key to `control`, `treatment`, `stopped` or `not_applicable`.
-    /// `{}` records that nothing was running. `None` leaves the column NULL,
+    /// experiment key to an arm value. `{}` records that nothing was running.
+    /// `None` leaves the column NULL,
     /// "not recorded".
     ///
     /// Written once, with the rest of the tuple. A later launch of the same
@@ -312,6 +319,63 @@ impl WorkDb {
         );
         let fallback: Option<String> = conn.query_row(&sql, [family_root_id], |row| row.get(0)).optional()?;
         Ok(fallback)
+    }
+
+    /// The arm `family_root_id` already holds in each experiment: for every
+    /// key the family's launched executions recorded, the value of the
+    /// earliest launch that recorded one other than `stopped`.
+    ///
+    /// A launch reads this before it draws, so a family keeps the arm it was
+    /// first assigned for as long as the experiment runs, whatever the flags
+    /// say by the time a later execution launches. `stopped` is skipped
+    /// because it records that the experiment was withdrawn from one
+    /// execution, not an assignment. An unreadable stored set is skipped too:
+    /// it cannot say what the family holds.
+    pub fn experiment_family_recorded_arms(&self, family_root_id: &str) -> Result<BTreeMap<String, String>> {
+        let conn = self.connect()?;
+        let sql = format!(
+            "{} SELECT e.experiment_arms
+             FROM work_executions e
+             WHERE e.experiment_arms IS NOT NULL
+               AND e.model IS NOT NULL AND e.model != ''
+               AND (
+                   e.work_item_id IN (SELECT task_id FROM roots)
+                   OR (e.kind = 'pr_review_guide' AND e.owner_task_id IN (SELECT task_id FROM roots))
+               )
+             ORDER BY CAST(COALESCE(e.started_at, e.created_at) AS INTEGER), e.id",
+            family_outcomes::family_cte("?1")
+        );
+        let mut statement = conn.prepare(&sql)?;
+        let stored = statement.query_map([family_root_id], |row| row.get::<_, String>(0))?;
+        let mut held = BTreeMap::new();
+        for text in stored {
+            let Some(arms) = parse_arm_set(&text?) else {
+                continue;
+            };
+            for (key, arm) in arms {
+                if arm != ARM_STOPPED {
+                    held.entry(key).or_insert(arm);
+                }
+            }
+        }
+        Ok(held)
+    }
+
+    /// The name of the product each of `family_root_ids` belongs to, by root
+    /// id, for a readout that checks arm balance within a product. A root
+    /// with no product is absent.
+    pub fn experiment_family_products(&self, family_root_ids: &[&str]) -> Result<BTreeMap<String, String>> {
+        let conn = self.connect()?;
+        let mut statement = conn.prepare(
+            "SELECT t.id, p.name
+             FROM tasks t JOIN products p ON p.id = t.product_id
+             WHERE t.id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let rows = statement.query_map([crate::query_ensure::id_array(family_root_ids)], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let products = rows.collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        Ok(products)
     }
 
     /// Persist the sorted keys of registered experiments whose run-level

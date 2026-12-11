@@ -238,7 +238,10 @@ fn member_arm(experiment: &str, member: &YieldMember) -> Option<ReviewYieldArm> 
         Some(ExperimentArm::Treatment) => ReviewYieldArm::Treatment,
         Some(ExperimentArm::Control) => ReviewYieldArm::Control,
         Some(ExperimentArm::Stopped) => ReviewYieldArm::Stopped,
-        Some(ExperimentArm::NotApplicable) => ReviewYieldArm::NotApplicable,
+        // Neither value is a comparison arm: the family could not run the
+        // treatment, or was treated without ever being randomised.
+        Some(ExperimentArm::NotApplicable | ExperimentArm::NotEligible) => ReviewYieldArm::NotApplicable,
+        Some(ExperimentArm::Unsplit) => ReviewYieldArm::NotEnrolled,
     })
 }
 

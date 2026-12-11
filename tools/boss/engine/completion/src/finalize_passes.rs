@@ -1400,7 +1400,7 @@ impl WorkerCompletionHandler {
         let revision_bar = if explicitly_launched {
             boss_pr_review::AlwaysOnCategoryBar::Any
         } else {
-            super::pr_transition::revision_gate_bar_for_family(&self.feature_flags, &cycle_root_id)
+            super::pr_transition::revision_gate_bar_for_family(&self.work_db, &self.feature_flags, &cycle_root_id)
         };
         let original_revision_warranted = review_result
             .as_ref()
@@ -2304,6 +2304,7 @@ impl WorkerCompletionHandler {
             head_oid_hint,
             // The `min_review_changed_lines` experiment raises the threshold for a treated family.
             super::pr_transition::effective_min_review_changed_lines(
+                &self.work_db,
                 &self.feature_flags,
                 cycle_root_id,
                 self.min_review_changed_lines,

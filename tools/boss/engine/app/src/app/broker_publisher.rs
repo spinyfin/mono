@@ -146,11 +146,12 @@ impl ExecutionPublisher for BrokerExecutionPublisher {
         }
     }
 
+    /// Reads the arm the PR family holds, so a decision made here agrees with what the family's
+    /// launches record even after the split flag has moved.
     fn experiment_treated(&self, experiment_key: &str, family_root_id: &str) -> bool {
         self.feature_flags.get().is_some_and(|flags| {
-            flags
-                .resolve_experiment_arms(|key| boss_work_db::experiment_bucket(family_root_id, key))
-                .is_treated(experiment_key)
+            boss_engine_completion::family_experiment_arm(&self.work_db, flags, family_root_id, experiment_key)
+                .is_some_and(boss_feature_flags::ExperimentArm::is_treated)
         })
     }
 

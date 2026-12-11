@@ -1250,24 +1250,30 @@ pub async fn compose_worker_spawn(
         .build();
     let mut applicability_driver: Option<String> = None;
     let experiment_arms = if let Some(flags) = feature_flags.as_deref() {
-        super::experiment_arms::resolve_launch_experiment_arms_with_driver(flags, work_db, execution, || {
-            let driver = if execution.kind == ExecutionKind::PrReviewGuide {
-                REVIEW_GUIDE_DRIVER.to_owned()
-            } else if let Some(member) = batch_member.as_ref() {
-                member.requested_driver.clone()
-            } else {
-                let config = resolve_main_pool_spawn_config(
-                    &registry,
-                    &main_pool_params,
-                    false,
-                    false,
-                    &mut Default::default(),
-                )?;
-                config.driver
-            };
-            applicability_driver = Some(driver.clone());
-            Ok::<_, anyhow::Error>(driver)
-        })?
+        super::experiment_arms::resolve_launch_experiment_arms_with_driver(
+            flags,
+            work_db,
+            execution,
+            |key| super::experiment_arms::family_eligible(key, workspace_path, remote_workspace),
+            || {
+                let driver = if execution.kind == ExecutionKind::PrReviewGuide {
+                    REVIEW_GUIDE_DRIVER.to_owned()
+                } else if let Some(member) = batch_member.as_ref() {
+                    member.requested_driver.clone()
+                } else {
+                    let config = resolve_main_pool_spawn_config(
+                        &registry,
+                        &main_pool_params,
+                        false,
+                        false,
+                        &mut Default::default(),
+                    )?;
+                    config.driver
+                };
+                applicability_driver = Some(driver.clone());
+                Ok::<_, anyhow::Error>(driver)
+            },
+        )?
     } else {
         experiment_arms
     };

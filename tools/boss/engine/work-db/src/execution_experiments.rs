@@ -180,7 +180,9 @@ impl WorkDb {
                             status: FamilyEnrolmentStatus::Enrolled,
                             counted_arm: report_eligible.then(|| arm.to_owned()),
                         },
-                        Enrolment::NotEnrolled => FamilyExperiment {
+                        // In neither comparison arm: the run's own recorded
+                        // value (`not_eligible` / `unsplit`) says why.
+                        Enrolment::NotEnrolled | Enrolment::NotEligible | Enrolment::Unsplit => FamilyExperiment {
                             status: FamilyEnrolmentStatus::NotEnrolled,
                             counted_arm: None,
                         },

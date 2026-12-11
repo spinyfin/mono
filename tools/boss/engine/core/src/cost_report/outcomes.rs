@@ -141,6 +141,9 @@ pub struct ExperimentOutcomesOptions<'a> {
     pub applicable_drivers: Option<&'a [&'a str]>,
     pub since_epoch_s: Option<i64>,
     pub until_epoch_s: Option<i64>,
+    /// The product each family belongs to, by family root. When given, the
+    /// arms are also tested for balance within each driver and product.
+    pub family_products: Option<&'a BTreeMap<String, String>>,
 }
 
 /// Active stage scope for an experiment with a registered `primary_stage`.
@@ -246,6 +249,7 @@ pub fn build_experiment_outcomes_with_options(
     let scoped_drivers = experiment.and(options.applicable_drivers);
     let (mut mixed, mut stopped, mut not_enrolled, mut not_applicable, mut not_recorded) =
         (0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut not_eligible, mut unsplit) = (0u64, 0u64);
     let arm_labels: &[&str] = if experiment.is_some() {
         &[TREATMENT, CONTROL]
     } else {
@@ -259,6 +263,8 @@ pub fn build_experiment_outcomes_with_options(
             let arm = match enrolment(family, scoped_drivers) {
                 Enrolment::Arm(arm) => arm,
                 Enrolment::NotApplicable => "not_applicable",
+                Enrolment::NotEligible => "not_eligible",
+                Enrolment::Unsplit => "unsplit",
                 Enrolment::NotEnrolled => "not_enrolled",
                 Enrolment::NotRecorded => "not_recorded",
                 Enrolment::Mixed => "mixed",
@@ -276,6 +282,8 @@ pub fn build_experiment_outcomes_with_options(
             Enrolment::NotEnrolled => not_enrolled += 1,
             Enrolment::NotRecorded => not_recorded += 1,
             Enrolment::NotApplicable => not_applicable += 1,
+            Enrolment::NotEligible => not_eligible += 1,
+            Enrolment::Unsplit => unsplit += 1,
             Enrolment::Mixed => mixed += 1,
             Enrolment::Stopped => stopped += 1,
             // An arm this build does not know (a future arm value) is not a
@@ -326,10 +334,23 @@ pub fn build_experiment_outcomes_with_options(
         options.since_epoch_s.is_some() || options.until_epoch_s.is_some(),
         qualification_recorded_since,
     );
+    if not_eligible > 0 {
+        report_notes.push(format!(
+            "Not eligible: {not_eligible} families cannot run the treatment. Eligibility is decided before an arm is drawn, so they are in neither arm."
+        ));
+    }
+    if unsplit > 0 {
+        report_notes.push(format!(
+            "Unsplit: {unsplit} families were first assigned while the split was off, so they are treated with no control group to compare against. They were never randomised, so they are in neither arm."
+        ));
+    }
     for ((reason, arm, driver), count) in excluded {
         report_notes.push(format!(
             "Left out before PR outcomes: {reason}, arm={arm}, first_driver={driver}: {count} families."
         ));
+    }
+    if experiment.is_some() {
+        report_notes.extend(health::stratum_balance_notes(families, options));
     }
     ExperimentOutcomes::builder()
         .maybe_health(experiment.map(|_| health::build(families, options, stage_scope)))
@@ -1015,7 +1036,7 @@ fn notes(
     let mut notes = Vec::new();
     match experiment {
         Some(_) => {
-            notes.push("A PR family is in the arm its first launched execution that recorded the experiment drew. Families with conflicting or partial arms are mixed; families with any stopped execution are stopped; families whose launches all recorded arm sets without the key are not enrolled; families first launched on an inapplicable driver (or recording `not_applicable`) are not applicable; families with missing or unreadable launch arm data and no recorded arm are not recorded. All five are left out of the arms and counted.".into());
+            notes.push("A PR family is in the arm its first launched execution that recorded the experiment drew, and keeps it for as long as the experiment runs. Families with conflicting or partial arms are mixed; families with any stopped execution are stopped; families whose launches all recorded arm sets without the key are not enrolled; families first launched on an inapplicable driver (or recording `not_applicable`) are not applicable; families with missing or unreadable launch arm data and no recorded arm are not recorded. All five are left out of the arms and counted. Families that cannot run the treatment (`not_eligible`) and families first assigned while the split was off (`unsplit`) are in neither arm and are reported under Health.".into());
             if let Some(drivers) = applicable_drivers {
                 notes.push(format!(
                     "Driver-scoped experiment (applicable drivers: {}): headline arms, the comparability gate and treatment-minus-control deltas include only families first launched on an applicable driver; historical families on other drivers are excluded at read time and counted as not applicable.",
