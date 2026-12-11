@@ -1804,6 +1804,11 @@ source = "github-generated"
                     .stranded_draft(5, if older { "c5" } else { HEAD }, &notes)
                     .behind_head("c5");
                 assert!(forge.github.release_by_id(5).expect("draft").assets.is_empty());
+                // A failed publish can leave both uploads on the stranded draft.
+                // Recovery must replace them or supersede the entire release.
+                if !legacy {
+                    forge.github.add_verified_asset(5, "demo-linux", b"previous upload");
+                }
                 let config = one_job_config();
                 let outcome = prepare(&forge, &config, scheduled()).expect("prepare");
                 let (tag, id) = match outcome {

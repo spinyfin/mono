@@ -191,7 +191,7 @@ log "[boss-release] verifying stamped version in the signed Boss.zip"
 verify_release_zip "${SIGNED_ZIP}"
 echo "[boss-release] verified version ${EXPECTED_VERSION} in the signed, notarized Boss.zip"
 
-log "[boss-release] uploading Boss-{version}.zip"
+log "[boss-release] uploading Boss-${EXPECTED_VERSION}.zip"
 bin/release upload --config "${CONFIG}" --tag "${TAG}" \
   --asset "Boss-{version}.zip=${SIGNED_ZIP}"
 

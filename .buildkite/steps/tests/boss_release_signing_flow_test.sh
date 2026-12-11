@@ -392,6 +392,9 @@ if [[ "$asset" == "$built_zip" ]]; then
   fail "the zip bazel built was uploaded unsigned"
 fi
 expect_trace "upload-asset-is-signed"
+if ! grep -qF "[boss-release] uploading Boss-1.0.7.zip" "$OUTPUT_FILE"; then
+  fail "the upload log should name the versioned zip: $(cat "$OUTPUT_FILE")"
+fi
 if [[ "$(grep -c '^sign release-zip ' "$TRACE_FILE")" -ne 1 ]]; then
   fail "the app should be signed exactly once"
 fi
