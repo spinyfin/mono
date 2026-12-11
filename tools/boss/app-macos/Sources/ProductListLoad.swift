@@ -127,3 +127,35 @@ struct ProductListFailedView: View {
         .accessibilityIdentifier("products-failed")
     }
 }
+
+/// Product-list status shared by the Designs sidebar header and body.
+enum DesignsProductPresentation: Equatable {
+    case loading
+    case failed(message: String)
+    case noProducts
+    case products
+
+    init(load: ProductListLoad, hasProducts: Bool) {
+        if hasProducts {
+            self = .products
+            return
+        }
+        switch load {
+        case .notRequested, .loading:
+            self = .loading
+        case .failed(let message):
+            self = .failed(message: message)
+        case .loaded:
+            self = .noProducts
+        }
+    }
+
+    var header: String {
+        switch self {
+        case .loading: "Loading products…"
+        case .failed: "Couldn’t load products"
+        case .noProducts: "No products"
+        case .products: "Products"
+        }
+    }
+}

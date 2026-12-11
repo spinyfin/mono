@@ -130,6 +130,10 @@ struct DesignsView: View {
         model.selectedProductID.map { chat.isLoadingDesignDocs(productID: $0) } ?? false
     }
 
+    private var productPresentation: DesignsProductPresentation {
+        DesignsProductPresentation(load: chat.productListLoad, hasProducts: !chat.activeProducts.isEmpty)
+    }
+
     // MARK: Sidebar
 
     @ViewBuilder
@@ -145,7 +149,7 @@ struct DesignsView: View {
     private var sidebarHeader: some View {
         HStack(spacing: 8) {
             if chat.activeProducts.isEmpty {
-                Text(chat.productListLoad.isLoaded ? "No products" : "Loading products…")
+                Text(productPresentation.header)
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {
@@ -180,19 +184,24 @@ struct DesignsView: View {
 
     @ViewBuilder
     private var sidebarBody: some View {
-        if chat.activeProducts.isEmpty, !chat.productListLoad.isLoaded {
+        switch productPresentation {
+        case .failed(let message):
+            ProductListFailedView(message: message, isConnected: chat.isConnected) {
+                chat.requestProductList()
+            }
+        case .loading:
             DesignsStatusView(
                 icon: "arrow.clockwise",
                 title: "Loading…",
                 message: "Waiting for the engine’s product list."
             )
-        } else if chat.activeProducts.isEmpty {
+        case .noProducts:
             DesignsStatusView(
                 icon: "shippingbox",
                 title: "No products",
                 message: "Create a product to browse its documents."
             )
-        } else {
+        case .products:
             switch treeState {
             case .none:
                 DesignsStatusView(

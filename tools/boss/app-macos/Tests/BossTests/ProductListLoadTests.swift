@@ -59,6 +59,25 @@ final class ProductListLoadTests: XCTestCase {
         }
     }
 
+    func testDesignsShowsFailureAndRetryUntilAnEmptyListArrives() throws {
+        let model = makeConnectedModel()
+        func designs() -> DesignsProductPresentation {
+            DesignsProductPresentation(load: model.productListLoad, hasProducts: !model.activeProducts.isEmpty)
+        }
+        model.applyEventForTest(.connected)
+        XCTAssertEqual(designs(), .loading)
+        let requestID = try pendingRequestID(model)
+        model.applyEventForTest(.workError(message: "database is locked", requestId: requestID))
+        XCTAssertEqual(designs(), .failed(message: "database is locked"))
+        XCTAssertEqual(designs().header, "Couldn’t load products")
+        model.requestProductList()
+        XCTAssertEqual(designs(), .loading)
+        XCTAssertEqual(designs().header, "Loading products…")
+        model.applyEventForTest(.productsList(products: []))
+        XCTAssertEqual(designs(), .noProducts)
+        XCTAssertEqual(designs().header, "No products")
+    }
+
     // MARK: view model
 
     func testBeforeTheEngineConnectsTheBoardAreaIsLoading() {

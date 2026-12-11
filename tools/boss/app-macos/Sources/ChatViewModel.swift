@@ -39,7 +39,7 @@ final class ChatViewModel: ObservableObject {
     var activeProducts: [WorkProduct] {
         products.filter { $0.status != "archived" }
     }
-    /// Whether [[products]] is the engine's answer yet. An empty list
+    /// Whether `products` is the engine's answer yet. An empty list
     /// means "no products" only once this is `.loaded`.
     @Published var productListLoad: ProductListLoad = .notRequested
     @Published var projectsByProductID: [String: [WorkProject]] = [:] {
