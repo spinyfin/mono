@@ -316,10 +316,15 @@ pub fn publish(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str) -
     if tag.is_empty() {
         bail!("release tag must not be empty");
     }
-    let view = view_release(runner, config, tag)
+    let mut view = view_release(runner, config, tag)
         .with_context(|| format!("could not list assets for {tag}; leaving the release draft"))?;
     if view.is_draft {
         keep_claim_fresh(runner, config, tag, &view)?;
+        // The claim edit may change draft metadata. Start verification from
+        // a snapshot taken after our own write, not the one that preceded it.
+        view = view_release_by_id(runner, config, tag, view.id).with_context(|| {
+            format!("could not list assets for {tag} after refreshing its claim; leaving the release draft")
+        })?;
     }
     let remote_assets: HashMap<&str, &ReleaseViewAsset> = view
         .assets
