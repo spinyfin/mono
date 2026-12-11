@@ -156,10 +156,15 @@ impl WorkDb {
         self.set_metadata(AVAILABLE, if available { "true" } else { "false" })
     }
 
+    /// Active events in claim order: live worker and CI events first, then
+    /// `followup_proposals` (the only trigger a backlog sweep can enqueue in
+    /// bulk), each group oldest first. A backlog therefore never delays a live
+    /// event by more than the evaluation already in flight.
     pub fn active_bg_coordinator_events(&self) -> Result<Vec<GatekeeperEvent>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(&format!(
-            "{GATEKEEPER_EVENT_SELECT} WHERE state IN ('queued', 'evaluating') ORDER BY created_at, id"
+            "{GATEKEEPER_EVENT_SELECT} WHERE state IN ('queued', 'evaluating')
+             ORDER BY (trigger_kind = 'followup_proposals'), created_at, id"
         ))?;
         collect_rows(stmt.query_map([], map_gatekeeper_event)?)
     }

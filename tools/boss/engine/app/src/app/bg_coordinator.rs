@@ -164,6 +164,7 @@ impl ServerState {
                 .maybe_poll_interval(overrides.poll_interval)
                 .maybe_sweep_interval(overrides.sweep_interval)
                 .maybe_queued_deadline_secs(overrides.queued_deadline_secs)
+                .maybe_queue_bound_secs(overrides.queue_bound_secs)
                 .maybe_evaluation_deadline_secs(overrides.evaluation_deadline_secs)
                 .build(),
         );

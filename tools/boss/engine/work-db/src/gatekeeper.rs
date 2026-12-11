@@ -9,7 +9,8 @@ use std::collections::HashSet;
 
 use anyhow::Result;
 use boss_protocol::{
-    Attention, AttentionGroup, BLOCKED_REASON_AWAITING_GATEKEEPER, DEFAULT_GATEKEEPER_EVALUATION_DEADLINE_SECS,
+    Attention, AttentionGroup, BLOCKED_REASON_AWAITING_GATEKEEPER, DEFAULT_FOLLOWUP_BACKLOG_MAX_ACTIVE_EVENTS,
+    DEFAULT_GATEKEEPER_EVALUATION_DEADLINE_SECS, DEFAULT_GATEKEEPER_QUEUE_BOUND_SECS,
     DEFAULT_GATEKEEPER_QUEUED_DEADLINE_SECS, DEFAULT_MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS,
     DEFAULT_MAX_GATEKEEPER_EVALUATION_ATTEMPTS, DEFAULT_MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR,
     DEFAULT_MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION, GATEKEEPER_STORM_WINDOW_SECS, GatekeeperAction,
@@ -28,6 +29,9 @@ pub const MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR: u32 = DEFAULT_MAX_GATEKEEPER_EVEN
 pub const MAX_GATEKEEPER_EVALUATION_ATTEMPTS: u32 = DEFAULT_MAX_GATEKEEPER_EVALUATION_ATTEMPTS;
 pub const GATEKEEPER_QUEUED_DEADLINE_SECS: i64 = DEFAULT_GATEKEEPER_QUEUED_DEADLINE_SECS;
 pub const GATEKEEPER_EVALUATION_DEADLINE_SECS: i64 = DEFAULT_GATEKEEPER_EVALUATION_DEADLINE_SECS;
+/// Queue bound used when `gatekeeper_pickup_deadlines` is on.
+pub const GATEKEEPER_QUEUE_BOUND_SECS: i64 = DEFAULT_GATEKEEPER_QUEUE_BOUND_SECS;
+pub const FOLLOWUP_BACKLOG_MAX_ACTIVE_EVENTS: usize = DEFAULT_FOLLOWUP_BACKLOG_MAX_ACTIVE_EVENTS;
 
 /// Result of routing a worker signal through gatekeeper ingress.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +72,8 @@ pub struct GatekeeperPromotionSummary {
     pub product_id: String,
     pub trigger_kind: GatekeeperTriggerKind,
     pub prior_state: GatekeeperEventState,
+    /// The deadline that fired; absent for promotions unrelated to a deadline.
+    pub fired_bound: Option<GatekeeperTimeoutBound>,
     pub disposition: GatekeeperDisposition,
     pub operator_question_id: Option<String>,
     pub coordinator_spawn_token: Option<String>,
@@ -82,6 +88,39 @@ pub struct GatekeeperPromotionSummary {
 pub enum GatekeeperSessionEndOutcome {
     Requeued { event_id: String, evaluation_attempts: u32 },
     Passthrough(Box<GatekeeperPromotionSummary>),
+}
+
+/// The bound that caused an overdue event to fail open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatekeeperTimeoutBound {
+    QueueBound,
+    QueuedDeadline,
+    EvaluationDeadline,
+}
+
+/// Which instant a gatekeeper deadline counts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatekeeperDeadlineBasis {
+    /// Both deadlines count from `created_at` (enqueue). Legacy behaviour: a
+    /// burst deeper than the coordinator can drain within the queued deadline
+    /// fails open untriaged.
+    Enqueue,
+    /// The evaluation deadline counts from `started_at` (coordinator pickup)
+    /// and queue time is bounded separately by a much longer queue bound.
+    Pickup,
+}
+
+/// Progress of one paced follow-up backlog enqueue pass
+/// ([`WorkDb::enqueue_pending_followup_batches`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FollowupBacklogProgress {
+    /// Event ids newly enqueued by this pass, oldest group first.
+    pub enqueued: Vec<String>,
+    /// `followup_proposals` events active (`queued` plus `evaluating`) after
+    /// this pass.
+    pub active: usize,
+    /// Eligible groups still waiting for coordinator capacity.
+    pub remaining: usize,
 }
 
 /// Result of boot-time crash recovery for active `gatekeeper_events`.
@@ -1603,6 +1642,7 @@ fn promote_gatekeeper_event_passthrough_in_tx(
         product_id: event.product_id,
         trigger_kind: event.trigger_kind,
         prior_state: event.state,
+        fired_bound: None,
         disposition,
         operator_question_id: event.operator_question_id,
         coordinator_spawn_token: event.coordinator_spawn_token,
@@ -1972,13 +2012,43 @@ impl WorkDb {
         queued_deadline_secs: i64,
         evaluation_deadline_secs: i64,
     ) -> Result<Vec<GatekeeperPromotionSummary>> {
+        self.promote_overdue_gatekeeper_events_with_basis(
+            now_epoch,
+            GatekeeperDeadlineBasis::Enqueue,
+            queued_deadline_secs,
+            evaluation_deadline_secs,
+        )
+    }
+
+    /// Like [`Self::promote_overdue_gatekeeper_events`], with an explicit
+    /// [`GatekeeperDeadlineBasis`].
+    ///
+    /// * [`GatekeeperDeadlineBasis::Enqueue`]: `queued_bound_secs` bounds a
+    ///   never-evaluated `queued` event from `created_at`; `evaluation_deadline_secs`
+    ///   bounds a requeued or `evaluating` event from `created_at`.
+    /// * [`GatekeeperDeadlineBasis::Pickup`]: `queued_bound_secs` is the queue
+    ///   bound, measured from `created_at` for every `queued` event, and
+    ///   `evaluation_deadline_secs` is measured from `started_at` for
+    ///   `evaluating` events, so time spent queued never counts against
+    ///   evaluation.
+    ///
+    /// Either way an overdue event fails open to `passthrough_timeout`; the
+    /// returned summaries' `fired_bound` says which bound fired.
+    pub fn promote_overdue_gatekeeper_events_with_basis(
+        &self,
+        now_epoch: i64,
+        basis: GatekeeperDeadlineBasis,
+        queued_bound_secs: i64,
+        evaluation_deadline_secs: i64,
+    ) -> Result<Vec<GatekeeperPromotionSummary>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let queued_cutoff = now_epoch.saturating_sub(queued_deadline_secs);
+        let queued_cutoff = now_epoch.saturating_sub(queued_bound_secs);
         let eval_cutoff = now_epoch.saturating_sub(evaluation_deadline_secs);
-        let overdue_ids: Vec<String> = {
-            let mut stmt = tx.prepare(
-                "SELECT id FROM gatekeeper_events
+        let sql = match basis {
+            GatekeeperDeadlineBasis::Enqueue => {
+                "SELECT id, CASE WHEN state = 'queued' AND evaluation_attempts = 0
+                     THEN 'queued_deadline' ELSE 'evaluation_deadline' END FROM gatekeeper_events
                  WHERE (state = 'queued'
                         AND evaluation_attempts = 0
                         AND CAST(created_at AS INTEGER) <= ?1)
@@ -1986,25 +2056,49 @@ impl WorkDb {
                         AND evaluation_attempts > 0
                         AND CAST(created_at AS INTEGER) <= ?2)
                     OR (state = 'evaluating' AND CAST(created_at AS INTEGER) <= ?2)
-                 ORDER BY CAST(created_at AS INTEGER) ASC, id ASC",
-            )?;
-            collect_rows(stmt.query_map(params![queued_cutoff, eval_cutoff], |row| row.get(0))?)?
+                 ORDER BY CAST(created_at AS INTEGER) ASC, id ASC"
+            }
+            GatekeeperDeadlineBasis::Pickup => {
+                "SELECT id, CASE WHEN state = 'queued'
+                     THEN 'queue_bound' ELSE 'evaluation_deadline' END FROM gatekeeper_events
+                 WHERE (state = 'queued' AND CAST(created_at AS INTEGER) <= ?1)
+                    OR (state = 'evaluating'
+                        AND CAST(COALESCE(started_at, created_at) AS INTEGER) <= ?2)
+                 ORDER BY CAST(created_at AS INTEGER) ASC, id ASC"
+            }
         };
-        if overdue_ids.is_empty() {
+        let overdue: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(sql)?;
+            collect_rows(stmt.query_map(params![queued_cutoff, eval_cutoff], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?)?
+        };
+        if overdue.is_empty() {
             return Ok(Vec::new());
         }
         let now = now_epoch.to_string();
         let mut pending = PendingEvents::new();
-        let mut promoted = Vec::with_capacity(overdue_ids.len());
-        for event_id in overdue_ids {
-            if let Some(summary) = promote_gatekeeper_event_passthrough_in_tx(
+        let mut promoted = Vec::with_capacity(overdue.len());
+        for (event_id, bound) in overdue {
+            let fired_bound = match bound.as_str() {
+                "queue_bound" => GatekeeperTimeoutBound::QueueBound,
+                "queued_deadline" => GatekeeperTimeoutBound::QueuedDeadline,
+                _ => GatekeeperTimeoutBound::EvaluationDeadline,
+            };
+            let reason = match (basis, fired_bound) {
+                (GatekeeperDeadlineBasis::Enqueue, _) => "evaluation or queue deadline elapsed",
+                (_, GatekeeperTimeoutBound::QueueBound) => "queue bound elapsed before pickup",
+                _ => "evaluation deadline elapsed after pickup",
+            };
+            if let Some(mut summary) = promote_gatekeeper_event_passthrough_in_tx(
                 &tx,
                 &mut pending,
                 &event_id,
                 GatekeeperDisposition::PassthroughTimeout,
                 &now,
-                Some("evaluation or queue deadline elapsed"),
+                Some(reason),
             )? {
+                summary.fired_bound = Some(fired_bound);
                 promoted.push(summary);
             }
         }
@@ -2087,9 +2181,25 @@ impl WorkDb {
     /// batches staged before `bg_coordinator_followup_triage` was enabled,
     /// batches from `reconcile_task_followups`, or proposals submitted while
     /// another gatekeeper event occupied the originating item).
-    pub fn enqueue_pending_followup_batches(&self) -> Result<Vec<String>> {
+    ///
+    /// Enqueuing is paced: at most `max_active` `followup_proposals` events
+    /// (`queued` plus `evaluating`) are kept active, and eligible groups are
+    /// enqueued oldest first into whatever capacity is free. Groups beyond the
+    /// budget stay pending and are picked up by a later pass as events
+    /// resolve, so a large backlog (a flag turning on, a restart) reaches the
+    /// coordinator at a rate it can keep up with instead of all at once.
+    pub fn enqueue_pending_followup_batches(&self, max_active: usize) -> Result<FollowupBacklogProgress> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (mut active_event_ids, mut active_origins): (HashSet<String>, HashSet<String>) = {
+            let mut stmt = tx.prepare(
+                "SELECT id, work_item_id FROM gatekeeper_events
+                 WHERE trigger_kind = 'followup_proposals' AND state IN ('queued', 'evaluating')",
+            )?;
+            let rows: Vec<(String, String)> = collect_rows(stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?)?;
+            rows.into_iter().unzip()
+        };
+        let mut budget = max_active.saturating_sub(active_event_ids.len());
         let candidate_groups: Vec<(String, Option<String>)> = {
             let mut stmt = tx.prepare(
                 "SELECT g.id, COALESCE(g.association_task_id, g.source_task_id)
@@ -2105,6 +2215,7 @@ impl WorkDb {
             collect_rows(stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?)?
         };
         let mut enqueued = Vec::new();
+        let mut remaining = 0usize;
         for (group_id, origin_id) in candidate_groups {
             let Some(origin_id) = origin_id.filter(|s| !s.is_empty()) else {
                 continue;
@@ -2145,14 +2256,48 @@ impl WorkDb {
             if all_covered {
                 continue;
             }
-            if let GatekeeperIngressOutcome::Queued { event_id, .. } =
-                ingress_followup_proposals_in_tx(&tx, &group_id, None)?
-            {
-                enqueued.push(event_id);
+            // A group whose origin already has an active follow-up event only
+            // refreshes that event's payload; it takes no new capacity.
+            let refreshes_active = active_origins.contains(&origin_id);
+            if budget == 0 && !refreshes_active {
+                remaining += 1;
+                continue;
+            }
+            match ingress_followup_proposals_in_tx(&tx, &group_id, None)? {
+                GatekeeperIngressOutcome::Queued { event_id, .. } => {
+                    if active_event_ids.insert(event_id.clone()) {
+                        budget = budget.saturating_sub(1);
+                        active_origins.insert(origin_id.clone());
+                        enqueued.push(event_id);
+                    }
+                }
+                // Another event type occupies the origin item: still pending.
+                GatekeeperIngressOutcome::AlreadyActive => remaining += 1,
+                // Fail-open or withdrawn outcomes are terminal and cost the
+                // coordinator nothing, so they do not consume the budget.
+                _ => {}
             }
         }
         tx.commit()?;
-        Ok(enqueued)
+        Ok(FollowupBacklogProgress {
+            enqueued,
+            active: active_event_ids.len(),
+            remaining,
+        })
+    }
+
+    /// Count `followup_proposals` events the background coordinator resolved
+    /// (rather than failed open) at or after `since_epoch`.
+    pub fn count_followup_events_resolved_since(&self, since_epoch: i64) -> Result<usize> {
+        let count: i64 = self.connect()?.query_row(
+            "SELECT COUNT(*) FROM gatekeeper_events
+             WHERE trigger_kind = 'followup_proposals'
+               AND state = 'resolved'
+               AND CAST(resolved_at AS INTEGER) >= ?1",
+            [since_epoch],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
     }
 
     /// Atomically promote every active `followup_proposals` event to
@@ -2201,8 +2346,29 @@ impl WorkDb {
         queued_deadline_secs: i64,
         evaluation_deadline_secs: i64,
     ) -> Result<GatekeeperStartupReconciliation> {
-        let promoted =
-            self.promote_overdue_gatekeeper_events(now_epoch, queued_deadline_secs, evaluation_deadline_secs)?;
+        self.reconcile_gatekeeper_events_on_startup_with_basis(
+            now_epoch,
+            GatekeeperDeadlineBasis::Enqueue,
+            queued_deadline_secs,
+            evaluation_deadline_secs,
+        )
+    }
+
+    /// [`Self::reconcile_gatekeeper_events_on_startup`] with an explicit
+    /// [`GatekeeperDeadlineBasis`].
+    pub fn reconcile_gatekeeper_events_on_startup_with_basis(
+        &self,
+        now_epoch: i64,
+        basis: GatekeeperDeadlineBasis,
+        queued_bound_secs: i64,
+        evaluation_deadline_secs: i64,
+    ) -> Result<GatekeeperStartupReconciliation> {
+        let promoted = self.promote_overdue_gatekeeper_events_with_basis(
+            now_epoch,
+            basis,
+            queued_bound_secs,
+            evaluation_deadline_secs,
+        )?;
         let conn = self.connect()?;
         let mut stmt = conn.prepare(&format!(
             "{GATEKEEPER_EVENT_SELECT}

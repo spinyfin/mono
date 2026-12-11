@@ -689,6 +689,7 @@ mod stuck_report_progress_tests;
 mod stuck_report_tests;
 
 mod conflict_mismatch_tests;
+mod gatekeeper_backlog_pacing_tests;
 mod gatekeeper_routing_tests;
 mod operator_disposition_tests;
 mod retired_attempt_decision_tests;

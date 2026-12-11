@@ -382,8 +382,10 @@ pub struct BgCoordinatorOverrides {
     pub poll_interval: Option<Duration>,
     /// Override the timeout-sweep loop interval.
     pub sweep_interval: Option<Duration>,
-    /// Override the queued fail-open deadline in seconds.
+    /// Override the queued fail-open deadline in seconds when pickup deadlines are off.
     pub queued_deadline_secs: Option<i64>,
+    /// Override the queue bound in seconds when pickup deadlines are on.
+    pub queue_bound_secs: Option<i64>,
     /// Override the evaluating fail-open deadline in seconds.
     pub evaluation_deadline_secs: Option<i64>,
 }

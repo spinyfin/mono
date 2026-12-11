@@ -47,6 +47,8 @@ pub struct Supervisor {
     pub sweep_interval: Duration,
     #[builder(default = crate::work::GATEKEEPER_QUEUED_DEADLINE_SECS)]
     pub queued_deadline_secs: i64,
+    #[builder(default = crate::work::GATEKEEPER_QUEUE_BOUND_SECS)]
+    pub queue_bound_secs: i64,
     #[builder(default = crate::work::GATEKEEPER_EVALUATION_DEADLINE_SECS)]
     pub evaluation_deadline_secs: i64,
     #[builder(default = START_RETRY_INITIAL)]
@@ -77,6 +79,7 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
                 .work_db(supervisor.host.db.clone())
                 .feature_flags(supervisor.feature_flags.clone())
                 .queued_deadline_secs(supervisor.queued_deadline_secs)
+                .queue_bound_secs(supervisor.queue_bound_secs)
                 .evaluation_deadline_secs(supervisor.evaluation_deadline_secs)
                 .publisher(supervisor.publisher.clone())
                 .is_available(Arc::new(move || probe.load(Ordering::Acquire)))
