@@ -1412,6 +1412,96 @@ fn apply_pr_created(
     }))
 }
 
+/// Replace the engine-managed small-overage marker in the raw canonical
+/// payload, preserving validation's side keys (`same_as`, `criterion`, and
+/// answer actions). `None` removes the marker so flag-off payloads follow the
+/// pre-allowance path byte-for-byte.
+fn replace_file_count_allowance_marker(
+    payload_json: &mut String,
+    spec: Option<&boss_protocol::FileCountBypassSpec>,
+) -> Result<()> {
+    let mut value: serde_json::Value = serde_json::from_str(payload_json)?;
+    let object = value
+        .as_object_mut()
+        .context("run_done canonical payload is not a JSON object")?;
+    match spec {
+        Some(spec) => {
+            object.insert(
+                boss_protocol::RUN_DONE_FILE_COUNT_ALLOWANCE_KEY.to_owned(),
+                serde_json::to_value(spec).context("serialize file_count_allowance marker")?,
+            );
+        }
+        None => {
+            object.remove(boss_protocol::RUN_DONE_FILE_COUNT_ALLOWANCE_KEY);
+        }
+    }
+    *payload_json = serde_json::to_string(&value)?;
+    Ok(())
+}
+
+/// Whether the canonical payload carries the engine-managed small-overage
+/// marker. Used to avoid reserialising a payload that has no marker to remove.
+fn has_file_count_allowance_marker(payload_json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(payload_json)
+        .ok()
+        .and_then(|value| value.get(boss_protocol::RUN_DONE_FILE_COUNT_ALLOWANCE_KEY).cloned())
+        .is_some()
+}
+
+/// Record `files` as the latest cumulative observation for the work item and
+/// its PR-owning chain root. A count outside the small-overage band is stored
+/// too: the projection only surfaces an in-band latest row, so this clears a
+/// previous allowance when a revision grows past the allowance.
+fn record_file_count_observation(
+    tx: &Transaction<'_>,
+    work_item_id: &str,
+    execution_id: &str,
+    spec: &boss_protocol::FileCountBypassSpec,
+) -> Result<PendingEvents> {
+    let now = now_string();
+    crate::file_count_allowance::record_in_tx(tx, work_item_id, spec.files, spec.limit, execution_id, &now)?;
+    let mut pending = PendingEvents::new();
+    crate::board_notifications::stage_task_board_change(&mut pending, tx, work_item_id)?;
+    let root_id = crate::chain_helpers::chain_root(tx, work_item_id)?;
+    if root_id != work_item_id {
+        crate::board_notifications::stage_task_board_change(&mut pending, tx, &root_id)?;
+    }
+    Ok(pending)
+}
+
+/// The non-terminal result of an in-band small-overage report: record the
+/// allowance, leave a durable marker so the app skips run-done teardown, and
+/// tell the worker exactly how to push. The worker then declares `delivered`
+/// normally after the push.
+fn acknowledge_small_overage(
+    tx: &Transaction<'_>,
+    execution_id: &str,
+    work_item_id: &str,
+    payload_json: &mut String,
+    spec: &boss_protocol::FileCountBypassSpec,
+) -> Result<ApplyDecision> {
+    let pending_events = record_file_count_observation(tx, work_item_id, execution_id, spec)?;
+    replace_file_count_allowance_marker(payload_json, Some(spec))?;
+    let max = boss_protocol::FileCountBypassSpec::small_overage_max_files(spec.limit);
+    let directive = spec.small_overage_bypass_directive();
+    let decision_reason = format!(
+        "Small-overage allowance recorded: {summary}. No split or owner question is required for \
+         this PR.\n\
+         Add this exact line to the commit description before pushing:\n\
+         {directive}\n\
+         Then push and declare `delivered`. The allowance covers only this PR's cumulative \
+         non-deleted file count against its base; if it rises above {max}, report the split path \
+         instead. It does not relax any other check.",
+        summary = spec.small_overage_summary(),
+    );
+    Ok(ApplyDecision::Applied(ApplyOutcome {
+        applied_ref: Some(execution_id.to_owned()),
+        decision_reason: Some(decision_reason),
+        pending_events,
+        ..ApplyOutcome::default()
+    }))
+}
+
 /// `run_done` auto-applies by stamping the declaration onto the execution
 /// row: `run_done_declared_at` (when) and `run_done_outcome` (what the
 /// worker claims). That stamp — written in the submission transaction, like
@@ -1445,7 +1535,7 @@ fn apply_pr_created(
 fn apply_run_done(
     tx: &Transaction<'_>,
     execution_id: &str,
-    payload_json: &str,
+    payload_json: &mut String,
     proposal_id: &str,
     ctx: ApplyTransactionContext<'_>,
 ) -> Result<ApplyDecision> {
@@ -1459,6 +1549,36 @@ fn apply_run_done(
     let background_coordinator_enabled = flags.background_coordinator;
     let payload: RunDoneProposalPayload =
         serde_json::from_str(payload_json).context("run_done proposal payload_json did not deserialize")?;
+    let execution = query_execution(tx, execution_id).require("execution", execution_id)?;
+    let allowance_kind = matches!(
+        execution.kind,
+        boss_protocol::ExecutionKind::TaskImplementation
+            | boss_protocol::ExecutionKind::ChoreImplementation
+            | boss_protocol::ExecutionKind::RevisionImplementation
+    );
+    let file_count_observation = if allowance_kind && payload.outcome == boss_protocol::RunDoneOutcome::Blocked {
+        payload
+            .question
+            .as_ref()
+            .and_then(|question| question.answer_type.file_count_bypass())
+            .map(|spec| boss_protocol::FileCountBypassSpec::new(spec.files, spec.limit))
+    } else {
+        None
+    };
+    let small_overage = if flags.file_count_small_overage_allowance {
+        file_count_observation
+            .as_ref()
+            .filter(|spec| spec.is_within_small_overage())
+    } else {
+        None
+    };
+    // The marker is engine-managed. Clear it unless this exact submission is
+    // taking the allowance path, so a flag-off declaration retains the old
+    // terminal split/question behaviour (and a stale marker can never skip
+    // run-done teardown).
+    if small_overage.is_none() && has_file_count_allowance_marker(payload_json) {
+        replace_file_count_allowance_marker(payload_json, None)?;
+    }
 
     if payload.outcome != boss_protocol::RunDoneOutcome::Blocked
         && let Err(err) = super::review_outcomes::require_complete(tx, execution_id)
@@ -1471,7 +1591,6 @@ fn apply_run_done(
     // A progression run has its own rules for how it may end (design 2.5): no bare
     // `blocked`, a criterion on every question, no `no-changes-needed` for a
     // declared-blocker item. It is judged before anything is stamped.
-    let execution = query_execution(tx, execution_id).require("execution", execution_id)?;
     if payload.outcome == boss_protocol::RunDoneOutcome::WaitingPrerequisites
         && let Err(err) = super::prerequisite_wait::validate(tx, &execution)
     {
@@ -1539,6 +1658,18 @@ fn apply_run_done(
         }
     }
 
+    let mut file_count_pending = PendingEvents::new();
+    if let Some(spec) = small_overage {
+        return acknowledge_small_overage(tx, execution_id, &execution.work_item_id, payload_json, spec);
+    }
+    if flags.file_count_small_overage_allowance
+        && let Some(spec) = file_count_observation.as_ref()
+    {
+        // Outside the allowance band this only supersedes an earlier
+        // allowance so the UI cannot keep advertising it.
+        file_count_pending = record_file_count_observation(tx, &execution.work_item_id, execution_id, spec)?;
+    }
+
     let declared_at = now_string();
     let affected = tx.execute(
         "UPDATE work_executions
@@ -1581,7 +1712,7 @@ fn apply_run_done(
     }
     supersede_prior_run_done_declarations(tx, execution_id, proposal_id)?;
     super::queue_ci_evidence::record_delivery(tx, execution_id, &payload)?;
-    let mut pending_events = PendingEvents::new();
+    let mut pending_events = file_count_pending;
     if let Some(question) = &stored_question {
         // Over-limit splits are applied after the execution becomes terminal; storing an
         // open question here would offer a file-count bypass, which is not a real choice.

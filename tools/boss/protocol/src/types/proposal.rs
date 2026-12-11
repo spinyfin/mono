@@ -711,6 +711,13 @@ impl std::str::FromStr for RunDoneOutcome {
     }
 }
 
+/// Canonical `run_done` side key marking a small-overage file-count
+/// acknowledgement. The validator derives it from a within-band
+/// `question.answer_type` file-count report; proposal apply keeps it only
+/// while the allowance kill switch is on, and the app reads it to keep the
+/// acknowledged declaration non-terminal.
+pub const RUN_DONE_FILE_COUNT_ALLOWANCE_KEY: &str = "file_count_allowance";
+
 /// Payload for [`ProposalKind::RunDone`] — the worker's terminal
 /// declaration that its run is finished.
 ///
@@ -2383,6 +2390,16 @@ impl OperatorAnswerType {
             | Self::MultipleChoice { .. }
             | Self::PerItemChoice { .. } => None,
         }
+    }
+
+    /// A file-count report in the small-overage band
+    /// (`limit < files <= ceil(limit * 1.1)`), regardless of whether the
+    /// worker named a first PR, called the split clunky, or reported no
+    /// coherent split. The engine uses this to grant the allowance before
+    /// the split and question paths; the kill switch decides whether that
+    /// path is active.
+    pub fn small_overage_allowance(&self) -> Option<&FileCountBypassSpec> {
+        self.file_count_bypass().filter(|spec| spec.is_within_small_overage())
     }
 
     /// A concrete over-limit split the engine auto-applies: named first PR,

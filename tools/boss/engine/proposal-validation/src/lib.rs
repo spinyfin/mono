@@ -34,7 +34,7 @@ use std::str::FromStr;
 use boss_protocol::{
     ArchiveRevisionProposalPayload, AttentionProposalPayload, AutomationOutcomeProposalPayload, BlockedProposalPayload,
     CLEARABLE_BLOCK_REASONS, ClearSignalProposalPayload, DeferredScopeProposalPayload, DependProposalPayload,
-    EffortEscalationProposalPayload, FindingDisposition, FindingDispositionProposalPayload,
+    EffortEscalationProposalPayload, FileCountBypassSpec, FindingDisposition, FindingDispositionProposalPayload,
     FollowupTaskProposalPayload, PROPOSAL_CAP_PER_KIND_PER_EXECUTION, PROPOSAL_CAP_TOTAL_PER_EXECUTION,
     PrCreatedProposalPayload, PrecursorProposalPayload, ProgressionQuestionCriterion, ProposalErrorCode,
     ProposalFieldError, ProposalKind, ProposalSubmissionError, RedispatchProposalPayload, ReviewReportProposalPayload,
@@ -357,6 +357,17 @@ pub fn validate_payload(kind: ProposalKind, payload: &Value) -> Result<Validated
                 }
             }
             reader.finish()?;
+            // Engine-managed marker, kept out of `RunDoneProposalPayload` so a
+            // policy detail does not ripple through every struct literal. The
+            // validator derives it from a within-band `question.answer_type`
+            // file-count report; proposal apply leaves it in place only while
+            // the allowance kill switch is on, and the app reads it to keep an
+            // acknowledged small-overage declaration non-terminal.
+            let file_count_allowance = question
+                .as_ref()
+                .and_then(|question| question.answer_type.small_overage_allowance())
+                .map(|spec| FileCountBypassSpec::new(spec.files, spec.limit))
+                .and_then(|spec| serde_json::to_value(spec).ok());
             let canonical = to_json(&RunDoneProposalPayload {
                 outcome: outcome.unwrap_or(RunDoneOutcome::Blocked),
                 summary: summary.unwrap_or_default(),
@@ -364,6 +375,11 @@ pub fn validate_payload(kind: ProposalKind, payload: &Value) -> Result<Validated
                 queue_ci_evidence,
                 superseded_by,
             });
+            let canonical = with_side_key(
+                canonical,
+                boss_protocol::RUN_DONE_FILE_COUNT_ALLOWANCE_KEY,
+                file_count_allowance,
+            );
             let canonical = with_side_key(canonical, "same_as", same_as.map(Value::String));
             let canonical = with_side_key(
                 canonical,

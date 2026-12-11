@@ -744,13 +744,13 @@ async fn over_limit_split_creates_the_prerequisite_with_no_question() {
 }
 
 #[tokio::test]
-async fn near_limit_clunky_split_asks_split_or_bypass() {
+async fn near_limit_clunky_split_above_allowance_asks_split_or_bypass() {
     let (state, _dir, _, task_id) =
-        parked_task_with_question(file_count_split_payload_with(33, 30, Some("shared generated types"))).await;
+        parked_task_with_question(file_count_split_payload_with(34, 30, Some("shared generated types"))).await;
     let task = question_task(&state, &task_id);
     let question = task.operator_question.expect("near-limit clunky must ask");
-    assert!(question.text.contains("33-file"));
-    assert!(question.text.contains("3 files (10%)"));
+    assert!(question.text.contains("34-file"));
+    assert!(question.text.contains("4 files (13%)"));
     assert!(question.text.contains("shared generated types"));
     assert!(question.text.contains(FILE_COUNT_SPLIT_NAME));
     assert!(question.answer_type.near_limit_clunky_bypass().is_some());
@@ -769,7 +769,7 @@ async fn near_limit_clunky_split_asks_split_or_bypass() {
 async fn near_limit_named_answers_apply_split_or_scoped_bypass() {
     for choice in ["Split", "Bypass limit"] {
         let (state, _dir, old_execution, task_id) =
-            parked_task_with_question(file_count_split_payload_with(33, 30, Some("shared generated types"))).await;
+            parked_task_with_question(file_count_split_payload_with(34, 30, Some("shared generated types"))).await;
         let response = call_with_peer(
             &state,
             None,
@@ -795,7 +795,7 @@ async fn near_limit_named_answers_apply_split_or_scoped_bypass() {
             assert!(created.is_empty());
             assert!(task.description.contains("## Repo owner approval"));
             assert!(
-                task.description.contains("up to 33 files (repository limit 30)"),
+                task.description.contains("up to 34 files (repository limit 30)"),
                 "{}",
                 task.description
             );
@@ -813,14 +813,18 @@ async fn near_limit_named_answers_apply_split_or_scoped_bypass() {
 }
 
 #[tokio::test]
-async fn near_limit_clean_split_creates_the_prerequisite_with_no_question() {
-    let (state, _dir, _, task_id) = parked_task_with_question(file_count_split_payload_with(33, 30, None)).await;
+async fn near_limit_clean_split_above_allowance_creates_the_prerequisite_with_no_question() {
+    let (state, _dir, _, task_id) = parked_task_with_question(file_count_split_payload_with(34, 30, None)).await;
     let task = question_task(&state, &task_id);
     assert!(task.operator_question.is_none());
     assert!(state.work_db.list_operator_questions(&task_id).unwrap().is_empty());
     assert_eq!(task.status, boss_protocol::TaskStatus::Blocked);
     assert_eq!(task.blocked_reason.as_deref(), Some("dependency"));
     assert_eq!(chore_named(&state, &task.product_id, FILE_COUNT_SPLIT_NAME).len(), 1);
+    assert!(
+        task.file_count_allowance.is_none(),
+        "34 files is outside the small-overage allowance"
+    );
 }
 
 #[tokio::test]
@@ -834,6 +838,212 @@ async fn near_limit_boundary_clunky_split_asks_split_or_bypass() {
     assert!(question.answer_type.near_limit_clunky_bypass().is_some());
     assert_eq!(task.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
     assert!(chore_named(&state, &task.product_id, FILE_COUNT_SPLIT_NAME).is_empty());
+}
+
+#[tokio::test]
+async fn small_overage_counts_are_allowed_and_recorded_without_a_split() {
+    for (files, clunky) in [(31, None), (33, Some("shared generated types"))] {
+        let (state, _dir, execution, task_id) = live_chore_execution();
+        prepare_workspace_teardown(&state, &execution);
+        let (proposal, _) = submitted(
+            call_with_peer(
+                &state,
+                Some(std::process::id() as libc::pid_t),
+                submit_request(
+                    &execution,
+                    ProposalKind::RunDone,
+                    file_count_split_payload_with(files, 30, clunky),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(proposal.state, ProposalState::Applied);
+        let reason = proposal.decision_reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains("Small-overage allowance recorded"),
+            "{files} files must take the allowance path: {reason}"
+        );
+        assert!(reason.contains(&format!("{files} / 30 files")), "{reason}");
+        assert!(
+            reason.contains("BYPASS_CHANGE_FILE_COUNT=Small-overage allowance:"),
+            "the worker must receive the exact bypass directive: {reason}"
+        );
+        assert!(
+            proposal.payload_json.contains("file_count_allowance"),
+            "the stored payload must carry the non-terminal marker: {}",
+            proposal.payload_json
+        );
+
+        let task = question_task(&state, &task_id);
+        assert!(task.operator_question.is_none(), "no owner question for {files} files");
+        assert!(
+            chore_named(&state, &task.product_id, FILE_COUNT_SPLIT_NAME).is_empty(),
+            "no prerequisite split for {files} files"
+        );
+        let allowance = task
+            .file_count_allowance
+            .as_ref()
+            .unwrap_or_else(|| panic!("{files} files must record an allowance"));
+        assert_eq!(allowance.files, files);
+        assert_eq!(allowance.limit, 30);
+        assert_eq!(
+            allowance.summary,
+            format!("{files} / 30 files: within small-overage allowance")
+        );
+        let recorded_rows: i64 = state
+            .work_db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM work_item_file_count_allowances WHERE work_item_id = ?1",
+                [&task_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded_rows, 1, "the allowance must be durable on the work item");
+        let stored = state
+            .work_db
+            .list_executions(Some(&task_id))
+            .unwrap()
+            .into_iter()
+            .find(|item| item.id == execution)
+            .unwrap();
+        assert!(
+            !stored.status.is_terminal(),
+            "the allowance acknowledgement must leave the worker running to push"
+        );
+    }
+}
+
+#[tokio::test]
+async fn small_overage_no_coherent_split_is_allowed_without_a_question() {
+    let (state, _dir, execution, task_id) = live_chore_execution();
+    prepare_workspace_teardown(&state, &execution);
+    let payload = json!({"outcome":"blocked", "summary":"The 31-file change is one generated tree", "question":{
+        "answer_type":{"kind":"create_prerequisite_task",
+            "name":"",
+            "brief":"",
+            "file_count_bypass":{"files":31,"limit":30}},
+        "explanation":"Context:\nThe change is one generated tree.\nWhy no split:\nThe generated files cannot land separately.\nYes:\nKeep one PR.\nNo:\nGo find a split.\nRecommendation:\nYes, because the generated tree is one unit."
+    }});
+    let (proposal, _) = submitted(
+        call_with_peer(
+            &state,
+            Some(std::process::id() as libc::pid_t),
+            submit_request(&execution, ProposalKind::RunDone, payload),
+        )
+        .await,
+    );
+    assert_eq!(proposal.state, ProposalState::Applied);
+    assert!(
+        proposal
+            .decision_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Small-overage allowance recorded"),
+        "{}",
+        proposal.decision_reason.as_deref().unwrap_or_default()
+    );
+    let task = question_task(&state, &task_id);
+    assert!(task.operator_question.is_none());
+    assert_eq!(
+        task.file_count_allowance.as_ref().map(|allowance| allowance.files),
+        Some(31)
+    );
+    assert!(chore_named(&state, &task.product_id, FILE_COUNT_SPLIT_NAME).is_empty());
+}
+
+#[tokio::test]
+async fn small_overage_revision_growth_past_the_band_takes_the_split_path() {
+    let (state, _dir, execution, revision_id) =
+        parked_task_with_question_route(file_count_split_payload_with(31, 30, None), true, None).await;
+    let revision = question_task(&state, &revision_id);
+    assert_eq!(
+        revision.file_count_allowance.as_ref().map(|a| a.files),
+        Some(31),
+        "the first in-band revision report records the allowance on the revision"
+    );
+    let root_id = revision.parent_task_id.clone().expect("revision has a chain root");
+    assert_eq!(
+        question_task(&state, &root_id)
+            .file_count_allowance
+            .as_ref()
+            .map(|a| a.files),
+        Some(31),
+        "the allowance rolls up to the PR-owning chain root"
+    );
+
+    submitted(
+        call_with_peer(
+            &state,
+            Some(std::process::id() as libc::pid_t),
+            submit_request(
+                &execution,
+                ProposalKind::RunDone,
+                file_count_split_payload_with(34, 30, None),
+            ),
+        )
+        .await,
+    );
+
+    let revision = question_task(&state, &revision_id);
+    assert_eq!(revision.status, boss_protocol::TaskStatus::Blocked);
+    assert_eq!(revision.blocked_reason.as_deref(), Some("dependency"));
+    assert!(
+        revision.file_count_allowance.is_none(),
+        "an out-of-band observation clears the revision allowance"
+    );
+    assert!(
+        question_task(&state, &root_id).file_count_allowance.is_none(),
+        "an out-of-band observation clears the PR root allowance"
+    );
+    assert_eq!(
+        chore_named(&state, &revision.product_id, FILE_COUNT_SPLIT_NAME).len(),
+        1,
+        "34 files must take the existing prerequisite split path"
+    );
+}
+
+#[tokio::test]
+async fn small_overage_kill_switch_restores_the_split_path() {
+    let (state, _dir, execution, task_id) = live_chore_execution();
+    prepare_workspace_teardown(&state, &execution);
+    state
+        .feature_flags
+        .set("file_count_small_overage_allowance", false)
+        .unwrap();
+    let (proposal, _) = submitted(
+        call_with_peer(
+            &state,
+            Some(std::process::id() as libc::pid_t),
+            submit_request(
+                &execution,
+                ProposalKind::RunDone,
+                file_count_split_payload_with(31, 30, None),
+            ),
+        )
+        .await,
+    );
+    assert!(
+        !proposal.payload_json.contains("file_count_allowance"),
+        "flag-off payloads must not retain the allowance marker: {}",
+        proposal.payload_json
+    );
+    let task = question_task(&state, &task_id);
+    assert!(task.file_count_allowance.is_none());
+    assert_eq!(task.status, boss_protocol::TaskStatus::Blocked);
+    assert_eq!(task.blocked_reason.as_deref(), Some("dependency"));
+    assert_eq!(chore_named(&state, &task.product_id, FILE_COUNT_SPLIT_NAME).len(), 1);
+    assert!(state.work_db.list_operator_questions(&task_id).unwrap().is_empty());
+    let allowance_rows: i64 = state
+        .work_db
+        .connect()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM work_item_file_count_allowances", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(allowance_rows, 0, "the kill switch must write no allowance rows");
 }
 
 #[tokio::test]
