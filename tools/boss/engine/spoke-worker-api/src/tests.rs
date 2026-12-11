@@ -1514,13 +1514,14 @@ async fn allowance_acknowledgement_reaches_cli_and_reopens_capture() {
     assert!(acknowledged_text.contains(directive));
     assert!(acknowledged_text.contains("Then push and declare `delivered`"));
     assert!(!acknowledged_text.contains("You may finish this turn and park"));
-    let journal = gateway.journal.lock().unwrap();
-    let (_, state) = super::state(&journal, &identity(&execution)).unwrap();
-    assert!(
-        state.capture.captured.is_empty(),
-        "later delivery must capture the worker's new outputs"
-    );
-    drop(journal);
+    {
+        let journal = gateway.journal.lock().unwrap();
+        let (_, state) = super::state(&journal, &identity(&execution)).unwrap();
+        assert!(
+            state.capture.captured.is_empty(),
+            "later delivery must capture the worker's new outputs"
+        );
+    }
     task.abort();
     let _ = task.await;
 }
