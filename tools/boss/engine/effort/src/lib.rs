@@ -258,6 +258,9 @@ pub enum EffortResolutionSource {
     /// The resolved driver or model exposes no effort knob (for example Kiro
     /// `amazon-ergo` or a driver whose `effort_value_for_level` returns `None`).
     NoEffortKnob,
+    /// Exact effort value recovered from a historical `pane_spawned` event
+    /// written before dispatch events carried an explicit `effort_source`.
+    HistoricalDispatchEvent,
 }
 
 impl EffortResolutionSource {
@@ -272,6 +275,7 @@ impl EffortResolutionSource {
             Self::ReviewGuideProfile => "review_guide_profile",
             Self::DriverDefault => "driver_default",
             Self::NoEffortKnob => "no_effort_knob",
+            Self::HistoricalDispatchEvent => "dispatch_event",
         }
     }
 }

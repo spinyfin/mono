@@ -5,6 +5,8 @@ use super::*;
 pub(crate) const RUN_EXPERIMENT_MATCHES_MIGRATION_ID: &str = "20261203_0653_run_experiment_matches";
 pub(crate) const EXECUTION_AND_COORDINATOR_EFFORT_MIGRATION_ID: &str = "20261209_2358_execution_and_coordinator_effort";
 
+const EXECUTION_EFFORT_DISPATCH_BACKFILL_METADATA_KEY: &str = "execution_effort_dispatch_backfill_migration";
+
 pub(crate) fn migrate_run_experiment_matches(conn: &Connection) -> Result<()> {
     if !crate::schema_init::table_has_column(conn, "work_runs", "experiment_matches")? {
         conn.execute_batch("ALTER TABLE work_runs ADD COLUMN experiment_matches TEXT")?;
@@ -91,7 +93,8 @@ pub struct ExecutionLaunchRecord<'a> {
     pub effort_value: Option<&'a str>,
     /// Which resolution path produced [`Self::effort_value`] (e.g.
     /// `"effort_level"`, `"design_xhigh_override"`, `"review_profile"`,
-    /// `"driver_default"`, `"no_effort_knob"`).
+    /// `"driver_default"`, `"no_effort_knob"`, or the historical recovery
+    /// source `"dispatch_event"`).
     pub effort_source: Option<&'a str>,
     /// Canonical text of the experiment arm set this launch ran under
     /// (`boss_feature_flags::ExperimentArmSet::encode`): a JSON object from
@@ -431,6 +434,26 @@ impl WorkDb {
             })
         })?;
         collect_rows(rows)
+    }
+
+    /// Whether the one-time dispatch-event backfill has completed for the
+    /// currently applied effort migration. Rows without exact evidence remain
+    /// NULL; the marker prevents every engine start from rescanning them and
+    /// rereading the full dispatch stream.
+    pub fn execution_effort_backfill_complete(&self) -> Result<bool> {
+        Ok(self
+            .get_metadata(EXECUTION_EFFORT_DISPATCH_BACKFILL_METADATA_KEY)?
+            .as_deref()
+            == Some(EXECUTION_AND_COORDINATOR_EFFORT_MIGRATION_ID))
+    }
+
+    /// Record that the dispatch-event backfill has made a complete pass for
+    /// the currently applied effort migration.
+    pub fn mark_execution_effort_backfill_complete(&self) -> Result<()> {
+        self.set_metadata(
+            EXECUTION_EFFORT_DISPATCH_BACKFILL_METADATA_KEY,
+            EXECUTION_AND_COORDINATOR_EFFORT_MIGRATION_ID,
+        )
     }
 
     /// Apply an exact historical backfill update to `work_executions` only when
