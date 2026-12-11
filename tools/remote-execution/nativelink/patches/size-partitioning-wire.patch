@@ -118,7 +118,7 @@ diff --git a/nativelink-store/src/size_partitioning_store.rs b/nativelink-store/
 diff --git a/nativelink-store/tests/zstd_store_test.rs b/nativelink-store/tests/zstd_store_test.rs
 --- a/nativelink-store/tests/zstd_store_test.rs
 +++ b/nativelink-store/tests/zstd_store_test.rs
-@@ -2404,3 +2404,172 @@
+@@ -2402,3 +2402,170 @@
      }
      Ok(())
  }
@@ -146,7 +146,7 @@ diff --git a/nativelink-store/tests/zstd_store_test.rs b/nativelink-store/tests/
 +        .wire_compression_store()
 +        .expect("transparent router capability");
 +    for size in [THRESHOLD - 1, THRESHOLD, THRESHOLD + 1] {
-+        let data = vec![b'x'; size as usize];
++        let data = vec![b'x'; usize::try_from(size).unwrap()];
 +        let digest = digest_for(&data);
 +        let mid = data.len() / 2;
 +        let mut frames = zstd::stream::encode_all(&data[..mid], 1).unwrap();
@@ -263,7 +263,7 @@ diff --git a/nativelink-store/tests/zstd_store_test.rs b/nativelink-store/tests/
 +        })));
 +    }
 +    let store_spec = StoreSpec::SizePartitioning(Box::new(SizePartitioningSpec {
-+        size: 1048576,
++        size: 1_048_576,
 +        upper_store: leaves.pop().unwrap(),
 +        lower_store: leaves.pop().unwrap(),
 +    }));
@@ -271,10 +271,8 @@ diff --git a/nativelink-store/tests/zstd_store_test.rs b/nativelink-store/tests/
 +    let mut builder = HealthRegistryBuilder::new("cas");
 +    let _store = store_factory(&store_spec, &store_manager, Some(&mut builder)).await?;
 +    let registry = builder.build();
-+    let statuses: Vec<_> = futures::StreamExt::collect(
-+        registry.health_status_report(&std::time::Duration::from_secs(5)),
-+    )
-+    .await;
++    let statuses: Vec<_> =
++        futures::StreamExt::collect(registry.health_status_report(&Duration::from_secs(5))).await;
 +    assert_eq!(
 +        statuses.len(),
 +        2,

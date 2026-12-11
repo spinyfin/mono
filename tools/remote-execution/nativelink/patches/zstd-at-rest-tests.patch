@@ -11,7 +11,7 @@ diff --git a/nativelink-store/tests/zstd_store_test.rs b/nativelink-store/tests/
 new file mode 100644
 --- /dev/null
 +++ b/nativelink-store/tests/zstd_store_test.rs
-@@ -0,0 +1,2406 @@
+@@ -0,0 +1,2404 @@
 +// Copyright 2026 The NativeLink Authors. All rights reserved.
 +//
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
@@ -2400,10 +2400,8 @@ new file mode 100644
 +    let mut builder = HealthRegistryBuilder::new("cas");
 +    let _store = store_factory(&store_spec, &store_manager, Some(&mut builder)).await?;
 +    let registry = builder.build();
-+    let statuses: Vec<_> = futures::StreamExt::collect(
-+        registry.health_status_report(&std::time::Duration::from_secs(5)),
-+    )
-+    .await;
++    let statuses: Vec<_> =
++        futures::StreamExt::collect(registry.health_status_report(&Duration::from_secs(5))).await;
 +    assert_eq!(
 +        statuses.len(),
 +        1,
