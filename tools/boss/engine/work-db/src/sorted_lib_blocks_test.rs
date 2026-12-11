@@ -24,7 +24,10 @@ fn section_between<'a>(src: &'a str, start_marker: &str, end_marker: Option<&str
 
 #[test]
 fn lib_mod_declarations_are_contiguous_and_sorted() {
-    let src = include_str!("lib.rs");
+    lib_mod_declarations_are_contiguous_and_sorted_in(include_str!("lib.rs"));
+}
+
+fn lib_mod_declarations_are_contiguous_and_sorted_in(src: &str) {
     let block = section_between(src, "// ---- module tree ----", Some("// ---- local re-exports ----"));
 
     let mut mods = Vec::new();
@@ -35,6 +38,7 @@ fn lib_mod_declarations_are_contiguous_and_sorted() {
         }
         let name = trimmed
             .strip_prefix("pub ")
+            .or_else(|| trimmed.strip_prefix("pub(crate) "))
             .unwrap_or(trimmed)
             .strip_prefix("mod ")
             .and_then(|s| s.strip_suffix(';'))
@@ -47,8 +51,7 @@ fn lib_mod_declarations_are_contiguous_and_sorted() {
         mods.push(name);
     }
 
-    assert_eq!(mods.first(), Some(&"answer_actions"));
-    assert_eq!(mods.last(), Some(&"workitems"));
+    assert!(!mods.is_empty(), "declaration block looks empty or truncated");
 
     let mut expected = mods.clone();
     expected.sort_unstable();
@@ -61,7 +64,10 @@ fn lib_mod_declarations_are_contiguous_and_sorted() {
 
 #[test]
 fn lib_local_pub_uses_are_contiguous_and_sorted() {
-    let src = include_str!("lib.rs");
+    lib_local_pub_uses_are_contiguous_and_sorted_in(include_str!("lib.rs"));
+}
+
+fn lib_local_pub_uses_are_contiguous_and_sorted_in(src: &str) {
     let block = section_between(
         src,
         "// ---- local re-exports ----",
@@ -98,8 +104,7 @@ fn lib_local_pub_uses_are_contiguous_and_sorted() {
     }
     assert!(!in_multiline_stmt, "unterminated `pub use` statement in lib.rs");
 
-    assert_eq!(reexport_mods.first(), Some(&"attachments"));
-    assert_eq!(reexport_mods.last(), Some(&"unverified_local_workers"));
+    assert!(!reexport_mods.is_empty(), "declaration block looks empty or truncated");
 
     let mut expected = reexport_mods.clone();
     expected.sort_unstable();
@@ -112,7 +117,10 @@ fn lib_local_pub_uses_are_contiguous_and_sorted() {
 
 #[test]
 fn lib_test_mods_are_sorted() {
-    let src = include_str!("lib.rs");
+    lib_test_mods_are_sorted_in(include_str!("lib.rs"));
+}
+
+fn lib_test_mods_are_sorted_in(src: &str) {
     let block = section_between(src, "// ---- test support and unit tests ----", None);
 
     let test_mods: Vec<&str> = block
@@ -123,8 +131,7 @@ fn lib_test_mods_are_sorted() {
         })
         .collect();
 
-    assert_eq!(test_mods.first(), Some(&"answer_proposed_edit_tests"));
-    assert_eq!(test_mods.last(), Some(&"tests"));
+    assert!(!test_mods.is_empty(), "declaration block looks empty or truncated");
 
     let mut expected = test_mods.clone();
     expected.sort_unstable();
@@ -133,4 +140,123 @@ fn lib_test_mods_are_sorted() {
         "`#[cfg(test)] mod` declarations in lib.rs are not in alphabetical order. \
          Insert new test modules in sorted position (do not append to the end)."
     );
+}
+
+fn module_name(line: &str) -> Option<&str> {
+    let name = line
+        .strip_prefix("pub ")
+        .or_else(|| line.strip_prefix("pub(crate) "))
+        .unwrap_or(line)
+        .strip_prefix("mod ")?
+        .strip_suffix(';')?;
+    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some(name)
+}
+
+fn validate_item_sections(src: &str) -> Result<(), String> {
+    let lines: Vec<_> = src.lines().collect();
+    let marker = |text| {
+        lines
+            .iter()
+            .position(|line| *line == text)
+            .expect("missing section marker")
+    };
+    let modules = marker("// ---- module tree ----");
+    let exports = marker("// ---- local re-exports ----");
+    let internal = marker("// ---- crate-internal re-exports ----");
+    let tests = marker("// ---- test support and unit tests ----");
+    assert!(modules < exports && exports < internal && internal < tests);
+    let names: std::collections::HashSet<_> = lines.iter().filter_map(|line| module_name(line)).collect();
+    for (index, line) in lines.iter().enumerate() {
+        // Attributes belong to the following item, including doc(hidden) on test support.
+        let attributes: Vec<_> = lines[..index]
+            .iter()
+            .rev()
+            .take_while(|line| line.starts_with("#["))
+            .copied()
+            .collect();
+        let test_gated = attributes.contains(&"#[cfg(test)]")
+            || attributes.contains(&"#[cfg(any(test, feature = \"test-support\"))]");
+        if module_name(line).is_some() {
+            let in_module_tree = modules < index && index < exports && !test_gated;
+            let in_test_tail = index > tests
+                && if line.starts_with("mod ") {
+                    lines.get(index - 1) == Some(&"#[cfg(test)]")
+                } else {
+                    test_gated
+                };
+            if !in_module_tree && !in_test_tail {
+                return Err(format!(
+                    "module outside its expected section or missing test gate: {line}"
+                ));
+            }
+        }
+        if let Some((module, _)) = line.strip_prefix("pub use ").and_then(|rest| rest.split_once("::"))
+            && names.contains(module)
+        {
+            let in_exports = exports < index && index < internal && !test_gated;
+            let in_test_tail = index > tests && test_gated;
+            if !in_exports && !in_test_tail {
+                return Err(format!(
+                    "local re-export outside its expected section or missing test gate: {line}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn lib_items_stay_in_their_sections() {
+    validate_item_sections(include_str!("lib.rs")).unwrap();
+}
+
+#[test]
+fn section_guard_rejects_misplaced_items() {
+    let src = include_str!("lib.rs");
+    for declaration in [
+        "mod misplaced;",
+        "pub mod misplaced;",
+        "pub(crate) mod misplaced;",
+        "pub use attentions::Example;",
+    ] {
+        let misplaced = format!("{declaration}\n{src}");
+        assert!(
+            validate_item_sections(&misplaced).is_err(),
+            "accepted prefix: {declaration}"
+        );
+    }
+    for declaration in [
+        "pub use attentions::Example;",
+        "mod workitems_tests;",
+        "pub mod misplaced;",
+    ] {
+        let misplaced = format!("{src}\n{declaration}\n");
+        assert!(
+            validate_item_sections(&misplaced).is_err(),
+            "accepted tail: {declaration}"
+        );
+    }
+}
+
+#[test]
+fn section_guard_accepts_new_boundary_items() {
+    let src = include_str!("lib.rs")
+        .replace("// ---- module tree ----", "// ---- module tree ----\nmod aaa_first;")
+        .replace(
+            "// ---- local re-exports ----",
+            "mod zzz_last;\n// ---- local re-exports ----\npub use aaa_first::First;",
+        )
+        .replace(
+            "// ---- crate-internal re-exports ----",
+            "pub use zzz_last::Last;\n// ---- crate-internal re-exports ----",
+        )
+        .replace(
+            "#[cfg(test)]\nmod answer_proposed_edit_tests;",
+            "#[cfg(test)]\nmod aaa_tests;\n#[cfg(test)]\nmod answer_proposed_edit_tests;",
+        );
+    let src = format!("{src}\n#[cfg(test)]\nmod zzz_tests;\n");
+    validate_item_sections(&src).unwrap();
+    lib_mod_declarations_are_contiguous_and_sorted_in(&src);
+    lib_local_pub_uses_are_contiguous_and_sorted_in(&src);
+    lib_test_mods_are_sorted_in(&src);
 }
