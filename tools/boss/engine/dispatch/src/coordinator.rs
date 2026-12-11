@@ -919,6 +919,58 @@ pub struct ExecutionCoordinator {
     forced_execution_lookup_error: std::sync::Mutex<Option<String>>,
 }
 
+/// Build the `pane_spawned.details.spawn_config` object for one resolved
+/// launch. Both the leased run path (`run.rs`) and the leaseless progression
+/// path (`progression_spawn.rs`) emit this exact shape. The startup effort
+/// backfill parses these keys, so the two writers must not drift.
+fn spawn_config_event_json(spawn: &boss_engine_effort::SpawnConfig) -> serde_json::Value {
+    serde_json::json!({
+        "effort_level": spawn.effort_level.map(|level| level.as_str()),
+        "effort_value": spawn.persisted_effort_value(),
+        "effort_source": spawn.effort_source.as_str(),
+        // The capability signal is what actually picked the model for any
+        // classified row, so the dispatch stream has to carry it to answer
+        // *why* this model — without it, an Opus spawn on a `small` row
+        // looks like a bug. `null` means the row was unclassified and the
+        // legacy kind-floor / effort-table path chose instead.
+        "reasoning": spawn.reasoning.map(|mode| mode.as_str()),
+        "model": spawn.model,
+        "model_source": spawn.model_source.as_str(),
+        "driver": spawn.driver,
+        "driver_source": spawn.driver_source.as_str(),
+        "prompt_addendum_applied": spawn.prompt_addendum.is_some(),
+        // Which arm of each running experiment this launch's family was in;
+        // `{}` when none was running and null when the runner does not run
+        // experiments.
+        "experiment_arms": spawn
+            .experiment_arms
+            .as_deref()
+            .and_then(|arms| serde_json::from_str::<serde_json::Value>(arms).ok()),
+        // Where a treated launch's terse-output directive was delivered
+        // (`instructions` or `prompt`); null when the launch carried no
+        // directive.
+        "worker_output_channel": spawn.worker_output_channel,
+    })
+}
+
+/// Build the durable launch record for `execution_id` from a resolved spawn.
+/// Shared by the leased and progression spawn paths so the persisted tuple
+/// stays identical to the `spawn_config` event payload.
+fn launch_record<'a>(
+    execution_id: &'a str,
+    spawn: &'a boss_engine_effort::SpawnConfig,
+) -> crate::work::ExecutionLaunchRecord<'a> {
+    crate::work::ExecutionLaunchRecord::builder()
+        .execution_id(execution_id)
+        .driver(&spawn.driver)
+        .model(&spawn.model)
+        .maybe_effort_level(spawn.effort_level)
+        .maybe_effort_value(spawn.persisted_effort_value())
+        .effort_source(spawn.effort_source.as_str())
+        .maybe_experiment_arms(spawn.experiment_arms.as_deref())
+        .build()
+}
+
 mod allocation_refusal;
 mod blocked_workspace;
 mod config;
