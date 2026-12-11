@@ -19,16 +19,6 @@
     "anchor": "risks--open-questions"
   },
   {
-    "question_type": "multiple_choice",
-    "prompt": "What share of work should the first Kiro trial take? The share is fixed when the trial is declared, and changing it later means declaring a new trial. A smaller share takes longer to reach a readable result: at 10%, about 150 eligible pull request families are needed for the first comparison.",
-    "choices": [
-      "10% of implementation work at trivial, small and medium effort with standard reasoning (recommended)",
-      "5% of the same work",
-      "20% of the same work"
-    ],
-    "anchor": "risks--open-questions"
-  },
-  {
     "question_type": "yes_no",
     "prompt": "Should post-merge review, automation triage and progression be treated as background work, which runs only when a driver has spare capacity and waits otherwise (recommended)? Today the queue treats them like new work. No means they compete with new implementation work for paced capacity.",
     "anchor": "risks--open-questions"
