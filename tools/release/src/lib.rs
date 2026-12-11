@@ -11,6 +11,9 @@ mod config;
 mod decision;
 mod draft_claim;
 mod draft_recovery;
+#[cfg(test)]
+mod fake_github;
+mod release_api;
 mod release_state;
 mod runner;
 mod version;
