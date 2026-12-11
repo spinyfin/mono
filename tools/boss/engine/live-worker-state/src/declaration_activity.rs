@@ -53,6 +53,7 @@ impl LiveWorkerStateRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boss_protocol::WorkerEvent;
 
     #[test]
     fn late_hook_refreshes_silence_without_rewinding_the_stop_boundary() {

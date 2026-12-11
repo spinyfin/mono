@@ -1,5 +1,5 @@
 use super::*;
-use boss_protocol::StopReason;
+use boss_protocol::{ExecutionKind, LiveWorkerMetadata, SessionStartSource, StopReason, WorkItemBinding, WorkerEvent};
 
 #[path = "tests/revival_tests.rs"]
 mod revival_tests;
