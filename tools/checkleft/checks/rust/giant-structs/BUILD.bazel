@@ -19,6 +19,7 @@ rust_library(
     ] + all_crate_deps(proc_macro = True),
     visibility = ["//tools/checkleft/preinstalled-bundle:__pkg__"],
     deps = [
+        "//tools/checkleft/checks/rust/giant-structs-common:rust_giant_structs_common",
         "//tools/checkleft/sdk:checkleft_check_sdk",
         "@mono_crates//:serde_json-1.0.154",
         "@mono_crates//:syn-2.0.117",
@@ -38,6 +39,7 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//tools/checkleft/checks/rust/giant-structs-common:rust_giant_structs_common",
         "//tools/checkleft/sdk:checkleft_check_sdk",
         "@mono_crates//:serde_json-1.0.154",
         "@mono_crates//:syn-2.0.117",

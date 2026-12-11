@@ -17,6 +17,7 @@ name = "checkleft_rust_giant_structs_use_builder"
 
 [dependencies]
 checkleft-check-sdk = { path = "../../../sdk" }
+checkleft-rust-giant-structs-common = { path = "../giant-structs-common" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 syn = { workspace = true }
