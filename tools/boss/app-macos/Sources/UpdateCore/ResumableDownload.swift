@@ -34,6 +34,8 @@ enum AssetDownloadError: Error, LocalizedError, Equatable {
     case httpStatus(Int)
     /// The response ended before `expected` bytes arrived.
     case incompleteBody(expected: Int, received: Int)
+    /// Bytes kept arriving too slowly for the inactivity timeout to detect a stall.
+    case slowConnection(bytesPerSecond: Int)
     /// The server kept contradicting the partial download (different artifact each
     /// time), so continuing it was abandoned.
     case unstableArtifact(String)
@@ -48,6 +50,8 @@ enum AssetDownloadError: Error, LocalizedError, Equatable {
             return "the server answered HTTP \(status)"
         case .incompleteBody(let expected, let received):
             return "the connection ended after \(received) of \(expected) bytes"
+        case .slowConnection(let rate):
+            return "the connection slowed to \(rate) bytes/s"
         case .unstableArtifact(let detail):
             return "the release file kept changing while it downloaded (\(detail))"
         case .retriesExhausted(let retries, let percent, let lastError):
@@ -82,7 +86,7 @@ enum AssetDownloadError: Error, LocalizedError, Equatable {
         guard let downloadError = error as? AssetDownloadError else { return false }
         switch downloadError {
         case .httpStatus(let status): return isRetryableStatus(status)
-        case .incompleteBody: return true
+        case .incompleteBody, .slowConnection: return true
         case .unstableArtifact, .retriesExhausted, .storage: return false
         }
     }
@@ -346,8 +350,8 @@ enum RangeResponseRules {
 struct ResumableTransfer: Sendable {
     let store: PartialDownloadStore
     let policy: DownloadRetryPolicy
-    /// Inactivity timeout for one request; a stalled link fails (and is retried)
-    /// instead of hanging.
+    /// Inactivity timeout and throughput measurement window for one request. A
+    /// silent or sustained trickling connection fails and resumes on a new session.
     let stallTimeout: TimeInterval
     /// Waits between retries. Injectable so tests don't sleep.
     let sleep: @Sendable (TimeInterval) async throws -> Void

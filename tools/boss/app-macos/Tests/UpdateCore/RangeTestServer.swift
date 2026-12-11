@@ -25,6 +25,10 @@ final class RangeTestServer: @unchecked Sendable {
         var body = Data()
         /// Send only this many body bytes, then close the connection.
         var dropAfter: Int?
+        var chunkSize = 8 * 1024
+        var chunkDelayMicroseconds: UInt32 = 300
+        /// Send this prefix at full speed before applying the per-chunk delay.
+        var unpacedPrefix = 0
     }
 
     /// Called once per request with the request's 0-based index.
@@ -121,10 +125,12 @@ final class RangeTestServer: @unchecked Sendable {
         // what it has read so far, so a drop only loses the bytes still in flight.
         var offset = 0
         while offset < sendable.count {
-            let end = min(offset + 8 * 1024, sendable.count)
+            let end = min(offset + response.chunkSize, sendable.count)
             guard send(sendable.subdata(in: offset..<end), to: client) else { return }
             offset = end
-            usleep(300)
+            if offset >= response.unpacedPrefix, response.chunkDelayMicroseconds > 0 {
+                usleep(response.chunkDelayMicroseconds)
+            }
         }
         // Hold the connection open briefly before cutting it, so URLSession has time to
         // hand the delegate everything already on the wire (it can otherwise discard

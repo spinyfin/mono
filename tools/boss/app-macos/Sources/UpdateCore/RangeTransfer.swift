@@ -54,10 +54,13 @@ enum RangeTransfer {
 
         let delegate = RangeAttemptDelegate(
             partFile: partFile, offset: offset, expectedSize: expectedSize,
-            etag: etag, lastModified: lastModified,
+            etag: etag, lastModified: lastModified, stallTimeout: stallTimeout,
             onValidators: onValidators, onBytes: onBytes)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = stallTimeout
+        configuration.waitsForConnectivity = false
+        // Each attempt owns its session; cancelling a degraded connection must not
+        // return it to a shared pool for the Range retry to reuse.
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         let task = session.dataTask(with: request)
         return await withTaskCancellationHandler {
@@ -78,6 +81,7 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
     private let storedLastModified: String?
     private let onValidators: @Sendable (String?, String?) -> Void
     private let onBytes: @Sendable (Int) -> Void
+    private let stallTimeout: TimeInterval
 
     private let lock = NSLock()
     private var handle: FileHandle?
@@ -87,9 +91,13 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
     private var base = 0
     private var continuation: CheckedContinuation<RangeAttemptReport, Never>?
     private var session: URLSession?
+    private var watchdog: DispatchSourceTimer?
+    private var windowStarted: TimeInterval = 0
+    private var windowBytes = 0
 
     init(
         partFile: URL, offset: Int, expectedSize: Int, etag: String?, lastModified: String?,
+        stallTimeout: TimeInterval,
         onValidators: @escaping @Sendable (String?, String?) -> Void,
         onBytes: @escaping @Sendable (Int) -> Void
     ) {
@@ -100,6 +108,7 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
         self.storedLastModified = lastModified
         self.onValidators = onValidators
         self.onBytes = onBytes
+        self.stallTimeout = stallTimeout
     }
 
     func start(
@@ -155,6 +164,7 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
             completionHandler(.cancel)
             return
         }
+        startWatchdog(task: dataTask)
         completionHandler(.allow)
     }
 
@@ -185,6 +195,8 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
         let report = RangeAttemptReport(end: end, mode: mode, bytesReceived: received)
         let pending = continuation
         continuation = nil
+        watchdog?.cancel()
+        watchdog = nil
         let toInvalidate = self.session
         self.session = nil
         lock.unlock()
@@ -193,6 +205,43 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
     }
 
     // MARK: Helpers
+
+    /// URLSession's request timeout resets whenever bytes arrive. A connection
+    /// trickling below 64 KiB/s therefore needs a separate, monotonic measurement
+    /// window (30 seconds in production) to trigger a Range retry on a new session.
+    private func startWatchdog(task: URLSessionDataTask) {
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.schedule(deadline: .now() + stallTimeout, repeating: stallTimeout)
+        timer.setEventHandler { [weak self, weak task] in
+            guard let self, let task else { return }
+            self.checkThroughput(task: task)
+        }
+        lock.lock()
+        windowStarted = ProcessInfo.processInfo.systemUptime
+        windowBytes = received
+        watchdog = timer
+        timer.resume()
+        lock.unlock()
+    }
+
+    private func checkThroughput(task: URLSessionDataTask) {
+        lock.lock()
+        guard continuation != nil, decidedEnd == nil else { lock.unlock(); return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - windowStarted
+        let rate = Double(received - windowBytes) / max(elapsed, 0.001)
+        let complete = expectedSize > 0 && base + received >= expectedSize
+        let stalled = rate < 64 * 1024 && !complete
+        if stalled {
+            // Preserve this cause: URLSession reports .cancelled after we cancel,
+            // but the retry loop must distinguish recovery from user cancellation.
+            decidedEnd = .failed(AssetDownloadError.slowConnection(bytesPerSecond: Int(rate)))
+        }
+        windowStarted = now
+        windowBytes = received
+        lock.unlock()
+        if stalled { task.cancel() }
+    }
 
     private func decide(_ end: RangeAttemptReport.End) {
         lock.lock()
