@@ -901,7 +901,7 @@ mod tests {
         };
         assert!(review.summary.contains("private Rust function body"));
         assert!(!review.summary.contains("public API"));
-        assert!(review.primary_concern.contains("private Rust function body"));
+        assert!(review.primary_concern.unwrap().contains("private Rust function body"));
     }
 
     #[test]
