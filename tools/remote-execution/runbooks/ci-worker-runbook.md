@@ -1509,7 +1509,7 @@ Start every new host's `bazel-any` agents on `queue=bazel-any-test`, smoke-test,
 
 ### Hub at-rest compression maintenance window
 
-The Linux gated release also carries the separate hub artifact `1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning`. It ships inert until the repo owner follows the [hub release procedure](../nativelink/release/README.md#hub-zstd-cas-rollout) after reviewing the gated release's tests, during a quiet maintenance window. The worker approval does not install or restart the hub. Repository validation does not run a release or contact hosts.
+The Linux gated release also carries the separate hub artifact `1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning.compressed-flow`. It ships inert until the repo owner follows the [hub release procedure](../nativelink/release/README.md#hub-zstd-cas-rollout) after reviewing the gated release's tests, during a quiet maintenance window. The worker approval does not install or restart the hub. Repository validation does not run a release or contact hosts.
 
 The hub routes digests below 1 MiB to a 300 GB small CAS and all others to a large CAS, both zstd over filesystem with compressed passthrough. New `cas-zstd-small-{content,tmp,stage}-v1` and `cas-zstd-large-{content,tmp,stage}-v1` directories on `/mnt/cache` start cold. Keep the previous unpartitioned zstd and raw directories untouched. AC grows from 5 GB to 20 GB at the same path. Client/worker compression flags and slots stay unchanged.
 

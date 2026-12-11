@@ -62,7 +62,7 @@ case "${1:-}" in
     # uploaded via artifact_paths on the step.
     # Releases retain recipe-specific sources; verification has a bounded,
     # separately locked source path and keeps the same Bazel output base.
-    recipe="$(python3 -c 'import hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]); h=hashlib.sha256(); [h.update(f.read_bytes()) for f in [p/"build-worker.sh", p/"macos-worker-info.plist", p/"release/macos_metadata.py", *sorted((p/"patches").glob("*.patch"))]]; print(h.hexdigest())' "${release}/..")"
+    recipe="$(python3 -c 'import hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]); h=hashlib.sha256(); [h.update(f.read_bytes()) for f in [p/"build-worker.sh", p/"hub.json5", p/"macos-worker-info.plist", p/"release/macos_metadata.py", *sorted((p/"patches").glob("*.patch"))]]; print(h.hexdigest())' "${release}/..")"
     source_dir="${HOME}/.cache/nativelink-release/${target}/${recipe}"
     if [[ "${1}" == verify ]]; then
       source_dir="${HOME}/.cache/nativelink-verify/${target}/source"

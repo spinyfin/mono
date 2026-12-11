@@ -277,6 +277,7 @@ sh_test(
         "nativelink/nativelink-macos-hub-health.service",
         "nativelink/nativelink-macos-hub-health.timer",
         "nativelink/nativelink-worker-slots-exporter.service",
+        "nativelink/patches/compressed-upload-flow-control.patch",
         "nativelink/patches/compressed-upload-restart.patch",
         "nativelink/patches/duration-histogram-buckets.patch",
         "nativelink/patches/local-network-probe.patch",

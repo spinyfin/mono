@@ -71,6 +71,7 @@ def hub_fixture(test, root):
     recipe = root / "recipe"
     recipe.mkdir()
     shutil.copytree(SOURCE / "patches", recipe / "patches")
+    shutil.copyfile(SOURCE / "hub.json5", recipe / "hub.json5")
     text = (SOURCE / "build-worker.sh").read_text()
     test.assertIn('NATIVELINK_COMMIT="37f3b206a8e6d55613abae2b18a0665fff24e096"', text)
     text = re.sub(r'^NATIVELINK_REPOSITORY=.*$', f'NATIVELINK_REPOSITORY="{base.as_uri()}"', text, flags=re.M)
@@ -138,8 +139,10 @@ class HubCompressionTests(unittest.TestCase):
             for _ in range(2):
                 result = prepare()
                 self.assertEqual(result.returncode, 0, result.stdout)
-            self.assertIn('version = "1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning"',
+            self.assertIn('version = "1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning.compressed-flow"',
                           (checkout / "BUILD.bazel").read_text())
+            self.assertEqual((checkout / "nativelink-service/tests/data/mono-hub.json5").read_bytes(),
+                             (SOURCE / "hub.json5").read_bytes())
             service = (checkout / "nativelink-service/src/bytestream_server.rs").read_text()
             self.assertIn("instance.store.wire_compression_store()", service)
             self.assertIn("let committed_size = if wire_compressor == compressor::Value::Identity", service)

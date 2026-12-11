@@ -159,6 +159,7 @@ class PipelineTest(unittest.TestCase):
         release = self.root / 'tools/remote-execution/nativelink/release'
         release.mkdir(parents=True)
         (release.parent / 'macos-worker-info.plist').touch()
+        (release.parent / 'hub.json5').touch()
         (release / 'macos_metadata.py').touch()
         commands = self.root / 'commands'
         commands.mkdir()
