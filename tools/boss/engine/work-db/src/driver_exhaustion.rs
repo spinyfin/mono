@@ -429,43 +429,25 @@ pub(crate) struct AvailableDrivers<'a> {
     pub exhausted: Vec<String>,
 }
 
-/// Conservative quota gate for `agy-3p`: until quiet-account bracketed
-/// verification rules out auxiliary Gemini consumption, `agy-3p` inherits
-/// any `agy` exhaustion or probe hold in addition to its own. Fan-out still
-/// records `3p-*` windows on the `agy-3p` entry; this overlay covers Gemini
-/// and failed-run holds that remain on `agy`.
-fn applicable_allowances(driver: &str) -> impl Iterator<Item = &str> {
-    let inherited = (driver == boss_protocol::DRIVER_SLUG_AGY_3P).then_some(boss_protocol::DRIVER_SLUG_AGY);
-    std::iter::once(driver).chain(inherited)
-}
-
-struct ActiveAllowanceBlock<'a> {
-    allowance: &'a str,
-    entry: &'a DriverExhaustion,
-}
-
-fn binding_blocking_allowance<'a>(
+/// The active hold on `driver`'s own quota allowance, unless `probe` owns it.
+///
+/// Every driver slug is its own allowance, and holds never cross slugs. The
+/// two Antigravity slugs draw on separate provider buckets: `agy` runs only
+/// Gemini models and `agy-3p` only Claude/GPT models, and `/usage` fan-out
+/// writes each bucket's windows on its own slug. A failed-run quota error
+/// does not name its bucket ("Individual quota reached"), so it is recorded
+/// on the slug whose run hit it, which is the bucket of the model that run
+/// used. Exhausting one bucket therefore never withholds the other slug.
+fn active_hold<'a>(
     entries: &'a BTreeMap<String, DriverExhaustion>,
-    driver: &'a str,
+    driver: &str,
     probe: Option<&str>,
     now: i64,
-) -> Option<ActiveAllowanceBlock<'a>> {
-    let mut binding: Option<ActiveAllowanceBlock<'a>> = None;
-    for allowance in applicable_allowances(driver) {
-        let Some(entry) = entries.get(allowance) else {
-            continue;
-        };
+) -> Option<&'a DriverExhaustion> {
+    entries.get(driver).filter(|entry| {
         let allowed_by_probe = probe.is_some_and(|id| entry.probe_execution_id.as_deref() == Some(id));
-        if !allowed_by_probe
-            && entry.until_epoch_s > now
-            && binding
-                .as_ref()
-                .is_none_or(|prev| entry.until_epoch_s > prev.entry.until_epoch_s)
-        {
-            binding = Some(ActiveAllowanceBlock { allowance, entry });
-        }
-    }
-    binding
+        !allowed_by_probe && entry.until_epoch_s > now
+    })
 }
 
 pub(crate) fn driver_blocking_until(
@@ -474,7 +456,7 @@ pub(crate) fn driver_blocking_until(
     probe: Option<&str>,
     now: i64,
 ) -> Option<i64> {
-    binding_blocking_allowance(entries, driver, probe, now).map(|block| block.entry.until_epoch_s)
+    active_hold(entries, driver, probe, now).map(|entry| entry.until_epoch_s)
 }
 
 fn driver_refusal_blocking_until(
@@ -483,20 +465,10 @@ fn driver_refusal_blocking_until(
     probe: Option<&str>,
     now: i64,
 ) -> Option<i64> {
-    let mut until: Option<i64> = None;
-    for allowance in applicable_allowances(driver) {
-        let Some(entry) = entries.get(allowance) else {
-            continue;
-        };
-        let Some(refusal_until) = entry.active_refusal_until() else {
-            continue;
-        };
-        let allowed_by_probe = probe.is_some_and(|id| entry.effective_refusal_probe() == Some(id));
-        if !allowed_by_probe && refusal_until > now {
-            until = Some(until.map_or(refusal_until, |prev| prev.max(refusal_until)));
-        }
-    }
-    until
+    let entry = entries.get(driver)?;
+    let refusal_until = entry.active_refusal_until()?;
+    let allowed_by_probe = probe.is_some_and(|id| entry.effective_refusal_probe() == Some(id));
+    (!allowed_by_probe && refusal_until > now).then_some(refusal_until)
 }
 
 pub(crate) fn available_drivers<'a>(
@@ -591,9 +563,7 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
 
 /// Serialize the first post-refusal review-pool probe while it tests whether
 /// the refused driver accepts work again. Only `driver`'s own allowance is
-/// probed: inheriting drivers (such as `agy-3p` inheriting `agy`) gate on an
-/// active parent refusal or in-flight parent probe via `applicable_allowances`,
-/// but do not reserve or clear probes on an inherited allowance.
+/// probed.
 pub(crate) fn reserve_review_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
     if super::review_quota_policy::enabled(conn)? {
         return reserve_probe(conn, execution_id, driver);
@@ -661,10 +631,7 @@ fn clear_entry_refusal(entries: &mut BTreeMap<String, DriverExhaustion>, driver:
 
 /// Returns whether the stored availability changed (a probe was reserved or
 /// extended), so callers can notify availability subscribers after commit.
-/// Only `driver`'s own allowance is probed: inheriting drivers (such as
-/// `agy-3p` inheriting `agy`) gate on an active parent hold or in-flight
-/// parent probe via `applicable_allowances`, but do not reserve or clear
-/// probes on an inherited allowance.
+/// Only `driver`'s own allowance is probed.
 pub(crate) fn reserve_probe(conn: &Connection, execution_id: &str, driver: &str) -> Result<bool> {
     let mut entries = load_and_reconcile_exhaustion(conn)?;
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
@@ -811,28 +778,15 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
             exclusions.push(format!("{driver} excluded: CLI admission refused: {reason}"));
             continue;
         }
-        let Some(block) = binding_blocking_allowance(&entries, driver, None, now) else {
+        let Some(entry) = active_hold(&entries, driver, None, now) else {
             available.push(driver);
             continue;
         };
-        let probing = block.entry.probe_execution_id.is_some();
-        let until = boss_engine_utils::iso8601::format_epoch_iso8601(block.entry.until_epoch_s);
-        exclusions.push(if block.allowance == driver {
-            if probing {
-                format!("{driver} excluded: quota probe until {until}")
-            } else {
-                format!("{driver} excluded: quota exhausted until {until}")
-            }
-        } else if probing {
-            format!(
-                "{driver} excluded: gated by {} quota probe until {until}",
-                block.allowance
-            )
+        let until = boss_engine_utils::iso8601::format_epoch_iso8601(entry.until_epoch_s);
+        exclusions.push(if entry.probe_execution_id.is_some() {
+            format!("{driver} excluded: quota probe until {until}")
         } else {
-            format!(
-                "{driver} excluded: gated by {} quota hold until {until}",
-                block.allowance
-            )
+            format!("{driver} excluded: quota exhausted until {until}")
         });
     }
     let credentials = super::driver_credentials::active(conn)?;
