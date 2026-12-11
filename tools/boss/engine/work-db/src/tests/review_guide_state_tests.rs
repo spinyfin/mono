@@ -10,6 +10,105 @@ use super::*;
 use crate::test_support::{review_guide_source_packet, seed_review_guide_series, seed_review_guide_series_for_pr};
 
 #[test]
+fn review_guide_eligibility_comes_from_the_engine_rule_for_every_card_shape() {
+    let (_dir, db) = open_db();
+    let ts = "2026-05-14T00:00:00Z";
+    let mut tasks = vec![
+        make_bare_task(
+            "task_design",
+            "design",
+            None,
+            Some("https://github.com/acme/widget/pull/1"),
+            ts,
+        ),
+        make_bare_task(
+            "task_investigation",
+            "investigation",
+            None,
+            Some("https://github.com/acme/widget/pull/2"),
+            ts,
+        ),
+        make_bare_task(
+            "task_impl",
+            "task",
+            None,
+            Some("https://github.com/acme/widget/pull/3"),
+            ts,
+        ),
+        make_bare_task(
+            "task_revision",
+            "revision",
+            Some("task_impl"),
+            Some("https://github.com/acme/widget/pull/3"),
+            ts,
+        ),
+    ];
+    let mut chores = vec![make_bare_task(
+        "chore_impl",
+        "chore",
+        None,
+        Some("https://github.com/acme/widget/pull/4"),
+        ts,
+    )];
+
+    {
+        let conn = db.connect().unwrap();
+        attach_review_guide_state(&conn, &mut tasks, &mut chores).unwrap();
+    }
+
+    let eligibility = |id: &str| {
+        tasks
+            .iter()
+            .chain(chores.iter())
+            .find(|task| task.id == id)
+            .unwrap()
+            .review_guide_eligible
+    };
+    // Doc-only deliverables never get a guide, matching the automatic
+    // scheduler's predicate.
+    assert_eq!(eligibility("task_design"), Some(false));
+    assert_eq!(eligibility("task_investigation"), Some(false));
+    // Implementation work is eligible even when it has a PR.
+    assert_eq!(eligibility("task_impl"), Some(true));
+    assert_eq!(eligibility("chore_impl"), Some(true));
+    // Revision cards are not series roots; the root card owns the action.
+    assert_eq!(eligibility("task_revision"), Some(false));
+}
+
+#[test]
+fn single_item_reads_project_review_guide_eligibility() {
+    let (_dir, db) = open_db();
+    let product_id = create_product(&db);
+    let project = db
+        .create_project(CreateProjectInput {
+            product_id: product_id.clone(),
+            name: "Design-owned project".to_owned(),
+            description: None,
+            goal: None,
+            autostart: true,
+            no_design_task: false,
+            design_reasoning_effort_xhigh: false,
+        })
+        .unwrap();
+    let design = db
+        .list_tasks(&product_id, Some(&project.id), None, false)
+        .unwrap()
+        .into_iter()
+        .find(|task| task.kind == TaskKind::Design)
+        .expect("project should auto-create a design task");
+    let WorkItem::Task(design) = db.get_work_item(&design.id).unwrap() else {
+        panic!("design task must be a task work item")
+    };
+    assert_eq!(design.review_guide_eligible, Some(false));
+
+    let chore = create_active_chore(&db, &product_id, "implementation work");
+    let WorkItem::Chore(chore) = db.get_work_item(&chore).unwrap() else {
+        panic!("chore must be a chore work item")
+    };
+    assert_eq!(chore.review_guide_eligible, Some(true));
+}
+
+#[test]
 fn root_task_id_for_review_guide_series_resolves_the_seeded_root() {
     let (_dir, db) = open_db();
     let product_id = create_product(&db);

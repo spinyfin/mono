@@ -1529,6 +1529,20 @@ pub enum FrontendEvent {
         version_id: String,
         content: Option<ReviewGuideVersion>,
     },
+    /// Response to [`FrontendRequest::GenerateReviewGuide`] when the work
+    /// item is not eligible for a review guide. A permanent, structured
+    /// refusal — clients should not retry it and should hide the affordance
+    /// from `Task::review_guide_eligible`. Distinct from
+    /// [`Self::WorkError`], which covers operational/transient failures.
+    #[worker(passthrough)]
+    ReviewGuideGenerationRefused {
+        /// Echoed from the request so the caller can clear its in-flight
+        /// guard for the card it asked about.
+        root_task_id: String,
+        reason: ReviewGuideIneligibleReason,
+        /// Final user-facing text; the engine owns the wording.
+        message: String,
+    },
     /// Response to [`FrontendRequest::RetryReviewGuide`]. `already_requested`
     /// is `true` when the supplied idempotency token matched an existing
     /// attempt rather than creating a new one — mirrors

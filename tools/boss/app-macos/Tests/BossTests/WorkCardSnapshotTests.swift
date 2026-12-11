@@ -126,6 +126,7 @@ final class WorkCardSnapshotTests: XCTestCase {
         "reviewBlockedCategory",
         "docLinkState",
         "reviewGuideSelectedComparisonId",
+        "reviewGuideEligible",
         "originTaskShortId",
         "originPrNumber",
         "completedAt",
@@ -302,6 +303,9 @@ final class WorkCardSnapshotTests: XCTestCase {
             }),
             ("reviewGuideSelectedComparisonId", { t in
                 var t = t; t.reviewGuideSelectedComparisonId = "prgc_1"; return t
+            }),
+            ("reviewGuideEligible", { t in
+                var t = t; t.reviewGuideEligible = false; return t
             }),
             ("originTaskShortId", { t in var t = t; t.originTaskShortId = 9; return t }),
             ("originPrNumber", { t in var t = t; t.originPrNumber = 88; return t }),

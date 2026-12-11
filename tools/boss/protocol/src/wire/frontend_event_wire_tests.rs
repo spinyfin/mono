@@ -1950,6 +1950,15 @@ fn tag_cases() -> Vec<TagCase> {
             expected_tag: "review_guide_retry_queued",
         },
         TagCase {
+            label: "ReviewGuideGenerationRefused",
+            event: FrontendEvent::ReviewGuideGenerationRefused {
+                root_task_id: "task_1".to_owned(),
+                reason: ReviewGuideIneligibleReason::DocOnly,
+                message: "design tasks do not get review guides".to_owned(),
+            },
+            expected_tag: "review_guide_generation_refused",
+        },
+        TagCase {
             label: "MergeConfirmationRequired",
             event: FrontendEvent::MergeConfirmationRequired {
                 work_item_id: "task_1".into(),
@@ -2463,6 +2472,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::ReviewGuideSummary { .. }
         | FrontendEvent::ReviewGuideContent { .. }
         | FrontendEvent::ReviewGuideRetryQueued { .. }
+        | FrontendEvent::ReviewGuideGenerationRefused { .. }
         | FrontendEvent::ReviewTerminalReady { .. }
         | FrontendEvent::ReviewTerminalProgress { .. }
         | FrontendEvent::LiveWorkspaceTerminalReady { .. }

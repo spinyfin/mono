@@ -94,9 +94,42 @@ pub(super) async fn handle_generate_review_guide(ctx: Dispatch, req: FrontendReq
                 },
             );
         }
-        Err(error) => send_work_error(&ctx.sink, &ctx.request_id, &error),
+        Err(error) => match error.downcast_ref::<ReviewGuideIneligible>() {
+            Some(ineligible) => send_response(
+                &ctx.sink,
+                &ctx.request_id,
+                FrontendEvent::ReviewGuideGenerationRefused {
+                    root_task_id: ineligible.root_task_id.clone(),
+                    reason: boss_protocol::ReviewGuideIneligibleReason::DocOnly,
+                    message: ineligible.to_string(),
+                },
+            ),
+            None => send_work_error(&ctx.sink, &ctx.request_id, &error),
+        },
     }
 }
+
+/// The work item's deliverable is a design/investigation doc, so it can
+/// never have a review guide. Carries enough structure for the handler to
+/// reply with a typed refusal instead of an operational `WorkError`; the
+/// display text is the stable user-facing message.
+#[derive(Debug)]
+struct ReviewGuideIneligible {
+    root_task_id: String,
+    kind: boss_protocol::TaskKind,
+}
+
+impl std::fmt::Display for ReviewGuideIneligible {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "review guides are only generated for implementation PRs; a {} task's deliverable is a doc, so this work item is not eligible",
+            self.kind.as_str()
+        )
+    }
+}
+
+impl std::error::Error for ReviewGuideIneligible {}
 
 async fn recapture_review_guide_source(
     db: &boss_work_db::WorkDb,
@@ -151,6 +184,19 @@ async fn generate_review_guide(
         boss_protocol::WorkItem::Task(task) | boss_protocol::WorkItem::Chore(task) => task,
         _ => anyhow::bail!("review guides require a task with a PR"),
     };
+    // The automatic scheduler skips doc-only work items; on-demand generation
+    // must refuse the same set rather than create a guide the scheduler would
+    // never have produced. Resolve the chain root first, exactly as the
+    // automatic path does, so a revision of a design item is refused too.
+    if db.review_guide_root_is_doc_only(task_id)? {
+        return Err(ReviewGuideIneligible {
+            // Echo the requested card so a caller that asked through a
+            // revision id can still clear that card's in-flight state.
+            root_task_id: task_id.to_owned(),
+            kind: task.kind,
+        }
+        .into());
+    }
     let pr_url = task
         .pr_url
         .as_deref()

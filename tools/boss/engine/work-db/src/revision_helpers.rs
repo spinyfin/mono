@@ -1526,7 +1526,19 @@ impl BoardChains {
 /// (the affordance lives on the root's card, not a revision's). One scan of
 /// the series table intersected with the board in memory (see
 /// [`query_review_guide_card_states`]).
+pub(crate) fn attach_review_guide_eligibility(tasks: &mut [Task], chores: &mut [Task]) {
+    for task in tasks.iter_mut().chain(chores.iter_mut()) {
+        task.review_guide_eligible = Some(super::review_guide_sources::review_guide_card_eligible(&task.kind));
+    }
+}
+
 pub(crate) fn attach_review_guide_state(conn: &Connection, tasks: &mut [Task], chores: &mut [Task]) -> Result<()> {
+    // Engine-owned eligibility, set on every row (including rows with no PR
+    // or series) so the app never needs a kind/status rule of its own. This
+    // composes the automatic scheduler's doc-only predicate with the same
+    // root-only card placement the guide fields below already use; see
+    // `review_guide_card_eligible`.
+    attach_review_guide_eligibility(tasks, chores);
     let roots: HashMap<&str, &str> = tasks
         .iter()
         .chain(chores.iter())
@@ -1879,6 +1891,7 @@ fn copy_derived_projection_fields(dst: &mut Task, src: &Task) {
     dst.review_guide_stale_source = src.review_guide_stale_source;
     dst.review_guide_error = src.review_guide_error.clone();
     dst.review_guide_update_status = src.review_guide_update_status.clone();
+    dst.review_guide_eligible = src.review_guide_eligible;
 }
 
 fn push_projection_row(task: Task, tasks: &mut Vec<Task>, chores: &mut Vec<Task>) {

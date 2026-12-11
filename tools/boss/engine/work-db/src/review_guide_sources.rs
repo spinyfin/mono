@@ -77,6 +77,27 @@ pub enum PrSourceCapturePersistOutcome {
     IgnoredStaleObservation,
 }
 
+/// The review-guide eligibility rule, in one place. Automatic scheduling
+/// skips design/investigation tasks because their deliverable is a markdown
+/// doc rather than an implementation PR. The on-demand RPC and the card
+/// projection both compose from this predicate, so eligibility cannot drift
+/// between the automatic and manual paths.
+pub fn review_guide_kind_is_doc_only(kind: &TaskKind) -> bool {
+    matches!(kind, TaskKind::Design | TaskKind::Investigation)
+}
+
+/// Whether a work item's own card may offer review-guide generation.
+///
+/// This composes the automatic rule above with the existing root-only card
+/// placement: a revision never owns a series (series are keyed by the chain
+/// root), so its card is ineligible even when the root is an implementation
+/// task. The on-demand RPC resolves a revision to its chain root before
+/// consulting [`review_guide_kind_is_doc_only`], so it can still operate on
+/// the root's series when asked through a revision id.
+pub fn review_guide_card_eligible(kind: &TaskKind) -> bool {
+    !matches!(kind, TaskKind::Revision) && !review_guide_kind_is_doc_only(kind)
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Allocate the global observation order before starting an asynchronous
@@ -143,7 +164,7 @@ impl WorkDb {
         let conn = self.connect()?;
         let root_id = chain_root(&conn, root_task_id)?;
         let task = query_task(&conn, &root_id).require("task", &root_id)?;
-        Ok(matches!(task.kind, TaskKind::Design | TaskKind::Investigation))
+        Ok(review_guide_kind_is_doc_only(&task.kind))
     }
 
     /// Map comparison and comment ids to their owning board task for

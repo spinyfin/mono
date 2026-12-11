@@ -89,6 +89,7 @@ pub(super) use crate::types::ResolveProjectDesignDocOutput;
 pub(super) use crate::types::ResolvedComment;
 pub(super) use crate::types::ReviewDrivers;
 pub(super) use crate::types::ReviewGuideAttempt;
+pub(super) use crate::types::ReviewGuideIneligibleReason;
 pub(super) use crate::types::ReviewGuideSummary;
 pub(super) use crate::types::ReviewGuideVersion;
 pub(super) use crate::types::ReviseDocInput;

@@ -153,6 +153,10 @@ enum EngineEvent {
     /// the idempotency token matched an existing attempt rather than
     /// creating a new one.
     case reviewGuideRetryQueued(rootTaskId: String, attempt: ReviewGuideAttempt, alreadyRequested: Bool, requestId: String? = nil)
+    /// Engine refusal of `GenerateReviewGuide` for an ineligible work item.
+    /// The card should already be hidden from `reviewGuideEligible`; this
+    /// is the structured error for a request that raced that projection.
+    case reviewGuideGenerationRefused(rootTaskId: String, reason: String, message: String, requestId: String? = nil)
     /// Engine reply to `EvaluateDispatchAdmission` — whether a work item
     /// would dispatch right now, the current dispatch-pause snapshot, and
     /// every non-overridable blocker. Drives the drag-to-Doing pause

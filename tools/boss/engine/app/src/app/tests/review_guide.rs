@@ -455,21 +455,33 @@ async fn generate_and_retry_wake_the_scheduler() {
 }
 
 #[tokio::test]
-async fn manual_generation_still_dispatches_for_design_root() {
+async fn manual_generation_refuses_a_revision_of_a_design_root() {
     let f = Fixture::new(false);
     let db = &f.state.work_db;
     db.connect()
         .unwrap()
         .execute("UPDATE tasks SET kind = 'design' WHERE id = ?1", [f.root.as_str()])
         .unwrap();
-    let attempt = f.generate("design", false).await;
-    assert_eq!(attempt.status, "running");
-    let capture = db.get_latest_pr_review_guide_source_capture(&f.root).unwrap().unwrap();
-    assert_eq!(capture.trigger, "manual");
-    let live = db.live_pr_review_guide_attempts_for_series(&capture.series_id).unwrap();
-    assert_eq!(live.len(), 1);
-    assert_eq!(live[0].id, attempt.id);
-    assert!(live[0].execution_id.is_some());
+    let product = create_product(db);
+    let revision = create_active_chore(db, &product, "Revision of a design task");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET kind = 'revision', parent_task_id = ?1 WHERE id = ?2",
+            rusqlite::params![f.root, revision],
+        )
+        .unwrap();
+
+    let FrontendEvent::ReviewGuideGenerationRefused {
+        root_task_id, reason, ..
+    } = f.request(&revision, "design-revision").await
+    else {
+        panic!("expected structured ineligible refusal")
+    };
+    assert_eq!(root_task_id, revision);
+    assert_eq!(reason, boss_protocol::ReviewGuideIneligibleReason::DocOnly);
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+    assert!(db.get_latest_pr_review_guide_source_capture(&f.root).unwrap().is_none());
 }
 
 #[tokio::test]
@@ -1278,4 +1290,66 @@ async fn coalesced_opens_observe_wait_only_for_their_published_attempt_and_compa
     f.state.completion_handler.finish_review_guide_wait(&stored, false);
     f.state.completion_handler.finish_review_guide_wait(&stored, true);
     assert_eq!(metric(&f, "review_guide.open_to_guide.count"), Some(4));
+}
+
+#[tokio::test]
+async fn on_demand_generation_refuses_design_work_and_still_serves_implementation_work() {
+    let f = Fixture::new(false);
+    let db = &f.state.work_db;
+    let product = create_product(db);
+    let project = db
+        .create_project(boss_protocol::CreateProjectInput {
+            product_id: product.clone(),
+            name: "Project with a design doc".to_owned(),
+            description: None,
+            goal: None,
+            autostart: true,
+            no_design_task: false,
+            design_reasoning_effort_xhigh: false,
+        })
+        .unwrap();
+    let design = db
+        .list_tasks(&product, Some(&project.id), None, false)
+        .unwrap()
+        .into_iter()
+        .find(|task| task.kind == boss_protocol::TaskKind::Design)
+        .expect("project should auto-create a design task");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = ?1, repo_remote_url = 'https://github.com/acme/widget' WHERE id = ?2",
+            rusqlite::params![PR_URL, design.id],
+        )
+        .unwrap();
+
+    let calls_before = f.calls.load(Ordering::SeqCst);
+    let reply = f.request(&design.id, "design-ineligible").await;
+    let FrontendEvent::ReviewGuideGenerationRefused {
+        root_task_id,
+        reason,
+        message,
+    } = reply
+    else {
+        panic!("expected structured ineligible refusal, got {reply:?}")
+    };
+    assert_eq!(root_task_id, design.id);
+    assert_eq!(reason, boss_protocol::ReviewGuideIneligibleReason::DocOnly);
+    assert!(message.contains("design"), "unexpected refusal text: {message}");
+    assert_eq!(
+        f.calls.load(Ordering::SeqCst),
+        calls_before,
+        "an ineligible request must be refused before any source capture"
+    );
+
+    // An implementation work item with an open PR still goes through the
+    // normal manual generation path.
+    let reply = f.request(&f.root, "implementation-eligible").await;
+    let FrontendEvent::ReviewGuideRetryQueued {
+        root_task_id, attempt, ..
+    } = reply
+    else {
+        panic!("expected queued generation for eligible implementation, got {reply:?}")
+    };
+    assert_eq!(root_task_id, f.root);
+    assert_eq!(attempt.status, "running");
 }
