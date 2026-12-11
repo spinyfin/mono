@@ -10,6 +10,31 @@ pub use resources::{install_peak_memory_report, rusage_cpu_seconds, rusage_max_r
 mod db_template;
 pub(crate) use db_template::{open_memory_db, seed_new_file_db};
 
+/// Counts SQLite VM work independently of host load. Install after seeding;
+/// this replaces the fixture connection's progress callback until it closes.
+pub struct SqliteVmSteps(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl SqliteVmSteps {
+    pub fn install(conn: &rusqlite::Connection) -> Self {
+        let steps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = steps.clone();
+        conn.progress_handler(
+            1_000,
+            Some(move || {
+                counter.fetch_add(1_000, std::sync::atomic::Ordering::Relaxed);
+                false
+            }),
+        );
+        Self(steps)
+    }
+
+    /// Work since installation or the last read, rounded to progress callbacks
+    /// every 1,000 instructions. Shared across threads using this connection.
+    pub fn take(&self) -> usize {
+        self.0.swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// Collects the log records made on the installing thread, for tests that
 /// assert the engine logged what it did and why. Each record is one line
 /// holding the message and every field as `name=value`.

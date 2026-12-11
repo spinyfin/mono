@@ -1,5 +1,5 @@
 use super::*;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 const EXPERIMENT: &str = "claude_lean_environment_v2";
 /// Families seeded by `fixtures/experiment-comparison-scale.sql`; they open one per
@@ -113,12 +113,14 @@ fn comparison_at_scale() {
             }
         }),
     );
+    let steps = crate::test_support::SqliteVmSteps::install(&conn);
     drop(conn);
     for (label, since) in [("7d", Some(NOW - 7 * 86400)), ("all-time", None)] {
         let start = Instant::now();
         let (families, events) = db.experiment_comparison_records(EXPERIMENT, since, None).unwrap();
+        let vm_steps = steps.take();
         eprintln!(
-            "COMPARISON {label}: total={:?}, {} families, {} events",
+            "COMPARISON {label}: total={:?}, {vm_steps} VM steps, {} families, {} events",
             start.elapsed(),
             families.len(),
             events.len()
@@ -139,13 +141,16 @@ fn comparison_at_scale() {
             events.iter().filter(|e| e.run.run_id.starts_with("scale-run-")).count(),
             expected * 8
         );
-        // On this fixture the former cross-table fallback query alone took ~94 s
-        // (measured once, 7d and all-time reads both pay it). With the temp-table
-        // family roots and shared all-time run read, `experiment_comparison_records`
-        // reads in ~0.07 s (7d) / ~0.60 s (all-time) in fastbuild on an unloaded
-        // machine. The 3 s budget keeps headroom for loaded CI while catching
-        // regressions well below the old plan.
-        let budget = Duration::from_secs(3);
-        assert!(start.elapsed() < budget, "{label} comparison exceeded the scale budget");
+        // Bound database work, not elapsed time on a shared CI worker. This
+        // includes the production temp-table queries, not only the plan above.
+        // Measured 1,902,000 (7d) / 8,521,000 (all-time) VM steps. The all-time
+        // limit also rejects separate event and family run reads (10,100,000
+        // steps), with about 15% headroom for planner changes.
+        let budget = if since.is_some() { 2_400_000 } else { 9_800_000 };
+        assert!(vm_steps > 0, "the production connection must be measured");
+        assert!(
+            vm_steps < budget,
+            "{label} comparison used {vm_steps} VM steps (budget {budget})"
+        );
     }
 }
