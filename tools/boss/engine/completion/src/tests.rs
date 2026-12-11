@@ -2324,6 +2324,7 @@ mod revision_gate_bar;
 mod revision_review_hold;
 #[cfg(test)]
 mod run_done_backstop;
+#[cfg(test)]
 mod run_done_close;
 #[cfg(test)]
 mod status_ledger;
