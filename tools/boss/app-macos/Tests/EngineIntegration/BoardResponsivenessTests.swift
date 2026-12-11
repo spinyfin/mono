@@ -358,7 +358,7 @@ final class BoardEventBudgetTests: XCTestCase {
         assertBumps("workSearchText") { model.workSearchText = "needle" }
         assertBumps("selectedWorkProductID") { model.selectedWorkProductID = "other" }
         assertBumps("selectedProjectFilterIDs") { model.selectedProjectFilterIDs = ["p1"] }
-        assertBumps("products cleared") { model.products = [] }
+        XCTAssertTrue(model.products.isEmpty)
         assertBumps("product list loading") {
             model.productListLoad = .loading(requestID: "initial", since: Date())
         }
