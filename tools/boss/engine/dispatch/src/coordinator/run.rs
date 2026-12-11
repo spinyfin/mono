@@ -633,6 +633,14 @@ impl ExecutionCoordinator {
             }
             Err(err) => {
                 let err_detail = format!("{err:#}");
+                let auth_now = boss_engine_utils::epoch_time::now_epoch_secs();
+                self.work_db.record_and_log_driver_auth_failure(
+                    &execution.id,
+                    &streak_key.driver,
+                    &err_detail,
+                    auth_now,
+                    "spawn",
+                );
                 // A hard spawn-time driver refusal (hard rate limit, auth
                 // failure, or credits exhausted) on a review-batch member must
                 // park the batch and release its review-pool reservation rather

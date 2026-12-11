@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 
 use crate::scoped_home::LOGIN_KEYCHAIN_LEAF;
 
-pub(super) const AUTHENTICATED: &str = "ChainedAuth: authenticated via";
+pub(crate) const AUTHENTICATED: &str = "ChainedAuth: authenticated via";
 #[cfg(test)]
 pub(super) const ERROR_PREFIX: &str = "agy credentials missing or invalid";
 pub(super) const FILE_TOKEN_STORAGE: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
@@ -103,7 +103,7 @@ fn owner_failure(status: std::process::ExitStatus) -> anyhow::Error {
 }
 
 /// Inspect only the bridge, never the contents or items in the keychain.
-pub(super) fn validate_bridge(home: &Path, source: Option<&Path>) -> anyhow::Result<()> {
+pub(crate) fn validate_bridge(home: &Path, source: Option<&Path>) -> anyhow::Result<()> {
     let source = source.ok_or_else(|| DriverCredentialsUnavailable::new("agy", "host login keychain is missing"))?;
     let bridge = home.join(LOGIN_KEYCHAIN_LEAF);
     let target = fs::read_link(&bridge).map_err(|_| {
@@ -151,7 +151,7 @@ pub(super) fn verify_probe_output(output: &std::process::Output, log: &str) -> a
 }
 
 /// The CLI's log is the evidence; never include raw probe output in an error.
-pub(super) fn verify_probe(status: std::process::ExitStatus, log: &str) -> anyhow::Result<()> {
+pub(crate) fn verify_probe(status: std::process::ExitStatus, log: &str) -> anyhow::Result<()> {
     if !status.success() {
         bail!("agy models observation inconclusive ({status}); see control/agy-models-probe.log");
     }

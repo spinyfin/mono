@@ -430,6 +430,43 @@ impl AgentDriver for KiroDriver {
         model.eq_ignore_ascii_case(KIRO_ERGO_MODEL)
     }
 
+    fn sign_in_instructions(&self) -> crate::DriverSignInInstructions {
+        crate::DriverSignInInstructions {
+            command: "kiro-cli login".to_owned(),
+            where_to_run: "an interactive terminal on this Mac".to_owned(),
+            steps: vec![
+                "Run `kiro-cli login` in an interactive terminal on this Mac (Boss never opens a browser in an unattended worker pane).".to_owned(),
+                "Complete the sign-in flow in your browser.".to_owned(),
+                "Confirm `kiro-cli whoami --format json` reports an active signed-in account.".to_owned(),
+            ],
+            supports_interactive_terminal_launch: true,
+        }
+    }
+
+    fn classify_auth_failure(&self, raw_output: &str) -> Option<crate::DriverAuthFailure> {
+        let line = classify_error::classify_explicit_login_failure(raw_output)?;
+        Some(crate::DriverAuthFailure::new(self.descriptor().name, &line))
+    }
+
+    async fn check_authentication(&self) -> crate::DriverAuthCheckOutcome {
+        let auth_source = home::resolve_host_kiro_auth_dir();
+        tokio::task::spawn_blocking(move || {
+            let program = match environment::resolve_kiro_executable() {
+                Ok(path) => path,
+                Err(err) => {
+                    return crate::DriverAuthCheckOutcome::Inconclusive(crate::sanitize_auth_reason(&err.message));
+                }
+            };
+            crate::auth::check_kiro_auth(&program, auth_source.as_deref())
+        })
+        .await
+        .unwrap_or_else(|err| {
+            crate::DriverAuthCheckOutcome::Inconclusive(crate::sanitize_auth_reason(&format!(
+                "kiro auth check task failed: {err}"
+            )))
+        })
+    }
+
     fn capabilities(&self) -> CapabilitySet {
         CapabilitySet::new([
             Capability::Spawn,

@@ -356,6 +356,14 @@ impl ExecutionCoordinator {
             }
             Err(err) => {
                 let err_detail = format!("{err:#}");
+                let auth_now = boss_engine_utils::epoch_time::now_epoch_secs();
+                self.work_db.record_and_log_driver_auth_failure(
+                    &execution.id,
+                    &streak_key.driver,
+                    &err_detail,
+                    auth_now,
+                    "progression-spawn",
+                );
                 tracing::error!(
                     execution_id = %execution.id,
                     work_item_id = %execution.work_item_id,

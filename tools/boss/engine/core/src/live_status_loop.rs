@@ -1468,6 +1468,9 @@ mod tests {
         fn capabilities(&self) -> CapabilitySet {
             unimplemented!()
         }
+        fn sign_in_instructions(&self) -> crate::driver::DriverSignInInstructions {
+            unimplemented!()
+        }
         fn spawn_invocation(&self, _: SpawnRequest<'_>) -> SpawnPlan {
             unimplemented!()
         }

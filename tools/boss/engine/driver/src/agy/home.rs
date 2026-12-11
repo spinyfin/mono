@@ -819,30 +819,107 @@ fn assert_working_directory_pre_trusted(source: &str, trusted: &[String], worksp
     Ok(())
 }
 
-pub(super) fn probe_agy_models(environment: &AgyProcessEnvironment) -> anyhow::Result<()> {
-    let environment = AgyProcessEnvironment::resolve(
+/// Outcome of probing `agy models` under a configured [`AgyProcessEnvironment`].
+///
+/// Separates probe execution failures (timeout, launch failure, unexplained
+/// non-zero exit) from explicit credential rejection so callers never record a
+/// durable auth failure when `agy models` simply timed out or crashed.
+pub(crate) enum AgyModelsProbeOutcome {
+    Authenticated,
+    Unauthenticated(crate::DriverAuthFailure),
+    ExecutionFailure {
+        message: String,
+        /// The probe ran and exited non-zero without a recognised sign-in
+        /// failure; callers that provision a home still treat it as unusable
+        /// credentials.
+        credentials_unavailable: bool,
+    },
+}
+
+pub(crate) fn probe_agy_models_outcome(environment: &AgyProcessEnvironment) -> AgyModelsProbeOutcome {
+    let environment = match AgyProcessEnvironment::resolve(
         environment.process_home(),
         &environment.log_file().with_file_name("agy-models-probe.log"),
         environment.session_settings_path(),
         environment.agy_binary().to_path_buf(),
-    )?;
+    ) {
+        Ok(env) => env,
+        Err(err) => {
+            return AgyModelsProbeOutcome::ExecutionFailure {
+                credentials_unavailable: false,
+                message: format!("resolving agy models probe environment: {err:#}"),
+            };
+        }
+    };
     // Each invocation must prove its own sign-in, including a reprovision of
     // the same run. The vendor log may otherwise append to an earlier probe.
-    check_private_entry(environment.log_file())?;
-    crate::initial_prompt::write_private(environment.log_file(), b"")?;
+    if let Err(err) = check_private_entry(environment.log_file())
+        .and_then(|()| crate::initial_prompt::write_private(environment.log_file(), b""))
+    {
+        return AgyModelsProbeOutcome::ExecutionFailure {
+            credentials_unavailable: false,
+            message: format!("preparing agy models probe log: {err:#}"),
+        };
+    }
     let mut command = Command::new(environment.agy_binary());
     command.args(environment.launch_args()).arg("models");
     environment.apply_to_command(&mut command);
-    // A timeout is a per-item probe failure, not evidence of invalid credentials.
-    let output = super::environment::run_agy_bounded(&mut command, super::environment::AGY_MODELS_TIMEOUT)
-        .context("agy models authentication check did not complete")?;
-    super::probe_capture::write_output(
-        environment.log_file().parent().context("models evidence directory")?,
-        "models",
-        &output,
-    )?;
+    let output = match super::environment::run_agy_bounded(&mut command, super::environment::AGY_MODELS_TIMEOUT) {
+        Ok(output) => output,
+        Err(err) => {
+            return AgyModelsProbeOutcome::ExecutionFailure {
+                credentials_unavailable: false,
+                message: format!("agy models probe did not complete: {err:#}"),
+            };
+        }
+    };
+    if let Some(evidence_dir) = environment.log_file().parent()
+        && let Err(err) = super::probe_capture::write_output(evidence_dir, "models", &output)
+    {
+        return AgyModelsProbeOutcome::ExecutionFailure {
+            credentials_unavailable: false,
+            message: format!("writing agy models probe evidence: {err:#}"),
+        };
+    }
     let log = fs::read_to_string(environment.log_file()).unwrap_or_default();
-    super::credentials::verify_probe_output(&output, &log)
+    match super::credentials::verify_probe_output(&output, &log) {
+        Ok(()) => AgyModelsProbeOutcome::Authenticated,
+        Err(err) => {
+            if output.status.success() {
+                return AgyModelsProbeOutcome::Unauthenticated(crate::DriverAuthFailure::new("agy", &err.to_string()));
+            }
+            let combined = format!(
+                "{}\n{}\n{}",
+                String::from_utf8_lossy(&output.stderr),
+                String::from_utf8_lossy(&output.stdout),
+                log
+            );
+            if let Some(failure) =
+                <crate::AgyDriver as crate::AgentDriver>::classify_auth_failure(&crate::AgyDriver::default(), &combined)
+            {
+                AgyModelsProbeOutcome::Unauthenticated(failure)
+            } else {
+                AgyModelsProbeOutcome::ExecutionFailure {
+                    message: err.to_string(),
+                    credentials_unavailable: err.is::<crate::DriverCredentialsUnavailable>(),
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn probe_agy_models(environment: &AgyProcessEnvironment) -> anyhow::Result<()> {
+    match probe_agy_models_outcome(environment) {
+        AgyModelsProbeOutcome::Authenticated => Ok(()),
+        AgyModelsProbeOutcome::Unauthenticated(failure) => {
+            bail!(crate::DriverCredentialsUnavailable::new("agy", failure.reason))
+        }
+        AgyModelsProbeOutcome::ExecutionFailure {
+            message,
+            credentials_unavailable: true,
+        } => bail!(crate::DriverCredentialsUnavailable::new("agy", message)),
+        AgyModelsProbeOutcome::ExecutionFailure { message, .. } => bail!("{message}"),
+    }
 }
 
 /// Delete a quota-probe container entirely.

@@ -606,6 +606,17 @@ impl WorkerCompletionHandler {
             }
             let driver_error = if turn_end.map(|end| end.reason) == Some(boss_protocol::StopReason::Other) {
                 let recovered = on_heap(|| self.recover_fatal_driver_detail(execution_id)).await;
+                if let (Some(driver), Some(signal_text)) =
+                    (recovered.driver_name.as_deref(), recovered.signal_text.as_deref())
+                {
+                    self.work_db.record_and_log_driver_auth_failure(
+                        execution_id,
+                        driver,
+                        signal_text,
+                        recovered.now_epoch_s,
+                        "stop-progression",
+                    );
+                }
                 if let (Some(signal), Some(driver)) = (&recovered.signal, recovered.driver_name.as_deref())
                     && let Err(err) =
                         self.work_db
@@ -639,6 +650,17 @@ impl WorkerCompletionHandler {
         // renudging) an already-exited process while its cube lease leaked.
         if turn_end.map(|end| end.reason) == Some(boss_protocol::StopReason::Other) {
             let recovered = on_heap(|| self.recover_fatal_driver_detail(execution_id)).await;
+            if let (Some(driver), Some(signal_text)) =
+                (recovered.driver_name.as_deref(), recovered.signal_text.as_deref())
+            {
+                self.work_db.record_and_log_driver_auth_failure(
+                    execution_id,
+                    driver,
+                    signal_text,
+                    recovered.now_epoch_s,
+                    "stop-fatal",
+                );
+            }
             if recovered.signal.is_some() {
                 return on_heap(|| self.finalize_provider_limited(&execution, &recovered)).await;
             }
@@ -1981,6 +2003,7 @@ must not be asked to open one",
         RecoveredFatalDriverDetail::builder()
             .detail(detail)
             .raw(raw)
+            .maybe_signal_text(signal_text)
             .maybe_signal(signal)
             .maybe_driver_name(driver_name)
             .now_epoch_s(now)
@@ -1999,6 +2022,10 @@ const NO_FATAL_DIAGNOSTIC: &str = "the driver reported a fatal error but no diag
 pub(super) struct RecoveredFatalDriverDetail {
     pub detail: String,
     pub raw: String,
+    /// Driver-reported error text alone (current transcript errors, falling
+    /// back to driver logs only when the transcript has none — never assistant
+    /// prose). Used for both quota and authentication failure classification.
+    pub signal_text: Option<String>,
     pub signal: Option<crate::driver::ProviderLimitSignal>,
     pub driver_name: Option<String>,
     pub now_epoch_s: i64,
@@ -2013,5 +2040,157 @@ impl RecoveredFatalDriverDetail {
         } else {
             "the driver reported a fatal error".to_owned()
         }
+    }
+}
+
+#[cfg(test)]
+mod auth_failure_tests {
+    use crate::tests::{StubPrDetector, TestHarness, fixture};
+    use tempfile::tempdir;
+
+    fn other_turn_end() -> crate::driver::TurnEnd {
+        crate::driver::TurnEnd {
+            session_id: "sess-auth-test".to_owned(),
+            reason: boss_protocol::StopReason::Other,
+            continuation: false,
+        }
+    }
+
+    struct AgyHomesGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prior: Option<std::ffi::OsString>,
+    }
+
+    impl AgyHomesGuard {
+        fn set(path: &std::path::Path) -> Self {
+            let lock = crate::driver::agy::AGY_HOMES_ENV_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let prior = std::env::var_os(crate::driver::agy::AGY_HOMES_ROOT_ENV);
+            // SAFETY: serialized by AGY_HOMES_ENV_TEST_LOCK.
+            unsafe {
+                std::env::set_var(crate::driver::agy::AGY_HOMES_ROOT_ENV, path.as_os_str());
+            }
+            Self { _lock: lock, prior }
+        }
+    }
+
+    impl Drop for AgyHomesGuard {
+        fn drop(&mut self) {
+            match &self.prior {
+                Some(value) => unsafe {
+                    std::env::set_var(crate::driver::agy::AGY_HOMES_ROOT_ENV, value);
+                },
+                None => unsafe {
+                    std::env::remove_var(crate::driver::agy::AGY_HOMES_ROOT_ENV);
+                },
+            }
+        }
+    }
+
+    fn write_agy_log(homes: &std::path::Path, run_id: &str, body: &str) {
+        let control = homes.join(run_id).join("control");
+        std::fs::create_dir_all(&control).unwrap();
+        std::fs::write(control.join("agy.log"), body).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fatal_stop_with_driver_auth_error_records_auth_failure() {
+        let workspace = tempdir().unwrap();
+        let homes = tempdir().unwrap();
+        let _env = AgyHomesGuard::set(homes.path());
+        let (_dir, db, _product_id, _chore_id, exec_id) = fixture(workspace.path());
+        db.record_execution_launch_config(&exec_id, "agy", "gemini-3.8-flash", None)
+            .unwrap();
+        write_agy_log(
+            homes.path(),
+            &exec_id,
+            "E1206 10:00:00.000000 errorreport.go:282] agent executor error: code = Unauthenticated: invalid_grant\n",
+        );
+
+        let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+        let _outcome = harness
+            .handler
+            .on_stop_with_turn_end(&exec_id, Some(&other_turn_end()))
+            .await;
+
+        let failures = db.list_driver_auth_failures().unwrap();
+        assert!(
+            failures.contains_key("agy"),
+            "real driver auth error in fatal stop must be recorded; got {failures:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fatal_stop_with_only_assistant_prose_does_not_record_auth_failure() {
+        let workspace = tempdir().unwrap();
+        let (_dir, db, _product_id, _chore_id, exec_id) = fixture(workspace.path());
+        db.record_execution_launch_config(&exec_id, "codex", "gpt-5.4", None)
+            .unwrap();
+
+        let transcript = workspace.path().join("rollout-prose.jsonl");
+        let assistant_row = serde_json::json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "agent_message",
+                "message": "The gh API returned 401 Unauthorized; also documented codex login and authentication failed handling."
+            }
+        });
+        std::fs::write(&transcript, format!("{assistant_row}\n")).unwrap();
+        db.set_run_transcript_path(&exec_id, transcript.to_str().unwrap())
+            .unwrap();
+
+        let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+        let _outcome = harness
+            .handler
+            .on_stop_with_turn_end(&exec_id, Some(&other_turn_end()))
+            .await;
+
+        let failures = db.list_driver_auth_failures().unwrap();
+        assert!(
+            failures.is_empty(),
+            "assistant prose alone must never mark a driver auth-failed; got {failures:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fatal_stop_with_stale_auth_log_and_current_non_auth_transcript_error_does_not_record_auth_failure() {
+        let workspace = tempdir().unwrap();
+        let homes = tempdir().unwrap();
+        let _env = AgyHomesGuard::set(homes.path());
+        let (_dir, db, _product_id, _chore_id, exec_id) = fixture(workspace.path());
+        db.record_execution_launch_config(&exec_id, "agy", "gemini-3.8-flash", None)
+            .unwrap();
+        // Stale auth failure in the driver log:
+        write_agy_log(
+            homes.path(),
+            &exec_id,
+            "E1206 09:00:00.000000 errorreport.go:282] agent executor error: code = Unauthenticated: invalid_grant\n",
+        );
+        // Current non-auth error in the transcript (takes precedence over stale log):
+        let transcript = workspace.path().join("agy-transcript.jsonl");
+        let error_row = serde_json::json!({
+            "type": "assistant",
+            "isApiErrorMessage": true,
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "HTTP 500 internal server error"}]
+            }
+        });
+        std::fs::write(&transcript, format!("{error_row}\n")).unwrap();
+        db.set_run_transcript_path(&exec_id, transcript.to_str().unwrap())
+            .unwrap();
+
+        let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+        let _outcome = harness
+            .handler
+            .on_stop_with_turn_end(&exec_id, Some(&other_turn_end()))
+            .await;
+
+        let failures = db.list_driver_auth_failures().unwrap();
+        assert!(
+            failures.is_empty(),
+            "stale auth log must not override a current non-auth transcript error; got {failures:?}"
+        );
     }
 }

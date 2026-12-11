@@ -593,6 +593,16 @@ async fn process_state(
         return;
     }
 
+    if let Some(driver) = inspection.driver.as_deref() {
+        work_db.record_and_log_driver_auth_failure(
+            &execution_id,
+            driver.descriptor().name,
+            &error_text,
+            now_epoch_secs,
+            "transient-recovery",
+        );
+    }
+
     if execution.kind == boss_protocol::ExecutionKind::PrReview
         && let Some(driver) = inspection.driver.as_deref()
         && let Some(refusal) =

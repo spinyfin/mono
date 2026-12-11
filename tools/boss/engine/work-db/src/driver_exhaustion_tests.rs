@@ -2366,3 +2366,419 @@ mod review_quota_hold_tests;
 
 #[path = "cli_admission_wait_tests.rs"]
 mod cli_admission_wait_tests;
+
+#[test]
+fn driver_auth_failure_persists_preserves_failed_since_and_never_auto_expires() {
+    let (_dir, db) = open_db();
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit {
+        claude: 50,
+        codex: 50,
+        grok: 0,
+        kiro: 0,
+        agy: 0,
+        agy_3p: 0,
+    })
+    .unwrap();
+
+    // Record an auth failure with a very old timestamp (years in the past) to prove
+    // timer expiry never clears auth failures.
+    let ancient = 1_000;
+    let first = db
+        .record_driver_auth_failure(
+            &boss_engine_driver::DriverAuthFailure::new(
+                "claude",
+                "401 authentication_error: Bearer sk-ant-secret-token-9999",
+            ),
+            ancient,
+        )
+        .unwrap();
+    assert_eq!(first.driver, "claude");
+    assert_eq!(first.failed_since_epoch_s, ancient);
+    assert_eq!(first.last_checked_epoch_s, ancient);
+    assert!(!first.reason.contains("sk-ant-secret"), "{}", first.reason);
+
+    // Repeated failure preserves `failed_since_epoch_s` and updates `last_checked_epoch_s`.
+    let later = 5_000;
+    let second = db
+        .record_driver_auth_failure_if_detected("claude", "Error: Not logged in. Please run /login", later)
+        .unwrap()
+        .expect("claude auth failure detected");
+    assert_eq!(second.failed_since_epoch_s, ancient);
+    assert_eq!(second.last_checked_epoch_s, later);
+    assert!(second.reason.contains("Not logged in"), "{}", second.reason);
+
+    // Non-auth error is ignored by the detector.
+    assert!(
+        db.record_driver_auth_failure_if_detected("codex", "503 service unavailable", later)
+            .unwrap()
+            .is_none()
+    );
+
+    // DriverAvailability excludes claude and renormalises effective split to codex.
+    let availability = db.driver_availability().unwrap();
+    assert!(!availability.all_unavailable);
+    assert_eq!(
+        availability.effective,
+        Some(boss_protocol::DriverTrafficSplit {
+            claude: 0,
+            codex: 100,
+            grok: 0,
+            kiro: 0,
+            agy: 0,
+            agy_3p: 0,
+        })
+    );
+    assert_eq!(availability.auth_failures.len(), 1);
+    assert_eq!(availability.auth_failures[0].driver, "claude");
+    assert!(
+        availability
+            .exclusions
+            .iter()
+            .any(|e| e.contains("claude excluded: authentication failed")),
+        "{:?}",
+        availability.exclusions
+    );
+
+    // Both `available_drivers` and `available_drivers_for_review_pool` exclude claude
+    // even with a probe owner and even though `ancient` is far in the past.
+    {
+        let conn = db.connect().unwrap();
+        let general = available_drivers(&conn, &["claude", "codex"], Some("probe-1")).unwrap();
+        assert_eq!(general.available, vec!["codex"]);
+        assert_eq!(general.exhausted, vec!["claude"]);
+        assert!(available_drivers(&conn, &["claude"], Some("probe-1")).is_err());
+
+        let review = available_drivers_for_review_pool(&conn, &["claude", "codex"], Some("probe-1")).unwrap();
+        assert_eq!(review.available, vec!["codex"]);
+        assert_eq!(review.exhausted, vec!["claude"]);
+        assert!(available_drivers_for_review_pool(&conn, &["claude"], Some("probe-1")).is_err());
+    }
+
+    // `clear_driver_refusal` must not clear auth failures.
+    assert!(!db.clear_driver_refusal("claude").unwrap());
+    assert!(db.list_driver_auth_failures().unwrap().contains_key("claude"));
+
+    // Blocking all funded drivers makes `all_unavailable = true`.
+    db.record_driver_auth_failure_if_detected("codex", "Not authenticated: please run codex login", later)
+        .unwrap()
+        .expect("codex auth failure detected");
+    let all_down = db.driver_availability().unwrap();
+    assert!(all_down.all_unavailable);
+    assert_eq!(all_down.effective, None);
+    assert_eq!(all_down.auth_failures.len(), 2);
+}
+
+#[test]
+fn driver_auth_failure_clears_only_after_passing_credential_check() {
+    let (_dir, db) = open_db();
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit {
+        claude: 50,
+        codex: 50,
+        grok: 0,
+        kiro: 0,
+        agy: 0,
+        agy_3p: 0,
+    })
+    .unwrap();
+
+    let t0 = 10_000;
+    db.record_driver_auth_failure(
+        &boss_engine_driver::DriverAuthFailure::new("claude", "OAuth token has expired"),
+        t0,
+    )
+    .unwrap();
+
+    // Inconclusive check does NOT clear; preserves failed_since and updates last_checked.
+    let cleared = db
+        .clear_driver_auth_failure_after_check(
+            "claude",
+            &boss_engine_driver::DriverAuthCheckOutcome::Inconclusive("network timeout".to_owned()),
+            t0 + 60,
+        )
+        .unwrap();
+    assert!(!cleared);
+    let stored = &db.list_driver_auth_failures().unwrap()["claude"];
+    assert_eq!(stored.failed_since_epoch_s, t0);
+    assert_eq!(stored.last_checked_epoch_s, t0 + 60);
+
+    // Unauthenticated check does NOT clear; preserves failed_since and updates reason + last_checked.
+    let cleared = db
+        .clear_driver_auth_failure_after_check(
+            "claude",
+            &boss_engine_driver::DriverAuthCheckOutcome::Unauthenticated(boss_engine_driver::DriverAuthFailure::new(
+                "claude",
+                "still not logged in",
+            )),
+            t0 + 120,
+        )
+        .unwrap();
+    assert!(!cleared);
+    let stored = &db.list_driver_auth_failures().unwrap()["claude"];
+    assert_eq!(stored.failed_since_epoch_s, t0);
+    assert_eq!(stored.last_checked_epoch_s, t0 + 120);
+    assert!(stored.reason.contains("still not logged in"), "{}", stored.reason);
+
+    // Authenticated check explicitly clears the auth failure and restores routing.
+    let cleared = db
+        .clear_driver_auth_failure_after_check(
+            "claude",
+            &boss_engine_driver::DriverAuthCheckOutcome::Authenticated,
+            t0 + 180,
+        )
+        .unwrap();
+    assert!(cleared);
+    assert!(db.list_driver_auth_failures().unwrap().is_empty());
+
+    let availability = db.driver_availability().unwrap();
+    assert!(!availability.all_unavailable);
+    assert_eq!(
+        availability.effective,
+        Some(boss_protocol::DriverTrafficSplit {
+            claude: 50,
+            codex: 50,
+            grok: 0,
+            kiro: 0,
+            agy: 0,
+            agy_3p: 0,
+        })
+    );
+    let conn = db.connect().unwrap();
+    let general = available_drivers(&conn, &["claude", "codex"], None).unwrap();
+    assert_eq!(general.available, vec!["claude", "codex"]);
+    let review = available_drivers_for_review_pool(&conn, &["claude", "codex"], None).unwrap();
+    assert_eq!(review.available, vec!["claude", "codex"]);
+    drop(conn);
+
+    // Unauthenticated check on a driver with NO active auth failure must NOT create a new entry.
+    let cleared = db
+        .clear_driver_auth_failure_after_check(
+            "codex",
+            &boss_engine_driver::DriverAuthCheckOutcome::Unauthenticated(boss_engine_driver::DriverAuthFailure::new(
+                "codex",
+                "probe failed",
+            )),
+            t0 + 240,
+        )
+        .unwrap();
+    assert!(!cleared);
+    assert!(
+        !db.list_driver_auth_failures().unwrap().contains_key("codex"),
+        "clear_driver_auth_failure_after_check must not create new entries for healthy drivers"
+    );
+}
+
+#[test]
+fn agy_routes_share_auth_failure_and_clear_from_either_route() {
+    let (_dir, db) = open_db();
+    for (failed, checked) in [("agy", "agy-3p"), ("agy-3p", "agy")] {
+        db.record_driver_auth_failure(
+            &boss_engine_driver::DriverAuthFailure::new(failed, "Please sign in to view available models"),
+            10_000,
+        )
+        .unwrap();
+        let failures = db.list_driver_auth_failures().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert!(failures.contains_key("agy"));
+        let availability = db.driver_availability().unwrap();
+        for slug in ["agy", "agy-3p"] {
+            assert!(
+                availability
+                    .exclusions
+                    .iter()
+                    .any(|reason| reason.starts_with(&format!("{slug} excluded: authentication failed")))
+            );
+        }
+        let conn = db.connect().unwrap();
+        for select in [available_drivers, available_drivers_for_review_pool] {
+            let selection = select(&conn, &["agy", "agy-3p", "codex"], None).unwrap();
+            assert_eq!(selection.available, vec!["codex"]);
+            assert_eq!(selection.exhausted, vec!["agy", "agy-3p"]);
+        }
+        drop(conn);
+        assert!(
+            db.clear_driver_auth_failure_after_check(
+                checked,
+                &boss_engine_driver::DriverAuthCheckOutcome::Authenticated,
+                10_060,
+            )
+            .unwrap()
+        );
+        assert!(db.list_driver_auth_failures().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn legacy_agy_auth_entries_merge_under_one_credential() {
+    let (_dir, db) = open_db();
+    let conn = db.connect().unwrap();
+    let legacy = serde_json::json!({
+        "agy": {"driver":"agy", "failed_since_epoch_s":100, "last_checked_epoch_s":150, "reason":"old"},
+        "agy-3p": {"driver":"agy-3p", "failed_since_epoch_s":120, "last_checked_epoch_s":200, "reason":"new"}
+    });
+    conn.execute(
+        "INSERT INTO metadata(key,value) VALUES ('driver_auth_failures',?1)",
+        [legacy.to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let entries = db.list_driver_auth_failures().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries["agy"].failed_since_epoch_s, 100);
+    assert_eq!(entries["agy"].last_checked_epoch_s, 200);
+    assert_eq!(entries["agy"].reason, "new");
+    assert!(
+        db.clear_driver_auth_failure_after_check(
+            "agy-3p",
+            &boss_engine_driver::DriverAuthCheckOutcome::Authenticated,
+            250,
+        )
+        .unwrap()
+    );
+    assert!(db.list_driver_auth_failures().unwrap().is_empty());
+}
+
+#[test]
+fn auth_wait_reason_is_stored_without_reset_and_audit_explains_exclusion() {
+    for mixed in [false, true] {
+        let (_dir, db) = open_db();
+        db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::new(0, 50, 0, 50))
+            .unwrap();
+        let product = create_test_product(&db);
+        let task = create_test_chore(&db, &product.id, "authentication hold");
+        let exec = create_ready_chore_execution(&db, &task.id);
+        let failure = boss_engine_driver::DriverAuthFailure::new("agy", "Not logged in");
+        db.record_driver_auth_failure(&failure, now()).unwrap();
+        // A stale quota record must never conceal the sign-in requirement.
+        record_exhaustion(&db.connect().unwrap(), "agy", "old", &quota(Some(now() + 7200)), now()).unwrap();
+        if mixed {
+            record_exhaustion(
+                &db.connect().unwrap(),
+                "claude",
+                "old",
+                &quota(Some(now() + 3600)),
+                now(),
+            )
+            .unwrap();
+        } else {
+            db.record_driver_auth_failure(
+                &boss_engine_driver::DriverAuthFailure::new("claude", "Signed out"),
+                now(),
+            )
+            .unwrap();
+        }
+        let err = db.refresh_execution_driver_decision(&exec.id).unwrap_err();
+        let wait = err.downcast_ref::<DriverAllocationWait>().unwrap();
+        let stored = db.get_execution(&exec.id).unwrap().dispatch_wait_reason.unwrap();
+        assert_eq!(stored, wait.to_string());
+        assert!(
+            stored.contains("agy: authentication failed, sign in required: Not logged in"),
+            "{stored}"
+        );
+        assert!(!stored.contains("agy quota"), "{stored}");
+        if mixed {
+            assert!(stored.contains("Waiting for claude quota reset at "), "{stored}");
+        } else {
+            assert!(!stored.contains("reset"), "{stored}");
+            assert!(!stored.contains("until"), "{stored}");
+        }
+        let raw: String = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT split_at_decision FROM execution_driver_decisions WHERE execution_id=?1",
+                [&exec.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let snapshot: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let exclusions = snapshot["exclusions"].as_array().unwrap();
+        assert!(
+            exclusions
+                .iter()
+                .any(|value| value.as_str() == Some("agy: authentication failed, sign in required: Not logged in")),
+            "{snapshot}"
+        );
+        assert!(
+            !exclusions
+                .iter()
+                .any(|value| value.as_str().is_some_and(|s| s.starts_with("agy: quota"))),
+            "{snapshot}"
+        );
+    }
+}
+
+#[test]
+fn review_batch_auth_wait_reason_overrides_stale_quota_and_preserves_other_refusals() {
+    for mixed in [false, true] {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let task = create_test_chore_manual(&db, &product.id, "review authentication hold");
+        db.connect().unwrap().execute(
+            "UPDATE tasks SET status='in_review', pr_url='https://github.com/example/repo/pull/42', pr_head_sha='head-sha' WHERE id=?1",
+            [&task.id]).unwrap();
+        let ReviewBatchDispatch::Created { batch, .. } = db
+            .create_pre_merge_review_batch_for_pool(review_batch_input(&task.id), "https://github.com/example/repo", 4)
+            .unwrap()
+        else {
+            panic!("expected batch admission");
+        };
+        db.record_driver_auth_failure(
+            &boss_engine_driver::DriverAuthFailure::new("claude", "Not logged in"),
+            now(),
+        )
+        .unwrap();
+        record_exhaustion(
+            &db.connect().unwrap(),
+            "claude",
+            "old",
+            &quota(Some(now() + 7200)),
+            now(),
+        )
+        .unwrap();
+        if mixed {
+            record_exhaustion(
+                &db.connect().unwrap(),
+                "codex",
+                "old",
+                &quota(Some(now() + 3600)),
+                now(),
+            )
+            .unwrap();
+        } else {
+            db.record_driver_auth_failure(
+                &boss_engine_driver::DriverAuthFailure::new("codex", "Signed out"),
+                now(),
+            )
+            .unwrap();
+        }
+        db.reconcile_review_batches_for_quota_for_pool(4).unwrap();
+        let parked = db.review_batch(&batch.id).unwrap().unwrap();
+        let reason = parked.quota_parked_reason.unwrap();
+        assert!(
+            reason.contains("claude: authentication failed, sign in required: Not logged in"),
+            "{reason}"
+        );
+        assert!(!reason.contains("claude: 429"), "{reason}");
+        assert!(!reason.contains("unavailable until"), "{reason}");
+        // Review-batch park text always includes a recheck timestamp; that is
+        // not an auth-hold expiry. Auth-only drivers still must not look like
+        // quota exhaustion.
+        assert!(reason.contains("quota reset or retry at "), "{reason}");
+        if mixed {
+            assert!(reason.contains("codex: 429: quota exhausted"), "{reason}");
+        } else {
+            assert!(
+                reason.contains("codex: authentication failed, sign in required: Signed out"),
+                "{reason}"
+            );
+            assert!(!reason.contains("codex: 429"), "{reason}");
+        }
+        let members = db.review_batch_members(&batch.id).unwrap();
+        let claude = members
+            .iter()
+            .find(|member| member.requested_driver == "claude")
+            .unwrap();
+        let exec = db.get_execution(claude.execution_id.as_deref().unwrap()).unwrap();
+        assert_eq!(exec.dispatch_wait_reason.as_deref(), Some(reason.as_str()));
+    }
+}
