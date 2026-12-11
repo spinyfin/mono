@@ -90,6 +90,20 @@ class PipelineTest(unittest.TestCase):
         with self.assertRaises(CannotDecide):
             pipeline.changes_for_build(Mock(), {'BUILDKITE_GITHUB_EVENT': 'merge_group'})
 
+    def test_unrelated_merge_group_leaves_pipeline_unchanged(self):
+        workspace = Mock()
+        workspace.git.side_effect = [b'', b'M\0.buildkite/REQUIRED_CHECKS.md\0']
+        pipeline.prepare(self.root, {**self.env, 'BUILDKITE_GITHUB_EVENT': 'merge_group',
+                                     'BUILDKITE_MERGE_QUEUE_BASE_COMMIT': 'a' * 40}, workspace)
+        self.assertEqual(self.path.read_bytes(), self.original)
+
+    def test_unreadable_diff_fails_without_uploading_a_partial_pipeline(self):
+        workspace = Mock()
+        workspace.git.side_effect = CannotDecide('fetch failed')
+        with self.assertRaisesRegex(CannotDecide, 'fetch failed'):
+            pipeline.prepare(self.root, self.env, workspace)
+        self.assertEqual(self.path.read_bytes(), self.original)
+
     def test_trunk_fetches_base_and_handles_renames_as_addition_and_deletion(self):
         workspace = Mock()
         workspace.git.side_effect = [b'', b'base\n',
