@@ -652,7 +652,15 @@ impl std::str::FromStr for GatekeeperActionKind {
     }
 }
 
-/// One durable row in `gatekeeper_events`.
+/// Current subject identity, resolved by the engine independently of board filters.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GatekeeperSubject {
+    pub product_slug: String,
+    pub short_id: i64,
+    pub name: String,
+}
+
+/// One durable row in `gatekeeper_events` with optional read-time subject metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct GatekeeperEvent {
@@ -689,6 +697,9 @@ pub struct GatekeeperEvent {
     pub result_question_id: Option<String>,
     #[serde(default)]
     pub started_at: Option<String>,
+    /// Enriched on digest/detail reads; absent when the subject has no stored identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<GatekeeperSubject>,
 }
 
 /// One durable audit row in `gatekeeper_actions`.

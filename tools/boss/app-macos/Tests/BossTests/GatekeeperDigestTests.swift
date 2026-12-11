@@ -8,6 +8,44 @@ import XCTest
 final class GatekeeperDigestTests: XCTestCase {
     private let referenceNow = Date(timeIntervalSince1970: 1_796_400_000)
 
+    func testUnloadedDoneSubjectUsesEngineIdentity() throws {
+        try assertUnloadedSubjectLabel(productSlug: "boss", name: "Completed router design", crossProduct: false)
+    }
+
+    func testUnselectedProductSubjectUsesEngineIdentityAndRevealsProduct() throws {
+        try assertUnloadedSubjectLabel(productSlug: "isse", name: "Upper achievement skills", crossProduct: true)
+    }
+
+    private func assertUnloadedSubjectLabel(productSlug: String, name: String, crossProduct: Bool) throws {
+        let model = ChatViewModel(socketPath: "/tmp/boss-subject-\(UUID().uuidString).sock")
+        model.products = ["boss", "isse"].map { slug in
+            WorkProduct(
+                id: "prod_\(slug)", name: slug, slug: slug, description: "",
+                repoRemoteURL: nil, status: "active", createdAt: "100", updatedAt: "100"
+            )
+        }
+        model.selectWorkProduct("prod_boss")
+        let shortID = 42
+        let payload: [String: Any] = [
+            "event": [
+                "id": "gk_subject", "work_item_id": "task_unloaded", "product_id": "prod_\(productSlug)",
+                "execution_id": "exec_subject", "created_at": "100", "original_payload_json": "{}",
+                "state": "resolved", "task_description_sha256": "sha", "task_snapshot_updated_at": "100",
+                "trigger_kind": "live_blocked",
+                "subject": ["product_slug": productSlug, "short_id": shortID, "name": name],
+            ],
+            "actions": [],
+        ]
+        let detail = try XCTUnwrap(model.engine.parseGatekeeperEventDetail(payload))
+        XCTAssertNil(model.task(withID: detail.event.workItemID))
+        XCTAssertEqual(model.gatekeeperSubjectLabel(for: detail.event), "\(productSlug)/T\(shortID) · \(name)")
+        XCTAssertEqual(model.currentSelectedProductID != detail.event.productID, crossProduct)
+        model.revealWorkCard(detail.event.workItemID, productID: detail.event.productID)
+        XCTAssertEqual(model.currentSelectedProductID, detail.event.productID)
+        XCTAssertEqual(model.pendingRevealScrollID, detail.event.workItemID)
+        XCTAssertEqual(model.doneRevealTargets[detail.event.productID], detail.event.workItemID)
+    }
+
     // MARK: - Zero-state hiding, normal counts, and degraded passthrough
 
     func testWithdrawnQuestionIsTerminalWithoutDegradedPassthrough() {

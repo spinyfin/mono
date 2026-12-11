@@ -224,8 +224,8 @@ struct GatekeeperDigestWindow: View {
                         let isExpanded = expandedEventIDs.contains(detail.event.id)
                         GatekeeperDigestEventCard(
                             detail: hydrated,
-                            workItemLabel: model.gatekeeperWorkItemLabel(workItemID: detail.event.workItemID),
-                            productName: selectedProductID == nil
+                            workItemLabel: model.gatekeeperSubjectLabel(for: hydrated.event),
+                            productName: hydrated.event.subject == nil && selectedProductID == nil
                                 ? model.gatekeeperProductName(productID: detail.event.productID)
                                 : nil,
                             isExpanded: isExpanded,

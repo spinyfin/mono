@@ -278,6 +278,22 @@ impl WorkDb {
             .context("gatekeeper event not found")?;
         // Session credentials are never part of the read surface.
         event.coordinator_spawn_token = None;
+        event.subject = self
+            .connect()?
+            .query_row(
+                "SELECT p.slug, t.short_id, t.name FROM tasks t
+                 JOIN products p ON p.id = t.product_id
+                 WHERE t.id = ?1 AND t.short_id IS NOT NULL",
+                [&event.work_item_id],
+                |row| {
+                    Ok(boss_protocol::GatekeeperSubject {
+                        product_slug: row.get(0)?,
+                        short_id: row.get(1)?,
+                        name: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
         Ok(GatekeeperEventDetail {
             event,
             actions: self.list_gatekeeper_actions_for_event(event_id)?,

@@ -268,6 +268,15 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
     }
 }
 
+/// Engine-resolved identity, including subjects outside the loaded board.
+struct GatekeeperSubject: Equatable, Hashable, Sendable {
+    let productSlug: String
+    let shortID: Int
+    let name: String
+
+    var label: String { "\(productSlug)/T\(shortID) · \(name)" }
+}
+
 /// One durable row in `gatekeeper_events`.
 struct GatekeeperEvent: Identifiable, Equatable, Hashable, Sendable {
     let id: String
@@ -294,6 +303,7 @@ struct GatekeeperEvent: Identifiable, Equatable, Hashable, Sendable {
     /// `statusLabel:` (a `let` default of `nil` would omit the parameter
     /// and reject the digest parser).
     let statusLabel: String?
+    var subject: GatekeeperSubject? = nil
 
     var isPassthrough: Bool {
         disposition != .questionWithdrawn && (state == .passthrough || (disposition?.isPassthrough ?? false))

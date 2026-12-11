@@ -1345,7 +1345,13 @@ extension EngineClient {
             resolvedAt: payload["resolved_at"] as? String,
             resultQuestionID: payload["result_question_id"] as? String,
             startedAt: payload["started_at"] as? String,
-            statusLabel: payload["status_label"] as? String
+            statusLabel: payload["status_label"] as? String,
+            subject: (payload["subject"] as? [String: Any]).flatMap { subject in
+                guard let slug = subject["product_slug"] as? String,
+                      let shortID = subject["short_id"] as? Int,
+                      let name = subject["name"] as? String else { return nil }
+                return GatekeeperSubject(productSlug: slug, shortID: shortID, name: name)
+            }
         )
     }
 
