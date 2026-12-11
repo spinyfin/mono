@@ -1256,3 +1256,304 @@ fn review_guidance_uses_stored_kind_even_when_summary_mentions_another_kind() {
     let finding = review_status_for_kind(review, true);
     assert!(finding.detail.contains("Compare the updated commits"));
 }
+
+#[test]
+fn skipped_noop_review_baseline_never_suppresses_current_head_repair_review() {
+    let db = crate::WorkDb::open_in_memory().unwrap();
+    let product = crate::test_support::create_test_product(&db);
+    let chore = crate::test_support::create_test_chore(&db, &product.id, "Conflict repair card");
+    let pr = "https://github.com/example/repo/pull/4494";
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = ?2, pr_head_sha = 'repaired999',
+             last_reviewed_sha = 'approved000', review_cycle = 1,
+             ci_required_state = 'success', pr_mergeable_state = 'mergeable' WHERE id = ?1",
+            rusqlite::params![&chore.id, pr],
+        )
+        .unwrap();
+    let impl_exec = db
+        .create_execution(
+            crate::CreateExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .kind(boss_protocol::ExecutionKind::ChoreImplementation)
+                .status(boss_protocol::ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    let review_exec = db
+        .create_execution(
+            crate::CreateExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .kind(boss_protocol::ExecutionKind::PrReview)
+                .status(boss_protocol::ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    {
+        let mut conn = db.connect().unwrap();
+        let tx = conn.transaction().unwrap();
+        crate::WorkDb::insert_review_verdict_in_tx(
+            &tx,
+            &review_exec.id,
+            &chore.id,
+            &crate::ReviewVerdictInput {
+                head_sha: Some("approved000".into()),
+                findings_count: 0,
+                revision_warranted: false,
+                gate_outcome: crate::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
+            },
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    db.record_settled_review_skip(
+        &impl_exec.id,
+        &chore.id,
+        Some("repaired999"),
+        crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+        Some("approved000"),
+    )
+    .unwrap();
+
+    let request = db.record_merge_intent(&chore.id, pr, Some("approved000")).unwrap();
+    db.claim_merge_repair_review(&request.id, "repaired999").unwrap();
+    let review = boss_protocol::MergeRepairReview {
+        summary: "The conflict fix changed admission logic in 2 files.".into(),
+        primary_concern: Some("The conflict fix drops the provider admission gate.".into()),
+        items: vec![
+            boss_protocol::MergeRepairReviewItem {
+                file: "tools/boss/engine/core/src/admission.rs".into(),
+                description: "Skips admission check when retrying".into(),
+            },
+            boss_protocol::MergeRepairReviewItem {
+                file: "tools/boss/engine/core/src/admission_tests.rs".into(),
+                description: "Removes assertion on rejected retry".into(),
+            },
+        ],
+        detail: "Compare retry admission before and after the conflict fix.".into(),
+    };
+    db.end_merge_intent_after_structured_review(&request.id, "repaired999", &review)
+        .unwrap();
+
+    let tree = db.get_work_tree(&product.id).unwrap();
+    let projected = tree.chores.iter().find(|c| c.id == chore.id).unwrap();
+    assert_eq!(projected.ai_review_state.as_deref(), Some("reviewed_all_clear"));
+    assert_eq!(projected.last_reviewed_sha.as_deref(), Some("approved000"));
+    let blocking = projected.merge_blocking_state.as_ref().unwrap();
+    assert!(!blocking.tooltip.to_ascii_lowercase().contains("changes above"));
+    let popover = projected.merge_popover_status.as_ref().unwrap();
+    assert_eq!(popover.summary, "Merge: review needed");
+    assert!(popover.detail.contains("drops the provider admission gate"));
+    assert!(popover.detail.contains("Inspect the file differences below."));
+    assert!(!popover.detail.to_ascii_lowercase().contains("changes above"));
+    let attached_review = popover.repair_review.as_ref().unwrap();
+    assert_eq!(attached_review.items.len(), 2);
+    assert_eq!(attached_review.items[0].file, "tools/boss/engine/core/src/admission.rs");
+}
+
+#[test]
+fn legacy_and_missing_detail_reviews_surface_explanation_and_conflict_files_without_referring_to_unshown_changes() {
+    let db = crate::WorkDb::open_in_memory().unwrap();
+    let product = crate::test_support::create_test_product(&db);
+    let chore = crate::test_support::create_test_chore(&db, &product.id, "Legacy repair review");
+    let pr = "https://github.com/example/repo/pull/4494";
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = ?2, pr_head_sha = 'repaired999',
+             last_reviewed_sha = 'approved000',
+             ci_required_state = 'success', pr_mergeable_state = 'mergeable' WHERE id = ?1",
+            rusqlite::params![&chore.id, pr],
+        )
+        .unwrap();
+    let request = db.record_merge_intent(&chore.id, pr, Some("approved000")).unwrap();
+    db.claim_merge_repair_review(&request.id, "repaired999").unwrap();
+
+    // Case 1: Pre-structured fallback row with oversize reason + trailing changed file list.
+    let legacy_oversize = serde_json::json!({
+        "summary": "The conflict fix needs your review before merging.",
+        "items": [],
+        "detail": "The approved and repaired patches are too large to compare automatically (1450000 bytes). (tools/boss/a.rs, tools/boss/b.rs)"
+    });
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intent_review_attempts SET error_class = NULL, detail = ?1 WHERE intent_id = ?2",
+            rusqlite::params![legacy_oversize.to_string(), &request.id],
+        )
+        .unwrap();
+    db.end_merge_intent(
+        &request.id,
+        &crate::MergeIntentEnd {
+            status: MERGE_INTENT_NEEDS_REVIEW,
+            reason: boss_protocol::MERGE_INTENT_REASON_NO_DECISION,
+            detail: Some("Review before merging: The conflict fix needs your review before merging.".into()),
+            decided_head_sha: Some("repaired999".into()),
+        },
+    )
+    .unwrap();
+
+    let card_oversize = db
+        .get_work_tree(&product.id)
+        .unwrap()
+        .chores
+        .into_iter()
+        .find(|c| c.id == chore.id)
+        .unwrap();
+    let status_oversize = card_oversize.merge_popover_status.unwrap();
+    assert_eq!(status_oversize.summary, "Merge: review needed");
+    assert!(status_oversize.detail.contains("too large to compare automatically"));
+    assert!(status_oversize.detail.contains("Inspect the file differences below."));
+    assert!(!status_oversize.detail.to_ascii_lowercase().contains("changes above"));
+    assert_eq!(status_oversize.repair_review.unwrap().items.len(), 2);
+
+    // An incomplete sectioned persisted review must project without reparsing forever.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intent_review_attempts SET detail = ?1 WHERE intent_id = ?2",
+            rusqlite::params![
+                "Review required.\n\nPrimary concern:\nThe repair changed behavior.",
+                &request.id
+            ],
+        )
+        .unwrap();
+    let incomplete = db
+        .get_work_tree(&product.id)
+        .unwrap()
+        .chores
+        .into_iter()
+        .find(|c| c.id == chore.id)
+        .unwrap()
+        .merge_popover_status
+        .unwrap()
+        .repair_review
+        .unwrap();
+    assert_eq!(
+        incomplete.primary_concern.as_deref(),
+        Some("The repair changed behavior.")
+    );
+    assert!(incomplete.items.is_empty());
+
+    // Case 2: Missing-detail legacy row (no attempt detail) with conflict_diagnosis files in conflict_resolutions.
+    db.connect()
+        .unwrap()
+        .execute(
+            "DELETE FROM merge_intent_review_attempts WHERE intent_id = ?1",
+            [&request.id],
+        )
+        .unwrap();
+    let diagnosis = serde_json::to_string(&boss_conflict_diagnosis::ConflictDiagnosis {
+        schema_version: 2,
+        base_sha: "base".into(),
+        head_sha: "approved000".into(),
+        files: vec![boss_conflict_diagnosis::ConflictedFile {
+            path: "tools/boss/engine/work-db/src/merge_popover.rs".into(),
+            marker_count: Some(1),
+            shape: "content".into(),
+        }],
+        error: None,
+    })
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO conflict_resolutions (
+                id, product_id, work_item_id, pr_url, pr_number, head_branch, base_branch,
+                head_sha_before, head_sha_after, status, conflict_diagnosis, created_at, finished_at
+             ) VALUES ('cr_1', ?1, ?2, ?3, 4494, 'feat', 'main', 'approved000', 'repaired999', 'succeeded', ?4, '10', '20')",
+            rusqlite::params![&product.id, &chore.id, pr, diagnosis],
+        )
+        .unwrap();
+
+    // A later applied repair for another head must not displace the exact match.
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO conflict_resolutions (id, product_id, work_item_id, pr_url, pr_number,
+         head_branch, base_branch, head_sha_after, status, conflict_diagnosis, created_at)
+         SELECT 'cr_other', product_id, work_item_id, pr_url, pr_number, head_branch, base_branch,
+                'other-head', status, REPLACE(conflict_diagnosis, 'merge_popover.rs', 'other.rs'), '999999999999'
+         FROM conflict_resolutions WHERE id = 'cr_1'",
+            [],
+        )
+        .unwrap();
+    let card_enriched = db
+        .get_work_tree(&product.id)
+        .unwrap()
+        .chores
+        .into_iter()
+        .find(|c| c.id == chore.id)
+        .unwrap();
+    let status_enriched = card_enriched.merge_popover_status.unwrap();
+    let enriched_review = status_enriched.repair_review.as_ref().unwrap();
+    assert!(!enriched_review.summary.contains("without recorded file details"));
+    assert!(!enriched_review.detail.contains("no file list"));
+    assert_eq!(status_enriched.summary, "Merge: review needed");
+    assert!(status_enriched.detail.contains("Inspect the file differences below."));
+    let enriched_items = status_enriched.repair_review.unwrap().items;
+    assert_eq!(enriched_items.len(), 1);
+    assert_eq!(enriched_items[0].file, "tools/boss/engine/work-db/src/merge_popover.rs");
+
+    // Case 3: Genuinely missing detail with no attempt row and no conflict_resolutions row.
+    db.connect()
+        .unwrap()
+        .execute("DELETE FROM conflict_resolutions WHERE id IN ('cr_1', 'cr_other')", [])
+        .unwrap();
+    // Telemetry and unfinished repairs after the request must not supply files,
+    // even when their head matches the reviewed head.
+    for (source, state) in [
+        ("speculative_predicted", "predicted"),
+        ("manual", "deferred"),
+        ("manual", "failed"),
+    ] {
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO conflict_resolutions (id, product_id, work_item_id, pr_url, pr_number,
+             head_branch, base_branch, head_sha_after, status, event_source, conflict_diagnosis, created_at)
+             VALUES (?1, ?2, ?3, ?4, 4494, 'feat', 'main', 'repaired999', ?1, ?5, ?6, '999999999999')",
+                rusqlite::params![state, &product.id, &chore.id, pr, source, &diagnosis],
+            )
+            .unwrap();
+    }
+    let card_missing = db
+        .get_work_tree(&product.id)
+        .unwrap()
+        .chores
+        .into_iter()
+        .find(|c| c.id == chore.id)
+        .unwrap();
+    let status_missing = card_missing.merge_popover_status.unwrap();
+    assert_eq!(status_missing.summary, "Merge: review needed");
+    assert!(
+        status_missing
+            .detail
+            .contains("before per-file difference details were recorded")
+    );
+    assert!(!status_missing.detail.contains("Inspect the file differences below."));
+    assert!(!status_missing.detail.to_ascii_lowercase().contains("changes above"));
+    assert!(status_missing.repair_review.unwrap().items.is_empty());
+}
+
+#[test]
+fn blocking_only_review_gate_never_emits_changes_above_copy() {
+    let mut task = card();
+    block(
+        &mut task,
+        "merge_blocked",
+        "human",
+        "Review before merging: The conflict fix needs your review before merging.",
+        "Your action: review the changes above, then merge again.",
+    );
+    let result = resolve(&task, None);
+    assert_eq!(result.summary, "Merge: review needed");
+    assert!(
+        result
+            .detail
+            .contains("before per-file difference details were recorded")
+    );
+    assert!(!result.detail.to_ascii_lowercase().contains("changes above"));
+    assert!(result.repair_review.is_some());
+}

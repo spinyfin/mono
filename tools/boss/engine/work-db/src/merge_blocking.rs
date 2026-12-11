@@ -604,6 +604,8 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
     //    on an active merge_intents row (`failed_checks` via
     //    last_dequeue_reason or fix_owed_since; `merge_conflict` via
     //    last_dequeue_reason).
+    // Keep this head source identical to merge_popover::load_current_heads:
+    // tasks.pr_head_sha, trimmed with blank values treated as absent.
     let has_pr_head = table_has_column(conn, "tasks", "pr_head_sha")?;
     let has_dequeue_reason = table_has_column(conn, "tasks", "github_dequeue_reason")?;
     let has_dequeue_head = table_has_column(conn, "tasks", "github_dequeue_head_sha")?;
@@ -1038,13 +1040,24 @@ fn resolve_ended_merge_intent(
     }
 
     let (popover_title, status_line, next_step) = if intent.status == MERGE_INTENT_NEEDS_REVIEW {
+        let next_step = if intent.is_ci_budget_exhausted() {
+            "Your action: fix the failing checks or grant another CI-fix attempt, then request the merge again."
+                .to_owned()
+        } else {
+            "Your action: open the merge status details or pull request to inspect the changes, then accept them and request the merge again or request a revision."
+                .to_owned()
+        };
         (
             "Merge blocked: review needed",
             intent
                 .detail
                 .clone()
-                .unwrap_or_else(|| "Review before merging".to_owned()),
-            "Your action: review the changes above, then merge again.".to_owned(),
+                .filter(|detail| !detail.trim().is_empty())
+                .unwrap_or_else(|| {
+                    "Review before merging: automatic merge review paused this pull request without recorded details."
+                        .to_owned()
+                }),
+            next_step,
         )
     } else {
         match intent.reason.as_deref() {
@@ -1172,10 +1185,10 @@ fn same_head_sha(lhs: &str, rhs: &str) -> bool {
 /// True when an ended merge intent belongs to an older PR head and a later AI
 /// review already covers the current head.
 ///
-/// When `current_head` is supplied (inside `merge_blocking::resolve`), it
-/// compares `decided_head_sha` directly against `current_head`. When omitted
-/// (on a projected `Task` in `merge_popover::resolve`), it checks whether
-/// `last_reviewed_sha` is a newer head covered by a current AI review.
+/// Production callers supply the current `tasks.pr_head_sha` and compare it
+/// directly with `decided_head_sha`. Without a head, the conservative fallback
+/// preserves merge-blocked and merge-paused projections and treats a review of
+/// `approved_head_sha` as the pre-repair baseline, not a review of the repair.
 pub(crate) fn ended_intent_suppressed(
     task: &Task,
     intent: &boss_protocol::MergeIntent,
@@ -1200,14 +1213,31 @@ pub(crate) fn ended_intent_suppressed(
     };
     match current_head.map(str::trim).filter(|s| !s.is_empty()) {
         Some(current) => !same_head_sha(decided, current) && later_check_covers_current_head(task, current),
-        None => task
-            .last_reviewed_sha
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_some_and(|reviewed| {
-                !same_head_sha(decided, reviewed) && later_check_covers_current_head(task, reviewed)
-            }),
+        None => {
+            if task.merge_blocking_state.as_deref().is_some_and(|blocking| {
+                matches!(
+                    blocking.kind.as_str(),
+                    MERGE_BLOCKING_KIND_MERGE_BLOCKED | MERGE_BLOCKING_KIND_MERGE_PAUSED
+                )
+            }) {
+                return false;
+            }
+            task.last_reviewed_sha
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|reviewed| {
+                    let is_pre_repair_baseline = intent
+                        .approved_head_sha
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|approved| same_head_sha(approved, reviewed));
+                    !is_pre_repair_baseline
+                        && !same_head_sha(decided, reviewed)
+                        && later_check_covers_current_head(task, reviewed)
+                })
+        }
     }
 }
 

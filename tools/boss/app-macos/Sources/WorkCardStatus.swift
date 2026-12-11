@@ -647,8 +647,12 @@ struct WorkCardStatus: Equatable, Identifiable {
             case "progress": .progress
             default: .neutral
             }
+            let sanitizedDetail = sanitizeUnshownChangesCopy(
+                status.detail,
+                hasShownChanges: status.repairReview?.items.isEmpty == false
+            )
             var result = Self(id: .merge, tone: tone, symbol: symbol,
-                              summary: status.summary, detail: status.detail,
+                              summary: status.summary, detail: sanitizedDetail,
                               repairReview: status.repairReview, link: pr)
             let queue = MergeQueueDetail.parse(task.mergeQueueDetail)
             if (task.mergeQueueState == "queued" || task.mergeQueueState == "auto_merge_enabled"
@@ -780,7 +784,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         let nextStepLine = blocking?.nextStep.flatMap { step -> String? in
             let trimmed = step.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, trimmed != blockDetail else { return nil }
-            return trimmed
+            return sanitizeUnshownChangesCopy(trimmed, hasShownChanges: !result.findingDetails.isEmpty)
         }
         detailLines.append(contentsOf: [
             queue?.disarmError,
@@ -827,6 +831,22 @@ struct WorkCardStatus: Equatable, Identifiable {
             result.secondaryLinkTitle = "Open merge queue"
         }
         return result
+    }
+
+    /// Never refer to "the changes above" when no difference list is shown above.
+    private static func sanitizeUnshownChangesCopy(_ text: String, hasShownChanges: Bool) -> String {
+        guard !hasShownChanges, text.localizedCaseInsensitiveContains("review the changes above") else {
+            return text
+        }
+        return text
+            .replacingOccurrences(
+                of: "Your action: review the changes above, then merge again.",
+                with: "Your action: open the pull request’s changed files to compare the latest commits with the approved changes, then request the merge again."
+            )
+            .replacingOccurrences(
+                of: "Review the changes above, then merge again.",
+                with: "Open the pull request’s changed files to compare the latest commits with the approved changes, then request the merge again."
+            )
     }
 
     /// True when `merge_blocked` is the ended intent, or a queue rejection

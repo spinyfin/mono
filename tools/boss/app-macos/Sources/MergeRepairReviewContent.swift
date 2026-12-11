@@ -23,6 +23,11 @@ struct WorkMergeRepairReview: Hashable {
     var visibleItems: [Item] { Array(items.prefix(5)) }
     var remainingCount: Int { max(0, items.count - 5) }
 
+    static func filesURL(prURL: URL?) -> URL? {
+        guard let prURL, let (owner, repo, number) = parseGitHubPRURL(prURL.absoluteString) else { return nil }
+        return URL(string: "https://github.com/\(owner)/\(repo)/pull/\(number)/files")
+    }
+
     static func parse(_ payload: Any?) -> Self? {
         guard let object = payload as? [String: Any],
               let summary = object["summary"] as? String,
@@ -62,9 +67,15 @@ struct MergeRepairReviewContent: View {
             if review.remainingCount > 0 {
                 Text("and \(review.remainingCount) more").font(.caption).foregroundStyle(.secondary)
             }
-            Button("View full details") { MergeRepairReviewWindow.show(review: review, prURL: prURL, actions: actions) }
-                .buttonStyle(.link)
-                .font(.caption)
+            HStack(spacing: 12) {
+                Button("View full details") { MergeRepairReviewWindow.show(review: review, prURL: prURL, actions: actions) }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                if review.items.isEmpty, let filesURL = WorkMergeRepairReview.filesURL(prURL: prURL) {
+                    Link("Open changed files", destination: filesURL)
+                        .font(.caption)
+                }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -82,8 +93,20 @@ struct MergeRepairReviewDetail: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     MergeGateFindingText(review.primaryConcern ?? review.summary, textStyle: .callout)
-                    ForEach(Array(review.items.enumerated()), id: \.offset) { _, item in
-                        MergeRepairReviewItemView(item: item, prURL: prURL)
+                    if review.items.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("No per-file difference list was recorded for this review result.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if let filesURL = WorkMergeRepairReview.filesURL(prURL: prURL) {
+                                Link("Open changed files on GitHub", destination: filesURL)
+                                    .font(.caption)
+                            }
+                        }
+                    } else {
+                        ForEach(Array(review.items.enumerated()), id: \.offset) { _, item in
+                            MergeRepairReviewItemView(item: item, prURL: prURL)
+                        }
                     }
                     if !review.detail.isEmpty && review.detail != review.primaryConcern {
                         Text(review.detail).font(.body).textSelection(.enabled)

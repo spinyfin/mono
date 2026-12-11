@@ -46,6 +46,52 @@ enum BossMergeRepairCapture {
         return WorkCardStatus.build(task: task, context: WorkCardSnapshotContext(column: .review)).first { $0.id == .merge }!
     }
 
+    static func legacyRecoveredStatus() -> WorkCardStatus {
+        var task = WorkTask(id: "legacy", productID: "fixture", projectID: nil,
+                            kind: "chore", name: "Legacy repair review", description: "", status: "in_review",
+                            priority: "medium", ordinal: nil, prURL: "https://github.com/spinyfin/mono/pull/4494",
+                            deletedAt: nil, createdAt: "", updatedAt: "")
+        let review = WorkMergeRepairReview(
+            summary: "The conflict fix needs your review before merging.",
+            items: [
+                .init(file: "tools/boss/engine/work-db/src/merge_popover.rs",
+                      description: "Changed since approval; compare the conflict fix with the approved behavior"),
+                .init(file: "tools/boss/engine/work-db/src/merge_blocking.rs",
+                      description: "Changed since approval; compare the conflict fix with the approved behavior"),
+            ],
+            detail: "The approved and repaired patches are too large to compare automatically (1450000 bytes). (tools/boss/engine/work-db/src/merge_popover.rs, tools/boss/engine/work-db/src/merge_blocking.rs)",
+            primaryConcern: "The approved and repaired patches are too large to compare automatically (1450000 bytes)."
+        )
+        task.mergePopoverStatus = WorkMergePopoverStatus(
+            repairReview: review,
+            summary: "Merge: review needed",
+            detail: (review.primaryConcern ?? review.summary) + "\nInspect the file differences below. Accept the fix and request the merge, or request a revision.",
+            tone: "attention"
+        )
+        return WorkCardStatus.build(task: task, context: WorkCardSnapshotContext(column: .review)).first { $0.id == .merge }!
+    }
+
+    static func missingDetailStatus() -> WorkCardStatus {
+        var task = WorkTask(id: "missing", productID: "fixture", projectID: nil,
+                            kind: "chore", name: "Missing detail review", description: "", status: "in_review",
+                            priority: "medium", ordinal: nil, prURL: "https://github.com/spinyfin/mono/pull/4494",
+                            deletedAt: nil, createdAt: "", updatedAt: "")
+        let concern = "Automatic merge review paused this pull request before per-file difference details were recorded, so no file list is available for this earlier result."
+        let review = WorkMergeRepairReview(
+            summary: "Automatic merge review paused without recorded file details.",
+            items: [],
+            detail: concern + " Compare the conflict-fix commits on the pull request with the approved changes, then accept the fix and request the merge or request a revision.",
+            primaryConcern: concern
+        )
+        task.mergePopoverStatus = WorkMergePopoverStatus(
+            repairReview: review,
+            summary: "Merge: review needed",
+            detail: concern + "\nCompare the conflict-fix commits with the approved changes. Accept the fix and request the merge, or request a revision.",
+            tone: "attention"
+        )
+        return WorkCardStatus.build(task: task, context: WorkCardSnapshotContext(column: .review)).first { $0.id == .merge }!
+    }
+
     static func start(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         if CommandLine.arguments.contains("--capture-merge-review-details") {
@@ -110,6 +156,35 @@ enum BossMergeRepairCapture {
             capture(captureWindow, path: path)
             return
         }
+        if CommandLine.arguments.contains("--capture-merge-review-live") {
+            captureFromLiveIsolatedEngine(path: path)
+            return
+        }
+        if CommandLine.arguments.contains("--capture-merge-review-variants") {
+            let variantsView = VStack(alignment: .leading, spacing: 16) {
+                Text("Merge review popovers: structured, legacy recovered, and missing detail").font(.title2.bold())
+                HStack(alignment: .top, spacing: 16) {
+                    VStack(alignment: .leading) {
+                        Text("Structured review").font(.headline)
+                        WorkCardStatusPopoverContent(status: status(count: 2))
+                    }
+                    VStack(alignment: .leading) {
+                        Text("Legacy pre-4542 recovered").font(.headline)
+                        WorkCardStatusPopoverContent(status: legacyRecoveredStatus())
+                    }
+                    VStack(alignment: .leading) {
+                        Text("Missing per-file detail").font(.headline)
+                        WorkCardStatusPopoverContent(status: missingDetailStatus())
+                    }
+                }
+            }.padding(20)
+            let variantsWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 460),
+                                          styleMask: [.titled], backing: .buffered, defer: false)
+            variantsWindow.title = "Boss [agent capture]"
+            variantsWindow.contentView = NSHostingView(rootView: variantsView)
+            capture(variantsWindow, path: path)
+            return
+        }
         let view = VStack(alignment: .leading, spacing: 16) {
             Text("Conflict fix review popovers").font(.title2.bold())
             HStack(alignment: .top, spacing: 16) {
@@ -148,6 +223,58 @@ enum BossMergeRepairCapture {
             detail: "Check whether retaining this field and its rendering is intended before accepting the conflict fix.",
             primaryConcern: "The conflict fix kept main’s repair review field and rendering, which this PR removed."
         )
+    }
+
+    private static func captureFromLiveIsolatedEngine(path: String) {
+        let defaults = UserDefaults(suiteName: "MergeRepairLiveCapture.\(UUID().uuidString)")!
+        let model = ChatViewModel(paths: BossEnginePaths.production(), defaults: defaults)
+        model.setNavigationMode(.work, refreshWorkOnEntry: true)
+        model.engine.start()
+        Task { @MainActor in
+            let deadline = Date().addingTimeInterval(20)
+            while model.choresByProductID.values.flatMap({ $0 }).count < 3, Date() < deadline {
+                if let firstProduct = model.products.first?.id, model.selectedWorkProductID != firstProduct {
+                    model.selectedWorkProductID = firstProduct
+                }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            let cards = model.choresByProductID.values.flatMap { $0 }.sorted { $0.name < $1.name }
+            guard !cards.isEmpty else {
+                fputs("merge repair live capture failed: isolated engine returned no seeded cards\n", stderr)
+                exit(1)
+            }
+            let liveView = VStack(alignment: .leading, spacing: 16) {
+                Text("Isolated engine live merge review popovers").font(.title2.bold())
+                HStack(alignment: .top, spacing: 16) {
+                    ForEach(cards, id: \.id) { card in
+                        let mergeStatus = WorkCardStatus.build(
+                            task: card,
+                            context: WorkCardSnapshotContext(column: .review)
+                        ).first { $0.id == .merge }!
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(card.name).font(.headline)
+                            WorkCardStatusPopoverContent(
+                                status: mergeStatus,
+                                repairReviewActions: model.repairReviewActions(for: card)
+                            )
+                        }
+                    }
+                }
+            }.padding(20)
+            let liveWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 480),
+                                      styleMask: [.titled], backing: .buffered, defer: false)
+            liveWindow.title = "Boss [agent capture]"
+            liveWindow.contentView = NSHostingView(rootView: liveView)
+            window = liveWindow
+            try? await Task.sleep(for: .milliseconds(300))
+            do {
+                try BossWindowCapture.captureWindow(liveWindow, to: path)
+                NSApp.terminate(nil)
+            } catch {
+                fputs("merge repair live capture failed: \(error)\n", stderr)
+                exit(1)
+            }
+        }
     }
 
     private static func capture(_ captureWindow: NSWindow, path: String) {

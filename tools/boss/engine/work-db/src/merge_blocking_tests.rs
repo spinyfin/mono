@@ -2339,3 +2339,34 @@ fn board_slice_skips_deleted_and_archived_revisions() {
         Some("live is running")
     );
 }
+
+#[test]
+fn needs_review_blocking_state_never_refers_to_changes_above_and_preserves_skipped_baseline() {
+    let mut task = base_task();
+    task.last_reviewed_sha = Some("approved000".into());
+    task.ai_review_state = Some(crate::AI_REVIEW_STATE_REVIEWED_ALL_CLEAR.into());
+    let mut intent = ended_intent(
+        MERGE_INTENT_NEEDS_REVIEW,
+        Some(boss_protocol::MERGE_INTENT_REASON_NO_DECISION),
+        Some("Review before merging: The conflict fix needs your review before merging."),
+    );
+    intent.approved_head_sha = Some("approved000".into());
+    intent.decided_head_sha = Some("repaired999".into());
+    task.merge_intent = Some(intent);
+    let sig = MergeBlockingSignals {
+        pr_head_sha: Some("repaired999".into()),
+        ..MergeBlockingSignals::default()
+    };
+    let blocking = resolve(&task, Some(&sig)).expect("current-head repair review must block");
+    assert_eq!(blocking.kind, MERGE_BLOCKING_KIND_MERGE_BLOCKED);
+    assert!(
+        !blocking.tooltip.to_ascii_lowercase().contains("changes above"),
+        "tooltip referenced unseen changes: {}",
+        blocking.tooltip
+    );
+    task.merge_blocking_state = Some(Box::new(blocking));
+    assert!(
+        !ended_intent_suppressed(&task, task.merge_intent.as_ref().unwrap(), None),
+        "skipped-review pre-repair baseline must not suppress current-head ended intent"
+    );
+}
