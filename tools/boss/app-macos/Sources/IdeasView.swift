@@ -19,13 +19,18 @@ struct IdeasView: View {
     @State private var isPreviewShowing = false
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: Binding(
+            get: { chat.isIdeasSidebarHidden ? .detailOnly : .all },
+            set: { chat.isIdeasSidebarHidden = $0 == .detailOnly }
+        )) {
             sidebar
+                .toolbar(removing: .sidebarToggle)
                 .navigationSplitViewColumnWidth(min: 240, ideal: 300, max: 420)
         } detail: {
             detail
                 .background(Color(nsColor: .windowBackgroundColor))
         }
+        .toolbar(removing: .sidebarToggle)
         .navigationTitle("Ideas")
         .onAppear {
             chat.seedIdeaPendingDraftsIfNeeded()

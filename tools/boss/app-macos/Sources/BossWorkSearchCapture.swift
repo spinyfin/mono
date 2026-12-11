@@ -5,7 +5,7 @@ import UpdateCore
 
 /// Quiet fixtures of the work-board search chrome: `--capture-reveal-state=
 /// work-search-idle | work-search-filter | work-search-reveal |
-/// work-search-agents | work-search-find --capture-to`.
+/// work-search-agents | work-search-designs | work-search-ideas | work-search-find --capture-to`.
 ///
 /// `work-search-idle` is the board with SwiftUI's toolbar search empty.
 /// `work-search-filter` types a short id so the filter banner and matching
@@ -76,9 +76,11 @@ enum BossWorkSearchCapture {
             model.revealWorkCard(unrelated.id, productID: product.id)
             precondition(model.workSearchText.isEmpty)
             precondition(model.visibleWorkItems.contains { $0.id == unrelated.id })
-        case "work-search-agents":
+        case "work-search-agents", "work-search-designs", "work-search-ideas":
             model.workSearchText = "2801"
-            model.setNavigationMode(.agents, refreshWorkOnEntry: false)
+            let mode: NavigationMode = state == "work-search-agents" ? .agents
+                : state == "work-search-designs" ? .designs : .ideas
+            model.setNavigationMode(mode, refreshWorkOnEntry: false)
         default:
             fputs("unknown work-search capture state: \(state)\n", stderr)
             exit(1)
@@ -110,7 +112,41 @@ enum BossWorkSearchCapture {
         }
     }
 
+    static func verifyToolbar(_ window: NSWindow, mode: NavigationMode) {
+        let identifiers = window.toolbar?.items.map(\.itemIdentifier.rawValue) ?? []
+        let toggles = identifiers.filter { $0.contains("boss.sidebarToggle") }
+        precondition(toggles.count == 1,
+                     "Unexpected sidebar toggle count on \(mode): \(identifiers)")
+        precondition(!identifiers.contains("com.apple.SwiftUI.navigationSplitView.toggleSidebar"),
+                     "Automatic duplicate sidebar toggle remains")
+        let items = window.toolbar!.items
+        let toggleIndex = items.firstIndex { $0.itemIdentifier.rawValue.contains("boss.sidebarToggle") }!
+        precondition(items[..<toggleIndex].allSatisfy {
+            $0.itemIdentifier == .space || $0.itemIdentifier == .flexibleSpace
+                || $0.itemIdentifier.rawValue.contains("trackingSeparator")
+        }, "Sidebar toggle must be the first toolbar control: \(identifiers)")
+        precondition(identifiers.contains("com.apple.SwiftUI.search") == (mode == .work),
+                     "Work search must appear only on Work")
+        fputs("Verified \(mode) toolbar: \(toggles.count) sidebar toggles; search \(mode == .work)\n", stderr)
+    }
+
+    static func pressSidebarToggle(_ window: NSWindow) {
+        let item = window.toolbar!.items.first { $0.itemIdentifier.rawValue.contains("boss.sidebarToggle") }!
+        func button(in view: NSView) -> NSButton? {
+            if let button = view as? NSButton { return button }
+            return view.subviews.lazy.compactMap { button(in: $0) }.first
+        }
+        guard let control = item.view.flatMap({ button(in: $0) }) else {
+            preconditionFailure("Sidebar toolbar item must contain its native button")
+        }
+        precondition(control.isEnabled)
+        control.performClick(nil)
+    }
+
     private static func finishCapture(_ captureWindow: NSWindow, path: String, state: String) {
+        let mode: NavigationMode = state == "work-search-agents" ? .agents
+            : state == "work-search-designs" ? .designs : state == "work-search-ideas" ? .ideas : .work
+        verifyToolbar(captureWindow, mode: mode)
         if state == "work-search-find" {
             guard let editor = captureWindow.firstResponder as? NSTextView,
                   let field = editor.delegate as? NSSearchField,

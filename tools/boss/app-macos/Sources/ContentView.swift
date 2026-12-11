@@ -34,10 +34,6 @@ private struct WindowContentView: View, @MainActor Equatable {
     @StateObject private var bossPane = BossPaneModel()
     #endif
     @StateObject private var updateQuitRequest = UpdateQuitRequest()
-    private var workColumnVisibility: Binding<NavigationSplitViewVisibility> {
-        Binding(get: { model.isWorkSidebarHidden ? .detailOnly : .all },
-                set: { model.isWorkSidebarHidden = $0 == .detailOnly })
-    }
     @FocusState private var workSearchFocused: Bool
     // The hidden Work tree still contributes to the shared window toolbar.
     private var workSearchBinding: Binding<String> {
@@ -77,27 +73,23 @@ private struct WindowContentView: View, @MainActor Equatable {
         // needs to sit above it goes in the titlebar accessory slot
         // (`windowTitlebarAccessory` below), never in a wrapping VStack.
         ZStack {
-            NavigationSplitView(columnVisibility: workColumnVisibility) {
-                sidebar
+            NavigationSplitView(columnVisibility: model.workColumnVisibility) {
+                Group {
+                    if model.navigationMode == .work {
+                        sidebar
+                            .searchable(text: workSearchBinding, placement: .toolbar, prompt: "Search tasks…")
+                            .searchFocused($workSearchFocused)
+                    } else {
+                        sidebar
+                    }
+                }
+                .toolbar(removing: .sidebarToggle)
             } detail: {
                 detail
             }
-            // Remove the system sidebarToggle only on non-Work tabs. On the Work
-            // tab, the system-provided toggle handles both expanded and collapsed
-            // states natively, giving exactly one toggle button in either state
-            // without a state-conditional custom button (suppressing one button
-            // in one collapse state always left the other button visible in the
-            // opposite state).
-            .toolbar(removing: model.navigationMode == .work ? nil : .sidebarToggle)
+            .toolbar(removing: .sidebarToggle)
             .opacity(model.navigationMode == .work ? 1 : 0)
             .allowsHitTesting(model.navigationMode == .work)
-            .searchable(
-                text: workSearchBinding,
-                placement: .toolbar,
-                prompt: "Search tasks…"
-            )
-            .searchFocused($workSearchFocused)
-            .disabled(model.navigationMode != .work)
             .background {
                 Button("Find tasks") { workSearchFocused = true }
                     .keyboardShortcut("f", modifiers: .command)
@@ -268,6 +260,13 @@ private struct WindowContentView: View, @MainActor Equatable {
             model.startIfNeeded()
         }
         .toolbar {
+            ToolbarItem(id: "boss.sidebarToggle", placement: .navigation) {
+                SidebarToolbarButton(
+                    isEnabled: model.navigationMode != .agents,
+                    action: model.toggleCurrentSidebar
+                )
+                .frame(width: 32, height: 28)
+            }
             if WorkSwitcherToolbar.isVisible(model: model) {
                 ToolbarItem(placement: .navigation) { WorkSwitcherToolbar(model: model) }
                     .separatedFromNeighborGlass()

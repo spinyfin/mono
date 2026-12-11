@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 
 /// Navigation, product/project filters, reveal, and panel persistence.
 extension ChatViewModel {
@@ -34,6 +35,24 @@ extension ChatViewModel {
         case .failure(.internalFailure(let reason)):
             workErrorMessage = "Could not show agent: \(reason)"
         }
+    }
+
+    /// Each page owns its visibility; the window toolbar routes to the active page.
+    func toggleCurrentSidebar() {
+        switch navigationMode {
+        case .work: isWorkSidebarHidden.toggle()
+        case .automations: isAutomationsSidebarHidden.toggle()
+        case .designs: isDesignsSidebarHidden.toggle()
+        case .ideas: isIdeasSidebarHidden.toggle()
+        case .agents: break
+        }
+    }
+
+    var workColumnVisibility: Binding<NavigationSplitViewVisibility> {
+        Binding(
+            get: { self.isWorkSidebarHidden ? .detailOnly : .all },
+            set: { if self.navigationMode == .work { self.isWorkSidebarHidden = $0 == .detailOnly } }
+        )
     }
 
     func setNavigationMode(_ mode: NavigationMode, refreshWorkOnEntry: Bool = true) {

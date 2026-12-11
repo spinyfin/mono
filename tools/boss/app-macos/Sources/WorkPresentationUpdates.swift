@@ -263,6 +263,7 @@ final class WindowPresentationUpdates: ObservableObject {
         observe("navigationMode", model.$navigationMode.removeDuplicates())
         observe("isConnected", model.$isConnected.removeDuplicates())
         observe("isWorkSidebarHidden", model.$isWorkSidebarHidden.removeDuplicates())
+        observe("isAutomationsSidebarHidden", model.$isAutomationsSidebarHidden.removeDuplicates())
         observe("workSearchText", model.$workSearchText.removeDuplicates())
         observe("selectedWorkProductID", model.$selectedWorkProductID.removeDuplicates())
         observe("selectedProjectFilterIDs", model.$selectedProjectFilterIDs.removeDuplicates())
