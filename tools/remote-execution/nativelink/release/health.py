@@ -6,6 +6,11 @@ import time
 import urllib.parse
 import urllib.request
 
+# The controller forwards the client API to this loopback port on each worker.
+# Probes need only loopback access on a Mac; they do not introduce another
+# local-network privacy grant alongside the signed worker's grant.
+CLIENT_ENDPOINT = "http://127.0.0.1:19782"
+
 
 def registration_slots(host):
     """Slot counts the scheduler may report for host during a planned capacity change.
@@ -87,11 +92,7 @@ class Scheduler:
                 raise RuntimeError(f"New worker did not register: {host['name']}")
             time.sleep(2)
         os_name = "macos" if host["platform"].startswith("darwin") else "linux"
-        # The controller forwards the client API as well as admin. The probe
-        # needs only loopback access on a Mac; it does not introduce another
-        # local-network privacy grant alongside the signed worker's grant.
-        endpoint = "http://127.0.0.1:19782"
-        subprocess.run([str(probe), endpoint, host["name"], os_name, worker["id"]], check=True)
+        subprocess.run([str(probe), CLIENT_ENDPOINT, host["name"], os_name, worker["id"]], check=True)
         if self.worker(host, expected_slots=expected_slots)["id"] != worker["id"]:
             raise RuntimeError("Worker restarted during health action")
         return worker["id"]

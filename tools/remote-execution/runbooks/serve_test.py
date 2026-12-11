@@ -359,7 +359,7 @@ class RealRunbookTest(unittest.TestCase):
         self.assertEqual([s.id for s in self.rb.steps if s.section.startswith("N.")], [])
         page = serve.render_page(self.rb, self.rb.hosts["empiricist"], {})
         self.assertIn('id="n-keeping-hosts-current"', page)
-        for label in ("N1.", "N2.", "N3.", "N4.", "N5.", "N6.", "N7."):
+        for label in ("N1.", "N2.", "N3.", "N4.", "N5.", "N6.", "N7.", "N8."):
             self.assertIn(label, page)
 
     def test_linux_page_a0_k9_k12_and_no_macos_heading(self):

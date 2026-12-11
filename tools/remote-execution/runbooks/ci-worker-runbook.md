@@ -1605,8 +1605,14 @@ Slots: start at the value for the host's class and raise only after a day of rea
 
 - [ ] Privacy grants for the worker {#j5 who=screen-sharing hosts=mac}
 
-  Three separate grants. Developer ID signing keeps the identity stable across releases, so these should survive upgrades; every rollout re-checks Local Network on every Mac.
-  1. **Developer Tools**: run the command block at the end of this step over SSH so the list exists, then System Settings › Privacy & Security › Developer Tools › **+**, ⌘⇧G, `/Users/brianduff/nativelink/nativelink`, switch on. Without it macOS malware-scans every compiler the worker stages (`syspolicyd`/`XprotectService` at the top of `ps`). Remove any old ad-hoc `nativelink` entry.
+  Three separate grants. Developer ID signing keeps the identity stable across releases, so these should survive upgrades; every rollout re-checks Local Network on every Mac and, after each Mac's deploy, measures whether the Developer Tools grant is held (N8).
+  1. **Developer Tools**: this is what stops macOS from security-assessing every executable the worker's actions run. Actions compile and run thousands of freshly built binaries; without the grant `syspolicyd` and `XprotectService` assess each one the first time it runs, and a Mac can burn tens of CPU-hours of `XprotectService` that way (measured on the fleet on 2026-12-10). It is a per-Mac Privacy & Security grant that has no command-line equivalent without MDM, so it needs the GUI (Screen Sharing):
+     1. Run the command block at the end of this step over SSH, so the Developer Tools list exists.
+     2. Open System Settings › Privacy & Security › Developer Tools and click **+**.
+     3. In the file picker press ⌘⇧G (Go to Folder), type `/Users/brianduff/nativelink/nativelink` and press Return, select `nativelink`, click **Open**, and authenticate if asked.
+     4. Make sure the `nativelink` row's switch is on. Remove any older ad-hoc `nativelink` entry first.
+     5. **Restart the worker** so its process picks the grant up (an already-running worker keeps assessing): `launchctl kickstart -k gui/$(id -u)/com.brianduff.nativelink`. Drain the host first if it is carrying builds.
+     6. Check: `ps axo pcpu,time,comm -r | head` should no longer show `syspolicyd` or `XprotectService` near the top while builds run. On **headcrash as nativelink-publisher**, run `sudo -u nativelink-publisher -H python3 -B /absolute/mono/tools/remote-execution/nativelink/release/controller.py check-developer-tools --host <host> --release /Users/brianduff/nativelink/releases/<build>-<commit> --identity <deploy key> --known-hosts <pinned known_hosts> --team 6ZYE3S7J62` to measure the installed worker (three fresh-executable batches; read N8 for what it reports). Prepare the deploy identity and pinned known_hosts using [release recovery instructions](../nativelink/release/README.md#roll-back-or-recover-an-interruption).
   2. **Local Network**: run the one-time grant helper from your laptop while watching the Mac's screen, and click **Allow** when told. It runs the signed binary from the staged release under a temporary LaunchAgent and only succeeds when that binary opens a TCP connection to the hub. A plain `nc`/SSH test proves nothing for the worker's identity.
 
      ```sh
@@ -1658,7 +1664,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
   ps axo pcpu,comm -r | head -5
   ```
 
-  Expect both to pass remotely, `0` from the grep, and no `syspolicyd`/`XprotectService` near the top.
+  Expect both to pass remotely, `0` from the grep, and no `syspolicyd`/`XprotectService` near the top (if they are, the Developer Tools grant in J5 is missing: N8).
 
 ### Linux
 
@@ -2700,6 +2706,16 @@ Every Mac should be back within minutes (`autorestart`, auto-login). A Linux hos
 ### N7. Change the hub only by the README's procedure (headcrash)
 
 Config, binary and units on headcrash follow `tools/remote-execution/README.md`, "Installing or updating hub files" and "Updating the hub's binary". A hub restart fails every remote action in flight on both operating systems.
+
+### N8. High `XprotectService`/`syspolicyd` CPU on a Mac worker, or a rollout that names a Mac as missing the Developer Tools grant (macOS)
+
+Symptom: `ps axo pcpu,time,comm -r | head` on the Mac lists `syspolicyd` and/or `XprotectService` near the top while builds run, or `XprotectService` has tens of CPU-hours; or a NativeLink rollout finished with the Buildkite annotation "these Mac workers are not shown to hold the Developer Tools grant" naming the host.
+
+Cause: macOS security-assesses the first execution of every new executable, and worker actions run thousands. The `nativelink` binary is only exempt when it holds the Developer Tools grant (J5 item 1). On 2026-12-10 all eight Macs were missing it; granting it and restarting the worker took `XprotectService` to about 0 CPU-seconds and `syspolicyd` to a few percent.
+
+Fix, on the named Mac (Screen Sharing): System Settings › Privacy & Security › Developer Tools › **+** › ⌘⇧G › `/Users/brianduff/nativelink/nativelink` › switch on, then restart the worker with `launchctl kickstart -k gui/$(id -u)/com.brianduff.nativelink`. Re-run the check from J5 item 1 step 6 to confirm; it does not need a new rollout.
+
+What the rollout check does: after each Mac's deploy has gone healthy, it runs a batch of 100 freshly written, uniquely signed executables as an action on that exact worker and compares the `syspolicyd` plus `XprotectService` CPU time. More than 10 ms of net daemon CPU per executable (best of three attempts) means assessments are still running. The deploy is not rolled back and the other hosts still roll out; the step then fails and annotates the build. A Mac whose measurement cannot be taken (no `ps` output, `syspolicyd` restarted mid-measurement, the batch action failed) fails the same way, with that reason in the log, rather than being skipped. If the annotation appears on the first release after a grant, the grant did not survive the binary replacement: re-grant and restart as above, and check that `codesign -dv ~/nativelink/nativelink` still shows `TeamIdentifier=6ZYE3S7J62` and identifier `com.brianduff.nativelink`.
 
 ## O. Open remediation (current hosts)
 
