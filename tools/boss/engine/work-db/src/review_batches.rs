@@ -1335,7 +1335,7 @@ fn file_reported_live_review_batch_member_attentions(conn: &mut Connection) -> R
     }
 
     for (cycle_root_id, batch_id, execution_id) in reported_live_members {
-        super::attention_filing::warn_if_lifecycle_undeclared(PR_REVIEW_REPORTED_MEMBER_LIVE_ATTENTION_KIND);
+        super::attention_filing::require_registered_attention_kind(PR_REVIEW_REPORTED_MEMBER_LIVE_ATTENTION_KIND)?;
         if super::attention_filing::reraise_open_work_item_attention(
             &tx,
             &cycle_root_id,

@@ -82,12 +82,12 @@ fn list_tasks_kind_filter_sql() -> String {
 ///
 /// This is the execution-scoped filing path — the completion handlers, the
 /// spawn-ack sweep, readoption and the review-result handlers all reach the
-/// table through here — so it runs [`warn_if_lifecycle_undeclared`] just as
+/// table through here — so it runs [`require_registered_attention_kind`] just as
 /// [`WorkDb::upsert_work_item_attention`] does. The guard belongs on every
 /// filer, not only the most convenient one: the premise is that kinds added
 /// later are the ones that get forgotten, and this is the busiest filer.
 pub fn insert_attention_item_row(conn: &Connection, input: &CreateAttentionItemInput) -> Result<WorkAttentionItem> {
-    warn_if_lifecycle_undeclared(&input.kind);
+    require_registered_attention_kind(&input.kind)?;
     let (execution_id, work_item_id) = attention_target_from_input(conn, input)?;
 
     let id = next_id("attn");
@@ -126,7 +126,7 @@ pub(crate) fn upsert_refreshing_work_item_attention_in_tx(
     title: &str,
     body_markdown: &str,
 ) -> Result<()> {
-    warn_if_lifecycle_undeclared(kind);
+    require_registered_attention_kind(kind)?;
     let _ = product_id_for_work_item(tx, work_item_id)?;
     if reraise_open_work_item_attention(tx, work_item_id, kind)?.is_none() {
         let id = next_id("attn");
@@ -328,7 +328,7 @@ impl WorkDb {
     /// insert share one transaction so concurrent passes cannot double-file.
     pub fn file_merged_unsupported_base_attention(&self, work_item_id: &str, pr_url: &str, reason: &str) -> Result<()> {
         use boss_engine_storage_values::attention_kinds::PR_MERGED_UNSUPPORTED_BASE;
-        warn_if_lifecycle_undeclared(PR_MERGED_UNSUPPORTED_BASE);
+        require_registered_attention_kind(PR_MERGED_UNSUPPORTED_BASE)?;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let _ = product_id_for_work_item(&tx, work_item_id)?;
@@ -787,6 +787,7 @@ impl WorkDb {
     /// Mark every open attention item of `kind` for `execution_id` as
     /// resolved. Returns the count resolved (`0` when none were open).
     pub fn resolve_attention_kind_for_execution(&self, execution_id: &str, kind: &str) -> Result<usize> {
+        require_registered_attention_kind(kind)?;
         let conn = self.connect()?;
         let now = now_string();
         let rows = conn.execute(

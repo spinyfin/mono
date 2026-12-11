@@ -76,10 +76,10 @@ fn upsert_work_item_attention_reuses_the_open_item_of_the_same_kind() {
     let (db, _product, chore) = chore_fixture("upsert-wi-dedupe");
 
     let first = db
-        .upsert_work_item_attention(&chore, "transient_recovery", "Stalled", "first body")
+        .upsert_work_item_attention(&chore, "worker_recovery_exhausted", "Stalled", "first body")
         .unwrap();
     let second = db
-        .upsert_work_item_attention(&chore, "transient_recovery", "Stalled again", "second body")
+        .upsert_work_item_attention(&chore, "worker_recovery_exhausted", "Stalled again", "second body")
         .unwrap();
 
     assert_eq!(first, second, "same kind must fold into the open item");
@@ -95,10 +95,10 @@ fn upsert_work_item_attention_creates_a_distinct_item_per_kind() {
     let (db, _product, chore) = chore_fixture("upsert-wi-kinds");
 
     let recovery = db
-        .upsert_work_item_attention(&chore, "transient_recovery", "Stalled", "body")
+        .upsert_work_item_attention(&chore, "worker_recovery_exhausted", "Stalled", "body")
         .unwrap();
     let dead_pid = db
-        .upsert_work_item_attention(&chore, "dead_pid", "Worker vanished", "body")
+        .upsert_work_item_attention(&chore, "worker_recovery_permanent_error", "Worker vanished", "body")
         .unwrap();
 
     assert_ne!(recovery, dead_pid, "distinct kinds are distinct items");
@@ -109,8 +109,8 @@ fn upsert_work_item_attention_creates_a_distinct_item_per_kind() {
         .map(|item| item.kind)
         .collect();
     assert_eq!(kinds.len(), 2);
-    assert!(kinds.contains(&"transient_recovery".to_owned()));
-    assert!(kinds.contains(&"dead_pid".to_owned()));
+    assert!(kinds.contains(&"worker_recovery_exhausted".to_owned()));
+    assert!(kinds.contains(&"worker_recovery_permanent_error".to_owned()));
 }
 
 /// Folding into an open item leaves its text at the first trip's wording.
@@ -122,10 +122,10 @@ fn upsert_work_item_attention_creates_a_distinct_item_per_kind() {
 fn upsert_work_item_attention_keeps_the_original_title_and_body_on_a_fold() {
     let (db, _product, chore) = chore_fixture("upsert-wi-text");
 
-    db.upsert_work_item_attention(&chore, "transient_recovery", "First title", "first body")
+    db.upsert_work_item_attention(&chore, "worker_recovery_exhausted", "First title", "first body")
         .unwrap();
     let id = db
-        .upsert_work_item_attention(&chore, "transient_recovery", "Second title", "second body")
+        .upsert_work_item_attention(&chore, "worker_recovery_exhausted", "Second title", "second body")
         .unwrap();
 
     let item = db.get_attention_item(&id).unwrap();
@@ -141,14 +141,14 @@ fn upsert_work_item_attention_raises_a_fresh_item_after_the_prior_one_resolved()
     let (db, _product, chore) = chore_fixture("upsert-wi-reraise");
 
     let first = db
-        .upsert_work_item_attention(&chore, "transient_recovery", "Stalled", "body")
+        .upsert_work_item_attention(&chore, "worker_recovery_exhausted", "Stalled", "body")
         .unwrap();
     // The only public resolve-by-(work_item, kind) verb; it is kind-agnostic despite the name.
-    db.resolve_external_tracker_attention(&chore, "transient_recovery")
+    db.resolve_external_tracker_attention(&chore, "worker_recovery_exhausted")
         .unwrap();
 
     let second = db
-        .upsert_work_item_attention(&chore, "transient_recovery", "Stalled again", "new body")
+        .upsert_work_item_attention(&chore, "worker_recovery_exhausted", "Stalled again", "new body")
         .unwrap();
 
     assert_ne!(second, first, "a resolved item must not suppress a re-raise");
@@ -163,7 +163,7 @@ fn upsert_work_item_attention_rejects_an_unknown_work_item() {
     let (db, _product, _chore) = chore_fixture("upsert-wi-unknown");
 
     assert!(
-        db.upsert_work_item_attention("task_nope", "transient_recovery", "t", "b")
+        db.upsert_work_item_attention("task_nope", "worker_recovery_exhausted", "t", "b")
             .is_err()
     );
 }
@@ -433,9 +433,9 @@ fn resolve_worker_signal_attentions_is_idempotent_and_reports_zero_when_none_are
 fn external_tracker_attention_upsert_then_resolve_round_trips() {
     let (db, _product, chore) = chore_fixture("ext-roundtrip");
 
-    db.upsert_external_tracker_attention(&chore, "external_tracker_sync", "Sync failed", "body")
+    db.upsert_external_tracker_attention(&chore, "external_tracker_transient_errors", "Sync failed", "body")
         .unwrap();
-    db.upsert_external_tracker_attention(&chore, "external_tracker_sync", "Sync failed", "body")
+    db.upsert_external_tracker_attention(&chore, "external_tracker_transient_errors", "Sync failed", "body")
         .unwrap();
     assert_eq!(
         db.list_attention_items_for_work_item(&chore).unwrap().len(),
@@ -443,11 +443,11 @@ fn external_tracker_attention_upsert_then_resolve_round_trips() {
         "repeated ticks must not pile up rows"
     );
 
-    db.resolve_external_tracker_attention(&chore, "external_tracker_sync")
+    db.resolve_external_tracker_attention(&chore, "external_tracker_transient_errors")
         .unwrap();
 
     assert!(
-        open_item_of_kind(&db, &chore, "external_tracker_sync").is_none(),
+        open_item_of_kind(&db, &chore, "external_tracker_transient_errors").is_none(),
         "recovery must clear the failure item"
     );
 }
@@ -459,12 +459,12 @@ fn external_tracker_attention_upsert_then_resolve_round_trips() {
 fn external_tracker_attention_refreshes_the_open_items_title_and_body() {
     let (db, _product, chore) = chore_fixture("ext-refresh");
 
-    db.upsert_external_tracker_attention(&chore, "external_tracker_sync", "1 failure", "first body")
+    db.upsert_external_tracker_attention(&chore, "external_tracker_transient_errors", "1 failure", "first body")
         .unwrap();
-    db.upsert_external_tracker_attention(&chore, "external_tracker_sync", "7 failures", "latest body")
+    db.upsert_external_tracker_attention(&chore, "external_tracker_transient_errors", "7 failures", "latest body")
         .unwrap();
 
-    let item = open_item_of_kind(&db, &chore, "external_tracker_sync").expect("item stays open");
+    let item = open_item_of_kind(&db, &chore, "external_tracker_transient_errors").expect("item stays open");
     assert_eq!(item.title, "7 failures");
     assert_eq!(item.body_markdown, "latest body");
 }
@@ -475,23 +475,23 @@ fn external_tracker_attention_refreshes_the_open_items_title_and_body() {
 fn resolve_external_tracker_attention_only_clears_the_matching_work_item_and_kind() {
     let (db, product, chore) = chore_fixture("ext-scope");
     let sibling = create_test_chore(&db, product, "Sibling chore").id;
-    db.upsert_external_tracker_attention(&chore, "external_tracker_sync", "t", "b")
+    db.upsert_external_tracker_attention(&chore, "external_tracker_transient_errors", "t", "b")
         .unwrap();
-    db.upsert_external_tracker_attention(&chore, "other_kind", "t", "b")
+    db.upsert_external_tracker_attention(&chore, "external_tracker_auth_failed", "t", "b")
         .unwrap();
-    db.upsert_external_tracker_attention(&sibling, "external_tracker_sync", "t", "b")
-        .unwrap();
-
-    db.resolve_external_tracker_attention(&chore, "external_tracker_sync")
+    db.upsert_external_tracker_attention(&sibling, "external_tracker_transient_errors", "t", "b")
         .unwrap();
 
-    assert!(open_item_of_kind(&db, &chore, "external_tracker_sync").is_none());
+    db.resolve_external_tracker_attention(&chore, "external_tracker_transient_errors")
+        .unwrap();
+
+    assert!(open_item_of_kind(&db, &chore, "external_tracker_transient_errors").is_none());
     assert!(
-        open_item_of_kind(&db, &chore, "other_kind").is_some(),
+        open_item_of_kind(&db, &chore, "external_tracker_auth_failed").is_some(),
         "a different kind on the same work item must survive"
     );
     assert!(
-        open_item_of_kind(&db, &sibling, "external_tracker_sync").is_some(),
+        open_item_of_kind(&db, &sibling, "external_tracker_transient_errors").is_some(),
         "a sibling work item's item must survive"
     );
 }
@@ -503,7 +503,7 @@ fn resolve_external_tracker_attention_is_a_no_op_when_nothing_is_open() {
     let (db, _product, chore) = chore_fixture("ext-noop");
 
     assert!(
-        db.resolve_external_tracker_attention(&chore, "external_tracker_sync")
+        db.resolve_external_tracker_attention(&chore, "external_tracker_transient_errors")
             .is_ok()
     );
     assert!(db.list_attention_items_for_work_item(&chore).unwrap().is_empty());
@@ -738,7 +738,7 @@ fn product_design_spawn_failure_stays_out_of_tracker_sync_attentions() {
         .create_attention_item(CreateAttentionItemInput {
             execution_id: None,
             work_item_id: Some(product.id.clone()),
-            kind: "external_tracker_sync".to_owned(),
+            kind: "external_tracker_transient_errors".to_owned(),
             status: None,
             title: "Sync failed".to_owned(),
             body_markdown: "Tracker unavailable".to_owned(),

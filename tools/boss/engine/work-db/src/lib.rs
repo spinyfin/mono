@@ -1005,7 +1005,7 @@ pub use attachments::{SubmitAttachmentInput, SubmitAttachmentOutcome, check_atta
 pub use attention_filing::reraise_open_work_item_attention;
 // Exported for core's attention_lifecycle; its references to this helper use plain
 // code spans rather than intra-doc links.
-pub use attention_filing::warn_if_lifecycle_undeclared;
+pub use attention_filing::{UnregisteredAttentionKind, require_registered_attention_kind};
 pub use attention_reconcile::AttentionReconcileOutcome;
 pub use attentions::ActionedAttentionGroup;
 pub use audit_misc::AUDIT_ACTOR_DESIGN_DETECTOR;

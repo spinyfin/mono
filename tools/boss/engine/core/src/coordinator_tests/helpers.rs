@@ -803,7 +803,7 @@ impl ExecutionRunner for FakeExecutionRunner {
             wait_state: self.wait_state.unwrap_or(RunWaitState::WorkerPaneAlive),
             result_summary: Some(format!("finished {}", execution.kind)),
             attention: Some(RunAttention {
-                kind: "review_required".to_owned(),
+                kind: "worker_escalation".to_owned(),
                 title: format!("Review {}", execution.kind),
                 body_markdown: format!("Review {}", test_work_item_name(work_item)),
             }),

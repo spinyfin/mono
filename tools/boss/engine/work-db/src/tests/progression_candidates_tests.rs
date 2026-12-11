@@ -1572,7 +1572,7 @@ fn the_views_classify_a_stuck_state_the_way_the_stuck_report_does() {
             "S22_abandoned_branch",
             Some("S22_abandoned_branch"),
         ),
-        ("trunk_queue_evicted", "S17_merge_queue", None),
+        ("trunk_queue_entry_cancelled", "S17_merge_queue", None),
     ] {
         let id = f.chore(kind);
         f.sql(&format!(

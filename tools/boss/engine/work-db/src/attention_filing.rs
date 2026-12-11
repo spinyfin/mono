@@ -4,8 +4,8 @@
 //! of the helpers here, so two invariants hold no matter which filer is
 //! used:
 //!
-//! 1. **A kind with no declared lifecycle is surfaced.**
-//!    [`warn_if_lifecycle_undeclared`] runs on every filing path — the
+//! 1. **A kind with no declared lifecycle is rejected.**
+//!    [`require_registered_attention_kind`] runs on every filing path — the
 //!    work-item upsert, the execution-scoped `create_attention_item` /
 //!    `insert_attention_item_row` (which `finish_execution_run` also routes
 //!    through), and the bespoke raw-INSERT helpers for `repo_unresolved` /
@@ -23,30 +23,21 @@
 
 use super::*;
 
-/// Emit a trace warning when an attention `kind` has no entry in
-/// [`boss_engine_storage_values::attention_lifecycle::ATTENTION_LIFECYCLES`].
-///
-/// The original defect was structural, not local: raising a signal went
-/// through shared, well-tested plumbing while lowering it was left to each
-/// producer to remember, so kinds added later simply never got a resolution
-/// path and could be raised but never lowered. The registry is the fix; this
-/// is its enforcement at the filing boundary. Deliberately a warning rather
-/// than an error — refusing to file would trade an un-clearable signal for a
-/// missing one, which is strictly worse — and deliberately not a `panic!`,
-/// since callers file attentions on best-effort paths that must not abort.
-///
-/// This is also the only check that catches a *wholly new* kind constant:
-/// `declare_attention_kinds!` only sees the rows declared to it, so a
-/// standalone constant declared elsewhere is invisible to the compile-time
-/// registry. This warning is the backstop that surfaces it when it is filed.
-pub fn warn_if_lifecycle_undeclared(kind: &str) {
-    if boss_engine_storage_values::attention_lifecycle::lifecycle_for(kind).is_none() {
-        tracing::warn!(
-            attention_kind = kind,
-            "attention filed with no declared lifecycle — add an entry to \
-             boss_engine_storage_values::attention_lifecycle::ATTENTION_LIFECYCLES saying what lowers it (ClearedBy::HumanDecision \
-             is a valid answer; leaving it undeclared means it can never be lowered automatically)",
-        );
+/// A caller attempted to write an attention kind absent from the registry.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "unregistered attention kind {kind:?}; declare it in attention_kinds before filing, re-raising, or resolving it"
+)]
+pub struct UnregisteredAttentionKind {
+    pub kind: String,
+}
+
+/// Validate before any write, including a dedup lookup or a no-op resolve.
+pub fn require_registered_attention_kind(kind: &str) -> std::result::Result<(), UnregisteredAttentionKind> {
+    if boss_engine_storage_values::attention_lifecycle::lifecycle_for(kind).is_some() {
+        Ok(())
+    } else {
+        Err(UnregisteredAttentionKind { kind: kind.to_owned() })
     }
 }
 
@@ -78,9 +69,9 @@ fn stamp_attention_reraise(conn: &Connection, id: &str) -> Result<()> {
 /// The id of the open `kind` row for `work_item_id`, stamping its re-raise,
 /// or `None` when there is none and the caller should insert.
 ///
-/// Callers must run [`warn_if_lifecycle_undeclared`] themselves before
-/// inserting; this helper is only the dedup lookup.
+/// Rejects unregistered kinds even when no open row exists.
 pub fn reraise_open_work_item_attention(conn: &Connection, work_item_id: &str, kind: &str) -> Result<Option<String>> {
+    require_registered_attention_kind(kind)?;
     let existing: Option<String> = conn
         .query_row(
             "SELECT id FROM work_attention_items
@@ -101,6 +92,7 @@ pub fn reraise_open_work_item_attention(conn: &Connection, work_item_id: &str, k
 /// Used by the nudge breaker, whose dedup check is "does this execution
 /// already have a non-resolved item of this kind".
 pub fn reraise_open_execution_attention(conn: &Connection, execution_id: &str, kind: &str) -> Result<Option<String>> {
+    require_registered_attention_kind(kind)?;
     let existing: Option<String> = conn
         .query_row(
             "SELECT id FROM work_attention_items
@@ -165,7 +157,7 @@ pub(crate) fn upsert_execution_attention_in_tx(
     title: &str,
     body_markdown: &str,
 ) -> Result<String> {
-    warn_if_lifecycle_undeclared(kind);
+    require_registered_attention_kind(kind)?;
     ensure_execution_exists(conn, execution_id)?;
     let id = if let Some(id) = reraise_open_execution_attention(conn, execution_id, kind)? {
         conn.execute(
@@ -196,3 +188,7 @@ pub(crate) fn upsert_execution_attention_in_tx(
     }
     Ok(id)
 }
+
+#[cfg(test)]
+#[path = "attention_filing_tests.rs"]
+mod tests;

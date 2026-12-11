@@ -167,7 +167,7 @@ pub(crate) fn attention_target_from_input(
 /// [`REPO_UNRESOLVED_ATTENTION_KIND`]: boss_engine_storage_values::attention_kinds::REPO_UNRESOLVED_ATTENTION_KIND
 pub fn record_repo_unresolved_attention(conn: &Connection, work_item_id: &str, kind_label: &str) -> Result<()> {
     let kind = boss_engine_storage_values::attention_kinds::REPO_UNRESOLVED_ATTENTION_KIND;
-    warn_if_lifecycle_undeclared(kind);
+    require_registered_attention_kind(kind)?;
     if reraise_open_work_item_attention(conn, work_item_id, kind)?.is_some() {
         return Ok(());
     }
@@ -287,6 +287,7 @@ pub fn resolve_attention_kind_in_tx(conn: &Connection, work_item_id: &str, kind:
 /// work-item-scoped open row of `kind` is resolved (product-level engine-
 /// health notices).
 pub fn resolve_work_attention_kind_in_tx(conn: &Connection, work_item_id: Option<&str>, kind: &str) -> Result<usize> {
+    require_registered_attention_kind(kind)?;
     let now = now_string();
     let rows = match work_item_id {
         Some(id) => conn.execute(
