@@ -52,6 +52,100 @@ struct DualFetcher {
     diff_requests: Mutex<Vec<(String, String, String)>>,
 }
 
+#[tokio::test]
+async fn binary_inventory_does_not_block_mixed_or_binary_only_reviews() {
+    // No image extension: classification comes from GitHub's binary marker.
+    for with_text in [false, true] {
+        for explicit_binary in [false, true] {
+            for verification_enabled in [false, true] {
+                let value = |base: &str| {
+                    let mut files = vec![json!({
+                        "filename": "assets/icon", "status": "modified", "sha": "same-blob",
+                        "additions": 0, "deletions": 0, "size": 1234,
+                        "binary": explicit_binary
+                    })];
+                    if with_text {
+                        files.push(json!({
+                            "filename": "src/lib.rs", "status": "modified",
+                            "patch": "@@ -1 +1 @@\n-old\n+approved", "additions": 1, "deletions": 1
+                        }));
+                    }
+                    json!({"merge_base_commit": {"sha": base}, "files": files})
+                };
+                let binary_diff =
+                    "diff --git a/assets/icon b/assets/icon\nBinary files a/assets/icon and b/assets/icon differ\n";
+                let fetcher = DualFetcher {
+                    metadata: pr_metadata(if with_text { 2 } else { 1 }),
+                    before: value("old-main"),
+                    after: value("new-main"),
+                    diffs: HashMap::from([
+                        (("old-main".into(), "approved".into()), binary_diff.into()),
+                        (("new-main".into(), "repaired".into()), binary_diff.into()),
+                    ]),
+                    diff_requests: Mutex::new(Vec::new()),
+                };
+                let model = NoopReviewer::new();
+                let decision = run_gate(verification_enabled, &fetcher, None, &model).await.unwrap();
+                let Decision::Equivalent(detail) = decision else {
+                    panic!("binary inventory blocked review");
+                };
+                assert!(detail.contains("assets/icon"));
+                assert!(detail.contains("Binary change (modified, 1234 bytes)"));
+                assert!(model.calls.lock().unwrap().is_empty());
+
+                // A different binary blob must not disappear in the authored-line shortcut.
+                let mut changed = fetcher;
+                changed.after["files"][0]["sha"] = json!("changed-blob");
+                let comparison = LiveRepairReview::new()
+                    .comparison_with(
+                        &changed,
+                        "https://github.com/spinyfin/mono/pull/8",
+                        "approved",
+                        "repaired",
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(authored_file_changes(&comparison), vec!["assets/icon"]);
+                let held = assess_comparison(&comparison, &model).await.unwrap();
+                let Decision::StructuredNeedsReview(review) = held else {
+                    panic!("expected model failure hold");
+                };
+                assert!(review.items.iter().any(|item| item.file == "assets/icon"));
+                assert!(review.detail.contains("Binary change"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_text_patch_with_zero_counts_is_not_assumed_binary() {
+    let value = |base: &str| {
+        json!({
+            "merge_base_commit": {"sha": base}, "files": [{
+                "filename": "assets/icon.png", "status": "modified", "sha": "blob",
+                "additions": 0, "deletions": 0
+            }]
+        })
+    };
+    let diff = "diff --git a/assets/icon.png b/assets/icon.png\nindex 1111111..2222222 100644\n";
+    let fetcher = DualFetcher {
+        metadata: pr_metadata(1),
+        before: value("old-main"),
+        after: value("new-main"),
+        diffs: HashMap::from([
+            (("old-main".into(), "approved".into()), diff.into()),
+            (("new-main".into(), "repaired".into()), diff.into()),
+        ]),
+        diff_requests: Mutex::new(Vec::new()),
+    };
+    for enabled in [false, true] {
+        assert_eq!(
+            run_gate(enabled, &fetcher, None, &NoopReviewer::new()).await.unwrap(),
+            Decision::NeedsReview("no complete text patch for assets/icon.png".into())
+        );
+    }
+}
+
 #[async_trait]
 impl source::SourceFetcher for DualFetcher {
     async fn metadata(&self, _: &str) -> Result<boss_github::pr_files::PrComparisonMetadata, SourceError> {
@@ -689,8 +783,7 @@ async fn verified_package_lockfile_combines_with_semantic_review_and_runtime_fla
 /// Ordinary large text files whose `files[].patch` GitHub omitted in JSON
 /// compare receive complete validated patches from
 /// `Accept: application/vnd.github.diff`, including hunk lines containing
-/// literal `diff --git ` text; binary, mode-changed, and truncated diffs still
-/// fail closed.
+/// literal `diff --git ` text; mode-changed and truncated diffs still fail closed.
 #[tokio::test]
 async fn ordinary_large_text_files_recover_complete_patches_from_unified_diff_and_fail_closed_when_unsafe() {
     let patchless = |base: &str, sha: &str| {
@@ -784,10 +877,9 @@ new mode 100755\n\
         Decision::NeedsReview(detail) if detail.contains("file mode changed")
     ));
 
-    // Binary file fails closed.
-    let binary_diff = "\
-diff --git a/fixtures/large_golden.txt b/fixtures/large_golden.txt\n\
-Binary files a/fixtures/large_golden.txt and b/fixtures/large_golden.txt differ\n";
+    // The explicit binary marker also applies when inventory line counts are nonzero.
+    // Changed blobs reach the model; an unavailable reviewer retains per-file evidence.
+    let binary_diff = "diff --git a/fixtures/large_golden.txt b/fixtures/large_golden.txt\nBinary files a/fixtures/large_golden.txt and b/fixtures/large_golden.txt differ\n";
     let binary_fetcher = DualFetcher {
         metadata: pr_metadata(1),
         before: patchless("old-main", "sha-before"),
@@ -798,10 +890,11 @@ Binary files a/fixtures/large_golden.txt and b/fixtures/large_golden.txt differ\
         ]),
         diff_requests: Mutex::new(Vec::new()),
     };
-    assert_eq!(
-        run_gate(true, &binary_fetcher, None, &model).await.unwrap(),
-        Decision::NeedsReview("no complete text patch for fixtures/large_golden.txt".into())
-    );
+    let Decision::StructuredNeedsReview(review) = run_gate(true, &binary_fetcher, None, &model).await.unwrap() else {
+        panic!("changed binary must reach semantic review");
+    };
+    assert!(review.items.iter().any(|item| item.file == "fixtures/large_golden.txt"));
+    assert!(review.detail.contains("Binary change"));
 }
 
 /// Git always emits `new file mode` / `deleted file mode` for added and

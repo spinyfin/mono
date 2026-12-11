@@ -74,7 +74,7 @@ pub(crate) async fn assess_review_fix_comparison(
     reviewer: &dyn SemanticReviewer,
 ) -> Result<Decision, TransientFailure> {
     if let Some(decision) = classify_deterministic(comparison, context) {
-        return Ok(decision);
+        return Ok(crate::binary::record_changes(decision, comparison));
     }
     let changed_files = review_fix_changed_files(comparison);
     let payload = ReviewFixPayload {
@@ -92,6 +92,7 @@ pub(crate) async fn assess_review_fix_comparison(
         ComparisonKind::ReviewFix,
     )
     .await
+    .map(|decision| crate::binary::record_changes(decision, comparison))
 }
 
 fn review_fix_authored_files(comparison: &RangeDiff, files: &[crate::source::FilePatch]) -> Vec<AuthoredFile> {
@@ -119,7 +120,7 @@ pub(crate) fn classify_deterministic(comparison: &RangeDiff, context: &ReviewFix
         .files
         .iter()
         .chain(&comparison.after.files)
-        .filter(|file| file.blob_sha.is_some() || file.status == "changed")
+        .filter(|file| (file.evidence.blob_sha.is_some() && file.evidence.binary.is_none()) || file.status == "changed")
         .map(|file| file.path.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -127,7 +128,7 @@ pub(crate) fn classify_deterministic(comparison: &RangeDiff, context: &ReviewFix
     if !unclassifiable_files.is_empty() {
         return Some(structured_rejection(
             "The review fix includes patchless or mode-changed files that cannot be classified automatically.",
-            "Patchless, binary, or file-mode changes lack complete content evidence and require your review.",
+            "Patchless or file-mode changes lack complete content evidence and require your review.",
             unclassifiable_files
                 .into_iter()
                 .map(|file| MergeRepairReviewItem {
@@ -767,7 +768,7 @@ mod tests {
             previous_path: None,
             status: status.into(),
             patch: patch.into(),
-            blob_sha: None,
+            evidence: crate::source::FileEvidence::default(),
         }
     }
 

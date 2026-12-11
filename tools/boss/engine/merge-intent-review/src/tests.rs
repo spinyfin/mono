@@ -117,6 +117,46 @@ fn files_diff(base: &str, files: &[(&str, &str)]) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn binary_inventory_survives_semantic_review_of_text_changes() {
+    let value = |base, patch| {
+        let mut value = diff(base, patch);
+        value["files"].as_array_mut().unwrap().push(json!({
+            "filename": "assets/icon", "status": "added", "sha": "blob",
+            "binary": true, "size": 2048, "additions": 0, "deletions": 0
+        }));
+        value
+    };
+    let comparison = RangeDiff::new(
+        source::parse_diff(&value("base", "@@ -1 +1 @@\n-old\n+approved"), "approved").unwrap(),
+        source::parse_diff(&value("new-base", "@@ -1 +1 @@\n-old\n+changed"), "repaired").unwrap(),
+    );
+    let model = reviewer_with_differences(
+        "needs_review",
+        "Changes the approved behavior.",
+        vec![difference(
+            DifferenceKind::BehaviorChange,
+            "Changes the approved behavior",
+        )],
+        "The text change needs review.",
+        &["src/feature.rs"],
+    );
+    let Decision::StructuredNeedsReview(review) = assess_comparison(&comparison, &model).await.unwrap() else {
+        panic!("expected text finding");
+    };
+    assert!(review.is_valid());
+    assert!(
+        review
+            .items
+            .iter()
+            .any(|item| item.file == "assets/icon" && item.description == "Binary change (added, 2048 bytes)")
+    );
+    let prompts = model.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("assets/icon"));
+    assert!(prompts[0].contains("size_bytes"));
+}
+
+#[tokio::test]
 async fn lockfile_only_regeneration_does_not_need_review() {
     let source = "@@ -1 +1 @@\n-old\n+approved";
     let before = files_diff(
@@ -464,7 +504,7 @@ fn a_patchless_rename_retains_both_paths_and_blob_identity() {
     assert_eq!(parsed.files[0].path, "src/feature.rs");
     assert_eq!(parsed.files[0].previous_path.as_deref(), Some("old/feature.rs"));
     assert_eq!(parsed.files[0].status, "renamed");
-    assert_eq!(parsed.files[0].blob_sha.as_deref(), Some("blob-sha"));
+    assert_eq!(parsed.files[0].evidence.blob_sha.as_deref(), Some("blob-sha"));
 }
 
 fn metadata() -> boss_github::pr_files::PrComparisonMetadata {

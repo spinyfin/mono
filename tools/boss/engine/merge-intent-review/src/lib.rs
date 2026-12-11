@@ -24,6 +24,7 @@ use boss_protocol::{MergeRepairReview, MergeRepairReviewItem};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod binary;
 mod diff_text;
 pub mod lockfile;
 mod patch;
@@ -317,13 +318,21 @@ async fn assess_comparison(
     comparison: &RangeDiff,
     reviewer: &dyn SemanticReviewer,
 ) -> Result<Decision, TransientFailure> {
+    let decision = assess_comparison_inner(comparison, reviewer).await?;
+    Ok(binary::record_changes(decision, comparison))
+}
+
+async fn assess_comparison_inner(
+    comparison: &RangeDiff,
+    reviewer: &dyn SemanticReviewer,
+) -> Result<Decision, TransientFailure> {
     // Blob identity cannot establish file mode equivalence without a patch.
     if comparison
         .before
         .files
         .iter()
         .chain(&comparison.after.files)
-        .any(|file| file.blob_sha.is_some())
+        .any(|file| file.evidence.blob_sha.is_some() && file.evidence.binary.is_none())
     {
         return Ok(Decision::NeedsReview(
             "Patchless renames lack complete content and file mode evidence.".into(),
@@ -425,6 +434,11 @@ pub(crate) async fn run_comparison(
         ComparisonKind::Repair => review_prompt(&serialized),
         ComparisonKind::ReviewFix => review_fix::review_fix_prompt(&serialized),
     };
+    let original_prompt = format!(
+        "Files with binary metadata are binary changes and intentionally have no text patch. \
+An unchanged binary blob SHA preserves the approved asset; its lack of text is not a reason \
+to require renewed approval. Consider changed binary blob identities alongside the other changes.\n\n{original_prompt}"
+    );
     let mut prompt = original_prompt.clone();
     let mut last_reply: Option<Reply> = None;
     for attempt in 0..=MALFORMED_REPLY_RETRIES {
@@ -462,6 +476,7 @@ pub(crate) struct AuthoredFile {
     pub(crate) previous_path: Option<String>,
     pub(crate) status: String,
     pub(crate) lines: Vec<String>,
+    pub(crate) binary_blob: Option<String>,
 }
 
 pub(crate) fn reviewable_authored_files(files: &[source::FilePatch]) -> Vec<AuthoredFile> {
@@ -479,6 +494,7 @@ pub(crate) fn authored_files_excluding(
             path: file.path.clone(),
             previous_path: file.previous_path.clone(),
             status: file.status.clone(),
+            binary_blob: file.evidence.binary.as_ref().and(file.evidence.blob_sha.clone()),
             lines: patch::authored_lines(&file.patch)
                 .into_iter()
                 .map(str::to_owned)
