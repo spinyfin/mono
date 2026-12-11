@@ -2332,3 +2332,83 @@ fn status_check_constraint_rejects_out_of_enum_values_on_both_tables() {
     );
     let _ = std::fs::remove_file(path);
 }
+
+/// An applied PR proposal keeps only its own live, active producer in the
+/// sweep after binding; proposal existence alone is insufficient.
+#[test]
+fn bound_pr_detection_requires_own_applied_proposal_and_active_task() {
+    let (_dir, path) = disk_db_path("bound-pr-sweep");
+    let db = WorkDb::open(path).unwrap();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id, "Recorded PR");
+    let ready = db
+        .request_execution(RequestExecutionInput::builder().work_item_id(&chore.id).build())
+        .unwrap();
+    let (execution, _) = db
+        .start_execution_run(&ready.id, "agent", "repo", "lease", "ws", "/workspaces/ws")
+        .unwrap();
+    let other = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .kind(ExecutionKind::ChoreImplementation)
+                .status(ExecutionStatus::Ready)
+                .repo_remote_url("https://github.com/spinyfin/mono")
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = 'https://github.com/spinyfin/mono/pull/7000' WHERE id = ?1",
+            [&chore.id],
+        )
+        .unwrap();
+    assert!(
+        !db.list_executions_pending_pr_detection()
+            .unwrap()
+            .contains(&execution.id)
+    );
+    db.connect().unwrap().execute("INSERT INTO worker_proposals (id, execution_id, work_item_id, kind, payload_json, idempotency_key, state, created_at) VALUES ('sweep-proposal', ?1, ?2, 'pr_created', '{}', 'sweep', 'applied', '2026-01-01T00:00:00Z')", [&other.id, &chore.id]).unwrap();
+    assert!(
+        !db.list_executions_pending_pr_detection()
+            .unwrap()
+            .contains(&execution.id),
+        "another execution's proposal must not qualify"
+    );
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE worker_proposals SET execution_id = ?1, state = 'rejected' WHERE id = 'sweep-proposal'",
+            [&execution.id],
+        )
+        .unwrap();
+    assert!(
+        !db.list_executions_pending_pr_detection()
+            .unwrap()
+            .contains(&execution.id),
+        "non-applied proposals must not qualify"
+    );
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE worker_proposals SET state = 'applied' WHERE id = 'sweep-proposal'",
+            [],
+        )
+        .unwrap();
+    assert!(
+        db.list_executions_pending_pr_detection()
+            .unwrap()
+            .contains(&execution.id)
+    );
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&chore.id])
+        .unwrap();
+    assert!(
+        !db.list_executions_pending_pr_detection()
+            .unwrap()
+            .contains(&execution.id),
+        "a task that left active must not qualify"
+    );
+}

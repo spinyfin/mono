@@ -113,11 +113,20 @@ pub(crate) async fn enqueue_review_batch_with_mode(
     review_pool_size: usize,
     decision: boss_observation_contracts::DeltaRereviewDecision,
 ) -> anyhow::Result<crate::work::ReviewBatchDispatch> {
-    let root =
-        boss_github::pr_files::fetch_pr_view_json(pr_url, "baseRefOid,headRefOid,files,additions,deletions").await?;
-    let mut input = review_batch_input_from_metadata(work_db, work_item_id, pr_url, root)?;
-    input.single_reviewer_light = decision.single_reviewer_light;
-    work_db.create_pre_merge_review_batch_for_pool(input, repo_remote_url, review_pool_size)
+    GhReviewBatchEnqueuer
+        .enqueue_guarded(
+            work_db,
+            work_item_id,
+            repo_remote_url,
+            pr_url,
+            review_pool_size,
+            boss_observation_contracts::ReviewAdmission {
+                decision,
+                eligible: None,
+            },
+        )
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("unguarded review admission unexpectedly deferred"))
 }
 
 /// Shared classification and immutable target validation for automatic and explicit starts.
@@ -170,6 +179,28 @@ pub(crate) struct GhReviewBatchEnqueuer;
 
 #[async_trait]
 impl ReviewBatchEnqueuer for GhReviewBatchEnqueuer {
+    async fn enqueue_guarded(
+        &self,
+        work_db: &crate::work::WorkDb,
+        work_item_id: &str,
+        repo_remote_url: &str,
+        pr_url: &str,
+        review_pool_size: usize,
+        admission: boss_observation_contracts::ReviewAdmission<'_>,
+    ) -> anyhow::Result<Option<crate::work::ReviewBatchDispatch>> {
+        let root = boss_github::pr_files::fetch_pr_view_json(pr_url, "baseRefOid,headRefOid,files,additions,deletions")
+            .await?;
+        let mut input = review_batch_input_from_metadata(work_db, work_item_id, pr_url, root)?;
+        let boss_observation_contracts::ReviewAdmission { decision, eligible } = admission;
+        input.single_reviewer_light = decision.single_reviewer_light;
+        if eligible.is_some_and(|check| !check()) {
+            return Ok(None);
+        }
+        work_db
+            .create_pre_merge_review_batch_for_pool(input, repo_remote_url, review_pool_size)
+            .map(Some)
+    }
+
     async fn enqueue(
         &self,
         work_db: &crate::work::WorkDb,
@@ -530,6 +561,18 @@ impl WorkerCompletionHandler {
         target: WorkerPrCompletionTarget,
         source: &'static str,
     ) -> StopOutcome {
+        self.finalize_pr_transition_guarded(execution_id, pr_url, target, source, None)
+            .await
+    }
+
+    pub(super) async fn finalize_pr_transition_guarded(
+        &self,
+        execution_id: &str,
+        pr_url: String,
+        target: WorkerPrCompletionTarget,
+        source: &'static str,
+        eligible: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> StopOutcome {
         // Read once and reuse below for the reviewer-enqueue check, so both
         // spots agree on the same execution snapshot instead of racing two
         // independent reads. Captured before `record_worker_pr_completion`
@@ -626,6 +669,9 @@ impl WorkerCompletionHandler {
         // `begin_teardown`/`finish_worker_teardown` can release the pane and
         // clear the live-state slot out from under this check.
         if self.observed_mid_turn(execution_id) {
+            if eligible.is_some() {
+                return Self::undeclared_close_deferred();
+            }
             if self.should_defer_mid_turn_pr_completion(execution_id, source) {
                 tracing::info!(
                     execution_id,
@@ -669,6 +715,10 @@ impl WorkerCompletionHandler {
         } else {
             self.fetch_pr_head_after(&execution, &pr_url).await
         };
+
+        if eligible.is_some_and(|check| !check()) {
+            return Self::undeclared_close_deferred();
+        }
 
         // The head of the batch a revision is about to be held for. The hold
         // is released by the review of exactly that head, so it is recorded
@@ -897,17 +947,18 @@ impl WorkerCompletionHandler {
                             let decision = delta_rereview_decision(&self.work_db, &producing.work_item_id);
                             match self
                                 .review_batch_enqueuer
-                                .enqueue_with_mode(
+                                .enqueue_guarded(
                                     &self.work_db,
                                     &producing.work_item_id,
                                     &producing.repo_remote_url,
                                     &pr_url,
                                     self.review_pool_size,
-                                    decision,
+                                    boss_observation_contracts::ReviewAdmission { decision, eligible },
                                 )
                                 .await
                             {
-                                Ok(crate::work::ReviewBatchDispatch::Created { batch, executions }) => {
+                                Ok(None) => return Self::undeclared_close_deferred(),
+                                Ok(Some(crate::work::ReviewBatchDispatch::Created { batch, executions })) => {
                                     tracing::info!(
                                         execution_id,
                                         batch_id = %batch.id,
@@ -923,7 +974,7 @@ impl WorkerCompletionHandler {
                                     }
                                     true
                                 }
-                                Ok(crate::work::ReviewBatchDispatch::ExistingBatch { batch, executions }) => {
+                                Ok(Some(crate::work::ReviewBatchDispatch::ExistingBatch { batch, executions })) => {
                                     let decided = matches!(
                                         batch.status,
                                         boss_protocol::ReviewBatchStatus::Completed
@@ -960,7 +1011,7 @@ impl WorkerCompletionHandler {
                                         true
                                     }
                                 }
-                                Ok(crate::work::ReviewBatchDispatch::LegacyExecution(review_exec)) => {
+                                Ok(Some(crate::work::ReviewBatchDispatch::LegacyExecution(review_exec))) => {
                                     tracing::info!(
                                         execution_id,
                                         review_execution_id = %review_exec.id,
@@ -969,7 +1020,7 @@ impl WorkerCompletionHandler {
                                     );
                                     true
                                 }
-                                Ok(crate::work::ReviewBatchDispatch::AdmissionDeferred) => {
+                                Ok(Some(crate::work::ReviewBatchDispatch::AdmissionDeferred)) => {
                                     tracing::info!(
                                         execution_id,
                                         pr_url = %pr_url,
@@ -981,7 +1032,7 @@ impl WorkerCompletionHandler {
                                     file_admission_deferred_attention(&self.work_db, &producing.work_item_id, &pr_url);
                                     true
                                 }
-                                Ok(crate::work::ReviewBatchDispatch::AlreadyReviewed) => {
+                                Ok(Some(crate::work::ReviewBatchDispatch::AlreadyReviewed)) => {
                                     tracing::info!(
                                         execution_id,
                                         pr_url = %pr_url,
@@ -998,6 +1049,9 @@ impl WorkerCompletionHandler {
                                     true
                                 }
                                 Err(error) => {
+                                    if eligible.is_some_and(|check| !check()) {
+                                        return Self::undeclared_close_deferred();
+                                    }
                                     tracing::warn!(
                                         execution_id,
                                         ?error,
@@ -1131,6 +1185,10 @@ impl WorkerCompletionHandler {
                 ?err,
                 "pr completion: failed to record the head this revision is held for",
             );
+        }
+
+        if eligible.is_some_and(|check| !check()) {
+            return Self::undeclared_close_deferred();
         }
 
         // Mark the teardown in flight BEFORE the write that terminalizes

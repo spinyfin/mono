@@ -5,7 +5,7 @@ use boss_protocol::{ExecutionStatus, StopReason, WorkerEvent};
 
 const PR_URL: &str = "https://github.com/spinyfin/mono/pull/7000";
 
-fn stop() -> WorkerEvent {
+pub(super) fn stop() -> WorkerEvent {
     WorkerEvent::Stop {
         session_id: "session".into(),
         stop_reason: StopReason::Completed,
@@ -51,7 +51,7 @@ fn armed_harness(
     (harness, states)
 }
 
-fn expire_silence(
+pub(super) fn expire_silence(
     handler: &WorkerCompletionHandler,
     states: &crate::live_worker_state::LiveWorkerStateRegistry,
     execution_id: &str,
@@ -64,7 +64,7 @@ fn expire_silence(
         .record(execution_id, now - HORIZON - 1, HORIZON);
 }
 
-fn recorded_pr_harness(
+pub(super) fn recorded_pr_harness(
     db: Arc<WorkDb>,
     execution_id: &str,
 ) -> (TestHarness, Arc<crate::live_worker_state::LiveWorkerStateRegistry>) {
@@ -82,7 +82,7 @@ fn recorded_pr_harness(
     (harness, states)
 }
 
-fn record_pr(db: &WorkDb, execution_id: &str, chore_id: &str) {
+pub(super) fn record_pr(db: &WorkDb, execution_id: &str, chore_id: &str) {
     let payload = serde_json::json!({"pr_url": PR_URL}).to_string();
     let result = db
         .submit_worker_proposal(crate::work::SubmitWorkerProposalInput {

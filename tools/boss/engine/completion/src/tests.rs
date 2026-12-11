@@ -177,6 +177,7 @@ pub struct StubBranchVerifier {
     /// read fail as well.
     #[builder(default = Mutex::new(Ok("oid_unknown".to_owned())))]
     pub fresh_head_oid_result: Mutex<Result<String, String>>,
+    pub fresh_head_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     /// Line count returned by `fetch_diff_line_count`. Defaults to
     /// `999` (non-trivial) so tests that don't exercise the skip gate
     /// never accidentally trigger a skip.
@@ -380,6 +381,10 @@ impl BranchVerifier for StubBranchVerifier {
     }
 
     async fn fetch_pr_head_oid_fresh(&self, _repo_slug: &str, _pr_number: u64) -> Result<String> {
+        if let Some((entered, release)) = &self.fresh_head_gate {
+            entered.notify_one();
+            release.notified().await;
+        }
         let guard = self.fresh_head_oid_result.lock().await;
         match &*guard {
             Ok(oid) => Ok(oid.clone()),
@@ -2319,6 +2324,7 @@ mod revision_gate_bar;
 mod revision_review_hold;
 #[cfg(test)]
 mod run_done_backstop;
+mod run_done_close;
 #[cfg(test)]
 mod status_ledger;
 #[cfg(test)]

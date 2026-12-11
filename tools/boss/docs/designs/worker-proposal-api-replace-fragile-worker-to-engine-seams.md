@@ -247,6 +247,24 @@ Reviewer-resolved: P383 is stale and will be **closed in favor of this project**
 | Per-proposal disposition vocabulary: filed-as-proposed / **filed-with-modifications** / deferred / rejected, with rationale | **Absorbed — was missing here.** The accept gesture must let the human edit name/scope/effort and **re-parent** an out-of-scope proposal before creation, recording what changed in `decision_reason` (folded into implementation task 6)                                                                                           |
 | Coordinator ack visible to the worker, who is "likely idle by the time the coordinator reads" (P383's Q4)                   | **Absorbed — was under-specified here.** Dispositions must be visible _across executions_, not just in-run: `boss propose --list` and `boss context` return proposals for the whole work item including prior executions', so a resumed or successor run sees "rejected: duplicate of T123" and adjusts (folded into tasks 2 and 7) |
 
+### Completion rechecks after PR binding
+
+An applied `pr_created` proposal records a deliverable, not the end of the
+worker's turn. Binding retires the produce-a-PR fingerprint and its strikes,
+but replaces its retained intent with a recurring declaration check. It must
+not remove all sweep-tracked state: a worker at an idle prompt may never emit
+another Stop. The declaration check survives the initial silence window and
+is also recoverable from the applied proposal after an engine restart.
+
+After the existing silence horizon and unanswered-question cap, a primary
+chore or project-task implementation with its own verified bound PR may close
+through normal review completion. Resumed activity, running tools, holds and
+bounded waits prevent that close, including when they appear during async PR
+reads. Revisions with inherited PRs retain the visible park. A refused close
+also parks with attention rather than silently restarting the ask ladder.
+Unresolved missing-declaration attention removes the recurring intent; a later
+event after resolution can start a fresh declaration window.
+
 ## Risks / open questions
 
 - **Remote SSH workers have no peer pid.** Reviewer-resolved: remote SSH execution has never worked end to end, so gating legacy-parser deletion on remote auth would gate cleanup on a capability that does not exist. The sweep (task 15) is gated on **local** fallback quiescence only. So the gap is not silently lost, it is tracked in two places: implementation task 16 here (per-run token minted at spawn, R3 option B — the leak-vector objection weakens when the token is per-execution and short-lived), and as a hard bring-up requirement to record on the distributed-agent-execution effort: if remote workers come up after the sweep, they MUST launch with token auth, because there will be no legacy parsers to fall back on (only the `[blocked]` bootstrap marker, which never goes away).

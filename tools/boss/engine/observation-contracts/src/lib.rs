@@ -836,6 +836,13 @@ pub enum StopOutcome {
     PrBaseRefused { pr_url: String, detail: String },
 }
 
+/// Review routing and an optional synchronous eligibility check. The check
+/// must run after asynchronous preparation and immediately before admission.
+pub struct ReviewAdmission<'a> {
+    pub decision: DeltaRereviewDecision,
+    pub eligible: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
+}
+
 /// Admission-time `delta_rereview` routing decision for one automatic
 /// pre-merge review batch.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -899,6 +906,34 @@ pub trait CompletionRequests: Send + Sync {
 /// a producing execution's PR. Tests inject a stub that skips `gh`.
 #[async_trait]
 pub trait ReviewBatchEnqueuer: Send + Sync {
+    /// Revalidate a silence-based close after metadata IO and before admission.
+    /// Implementations with asynchronous preparation must check again immediately
+    /// before their durable write. `None` means the worker resumed or is held.
+    async fn enqueue_guarded(
+        &self,
+        work_db: &WorkDb,
+        work_item_id: &str,
+        repo_remote_url: &str,
+        pr_url: &str,
+        review_pool_size: usize,
+        admission: ReviewAdmission<'_>,
+    ) -> anyhow::Result<Option<ReviewBatchDispatch>> {
+        let ReviewAdmission { decision, eligible } = admission;
+        if eligible.is_some_and(|check| !check()) {
+            return Ok(None);
+        }
+        self.enqueue_with_mode(
+            work_db,
+            work_item_id,
+            repo_remote_url,
+            pr_url,
+            review_pool_size,
+            decision,
+        )
+        .await
+        .map(Some)
+    }
+
     async fn enqueue(
         &self,
         work_db: &WorkDb,

@@ -530,17 +530,56 @@ impl WorkerCompletionHandler {
         }
     }
 
-    /// Outcomes that retain a nudge for delivery. Terminal PR transitions
-    /// and errors are not queued probes: the declaration ladder can now
-    /// close a recorded PR producer when its breaker trips.
+    /// Retain delivery and recurring eligibility checks. An awaiting declaration
+    /// is retained even when no probe was queued: an idle worker emits no new
+    /// Stop, so forgetting its intent would strand the completion ladder.
     fn nudge_queued_a_probe(outcome: &StopOutcome) -> bool {
-        matches!(
-            outcome,
+        match outcome {
             StopOutcome::AwaitingInput
-                | StopOutcome::AwaitingRunDoneDeclaration { .. }
-                | StopOutcome::StalePr { .. }
-                | StopOutcome::EmptyDiffPr { .. }
-        )
+            | StopOutcome::AwaitingRunDoneDeclaration { .. }
+            | StopOutcome::StalePr { .. }
+            | StopOutcome::EmptyDiffPr { .. } => true,
+            StopOutcome::RemoteCollectionFailed { .. }
+            | StopOutcome::UnknownExecution
+            | StopOutcome::AlreadyTerminal
+            | StopOutcome::SupersededInWorkspace
+            | StopOutcome::NoWorkspace
+            | StopOutcome::DetectorFailed
+            | StopOutcome::RunningNoStagedPr
+            | StopOutcome::FallbackDisabledByFlag
+            | StopOutcome::PrDetected { .. }
+            | StopOutcome::PrMerged { .. }
+            | StopOutcome::NudgeBreakerParked { .. }
+            | StopOutcome::NudgeDebounced
+            | StopOutcome::EscalationPending { .. }
+            | StopOutcome::BuildWaitPending { .. }
+            | StopOutcome::BackgroundChildrenPending { .. }
+            | StopOutcome::Held { .. }
+            | StopOutcome::WorkerWaitPending { .. }
+            | StopOutcome::SignalAlreadyCleared { .. }
+            | StopOutcome::DeliverableSatisfied { .. }
+            | StopOutcome::RunUndeclaredParked { .. }
+            | StopOutcome::FlakyRetriggered { .. }
+            | StopOutcome::AutomationTriage { .. }
+            | StopOutcome::AnswerAgent { .. }
+            | StopOutcome::Progression
+            | StopOutcome::ReviewGuide { .. }
+            | StopOutcome::ReviewerEnqueued { .. }
+            | StopOutcome::ReviewPassCompleted { .. }
+            | StopOutcome::ReviewPassAwaitingResult
+            | StopOutcome::ReviewPassRevisionCreated { .. }
+            | StopOutcome::NoChangesNeeded { .. }
+            | StopOutcome::DriverTerminalError { .. }
+            | StopOutcome::ProviderLimitRequeued { .. }
+            | StopOutcome::DbError
+            | StopOutcome::DeferredForProbeTurn
+            | StopOutcome::RunDoneDeclaredWithoutDelivery { .. }
+            | StopOutcome::WaitingPrerequisites
+            | StopOutcome::ConflictDeliveryUnverified { .. }
+            | StopOutcome::ForeignPrRefused { .. }
+            | StopOutcome::MergedUnsupportedBaseRefused { .. }
+            | StopOutcome::PrBaseRefused { .. } => false,
+        }
     }
 
     /// Execution ids whose Stop-boundary nudge is currently suppressed by

@@ -3,6 +3,36 @@
 use super::*;
 
 impl WorkerCompletionHandler {
+    pub(super) fn undeclared_close_deferred() -> StopOutcome {
+        StopOutcome::AwaitingRunDoneDeclaration {
+            reason: "waiting for an idle worker before closing its recorded PR run".to_owned(),
+        }
+    }
+
+    fn undeclared_close_eligible(
+        &self,
+        execution_id: &str,
+        before: Option<&crate::live_worker_state::DeclarationActivity>,
+    ) -> bool {
+        self.live_worker_states
+            .as_ref()
+            .and_then(|states| states.declaration_activity_for_run(execution_id))
+            .is_some_and(|activity| {
+                activity.at_turn_boundary
+                    && !activity.tool_in_flight
+                    && before.is_some_and(|before| before.last_activity_at == activity.last_activity_at)
+            })
+            && self.hold_registry.get(execution_id).is_none()
+            && self
+                .wait_registry
+                .active(execution_id, boss_engine_utils::epoch_time::now_epoch_secs())
+                .is_none()
+            && self
+                .work_db
+                .get_execution(execution_id)
+                .is_ok_and(|run| self.unresolved_worker_signal_reason(&run).is_none())
+    }
+
     pub(super) async fn close_recorded_pr_after_unanswered_asks(
         &self,
         execution: &crate::work::WorkExecution,
@@ -29,44 +59,27 @@ impl WorkerCompletionHandler {
         }
         // Verification above can await external IO. Revalidate the turn
         // before the irreversible transition; unknown activity is not idle.
-        let idle = self
-            .live_worker_states
-            .as_ref()
-            .and_then(|states| states.declaration_activity_for_run(&execution.id))
-            .is_some_and(|activity| {
-                activity.at_turn_boundary
-                    && !activity.tool_in_flight
-                    && activity_before.is_some_and(|before| before.last_activity_at == activity.last_activity_at)
-            });
-        if !idle
-            || self.hold_registry.get(&execution.id).is_some()
-            || self
-                .wait_registry
-                .active(&execution.id, boss_engine_utils::epoch_time::now_epoch_secs())
-                .is_some()
-            || self.unresolved_worker_signal_reason(execution).is_some()
-        {
-            return Some(StopOutcome::AwaitingRunDoneDeclaration {
-                reason: "waiting for an idle worker before closing its recorded PR run".to_owned(),
-            });
-        }
-        if let Err(err) = self.work_db.mark_execution_run_undeclared(&execution.id) {
-            tracing::error!(execution_id = %execution.id, ?err, "could not record missing declaration before closure");
-            return Some(StopOutcome::DbError);
+        let eligible = || self.undeclared_close_eligible(&execution.id, activity_before.as_ref());
+        if !eligible() {
+            return Some(Self::undeclared_close_deferred());
         }
         // Reuse PR completion's binding, contribution, review and teardown
         // guards. This never writes a synthetic run_done declaration.
-        let outcome = Box::pin(self.finalize_pr_transition(
+        let outcome = Box::pin(self.finalize_pr_transition_guarded(
             &execution.id,
             pr_url.clone(),
             WorkerPrCompletionTarget::InReview,
             "run_undeclared_pr",
+            Some(&eligible),
         ))
         .await;
         if matches!(
             outcome,
             StopOutcome::PrDetected { .. } | StopOutcome::ReviewerEnqueued { .. } | StopOutcome::PrMerged { .. }
         ) {
+            if let Err(err) = self.work_db.mark_execution_run_undeclared(&execution.id) {
+                tracing::error!(execution_id = %execution.id, ?err, "could not record missing declaration after closure");
+            }
             let body = format!(
                 "The worker recorded {pr_url}, then remained idle without running `boss propose done` \
                  after {count} completion questions. Boss closed the producing run and handed its PR \
@@ -84,6 +97,22 @@ impl WorkerCompletionHandler {
             {
                 tracing::warn!(execution_id = %execution.id, ?err, "could not surface undeclared PR closure");
             }
+        }
+        // Activity changes are retryable. A refused transition must instead
+        // use the visible park, with its stamp and attention, rather than
+        // silently restarting the unanswered-question ladder.
+        if !matches!(
+            outcome,
+            StopOutcome::PrDetected { .. }
+                | StopOutcome::ReviewerEnqueued { .. }
+                | StopOutcome::PrMerged { .. }
+                | StopOutcome::AwaitingRunDoneDeclaration { .. }
+        ) && self
+            .work_db
+            .get_execution(&execution.id)
+            .is_ok_and(|run| run.status.is_live())
+        {
+            return None;
         }
         Some(outcome)
     }

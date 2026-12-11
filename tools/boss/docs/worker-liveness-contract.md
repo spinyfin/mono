@@ -364,7 +364,10 @@ proposal remain in the merge poller's completion recheck set even after the
 task has a bound PR. The completion handler also retains its declaration
 question during the initial silence window, so an idle prompt needs no further
 Stop event to advance the ladder. The durable query restores this coverage
-after an engine restart.
+after an engine restart. Binding replaces the produce-a-PR intent with a
+recurring declaration check; it does not remove all sweep-tracked state.
+An unresolved missing-declaration attention parks the run and removes the
+recurring intent until a later event observes that the attention was resolved.
 
 The existing 20-minute silence window and three asks, at least one minute
 apart, apply to primary implementations. Each ask names `boss propose done`.
@@ -373,7 +376,11 @@ continue to protect active workers. After unanswered asks, a primary task or
 chore implementation with its own verified, applied PR proposal closes through
 the normal PR review transition and releases its worker resources. Its PR
 stays bound; `run_undeclared_at` and an attention item distinguish this backstop
-from an explicit declaration. Runs with only an inherited PR retain the
+from an explicit declaration. Eligibility is revalidated after asynchronous
+PR reads, before review admission, and before the terminal write. Resumed
+activity, a declared wait or a hold aborts closure and retains the recurring
+check. A failed close parks visibly with attention rather than resetting the
+ask ladder. Runs with only an inherited PR retain the
 existing park behavior, including revisions without contribution evidence.
 
 Previously PR binding removed the execution from PR detection before the

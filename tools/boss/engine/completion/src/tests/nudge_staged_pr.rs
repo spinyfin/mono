@@ -183,7 +183,7 @@ async fn recheck_background_nudge_rederives_from_staged_pr_instead_of_replaying_
 /// retire the produce-a-PR cycle and hold, not leave a replayable `no_pr`
 /// intent behind.
 #[tokio::test]
-async fn pr_recheck_staged_url_retires_no_pr_intent_at_breaker_cap() {
+async fn pr_recheck_staged_url_replaces_no_pr_intent_with_recurring_declaration_check() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, _chore_id, execution_id) = fixture(workspace.path());
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
@@ -211,11 +211,14 @@ async fn pr_recheck_staged_url_retires_no_pr_intent_at_breaker_cap() {
         "pr-recheck staged-URL arm must hold for a declaration; got {outcome:?}",
     );
     assert_eq!(breaker.counts(&execution_id), None);
+    // Contract: docs/designs/worker-proposal-api-replace-fragile-worker-to-engine-seams.md,
+    // "Completion rechecks after PR binding": binding retires no_pr but retains declaration checks
+    // through the silence window so an idle prompt needs no additional Stop.
     let retained = handler.background_children_tracker.intent(&execution_id).unwrap();
     assert_eq!(
         retained.fingerprint,
         format!("run_done_undeclared:{execution_id}"),
-        "the declaration question must replace the obsolete produce-a-PR intent",
+        "PR binding replaces the produce-a-PR intent with a recurring declaration check",
     );
     assert_eq!(retained.bound_pr_url.as_deref(), Some(PR_URL));
     let replay = handler.recheck_background_nudge(&execution_id).await;
