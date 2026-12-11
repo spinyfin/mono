@@ -313,12 +313,18 @@ final class CoordinatorChatFollowTests: XCTestCase {
         XCTAssertTrue(window.makeFirstResponder(target))
         target.perform(#selector(NSText.selectAll(_:)), with: nil)
         let copyItem = NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "")
-        if let validator = target as? NSUserInterfaceValidations {
-            XCTAssertTrue(validator.validateUserInterfaceItem(copyItem))
-        }
-        let pasteboard = NSPasteboard.general
+        copyItem.target = target
+        let menu = NSMenu()
+        menu.addItem(copyItem)
+        menu.update()
+        XCTAssertTrue(copyItem.isEnabled)
+        // Export the rendered responder's selection through AppKit's Services
+        // API so concurrent test processes never share the general pasteboard.
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
         pasteboard.clearContents()
-        target.perform(#selector(NSText.copy(_:)), with: nil)
+        let requestor = try XCTUnwrap(target as? NSServicesMenuRequestor)
+        XCTAssertEqual(requestor.writeSelection?(to: pasteboard, types: [.string]), true)
         XCTAssertEqual(pasteboard.string(forType: .string), noticeText)
     }
 
