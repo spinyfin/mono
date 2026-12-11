@@ -414,8 +414,8 @@ Driver quota and credential conditions are left off the list on purpose. They al
 
 **The path.**
 
-1. When a condition reaches its first threshold, the engine opens an episode record and gives the background reviewer an event carrying the engine's typed evidence. No worker text is involved. The reviewer's event table is keyed by a work item (`gatekeeper_events.work_item_id` is `NOT NULL`, with one active event per item), so fleet episodes get their own small table and the reviewer's dispatcher reads both.
-2. The reviewer may apply a remedy it is already allowed (its CI verbs), wait, or call a new request-escalation verb with the episode id and a short note. That verb is the only new thing the background session may call.
+1. When a condition reaches its first threshold, the engine opens an episode record and, while `fleet_episode_review` is on, gives the background reviewer an event carrying the engine's typed evidence. No worker text is involved. The reviewer's event table is keyed by a work item (`gatekeeper_events.work_item_id` is `NOT NULL`, with one active event per item), so fleet episodes get their own small table and the reviewer's dispatcher reads both.
+2. The reviewer may apply a remedy it is already allowed (its CI verbs), wait, or call a new request-escalation verb with the episode id and a short note. That verb is the only new thing the background session may call, and it refuses as disabled while `fleet_episode_review` is off.
 3. The engine checks the request against its own data at that moment: the episode is active and on the list, the persistence and impact floors are met, this episode has not already been escalated, and the rate caps allow it. Otherwise it refuses with a typed reason, and the refusal is counted. A request that passes is delivered when the flag `coordinator_urgent_escalation` is on, and is recorded as would-have-fired when it is off.
 4. The engine writes the message from a fixed template: what is down, since when, what is waiting, what was already retried automatically, the escalation id, and the instruction to verify. The reviewer's note is included only as fenced untrusted text, the same treatment worker evidence gets in the reviewer's own prompt.
 5. Delivery uses the engine prompt queue of the coordinator chat (`queue_engine_prompt`, origin `Engine`), which goes ahead of queued owner messages and never interrupts a turn. At the same moment the engine raises a critical issue on the health banner and a system notification, so the owner is reached even if no model session can run.
@@ -432,13 +432,13 @@ Driver quota and credential conditions are left off the list on purpose. They al
 
 A cap is acceptable here although the task-persistence design rejected one for questions. A suppressed question is a lost decision. A suppressed interrupt loses only the interrupt, because the condition stays on the banner.
 
-**Failing open.** During an outage the reviewer may be unable to run at all. If its event is unresolved and the condition reaches the last column's threshold, the engine delivers the escalation itself, marked as raised without the reviewer. The caps and dedup still apply.
+**Failing open.** During an outage the reviewer may be unable to run at all. If the episode has no completed reviewer remedy (including when reviewer events are disabled) and the condition reaches the last column's threshold, the engine delivers the escalation itself, marked as raised without the reviewer. The caps and dedup still apply.
 
-**Shipped off, validated in shadow.** `ci_stall_detection` gates the new detector. `coordinator_urgent_escalation` gates delivery, both on a request and by the engine alone. With it off, episodes still open, the reviewer is still asked and may request, and the engine records what it would have delivered. Nothing reaches the coordinator, the banner or the notification from this path. The study tunes thresholds; it does not choose between designs. The criterion for enabling delivery is at most one would-have-fired per week for two weeks, each judged genuine by the owner in the report.
+**Shipped off, validated in shadow.** `ci_stall_detection` gates the new detector. `coordinator_urgent_escalation` gates delivery, both on a request and by the engine alone. Episode recording is passive. The separate `fleet_episode_review` flag gates all fleet-reviewer event emission and dispatch, including infrastructure and merge stalls, and the request-escalation verb. With that flag off, no fleet episode starts reviewer work; queued events are suppressed at dispatch and request calls return a typed disabled response without writing a would-have-fired record. Turning it on considers only episodes still active at their thresholds. With `fleet_episode_review` on and `coordinator_urgent_escalation` off, the reviewer may request and the engine records what it would have delivered. The engine-alone delivery path still depends only on `coordinator_urgent_escalation`, so disabling reviewer load does not disable the outage fallback. While `coordinator_urgent_escalation` is off, this path sends no coordinator message, escalation banner or notification. The study tunes thresholds; it does not choose between designs. The criterion for enabling delivery is at most one would-have-fired per week for two weeks, each judged genuine by the owner in the report.
 
 ### 14. Feature flags
 
-Every behaviour that can block, gate, reroute or refuse work is behind a runtime flag. A flag is one new file under `tools/boss/engine/feature-flags/src/flags/` (the build collects the directory, so no shared file is edited) and is toggled at runtime with `bossctl flags set` and `unset`. All thirteen ship off, although the crate's convention is that a flag defaults on unless it is known to be risky: each of these changes where a question or a piece of work goes. Turning one on is the repo owner's action, and each implementation PR says so.
+Every behaviour that can block, gate, reroute or refuse work is behind a runtime flag. A flag is one new file under `tools/boss/engine/feature-flags/src/flags/` (the build collects the directory, so no shared file is edited) and is toggled at runtime with `bossctl flags set` and `unset`. All fourteen ship off, although the crate's convention is that a flag defaults on unless it is known to be risky: each of these changes where a question or a piece of work goes. Turning one on is the repo owner's action, and each implementation PR says so.
 
 | Flag                            | Gates                                                                                                 | When off                                                                                           |
 | ------------------------------- | ----------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
@@ -454,7 +454,8 @@ Every behaviour that can block, gate, reroute or refuse work is behind a runtime
 | `design_doc_requests`           | Manifest questions as anchored requests; the idle-design request                                      | Attention groups as today                                                                          |
 | `planner_outcome_requests`      | The release request, the automatic re-run, no notices                                                 | Notices as today                                                                                   |
 | `ci_stall_detection`            | The CI-not-moving detector                                                                            | No detector                                                                                        |
-| `coordinator_urgent_escalation` | Delivering an escalation to the coordinator, on a request or by the engine alone                      | The request is checked and recorded as would-have-fired. Nothing is delivered                      |
+| `fleet_episode_review`          | Fleet-reviewer event emission and dispatch, and request-escalation calls                              | Episodes are recorded only; queued events are suppressed and calls return disabled                 |
+| `coordinator_urgent_escalation` | Delivering an escalation to the coordinator, on a request or by the engine alone                      | Enabled review requests are checked and recorded as would-have-fired. Nothing is delivered         |
 
 The popover rule and the report need no flag: they render or read and cannot block, gate, reroute or refuse anything. The flags `notification_dedup`, `notification_dedup_sensibility` and `notification_dedup_taxonomy` are removed with the unwired scorer they were written for. `attentions_questions_backstop` stays with the legacy path it belongs to; under `design_doc_requests` it has no effect, because ingestion reads only the manifest.
 
@@ -496,7 +497,7 @@ The five open question groups: the three design questions are ingested as reques
 
 Nothing is deleted. The attention tables and their read verbs stay as history.
 
-**The Notifications window.** Its toolbar button is shown only while an attention group is open. It therefore disappears when the conversion finishes, and it comes back if a flag is turned off and the legacy path files a group again, so the flag-off state never writes to a store the owner cannot see. Deleting the window's code and the flag-off paths is in the breakdown as three entries marked future (31 to 33). They become tasks that do not start until the owner approves them, which is the point at which the flags have been on long enough to retire. Flags with no legacy path behind them (`candidate_reviewer_start`, `candidate_relevance_review` and the two escalation flags) stay as switches.
+**The Notifications window.** Its toolbar button is shown only while an attention group is open. It therefore disappears when the conversion finishes, and it comes back if a flag is turned off and the legacy path files a group again, so the flag-off state never writes to a store the owner cannot see. Retirement is a later owner decision, not an implementation row in this plan. After four weeks with the replacement flags on and no legacy writes in the report, the owner can commission removal of the legacy question and signal paths, then the attention-group writers and completed conversion job, then the Notifications window and legacy sidebar. Any such deletion must be sized under the same file and line limits as other changes; hand-written file deletions have no exception. The attention tables and read verbs remain history. Flags with no legacy path behind them (`candidate_reviewer_start`, `candidate_relevance_review` and the three escalation flags) stay as switches.
 
 ### 17. What this changes in earlier designs, and the tests that pin them
 
@@ -544,7 +545,6 @@ This section and the inventory figures above are the perishable part of the docu
 - **The engine delivers an escalation alone during an outage.** That happens only for a condition the engine observes itself, with a fixed template, under the same caps and dedup. The health banner shows the condition whether or not a message is delivered.
 - **"CI not moving" fires on a quiet day.** It needs at least three PRs pending on the same CI, excludes human-gated checks, and is studied in shadow before it can request anything.
 - **Work in flight lands differently from what this assumes.** Entries are sequenced after the capability, not after a PR number. No open PR for the unified choice component was found by title on the baseline, so the entry that renders the fields names that capability as its prerequisite. mono#3901 and mono#4380 change how questions are withdrawn; the premise entries forward-port onto whichever has landed. mono#4575 touches the merge popover. mono#3855 extends the scorer that this design removes.
-- **The breakdown is longer than the planner allows by default.** The planner creates at most 30 tasks from one design and rejects a longer list whole, and the breakdown has 33 entries: 30 in scope and 3 marked future. The plan made when the design merges is therefore rejected for size, and the project is planned once with a raised limit, as the breakdown's opening notes say.
 - **Tasks the reviewer's Accept or a postmortem already created stay tasks.** They are not converted back. The report counts automation-created tasks not started after 14 days, which is where they show if they pile up.
 - **Old manifests have no recommendation.** A manifest entry written before this design is admitted only through the backlog conversion, marked as a legacy entry. New manifests are held to the contract when the design worker declares done.
 
@@ -555,7 +555,7 @@ Each of these is undecided, and each names what will decide it. None blocks an e
 - **Are the escalation thresholds and caps right?** The two-week shadow study in section 13 decides.
 - **Are 21 idle days for a design, and 14 and 30 days for a candidate review, the right windows?** They are configuration. Revisit with the report's lapse and restore counts.
 - **Do the 33 kinds declared `ProducerReconciles` need the audit the 42 `HumanDecision` kinds get?** The stale-kinds report decides: a kind that appears there has a producer that is not reconciling.
-- **When do the three future entries that delete the legacy paths start?** When the owner approves them. The report shows when each is ready: the legacy path it deletes has written nothing for four weeks with its flags on.
+- **When should legacy code be retired?** The owner can commission retirement separately. The report shows readiness: the legacy path it deletes has written nothing for four weeks with its flags on.
 
 ### Decisions most worth the owner's review
 
@@ -570,120 +570,125 @@ No questions manifest accompanies this document. A manifest is for a decision th
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 33 entries (30 in-scope, 3 deferred) — the design changes five surfaces (card requests, engine signals and status popovers, follow-up candidates, design-document questions and urgent escalation) plus the report that measures them and the conversion of the existing backlog, and each surface splits at the storage, engine-request and CLI-or-app seams, with the step that only records landing ahead of the step that enforces, which gives 30 changes of one capability each. Three more entries, marked future, delete the legacy paths once their flags are retired: one for the question and signal paths, one for the attention-group writers, and one for the Notifications window.
+Breakdown size: 30 in-scope entries. Candidate triage, task creation through reviewer Start, and relevance review are separate capabilities. Owner Accept and reviewer Start share one candidate-to-task transaction entry; answered and idle designs share one design-progression entry. These two cohesive groupings keep the plan within the planner limit without removing behaviour. Legacy retirement remains prose in section 16, not a speculative task.
 
 **Reading the entries.**
 
-- Each estimate includes the tests, the flag file and the documentation the entry names. None is above 25 files or 1,500 changed lines, except that entry 33 deletes about 2,500 lines, almost all of them whole files. The repository limit is 30 files per PR.
+- Each estimate includes the tests, the flag file and the documentation the entry names. None is above 25 files or 1,500 changed lines, including hand-written deletions. The repository limit is 30 files per PR.
 - `(new)` marks a file the entry creates, and `(deleted)` a file it removes. A file created by an earlier entry is listed without the mark.
-- A new engine request costs the same seven files every time: `tools/boss/protocol/src/wire/requests.rs`, `tools/boss/protocol/src/wire/events.rs`, `tools/boss/protocol/src/wire/frontend_event_wire_tests.rs`, `tools/boss/protocol/src/request_contract.rs`, `tools/boss/protocol/src/request_contract_tests.rs`, `tools/boss/engine/app/src/app/dispatch.rs` and `tools/boss/engine/app/src/app/background_confinement.rs`. Entries 1, 15, 22 and 29 each pay that cost.
-- A flag is one new file under `tools/boss/engine/feature-flags/src/flags/`. All thirteen ship off. The PR that adds one says that the change ships inert, that `bossctl flags set <flag>` makes it live, and that turning it on is the repo owner's action.
+- A new engine request costs the same seven files every time: `tools/boss/protocol/src/wire/requests.rs`, `tools/boss/protocol/src/wire/events.rs`, `tools/boss/protocol/src/wire/frontend_event_wire_tests.rs`, `tools/boss/protocol/src/request_contract.rs`, `tools/boss/protocol/src/request_contract_tests.rs`, `tools/boss/engine/app/src/app/dispatch.rs` and `tools/boss/engine/app/src/app/background_confinement.rs`. Entries 1, 16, 23 and 29 each pay that cost.
+- A flag is one new file under `tools/boss/engine/feature-flags/src/flags/`. All fourteen ship off. The PR that adds one says that the change ships inert, that `bossctl flags set <flag>` makes it live, and that turning it on is the repo owner's action.
 - No entry adds a crate. The new units are storage modules over tables that already live in `tools/boss/engine/work-db`, sweeps in `tools/boss/engine/core`, a detector inside the merge poller, and one validator that joins the existing `tools/boss/engine/proposal-validation` crate. None has a vocabulary of its own and several consumers, which is the repository's bar for a crate. The parser for labelled explanation sections goes in `tools/boss/protocol`, because the CLI and the engine both depend on it already.
 - An entry that changes behaviour carries its own end-to-end check, and section 18 names the three that run on an isolated engine. There is no closing verification entry.
 - This work was requested by the repo owner on 2026-12-09. A PR that cites the request says that and nothing more.
 
 **The planner's limit.**
 
-The planner creates at most 30 tasks from one design and rejects a longer list whole. This breakdown has 33 entries: 30 in scope and 3 marked future (`Scope: deferred`), which become tasks that do not start until the owner approves them. Merging entries to fit was considered and not chosen: it would take three merges, and each entry is one capability sized to be reviewed on its own. The plan made when the design merges is therefore rejected for size, and the project is planned once with `boss project plan <project> --cap 33`.
+The planner creates at most 30 tasks from one design. Removing the three retirement rows and splitting candidate review into three capabilities would produce 32 entries. Sharing candidate task creation between owner Accept and reviewer Start removes one row; grouping answered and idle design progression removes another. Both combined entries remain at or below 25 files, 1,500 changed lines and three major deliverables. The resulting 30-entry plan needs no cap override.
 
 **Work in flight (state on 2026-12-10).**
 
 - Merged, and assumed by the entries: mono#4540 (process narrative hidden on question cards), mono#4541 (incomplete CI builds retried as infrastructure failures), mono#4542 (merge repair reviews without raw model replies), mono#4553 (creating automations shown on cards and in review guides), mono#4548 (card-question storage in its own module, `tools/boss/engine/work-db/src/pr_flow/operator_questions.rs`) and mono#4384 (withdrawn reviewer questions retired).
 - Open, and waited for by name: mono#4390 (actionable cards for questions the reviewer passes through, with the subject header) before entry 7; mono#4549 (Start review on the cycle-limit popover) and mono#4502 (who acts next on every merge status) before entry 13.
 - Not found as a PR: the single question and choice component. Entry 7 starts after it lands. If no PR for it exists when entry 7 is reached, the worker declares it as a prerequisite and does not build a second component.
-- Open, and touching files these entries change: mono#3901 and mono#4380 (question withdrawal; entries 9 and 10), mono#4333 (session rules for requests; entries 1, 15, 22 and 29), mono#4575 and mono#4257 (card status popovers; entry 13), mono#4525 (follow-up proposals; entry 14), and mono#3854 and mono#3855 (the scorer that entry 26 removes). An entry forward-ports over whichever of these has landed and keeps its changes. mono#4399 (deferred scope) is open too, and no entry changes what it builds.
+- Open, and touching files these entries change: mono#3901 and mono#4380 (question withdrawal; entries 9 and 10), mono#4333 (session rules for requests; entries 1, 16, 23 and 29), mono#4575 and mono#4257 (card status popovers; entry 13), mono#4525 (follow-up proposals; entry 14), and mono#3854 and mono#3855 (the scorer that entry 26 removes). An entry forward-ports over whichever of these has landed and keeps its changes. mono#4399 (deferred scope) is open too, and no entry changes what it builds.
 
 **Order and parallelism.**
 
 The table gives each entry a number so that the notes below can refer to it. Entries appear in dependency order.
 
-| #   | Entry                                                                              | Section            | Depends on           | Flag it adds                                             |
-| --- | ---------------------------------------------------------------------------------- | ------------------ | -------------------- | -------------------------------------------------------- |
-| 1   | Report attention health from the engine                                            | 15                 | none                 | none                                                     |
-| 2   | Show attention health in the app                                                   | 15                 | 1                    | none                                                     |
-| 3   | Add request fields and the admission check in shadow mode                          | 3                  | none                 | none                                                     |
-| 4   | Have workers and design workers supply the request fields                          | 3, 10              | 3                    | none                                                     |
-| 5   | Route every card-question writer through the admitted insert                       | 3                  | 3                    | none                                                     |
-| 6   | Refuse a request that fails the contract once then use the engine template         | 3                  | 1, 4, 5              | `request_admission_enforce`                              |
-| 7   | Render request fields in the shared question component                             | 3, 4               | 3                    | none                                                     |
-| 8   | Send the note on a declined request back to whoever asked                          | 5                  | 5, 7                 | `none_of_these_guidance`                                 |
-| 9   | Give every request premises and check them in the reconcile sweep                  | 6                  | 1, 5                 | `request_premise_withdrawal`                             |
-| 10  | Withdraw requests inline where the premise changes                                 | 6                  | 9                    | none                                                     |
-| 11  | Give the three dominant engine signals a clearing owner                            | 7                  | 1                    | `attention_signal_clears`                                |
-| 12  | End signals with their item and name a decision point for every owner-decided kind | 7                  | 11                   | none                                                     |
-| 13  | Hold every status popover to the state-with-a-button rule                          | 8                  | none                 | none                                                     |
-| 14  | Store candidates with origins and intake dedup                                     | 11                 | 1                    | `candidate_tasks`                                        |
-| 15  | List and decide candidates through the engine and the CLI                          | 11                 | 14                   | none                                                     |
-| 16  | Have the background reviewer triage follow-up proposals into candidates            | 11                 | 14                   | `candidate_relevance_review`, `candidate_reviewer_start` |
-| 17  | Show the Candidates tray on the board                                              | 11                 | 15                   | none                                                     |
-| 18  | Raise questions about unparkable work as decision cards                            | 4, 9               | 5, 9                 | `decision_cards_for_unparkable`                          |
-| 19  | Replace planner notices with a release request and automatic re-runs               | 12                 | 18                   | `planner_outcome_requests`                               |
-| 20  | Allow several open requests on one document                                        | 10                 | 18                   | none                                                     |
-| 21  | Ingest design-document questions as anchored requests                              | 10                 | 4, 20                | `design_doc_requests`                                    |
-| 22  | Apply design answers as one revision                                               | 10                 | 21                   | none                                                     |
-| 23  | Ask once about a design that has gone idle                                         | 10                 | 21                   | none                                                     |
-| 24  | Show design questions in the document margin and on the document card              | 10                 | 7, 21, 22            | none                                                     |
-| 25  | Convert the attention backlog and hide the empty Notifications window              | 16                 | 14, 16, 19, 21       | `attention_backlog_conversion`                           |
-| 26  | Remove the unwired notification scoring                                            | 17                 | none                 | none                                                     |
-| 27  | Detect CI that is not moving                                                       | 13                 | none                 | `ci_stall_detection`                                     |
-| 28  | Open fleet-condition episodes and ask the background reviewer                      | 13                 | 27                   | none                                                     |
-| 29  | Check and record escalation requests and let a session verify one                  | 13                 | 1, 28                | none                                                     |
-| 30  | Deliver a verified escalation to the interactive coordinator                       | 13                 | 29                   | `coordinator_urgent_escalation`                          |
-| 31  | Delete the legacy question and signal paths                                        | 3 to 7, 14         | 6, 8, 10, 12, 18, 26 | none (future; retires five)                              |
-| 32  | Delete the attention-group writers                                                 | 10, 11, 12, 14, 16 | 17, 19, 23, 25, 31   | none (future; retires five)                              |
-| 33  | Delete the Notifications window                                                    | 10, 16             | 24, 32               | none (future)                                            |
+| #   | Entry                                                                              | Section | Depends on         | Flag it adds                    |
+| --- | ---------------------------------------------------------------------------------- | ------- | ------------------ | ------------------------------- |
+| 1   | Report attention health from the engine                                            | 15      | none               | none                            |
+| 2   | Show attention health in the app                                                   | 15      | 1                  | none                            |
+| 3   | Add request fields and the admission check in shadow mode                          | 3       | none               | none                            |
+| 4   | Have workers and design workers supply the request fields                          | 3, 10   | 3                  | none                            |
+| 5   | Route every card-question writer through the admitted insert                       | 3       | 3                  | none                            |
+| 6   | Refuse a request that fails the contract once then use the engine template         | 3       | 1, 4, 5            | `request_admission_enforce`     |
+| 7   | Render request fields in the shared question component                             | 3, 4    | 3                  | none                            |
+| 8   | Send the note on a declined request back to whoever asked                          | 5       | 5, 7               | `none_of_these_guidance`        |
+| 9   | Give every request premises and check them in the reconcile sweep                  | 6       | 1, 5               | `request_premise_withdrawal`    |
+| 10  | Withdraw requests inline where the premise changes                                 | 6       | 9                  | none                            |
+| 11  | Give the three dominant engine signals a clearing owner                            | 7       | 1                  | `attention_signal_clears`       |
+| 12  | End signals with their item and name a decision point for every owner-decided kind | 7       | 11                 | none                            |
+| 13  | Hold every status popover to the state-with-a-button rule                          | 8       | none               | none                            |
+| 14  | Store candidates with origins and intake dedup                                     | 11      | 1                  | `candidate_tasks`               |
+| 15  | Have the background reviewer triage follow-up proposals into candidates            | 11      | 14                 | none                            |
+| 16  | List candidates and decide whether to create a task                                | 11      | 15                 | `candidate_reviewer_start`      |
+| 17  | Recheck candidate relevance and lapse expired candidates                           | 11      | 15                 | `candidate_relevance_review`    |
+| 18  | Show the Candidates tray on the board                                              | 11      | 16                 | none                            |
+| 19  | Raise questions about unparkable work as decision cards                            | 4, 9    | 5, 9               | `decision_cards_for_unparkable` |
+| 20  | Replace planner notices with a release request and automatic re-runs               | 12      | 19                 | `planner_outcome_requests`      |
+| 21  | Allow several open requests on one document                                        | 10      | 19                 | none                            |
+| 22  | Ingest design-document questions as anchored requests                              | 10      | 4, 21              | `design_doc_requests`           |
+| 23  | Progress answered and idle designs                                                 | 10      | 22                 | none                            |
+| 24  | Show design questions in the document margin and on the document card              | 10      | 7, 22, 23          | none                            |
+| 25  | Convert the attention backlog and hide the empty Notifications window              | 16      | 14, 15, 17, 20, 22 | `attention_backlog_conversion`  |
+| 26  | Remove the unwired notification scoring                                            | 17      | none               | none                            |
+| 27  | Detect CI that is not moving                                                       | 13      | none               | `ci_stall_detection`            |
+| 28  | Open fleet-condition episodes and ask the background reviewer                      | 13      | 27                 | `fleet_episode_review`          |
+| 29  | Check and record escalation requests and let a session verify one                  | 13      | 1, 28              | none                            |
+| 30  | Deliver a verified escalation to the interactive coordinator                       | 13      | 29                 | `coordinator_urgent_escalation` |
 
 Entries at the same depth have no dependency between them and may run in parallel:
 
 - Depth 0: 1, 3, 13, 26, 27.
 - Depth 1: 2, 4, 5, 7, 11, 14, 28.
-- Depth 2: 6, 8, 9, 12, 15, 16, 29.
-- Depth 3: 10, 17, 18, 30.
-- Depth 4: 19, 20, 31.
-- Depth 5: 21.
-- Depth 6: 22, 23, 25.
-- Depth 7: 24, 32.
-- Depth 8: 33.
+- Depth 2: 6, 8, 9, 12, 15, 29.
+- Depth 3: 10, 16, 17, 19, 30.
+- Depth 4: 18, 20, 21.
+- Depth 5: 22.
+- Depth 6: 23, 25.
+- Depth 7: 24.
 
-The longest in-scope chain is 3, 5, 9, 18, 20, 21, 22, 24. The report (1, 2), the popover rule (13), the scorer removal (26), the signal clears (11, 12), the candidates (14 to 17) and the escalation path (27 to 30) each proceed independently of that chain. The three future entries (31 to 33) wait for the owner's approval as well as for their dependencies, and no in-scope entry depends on them.
+The longest chain is 3, 5, 9, 19, 21, 22, 23, 24. Candidate triage (15), task creation including Start (16), and relevance review (17) are separate entries; backlog conversion (25) waits for relevance review so converted candidates have a bounded review path.
 
 **Files several entries touch.**
 
-When two entries list the same file and neither depends on the other, the intended landing order is by number. Whichever actually lands second forward-ports over the first and keeps its changes. A file shared only along a dependency chain is not listed, because the dependency already sets the order. The future entries 31 to 33 are not listed either: each is approved only after the flags it retires have been on for weeks, by which time every in-scope entry has landed.
+When entries share a file without a dependency between them, the intended landing order is by number. Whichever lands second forward-ports over the first and keeps its changes. Registration files receive each entry's own module, migration, command or parser additions; keep both sides when resolving concurrent additions. The table lists shared files outside a single dependency chain, derived from the likely-file lists.
 
-- Registration files, where each entry adds a line of its own (a module declaration, a migration id, a command or a parser case) and the two sides of a conflict are both kept: the seven request files above, and `tools/boss/engine/work-db/src/lib.rs`, `tools/boss/engine/work-db/src/tests.rs`, `tools/boss/engine/work-db/src/schema_init.rs`, `tools/boss/engine/work-db/src/schema_migration_registry.rs`, `tools/boss/engine/work-db/src/schema_migration_tests.rs`, `tools/boss/protocol/src/types.rs`, `tools/boss/engine/app/src/app.rs`, `tools/boss/engine/core/src/lib.rs`, `tools/boss/engine/app/src/app/server.rs`, `tools/boss/cli/src/lib.rs`, `tools/boss/cli/src/commands.rs`, `tools/boss/cli/src/output.rs`, `tools/boss/app-macos/Sources/EngineClient+Requests.swift`, `tools/boss/app-macos/Sources/EngineClient+Parsers.swift`, `tools/boss/app-macos/Sources/EngineEvent.swift`, `tools/boss/app-macos/Sources/ChatViewModel+EventHandling.swift`. Entry 26 is the exception in two of them: it removes a module line and a block that does nothing.
-- Files where entries change the same logic are in the table. The numbers are the landing order.
-
-| Entries, in landing order   | Files                                                                                                                |
-| --------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| 1, 6, 9, 14, 16, 21, 25, 29 | `tools/boss/engine/work-db/src/attention_report.rs`, `tools/boss/engine/work-db/src/tests/attention_report_tests.rs` |
-| 3, 5, 6, 9, 18, 20, 21      | `tools/boss/engine/work-db/src/pr_flow/operator_questions.rs`                                                        |
-| 3, 5, 8, 16, 18             | `tools/boss/engine/work-db/src/gatekeeper.rs`                                                                        |
-| 4, 6, 11                    | `tools/boss/engine/completion/src/run_done_declaration.rs`                                                           |
-| 4, 8                        | `tools/boss/engine/execution-runner/src/operator_question.rs`                                                        |
-| 5, 6, 8, 9, 19, 21, 23      | `tools/boss/engine/work-db/src/request_templates.rs`                                                                 |
-| 5, 6, 8, 16, 18             | `tools/boss/engine/work-db/src/gatekeeper_resolution.rs`                                                             |
-| 6, 8, 16, 18, 28            | `tools/boss/protocol/src/types/gatekeeper.rs`                                                                        |
-| 6, 16, 18, 28, 29           | `tools/boss/cli/src/gatekeeper.rs`                                                                                   |
-| 6, 14, 18                   | `tools/boss/engine/work-db/src/proposal_apply.rs`                                                                    |
-| 6, 16                       | `tools/boss/engine/app/src/app/gatekeeper.rs`                                                                        |
-| 7, 8, 24                    | `tools/boss/app-macos/Sources/WorkBoardCardOperatorQuestion.swift`                                                   |
-| 7, 18                       | `tools/boss/app-macos/Sources/Models+OperatorQuestion.swift`                                                         |
-| 8, 16, 28, 29               | `tools/boss/engine/core/src/bg_coordinator/prompt.rs`                                                                |
-| 8, 19, 22                   | `tools/boss/engine/app/src/app/work_items.rs`                                                                        |
-| 8, 18                       | `tools/boss/app-macos/Tests/BossTests/OperatorQuestionKanbanTests.swift`                                             |
-| 9, 10, 19, 21, 23           | `tools/boss/engine/work-db/src/request_premises.rs`                                                                  |
-| 9, 11, 12                   | `tools/boss/docs/attention-lifecycle.md`, `tools/boss/engine/work-db/src/attention_reconcile.rs`                     |
-| 10, 11, 27                  | `tools/boss/engine/merge-poller/src/ci_watch.rs`                                                                     |
-| 10, 11                      | `tools/boss/engine/completion/src/pr_transition.rs`                                                                  |
-| 10, 12                      | `tools/boss/engine/work-db/src/done_sections.rs`, `tools/boss/engine/work-db/src/workitems.rs`                       |
-| 10, 18                      | `tools/boss/engine/work-db/src/pr_flow.rs`, `tools/boss/engine/work-db/src/tests/gatekeeper_withdrawal_tests.rs`     |
-| 11, 18, 20                  | `tools/boss/engine/work-db/src/navigator_projection.rs`                                                              |
-| 14, 15, 16, 25              | `tools/boss/engine/work-db/src/candidate_tasks.rs`                                                                   |
-| 14, 15, 16                  | `tools/boss/engine/work-db/src/tests/candidate_tasks_tests.rs`                                                       |
-| 16, 28, 29                  | `tools/boss/engine/core/src/bg_coordinator/environment.rs`                                                           |
-| 16, 28                      | `tools/boss/engine/core/src/bg_coordinator/tests.rs`                                                                 |
-| 17, 18                      | `tools/boss/app-macos/Sources/WorkBoardCardBadgeStrip.swift`                                                         |
+| Entries, in landing order                         | Files                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1, 3, 4, 16, 29                                   | `tools/boss/protocol/src/types.rs`                                                                                                                                                                                                                                                                                                                            |
+| 1, 3, 5, 9, 14, 21, 22, 23, 25, 28                | `tools/boss/engine/work-db/src/lib.rs`                                                                                                                                                                                                                                                                                                                        |
+| 1, 5, 6, 8, 9, 10, 12, 14, 20, 21, 22, 23, 25, 28 | `tools/boss/engine/work-db/src/tests.rs`                                                                                                                                                                                                                                                                                                                      |
+| 1, 6, 9, 14, 16, 22, 25, 29                       | `tools/boss/engine/work-db/src/attention_report.rs`, `tools/boss/engine/work-db/src/tests/attention_report_tests.rs`                                                                                                                                                                                                                                          |
+| 1, 16, 23, 29                                     | `tools/boss/protocol/src/wire/requests.rs`, `tools/boss/protocol/src/wire/events.rs`, `tools/boss/protocol/src/wire/frontend_event_wire_tests.rs`, `tools/boss/protocol/src/request_contract.rs`, `tools/boss/protocol/src/request_contract_tests.rs`, `tools/boss/engine/app/src/app/dispatch.rs`, `tools/boss/engine/app/src/app/background_confinement.rs` |
+| 1, 16, 26, 29                                     | `tools/boss/engine/app/src/app.rs`                                                                                                                                                                                                                                                                                                                            |
+| 2, 7, 18                                          | `tools/boss/app-macos/Sources/EngineClient+Parsers.swift`                                                                                                                                                                                                                                                                                                     |
+| 2, 18                                             | `tools/boss/app-macos/Sources/EngineEvent.swift`, `tools/boss/app-macos/Sources/ChatViewModel+EventHandling.swift`                                                                                                                                                                                                                                            |
+| 2, 18, 24                                         | `tools/boss/app-macos/Sources/EngineClient+Requests.swift`                                                                                                                                                                                                                                                                                                    |
+| 3, 5, 6, 9, 19, 21, 22                            | `tools/boss/engine/work-db/src/pr_flow/operator_questions.rs`                                                                                                                                                                                                                                                                                                 |
+| 3, 5, 8, 15, 19                                   | `tools/boss/engine/work-db/src/gatekeeper.rs`                                                                                                                                                                                                                                                                                                                 |
+| 3, 14, 21, 28                                     | `tools/boss/engine/work-db/src/schema_init.rs`, `tools/boss/engine/work-db/src/schema_migration_registry.rs`, `tools/boss/engine/work-db/src/schema_migration_tests.rs`                                                                                                                                                                                       |
+| 4, 6, 11                                          | `tools/boss/engine/completion/src/run_done_declaration.rs`                                                                                                                                                                                                                                                                                                    |
+| 4, 8                                              | `tools/boss/engine/execution-runner/src/operator_question.rs`                                                                                                                                                                                                                                                                                                 |
+| 5, 6, 8, 9, 20, 22, 23                            | `tools/boss/engine/work-db/src/request_templates.rs`                                                                                                                                                                                                                                                                                                          |
+| 5, 6, 8, 15, 16, 19                               | `tools/boss/engine/work-db/src/gatekeeper_resolution.rs`                                                                                                                                                                                                                                                                                                      |
+| 6, 8, 15, 16, 19, 28                              | `tools/boss/protocol/src/types/gatekeeper.rs`                                                                                                                                                                                                                                                                                                                 |
+| 6, 14, 19                                         | `tools/boss/engine/work-db/src/proposal_apply.rs`                                                                                                                                                                                                                                                                                                             |
+| 6, 15                                             | `tools/boss/engine/app/src/app/gatekeeper.rs`                                                                                                                                                                                                                                                                                                                 |
+| 6, 15, 16, 19, 28, 29                             | `tools/boss/cli/src/gatekeeper.rs`                                                                                                                                                                                                                                                                                                                            |
+| 7, 8, 24                                          | `tools/boss/app-macos/Sources/WorkBoardCardOperatorQuestion.swift`                                                                                                                                                                                                                                                                                            |
+| 7, 19                                             | `tools/boss/app-macos/Sources/Models+OperatorQuestion.swift`                                                                                                                                                                                                                                                                                                  |
+| 8, 15, 16, 17, 28, 29                             | `tools/boss/engine/core/src/bg_coordinator/prompt.rs`                                                                                                                                                                                                                                                                                                         |
+| 8, 19                                             | `tools/boss/app-macos/Tests/BossTests/OperatorQuestionKanbanTests.swift`                                                                                                                                                                                                                                                                                      |
+| 8, 20, 23                                         | `tools/boss/engine/app/src/app/work_items.rs`                                                                                                                                                                                                                                                                                                                 |
+| 9, 10, 20, 22, 23                                 | `tools/boss/engine/work-db/src/request_premises.rs`                                                                                                                                                                                                                                                                                                           |
+| 9, 11, 12                                         | `tools/boss/engine/work-db/src/attention_reconcile.rs`, `tools/boss/docs/attention-lifecycle.md`                                                                                                                                                                                                                                                              |
+| 10, 11                                            | `tools/boss/engine/completion/src/pr_transition.rs`                                                                                                                                                                                                                                                                                                           |
+| 10, 11, 27                                        | `tools/boss/engine/merge-poller/src/ci_watch.rs`                                                                                                                                                                                                                                                                                                              |
+| 10, 12                                            | `tools/boss/engine/work-db/src/workitems.rs`, `tools/boss/engine/work-db/src/done_sections.rs`                                                                                                                                                                                                                                                                |
+| 10, 19                                            | `tools/boss/engine/work-db/src/pr_flow.rs`, `tools/boss/engine/work-db/src/tests/gatekeeper_withdrawal_tests.rs`                                                                                                                                                                                                                                              |
+| 11, 19, 21                                        | `tools/boss/engine/work-db/src/navigator_projection.rs`                                                                                                                                                                                                                                                                                                       |
+| 14, 15, 16, 17, 25                                | `tools/boss/engine/work-db/src/candidate_tasks.rs`                                                                                                                                                                                                                                                                                                            |
+| 14, 16, 17                                        | `tools/boss/engine/work-db/src/tests/candidate_tasks_tests.rs`                                                                                                                                                                                                                                                                                                |
+| 15, 16, 17, 28, 29                                | `tools/boss/engine/core/src/bg_coordinator/environment.rs`                                                                                                                                                                                                                                                                                                    |
+| 15, 17, 28                                        | `tools/boss/engine/core/src/bg_coordinator/tests.rs`                                                                                                                                                                                                                                                                                                          |
+| 16, 29                                            | `tools/boss/cli/src/lib.rs`, `tools/boss/cli/src/commands.rs`                                                                                                                                                                                                                                                                                                 |
+| 17, 23, 26, 28                                    | `tools/boss/engine/core/src/lib.rs`                                                                                                                                                                                                                                                                                                                           |
+| 17, 23, 28                                        | `tools/boss/engine/app/src/app/server.rs`                                                                                                                                                                                                                                                                                                                     |
+| 18, 19                                            | `tools/boss/app-macos/Sources/WorkBoardCardBadgeStrip.swift`                                                                                                                                                                                                                                                                                                  |
 
 ### Report attention health from the engine
 
@@ -1168,15 +1173,45 @@ Dependencies: Report attention health from the engine
 
 Scope: in-scope
 
-### List and decide candidates through the engine and the CLI
+### Have the background reviewer triage follow-up proposals into candidates
 
-Adds the requests the owner decides with (section 11). Listing returns a product's candidates with their origins, rationale, effort, age and state. Accept creates an ordinary Backlog task linked to its origins through the existing task-creation path; a candidate from a project postmortem is created in that project. Reject closes the candidate with an optional reason from the closed set. Restore reopens a lapsed or rejected candidate. Accept and reject are refused for the background session and for worker sessions; the reviewer's Start is a verdict of its own (entry 16), not this request. `boss candidate list`, `accept`, `reject` and `restore` drive them. If mono#4333 has merged, the session-rule edit forward-ports over it.
+Puts the reviewer in front of the tray (section 11). Under `candidate_tasks`, the existing follow-up trigger asks for Keep, Reject with a reason from the closed set, or Raise as a decision through the existing forward path. Keep replaces Accept, which creates a parked task today; with the flag off, Accept behaves as before. A timeout leaves the candidate visible and marked unreviewed. Task creation and periodic relevance review have separate entries.
 
 Major deliverables:
 
-1. The four requests with their result events, and the session rules that refuse accept and reject outside the owner's session, with a test for each refusal.
-2. Accept creating a linked Backlog task, with a test that the task carries its origins and that a second accept is refused.
-3. The `boss candidate` commands with text and JSON output.
+1. Keep, Reject and Raise verdicts with the reviewer prompt and environment text, including the closed reject reasons.
+2. Verdict application and timeout handling, with the follow-up gating tests proving that Keep creates no task and the flag-off path still creates a parked task.
+
+Likely changed files:
+
+- `tools/boss/protocol/src/types/gatekeeper.rs`
+- `tools/boss/cli/src/gatekeeper.rs`
+- `tools/boss/engine/work-db/src/gatekeeper.rs`
+- `tools/boss/engine/work-db/src/gatekeeper_resolution.rs`
+- `tools/boss/engine/work-db/src/candidate_tasks.rs`
+- `tools/boss/engine/app/src/app/gatekeeper.rs`
+- `tools/boss/engine/core/src/bg_coordinator/prompt.rs`
+- `tools/boss/engine/core/src/bg_coordinator/environment.rs`
+- `tools/boss/engine/core/src/bg_coordinator/tests.rs`
+- `tools/boss/engine/work-db/src/tests/followup_gating_tests.rs`
+
+Estimated size: ~10 files / ~600 changed lines
+
+Effort hint: medium
+
+Dependencies: Store candidates with origins and intake dedup
+
+Scope: in-scope
+
+### List candidates and decide whether to create a task
+
+Adds the requests the owner decides with (section 11). Listing returns a product's candidates with their origins, rationale, effort, age and state. Accept creates an ordinary Backlog task linked to its origins through the existing task-creation path; a candidate from a project postmortem is created in that project. Reject closes the candidate with an optional reason from the closed set. Restore reopens a lapsed or rejected candidate. Accept and reject are refused for the background session and for worker sessions; the reviewer's Start uses a separate verdict, not the owner's accept request. `boss candidate list`, `accept`, `reject` and `restore` drive them. If mono#4333 has merged, the session-rule edit forward-ports over it. This entry adds Start to the triage verdicts behind `candidate_reviewer_start`, which ships off. The common candidate-to-task transaction checks for an active product and duplicates; Start additionally requires trivial or small effort, non-project work, and an origin not started by the reviewer. A failed check keeps the candidate with its reason. With the flag off, a passing Start records would-start and keeps the candidate. With it on, Start creates the linked task with autostart on and the reviewer as creator. The Candidates report records would-start, started and how started tasks ended.
+
+Major deliverables:
+
+1. The list, accept, reject and restore requests and CLI commands, with tests that owner-only actions are refused for background and worker sessions.
+2. One atomic candidate-to-task path for owner Accept and reviewer Start, preserving project and origin links, with tests for repeated acceptance, each Start eligibility check and prevention of recursive starts.
+3. The Start verdict, reviewer instructions, flag and report counts, with tests that flag-off records would-start without creating a task and flag-on starts the linked task.
 
 Likely changed files:
 
@@ -1197,52 +1232,49 @@ Likely changed files:
 - `tools/boss/cli/src/lib.rs`
 - `tools/boss/cli/src/commands.rs`
 - `tools/boss/cli/src/output.rs`
-
-Estimated size: ~17 files / ~1,100 changed lines
-
-Effort hint: large
-
-Dependencies: Store candidates with origins and intake dedup
-
-Scope: in-scope
-
-### Have the background reviewer triage follow-up proposals into candidates
-
-Puts the reviewer in front of the tray (section 11). Under `candidate_tasks`, the existing follow-up trigger asks the reviewer for one of four verdicts on a candidate awaiting review: Keep (it appears in the tray), Start, Reject with a reason from the closed set, or Raise as a decision (it goes to a card through the existing forward path). Keep and Start replace Accept, which creates a parked task today; with the flag off, Accept behaves as before. Start is for obvious and strong candidates and sits behind its own flag, `candidate_reviewer_start`, which ships off. The engine checks a Start against the rules in section 11 (trivial or small effort, not a project, no duplicate, an active product, and not proposed by a task the reviewer started) and records Keep with the failed check when one fails. With the flag on, a passing Start creates the task through the path today's Accept takes, with autostart on and the reviewer as its creator. With it off, the verdict is recorded as would-start and the candidate is kept. The report's Candidates section gains would-start, started, and how started tasks ended. A reviewer timeout leaves the candidate in the tray marked unreviewed. Behind a third flag, `candidate_relevance_review`, which ships off, a sweep asks the reviewer to check a candidate again at 14 days and when its origin PR closes without merging. The reviewer renews it for 30 days with a reason, at most twice, or lapses it, and a candidate whose review date passes while the reviewer is unavailable lapses as unreviewed.
-
-Major deliverables:
-
-1. Keep, Start and Raise among the reviewer's follow-up verdicts, the reject reasons as a closed set, and the reviewer's prompt and environment text for them, including when Start is allowed.
-2. The engine's checks on Start and its flag, with a test for each check, a test that started work cannot start more work, and a test that the flag-off path records would-start and keeps the candidate.
-3. The relevance sweep with its flag, renewals and lapses, with a test for each row of the expiry table.
-4. The follow-up gating tests changed so that the flag-on path no longer expects a parked task.
-
-Likely changed files:
-
+- `tools/boss/engine/work-db/src/gatekeeper_resolution.rs`
 - `tools/boss/protocol/src/types/gatekeeper.rs`
 - `tools/boss/cli/src/gatekeeper.rs`
-- `tools/boss/engine/work-db/src/gatekeeper.rs`
-- `tools/boss/engine/work-db/src/gatekeeper_resolution.rs`
-- `tools/boss/engine/work-db/src/candidate_tasks.rs`
-- `tools/boss/engine/app/src/app/gatekeeper.rs`
 - `tools/boss/engine/core/src/bg_coordinator/prompt.rs`
 - `tools/boss/engine/core/src/bg_coordinator/environment.rs`
-- `tools/boss/engine/core/src/bg_coordinator/tests.rs`
-- `tools/boss/engine/feature-flags/src/flags/candidate_relevance_review.rs` (new)
 - `tools/boss/engine/feature-flags/src/flags/candidate_reviewer_start.rs` (new)
-- `tools/boss/engine/core/src/candidate_review_sweep.rs` (new)
-- `tools/boss/engine/core/src/lib.rs`
-- `tools/boss/engine/app/src/app/server.rs`
-- `tools/boss/engine/work-db/src/tests/followup_gating_tests.rs`
-- `tools/boss/engine/work-db/src/tests/candidate_tasks_tests.rs`
 - `tools/boss/engine/work-db/src/attention_report.rs`
 - `tools/boss/engine/work-db/src/tests/attention_report_tests.rs`
 
-Estimated size: ~18 files / ~1,450 changed lines
+Estimated size: ~25 files / ~1,500 changed lines
 
 Effort hint: large
 
-Dependencies: Store candidates with origins and intake dedup
+Dependencies: Have the background reviewer triage follow-up proposals into candidates
+
+Scope: in-scope
+
+### Recheck candidate relevance and lapse expired candidates
+
+Implements the expiry table in section 11 behind `candidate_relevance_review`, which ships off. A bounded sweep asks the reviewer to check a candidate again at 14 days and when its origin PR closes without merging. The reviewer renews it for 30 days with a reason, at most twice, or lapses it. A candidate whose review date passes while the reviewer is unavailable lapses as unreviewed. With the flag off, neither the sweep nor lapse runs and candidates stay until the owner decides.
+
+Major deliverables:
+
+1. The flagged sweep, review trigger and reviewer instructions, with tests for age and closed-origin triggers and for no review while disabled.
+2. Renewal and lapse transitions with tests for every row of the expiry table, the two-renewal bound and reviewer unavailability.
+
+Likely changed files:
+
+- `tools/boss/engine/feature-flags/src/flags/candidate_relevance_review.rs` (new)
+- `tools/boss/engine/core/src/candidate_review_sweep.rs` (new)
+- `tools/boss/engine/core/src/lib.rs`
+- `tools/boss/engine/app/src/app/server.rs`
+- `tools/boss/engine/work-db/src/candidate_tasks.rs`
+- `tools/boss/engine/work-db/src/tests/candidate_tasks_tests.rs`
+- `tools/boss/engine/core/src/bg_coordinator/prompt.rs`
+- `tools/boss/engine/core/src/bg_coordinator/environment.rs`
+- `tools/boss/engine/core/src/bg_coordinator/tests.rs`
+
+Estimated size: ~9 files / ~600 changed lines
+
+Effort hint: medium
+
+Dependencies: Have the background reviewer triage follow-up proposals into candidates
 
 Scope: in-scope
 
@@ -1275,7 +1307,7 @@ Estimated size: ~12 files / ~900 changed lines
 
 Effort hint: medium
 
-Dependencies: List and decide candidates through the engine and the CLI
+Dependencies: List candidates and decide whether to create a task
 
 Scope: in-scope
 
@@ -1421,15 +1453,17 @@ Dependencies: Have workers and design workers supply the request fields; Allow s
 
 Scope: in-scope
 
-### Apply design answers as one revision
+### Progress answered and idle designs
 
 Keeps today's behaviour, one revision of the document from the answered set, on the new store (section 10). The verb that does this today acts on an attention group, so this entry adds one engine request that takes a document's decision card, builds the brief from its answered requests with the existing brief builder, and dispatches one revision task. The same path runs by itself when the last open request on a document is answered. The CLI gains the matching command. Answering a question needs no new verb.
 
+Adds the rule for an abandoned design that no premise covers (section 10), under `design_doc_requests`. A sweep finds design PRs that are open with no commit, comment or answer for 21 days and raises one templated request on the design: keep it open, or shelve it. Shelve uses the existing archive action on the design task, which withdraws the document's open questions by premise. The engine does not close pull requests, so the PR is left as it is. The request is asked once per idle window and is withdrawn by the idle check itself if activity resumes. The other rows of the abandoned-design table (PR closed, task deleted or archived, task parked) are premises that exist by this point, and each gets a test here.
+
 Major deliverables:
 
-1. The apply-answers request and its handler, refusing when nothing is answered or when a revision from the same answers is already open.
-2. Dispatch on the last answer, with a test that exactly one revision is created.
-3. The CLI command for applying a document's answers.
+1. The apply-answers request and CLI command, refusing empty or already-applied answers, with automatic dispatch on the last answer and a test that exactly one revision is created.
+2. The idle-design sweep and templated keep-or-shelve request, withdrawn when activity resumes, with a test that shelving archives the task and withdraws its questions.
+3. Behaviour tests for each row of the abandoned-design table, including closed PRs, deleted or archived tasks and parked tasks.
 
 Likely changed files:
 
@@ -1447,27 +1481,6 @@ Likely changed files:
 - `tools/boss/engine/work-db/src/attentions.rs`
 - `tools/boss/engine/app/src/app/work_items.rs`
 - `tools/boss/cli/src/work_cmds.rs`
-
-Estimated size: ~14 files / ~800 changed lines
-
-Effort hint: medium
-
-Dependencies: Ingest design-document questions as anchored requests
-
-Scope: in-scope
-
-### Ask once about a design that has gone idle
-
-Adds the rule for an abandoned design that no premise covers (section 10), under `design_doc_requests`. A sweep finds design PRs that are open with no commit, comment or answer for 21 days and raises one templated request on the design: keep it open, or shelve it. Shelve uses the existing archive action on the design task, which withdraws the document's open questions by premise. The engine does not close pull requests, so the PR is left as it is. The request is asked once per idle window and is withdrawn by the idle check itself if activity resumes. The other rows of the abandoned-design table (PR closed, task deleted or archived, task parked) are premises that exist by this point, and each gets a test here.
-
-Major deliverables:
-
-1. The idle-design sweep and its templated request, reconciled by the sweep that raised it.
-2. Shelve bound to the existing archive action, with a test that the document's questions are withdrawn.
-3. A test for each row of the abandoned-design table.
-
-Likely changed files:
-
 - `tools/boss/engine/core/src/idle_design_sweep.rs` (new)
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/app/src/app/server.rs`
@@ -1476,11 +1489,10 @@ Likely changed files:
 - `tools/boss/engine/work-db/src/design_requests.rs`
 - `tools/boss/engine/work-db/src/tests/design_requests_tests.rs`
 - `tools/boss/engine/work-db/src/tests/idle_design_tests.rs` (new)
-- `tools/boss/engine/work-db/src/tests.rs`
 
-Estimated size: ~9 files / ~700 changed lines
+Estimated size: ~22 files / ~1,500 changed lines
 
-Effort hint: medium
+Effort hint: large
 
 Dependencies: Ingest design-document questions as anchored requests
 
@@ -1515,7 +1527,7 @@ Estimated size: ~13 files / ~1,100 changed lines
 
 Effort hint: large
 
-Dependencies: Ingest design-document questions as anchored requests; Render request fields in the shared question component; Apply design answers as one revision
+Dependencies: Ingest design-document questions as anchored requests; Render request fields in the shared question component; Progress answered and idle designs
 
 Scope: in-scope
 
@@ -1551,7 +1563,7 @@ Estimated size: ~16 files / ~1,100 changed lines
 
 Effort hint: large
 
-Dependencies: Store candidates with origins and intake dedup; Have the background reviewer triage follow-up proposals into candidates; Replace planner notices with a release request and automatic re-runs; Ingest design-document questions as anchored requests
+Dependencies: Store candidates with origins and intake dedup; Have the background reviewer triage follow-up proposals into candidates; Recheck candidate relevance and lapse expired candidates; Replace planner notices with a release request and automatic re-runs; Ingest design-document questions as anchored requests
 
 Scope: in-scope
 
@@ -1619,16 +1631,17 @@ Scope: in-scope
 
 ### Open fleet-condition episodes and ask the background reviewer
 
-Gives fleet conditions a record and puts them in front of the reviewer (section 13, step 1). A sweep watches the three conditions on the closed list (infrastructure unreachable with work waiting, CI not moving, and merge detection stalled), opens an episode when one reaches its first threshold, and closes it when the condition clears. Episodes get their own small table, because the reviewer's event table is keyed by a work item. The reviewer's dispatcher reads open episodes as events that carry the engine's typed evidence and no worker text, and the reviewer may apply a remedy it is already allowed, or wait. No flag: an episode is a record and an event for the reviewer, and it blocks, gates, reroutes and refuses nothing. The CI condition appears only while `ci_stall_detection` is on.
+Gives fleet conditions a record and puts them in front of the reviewer (section 13, step 1). A sweep watches the three conditions on the closed list (infrastructure unreachable with work waiting, CI not moving, and merge detection stalled), opens an episode when one reaches its first threshold, and closes it when the condition clears. Episodes get their own small table, because the reviewer's event table is keyed by a work item. The reviewer's dispatcher reads open episodes as events that carry the engine's typed evidence and no worker text, and the reviewer may apply a remedy it is already allowed, or wait. The new `fleet_episode_review` flag ships off and gates event emission and dispatch for all three conditions. Passive episode open/close recording continues while off. Dispatch suppresses queued events after disabling; enabling queues only still-active eligible episodes. The CI condition appears only while `ci_stall_detection` is on.
 
 Major deliverables:
 
 1. The episode table with its migration and upgrade test, and the storage module with open, close and list.
 2. The sweep that opens and closes episodes for the three conditions, with a test per condition and threshold.
-3. Episodes delivered to the reviewer as events, with its prompt and environment text and a dispatcher test.
+3. The review flag and events, prompt and environment text, with dispatcher tests for disabled emission, disabling with queued events, re-enabling after a condition clears, and enabled delivery.
 
 Likely changed files:
 
+- `tools/boss/engine/feature-flags/src/flags/fleet_episode_review.rs` (new)
 - `tools/boss/engine/work-db/src/schema_fleet_episodes.rs` (new)
 - `tools/boss/engine/work-db/src/schema_init.rs`
 - `tools/boss/engine/work-db/src/schema_migration_registry.rs`
@@ -1647,7 +1660,7 @@ Likely changed files:
 - `tools/boss/protocol/src/types/gatekeeper.rs`
 - `tools/boss/cli/src/gatekeeper.rs`
 
-Estimated size: ~17 files / ~1,200 changed lines
+Estimated size: ~18 files / ~1,300 changed lines
 
 Effort hint: large
 
@@ -1657,11 +1670,11 @@ Scope: in-scope
 
 ### Check and record escalation requests and let a session verify one
 
-Adds the two keys without the delivery (section 13, steps 2, 3 and 6). The request-escalation verb takes an episode id and a short note, and it is the only new call the background session is allowed. The engine checks each request against its own data at that moment: the episode is active and on the list, the persistence and impact floors are met, the episode has not been escalated in the last six hours, and the caps of two in 24 hours and four in seven days allow it. A request that fails is refused with a typed reason and counted. A request that passes is recorded as would-have-fired. Nothing is delivered in this entry, so it needs no flag. The read-only verify verb and `boss escalation verify <id>` return the engine's current record of an escalation: the condition, whether it is still active, the evidence and the delivery time. The report gains the Escalations section.
+Adds the two keys without the delivery (section 13, steps 2, 3 and 6). The request-escalation verb takes an episode id and a short note, and it is the only new call the background session is allowed. The engine checks each request against its own data at that moment: the episode is active and on the list, the persistence and impact floors are met, the episode has not been escalated in the last six hours, and the caps of two in 24 hours and four in seven days allow it. A request that fails is refused with a typed reason and counted. A request that passes is recorded as would-have-fired. The request path is gated by `fleet_episode_review` from the episode entry: with it off, return a typed disabled response before any escalation record is written. Verify remains a read available regardless of the flag. The read-only verify verb and `boss escalation verify <id>` return the engine's current record of an escalation: the condition, whether it is still active, the evidence and the delivery time. The report gains the Escalations section.
 
 Major deliverables:
 
-1. The request-escalation verb with its checks, typed refusals and would-have-fired record, allowed to the background session, with a test per refusal reason.
+1. The request-escalation verb with its checks, typed refusals and would-have-fired record, allowed to the background session, with a test per refusal reason, including disabled calls that write no record.
 2. The verify verb and `boss escalation verify`, with a test that an unknown id and a cleared episode each say so.
 3. The Escalations section in the report.
 
@@ -1699,7 +1712,7 @@ Scope: in-scope
 
 ### Deliver a verified escalation to the interactive coordinator
 
-Turns a would-have-fired record into a delivery (section 13, steps 4 and 5), behind the flag `coordinator_urgent_escalation`, which ships off. With it on, the engine writes the message from a fixed template: what is down, since when, what is waiting, what was already retried, the escalation id, and the instruction to run `boss escalation verify <id>` before acting. The reviewer's note is included only as fenced untrusted text. The message is queued on the coordinator chat's engine prompt queue, which goes ahead of queued owner messages and never interrupts a turn, and at the same moment the engine raises a critical health issue and a system notification. If the condition clears while the message is queued, the message is withdrawn. If the reviewer's event is unresolved at the last threshold, the engine delivers alone, marked as raised without the reviewer, under the same caps. With no interactive session running, the record says so, and the next session-start brief carries the active episode and the verify rule. The check for this entry runs on an isolated engine: an escalation is delivered and verified.
+Turns a would-have-fired record into a delivery (section 13, steps 4 and 5), behind the flag `coordinator_urgent_escalation`, which ships off. With it on, the engine writes the message from a fixed template: what is down, since when, what is waiting, what was already retried, the escalation id, and the instruction to run `boss escalation verify <id>` before acting. The reviewer's note is included only as fenced untrusted text. The message is queued on the coordinator chat's engine prompt queue, which goes ahead of queued owner messages and never interrupts a turn, and at the same moment the engine raises a critical health issue and a system notification. If the condition clears while the message is queued, the message is withdrawn. If the episode has no completed reviewer remedy at the last threshold (including when reviewer events are disabled), the engine delivers alone, marked as raised without the reviewer, under the same caps. With no interactive session running, the record says so, and the next session-start brief carries the active episode and the verify rule. The check for this entry runs on an isolated engine: an escalation is delivered and verified.
 
 Major deliverables:
 
@@ -1731,120 +1744,3 @@ Effort hint: large
 Dependencies: Check and record escalation requests and let a session verify one
 
 Scope: in-scope
-
-### Delete the legacy question and signal paths
-
-Marked future: this entry becomes a task that does not start until the owner approves it. It is ready when `request_admission_enforce`, `request_premise_withdrawal`, `attention_signal_clears`, `decision_cards_for_unparkable` and `none_of_these_guidance` have been on for four weeks and the report shows nothing written by the paths they switch off (sections 14 and 16). It retires those five flags and deletes what runs while each is off: the would-refuse and would-withdraw shadow records, which become plain refusal and withdrawal counts; the flag-off branch of the signal resolvers; the path that stores a question from an item that cannot be parked as withdrawn and files it as an attention group; the attention-proposal path that files a signal directly; and the dismissal that leaves a task blocked as `question_dismissed` with the note unread. Tests that pin the flag-off behaviour go with it, and the flag-on tests pass unchanged. A stored override for a removed flag is harmless, as entry 26 established.
-
-Major deliverables:
-
-1. The five flags removed, with their names dropped from the flag-order test.
-2. The flag-off branches deleted from admission, premise withdrawal, the signal resolvers, the routing of unparkable questions, attention proposals and dismissal, with the flag-on tests passing unchanged.
-3. The report's shadow sections replaced by the counts they now are, and the attention lifecycle contract updated.
-
-Likely changed files:
-
-- `tools/boss/engine/feature-flags/src/flags/request_admission_enforce.rs` (deleted)
-- `tools/boss/engine/feature-flags/src/flags/request_premise_withdrawal.rs` (deleted)
-- `tools/boss/engine/feature-flags/src/flags/attention_signal_clears.rs` (deleted)
-- `tools/boss/engine/feature-flags/src/flags/decision_cards_for_unparkable.rs` (deleted)
-- `tools/boss/engine/feature-flags/src/flags/none_of_these_guidance.rs` (deleted)
-- `tools/boss/engine/feature-flags/src/tests.rs`
-- `tools/boss/engine/proposal-validation/src/admission.rs`
-- `tools/boss/engine/work-db/src/request_premises.rs`
-- `tools/boss/engine/work-db/src/attention_reconcile.rs`
-- `tools/boss/engine/work-db/src/gatekeeper.rs`
-- `tools/boss/engine/work-db/src/attentions/worker_questions.rs`
-- `tools/boss/engine/work-db/src/proposal_apply.rs`
-- `tools/boss/engine/work-db/src/question_dismissal.rs`
-- `tools/boss/engine/work-db/src/attention_report.rs`
-- `tools/boss/engine/work-db/src/tests/attention_report_tests.rs`
-- `tools/boss/engine/work-db/src/tests/gatekeeper_routing_tests.rs`
-- `tools/boss/engine/work-db/src/tests/gatekeeper_withdrawal_tests.rs`
-- `tools/boss/docs/attention-lifecycle.md`
-
-Estimated size: ~18 files / ~1,000 changed lines
-
-Effort hint: medium
-
-Dependencies: Refuse a request that fails the contract once then use the engine template; Send the note on a declined request back to whoever asked; Withdraw requests inline where the premise changes; End signals with their item and name a decision point for every owner-decided kind; Raise questions about unparkable work as decision cards; Remove the unwired notification scoring
-
-Scope: deferred (future / not a v1 blocker)
-
-### Delete the attention-group writers
-
-Marked future: this entry becomes a task that does not start until the owner approves it. It is ready when `candidate_tasks`, `attention_backlog_conversion`, `design_doc_requests` and `planner_outcome_requests` have been on for four weeks, the conversion has closed every open group, and the report shows no attention group opened in that time. It retires those four flags and `attentions_questions_backstop`, and deletes every remaining writer of attention groups: follow-up proposals filed as group members, postmortem follow-ups created directly as tasks, manifest questions filed as groups, the three engine notices (auto-populate, planner restart and automation duplicate), and the finished conversion job with its preview section. `boss attention create` is removed, and its engine request refuses with a typed error that names `boss propose followup-task` and the question flags instead. The group-creation function is kept only for tests that seed history, so a new production writer does not compile. The attention tables and their read verbs stay as history (section 16).
-
-Major deliverables:
-
-1. The five flags removed, with their names dropped from the flag-order test.
-2. Each attention-group writer deleted, and the group-creation function limited to test builds.
-3. The conversion job and its preview removed, `boss attention create` removed, and the create request refusing, with a test.
-
-Likely changed files:
-
-- `tools/boss/engine/feature-flags/src/flags/candidate_tasks.rs` (deleted)
-- `tools/boss/engine/feature-flags/src/flags/attention_backlog_conversion.rs` (deleted)
-- `tools/boss/engine/feature-flags/src/flags/design_doc_requests.rs` (deleted)
-- `tools/boss/engine/feature-flags/src/flags/planner_outcome_requests.rs` (deleted)
-- `tools/boss/engine/feature-flags/src/flags/attentions_questions_backstop.rs` (deleted)
-- `tools/boss/engine/feature-flags/src/tests.rs`
-- `tools/boss/engine/work-db/src/attentions.rs`
-- `tools/boss/engine/work-db/src/proposal_apply.rs`
-- `tools/boss/engine/work-db/src/automations.rs`
-- `tools/boss/engine/work-db/src/backlog_conversion.rs` (deleted)
-- `tools/boss/engine/work-db/src/tests/backlog_conversion_tests.rs` (deleted)
-- `tools/boss/engine/work-db/src/lib.rs`
-- `tools/boss/engine/work-db/src/tests.rs`
-- `tools/boss/engine/work-db/src/attention_report.rs`
-- `tools/boss/engine/work-db/src/tests/attention_report_tests.rs`
-- `tools/boss/engine/work-db/src/tests/followup_gating_tests.rs`
-- `tools/boss/engine/completion/src/postmortem_followups.rs`
-- `tools/boss/engine/core/src/attentions_detector.rs`
-- `tools/boss/engine/core/src/populator.rs`
-- `tools/boss/engine/core/src/attention_reconcile_sweep.rs`
-- `tools/boss/engine/app/src/app/server/startup_attentions.rs`
-- `tools/boss/engine/app/src/app/attentions.rs`
-- `tools/boss/cli/src/automation_cmds.rs`
-
-Estimated size: ~23 files / ~1,400 changed lines
-
-Effort hint: large
-
-Dependencies: Show the Candidates tray on the board; Replace planner notices with a release request and automatic re-runs; Ask once about a design that has gone idle; Convert the attention backlog and hide the empty Notifications window; Delete the legacy question and signal paths
-
-Scope: deferred (future / not a v1 blocker)
-
-### Delete the Notifications window
-
-Marked future: this entry becomes a task that does not start until the owner approves it. It is ready once the attention-group writers are gone, because from then on the window stays hidden. It deletes the Notifications window with its view model, its toolbar button and its menu entry, the attention-group case of the navigator Attention slot, and the legacy list in the design-document sidebar that `design_doc_requests` used to switch. The CLI's attention read verbs stay as the way to look at history. The attentions design gets a note that the window is gone.
-
-Major deliverables:
-
-1. The window, its view model and the tests that cover only it deleted, with the toolbar button and menu entry.
-2. The navigator Attention slot listing requests only, and the design sidebar showing only the unanchored strip, with their tests updated.
-3. Screenshots of the toolbar and the navigator through the quiet capture path, and the note on the attentions design.
-
-Likely changed files:
-
-- `tools/boss/app-macos/Sources/AttentionsView.swift` (deleted)
-- `tools/boss/app-macos/Sources/AttentionModels.swift`
-- `tools/boss/app-macos/Sources/ChatViewModel+Attentions.swift`
-- `tools/boss/app-macos/Sources/ContentViewChrome.swift`
-- `tools/boss/app-macos/Sources/BossMacApp.swift`
-- `tools/boss/app-macos/Sources/WorkNavigatorAttention.swift`
-- `tools/boss/app-macos/Sources/DesignRendererQuestionsPanel.swift`
-- `tools/boss/app-macos/Tests/BossTests/AttentionsTests.swift` (deleted)
-- `tools/boss/app-macos/Tests/BossTests/ApplyAttentionGroupsListTests.swift` (deleted)
-- `tools/boss/app-macos/Tests/BossTests/AttentionGroupsListRaceTests.swift` (deleted)
-- `tools/boss/app-macos/Tests/BossTests/AttentionScoreOrderingTests.swift` (deleted)
-- `tools/boss/app-macos/Tests/BossTests/NavigatorAttentionTests.swift`
-- `tools/boss/docs/designs/attentions.md`
-
-Estimated size: ~13 files / ~2,500 changed lines, almost all of them in deleted files
-
-Effort hint: medium
-
-Dependencies: Show design questions in the document margin and on the document card; Delete the attention-group writers
-
-Scope: deferred (future / not a v1 blocker)
