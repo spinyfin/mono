@@ -215,6 +215,14 @@ def write_private_json(target: Path, obj: dict) -> None:
     os.replace(tmp, target)
 
 
+def record_rejection(control: Path, reason: str) -> None:
+    """Best effort: keep why a prompt was refused where the launcher looks."""
+    try:
+        write_private_json(control / "prompt-rejection.json", {{"reason": reason[:1024]}})
+    except Exception:
+        pass
+
+
 def forward_to_boss_event(raw_bytes: bytes) -> None:
     fwd = CONFIG.get("forwarder")
     if not fwd:
@@ -268,8 +276,10 @@ def main() -> int:
         # during Escape cancellation discards text left in the native queue.
         # The admission is durable before returning, so cancellation also waits
         # for a turn that passed this hook but has not written turn_start yet.
+        # A rejection is recorded (without prompt text) so the launcher and
+        # engine can report why the prompt was refused.
+        control = Path(CONFIG["control_dir"])
         try:
-            control = Path(CONFIG["control_dir"])
             lock_fd = os.open(control / "input-admission.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
             with os.fdopen(lock_fd, "r+") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
@@ -278,14 +288,22 @@ def main() -> int:
                 path = control / "input-admission.json"
                 with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW)) as source:
                     state = json.load(source)
-                digest = "sha256:" + hashlib.sha256(str(prompt_value or "").strip().encode()).hexdigest()
+                received = str(prompt_value or "").strip()
+                digest = "sha256:" + hashlib.sha256(received.encode()).hexdigest()
                 reason = None
                 if not session_id or bound.get("session_id") != session_id:
                     reason = "prompt hook session differs from the bound parent"
                 elif state.get("stopped") or state.get("interrupting") or state.get("permitted") != digest:
-                    reason = "prompt digest was not admitted at a confirmed turn boundary"
+                    reason = (
+                        "prompt digest was not admitted at a confirmed turn boundary"
+                        f" (received {{len(received)}} chars, {{digest[:23]}}; admitted {{str(state.get('permitted'))[:23]}}"
+                        + (", delivery stopped" if state.get("stopped") else "")
+                        + (", interrupt in progress" if state.get("interrupting") else "")
+                        + ")"
+                    )
                 if reason:
-                    state["rejection"] = reason + ": " + digest
+                    record_rejection(control, reason)
+                    state["rejection"] = reason
                     write_private_json(path, state)
                     sys.stderr.write(reason + "\n")
                     return 2
@@ -294,7 +312,9 @@ def main() -> int:
                 state["admitted"] += 1
                 write_private_json(path, state)
         except Exception as error:
-            sys.stderr.write("Boss prompt admission failed: " + str(error) + "\n")
+            reason = "Boss prompt admission failed: " + type(error).__name__ + ": " + str(error)
+            record_rejection(control, reason)
+            sys.stderr.write(reason + "\n")
             return 2
         forward_to_boss_event(raw_bytes)
         return 0
@@ -2472,6 +2492,18 @@ def verify_first_turn(manifest, ws_key, session_id):
         elif starts > baseline and kind in ("assistant", "tool_call", "usage_summary", "turn_end"):
             progressed = True
     if starts <= baseline:
+        # The brief was pasted after post-handshake cleared any earlier
+        # rejection, so a recorded one is Boss's prompt hook refusing it.
+        # Kiro shows only "See the hook output for details"; carry the hook's
+        # own output into the launch failure instead of waiting it out.
+        diagnostic = Path(manifest["control_dir"]) / "prompt-rejection.json"
+        try:
+            check_private_entry(diagnostic)
+            rejection = json.loads(diagnostic.read_text()).get("reason")
+        except (OSError, ValueError):
+            rejection = None
+        if rejection:
+            raise IntegrityError(f"Boss's UserPromptSubmit hook rejected the initial brief: {rejection}")
         raise PendingError("waiting for first turn_start")
     if manifest.get("resume_session_id"):
         return
@@ -2506,6 +2538,7 @@ def main() -> int:
             verify_first_turn(manifest, ws_key, session_id)
         if args.phase == "post-handshake":
             verify_post_handshake(manifest, ws_key, session_id)
+            (Path(manifest["control_dir"]) / "prompt-rejection.json").unlink(missing_ok=True)
             # The launcher is now running and about to release its brief.
             # Planning alone must never reopen a stopped session's admission.
             control = Path(manifest["control_dir"])

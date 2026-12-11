@@ -82,6 +82,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import select
 import subprocess
 import sys
@@ -370,6 +371,18 @@ def main():
                     os.write(1, f"\r\n\xe2\x80\xa2 Effort set to {current_effort}\r\n".encode())
                     draw_composer(current_effort)
                     continue
+
+                if not submitted.startswith("boss-kiro-integrity-check"):
+                    if MODE == "composer_rewrites":
+                        # kiro-cli 3.8.2 composer edits to a bracketed paste.
+                        submitted = submitted.replace("\r\n", "\n").replace("\r", "\n")
+                        submitted = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", submitted).expandtabs(2)
+                    elif MODE == "corrupt_admission":
+                        (kiro_home.parent / "control" / "input-admission.json").write_text("{ malformed json")
+                    elif MODE == "remove_admission":
+                        (kiro_home.parent / "control" / "input-admission.json").unlink()
+                    elif MODE == "edits_prompt":
+                        submitted += " (edited by the composer)"
 
                 if MODE != "skip_prompt_hook":
                     rc = run_hook(
