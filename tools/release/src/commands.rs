@@ -396,7 +396,12 @@ pub fn publish(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str) -
         for name in [asset.clone(), format!("{asset}.sha256")] {
             let verified = remote_assets.get(name.as_str()).copied();
             let current = latest.assets.iter().find(|asset| asset.name == name);
-            if verified != current {
+            let unchanged = match (verified, current) {
+                (Some(verified), Some(current)) => verified.same_upload(current),
+                (None, None) => true,
+                _ => false,
+            };
+            if !unchanged {
                 bail!(
                     "{name} on {tag} changed while it was being verified, so another run is uploading to this release; leaving the release draft"
                 );
@@ -2006,6 +2011,66 @@ source = "github-generated"
         assert!(downloads[0].url.contains("/repos/example/project/releases/assets/"));
         assert!(downloads[0].destination.ends_with("Boss-1.0.10.zip"));
         assert!(downloads[1].destination.ends_with("Boss-1.0.10.zip.sha256"));
+    }
+
+    #[test]
+    fn publish_accepts_its_own_completed_zip_and_sidecar_upload() {
+        verify_boss_upload_then_publish(false);
+    }
+
+    #[test]
+    fn publish_rejects_a_foreign_reupload_of_the_same_zip_and_sidecar_bytes() {
+        verify_boss_upload_then_publish(true);
+    }
+
+    fn verify_boss_upload_then_publish(foreign_reupload: bool) {
+        let config = ReleaseConfig::parse(BOSS_CONFIG).expect("config");
+        let tag = "boss-v1.0.1343";
+        let name = "Boss-1.0.1343.zip";
+        let dir = tempdir().expect("tempdir");
+        let source = dir.path().join(name);
+        fs::write(&source, b"zip bytes").expect("zip");
+        let assets = [Asset {
+            name: name.into(),
+            source,
+        }];
+        let github = github_with_draft(tag, "Boss");
+        upload(&github, &config, tag, &assets).expect("zip then checksum upload");
+        let before = view_release(&github, &config, tag).expect("uploaded release");
+        let uploaded = github.release_by_id(RELEASE_ID).expect("release");
+        assert_eq!(uploaded.assets.len(), 2);
+        assert_eq!(uploaded.assets[0].name, name);
+        assert!(uploaded.assets[0].created_at < uploaded.assets[0].updated_at);
+        assert_eq!(uploaded.assets[1].name, format!("{name}.sha256"));
+        assert!(uploaded.assets[0].updated_at < uploaded.assets[1].created_at);
+
+        let github = github.during_first_download(move |github| {
+            if foreign_reupload {
+                // The same bytes and size still belong to a different upload.
+                upload(github, &config, tag, &assets).expect("foreign upload");
+            }
+        });
+        let config = ReleaseConfig::parse(BOSS_CONFIG).expect("config");
+        let result = publish(&github, &config, tag);
+        let after = view_release(&github, &config, tag).expect("release after verification");
+        assert_ne!(
+            before.assets[0].browser_download_url,
+            after.assets[0].browser_download_url
+        );
+        if foreign_reupload {
+            let error = result.expect_err("foreign reupload leaves the release draft");
+            assert!(
+                error.to_string().contains("changed while it was being verified"),
+                "{error:#}"
+            );
+            assert_ne!(before.assets[0].id, after.assets[0].id);
+            assert!(after.is_draft);
+        } else {
+            result.expect("own upload publishes despite timestamp and browser URL metadata");
+            assert_eq!(before.assets[0].id, after.assets[0].id);
+            assert!(!after.is_draft);
+            assert_eq!(github.downloads().len(), 2);
+        }
     }
 
     #[test]

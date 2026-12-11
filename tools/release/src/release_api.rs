@@ -42,9 +42,8 @@ pub(crate) struct ReleaseView {
     pub is_draft: bool,
 }
 
-/// One uploaded asset. Replacing an asset gives it a new `id`, so two views
-/// that agree on every field here are looking at the same upload.
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+/// One uploaded asset. URLs and timestamps are metadata, not upload identity.
+#[derive(Debug, Deserialize)]
 pub(crate) struct ReleaseViewAsset {
     pub id: u64,
     pub name: String,
@@ -58,10 +57,23 @@ pub(crate) struct ReleaseViewAsset {
     #[serde(default)]
     pub size: u64,
     #[serde(default)]
-    pub updated_at: Option<String>,
+    pub digest: Option<String>,
+    pub state: String,
 }
 
 impl ReleaseViewAsset {
+    /// Replacing an asset allocates a new id, even for identical bytes. Draft
+    /// edits can change browser URLs, and upload timestamps can settle without
+    /// replacing the bytes downloaded from the stable asset API address.
+    pub(crate) fn same_upload(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.name == other.name
+            && self.size == other.size
+            && self.digest == other.digest
+            && self.state == "uploaded"
+            && other.state == "uploaded"
+    }
+
     pub(crate) fn download_url(&self) -> &str {
         if !self.url.trim().is_empty() {
             &self.url
@@ -328,10 +340,48 @@ mod tests {
     }
 
     #[test]
+    fn upload_identity_ignores_metadata_but_requires_the_same_completed_content() {
+        let original = serde_json::json!({
+            "id": 863292710,
+            "name": "Boss-1.0.1343.zip",
+            "size": 127049879,
+            "digest": "sha256:abc",
+            "state": "uploaded",
+            "url": "https://api.github.com/repos/example/project/releases/assets/863292710",
+            "browser_download_url": "https://github.com/example/project/releases/download/untagged-first/Boss-1.0.1343.zip",
+            "created_at": "2026-12-11T02:11:51Z",
+            "updated_at": "2026-12-11T02:11:51Z",
+        });
+        let asset: ReleaseViewAsset = serde_json::from_value(original.clone()).expect("asset");
+        for (field, value, same) in [
+            ("updated_at", serde_json::json!("2026-12-11T02:12:06Z"), true),
+            (
+                "browser_download_url",
+                serde_json::json!(
+                    "https://github.com/example/project/releases/download/untagged-next/Boss-1.0.1343.zip"
+                ),
+                true,
+            ),
+            ("id", serde_json::json!(863292711), false),
+            ("name", serde_json::json!("other.zip"), false),
+            ("size", serde_json::json!(127049880), false),
+            ("digest", serde_json::json!("sha256:def"), false),
+            ("state", serde_json::json!("starter"), false),
+        ] {
+            let mut changed = original.clone();
+            changed[field] = value;
+            let other = serde_json::from_value(changed).expect("asset");
+            assert_eq!(asset.same_upload(&other), same, "{field}");
+            assert_eq!(other.same_upload(&asset), same, "{field}");
+        }
+    }
+
+    #[test]
     fn an_asset_downloads_from_its_api_address_when_it_has_one() {
         let asset: ReleaseViewAsset = serde_json::from_value(serde_json::json!({
             "id": 5,
             "name": "demo-linux",
+            "state": "uploaded",
             "url": "https://api.github.com/repos/example/project/releases/assets/5",
             "browser_download_url": "https://github.com/example/project/releases/download/t/demo-linux",
         }))

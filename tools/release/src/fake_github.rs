@@ -21,6 +21,8 @@ pub(crate) struct FakeAsset {
     pub id: u64,
     pub name: String,
     pub bytes: Vec<u8>,
+    pub created_at: &'static str,
+    pub updated_at: &'static str,
 }
 
 #[derive(Debug, Clone)]
@@ -155,6 +157,8 @@ impl FakeGitHub {
             id,
             name: name.to_owned(),
             bytes: bytes.to_vec(),
+            created_at: "2026-12-11T02:11:51Z",
+            updated_at: "2026-12-11T02:11:51Z",
         });
     }
 
@@ -223,13 +227,18 @@ impl FakeGitHub {
     }
 
     fn asset_json(&self, asset: &FakeAsset) -> serde_json::Value {
+        use sha2::{Digest, Sha256};
         serde_json::json!({
             "id": asset.id,
             "name": asset.name,
             "url": format!("https://api.github.com/repos/{}/releases/assets/{}", self.repo, asset.id),
-            "browser_download_url": format!("https://github.com/{}/releases/download/x/{}", self.repo, asset.name),
+            // Draft edits can regenerate this URL without replacing the asset.
+            "browser_download_url": format!("https://github.com/{}/releases/download/untagged-{}/{}", self.repo, self.edits.borrow().len(), asset.name),
             "size": asset.bytes.len(),
-            "updated_at": "2026-11-19T00:00:00Z",
+            "created_at": asset.created_at,
+            "updated_at": asset.updated_at,
+            "state": "uploaded",
+            "digest": format!("sha256:{:x}", Sha256::digest(&asset.bytes)),
         })
     }
 
@@ -355,6 +364,21 @@ impl FakeGitHub {
                     return fails("Validation Failed: already_exists (HTTP 422)");
                 }
                 self.add_asset(id, name, &std::fs::read(file).expect("read the upload"));
+                // A zip takes time to upload; its sidecar is uploaded afterwards.
+                let mut releases = self.releases.borrow_mut();
+                let asset = releases
+                    .iter_mut()
+                    .find(|release| release.id == id)
+                    .expect("release")
+                    .assets
+                    .last_mut()
+                    .expect("uploaded asset");
+                if name.ends_with(".sha256") {
+                    asset.created_at = "2026-12-11T02:12:08Z";
+                    asset.updated_at = asset.created_at;
+                } else {
+                    asset.updated_at = "2026-12-11T02:12:06Z";
+                }
                 ok("{}")
             }
             ["auth", "token"] => ok("fixture-token\n"),
