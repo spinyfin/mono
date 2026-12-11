@@ -21,6 +21,7 @@
 //! ```
 
 use checkleft_check_sdk::{ChangeKind, CheckInput, DeclaredExclusion, ExclusionStatus, Finding, check};
+use checkleft_rust_giant_structs_common::{has_cfg_test, struct_declaration_line};
 use serde::Deserialize;
 
 const DEFAULT_MAX_FIELDS: usize = 5;
@@ -75,7 +76,7 @@ pub fn giant_structs_check(input: CheckInput) -> Vec<Finding> {
         };
 
         for struct_name in collect_violations(&parsed.items, false, use_bon, max_fields) {
-            let line = find_struct_line(&source, &struct_name);
+            let line = struct_declaration_line(&source, &struct_name).unwrap_or(1);
             findings.push(
                 Finding::error(format!(
                     "struct `{struct_name}` has more than {max_fields} named fields but lacks `#[derive({builder_derive})]`"
@@ -193,42 +194,6 @@ fn collect_violations(items: &[syn::Item], in_test_mod: bool, use_bon: bool, max
         }
     }
     result
-}
-
-/// Scan `source` for the 1-based line number where `struct <name>` is declared.
-/// Falls back to line 1 when the declaration cannot be located (e.g. macro-generated).
-fn find_struct_line(source: &str, struct_name: &str) -> u32 {
-    let search = format!("struct {struct_name}");
-    for (i, line) in source.lines().enumerate() {
-        let candidate = strip_visibility(line.trim_start());
-        if let Some(after) = candidate.strip_prefix(&search)
-            && (after.is_empty() || matches!(after.chars().next(), Some(' ' | '\t' | '<' | '{' | '(')))
-        {
-            return (i + 1) as u32;
-        }
-    }
-    1
-}
-
-/// Strip a leading `pub` / `pub(...)` visibility modifier from a trimmed line.
-fn strip_visibility(line: &str) -> &str {
-    let Some(rest) = line.strip_prefix("pub") else {
-        return line;
-    };
-    match rest.chars().next() {
-        Some('(') => match rest.find(')') {
-            Some(close) => rest[close + 1..].trim_start(),
-            None => line,
-        },
-        Some(c) if c.is_whitespace() => rest.trim_start(),
-        _ => line,
-    }
-}
-
-fn has_cfg_test(attrs: &[syn::Attribute]) -> bool {
-    attrs
-        .iter()
-        .any(|attr| attr.path().is_ident("cfg") && attr.parse_args::<syn::Ident>().ok().is_some_and(|id| id == "test"))
 }
 
 fn has_clap_derive(attrs: &[syn::Attribute]) -> bool {
