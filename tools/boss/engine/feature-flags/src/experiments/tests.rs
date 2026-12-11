@@ -1109,6 +1109,13 @@ fn retired_experiments_preserve_historical_records_and_order() {
             successor: None,
         },
         RetiredExperiment {
+            key: TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
+            applicable_drivers: ApplicableDrivers::All,
+            on: "2026-12-05",
+            outcome: RetiredExperimentOutcome::Dropped,
+            successor: None,
+        },
+        RetiredExperiment {
             key: DELTA_REREVIEW_EXPERIMENT,
             applicable_drivers: ApplicableDrivers::All,
             on: "2026-12-06",
