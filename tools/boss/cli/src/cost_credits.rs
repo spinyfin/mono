@@ -189,7 +189,16 @@ pub(super) fn print_credit_top_section(report: &TopCostReport, tz: &DisplayTz) {
     }
     println!();
     let include_usd = report.credit_rows.iter().any(|row| row.unpriceable_cause.is_some());
-    let mut headers = vec!["WORK ITEM", "KIND", "DRIVER", "MODEL", "CREDITS", "STARTED", "STATUS"];
+    let mut headers = vec![
+        "WORK ITEM",
+        "KIND",
+        "DRIVER",
+        "MODEL",
+        "EFFORT VALUE",
+        "CREDITS",
+        "STARTED",
+        "STATUS",
+    ];
     if include_usd {
         headers.push("USD (EST)");
     }
@@ -220,6 +229,7 @@ fn credit_top_row_cells(row: &CostCreditTopRow, include_usd: bool, tz: &DisplayT
         row.kind.clone(),
         row.driver.clone().unwrap_or_else(|| "—".to_owned()),
         row.model.clone().unwrap_or_else(|| "—".to_owned()),
+        row.effort_value.clone().unwrap_or_else(|| "unknown".to_owned()),
         format_run_credits_cell(row.provider_credits.as_ref(), true),
         started,
         row.status.clone(),

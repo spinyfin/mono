@@ -1455,3 +1455,72 @@ fn allocated_only_cost_drivers_are_resolved_not_launch_tuples() {
     assert_eq!(costs.len(), 2);
     assert!(costs.iter().all(|cost| cost.driver.as_deref() == Some("kiro")));
 }
+
+#[test]
+fn cost_and_usage_reads_project_persisted_launch_effort_value_and_source() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+
+    let high_chore = create_test_chore(&db, &product, "high effort");
+    let high = create_ready_chore_execution(&db, &high_chore.id);
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&high.id)
+            .driver("claude")
+            .model("sonnet")
+            .effort_level(EffortLevel::Medium)
+            .effort_value("high")
+            .effort_source("effort_level")
+            .build(),
+    )
+    .unwrap();
+    let high_run = create_run(&db, &high.id, "completed");
+    set_tokens(&db, &high_run, 100, 10);
+
+    let knobless_chore = create_test_chore(&db, &product, "no effort knob");
+    let knobless = create_ready_chore_execution(&db, &knobless_chore.id);
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&knobless.id)
+            .driver("kiro")
+            .model("amazon-ergo")
+            .effort_level(EffortLevel::Large)
+            .effort_source(boss_protocol::EFFORT_SOURCE_NO_EFFORT_KNOB)
+            .build(),
+    )
+    .unwrap();
+    let knobless_run = create_run(&db, &knobless.id, "completed");
+    set_tokens(&db, &knobless_run, 50, 5);
+
+    let cost_records = db.cost_records_for_window(0, i64::MAX).unwrap();
+    let high_cost = cost_records.iter().find(|r| r.run_id == high_run).unwrap();
+    assert_eq!(high_cost.effort_value.as_deref(), Some("high"));
+    assert_eq!(high_cost.effort_source.as_deref(), Some("effort_level"));
+    let knobless_cost = cost_records.iter().find(|r| r.run_id == knobless_run).unwrap();
+    assert_eq!(knobless_cost.effort_value, None);
+    assert_eq!(
+        knobless_cost.effort_source.as_deref(),
+        Some(boss_protocol::EFFORT_SOURCE_NO_EFFORT_KNOB)
+    );
+
+    let usage = db.usage_records_for_window(0, i64::MAX).unwrap();
+    let high_usage = usage.runs.iter().find(|r| r.run_id == high_run).unwrap();
+    assert_eq!(high_usage.execution_effort_value.as_deref(), Some("high"));
+    assert_eq!(high_usage.execution_effort_source.as_deref(), Some("effort_level"));
+    let knobless_usage = usage.runs.iter().find(|r| r.run_id == knobless_run).unwrap();
+    assert_eq!(knobless_usage.execution_effort_value, None);
+    assert_eq!(
+        knobless_usage.execution_effort_source.as_deref(),
+        Some(boss_protocol::EFFORT_SOURCE_NO_EFFORT_KNOB)
+    );
+    let knobless_exec = usage
+        .duration_executions
+        .iter()
+        .find(|e| e.execution_id == knobless.id)
+        .unwrap();
+    assert_eq!(knobless_exec.execution_effort_value, None);
+    assert_eq!(
+        knobless_exec.execution_effort_source.as_deref(),
+        Some(boss_protocol::EFFORT_SOURCE_NO_EFFORT_KNOB)
+    );
+}

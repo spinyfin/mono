@@ -243,7 +243,7 @@ fn a_chain_root_with_no_runs_of_its_own_prints_a_dash_not_zero() {
     root.executions.clear();
     let rows = usage_tree_rows(&[root], &[], UsageDepth::Task, false);
     assert!(
-        rows[0][5].starts_with("—") && rows[0][5].contains("incl. revisions"),
+        rows[0][6].starts_with("—") && rows[0][6].contains("incl. revisions"),
         "{:?}",
         rows[0]
     );
@@ -327,9 +327,9 @@ fn call_columns_show_each_run_figure_and_a_dash_for_one_the_driver_did_not_expos
         false,
     );
     // [0] is the no-task header, [1] the execution, [2] and [3] the runs.
-    assert_eq!(rows[2][7..10], ["41", "173,801", "2"]);
+    assert_eq!(rows[2][8..11], ["41", "173,801", "2"]);
     assert_eq!(
-        rows[3][7..10],
+        rows[3][8..11],
         ["3", "—", "—"],
         "a peak or compaction count that was not recorded is a dash, never 0"
     );
@@ -419,8 +419,8 @@ fn coordinator_sessions_print_a_per_utc_day_line() {
         .iter()
         .find(|row| row[0].contains("day 2026-09-22 UTC"))
         .expect("a per-UTC-day line under the coordinator session");
-    assert_eq!(day[8], "max 173,801");
-    assert_eq!(day[9], "1, 2 inbound");
+    assert_eq!(day[9], "max 173,801");
+    assert_eq!(day[10], "1, 2 inbound");
 }
 
 #[test]
@@ -518,9 +518,9 @@ fn tool_call_columns_show_run_counts_node_averages_and_dashes_for_null() {
         UsageDepth::Run,
         false,
     );
-    assert_eq!(rows[2][10..13], ["23", "12/5", "3/1/2"]);
+    assert_eq!(rows[2][11..14], ["23", "12/5", "3/1/2"]);
     assert_eq!(
-        rows[3][10..13],
+        rows[3][11..14],
         ["—", "—", "—"],
         "unrecorded tool calls print as dashes, never 0"
     );
@@ -746,4 +746,18 @@ fn series_table_rows_renders_agy_3p_driver_label() {
     let row = rows[0].join(" | ");
     assert!(row.contains("| agy-3p |"), "{row}");
     assert!(row.ends_with("| —"), "missing estimate stays unknown: {row}");
+}
+
+#[test]
+fn usage_rows_show_launch_effort_value_beside_driver_and_model() {
+    let mut run = usage_run("run_effort", boss_protocol::RunCoverage::Measured, Some(40), "");
+    run.effort_value = Some("xhigh".into());
+    run.effort_source = Some("design_xhigh_override".into());
+    let mut execution = usage_execution(vec![run], Some("claude"));
+    execution.effort_value = Some("xhigh".into());
+    execution.effort_source = Some("design_xhigh_override".into());
+
+    let rows = usage_tree_rows(&[], &[execution], UsageDepth::Run, false);
+    assert_eq!(rows[1][4], "xhigh");
+    assert_eq!(rows[2][4], "xhigh");
 }

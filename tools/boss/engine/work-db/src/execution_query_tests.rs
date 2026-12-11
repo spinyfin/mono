@@ -42,7 +42,8 @@ fn filters_compose_and_preserve_recorded_values_and_task_labels() {
         .unwrap()
         .execute(
             "UPDATE work_executions SET created_via = 'progression_sweep', driver = 'codex',
-         model = 'model-x', effort_level = 'large', last_error = 'literal %_ error',
+         model = 'model-x', effort_level = 'large', effort_value = 'high',
+         effort_source = 'effort_level', last_error = 'literal %_ error',
          dispatch_wait_reason = 'pool_exhausted', progression_disposition = 'progressed'
          WHERE id = ?1",
             [&matching],
@@ -56,6 +57,7 @@ fn filters_compose_and_preserve_recorded_values_and_task_labels() {
         .model(vec!["model-x".into()])
         .reasoning(vec!["investigation".into()])
         .effort(vec!["large".into()])
+        .effort_value(vec!["high".into()])
         .since_epoch_s(100)
         .product(&product)
         .error_match("%_")
@@ -78,6 +80,8 @@ fn filters_compose_and_preserve_recorded_values_and_task_labels() {
     assert_eq!(row.dispatch_wait_reason.as_deref(), Some("pool_exhausted"));
     assert_eq!(row.progression_disposition.as_deref(), Some("progressed"));
     assert_eq!(row.effort.as_deref(), Some("large"));
+    assert_eq!(row.effort_value.as_deref(), Some("high"));
+    assert_eq!(row.effort_source.as_deref(), Some("effort_level"));
     let by_slug = ExecutionQuery {
         product: Some("test-product".into()),
         ..query.clone()
@@ -91,6 +95,7 @@ fn filters_compose_and_preserve_recorded_values_and_task_labels() {
         "model",
         "reasoning",
         "effort",
+        "effort_value",
         "product",
         "error_match",
     ] {
@@ -308,5 +313,57 @@ fn a_pre_start_failure_lists_under_its_allocated_driver_with_status_and_last_err
     assert!(
         unset.rows.iter().all(|row| row.id != execution.id),
         "an allocated pre-start failure must not group as (unset)"
+    );
+}
+
+#[test]
+fn effort_value_distinguishes_no_knob_from_unrecorded_history() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let task = create_active_chore(&db, &product, "effort values");
+    let high = execution(&db, &task, "10");
+    let no_knob = execution(&db, &task, "11");
+    let unknown = execution(&db, &task, "12");
+    for (id, value, source) in [
+        (&high, Some("high"), Some("effort_level")),
+        (&no_knob, None, Some("no_effort_knob")),
+        (&unknown, None, None),
+    ] {
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET effort_value = ?2, effort_source = ?3 WHERE id = ?1",
+                params![id, value, source],
+            )
+            .unwrap();
+    }
+
+    let only_no_knob = db
+        .query_executions(&ExecutionQuery::builder().effort_value(vec!["none".into()]).build())
+        .unwrap();
+    assert_eq!(only_no_knob.rows.len(), 1);
+    assert_eq!(only_no_knob.rows[0].id, no_knob);
+    assert_eq!(only_no_knob.rows[0].effort_value.as_deref(), Some("none"));
+    assert_eq!(only_no_knob.rows[0].effort_source.as_deref(), Some("no_effort_knob"));
+
+    let only_unknown = db
+        .query_executions(&ExecutionQuery::builder().effort_value(vec!["(unset)".into()]).build())
+        .unwrap();
+    assert_eq!(only_unknown.rows.len(), 1);
+    assert_eq!(only_unknown.rows[0].id, unknown);
+    assert_eq!(only_unknown.rows[0].effort_value.as_deref(), Some("unknown"));
+    assert_eq!(only_unknown.rows[0].effort_source.as_deref(), Some("unknown"));
+
+    let grouped = db
+        .query_executions(&ExecutionQuery::builder().group_by(vec![Dim::EffortValue]).build())
+        .unwrap();
+    let counts: std::collections::BTreeMap<_, _> = grouped
+        .groups
+        .iter()
+        .map(|group| (group.keys["effort_value"].as_deref(), group.count))
+        .collect();
+    assert_eq!(
+        counts,
+        [(Some("high"), 1), (Some("none"), 1), (Some("unknown"), 1),].into()
     );
 }

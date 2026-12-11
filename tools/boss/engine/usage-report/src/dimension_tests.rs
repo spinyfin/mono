@@ -509,3 +509,43 @@ fn project_context_measurements_stay_separate_by_arm_stage_and_driver() {
         .into()
     );
 }
+
+#[test]
+fn effort_value_groups_and_filters_without_falling_back_to_effort_level() {
+    let mut high = tokens(run("high", "exec-high", "root", BASE_EPOCH_S), 10, 1, 0, 0);
+    high.execution_effort = Some("medium".into());
+    high.execution_effort_value = Some("high".into());
+    high.execution_effort_source = Some("effort_level".into());
+    let mut no_knob = tokens(run("no-knob", "exec-no-knob", "root", BASE_EPOCH_S + 1), 20, 1, 0, 0);
+    no_knob.execution_effort = Some("large".into());
+    no_knob.execution_effort_value = None;
+    no_knob.execution_effort_source = Some("no_effort_knob".into());
+    let mut unknown = tokens(run("unknown", "exec-unknown", "root", BASE_EPOCH_S + 2), 30, 1, 0, 0);
+    unknown.execution_effort = Some("small".into());
+    unknown.execution_effort_value = None;
+    unknown.execution_effort_source = None;
+    let records = records(vec![high, no_knob, unknown], vec![task("root", "root", 1)]);
+
+    let mut q = window();
+    q.group_by = vec![UsageDimension::EffortValue];
+    let report = build_usage_rows_report(&q, &records, None);
+    let counts: std::collections::BTreeMap<_, _> = report
+        .groups
+        .iter()
+        .map(|group| (group.key[0].value.as_str(), group.measurement.runs_total))
+        .collect();
+    assert_eq!(counts, [("high", 1), ("none", 1), ("unknown", 1)].into());
+
+    q.filters = vec![UsageFilter {
+        dimension: UsageDimension::EffortValue,
+        values: vec!["none".into()],
+    }];
+    q.group_by.clear();
+    let report = build_usage_rows_report(&q, &records, None);
+    assert_eq!(report.overall.runs_total, 1);
+    let execution = &report.tasks[0].executions[0];
+    assert_eq!(execution.effort_value.as_deref(), Some("none"));
+    assert_eq!(execution.effort_source.as_deref(), Some("no_effort_knob"));
+    assert_eq!(execution.runs[0].effort_value.as_deref(), Some("none"));
+    assert_eq!(execution.runs[0].effort_source.as_deref(), Some("no_effort_knob"));
+}

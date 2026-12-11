@@ -93,6 +93,13 @@ pub struct CostRunRecord {
     pub execution_model: Option<String>,
     pub reasoning: Option<String>,
     pub effort_level: Option<String>,
+    /// `work_executions.effort_value`: the driver-level reasoning effort the
+    /// execution was launched with. `None` means either no effort knob (see
+    /// `effort_source`) or an unrecorded historical launch.
+    pub effort_value: Option<String>,
+    /// `work_executions.effort_source`: the launch-time path that selected
+    /// `effort_value`, or `no_effort_knob` when the driver has no such knob.
+    pub effort_source: Option<String>,
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
     pub cache_creation_tokens: Option<i64>,

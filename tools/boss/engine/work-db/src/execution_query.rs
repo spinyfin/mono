@@ -16,6 +16,16 @@ const SOURCE: &str = "
     LEFT JOIN products p ON p.id = COALESCE(t.product_id, project.product_id,
                                            automation.product_id, e.work_item_id)";
 
+/// Effective driver-level effort value for filtering and grouping. Storage
+/// keeps NULL when the driver has no effort knob or when a historical launch
+/// could not be reconstructed; the explicit `none` and `unknown` labels are a
+/// read projection, never a guess from the work-item size label.
+const EFFORT_VALUE_SQL: &str = "CASE
+    WHEN NULLIF(TRIM(e.effort_value), '') IS NOT NULL THEN TRIM(e.effort_value)
+    WHEN e.effort_source = 'no_effort_knob' THEN 'none'
+    ELSE 'unknown'
+END";
+
 fn filters(query: &ExecutionQuery) -> (String, Vec<Value>) {
     let mut predicates = vec!["1 = 1".to_owned()];
     let mut values = Vec::new();
@@ -38,6 +48,21 @@ fn filters(query: &ExecutionQuery) -> (String, Vec<Value>) {
             } else {
                 values.push(Value::Text(choice.clone()));
                 alternatives.push(format!("{column} = ?{}", values.len()));
+            }
+        }
+        predicates.push(format!("({})", alternatives.join(" OR ")));
+    }
+    if !query.effort_value.is_empty() {
+        let mut alternatives = Vec::new();
+        for choice in &query.effort_value {
+            if choice == "(unset)" || choice == boss_protocol::EFFORT_VALUE_UNKNOWN {
+                alternatives.push(format!(
+                    "{EFFORT_VALUE_SQL} = '{}'",
+                    boss_protocol::EFFORT_VALUE_UNKNOWN
+                ));
+            } else {
+                values.push(Value::Text(choice.clone()));
+                alternatives.push(format!("{EFFORT_VALUE_SQL} = ?{}", values.len()));
             }
         }
         predicates.push(format!("({})", alternatives.join(" OR ")));
@@ -65,6 +90,8 @@ fn filters(query: &ExecutionQuery) -> (String, Vec<Value>) {
 }
 
 fn map_query_row(row: &Row) -> rusqlite::Result<ExecutionQueryRow> {
+    let effort_value_raw: Option<String> = row.get(16)?;
+    let effort_source_raw: Option<String> = row.get(17)?;
     Ok(ExecutionQueryRow {
         id: row.get(0)?,
         work_item_id: row.get(1)?,
@@ -81,6 +108,11 @@ fn map_query_row(row: &Row) -> rusqlite::Result<ExecutionQueryRow> {
         model: row.get(12)?,
         reasoning: row.get(13)?,
         effort: row.get(14)?,
+        effort_value: Some(boss_protocol::reported_effort_value(
+            effort_value_raw.as_deref(),
+            effort_source_raw.as_deref(),
+        )),
+        effort_source: Some(boss_protocol::reported_effort_source(effort_source_raw.as_deref())),
         last_error: row.get(15)?,
     })
 }
@@ -101,7 +133,8 @@ impl WorkDb {
                 "SELECT e.id, e.work_item_id, t.id, t.short_id, p.slug,
                         CAST(e.created_at AS INTEGER), e.created_via, e.kind, e.status,
                         e.dispatch_wait_reason, e.progression_disposition, e.driver,
-                        e.model, t.reasoning, e.effort_level, e.last_error
+                        e.model, t.reasoning, e.effort_level, e.last_error,
+                        e.effort_value, e.effort_source
                  {SOURCE} WHERE {predicate}
                  ORDER BY CAST(e.created_at AS INTEGER) DESC, e.id"
             );
@@ -116,6 +149,7 @@ impl WorkDb {
                 .map(|dimension| match dimension {
                     boss_protocol::ExecutionQueryDimension::Reasoning => "t.reasoning".to_owned(),
                     boss_protocol::ExecutionQueryDimension::Effort => "e.effort_level".to_owned(),
+                    boss_protocol::ExecutionQueryDimension::EffortValue => EFFORT_VALUE_SQL.to_owned(),
                     other => format!("e.{}", other.as_str()),
                 })
                 .collect::<Vec<_>>()

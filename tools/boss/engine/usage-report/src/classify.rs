@@ -908,6 +908,8 @@ pub(crate) struct DimensionSource<'a> {
     pub execution_kind: Option<&'a str>,
     pub execution_status: Option<&'a str>,
     pub execution_effort: Option<&'a str>,
+    pub execution_effort_value: Option<&'a str>,
+    pub execution_effort_source: Option<&'a str>,
     pub execution_model: Option<&'a str>,
     pub driver: Option<&'a str>,
     pub driver_source: DriverSource,
@@ -927,6 +929,8 @@ impl<'a> DimensionSource<'a> {
             execution_kind: Some(facts.rec.execution_kind.as_str()),
             execution_status: Some(facts.rec.execution_status.as_str()),
             execution_effort: facts.rec.execution_effort.as_deref(),
+            execution_effort_value: facts.rec.execution_effort_value.as_deref(),
+            execution_effort_source: facts.rec.execution_effort_source.as_deref(),
             execution_model: facts.rec.execution_model.as_deref(),
             driver: facts.driver,
             driver_source: facts.rec.driver.source(),
@@ -982,6 +986,13 @@ pub(crate) fn dimension_value_of<'a>(src: &DimensionSource<'a>, dimension: Usage
             .execution_effort
             .or(src.task.and_then(|task| task.effort_level.as_deref()))
             .map_or_else(|| none("(none)"), same),
+        UsageDimension::EffortValue => match src.execution_effort_value {
+            Some(value) => same(value),
+            None if src.execution_effort_source == Some(boss_protocol::EFFORT_SOURCE_NO_EFFORT_KNOB) => {
+                same(boss_protocol::EFFORT_VALUE_NONE)
+            }
+            None => same(boss_protocol::EFFORT_VALUE_UNKNOWN),
+        },
         UsageDimension::Reasoning => src
             .task
             .and_then(|task| task.reasoning.as_deref())
@@ -1015,6 +1026,7 @@ pub(crate) fn has_recorded_dimension(src: &DimensionSource<'_>, dimension: Usage
         UsageDimension::Driver => src.driver_source == DriverSource::LaunchTuple,
         UsageDimension::Model => src.run_model.is_some() || src.execution_model.is_some(),
         UsageDimension::Effort => src.execution_effort.is_some(),
+        UsageDimension::EffortValue => src.execution_effort_value.is_some() || src.execution_effort_source.is_some(),
         _ => dimension_value_of(src, dimension).0 != NONE_VALUE,
     }
 }

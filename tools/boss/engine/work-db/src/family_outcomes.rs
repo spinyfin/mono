@@ -521,8 +521,8 @@ fn read_experiment_event_records_on_conn(
     let mut records = stmt
         .query_map(rusqlite::params_from_iter(bound), |row| {
             let run = map_staged_cost_run_record(row)?;
-            let arms = row.get_ref(30)?.as_str_or_null()?;
-            let measurement = row.get_ref(31)?.as_str_or_null()?;
+            let arms = row.get_ref(32)?.as_str_or_null()?;
+            let measurement = row.get_ref(33)?.as_str_or_null()?;
             let (experiment_matches, investigation_routing) = measurement
                 .map(execution_launch_config::parse_run_experiment_matches)
                 .unwrap_or((None, None));
@@ -1182,12 +1182,12 @@ fn read_family_runs_from_temp(
         ))?;
         let rows = stmt.query_map([], |row| {
             let run = map_staged_cost_run_record(row)?;
-            let matches_text = row.get_ref(30)?.as_str_or_null()?;
+            let matches_text = row.get_ref(32)?.as_str_or_null()?;
             let (matched, qualifies) = matches_text
                 .map(execution_launch_config::parse_run_experiment_matches)
                 .unwrap_or((None, None));
-            let merged_at_s = row.get_ref(31)?.as_str_or_null()?.and_then(|s| s.parse::<i64>().ok());
-            let root: String = row.get(32)?;
+            let merged_at_s = row.get_ref(33)?.as_str_or_null()?.and_then(|s| s.parse::<i64>().ok());
+            let root: String = row.get(34)?;
             Ok((run, matched, qualifies, merged_at_s, root))
         })?;
         for row in rows {
@@ -1234,19 +1234,19 @@ fn read_family_runs_and_events_shared(
     ))?;
     let rows = stmt.query_map([], |row| {
         let run = map_staged_cost_run_record(row)?;
-        let is_post_merge_reviewer = row.get_ref(28)?.as_str_or_null()? == Some("post_merge_reviewer");
-        let arms_ref = row.get_ref(30)?.as_str_or_null()?;
+        let is_post_merge_reviewer = row.get_ref(30)?.as_str_or_null()? == Some("post_merge_reviewer");
+        let arms_ref = row.get_ref(32)?.as_str_or_null()?;
         let has_arms = arms_ref.is_some();
         let arm = arms_ref
             .and_then(|text| execution_launch_config::parse_arm_for_experiment(text, experiment))
             .flatten()
             .map(str::to_owned);
-        let matches_ref = row.get_ref(31)?.as_str_or_null()?;
+        let matches_ref = row.get_ref(33)?.as_str_or_null()?;
         let (matched, qualifies) = matches_ref
             .map(execution_launch_config::parse_run_experiment_matches)
             .unwrap_or((None, None));
-        let root: Option<String> = row.get(32)?;
-        let merged_at_s = row.get_ref(33)?.as_str_or_null()?.and_then(|s| s.parse::<i64>().ok());
+        let root: Option<String> = row.get(34)?;
+        let merged_at_s = row.get_ref(35)?.as_str_or_null()?.and_then(|s| s.parse::<i64>().ok());
         Ok((
             run,
             is_post_merge_reviewer,

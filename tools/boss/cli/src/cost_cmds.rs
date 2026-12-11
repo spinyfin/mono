@@ -20,8 +20,9 @@ pub(crate) enum CostCommand {
     /// show` / `boss chore show`.
     Task(CostTaskArgs),
     /// Token cost recorded in a time window, broken down by execution
-    /// kind, model, reasoning mode, and effort level — the groupings
-    /// that answer "where did the budget go."
+    /// kind, model, reasoning mode, work-item effort level, and the
+    /// driver-level effort value used at launch — the groupings that
+    /// answer "where did the budget go."
     Window(CostWindowArgs),
     /// Provider quota change over a window beside engine token totals for the same intervals.
     Quota(CostQuotaArgs),
@@ -218,10 +219,11 @@ pub(crate) struct CostRowsArgs {
 
     /// Group runs by up to two dimensions, outermost first (e.g.
     /// `driver,model`). Dimensions: product, project, task_kind,
-    /// execution_kind, spend_class, driver, model, effort, reasoning,
-    /// task_status, execution_status, end_reason, coverage, host,
-    /// experiment_arm, pipeline_stage. Reasoning is the task's current
-    /// setting; the launch tuple does not record it.
+    /// execution_kind, spend_class, driver, model, effort, effort_value,
+    /// reasoning, task_status, execution_status, end_reason, coverage, host,
+    /// experiment_arm, pipeline_stage. `effort` is the work-item size label;
+    /// `effort_value` is the driver-level value frozen at launch. Reasoning is
+    /// the task's current setting; the launch tuple does not record it.
     #[arg(long, value_delimiter = ',', value_name = "DIMENSION")]
     pub(crate) group_by: Vec<boss_protocol::UsageDimension>,
 
@@ -775,7 +777,16 @@ fn print_top_cost_report(report: &TopCostReport, tz: &DisplayTz) {
             .sum();
         println!("  Displayed top rows — {}", format_unpriced_share(unpriced, total));
     }
-    let mut headers = vec!["WORK ITEM", "KIND", "DRIVER", "MODEL", "TOKENS", "STARTED", "STATUS"];
+    let mut headers = vec![
+        "WORK ITEM",
+        "KIND",
+        "DRIVER",
+        "MODEL",
+        "EFFORT VALUE",
+        "TOKENS",
+        "STARTED",
+        "STATUS",
+    ];
     if include_usd {
         headers.push("USD (EST)");
     }
@@ -792,6 +803,7 @@ fn print_top_cost_report(report: &TopCostReport, tz: &DisplayTz) {
             row.kind.clone(),
             row.driver.clone().unwrap_or_else(|| "—".to_owned()),
             row.model.clone().unwrap_or_else(|| "—".to_owned()),
+            row.effort_value.clone().unwrap_or_else(|| "unknown".to_owned()),
             format_token_total(row.total_tokens, row.tokens_partial),
             started,
             row.status.clone(),
@@ -1297,6 +1309,7 @@ fn print_usage_tree(
         "KIND",
         "DRIVER",
         "MODEL",
+        "EFFORT VALUE",
         "STATUS",
         "TOKENS",
         "RUNS",
@@ -1387,6 +1400,7 @@ fn usage_tree_rows(
             task.kind.clone(),
             String::new(),
             String::new(),
+            String::new(),
             task.status.clone(),
             tokens,
             runs,
@@ -1436,6 +1450,7 @@ fn usage_tree_rows(
             String::new(),
             execution.driver.clone().unwrap_or_else(|| NOT_RECORDED.to_owned()),
             execution.model_launched.clone().unwrap_or_else(|| "—".to_owned()),
+            execution.effort_value.clone().unwrap_or_else(|| "unknown".to_owned()),
             execution.status.clone(),
             format_measurement_tokens(&execution.measurement),
             format!(
@@ -1464,6 +1479,7 @@ fn usage_tree_rows(
             let [peak, compacted] = coordinator_day_cells(day, &execution.kind);
             let mut row = vec![
                 format!("{indent}  day {} UTC", format_utc_day(day.day_start_epoch_s)),
+                String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -1503,6 +1519,7 @@ fn usage_tree_rows(
                     String::new(),
                     String::new(),
                     run.model_observed.clone().unwrap_or_else(|| "—".to_owned()),
+                    run.effort_value.clone().unwrap_or_else(|| "unknown".to_owned()),
                     run.status.clone(),
                     tokens,
                     run.coverage.as_str().to_owned(),
