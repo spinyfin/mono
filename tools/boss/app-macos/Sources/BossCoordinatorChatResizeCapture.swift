@@ -34,6 +34,7 @@ enum BossCoordinatorChatResizeCapture {
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.contentView = host
         window.appearance = NSAppearance(named: .aqua)
+        // Match a panel mounted during its parent's synchronous layout pass.
         host.layoutSubtreeIfNeeded()
         Task { @MainActor in
             do {

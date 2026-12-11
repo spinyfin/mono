@@ -17,7 +17,9 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            // The initial content-version request below scrolls after layout.
+            // An automatic initial bottom offset can leave a long lazy stack
+            // with no realized rows until another message or resize arrives.
             .scrollPosition($position)
             .onScrollGeometryChange(for: CoordinatorChatScrollGeometry?.self) {
                 follow.isUserScrolling ? CoordinatorChatScrollGeometry($0) : nil

@@ -44,7 +44,7 @@ final class CoordinatorChatResizeTests: XCTestCase {
             if let output = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"] {
                 let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
                 try data.write(to: URL(fileURLWithPath: output).appendingPathComponent("resize-\(index).png"))
-                if ink == 0 {
+                if index == 0 || ink == 0 {
                     let full = try XCTUnwrap(frame.bitmapImageRepForCachingDisplay(in: frame.bounds))
                     frame.cacheDisplay(in: frame.bounds, to: full)
                     try XCTUnwrap(full.representation(using: .png, properties: [:]))
