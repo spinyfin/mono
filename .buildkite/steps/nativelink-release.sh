@@ -60,11 +60,18 @@ case "${1:-}" in
     # bootstrap and probe on one analysis cache. Do not set
     # CI_REMOTE_EXECUTION_ALLOWED: this step stays a local build. Execlogs are
     # uploaded via artifact_paths on the step.
-    source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
-    # The patched-source key gives each recipe its own persistent checkout;
-    # ordinary Bazel action caches remain enabled across releases.
+    # Releases retain recipe-specific sources; verification has a bounded,
+    # separately locked source path and keeps the same Bazel output base.
     recipe="$(python3 -c 'import hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]); h=hashlib.sha256(); [h.update(f.read_bytes()) for f in [p/"build-worker.sh", p/"macos-worker-info.plist", p/"release/macos_metadata.py", *sorted((p/"patches").glob("*.patch"))]]; print(h.hexdigest())' "${release}/..")"
     source_dir="${HOME}/.cache/nativelink-release/${target}/${recipe}"
+    if [[ "${1}" == verify ]]; then
+      source_dir="${HOME}/.cache/nativelink-verify/${target}/source"
+      if [[ "${NATIVELINK_VERIFY_LOCKED:-}" != "$source_dir" ]]; then
+        exec python3 "${repo}/.buildkite/steps/nativelink_verify_source.py" \
+          "$source_dir" "$recipe" bash "${BASH_SOURCE[0]}" "$@"
+      fi
+    fi
+    source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
     binaries="${repo}/nativelink-build/${version}/${target}"
     mkdir -p "$(dirname "$source_dir")" "$binaries"
     if [[ "${1}" == verify ]]; then

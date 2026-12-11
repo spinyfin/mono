@@ -12,6 +12,7 @@ from unittest.mock import Mock
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / '.buildkite/steps'))
 import nativelink_pipeline as pipeline
+import nativelink_verify_source as verify_source
 from mac_app_build_decision import CannotDecide, Change
 
 
@@ -97,12 +98,14 @@ class PipelineTest(unittest.TestCase):
                                      'BUILDKITE_MERGE_QUEUE_BASE_COMMIT': 'a' * 40}, workspace)
         self.assertEqual(self.path.read_bytes(), self.original)
 
-    def test_unreadable_diff_fails_without_uploading_a_partial_pipeline(self):
+    def test_unreadable_diff_selects_verification_and_required_reporter(self):
         workspace = Mock()
-        workspace.git.side_effect = CannotDecide('fetch failed')
-        with self.assertRaisesRegex(CannotDecide, 'fetch failed'):
+        for error in (CannotDecide('fetch failed'), OSError('git unavailable')):
+            workspace.git.side_effect = error
+            self.path.write_bytes(self.original)
             pipeline.prepare(self.root, self.env, workspace)
-        self.assertEqual(self.path.read_bytes(), self.original)
+            self.assertIn('nativelink-release.sh verify-result &&', self.path.read_text())
+            self.assertIn('nativelink-verify-darwin', self.path.read_text())
 
     def test_trunk_fetches_base_and_handles_renames_as_addition_and_deletion(self):
         workspace = Mock()
@@ -120,10 +123,39 @@ class PipelineTest(unittest.TestCase):
         workspace.git.assert_not_called()
         self.assertEqual(self.path.read_bytes(), self.original)
 
+    def test_recipe_replacement_bounds_sources_and_preserves_bazel_cache(self):
+        source = self.root / 'verify/source'
+        cache = source.parent / 'bazel-cache'
+        cache.parent.mkdir()
+        cache.write_text('cached action')
+        command = [sys.executable, '-c', 'import sys; sys.exit(0)']
+        for recipe in ('first', 'first', 'second', 'third'):
+            previous = source.with_suffix('.recipe')
+            retained = previous.exists() and previous.read_text() == recipe
+            self.assertEqual(verify_source.run(source, recipe, command), 0)
+            self.assertEqual((source / 'old-patch').exists(), retained)
+            self.assertEqual(source.with_name('source-hub').exists(), retained)
+            source.mkdir(exist_ok=True)
+            (source / 'old-patch').touch()
+            source.with_name('source-hub').mkdir(exist_ok=True)
+            self.assertEqual(cache.read_text(), 'cached action')
+
+    def test_source_lock_serializes_competing_jobs(self):
+        source = self.root / 'locked/source'
+        helper = str(ROOT / '.buildkite/steps/nativelink_verify_source.py')
+        command = [sys.executable, '-c',
+                   'import pathlib,sys,time; p=pathlib.Path(sys.argv[1]); '
+                   'p.mkdir(); time.sleep(0.1); p.rmdir()', str(self.root / 'exclusive')]
+        jobs = [subprocess.Popen([sys.executable, helper, str(source), recipe, *command])
+                for recipe in ('one', 'two', 'three')]
+        for job in jobs:
+            self.assertEqual(job.wait(timeout=10), 0)
+
     def test_verify_runs_roles_and_propagates_build_failure_without_publishing(self):
         steps = self.root / '.buildkite/steps'
         steps.mkdir()
         shutil.copy(ROOT / '.buildkite/steps/nativelink-release.sh', steps)
+        shutil.copy(ROOT / '.buildkite/steps/nativelink_verify_source.py', steps)
         release = self.root / 'tools/remote-execution/nativelink/release'
         release.mkdir(parents=True)
         (release.parent / 'macos-worker-info.plist').touch()

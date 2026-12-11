@@ -10,6 +10,7 @@ sh_test(
         "//.buildkite/steps:mac_app_build_decision.py",
         "//.buildkite/steps:nativelink-release.sh",
         "//.buildkite/steps:nativelink_pipeline.py",
+        "//.buildkite/steps:nativelink_verify_source.py",
     ],
 )
 

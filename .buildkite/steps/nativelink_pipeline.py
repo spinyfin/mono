@@ -12,6 +12,7 @@ from mac_app_build_decision import CannotDecide, Workspace, changed_files, parse
 NATIVELINK_FILES = frozenset((
     '.buildkite/hooks/post-checkout',
     '.buildkite/steps/nativelink_pipeline.py',
+    '.buildkite/steps/nativelink_verify_source.py',
     '.buildkite/steps/nativelink-release.sh',
     '.buildkite/pipeline-nativelink-release.yml',
     '.buildkite/pipeline-nativelink-verify.yml',
@@ -61,12 +62,16 @@ def extend_pipeline(pipeline, fragment):
 def prepare(root, env, workspace):
     if env.get('BUILDKITE_BRANCH') == env.get('BUILDKITE_PIPELINE_DEFAULT_BRANCH', 'main'):
         return
-    changes = changes_for_build(workspace, env)
-    matches = [change.path for change in changes if touches_nativelink(change.path)]
-    if not matches:
-        print('NativeLink verification absent: no NativeLink paths changed')
-        return
-    print('NativeLink verification selected for: ' + ', '.join(matches))
+    try:
+        changes = changes_for_build(workspace, env)
+    except (CannotDecide, OSError) as error:
+        print('Cannot read diff; selecting NativeLink verification: ' + str(error))
+    else:
+        matches = [change.path for change in changes if touches_nativelink(change.path)]
+        if not matches:
+            print('NativeLink verification absent: no NativeLink paths changed')
+            return
+        print('NativeLink verification selected for: ' + ', '.join(matches))
     pipeline = root / '.buildkite/pipeline.yml'
     fragment = root / '.buildkite/pipeline-nativelink-verify.yml'
     pipeline.write_text(extend_pipeline(pipeline.read_text(), fragment.read_text()))

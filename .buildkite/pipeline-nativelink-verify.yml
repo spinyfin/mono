@@ -7,12 +7,14 @@ steps:
     agents:
       queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
       os: linux
-    # Configuration-only PRs reuse a source checkout. Serialize with releases
-    # so patch preparation cannot race another build of that checkout.
-    concurrency: 1
-    concurrency_group: "mono-nativelink-linux"
     retry:
-      automatic: false
+      automatic:
+        - exit_status: -1 # agent lost
+          limit: 1
+        - exit_status: 143 # job killed / SIGTERM
+          limit: 1
+        - signal_reason: agent_stop
+          limit: 1
 
   - label: ":apple: verify NativeLink worker"
     key: "nativelink-verify-darwin"
@@ -21,8 +23,11 @@ steps:
       - "bazel-execlogs/**/*"
     agents:
       queue: "${BUILDKITE_MACOS_QUEUE:-macos-arm64}"
-    # A release temporarily stamps this same source tree before signing.
-    concurrency: 1
-    concurrency_group: "mono-boss-release"
     retry:
-      automatic: false
+      automatic:
+        - exit_status: -1 # agent lost
+          limit: 1
+        - exit_status: 143 # job killed / SIGTERM
+          limit: 1
+        - signal_reason: agent_stop
+          limit: 1
