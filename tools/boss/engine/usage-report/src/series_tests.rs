@@ -1343,3 +1343,117 @@ fn coordinator_hour_slices_stay_out_of_the_tokens_per_run_normalizer() {
     assert!(coordinator_note.detail.contains("hourly/model slices"));
     assert!(coordinator_note.detail.contains("worker work only"));
 }
+
+fn priced_run(id: &str, exec_id: &str, at: i64) -> UsageRunRecord {
+    let mut record = with_tokens(run(id, exec_id, "t1", at), Some(100), Some(10), Some(0), Some(0), None);
+    record.run_model = Some("claude-opus".to_owned());
+    record
+}
+
+#[test]
+fn usd_per_pr_uses_the_shared_distinct_pr_count_and_stays_empty_without_prs() {
+    let q = UsageSeriesQuery {
+        bucket: Some(UsageBucketWidth::Day),
+        group_by: None,
+        ..series_query(DAY0, DAY0 + 3 * DAY)
+    };
+    // Day 0: $1.00 per run, two runs, two executions sharing one PR plus one more PR -> 2 PRs.
+    let mut e1 = exec("e1", "t1", "completed", DAY0 + 40);
+    e1.execution_pr_url = Some("https://github.com/org/repo/pull/1".to_owned());
+    let mut e2 = exec("e2", "t1", "completed", DAY0 + 50);
+    e2.execution_pr_url = Some("https://github.com/org/repo/pull/1".to_owned());
+    let mut e3 = exec("e3", "t1", "completed", DAY0 + 60);
+    e3.execution_pr_url = Some("https://github.com/org/repo/pull/2".to_owned());
+    // Day 1: priced run but no PR finishes -> no per-PR value.
+    // Day 2: one PR, one priced and one unpriced run -> floor, still a per-PR value.
+    let mut e4 = exec("e4", "t1", "completed", DAY0 + 2 * DAY + 40);
+    e4.execution_pr_url = Some("https://github.com/org/repo/pull/3".to_owned());
+    let mut unpriced = priced_run("r5", "e5", DAY0 + 2 * DAY + 20);
+    unpriced.run_model = Some("<synthetic>".to_owned());
+    let recs = UsageSeriesRecords {
+        runs: vec![
+            priced_run("r1", "e1", DAY0 + 10),
+            priced_run("r2", "e2", DAY0 + 20),
+            priced_run("r3", "e3", DAY0 + DAY + 10),
+            priced_run("r4", "e4", DAY0 + 2 * DAY + 10),
+            unpriced,
+        ],
+        finished_executions: vec![e1, e2, e3, e4],
+        tasks: vec![task("t1", "t1", None)],
+    };
+    let pricer = |model: &str, _tokens: PricedTokens| (model != "<synthetic>").then_some(1.0);
+    let report = build_usage_series_report(&q, &recs, Some(&pricer));
+    let cells: Vec<_> = report.buckets.iter().map(|b| &b.cells[0]).collect();
+    assert_eq!(cells.len(), 3);
+
+    assert_eq!(cells[0].distinct_prs, 2);
+    assert_eq!(cells[0].measurement.estimated_usd, Some(2.0));
+    approx(cells[0].ratios.usd_per_pr, 1.0);
+
+    assert_eq!(cells[1].distinct_prs, 0);
+    assert_eq!(
+        cells[1].ratios.usd_per_pr, None,
+        "zero PRs is a gap, not $0 or a divide"
+    );
+
+    assert_eq!(cells[2].distinct_prs, 1);
+    assert!(
+        cells[2].measurement.estimated_usd_partial,
+        "unpriced run keeps the floor flag"
+    );
+    approx(cells[2].ratios.usd_per_pr, 1.0);
+}
+
+#[test]
+fn dollar_normalizers_share_token_denominators_and_restrict_active_time() {
+    let mut active = priced_run("active", "e1", DAY0 + 10);
+    active.agent_active_ms = Some(1_800_000);
+    let missing_time = priced_run("missing", "e1", DAY0 + 20);
+    let mut earlier = priced_run("earlier", "e1", DAY0 - DAY);
+    earlier.agent_active_ms = None;
+    let mut coordinator = priced_run("coord", "coordinator", DAY0 + 30);
+    coordinator.execution_kind = boss_protocol::COORDINATOR_USAGE_KIND.into();
+    coordinator.work_item_id = String::new();
+    let mut finished = exec("e1", "t1", "completed", DAY0 + 60);
+    finished.execution_pr_url = Some("https://github.com/org/repo/pull/1".into());
+    let records = UsageSeriesRecords {
+        runs: vec![active, missing_time, earlier, coordinator],
+        finished_executions: vec![finished],
+        tasks: vec![task("t1", "t1", Some(DAY0 + 60))],
+    };
+    let query = UsageSeriesQuery {
+        bucket: Some(UsageBucketWidth::Day),
+        ..series_query(DAY0, DAY0 + DAY)
+    };
+    let pricer = |_: &str, _: PricedTokens| Some(2.0);
+    let report = build_usage_series_report(&query, &records, Some(&pricer));
+    let cell = &report.buckets[0].cells[0];
+    approx(cell.ratios.usd_per_run, 2.0);
+    approx(cell.ratios.usd_per_completed_execution, 4.0);
+    approx(cell.ratios.usd_per_active_hour, 4.0);
+    approx(cell.ratios.usd_per_completed_task, 6.0);
+    approx(cell.ratios.usd_per_pr, 6.0);
+    assert_eq!(cell.measurement.estimated_usd, Some(6.0));
+}
+
+#[test]
+fn dollar_normalizers_without_denominators_or_prices_are_gaps() {
+    let mut unpriced = priced_run("r", "e", DAY0 + 10);
+    unpriced.agent_active_ms = None;
+    let records = UsageSeriesRecords {
+        runs: vec![unpriced],
+        finished_executions: vec![],
+        tasks: vec![task("t1", "t1", None)],
+    };
+    let query = UsageSeriesQuery {
+        bucket: Some(UsageBucketWidth::Day),
+        ..series_query(DAY0, DAY0 + DAY)
+    };
+    let report = build_usage_series_report(&query, &records, None);
+    let ratios = &report.buckets[0].cells[0].ratios;
+    assert_eq!(ratios.usd_per_run, None);
+    assert_eq!(ratios.usd_per_completed_execution, None);
+    assert_eq!(ratios.usd_per_active_hour, None);
+    assert_eq!(ratios.usd_per_completed_task, None);
+    assert_eq!(ratios.usd_per_pr, None);
+}
