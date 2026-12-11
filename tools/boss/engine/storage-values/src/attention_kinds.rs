@@ -622,10 +622,13 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for declaration in source.split("\npub const ").skip(1) {
             let (name, rest) = declaration.split_once(": &str =").expect("string constant");
-            let (_, value) = rest.split_once("\"").expect("kind string literal");
-            let (kind, _) = value.split_once("\"").expect("closed kind string literal");
+            let (_, value) = rest.split_once('"').expect("kind string literal");
+            let (kind, _) = value.split_once('"').expect("closed kind string literal");
             assert!(seen.insert(kind), "attention kind {kind} is declared twice ({name})");
-            assert!(lifecycle_for(kind).is_some(), "attention kind {kind} has no lifecycle ({name})");
+            assert!(
+                lifecycle_for(kind).is_some(),
+                "attention kind {kind} has no lifecycle ({name})"
+            );
         }
         assert!(!seen.is_empty(), "no attention kind declarations found");
     }
