@@ -634,7 +634,10 @@ remaining_requests! {
     /// Works for open, merged, and closed PRs regardless of automatic rollout
     /// flags. Reuses a live attempt or an already used idempotency token;
     /// otherwise admits a new epoch and immutable version, preserving history.
-    /// Replies with [`FrontendEvent::ReviewGuideRetryQueued`] or [`FrontendEvent::WorkError`].
+    /// Replies with [`FrontendEvent::ReviewGuideRetryQueued`],
+    /// [`FrontendEvent::ReviewGuideGenerationRefused`] when the work item is
+    /// not eligible for a guide (design/investigation deliverable), or
+    /// [`FrontendEvent::WorkError`] for an operational failure.
     GenerateReviewGuide {
         root_task_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

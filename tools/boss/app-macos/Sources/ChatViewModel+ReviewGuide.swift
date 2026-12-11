@@ -109,12 +109,14 @@ extension ChatViewModel {
     /// business; the app does not know which experiment arm a PR is in. The
     /// engine runs one attempt per PR, so asking again while one is live is safe.
     ///
-    /// Not asked for work that gets no automatic guide (design and
-    /// investigation PRs), for a PR with no URL. Failed guides are reported too; the engine
-    /// counts the open without retrying the failed attempt.
+    /// Not asked for work that the engine reports as ineligible for a
+    /// review guide (design and investigation PRs), nor for a PR with no
+    /// URL. The eligibility flag is engine-owned; the app does not
+    /// reimplement the rule from `kind`/`status`. Failed guides are
+    /// reported too; the engine counts the open without retrying the failed
+    /// attempt.
     func shouldRequestReviewGuideOnOpen(_ task: WorkTask) -> Bool {
         task.generateReviewGuideMenuTitle != nil && !hasCurrentReviewGuide(task)
-            && !["design", "investigation"].contains(task.kind)
     }
 
     @MainActor

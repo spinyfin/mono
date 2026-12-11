@@ -74,6 +74,18 @@ pub struct ReviewGuideAttempt {
     pub provider_usage_json: Option<String>,
 }
 
+/// Why an on-demand `GenerateReviewGuide` was refused before any source
+/// capture or generation work. The engine owns this decision; clients hide
+/// the affordance from `Task::review_guide_eligible` rather than reproduce
+/// the rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewGuideIneligibleReason {
+    /// A design or investigation task: its deliverable is a markdown doc,
+    /// not an implementation PR.
+    DocOnly,
+}
+
 /// Live, deterministic supplement to the immutable generated explanation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReviewGuideFindings {

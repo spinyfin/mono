@@ -44,8 +44,22 @@ final class ReviewGuideTests: XCTestCase {
     }
 
     func testRevisionCardDoesNotOfferGeneration() {
-        let task = Self.makeTask(id: "revision", readableVersionId: nil, kind: "revision")
+        var task = Self.makeTask(id: "revision", readableVersionId: nil, kind: "revision")
+        // The engine reports revision cards ineligible (the chain root owns
+        // the review-guide series); the app must not override that.
+        task.reviewGuideEligible = false
         XCTAssertNotNil(task.prURL)
+        XCTAssertNil(task.generateReviewGuideMenuTitle)
+    }
+
+    func testGenerateMenuVisibilityFollowsEngineEligibility() {
+        var task = Self.makeTask(id: "task_1", readableVersionId: nil)
+        task.reviewGuideEligible = false
+        XCTAssertNil(task.generateReviewGuideMenuTitle)
+        task.reviewGuideEligible = true
+        XCTAssertEqual(task.generateReviewGuideMenuTitle, "Generate Review Guide")
+        // No engine verdict (an older payload) must not offer the action.
+        task.reviewGuideEligible = nil
         XCTAssertNil(task.generateReviewGuideMenuTitle)
     }
 
@@ -173,6 +187,43 @@ final class ReviewGuideTests: XCTestCase {
         XCTAssertFalse(model.retryingReviewGuideRootTaskIDs.contains(task.id))
     }
 
+    func testParseTaskReadsEngineReviewGuideEligibility() {
+        let client = EngineClient(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
+        let base: [String: Any] = [
+            "id": "design",
+            "product_id": "prod_test",
+            "kind": "design",
+            "name": "Design",
+            "description": "",
+            "status": "todo",
+            "created_at": "2026-05-14T00:00:00Z",
+            "updated_at": "2026-05-14T00:00:00Z",
+        ]
+        var ineligible = base
+        ineligible["review_guide_eligible"] = false
+        XCTAssertEqual(client.parseTask(ineligible)?.reviewGuideEligible, false)
+        var eligible = base
+        eligible["review_guide_eligible"] = true
+        XCTAssertEqual(client.parseTask(eligible)?.reviewGuideEligible, true)
+        XCTAssertNil(client.parseTask(base)?.reviewGuideEligible)
+    }
+
+    func testGenerationRefusalClearsInFlightAndSurfacesEngineMessage() {
+        let model = makeModel()
+        model.retryingReviewGuideRootTaskIDs.insert("root")
+        model.applyEventForTest(.reviewGuideGenerationRefused(
+            rootTaskId: "root",
+            reason: "doc_only",
+            message: "review guides are only generated for implementation PRs",
+            requestId: "request"
+        ))
+        XCTAssertFalse(model.retryingReviewGuideRootTaskIDs.contains("root"))
+        XCTAssertEqual(
+            model.workErrorMessage,
+            "review guides are only generated for implementation PRs"
+        )
+    }
+
     func testOnOpenRefusalLeavesOtherLoadsAndExplicitRetryAlone() {
         let model = makeModel()
         model.reviewGuideOpenRequests = ["open-request", "other-open"]
@@ -259,7 +310,8 @@ final class ReviewGuideTests: XCTestCase {
         let model = makeModel()
         let log = recordedRequests(model)
         for kind in ["design", "investigation"] {
-            let task = Self.makeTask(id: "doc_\(kind)", readableVersionId: nil, kind: kind)
+            var task = Self.makeTask(id: "doc_\(kind)", readableVersionId: nil, kind: kind)
+            task.reviewGuideEligible = false
             XCTAssertTrue(model.reviewGuideSurfaceOpened(root: task))
         }
         var failed = Self.makeTask(id: "failed", readableVersionId: nil)
@@ -268,7 +320,8 @@ final class ReviewGuideTests: XCTestCase {
         var noPR = Self.makeTask(id: "no_pr", readableVersionId: nil)
         noPR.prURL = nil
         XCTAssertTrue(model.reviewGuideSurfaceOpened(root: noPR))
-        let revision = Self.makeTask(id: "revision", readableVersionId: nil, kind: "revision")
+        var revision = Self.makeTask(id: "revision", readableVersionId: nil, kind: "revision")
+        revision.reviewGuideEligible = false
         XCTAssertTrue(model.reviewGuideSurfaceOpened(root: revision))
         XCTAssertEqual(log.types(), ["generate_review_guide"])
         XCTAssertEqual(log.sent[0]["root_task_id"] as? String, failed.id)
@@ -742,6 +795,7 @@ final class ReviewGuideTests: XCTestCase {
         )
         task.reviewGuideLifecycle = readableVersionId == nil ? "queued" : "ready"
         task.reviewGuideReadableVersionId = readableVersionId
+        task.reviewGuideEligible = true
         return task
     }
 }

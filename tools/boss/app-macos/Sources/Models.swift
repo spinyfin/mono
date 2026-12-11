@@ -318,6 +318,11 @@ struct WorkTask: Identifiable, Hashable {
     /// it does not infer a cause. `nil` when lifecycle is not `"failed"`
     /// or the attempt stored no error.
     var reviewGuideError: String? = nil
+    /// Whether the engine permits this card to offer review-guide
+    /// generation. Mirrors `Task.review_guide_eligible` on the wire. The
+    /// engine owns the rule; `nil` means it did not report one (an older
+    /// payload), so the card must not offer generation.
+    var reviewGuideEligible: Bool? = nil
 
     /// Short id of the reviewed task that produced this follow-up.
     /// `nil` for every task whose `kind` is not `"followup"`.

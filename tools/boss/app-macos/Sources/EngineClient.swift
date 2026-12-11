@@ -1345,6 +1345,20 @@ final class EngineClient: @unchecked Sendable {
             }
             let alreadyRequested = (payload["already_requested"] as? NSNumber)?.boolValue ?? false
             emit(.reviewGuideRetryQueued(rootTaskId: rootTaskId, attempt: attempt, alreadyRequested: alreadyRequested, requestId: envelopeRequestId))
+        case "review_guide_generation_refused":
+            guard let rootTaskId = payload["root_task_id"] as? String,
+                  let reason = payload["reason"] as? String,
+                  let message = payload["message"] as? String
+            else {
+                emit(.error(message: "received invalid review_guide_generation_refused payload"))
+                break
+            }
+            emit(.reviewGuideGenerationRefused(
+                rootTaskId: rootTaskId,
+                reason: reason,
+                message: message,
+                requestId: envelopeRequestId
+            ))
         case "dispatch_admission_evaluated":
             guard let admissionPayload = payload["admission"] as? [String: Any],
                   let admissionData = try? JSONSerialization.data(withJSONObject: admissionPayload),

@@ -654,6 +654,13 @@ extension ChatViewModel {
         case .reviewGuideRetryQueued(let rootTaskId, _, _, let requestId):
             if let requestId, reviewGuideOpenRequests.remove(requestId) != nil { return }
             applyReviewGuideRetryQueued(rootTaskId: rootTaskId)
+        case .reviewGuideGenerationRefused(let rootTaskId, _, let message, let requestId):
+            if let requestId, reviewGuideOpenRequests.remove(requestId) != nil {
+                appendSystemMessage("Review guide open: \(message)")
+                return
+            }
+            retryingReviewGuideRootTaskIDs.remove(rootTaskId)
+            workErrorMessage = message
         case .conflictResolutionsList(let attempts):
             conflictResolutions = attempts.map(\.listEntry)
             var seenPRs = Set<String>()

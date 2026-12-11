@@ -1,9 +1,14 @@
 import SwiftUI
 
 extension WorkTask {
-    /// Available on root PR cards, including merged and closed work.
+    /// Available only when the engine says this card is eligible (see
+    /// `reviewGuideEligible`) and it carries a PR. The engine owns the
+    /// eligibility rule — the app does not re-derive it from `kind`/`status`.
     var generateReviewGuideMenuTitle: String? {
-        guard kind != "revision", let prURL, !prURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard reviewGuideEligible == true,
+              let prURL,
+              !prURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
         return reviewGuideReadableVersionId == nil ? "Generate Review Guide" : "Regenerate Review Guide"
     }
 }
