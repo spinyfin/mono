@@ -1,7 +1,7 @@
 # Investigation: merge-backend head binding and cancellation guarantees for automatic merge intent
 
 - **Date:** 2026-12-08
-- **Kind:** investigation. The 2026-12-08 pass was read-only: no code, repository settings, queue entries or pull requests were changed, and the only writes were this document and the matching amendment to the design. On 2026-12-11 live mutation probes ran in two dedicated test repositories, `spinyfin/merge-probe-gh` and `brianduff/merge-probe-trunk` ([section 9.1](#91-results-2026-12-11)). No production repository, queue or setting was touched.
+- **Kind:** investigation. The 2026-12-08 pass was read-only: no code, repository settings, queue entries or pull requests were changed, and the only writes were this document and the matching amendment to the design. On 2026-12-11 live mutation probes ran in `spinyfin/merge-probe-gh`; `brianduff/merge-probe-trunk` was checked for Trunk readiness but could not run Trunk probes ([section 9.1](#91-probe-repository-runbook-and-results-2026-12-11)). The GitHub work was a partial, backend-only evidence checkpoint, not a completed qualification. No production repository, queue or setting was touched.
 - **Question:** when Boss submits a merge on its own authority, can the configured GitHub or Trunk mechanism guarantee that only the reviewed PR head merges, and that a cancellation is real? If not, which enforcement closes the gap?
 - **Source baseline:** `eecfa180` on `main`; `gh` 2.92.0; live repository settings and GraphQL schema as read on 2026-12-08.
 - **Related:** [automatic merge intent design](../designs/auto-merge-intent-for-low-risk-prs.md) (mono#4465), [merge intent](../merge-intent.md), [merge-queue CI verification](../runbooks/merge-queue-ci-verification.md), [Trunk pre-enforcement validation](../runbooks/trunk-merge-queue-pre-enforcement-validation.md), [mono GitHub-to-Trunk investigation](mono-merge-queue-github-to-trunk-2026-10-14.md).
@@ -11,17 +11,18 @@ The design requires one property of any backend that carries an automatic merge:
 
 ## Selected next step
 
-**Probe results, 2026-12-11** ([section 9.1](#91-results-2026-12-11), conclusions in [section 9.2](#92-conclusion-per-backend)):
+**Probe results, 2026-12-11** ([section 9.1](#91-probe-repository-runbook-and-results-2026-12-11), conclusions in [section 9.2](#92-conclusion-per-backend)):
 
-- **GitHub passes on the simpler route.** `enqueuePullRequest` with `expectedHeadOid`, submitted once required checks are green, refuses a stale head. Once the PR is queued, GitHub refuses every push and force-push to its head branch, so the queue lands exactly the submitted head. `dequeuePullRequest` removed the entry within one read every time. GitHub does not need the contingency gate. Automatic intent must never use auto-merge, though: an auto-merge armed with `expectedHeadOid` merged a head pushed after arming.
+- **GitHub's exercised REST path supports the simpler route, but qualification is incomplete.** `enqueuePullRequest` with `expectedHeadOid`, submitted once required checks are green, refused a stale head. Once the PR was queued, GitHub refused every REST ref update and force-push to its head branch, and `dequeuePullRequest` removed the entry within one read every time. These results cover only the scenarios in [section 9.1](#91-probe-repository-runbook-and-results-2026-12-11): asynchronous submission to an already-queued PR, an accepted request followed by a push before enqueue, invalidation/resubmission and several race/restart cases remain unobserved. Git-protocol pushes, a mono-equivalent required-check configuration and repeated race timings also remain open. GitHub is therefore **not yet supported for automatic arming**, and removing the contingency gate remains pending those confirmations ([section 9.2](#92-conclusion-per-backend)).
+- **Auto-merge is ruled out for automatic intent.** An auto-merge armed with `expectedHeadOid` merged a head pushed after arming. This result does not depend on the unexercised queue cases.
 - **Trunk remains unproven and is not supported.** The Trunk app did not act on the test repository and the probe session had no Trunk API key, so no Trunk probe ran. The documented contract still predicts that the simpler route fails on Trunk.
 
-The 2026-12-08 plan follows unchanged; the bullets above supersede its "not proven" statements for GitHub only.
+The 2026-12-08 plan follows unchanged; the bullets above supersede its "not proven" statements for the exercised GitHub scenarios only.
 
 - **Run the isolated live probes first.** Test the hypothesis that Boss can submit against a specific head through GitHub `enqueuePullRequest` / merge with `expectedHeadOid`, or a Trunk equivalent if one exists, and rely on the backend evicting or refusing the submission after a push. Engine-side cancel on push complements that backend property.
 - **The existing adapters have gaps.** GitHub's persistent auto-merge path and Trunk's documented PR-only submission do not establish that property. This evidence motivates probing candidate APIs; it does not establish that all native head-bound routes fail.
 - **A per-head authorization gate is a contingency.** Only if the probes show the simpler route cannot hold the exact-head property on a backend should its gate be designed in detail and split into implementation rows, under the requirements in [section 8](#8-contingency-per-head-authorization-gate).
-- **Native head binding has not been proven by live probes.** No controlled submit/push/cancel/eviction probes were run. Neither GitHub nor Trunk is marked supported for automatic arming. The ledger in [section 9](#9-probe-ledger) remains unobserved, rather than evidence for either implementation choice.
+- **2026-12-08 baseline: native head binding had not been proven by live probes.** At that date no controlled submit/push/cancel/eviction probe had run, neither backend was supported, and the ledger in [section 9](#9-probe-ledger) was unobserved. The 2026-12-11 GitHub results above supersede that baseline only for the exercised cases; they do not establish support or eliminate the gate decision.
 
 ## 1. The property and the two candidates
 
@@ -46,16 +47,18 @@ Both are judged against the same scenarios: a head change between decision and s
 
 ### What was not exercised, and why
 
-No controlled submit, push, cancel or eviction was performed against a real backend.
+The 2026-12-08 read-only pass performed no controlled submit, push, cancel or eviction against a real backend.
 
-- **No isolated repository has either mechanism.** GitHub's merge queue exists only for organization-owned public repositories or Enterprise Cloud. The only scratch repository, `brianduff/checkleft-sandbox`, is a private personal repository with no queue, no Trunk installation, auto-merge off and an unprotected default branch.
-- **Provisioning is an owner action.** Creating an organization repository, adding a merge-queue ruleset, installing the Trunk app and creating a Trunk queue all change account-level settings.
-- **The remaining targets are production.** Probing `mono` or `flunge` would put test entries in the queues real work merges through. The Trunk validation runbook already records that this cannot be done from an unattended session.
-- **Worker sessions cannot create scratch PRs outside the managed path**, and reaching around that with raw API calls would defeat the guard that enforces it.
+- **The 2026-12-08 pass had no isolated repository with either mechanism.** GitHub's merge queue exists only for organization-owned public repositories or Enterprise Cloud. The only scratch repository, `brianduff/checkleft-sandbox`, is a private personal repository with no queue, no Trunk installation, auto-merge off and an unprotected default branch.
+- **Provisioning is an owner action.** Creating an organization repository, adding a merge-queue ruleset, installing the Trunk app and creating a Trunk queue all change account-level settings. On 2026-12-11 the owner-provisioned `spinyfin/merge-probe-gh` was available; `brianduff/merge-probe-trunk` still lacked a working Trunk app/queue.
+- **Production was not a valid substitute.** Probing `mono` or `flunge` would put test entries in the queues real work merges through. The Trunk validation runbook already records that this cannot be done from an unattended session.
+- **Worker sessions cannot create scratch PRs outside the managed path**, and reaching around that with raw API calls would defeat the guard that enforces it. The 2026-12-11 GitHub probes used the Git database REST API rather than `git push` / `jj git push`; that transport limitation is part of the evidence boundary in section 9.2.
 
-### What is needed to close the gap
+The 2026-12-11 run exercised a subset of GitHub's backend contract and no Trunk behavior. It did not involve an isolated Boss engine, even though the probe repositories now provide the GitHub side needed for that next step. Section 9.1 records both the exercised scenarios and the unexercised ones.
 
-A dedicated public repository in the organization with a merge-queue ruleset, a Trunk queue on a dedicated repository reachable with the stored Trunk token, and a sanctioned way for a probe run to open, force-push and submit scratch PRs there. Section 9 lists the probes.
+### What is still needed to close the gap
+
+Complete the remaining GitHub ledger scenarios, a git-protocol push from an external actor, and a mono-equivalent required-check configuration; then run the engine-present and restart cases against a fixture engine that contains only the probe repositories. Trunk needs its GitHub app and queue on `brianduff/merge-probe-trunk`, plus a probe-scoped API key with "Merge and cancel PRs" permission. Until those steps are recorded, the evidence supports only the narrower statements in section 9.2.
 
 ## 3. Configured mechanisms
 
@@ -90,21 +93,21 @@ The engine, the owner and every worker session act on GitHub as the same account
 - The documented removal reasons are CI failure, CI timeout, a user removal, and a branch-protection failure. The webhook's reason enum has no head-changed value **[verified]**. The documentation says nothing about a push to a queued PR.
 - Production cannot fill the gap: the sample has **zero** force-pushes into a live entry. Of 1,853 queue exits (1,447 merged, 289 failed checks, 106 merge conflicts, 5 manual, 4 queue cleared, 2 timeouts), the four manual removals that were followed by a push each precede it by 16 to 53 seconds: something removed the entry first and pushed afterwards. The fifth was a close.
 - An unofficial community report describes a force-pushed queued PR staying queued on stale CI. It is not a GitHub statement and is not relied on here.
-- Whether GitHub evicts, rebuilds or merges the stale group is **[unobserved]**.
+- Whether GitHub evicts, rebuilds or merges the stale group was **[unobserved]** in the 2026-12-08 pass. The 2026-12-11 isolated probes instead found that GitHub refuses REST ref updates while the PR is queued, so no replacement head joined those entries **[probed]**. That observation does not cover every push transport or cancellation/eviction race; see the coverage table in section 9.1.
 
 ### 4.4 Cancellation is PR-scoped, and the engine's command does not reach a queued entry
 
 - `disablePullRequestAutoMerge` and `dequeuePullRequest` take a pull request id only. Neither names a head or an entry **[verified, live schema]**, so a cancel cannot be made conditional on what it is cancelling.
 - The engine's only GitHub cancellation is `gh pr merge --disable-auto` **[verified, merge_when_ready.rs `gh_disarm_auto_merge`]**. No engine code calls `dequeuePullRequest`.
 - `gh` checks queue membership before it looks at `--disable-auto`, reports "already queued to merge", and exits 0 **[verified, `merge.go:214-219`, `543-550`, `167`]**. GitHub's own guide says "You cannot use GitHub CLI to remove a pull request from a merge queue".
-- On a queued PR the engine's disarm therefore does nothing and reports success, and the disarm obligation is recorded as complete **[inference from source; unobserved live]**. This affects today's human-requested merges as well as any automatic one.
+- On a queued PR the engine's disarm therefore does nothing and reports success, and the disarm obligation is recorded as complete **[inference from source; confirmed live on the 2026-12-11 REST/GraphQL probes]**. This affects today's human-requested merges as well as any automatic one.
 - A cancellation can always lose to the merge itself. [disarm_drain.rs](../../engine/merge-poller/src/disarm_drain.rs) already treats "GitHub merged the PR first" as an expected outcome.
 
 ### 4.5 The asynchronous merge endpoint is the nearest native candidate
 
 `PUT /repos/{owner}/{repo}/pulls/{n}/merge-async` accepts `sha` and `merge_action: merge_queue`, and documents: "if the PR is pushed in between the merge being requested and being executed, the merge will be cancelled" ([pulls reference](https://docs.github.com/en/rest/pulls/pulls)). That is the only documented binding that outlives the request.
 
-Include this endpoint in the simpler-route probes alongside GraphQL `enqueuePullRequest` and merge with `expectedHeadOid`. The adapter does not use it, its behaviour for an entry already in the queue is not stated, cancellation remains PR-scoped, and none of it has been observed. Probe 3 in section 9 tests whether its documented binding holds without an authorization gate.
+Include this endpoint in the simpler-route probes alongside GraphQL `enqueuePullRequest` and merge with `expectedHeadOid`. The adapter does not use it. The 2026-12-11 probes found that a stale `sha` was refused and a matching green request returned 202 before enqueue; they did **not** establish the endpoint's behavior on an already-queued PR or an accepted request followed by a push before enqueue ([section 9.1](#91-probe-repository-runbook-and-results-2026-12-11)). Cancellation remains PR-scoped.
 
 ## 5. Contract evidence: Trunk
 
@@ -133,7 +136,7 @@ These findings describe the inspected adapters, not the candidate head-bound rou
 | Eviction followed by repair                    | Existing paths can re-arm new heads with the shared token **[verified source]**.          | Poller resubmits by PR number **[verified source]**.                                                                  |
 | Engine downtime with a replacement head        | Persistent auto-merge may proceed; queued-entry behavior **[unobserved]**.                | Documented route proceeds on the new head; controlled downtime test **[unobserved]**.                                 |
 
-The 2026-12-11 probes settled the GitHub **[unobserved]** cells: a push while queued or testing is refused, `--disable-auto` is a no-op on a queued PR, and an armed auto-merge merges a later head with no engine present. See section 9.1. The Trunk cells are unchanged.
+The 2026-12-11 probes narrowed the GitHub cells for the exercised backend-only REST path: a queued push was refused, `--disable-auto` was a no-op on a queued PR, and an armed auto-merge merged a later head with no engine present. They did not exercise eviction/resubmission, force-push reuse after invalidation, an engine restart, or a cancellation landing race. The Trunk cells are unchanged. The coverage table in section 9.1 is authoritative for the remaining gaps.
 
 ## 7. Selected experiment: head-bound submission and cancel on push
 
@@ -163,7 +166,7 @@ If the contingency is triggered, its own validation must cover required-status t
 
 ## 9. Probe ledger
 
-**The 2026-12-08 list below is the plan. Results are in [section 9.1](#91-results-2026-12-11); GitHub probes 1 to 4, 8 and 9 ran there, and the Trunk probes remain unobserved.** Use dedicated repositories with no production work. Each run records repository settings/API version, PR, original and replacement commits, submission/cancel payloads and responses, queue identity and state, timestamps, checks, final merged head/contribution, and cleanup. Repeat races at controlled checkpoints and report counts and every outcome, not only successful examples. No authorization gate is installed for these probes.
+**The 2026-12-08 list below is the plan. Results are in [section 9.1](#91-probe-repository-runbook-and-results-2026-12-11). The 2026-12-11 run exercised only the cases explicitly recorded there; GitHub probes 3 and 8 are incomplete, probe 9 is only a no-engine auto-merge observation, and Trunk probes 5 to 9 remain unobserved.** Use dedicated repositories with no production work. Each run records repository settings/API version, PR, original and replacement commits, submission/cancel payloads and responses, queue identity and state, timestamps, checks, final merged head/contribution, and cleanup. Repeat races at controlled checkpoints and report counts and every outcome, not only successful examples. No authorization gate is installed for these probes.
 
 1. **GitHub, head-bound submit.** Exercise `enqueuePullRequest` and merge with `expectedHeadOid` on a queue-required branch. Try both matching and stale heads and a push between decision and request. Record acceptance/rejection and the selected queue entry; do not substitute persistent auto-merge for either candidate.
 2. **GitHub, push after submission.** Push and force-push with write access while checks are pending, while queued, while group checks run, and near landing. For each API, record whether the entry is evicted, rebuilt on the new head, or merges the old/new head. Start with engine cancellation paused, then repeat with cancel on push enabled.
@@ -175,16 +178,79 @@ If the contingency is triggered, its own validation must cover required-status t
 8. **Both backends, reuse and base advance.** Force-push back to an earlier accepted SHA after invalidation, exercise eviction/resubmission, and advance the base. Verify that replacement heads require fresh qualification/submission and that base rebuilds preserve only the reviewed PR contribution.
 9. **Both backends, restart.** Pause the engine with a submitted request or queued entry, push a new head, and record the backend's result before restart. Restart and observe reconciliation and cancellation. A replacement head must not merge while the engine is absent; reconciliation alone cannot establish backend protection.
 
-### 9.1 Results (2026-12-11)
+### 9.1 Probe-repository runbook and results (2026-12-11)
 
-#### Setup and method
+This section is the probe-repository runbook. The separate `merge-backend-probe-repositories.md` deliverable is folded in here: repository settings, isolated-engine access and reset steps are below, followed by the dated evidence. Keeping the procedure beside the results makes the evidence boundary visible; no standalone runbook ships in this PR.
 
-- **GitHub repository:** `spinyfin/merge-probe-gh` (public, organization-owned). Its "Merge Queue" ruleset copies mono's: squash, `ALLGREEN`, build 5, merge 1 to 5, 5-minute wait, 60-minute check timeout, no bypass actors. It also requires the GitHub Actions check `check`, which runs on `pull_request` and `merge_group` and sleeps 90 seconds. The `PROBE_SLEEP` variable was never set. Merge groups landed about 115 to 135 seconds after they were first observed.
-- **Trunk repository:** `brianduff/merge-probe-trunk` (private). Classic protection requires `check` with `enforce_admins`, and `check` also runs on `trunk-merge/**` pushes.
+#### Repository settings
+
+- **GitHub repository:** `spinyfin/merge-probe-gh` (public, organization-owned). Its "Merge Queue" ruleset uses squash, `ALLGREEN`, build 5, merge 1 to 5, 5-minute wait, 60-minute check timeout, and no bypass actors. It also requires the GitHub Actions check `check`, which runs on `pull_request` and `merge_group` and sleeps 90 seconds. The `PROBE_SLEEP` variable was never set. Merge groups landed about 115 to 135 seconds after they were first observed.
+- **The probe does not copy mono's required-check mechanism.** Read-only queries on 2026-12-11 (`gh api repos/spinyfin/mono/rules/branches/main`, `gh api repos/spinyfin/mono/branches/main/protection`, and the equivalent `rules/branches/main` query on `spinyfin/merge-probe-gh`) showed that mono's merge-queue and pull-request rules match the probe ruleset, but mono's three required checks are **classic branch-protection status checks** (`buildkite/mono/mac-app-build`, `buildkite/mono/checks`, and `buildkite/mono/bazel-build-test`, app id 805657, `enforce_admins: false`). The probe's `check` is a **ruleset required status check** instead. Results therefore cannot be generalized to mono's configuration without a separate confirmation.
+- **Trunk repository:** `brianduff/merge-probe-trunk` (private). Classic protection requires `check` with `enforce_admins`, and `check` also runs on `trunk-merge/**` pushes. The Trunk app and queue were not operational there during this pass.
+- **No authorization gate or production target is used.** Do not probe `spinyfin/mono` or `brianduff/flunge`, do not install an authorization app/status for these native-binding probes, and re-read the settings before each session so the result has a dated baseline.
+
+#### Isolated-engine access
+
+The 2026-12-11 results were backend-only: **no Boss engine was involved**. The following is the access procedure for the remaining engine-present, cancellation and restart cases; it was not exercised in this pass.
+
+Start a fresh fixture engine with worker pools off and a unique socket. The non-production `--socket-path` puts the engine in test-fixture mode, deriving its database, events socket, pid file and control token from that path:
+
+```sh
+ENGINE_SOCKET="/tmp/boss-merge-probe-$(uuidgen).sock"
+env -u BOSS_EVENTS_SOCKET \
+  BOSS_WORKER_POOL_SIZE=0 \
+  BOSS_AUTOMATION_POOL_SIZE=0 \
+  BOSS_REVIEW_POOL_SIZE=0 \
+  BOSS_ATTACHMENT_PORT=0 \
+  bazel run //tools/boss/engine/core:engine -- --socket-path "$ENGINE_SOCKET"
+```
+
+In another shell, point every client explicitly at that same socket and create only the probe products in the fixture database. Use the slug returned by `product create`:
+
+```sh
+boss --socket-path "$ENGINE_SOCKET" --no-engine-autostart \
+  product create --name merge-probe-gh \
+  --repo git@github.com:spinyfin/merge-probe-gh.git --no-autostart
+boss --socket-path "$ENGINE_SOCKET" --no-engine-autostart \
+  product set-merge-mechanism <github-probe-slug> --mechanism direct
+boss --socket-path "$ENGINE_SOCKET" --no-engine-autostart \
+  product show <github-probe-slug>
+```
+
+For Trunk, repeat with `git@github.com:brianduff/merge-probe-trunk.git`, set `trunk_queue`, and use `boss --socket-path "$ENGINE_SOCKET" engine trunk set-token` only with a probe-scoped key that has the "Merge and cancel PRs" permission. If the fixture cannot isolate that credential from the production key, stop instead of reading or reusing the production secret. Confirm `boss --socket-path "$ENGINE_SOCKET" engine trunk status` before submitting.
+
+The fixture database contains only products created in it, but the engine still has the host account's GitHub access; it can reach any repository that account can reach. The probe-repository restriction is an operational boundary, not a sandbox. Never register `spinyfin/mono` or `brianduff/flunge` in the fixture, never launch the installed production app or engine, and do not set `CUBE_DATA_DIR` or other runtime overrides to production locations. For app inspection, use the isolated capture recipe with `BOSS_SOCKET_PATH="$ENGINE_SOCKET"` and `BOSS_ENGINE_AUTOSTART=0`. See the [isolated-engine investigation](isolated-second-boss-instance-e2e-testing-2026-10-09.md) for the full path-isolation boundary.
+
+#### Reset procedure
+
+Preserve the probe PR and its timeline as evidence; reset by creating a fresh scenario, not by rewriting `main`.
+
+1. **Withdraw backend state.** For any open probe PR, call `dequeuePullRequest` if it has a `mergeQueueEntry`, and `disablePullRequestAutoMerge` if it has an `autoMergeRequest`. Read back `mergeQueueEntry: null`, `autoMergeRequest: null`, no subsequent merge, and no automatic re-entry. A successful mutation response alone is not enough.
+2. **Close the scratch PR.** Record why it was closed. Delete its uniquely named head branch only after it is no longer queued, using `gh api -X DELETE repos/<owner>/<probe-repo>/git/refs/heads/<branch>`. Merged branches may already be deleted by repository policy; closed-PR branches are not.
+3. **Verify the baseline.** Confirm the probe repository has no unintended open scratch PR or queue entry, and re-read `rules/branches/main` (plus classic `branches/main/protection` for Trunk) to confirm that settings match the recorded baseline. Never change `main`, required checks or queue rules to make a scenario pass.
+4. **Start the next scenario from a unique branch.** Create it from the current `main`, record base and head SHAs, and leave prior probe commits and PRs intact. For the eviction/resubmission case, do not substitute a manual dequeue for an actual eviction.
+5. **Reset an engine fixture separately.** Stop only the fixture process identified by the pid derived from its unique socket path, discard only that fixture's temporary directory and database, and use a new socket path for the next run. Never clean up the production engine, production database, or the default Cube state.
+
+#### 2026-12-11 method
+
 - **Actor and transport:** every call used the owner's account, which is a repository admin and is the same token the engine and workers use. Commits were created and pushed with the Git database REST API (`POST git/blobs`, `git/trees` and `git/commits`, then `PATCH git/refs/heads/<branch>`, with `force: true` for force-pushes). Merge actions used GraphQL `enqueuePullRequest`, `mergePullRequest`, `enablePullRequestAutoMerge`, `disablePullRequestAutoMerge` and `dequeuePullRequest`, REST `PUT pulls/{n}/merge-async`, and `gh` 2.92.0 for `gh pr merge --disable-auto`. Observation polled the PR's `mergeQueueEntry`, head, check rollup and timeline, plus the `gh-readonly-queue/*` refs, every 4 to 12 seconds.
-- **No engine was involved.** Neither repository is registered with Boss, so every result describes the backend alone. That is also the restart-like gap of probe 9: nothing cancelled or reconciled anything.
+- **No engine was involved.** Neither repository was registered with Boss, so every result describes the backend alone. That is also the restart-like gap of probe 9: nothing cancelled or reconciled anything. It is **not** an engine restart test.
 - **Not exercised:** git-protocol pushes (`git push` and `jj git push`), because worker sessions may not run them. The refusals below came from the REST ref update. Their message cites protected-branch enforcement, which GitHub applies server-side to every push **[inference]**. Mono production history agrees with this: section 4.3 found zero force-pushes into a live entry, and the manual removals there always came before the push. Each scenario ran once unless a count is given.
 - **Operational note for future probes:** 4-second polling with a full timeline query exhausted the account's GraphQL quota from about 06:45 to 06:50Z. That quota is shared with the production engine. The later runs polled every 12 seconds with a smaller query and stayed inside the quota. Poll no faster than that.
+
+#### Coverage against the ledger
+
+| Ledger item | Exercised and recorded                                                                                                       | Not exercised or not complete                                                                                                                      | Status                             |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
+| 1           | Matching/stale `enqueuePullRequest`, matching/stale `mergePullRequest`, and a push between the reviewed head and submission. | None of the listed submission variants beyond the direct-merge route rejecting on a queue-required branch.                                         | Covered for the backend REST path. |
+| 2           | Six REST ref updates/force-pushes across `QUEUED`, `AWAITING_CHECKS`, 39 s before landing, and a second queue position.      | Git-protocol/external-actor push, candidate-path checks-pending push, engine cancel-on-push, and repeated timings.                                 | Partial.                           |
+| 3           | Stale `sha`, matching green `merge-async`, and a request while the required check was pending.                               | Asynchronous submission on an already-queued PR; an accepted request followed by a push before enqueue.                                            | Partial.                           |
+| 4           | Three `dequeuePullRequest` removals, queued no-op behavior for both auto-merge disarm calls, and pending auto-merge disarm.  | A cancellation that races a landing merge, repeated timings, and late cancellation after resubmission.                                             | Partial.                           |
+| 8           | Base advance (#21), plus force-push attempts against still-locked entries (#10/#11).                                         | Force-push back to an earlier accepted SHA **after invalidation**, actual eviction, and resubmission/reuse after dequeue. #14 was not resubmitted. | Partial.                           |
+| 9           | A replacement head merged through persistent auto-merge with no engine present (#16).                                        | Engine-present queue submission, pause/restart reconciliation, and post-restart cancellation.                                                      | Partial; not a restart test.       |
+| 5, 6, 7     | None.                                                                                                                        | All Trunk submission, push and cancellation cases.                                                                                                 | Unobserved.                        |
+
+**Scope disposition (2026-12-11):** the unexercised GitHub scenarios are deferred live-probe work, not passing evidence. This includes the item 3 async cases (already-queued PR and push after acceptance but before enqueue), item 8 force-push/reuse after invalidation and actual eviction/resubmission, the remaining cancellation/restart races, git-protocol pushes, and a mono-equivalent required-check configuration. #10/#11 do not test reuse after invalidation because their force-pushes were refused while the entries remained locked; #14 does not test resubmission because it was only dequeued and pushed. The Trunk scenarios remain separately blocked by the missing app/queue and probe-scoped credential. Neither deferral counts toward backend qualification.
 
 #### GitHub: head-bound submission (probes 1 and 3)
 
@@ -235,7 +301,7 @@ So `dequeuePullRequest` is the only call that withdrew a queued entry, and it di
 
 #### Trunk: no probe ran
 
-- **The Trunk app is not acting on the test repository.** A `/trunk merge` comment on `brianduff/merge-probe-trunk#1` at 06:43:16Z (head `7366f3bc`, `check` green) got no bot reply and created no `trunk-merge/*` branch, and still had neither more than an hour later. That head has check suites from `github-actions` and two Buildkite apps but none from `trunk-io`. Flunge PR heads have a `trunk-io` suite and a `trunk-io[bot]` reply.
+- **The Trunk app is not acting on the test repository.** A `/trunk merge` comment on `brianduff/merge-probe-trunk#1` at 06:43:16Z (head `7366f3bc`, `check` green) got no bot reply and created no `trunk-merge/*` branch. A final read at 2026-12-11T08:17:27Z, 1 hour 34 minutes after the comment, still returned only the owner's comments from `repos/brianduff/merge-probe-trunk/issues/1/comments` and no `trunk-io` check suite from `repos/brianduff/merge-probe-trunk/commits/7366f3bc/check-suites`. This was the final Trunk read in this pass. The head has check suites from `github-actions` and two Buildkite apps but none from `trunk-io`. Flunge PR heads have a `trunk-io` suite and a `trunk-io[bot]` reply.
 - **No API route was available.** The Trunk API key lives in the engine's keychain, and `boss engine trunk status` lists only the Flunge queue. The probe session had no key, and reading the engine's secret was out of bounds.
 - **Cleanup:** PR #1 was briefly closed at 06:57:46Z and then reopened at 06:57:53Z, so it is available for a smoke test. Its `/trunk merge` comment remains.
 - **Trunk probes 5 to 9 remain unobserved.** To run them, install the Trunk GitHub app on `brianduff/merge-probe-trunk`, create a Trunk queue for its `main`, and give a probe session a key with the "Merge and cancel PRs" permission, or run the API calls from the owner's session.
@@ -246,21 +312,23 @@ All GitHub probe PRs (#2 to #21) are merged or closed. Merged branches were dele
 
 ### 9.2 Conclusion per backend
 
-**GitHub: the simpler route holds the exact-head property. No authorization gate is needed.** The route that holds is `enqueuePullRequest` with `expectedHeadOid` set to the reviewed head, called only after required checks have passed on that head. `merge-async` with `sha` and `merge_action: merge_queue` behaved the same way in the runs above. The property rests on three probed facts. Submission refuses a stale head. GitHub refuses every push and force-push to a queued PR's branch, so no replacement head can join the entry. Neither queue route accepts a PR whose required checks are still pending, so no armed window exists. Engine behaviour required for this:
+**GitHub: the exercised REST queue path held the exact-head property in the probe repository; backend qualification and the gate decision remain open.** The exercised route was `enqueuePullRequest` with `expectedHeadOid` set to the reviewed head, called only after required checks had passed on that head. The narrower conclusion rests on three observations: submission refused a stale head; GitHub refused every REST ref update and force-push to a queued PR's branch; and neither queue route accepted a PR while its required checks were pending in these runs. `merge-async` with `sha` and `merge_action: merge_queue` showed the same submission-time mismatch refusal and green-check enqueue behavior. These observations do not cover the unexercised cases in [section 9.1](#91-probe-repository-runbook-and-results-2026-12-11), including the async endpoint on an already-queued PR and a push after acceptance but before enqueue.
+
+Engine requirements and open questions from this evidence:
 
 - **Never arm auto-merge for automatic intent.** `enablePullRequestAutoMerge` and `gh pr merge --auto` bind the head only at arming, and `merge-probe-gh#16` merged a later head with no engine present. Automatic intent waits for green checks on the reviewed head and then enqueues.
-- **No cancel-on-push timer is needed for queued entries,** because the push is refused. The only remaining window is between the decision and the enqueue call, and `expectedHeadOid` closes it.
+- **Keep engine cancellation and writer exclusion in the design.** REST pushes to queued entries were refused, but that does not establish the behavior of git-protocol or external-actor pushes, an accepted asynchronous request before enqueue, or cancellation/restart races. `expectedHeadOid` closes the submission-time head mismatch; it is not evidence for those other windows.
 - **Cancel with `dequeuePullRequest` and confirm the removal** by reading `mergeQueueEntry: null` and a `RemovedFromMergeQueueEvent`. Replace the engine's `gh pr merge --disable-auto` for queued PRs, including human-intent disarm; it exits 0 and leaves the entry.
-- **Treat a dequeue as final for that head.** After a dequeue, a push is accepted and GitHub did not re-queue the PR on its own in the 5 minutes watched. A new head needs fresh qualification and a fresh submission.
+- **Treat a dequeue as final for that head in the exercised path.** After a dequeue, a push was accepted and GitHub did not re-queue the PR on its own in the 5 minutes watched. A new head needs fresh qualification and a fresh submission. The late-cancel/resubmission case remains unexercised.
 - **Expect worker pushes to fail while a PR is queued.** A revision or conflict fix must dequeue first, and that ends the automatic submission.
 
-Residual GitHub risks: git-protocol pushes were not exercised (the refusal is server-side protected-branch enforcement, **[inference]**). Apart from the 6 refused pushes and 3 dequeues, each timing ran once. A cancel that loses to a landing merge was not observed. The probe repository requires its check through a ruleset, while mono requires classic statuses, so the "refused while checks pending" result should be confirmed against mono's configuration before relying on it. Re-check mono's settings before enabling automatic arming.
+Residual GitHub limits: git-protocol pushes were not exercised (the refusal is server-side protected-branch enforcement, **[inference]**). Apart from the 6 refused pushes and 3 dequeues, each timing ran once. A cancel that loses to a landing merge was not observed. The probe repository requires its check through a ruleset, while mono's three required checks are classic branch-protection status checks, as recorded with the read-only API queries in [Repository settings](#repository-settings); the mono-equivalent configuration was not exercised. Consequently these results pass only the exercised REST ref-update path in the probe repository. Removing the contingency gate remains pending the outstanding ledger scenarios, a git-protocol/external-actor push, repeated race timings, and confirmation against mono's required-check configuration. Re-check mono's settings before enabling automatic arming.
 
 **Trunk: unproven, and not supported for automatic arming.** No live probe ran. The verified contract in section 5 still applies: submission carries no head, and a push returns the entry to `notReady` and tests the new head. On that contract the simpler route cannot hold the exact-head property on Trunk. Per section 7 that would trigger the contingency gate for Trunk only, but this evidence is documentary, not a passing or failing probe. Run Trunk probes 5 to 9 once the app and an API key are available, before designing the gate or admitting Trunk.
 
 ## 10. Residual risks
 
-- **Native binding is unproven on Trunk.** A request-time comparison alone does not establish protection after submission. On GitHub, the 2026-12-11 probes showed that the queue's branch lock supplies that protection for enqueued PRs, while auto-merge does not (section 9.2).
+- **Native binding is unproven on Trunk.** A request-time comparison alone does not establish protection after submission. On GitHub, the 2026-12-11 probes showed that the queue's branch lock refused REST ref updates to enqueued PRs, while auto-merge did not preserve the armed head (section 9.2). The remaining transports, queue cases and mono-equivalent configuration stay open.
 - **Polling can lose a race.** Cancel on push complements backend refusal/eviction; it cannot protect an unattended queue by itself.
 - **A merge already committed cannot be recalled.** Probe timelines must distinguish that case from cancellation that reported success without taking effect.
 - **Cancellation is PR-scoped in the inspected APIs.** Serialize attempts and probe delayed cancel/resubmit races before claiming reliable withdrawal.
@@ -269,6 +337,8 @@ Residual GitHub risks: git-protocol pushes were not exercised (the refusal is se
 
 ## 11. Implementation boundary
 
-The 2026-12-11 probes completed the GitHub half of section 9. Running the Trunk half is the remaining probe work, once the Trunk app acts on the test repository and a probe session has an API key. The design's admission entry depends on that evidence and includes the proven head-bound submission path, engine-side cancel on push, and confirmation of queue removal. On GitHub the proven path is green-checks-then-`enqueuePullRequest` with `expectedHeadOid`, and cancellation is `dequeuePullRequest` with confirmed removal (section 9.2). The source finding that `gh pr merge --disable-auto` reports success without withdrawing a queued entry, now confirmed live, must be addressed by that cancellation path, including its existing human-intent use.
+The 2026-12-11 probes completed only a backend-only subset of GitHub's section 9 ledger. The outstanding GitHub scenarios are explicitly deferred live-probe work, not passing evidence: they include item 3 (an already-queued PR and a push after acceptance but before enqueue), item 8 (force-push reuse after invalidation and actual eviction/resubmission), cancellation/restart races, git-protocol pushes, and a mono-equivalent required-check configuration. Trunk probes 5 to 9 also remain unrun because the Trunk app does not act on the test repository and a probe session has no API key.
+
+The design's admission entry remains blocked for both backends until the relevant evidence is complete. For GitHub, the candidate route to validate is green-checks-then-`enqueuePullRequest` with `expectedHeadOid`; cancellation requires `dequeuePullRequest` with observed removal, and the contingency-gate decision remains open pending the limitations in section 9.2. The source finding that `gh pr merge --disable-auto` reports success without withdrawing a queued entry, now confirmed live, must be addressed by that cancellation path, including its existing human-intent use.
 
 The engine-issued status crate, GitHub gate binding and Trunk gate enforcement are only possible contingency work under section 8. Do not schedule or implement them until probe evidence requires a gate for the affected backend. This investigation and design amendment change no runtime behavior or repository settings.

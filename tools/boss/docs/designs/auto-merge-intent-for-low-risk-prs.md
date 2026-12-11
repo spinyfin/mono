@@ -3,6 +3,7 @@
 - Date: 2026-12-08
 - Status: proposed; initial criteria and implementation boundaries await design review
 - Amendment (2026-12-08): the selected next step is isolated live probes of the simpler head-bound submission route; see [Selected next step: live backend probes](#selected-next-step-live-backend-probes) and the [backend head contract investigation](../investigations/auto-merge-backend-head-contract.md). The per-head authorization gate is a contingency, not part of the active implementation breakdown
+- Amendment (2026-12-11): backend-only GitHub probes exercised the simpler route in the dedicated probe repository. They support only the recorded REST/ref-update scenarios: asynchronous queue cases, reuse after invalidation, git-protocol pushes, and a mono-equivalent required-check configuration remain open. Trunk remains unprobed and unsupported. Neither backend is qualified for automatic arming yet; see the [dated probe results and limitations](../investigations/auto-merge-backend-head-contract.md#91-probe-repository-runbook-and-results-2026-12-11).
 - Project: Auto merge intent for low-risk PRs
 - Source baseline: `9697ee79` on `main`; source references below describe that revision
 - Related contracts: [merge intent](../merge-intent.md), [attention lifecycle](../attention-lifecycle.md), [coordinator guidance](../coordinator-product-guidance.md)
@@ -151,7 +152,7 @@ Run the [probe ledger](../investigations/auto-merge-backend-head-contract.md#9-p
 
 For **each backend**, the probes must establish whether a head-bound submit exists, whether a push after submission evicts the entry, rebuilds it on the new head, or merges the old/new head, and whether cancellation takes effect reliably. Include checks-pending, queued, testing and landing windows; record the submitted, observed and actually merged heads. A queue that silently rebuilds and merges a replacement head does not satisfy the hypothesis.
 
-The investigation identifies shortcomings in the **existing adapters**, including persistent GitHub auto-merge and PR-only Trunk submission. Those findings do not prove the candidate route. **Native head binding has not been proven by live probes, and neither backend is supported for automatic arming.** Keep that diagnostic until the relevant backend's evidence establishes the exact-head property. Do not invent a Trunk expected-head field, fall back to unpinned GitHub auto-merge, or change merge mechanisms to escape a required queue.
+The investigation identifies shortcomings in the **existing adapters**, including persistent GitHub auto-merge and PR-only Trunk submission. Those findings do not prove the candidate route. The 2026-12-11 isolated probes now provide partial evidence: the exercised GitHub REST/ref-update path held the exact-head property in the dedicated probe repository, while Trunk was not exercised. GitHub is **not yet supported for automatic arming** because the asynchronous queue cases, reuse after invalidation/eviction, repeated cancellation and restart races, git-protocol pushes, and mono-equivalent required-check configuration remain open ([section 9.1](../investigations/auto-merge-backend-head-contract.md#91-probe-repository-runbook-and-results-2026-12-11)). **Trunk remains unproven and unsupported.** Keep the contingency-gate decision open for each backend until its remaining evidence is recorded. Do not invent a Trunk expected-head field, fall back to unpinned GitHub auto-merge, or change merge mechanisms to escape a required queue.
 
 #### Contingency: per-head authorization gate only if probes require it
 
@@ -229,7 +230,7 @@ Before enforce mode, exercise the genuine isolated-engine → coordinator → CL
 ## Risks / open questions
 
 - **Owner review of criteria:** 8 files / 200 lines, the four allowed categories, `trivial`/`small`, exclusion of repaired chains, and default-off activation are concrete recommendations. They trade coverage for a narrower initial risk surface; the observation report must show how many useful PRs they admit. No numeric confidence score is proposed as an override.
-- **Backend contract:** the simpler head-bound route is unproven on both backends. The selected next step is live submit/push/cancel probing, including downtime, rather than assuming either the existing adapters or a gate provide the property. A backend that fails those probes remains unavailable while the contingency is designed and validated; an unpinned path is not a fallback.
+- **Backend contract:** GitHub's exercised REST queue path passed the recorded exact-head checks, but asynchronous queue cases, reuse after invalidation/eviction, git-protocol pushes, repeated race timings, and a mono-equivalent required-check configuration remain open. Trunk is unprobed. Neither backend is supported for automatic arming yet. The selected next step is to finish the per-backend submit/push/cancel ledger, including downtime, before making the gate decision; an unpinned path is not a fallback.
 - **Correlated agent mistakes:** background coordination and review may share a model family. The coordinator is an extra risk judgment, not an independent proof; strict deterministic bounds and owner-visible reasons remain essential. Separate-agent topology by itself does not establish independent reasoning.
 - **Content disguised as harmless:** test helpers, comments inside strings, security instructions in docs, and misleading dashboard labels can be dangerous in allowed paths. The rubric must decline uncertain classifications; the observation review should actively include these counterexamples.
 - **Distributed cancellation:** owner veto and kill-switch changes cannot roll back a backend merge already committed. The UI must distinguish locally revoked authority from confirmed external cancellation; retries must not erase that distinction.
@@ -333,21 +334,20 @@ Scope: Run the probe ledger from the backend head contract investigation against
 
 **Major deliverables:**
 
-1. A runbook for the probe repositories: required settings, how an isolated engine reaches them, and how to reset them.
-2. A dated ledger for each backend answering whether head-bound submit exists, whether a push after submission evicts, rebuilds, or merges the old/new head, and whether cancel takes effect reliably, including request races, force-push reuse, base advance and restart.
+1. A probe-repository runbook folded into [investigation section 9.1](../investigations/auto-merge-backend-head-contract.md#91-probe-repository-runbook-and-results-2026-12-11), with no standalone runbook file: required settings, isolated-engine access, and reset steps live beside the dated results they govern.
+2. A dated ledger for each backend answering whether head-bound submit exists, whether a push after submission evicts, rebuilds, or merges the old/new head, and whether cancel takes effect reliably, including request races, force-push reuse, base advance and restart. Explicitly distinguish exercised, partial, unobserved, and deferred cases.
 3. A conclusion per backend on the simpler route. If it cannot hold the exact-head property, amend the contingency with the detailed gate design and appropriately sized implementation rows before dependent admission work starts for that backend. An inconclusive probe leaves support unproven.
 
 **Likely changed files:**
 
-- `tools/boss/docs/runbooks/merge-backend-probe-repositories.md` (new)
 - `tools/boss/docs/investigations/auto-merge-backend-head-contract.md`
 - `tools/boss/docs/designs/auto-merge-intent-for-low-risk-prs.md`
 
-Estimated size: ~3 files / ~450 changed lines
+Estimated size: ~2 files / ~450 changed lines
 
 Effort hint: medium
 
-Dependencies: Establish merge-backend head and cancellation guarantees
+Dependencies: Establish merge-backend head and cancellation guarantees. The 2026-12-11 backend-only GitHub results are partial and do not complete this entry: item 3, item 8 and several race/restart cases remain deferred, and Trunk probes 5 to 9 are unobserved. No dependent admission work is qualified for either backend.
 
 Scope: in-scope
 
