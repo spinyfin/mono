@@ -699,7 +699,6 @@ pub struct GatekeeperEvent {
     pub started_at: Option<String>,
     /// Enriched on digest/detail reads; absent when the subject has no stored identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
     pub subject: Option<GatekeeperSubject>,
 }
 
