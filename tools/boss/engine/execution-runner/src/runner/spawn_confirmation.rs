@@ -60,19 +60,26 @@ use crate::work::WorkDb;
 /// launcher is running, [`LAUNCHER_READY_TIMEOUT`] bounds the rest of the wait.
 pub(crate) const COMPOSER_READY_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How long a launcher that has reached its own deadline may be starved of
+/// CPU before the engine stops waiting for its verdict. The launcher remains
+/// the owner of CLI-start timing; this is only the dead-launcher backstop.
+pub(crate) const LAUNCHER_EXIT_GRACE: Duration = Duration::from_secs(15);
+
 /// How long spawn waits, from first seeing the launcher running, for it to
 /// record the composer ready or its own failure. The launcher forks the CLI as
 /// soon as it starts and gives it [`STAGE_TIMEOUT`] from that fork before it
 /// fails with the screen the CLI was showing, so the engine outwaits that
-/// budget instead of cutting it short. The extra 15 s covers a launcher
-/// starved of CPU between its deadline and writing the record; a launcher
-/// killed without a record is still failed here.
+/// budget instead of cutting it short. [`LAUNCHER_EXIT_GRACE`] covers a
+/// launcher starved of CPU between its deadline and writing the record; a
+/// launcher killed without a record is still failed here.
 ///
-/// The CLI's own startup sits inside this wait (Kiro, for one, unpacks its
-/// Node runtime into each run's private runtime directory before it draws a
-/// composer), so a window measured from pane start alone failed CLIs that the
-/// launcher was still correctly waiting for.
-pub(crate) const LAUNCHER_READY_TIMEOUT: Duration = Duration::from_secs(STAGE_TIMEOUT.as_secs() + 15);
+/// The CLI's own startup sits inside this wait: Kiro unpacks its Node runtime
+/// into each run's private runtime directory before it draws a composer. The
+/// wait is therefore bounded from the launcher's start rather than from pane
+/// creation, and the launcher-running to composer-ready duration is logged so
+/// field evidence can show whether the launcher's budget is sufficient.
+pub(crate) const LAUNCHER_READY_TIMEOUT: Duration =
+    Duration::from_secs(STAGE_TIMEOUT.as_secs() + LAUNCHER_EXIT_GRACE.as_secs());
 
 /// How long spawn may wait after the driver is up for the first
 /// driver-originated hook / session event, for **hook-callback** drivers
@@ -258,6 +265,21 @@ enum ComposerWait {
     TimedOut,
 }
 
+/// Poll an in-flight pane capture for at most `within`, retaining it when it is
+/// still pending. Returns `None` both when no capture exists and when it did
+/// not finish in time.
+async fn capture_result_within<F>(capture: &mut Option<std::pin::Pin<Box<F>>>, within: Duration) -> Option<bool>
+where
+    F: std::future::Future<Output = bool>,
+{
+    let ready = {
+        let pending = capture.as_mut()?;
+        tokio::time::timeout(within, pending).await.ok()?
+    };
+    *capture = None;
+    Some(ready)
+}
+
 /// The two spawn-time start waits, with the launcher's records as a third
 /// source of evidence beside the pane and the driver's hooks.
 ///
@@ -286,24 +308,39 @@ where
     let elapsed_ms = || started.elapsed().as_millis() as u64;
     let composer = async {
         let mut deadline = started + bounds.composer;
-        let mut launcher_seen = false;
+        let mut launcher_running_at = None;
+        let mut capture = None;
         loop {
             let progress = launcher();
-            if progress == LauncherStartup::ComposerReady {
-                return ComposerWait::Ready;
-            }
-            // A stalled capture is cut off at the current deadline.
-            if tokio::time::timeout_at(deadline, composer_ready())
-                .await
-                .unwrap_or(false)
-            {
-                return ComposerWait::Ready;
-            }
             match progress {
-                LauncherStartup::Failed => return ComposerWait::LauncherFailed,
-                LauncherStartup::Running if !launcher_seen => {
-                    launcher_seen = true;
-                    deadline = deadline.max(tokio::time::Instant::now() + bounds.launcher);
+                LauncherStartup::ComposerReady => {
+                    let now = tokio::time::Instant::now();
+                    tracing::info!(
+                        run_id,
+                        driver = driver_name,
+                        elapsed_ms = elapsed_ms(),
+                        launcher_running_to_composer_ready_ms =
+                            launcher_running_at.map(|at| now.duration_since(at).as_millis() as u64),
+                        "launcher reported composer ready; ending composer wait",
+                    );
+                    return ComposerWait::Ready;
+                }
+                LauncherStartup::Failed => {
+                    if capture.is_none() {
+                        capture = Some(Box::pin(composer_ready()));
+                    }
+                    // Pane evidence wins when a capture is already available or
+                    // finishes promptly; a stalled capture must not hide the
+                    // launcher's failure.
+                    if capture_result_within(&mut capture, bounds.poll).await == Some(true) {
+                        return ComposerWait::Ready;
+                    }
+                    return ComposerWait::LauncherFailed;
+                }
+                LauncherStartup::Running if launcher_running_at.is_none() => {
+                    let now = tokio::time::Instant::now();
+                    launcher_running_at = Some(now);
+                    deadline = deadline.max(now + bounds.launcher);
                     tracing::info!(
                         run_id,
                         driver = driver_name,
@@ -314,11 +351,39 @@ where
                 }
                 _ => {}
             }
+            // Keep the same in-flight capture across launcher polls. Dropping
+            // and restarting it would multiply tmux captures and still let a
+            // slow capture hide launcher progress.
+            if capture.is_none() {
+                capture = Some(Box::pin(composer_ready()));
+            }
             let now = tokio::time::Instant::now();
             if now >= deadline {
+                // Preserve pane evidence that completed at the deadline.
+                if capture_result_within(&mut capture, Duration::ZERO).await == Some(true) {
+                    return ComposerWait::Ready;
+                }
                 return ComposerWait::TimedOut;
             }
-            tokio::time::sleep(bounds.poll.min(deadline - now)).await;
+            let next_poll = deadline.min(now + bounds.poll);
+            let result = {
+                let pending = capture.as_mut().expect("capture initialized above");
+                tokio::select! {
+                    biased;
+                    ready = pending => Some(ready),
+                    _ = tokio::time::sleep_until(next_poll) => None,
+                }
+            };
+            if let Some(ready) = result {
+                capture = None;
+                if ready {
+                    return ComposerWait::Ready;
+                }
+                let now = tokio::time::Instant::now();
+                if now < deadline {
+                    tokio::time::sleep(bounds.poll.min(deadline - now)).await;
+                }
+            }
         }
     };
     // Poll signals independently: a stuck tmux capture must not hide a hook.

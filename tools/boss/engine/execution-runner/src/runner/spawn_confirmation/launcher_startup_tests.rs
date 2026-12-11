@@ -32,6 +32,21 @@ fn launcher_reporting(after: Duration, then: LauncherStartup) -> impl FnMut() ->
     }
 }
 
+/// A launcher that reports `states` at their elapsed-time offsets, starting
+/// as `NotStarted` before the first offset.
+fn launcher_timeline(states: &[(u64, LauncherStartup)]) -> impl FnMut() -> LauncherStartup {
+    let started = tokio::time::Instant::now();
+    let states = states.to_vec();
+    move || {
+        states
+            .iter()
+            .rev()
+            .find(|(at_ms, _)| started.elapsed() >= Duration::from_millis(*at_ms))
+            .map(|(_, state)| *state)
+            .unwrap_or(LauncherStartup::NotStarted)
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_running_launcher_gets_its_own_budget_past_the_pane_window() {
     let ready = Arc::new(AtomicBool::new(false));
@@ -61,6 +76,59 @@ async fn a_running_launcher_gets_its_own_budget_past_the_pane_window() {
         started.elapsed() > Duration::from_millis(20),
         "the composer arrived after the pane window; only the launcher budget allowed it"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_capture_does_not_hide_launcher_running_or_ready() {
+    let ready = Arc::new(AtomicBool::new(false));
+    let started = tokio::time::Instant::now();
+    let mut launcher = launcher_timeline(&[(20, LauncherStartup::Running), (100, LauncherStartup::ComposerReady)]);
+    let seen = Arc::clone(&ready);
+    confirm_launched_spawn_started(
+        "kiro",
+        "exec-pending-capture-ready",
+        bounds(20, 300),
+        std::future::pending::<bool>,
+        move || {
+            let progress = launcher();
+            if progress == LauncherStartup::ComposerReady {
+                seen.store(true, Ordering::SeqCst);
+            }
+            progress
+        },
+        || {
+            let ready = Arc::clone(&ready);
+            async move { ready.load(Ordering::SeqCst) }
+        },
+    )
+    .await
+    .expect("launcher progress must be observed while the pane capture is pending");
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_millis(100), "{waited:?}");
+    assert!(waited < Duration::from_millis(200), "{waited:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_capture_does_not_hide_launcher_failure() {
+    let started = tokio::time::Instant::now();
+    let err = confirm_launched_spawn_started(
+        "kiro",
+        "exec-pending-capture-failed",
+        bounds(20, 300),
+        std::future::pending::<bool>,
+        launcher_timeline(&[(20, LauncherStartup::Running), (100, LauncherStartup::Failed)]),
+        || async { false },
+    )
+    .await
+    .expect_err("the launcher failure must end the wait despite the pending capture");
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_millis(100), "{waited:?}");
+    assert!(waited < Duration::from_millis(200), "{waited:?}");
+    assert!(err.to_string().contains("the launcher reported"), "{err:#}");
+    assert!(matches!(
+        spawn_confirmation_error(&err),
+        Some(SpawnConfirmationError::LauncherReportedNotReady { .. })
+    ));
 }
 
 #[tokio::test(start_paused = true)]

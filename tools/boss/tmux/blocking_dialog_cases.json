@@ -306,5 +306,33 @@
     "markers": ["You are not logged in. Login now?", "requires approval", "Kiro CLI 3.0 is here."],
     "payload": "",
     "expected_marker": null
+  },
+  {
+    "name": "kiro V3 launch notice default Switch to V3",
+    "screen": "Kiro CLI 3.0 is here. The new V3 agent brings workflows, simplified permissions,\ncloud sessions, sandbox, specs, and more. Learn more:\nhttps://kiro.dev/docs/cli/v3/\n\nV2 no longer receives new features and will be removed in January.\n\n❯ Switch to V3\n  Keep V2",
+    "markers": ["You are not logged in. Login now?", "requires approval", "Kiro CLI 3.0 is here."],
+    "payload": "",
+    "expected_marker": "Kiro CLI 3.0 is here."
+  },
+  {
+    "name": "kiro V3 launch notice Keep V2 selected",
+    "screen": "Kiro CLI 3.0 is here. The new V3 agent brings workflows, simplified permissions,\ncloud sessions, sandbox, specs, and more. Learn more:\nhttps://kiro.dev/docs/cli/v3/\n\nV2 no longer receives new features and will be removed in January.\n\n  Switch to V3\n❯ Keep V2",
+    "markers": ["You are not logged in. Login now?", "requires approval", "Kiro CLI 3.0 is here."],
+    "payload": "",
+    "expected_marker": "Kiro CLI 3.0 is here."
+  },
+  {
+    "name": "kiro V3 launch notice wrapped at 60 columns",
+    "screen": "Kiro CLI 3.0 is here. The new V3 agent brings workflows,\nsimplified permissions,\ncloud sessions, sandbox, specs, and more. Learn more:\nhttps://kiro.dev/docs/cli/v3/\n\nV2 no longer receives new features and will be removed in\nJanuary.\n\n❯ Switch to V3\n  Keep V2",
+    "markers": ["You are not logged in. Login now?", "requires approval", "Kiro CLI 3.0 is here."],
+    "payload": "",
+    "expected_marker": "Kiro CLI 3.0 is here."
+  },
+  {
+    "name": "kiro V3 launch notice transcript copy above composer",
+    "screen": "Kiro CLI 3.0 is here. The new V3 agent brings workflows, simplified permissions,\ncloud sessions, sandbox, specs, and more. Learn more:\nhttps://kiro.dev/docs/cli/v3/\n\nV2 no longer receives new features and will be removed in January.\n\n❯ Switch to V3\n  Keep V2\nboss-worker · claude-sonnet-5.5 · low · ◔ 0%\n›  ask a question or describe a task ↵",
+    "markers": ["You are not logged in. Login now?", "requires approval", "Kiro CLI 3.0 is here."],
+    "payload": "",
+    "expected_marker": null
   }
 ]
