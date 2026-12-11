@@ -300,7 +300,19 @@ impl ExecutionCoordinator {
     /// On admission, `try_reserve` precedes the first `.await` (`claim_worker_force`);
     /// the operator-answer first poll of [`Self::launch_answered_work`] depends on it.
     pub async fn force_dispatch(self: &Arc<Self>, execution_id: &str, admission: DispatchAdmission) -> Result<String> {
-        let claim = self.claim_forced_dispatch_for_cli(execution_id, admission).await?;
+        self.force_dispatch_with_overflow(execution_id, admission, false).await
+    }
+
+    /// Explicit launch only: overflow is not inherited by recovery or queued starts.
+    pub async fn force_dispatch_with_overflow(
+        self: &Arc<Self>,
+        execution_id: &str,
+        admission: DispatchAdmission,
+        allow_overflow: bool,
+    ) -> Result<String> {
+        let claim = self
+            .claim_forced_dispatch_for_cli(execution_id, admission, allow_overflow)
+            .await?;
         match self.finish_forced_dispatch(claim, admission).await? {
             ForcedDispatchFinish::Spawned(worker_id) => Ok(worker_id),
             ForcedDispatchFinish::CancelledBeforeSpawn { status } => Err(anyhow!(
@@ -316,6 +328,7 @@ impl ExecutionCoordinator {
         self: &Arc<Self>,
         execution_id: &str,
         admission: DispatchAdmission,
+        allow_overflow: bool,
     ) -> Result<ForcedDispatchClaim> {
         if let Some(reason) = self.dispatch_preflight_block_reason() {
             return Err(ForcedDispatchRefusal::DispatchUnavailable(reason).into());
@@ -359,7 +372,7 @@ impl ExecutionCoordinator {
         }
         let mut durable_claim = DrainDispatchClaim::already_held(Arc::clone(&self.work_db), execution.id.clone());
         let claim = self
-            .reserve_and_claim_worker(execution, RepoPermitTiming::AcquireNow)
+            .reserve_and_claim_worker(execution, RepoPermitTiming::AcquireNow, allow_overflow)
             .await?;
         durable_claim.disarm();
         Ok(claim)
@@ -401,7 +414,7 @@ impl ExecutionCoordinator {
             }
             .into());
         }
-        self.reserve_and_claim_worker(execution, RepoPermitTiming::DeferToSpawn)
+        self.reserve_and_claim_worker(execution, RepoPermitTiming::DeferToSpawn, false)
             .await
     }
 
@@ -412,6 +425,7 @@ impl ExecutionCoordinator {
         self: &Arc<Self>,
         execution: WorkExecution,
         repo_permit: RepoPermitTiming,
+        allow_overflow: bool,
     ) -> Result<ForcedDispatchClaim> {
         let Some(reservation) = self.inflight_dispatches.try_reserve(&execution, &self.work_db) else {
             return Err(ForcedDispatchRefusal::ReservationConflict {
@@ -445,13 +459,25 @@ impl ExecutionCoordinator {
             }
         };
         let pool = self.pool_for_execution(&execution);
+        let overflow = allow_overflow && self.attributed_pool_label(&execution) == "main";
         let worker_id = pool
-            .claim_worker_force(&execution.id, execution.preferred_workspace_id.as_deref())
+            .claim_worker_force_with_overflow(&execution.id, execution.preferred_workspace_id.as_deref(), overflow)
             .await
-            .ok_or_else(|| ForcedDispatchRefusal::PoolAtHardCap {
-                pool: self.attributed_pool_label(&execution),
-                hard_cap: pool.hard_cap(),
-                execution_id: execution.id.clone(),
+            .ok_or_else(|| {
+                if overflow {
+                    anyhow!(
+                        "main worker overflow limit ({}) reached; cannot launch {} until a slot is released",
+                        boss_protocol::worker_identity::MAX_WORKER_OVERFLOW,
+                        execution.id
+                    )
+                } else {
+                    ForcedDispatchRefusal::PoolAtHardCap {
+                        pool: self.attributed_pool_label(&execution),
+                        hard_cap: pool.hard_cap(),
+                        execution_id: execution.id.clone(),
+                    }
+                    .into()
+                }
             })?;
         Ok(ForcedDispatchClaim {
             execution,

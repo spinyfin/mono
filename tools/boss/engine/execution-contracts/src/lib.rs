@@ -386,7 +386,8 @@ pub const WORKER_PAGE_COUNT: usize = 4;
 /// automation, review and progression ranges stay disjoint and engine/app
 /// agree on the slot namespace. Main indexes 1..=16 use legacy slots 1..=16
 /// and 17..=32 use legacy slots 45..=60 (see `boss_protocol::worker_identity`),
-/// so the other pools' slot numbers never moved.
+/// with explicit overflow indexes 33..=40 in slots 61..=68, so the other
+/// pools' slot numbers never moved.
 pub const MAX_WORKER_POOL_SIZE: usize = WORKER_PAGE_SIZE * WORKER_PAGE_COUNT;
 
 /// Hard cap on the automation worker pool. The runtime config can request a
@@ -628,8 +629,8 @@ mod progression_pool;
 #[derive(Debug, Clone)]
 pub struct WorkerPool {
     inner: Arc<Mutex<WorkerPoolInner>>,
-    /// Slot count, fixed at construction (slots are only ever claimed or
-    /// released, never added or removed). Cached outside the mutex so
+    /// Configured slot count, fixed at construction, excluding forced growth
+    /// and overflow. Cached outside the mutex so
     /// [`WorkerPool::capacity_sync`] can be read without an `await`.
     len: usize,
     /// Worker-id prefix for this pool (`"worker-"`, `AUTOMATION_WORKER_ID_PREFIX`,
@@ -639,11 +640,13 @@ pub struct WorkerPool {
     /// prefix, keeping `pool_for_worker_id` / [`pool_dispatch_policy_for_worker_id`]
     /// routing correct regardless of which pool was force-claimed.
     prefix: &'static str,
-    /// Hard cap this pool's force-claim growth may not exceed (`MAX_WORKER_POOL_SIZE`,
+    /// Regular cap, excluding explicit main-launch overflow (`MAX_WORKER_POOL_SIZE`,
     /// [`MAX_AUTOMATION_POOL_SIZE`], or [`MAX_REVIEW_POOL_SIZE`] depending on which
     /// pool this is). See [`Self::prefix`]'s doc for why this must be pool-specific
     /// rather than always `MAX_WORKER_POOL_SIZE`.
     hard_cap: usize,
+    /// Only the main pool can restore or explicitly claim overflow identities.
+    allows_overflow: bool,
 }
 
 #[derive(Debug)]
@@ -738,21 +741,21 @@ fn log_pool_claim(worker_id: &str, execution_id: &str, selection: &str) {
 
 impl WorkerPool {
     pub fn new(size: usize) -> Self {
-        Self::new_with_prefix(size, "worker-", MAX_WORKER_POOL_SIZE)
+        Self::new_with_prefix(size, "worker-", MAX_WORKER_POOL_SIZE, true)
     }
 
     /// Construct an automation pool. Slots are named `auto-worker-N` so
     /// `pool_for_worker_id` can distinguish them from main-pool slots.
     /// Capped at [`MAX_AUTOMATION_POOL_SIZE`].
     pub fn new_automation(size: usize) -> Self {
-        Self::new_with_prefix(size, AUTOMATION_WORKER_ID_PREFIX, MAX_AUTOMATION_POOL_SIZE)
+        Self::new_with_prefix(size, AUTOMATION_WORKER_ID_PREFIX, MAX_AUTOMATION_POOL_SIZE, false)
     }
 
     /// Construct a review pool. Slots are named `review-N` so
     /// `pool_for_worker_id` can distinguish them from main- and
     /// automation-pool slots. Capped at [`MAX_REVIEW_POOL_SIZE`].
     pub fn new_review(size: usize) -> Self {
-        Self::new_with_prefix(size, REVIEW_WORKER_ID_PREFIX, MAX_REVIEW_POOL_SIZE)
+        Self::new_with_prefix(size, REVIEW_WORKER_ID_PREFIX, MAX_REVIEW_POOL_SIZE, false)
     }
 
     /// Construct the progression pool. Slots are named `progression-N` so
@@ -761,10 +764,10 @@ impl WorkerPool {
     /// [`MAX_PROGRESSION_POOL_SIZE`]; nothing spills into it and it spills into
     /// nothing.
     pub fn new_progression(size: usize) -> Self {
-        Self::new_with_prefix(size, PROGRESSION_WORKER_ID_PREFIX, MAX_PROGRESSION_POOL_SIZE)
+        Self::new_with_prefix(size, PROGRESSION_WORKER_ID_PREFIX, MAX_PROGRESSION_POOL_SIZE, false)
     }
 
-    fn new_with_prefix(size: usize, prefix: &'static str, hard_cap: usize) -> Self {
+    fn new_with_prefix(size: usize, prefix: &'static str, hard_cap: usize, allows_overflow: bool) -> Self {
         let clamped = if size > hard_cap {
             tracing::warn!(
                 requested = size,
@@ -787,6 +790,7 @@ impl WorkerPool {
             len: clamped,
             prefix,
             hard_cap,
+            allows_overflow,
             inner: Arc::new(Mutex::new(WorkerPoolInner { workers })),
         }
     }
@@ -798,7 +802,8 @@ impl WorkerPool {
         self.hard_cap
     }
 
-    /// Slot count, without locking. Equivalent to `capacity().await` but
+    /// Configured slot count, without locking. Excludes forced growth; unlike
+    /// `capacity().await`, this stays fixed at construction. It is
     /// usable from sync callers (e.g. clamping a requested concurrency cap
     /// against the live pool size without threading `async` through every
     /// caller of `ExecutionCoordinator::set_max_concurrent_interactive_workers`).
@@ -815,7 +820,10 @@ impl WorkerPool {
     /// which slot a dispatch lands on.
     pub async fn claim_worker(&self, execution_id: &str, preferred_workspace_id: Option<&str>) -> Option<String> {
         let mut inner = self.inner.lock().await;
-        let (chosen_idx, selection) = select_claim_index(&inner.workers, preferred_workspace_id)?;
+        let (chosen_idx, selection) = select_claim_index(
+            &inner.workers[..inner.workers.len().min(self.hard_cap)],
+            preferred_workspace_id,
+        )?;
         let worker = &mut inner.workers[chosen_idx];
         worker.execution_id = Some(execution_id.to_owned());
         worker.working = false;
@@ -833,6 +841,7 @@ impl WorkerPool {
         inner
             .workers
             .iter()
+            .take(self.hard_cap)
             .enumerate()
             .map(|(index, w)| SlotView {
                 index,
@@ -873,6 +882,7 @@ impl WorkerPool {
         let views: Vec<SlotView> = inner
             .workers
             .iter()
+            .take(self.hard_cap)
             .enumerate()
             .map(|(index, w)| SlotView {
                 index,
@@ -903,9 +913,30 @@ impl WorkerPool {
     /// slot, so the launch/probe is rejected rather than silently
     /// overcommitting.
     pub async fn claim_worker_force(&self, execution_id: &str, preferred_workspace_id: Option<&str>) -> Option<String> {
-        let mut inner = self.inner.lock().await;
+        self.claim_worker_force_with_overflow(execution_id, preferred_workspace_id, false)
+            .await
+    }
 
-        if let Some((chosen_idx, selection)) = select_claim_index(&inner.workers, preferred_workspace_id) {
+    /// Only an explicit CLI launch may grow the main pool past its regular cap.
+    /// Overflow shares normal accounting and teardown, but ordinary claims and
+    /// automation spillover never see these slots, even after they are released.
+    pub async fn claim_worker_force_with_overflow(
+        &self,
+        execution_id: &str,
+        preferred_workspace_id: Option<&str>,
+        allow_overflow: bool,
+    ) -> Option<String> {
+        let mut inner = self.inner.lock().await;
+        let cap = self.hard_cap
+            + if allow_overflow && self.allows_overflow {
+                boss_protocol::worker_identity::MAX_WORKER_OVERFLOW
+            } else {
+                0
+            };
+
+        if let Some((chosen_idx, selection)) =
+            select_claim_index(&inner.workers[..inner.workers.len().min(cap)], preferred_workspace_id)
+        {
             let worker = &mut inner.workers[chosen_idx];
             worker.execution_id = Some(execution_id.to_owned());
             worker.working = false;
@@ -922,9 +953,8 @@ impl WorkerPool {
         }
 
         // Every existing slot is busy. Grow the pool — bounded by this
-        // pool's own hard cap so the app's fixed pane workspace can always
-        // render the forced worker.
-        if inner.workers.len() >= self.hard_cap {
+        // pool's regular cap, plus explicit main-launch overflow when enabled.
+        if inner.workers.len() >= cap {
             return None;
         }
         let new_index = inner.workers.len();
@@ -957,12 +987,33 @@ impl WorkerPool {
     ///
     /// Returns `true` when the slot is claimed by `execution_id` on return.
     /// Idempotent: a slot already claimed by the same execution succeeds
-    /// without touching anything. Refuses (returns `false`) when the slot does
-    /// not exist or is claimed by a DIFFERENT execution — yanking a live
+    /// without touching anything. Refuses (returns `false`) when the slot
+    /// is missing, invalid or is claimed by a DIFFERENT execution — yanking a live
     /// claim to re-adopt a survivor would create the very double-worker state
     /// re-adoption exists to prevent.
     pub async fn reclaim_slot(&self, worker_id: &str, execution_id: &str) -> bool {
         let mut inner = self.inner.lock().await;
+        // Overflow entries are created on demand and disappear on restart. Restore
+        // their canonical identity before adopting a surviving pane in that slot.
+        if self.allows_overflow {
+            let index = worker_id.strip_prefix(self.prefix).and_then(|suffix| {
+                let index = suffix.parse::<usize>().ok()?;
+                (suffix == index.to_string()).then_some(index)
+            });
+            if let Some(index) = index.filter(|&index| {
+                index > self.hard_cap && index <= self.hard_cap + boss_protocol::worker_identity::MAX_WORKER_OVERFLOW
+            }) {
+                while inner.workers.len() < index {
+                    let worker_id = format!("{}{}", self.prefix, inner.workers.len() + 1);
+                    inner.workers.push(WorkerSlot {
+                        worker_id,
+                        execution_id: None,
+                        last_workspace_id: None,
+                        working: false,
+                    });
+                }
+            }
+        }
         let Some(worker) = inner.workers.iter_mut().find(|worker| worker.worker_id == worker_id) else {
             return false;
         };
@@ -1061,7 +1112,7 @@ impl WorkerPool {
 
     pub async fn capacity(&self) -> usize {
         let inner = self.inner.lock().await;
-        inner.workers.len()
+        inner.workers.len().min(self.hard_cap)
     }
 
     /// Return true if at least one worker slot is idle (not currently
@@ -1070,7 +1121,11 @@ impl WorkerPool {
     /// could pick up a newly-queued execution.
     pub async fn has_idle_worker(&self) -> bool {
         let inner = self.inner.lock().await;
-        inner.workers.iter().any(|w| w.execution_id.is_none())
+        inner
+            .workers
+            .iter()
+            .take(self.hard_cap)
+            .any(|w| w.execution_id.is_none())
     }
 
     /// Return the set of execution ids currently claimed by a worker
@@ -1159,16 +1214,17 @@ pub use boss_engine_storage_values::pool_policy::{
 };
 
 /// Format a valid legacy slot using the shared protocol codec, or `None` for
-/// zero or unallocated slots (61 through 199).
+/// zero or unallocated slots (69 through 199). Slots 61..=68 name main overflow.
 pub fn try_worker_id_for_slot(slot_id: u8) -> Option<String> {
     boss_protocol::worker_identity::WorkerSlotIdentity::from_legacy_slot(slot_id)
         .and_then(|identity| identity.to_legacy_worker_id())
 }
 
-/// Format a valid legacy slot using the shared protocol codec.
+/// Format a valid legacy slot using the shared protocol codec, including
+/// main overflow slots 61..=68.
 ///
 /// # Panics
-/// Panics for zero or unallocated slots (61 through 199). Use
+/// Panics for zero or unallocated slots (69 through 199). Use
 /// [`try_worker_id_for_slot`] when accepting untrusted or unvalidated slot
 /// numbers.
 pub fn worker_id_for_slot(slot_id: u8) -> String {
@@ -2402,7 +2458,7 @@ mod tests {
             assert_eq!(worker_id_for_slot(slot), id);
             assert_eq!(slot_id_from_worker_id(&id), Some(slot));
         }
-        for id in ["worker-33", "worker-199", "auto-worker-9", "review-17", "progression-5"] {
+        for id in ["worker-41", "worker-199", "auto-worker-9", "review-17", "progression-5"] {
             assert_eq!(slot_id_from_worker_id(id), None);
         }
     }
@@ -2410,7 +2466,7 @@ mod tests {
     #[test]
     fn try_worker_id_for_slot_handles_invalid_and_valid_slots() {
         assert_eq!(try_worker_id_for_slot(0), None);
-        for slot in 61..=199 {
+        for slot in 69..=199 {
             assert_eq!(try_worker_id_for_slot(slot), None, "slot {slot} must be unallocated");
         }
         assert_eq!(try_worker_id_for_slot(45).as_deref(), Some("worker-17"));
@@ -2480,7 +2536,9 @@ mod tests {
             WorkerSlotIdentity::new(WorkerSlotPool::Local(DispatchPool::Main), MAX_WORKER_POOL_SIZE as u32)
         );
         assert_eq!(
-            WorkerSlotIdentity::from_legacy_slot(progression_end + upper_main_count + 1),
+            WorkerSlotIdentity::from_legacy_slot(
+                progression_end + upper_main_count + boss_protocol::worker_identity::MAX_WORKER_OVERFLOW as u8 + 1
+            ),
             None
         );
         // Every main index up to the pool ceiling encodes; the next does not.
@@ -2491,7 +2549,7 @@ mod tests {
         assert_eq!(
             WorkerSlotIdentity::new(
                 WorkerSlotPool::Local(DispatchPool::Main),
-                MAX_WORKER_POOL_SIZE as u32 + 1
+                (MAX_WORKER_POOL_SIZE + boss_protocol::worker_identity::MAX_WORKER_OVERFLOW) as u32 + 1
             )
             .unwrap()
             .to_legacy_slot(),
@@ -2922,3 +2980,6 @@ pub mod progression_scratch {
         }
     }
 }
+
+#[cfg(test)]
+mod overflow_tests;

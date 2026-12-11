@@ -8,10 +8,23 @@ use crate::{DispatchPool, REMOTE_SLOT_BASE};
 
 /// First legacy slot of the upper main range (main indexes 17..=32).
 const MAIN_UPPER_SLOT_FIRST: u8 = 45;
-/// Last legacy slot of the upper main range.
-const MAIN_UPPER_SLOT_LAST: u8 = 60;
+/// Last legacy slot of the upper main range, including explicit-launch overflow.
+const MAIN_UPPER_SLOT_LAST: u8 = MAIN_OVERFLOW_SLOT_FIRST + MAX_WORKER_OVERFLOW as u8 - 1;
+const MAIN_OVERFLOW_SLOT_FIRST: u8 = 61;
+
+/// Explicit main-worker launches may occupy eight extra slots.
+pub const MAX_WORKER_OVERFLOW: usize = 8;
+
+const _: () =
+    assert!(MAX_WORKER_OVERFLOW > 0 && MAX_WORKER_OVERFLOW <= (REMOTE_SLOT_BASE - MAIN_OVERFLOW_SLOT_FIRST) as usize);
+
+/// Overflow slots follow all regular local pools.
+pub fn is_overflow_slot(slot: u8) -> bool {
+    (MAIN_OVERFLOW_SLOT_FIRST..=MAIN_UPPER_SLOT_LAST).contains(&slot)
+}
 /// `legacy slot - offset` is the main index for the upper main range.
 const MAIN_UPPER_SLOT_OFFSET: u8 = 28;
+const MAIN_UPPER_INDEX_LAST: u32 = (MAIN_UPPER_SLOT_LAST - MAIN_UPPER_SLOT_OFFSET) as u32;
 
 /// Remote virtual slots are not a dispatch pool: their execution can be of any kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,7 +59,8 @@ impl WorkerSlotIdentity {
     /// | 25..=40 | review 1..=16 |
     /// | 41..=44 | progression 1..=4 |
     /// | 45..=60 | main 17..=32 |
-    /// | 61..=199 | unallocated |
+    /// | 61..=68 | main overflow 33..=40 |
+    /// | 69..=199 | unallocated |
     /// | `REMOTE_SLOT_BASE..=u8::MAX` | remote |
     ///
     /// Main indexes 17..=32 sit above the progression range rather than
@@ -78,7 +92,7 @@ impl WorkerSlotIdentity {
                 let index = self.index.get();
                 return match index {
                     1..=16 => Some(index as u8),
-                    17..=32 => Some((index + u32::from(MAIN_UPPER_SLOT_OFFSET)) as u8),
+                    17..=MAIN_UPPER_INDEX_LAST => Some((index + u32::from(MAIN_UPPER_SLOT_OFFSET)) as u8),
                     _ => None,
                 };
             }
@@ -90,9 +104,9 @@ impl WorkerSlotIdentity {
         (self.index.get() <= count).then(|| (offset + self.index.get()) as u8)
     }
 
-    /// Parse pool worker IDs (`worker-1` through `worker-32` for the main pool),
+    /// Parse pool worker IDs (`worker-1` through `worker-40` for the main pool),
     /// plus `worker-200` through `worker-255` for remote virtual slots.
-    /// `worker-33` through `worker-199` are unallocated, not aliases for another pool. Noncanonical decimal spellings are rejected.
+    /// `worker-41` through `worker-199` are unallocated, not aliases for another pool. Noncanonical decimal spellings are rejected.
     pub fn from_legacy_worker_id(id: &str) -> Option<Self> {
         let (prefix, pool) = [
             ("worker-", WorkerSlotPool::Local(DispatchPool::Main)),

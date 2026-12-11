@@ -407,6 +407,9 @@ struct WorkerSlotView: View, @MainActor Equatable {
             Text(snapshot.displayName)
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(Color.white.opacity(0.85))
+            if WorkersWorkspaceModel.overflowSlotRange.contains(snapshot.slotId) {
+                Text("Overflow").font(.caption).foregroundStyle(.orange)
+            }
             if let badge = snapshot.headerBadge {
                 AgentTypeBadge(type: badge, raw: snapshot.live?.agentType)
             }
@@ -479,6 +482,9 @@ struct WorkerSlotView: View, @MainActor Equatable {
 
             Spacer(minLength: 0)
 
+            if WorkersWorkspaceModel.overflowSlotRange.contains(snapshot.slotId) {
+                Text("Overflow").font(.caption).foregroundStyle(.orange)
+            }
             if let badge = snapshot.headerBadge {
                 AgentTypeBadge(type: badge, raw: snapshot.live?.agentType)
             }

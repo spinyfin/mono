@@ -75,7 +75,11 @@ pub(super) async fn handle_request_execution(ctx: Dispatch, req: FrontendRequest
         let launched = match work_db.admit_answer_agent_launch(&input.work_item_id) {
             Ok(execution) => server_state
                 .execution_coordinator
-                .force_dispatch(&execution.id, DispatchAdmission::OperatorForced)
+                .force_dispatch_with_overflow(
+                    &execution.id,
+                    DispatchAdmission::OperatorForced,
+                    input.force && input.allow_overflow,
+                )
                 .await
                 .map(|_| execution.id),
             Err(err) => Err(err),
@@ -149,6 +153,7 @@ pub(super) async fn handle_request_execution(ctx: Dispatch, req: FrontendRequest
         // just queues and kicks — the row waits behind the pause
         // and drains on resume.
         let force = input.force;
+        let allow_overflow = input.allow_overflow;
         let live_states = server_state.live_worker_states.clone();
         let coordinator = server_state.execution_coordinator.clone();
         let result = coordinator.request_execution_via_db(input, live_states);
@@ -176,7 +181,11 @@ pub(super) async fn handle_request_execution(ctx: Dispatch, req: FrontendRequest
                         let coordinator = server_state.execution_coordinator.clone();
                         let execution_id = execution.id.clone();
                         match coordinator
-                            .force_dispatch(&execution_id, DispatchAdmission::OperatorForced)
+                            .force_dispatch_with_overflow(
+                                &execution_id,
+                                DispatchAdmission::OperatorForced,
+                                allow_overflow,
+                            )
                             .await
                         {
                             Ok(_worker_id) => {}

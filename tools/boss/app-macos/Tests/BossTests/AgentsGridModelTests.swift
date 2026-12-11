@@ -254,6 +254,14 @@ final class AgentsGridModelTests: XCTestCase {
         XCTAssertEqual(strip, "Interactive 1/16 · Automation 1/8 · Review 1/16")
     }
 
+    func testPoolStripLabelsOverflowSeparately() {
+        let strip = AgentsGridModel.poolStrip(
+            states: [makeState(runId: "overflow", slotId: 61, pool: "main")],
+            interactivePoolSize: 32, automationPoolSize: 8, reviewPoolSize: 16
+        )
+        XCTAssertEqual(strip, "Interactive 0/32 · Automation 0/8 · Review 0/16 · Overflow 1/8")
+    }
+
     func testLiveResizeDefersGeometryUntilEnd() {
         let grid = AgentsGridModel(
             geometry: PaneGeometry(
