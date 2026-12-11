@@ -21,13 +21,17 @@ pub trait BoundaryControl: Send + Sync {
         self.input_ready()
     }
     fn begin_interrupt(&self) -> anyhow::Result<()>;
-    /// Reopen the admission fence when cancellation is refused before any key
-    /// reaches the transport; the active generation continues unchanged.
+    /// Reopen the admission fence after an unconfirmed cancellation. This does
+    /// not settle a generation or authorize input without boundary evidence.
     fn abort_interrupt(&self) -> anyhow::Result<()>;
     fn interrupt_settled(&self) -> anyhow::Result<bool>;
     /// The active native generation, so cancellation can follow an already
     /// admitted queued turn without waiting for the previous attempt's deadline.
     fn interrupt_generation(&self) -> anyhow::Result<Option<u64>>;
+    /// Explain which native evidence prevented cancellation confirmation.
+    fn unsettled_detail(&self) -> anyhow::Result<String> {
+        Ok("native turn boundary is unconfirmed".into())
+    }
     fn finish_interrupt(&self) -> anyhow::Result<()>;
     fn stop_delivery(&self) -> anyhow::Result<()>;
 }

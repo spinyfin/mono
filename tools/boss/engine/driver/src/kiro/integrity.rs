@@ -272,8 +272,8 @@ def main() -> int:
             sys.stderr.write("boss configuration-integrity check line held\n")
             sys.stderr.flush()
             return 2
-        # Only Boss's one-shot permit can admit a prompt. Closing the permit
-        # during Escape cancellation discards text left in the native queue.
+        # Engine messages consume an exact one-shot permit. Other plain pane
+        # input is human steering and cannot consume an engine reservation.
         # The admission is durable before returning, so cancellation also waits
         # for a turn that passed this hook but has not written turn_start yet.
         # A rejection is recorded (without prompt text) so the launcher and
@@ -290,25 +290,27 @@ def main() -> int:
                     state = json.load(source)
                 received = str(prompt_value or "").strip()
                 digest = "sha256:" + hashlib.sha256(received.encode()).hexdigest()
+                permitted = state.get("permitted")
+                engine_input = permitted == digest
                 reason = None
                 if not session_id or bound.get("session_id") != session_id:
                     reason = "prompt hook session differs from the bound parent"
-                elif state.get("stopped") or state.get("interrupting") or state.get("permitted") != digest:
-                    reason = (
-                        "prompt digest was not admitted at a confirmed turn boundary"
-                        f" (received {{len(received)}} chars, {{digest[:23]}}; admitted {{str(state.get('permitted'))[:23]}}"
-                        + (", delivery stopped" if state.get("stopped") else "")
-                        + (", interrupt in progress" if state.get("interrupting") else "")
-                        + ")"
-                    )
+                elif state.get("stopped") or state.get("interrupting"):
+                    reason = "prompt admission is closed"
+                elif not engine_input and (
+                    digest in state.get("engine_digests", [])
+                    or received.lstrip().startswith(("[interrupt]", "[nudge]", "[task-update]"))
+                ):
+                    reason = "prompt digest was not admitted at a confirmed turn boundary"
                 if reason:
                     record_rejection(control, reason)
-                    state["rejection"] = reason
-                    write_private_json(path, state)
                     sys.stderr.write(reason + "\n")
                     return 2
-                state["rejection"] = None
-                state["permitted"] = None
+                if engine_input:
+                    state["rejection"] = None
+                    state["permitted"] = None
+                    state["engine_digests"] = sorted(set(state.get("engine_digests", [])) | {{digest}})
+                payload["boss_prompt_origin"] = "engine" if engine_input else "human_typed"
                 state["admitted"] += 1
                 write_private_json(path, state)
         except Exception as error:
@@ -316,7 +318,7 @@ def main() -> int:
             record_rejection(control, reason)
             sys.stderr.write(reason + "\n")
             return 2
-        forward_to_boss_event(raw_bytes)
+        forward_to_boss_event(json.dumps(payload).encode())
         return 0
 
     if event == "SessionStart":
@@ -2563,6 +2565,7 @@ def main() -> int:
                 digest = "sha256:" + hashlib.sha256(prompt.encode()).hexdigest()
                 state["stopped"] = False
                 state["permitted"] = digest
+                state["engine_digests"] = sorted(set(state.get("engine_digests", [])) | {digest})
                 state["reserved_digest"] = digest
                 state["deadline_ms"] = int(time.time() * 1000) + 45000
                 state["rejection"] = None

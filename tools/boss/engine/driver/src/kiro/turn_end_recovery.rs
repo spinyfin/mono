@@ -191,6 +191,22 @@ impl BoundaryControl for KiroControl {
         })
     }
 
+    fn unsettled_detail(&self) -> anyhow::Result<String> {
+        pending_input::inspect(&home::control_dir_for_run(&self.0)?, |state| {
+            native_records::read(&self.0, |records, complete| {
+                Ok(format!(
+                    "active turn: {:?}; native turns: {}; ended turns: {}; admitted prompts: {}; pending user record: {}; transcript complete: {}",
+                    records.ledger.active,
+                    records.ledger.turns.len(),
+                    records.ledger.ended.len(),
+                    state.admitted,
+                    records.pending_user,
+                    complete
+                ))
+            })
+        })
+    }
+
     fn stop_delivery(&self) -> anyhow::Result<()> {
         pending_input::update(&home::control_dir_for_run(&self.0)?, |state| {
             state.stopped = true;

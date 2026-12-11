@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::{
     home, integrity,
-    turn_boundary::{TurnLedger, is_parent_record, record_key},
+    turn_boundary::{TurnLedger, is_parent_record, record_key, terminal_reason, turn_id},
 };
 use crate::transcript_store::persistable_transcript_path;
 use crate::{ProgressFileBinding, ProgressSessionConfig, ProgressSessionNormalizer, ProgressStreamSource};
@@ -203,7 +203,7 @@ impl KiroProgress {
                 .ledger
                 .active
                 .as_deref()
-                .is_none_or(|active| payload["turnId"].as_str() != Some(active))
+                .is_none_or(|active| turn_id(payload) != Some(active))
         {
             return Ok(vec![]);
         }
@@ -229,12 +229,12 @@ impl KiroProgress {
                     prompt: std::mem::take(&mut self.state.pending_prompt),
                 });
             }
-            "turn_end" if new_boundary => {
+            _ if new_boundary && terminal_reason(payload).is_some() => {
                 self.state.tools.clear();
                 events.push(WorkerEvent::Stop {
                     session_id,
                     stop_hook_active: false,
-                    stop_reason: match payload["stopReason"].as_str() {
+                    stop_reason: match terminal_reason(payload) {
                         Some("cancelled") => StopReason::Interrupted,
                         Some("end_turn") => StopReason::Completed,
                         _ => StopReason::Other,

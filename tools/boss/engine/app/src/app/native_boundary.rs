@@ -45,6 +45,12 @@ impl ServerState {
                     state.fail_native_control(&run_id, &format!("{error:#}")).await;
                     return;
                 }
+                // A Stop can race the final JSONL flush or a still-held input
+                // fence. Retry the existing queue once native controls settle;
+                // no further Stop is guaranteed from an already idle composer.
+                if state.pending_probe_count(&run_id) > 0 && control.input_ready().unwrap_or(false) {
+                    super::worker_events::dispatch_probe_now(&state, &run_id).await;
+                }
             }
         });
     }
