@@ -986,7 +986,6 @@ pub(crate) fn map_ci_remediation(row: &Row<'_>) -> rusqlite::Result<CiRemediatio
 ///  grouping_key(12), generation(13), state(14),
 ///  produced_artifact_kind(15), produced_artifact_ref(16),
 ///  created_at(17), actioned_at(18), dismissed_at(19), dismissed_reason(20)`.
-#[allow(dead_code)] // prepared for attention-group query handlers (app.rs stubs)
 pub(crate) fn map_attention_group(row: &Row<'_>) -> rusqlite::Result<AttentionGroup> {
     Ok(AttentionGroup {
         id: row.get(0)?,
@@ -1022,7 +1021,6 @@ pub(crate) fn map_attention_group(row: &Row<'_>) -> rusqlite::Result<AttentionGr
 ///  proposed_name(11), proposed_description(12), proposed_effort(13),
 ///  proposed_work_kind(14), rationale(15), confidence_source(16),
 ///  score(17), linked_work_item_id(18), source_proposal_id(19)`.
-#[allow(dead_code)] // prepared for attention query handlers (app.rs stubs)
 pub(crate) fn map_attention(row: &Row<'_>) -> rusqlite::Result<Attention> {
     Ok(Attention {
         id: row.get(0)?,
