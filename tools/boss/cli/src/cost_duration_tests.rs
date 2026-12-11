@@ -289,6 +289,7 @@ fn corrected_rows_render_measured_zero_and_uncertainty_without_inventing_crash_t
             .engine_unavailable_min_ms(0)
             .engine_unavailable_max_ms(60_000)
             .build(),
+        active_timing: None,
     }];
     let wire = serde_json::to_string(&report).unwrap();
     let decoded: ExecutionDurationReport = serde_json::from_str(&wire).unwrap();
@@ -363,6 +364,7 @@ fn correction_diagnostics_respect_depth_and_bound_execution_depth_output() {
                 .engine_unavailable_min_ms(0)
                 .engine_unavailable_max_ms(0)
                 .build(),
+            active_timing: None,
         })
         .collect();
 
@@ -382,4 +384,136 @@ fn correction_diagnostics_respect_depth_and_bound_execution_depth_output() {
     let run_text = format_duration_report(&report, UsageDepth::Run);
     assert!(run_text.contains(&format!("exec-{:02} / host local", total - 1)));
     assert!(!run_text.contains("omitted"));
+}
+
+#[test]
+fn sleep_clean_active_and_active_timing_caveats_render_separately_from_raw_complete_active() {
+    use boss_protocol::{
+        ActiveSleepOverlap, ActiveTimingSummary, ActiveTimingUnknownReason, DurationCorrection, ExecutionActiveTiming,
+        ExecutionDurationTiming, ExecutionDurationTimingRow, TimingQuality,
+    };
+
+    let sleep_clean_stat = DurationStatistic::builder()
+        .coverage(
+            DurationCoverage::builder()
+                .measured(1)
+                .eligible(4)
+                .excluded(1)
+                .missing(1)
+                .partial(1)
+                .build(),
+        )
+        .metric(DurationMetric::SleepCleanActive)
+        .median_ms(6_000.0)
+        .p90_ms(6_000.0)
+        .mean_ms(6_000.0)
+        .sum_ms(6_000)
+        .build();
+    let summary = ActiveTimingSummary::builder()
+        .executions_sleep_clean(1)
+        .executions_sleep_overlap_confirmed(1)
+        .executions_sleep_overlap_unknown(1)
+        .executions_incomplete_turns(1)
+        .turns_measured(5)
+        .turns_sleep_clean(2)
+        .turns_sleep_overlap_confirmed(1)
+        .turns_sleep_overlap_unknown(2)
+        .turns_absent_bounds(1)
+        .turns_partial_sleep_bracket(1)
+        .turns_incomplete(1)
+        .turns_nested(2)
+        .build();
+
+    let mut report = report();
+    report.complete_active = stat(DurationMetric::CompleteActive, Some(20_000.0), 3, 4);
+    report.sleep_clean_active = Some(sleep_clean_stat.clone());
+    report.active_timing = Some(summary.clone());
+    report.groups[0].sleep_clean_active = Some(sleep_clean_stat);
+    report.groups[0].active_timing = Some(summary);
+    report.timing = vec![ExecutionDurationTimingRow {
+        execution_id: "exec-sleep".into(),
+        execution_wall_ms: 90_000,
+        timing: ExecutionDurationTiming::builder()
+            .host_id("local")
+            .coverage_start_epoch_s(1000)
+            .covered_ms(90_000)
+            .uncovered_ms(0)
+            .resolution_ms(1000)
+            .wall_excl_sleep(DurationCorrection {
+                quality: TimingQuality::Measured,
+                point_ms: Some(60_000),
+                lower_bound_ms: Some(60_000),
+                upper_bound_ms: Some(60_000),
+            })
+            .wall_excl_sleep_and_engine_down(DurationCorrection {
+                quality: TimingQuality::Measured,
+                point_ms: Some(60_000),
+                lower_bound_ms: Some(60_000),
+                upper_bound_ms: Some(60_000),
+            })
+            .engine_unavailable_min_ms(0)
+            .engine_unavailable_max_ms(0)
+            .build(),
+        active_timing: Some(
+            ExecutionActiveTiming::builder()
+                .raw_active_ms(45_000)
+                .complete(true)
+                .sleep_overlap(ActiveSleepOverlap::Confirmed)
+                .turns_measured(2)
+                .turns_sleep_clean(1)
+                .turns_sleep_overlap_confirmed(1)
+                .turns_nested(1)
+                .unknown_reasons(vec![ActiveTimingUnknownReason::PartialSleepBracket])
+                .build(),
+        ),
+    }];
+
+    let wire = serde_json::to_string(&report).unwrap();
+    let decoded: ExecutionDurationReport = serde_json::from_str(&wire).unwrap();
+    assert_eq!(decoded, report);
+
+    let text = format_duration_report(&decoded, UsageDepth::Execution);
+    assert!(text.contains("Complete active: median 20s"));
+    assert!(text.contains("Sleep-clean active (complete, unflagged): median 6s"));
+    assert!(text.contains("1 measured / 4 eligible, 1 excluded (sleep overlap)"));
+    assert!(text.contains(
+        "Active timing: 1 sleep-clean, 1 sleep-overlap confirmed (excluded from sleep-clean), 1 sleep-overlap unknown, 1 incomplete turns (1 turn(s)) (turns: 1 absent bounds, 1 partial sleep bracket, 2 nested)"
+    ));
+    assert!(text.contains("sleep-clean active: median 6s"));
+    assert!(text.contains("active timing: raw 45000 ms; complete; sleep_overlap confirmed; turns: 2 measured (1 clean, 1 sleep, 0 unknown), 1 nested; reasons: partial_sleep_bracket"));
+}
+
+#[test]
+fn legacy_report_without_active_timing_fields_decodes_cleanly() {
+    let legacy = serde_json::json!({
+        "sample_unit": "execution",
+        "window_basis": "execution_first_start",
+        "as_of_epoch_s": 3000,
+        "wall": {
+            "metric": "raw_wall",
+            "coverage": {
+                "measured": 1,
+                "eligible": 1
+            },
+            "median_ms": 60000.0
+        },
+        "complete_active": {
+            "metric": "complete_active",
+            "coverage": {
+                "measured": 1,
+                "eligible": 1
+            },
+            "median_ms": 8000.0
+        },
+        "censored_age": {
+            "metric": "censored_age",
+            "coverage": {}
+        }
+    });
+    let decoded: ExecutionDurationReport = serde_json::from_value(legacy).unwrap();
+    assert!(decoded.sleep_clean_active.is_none());
+    assert!(decoded.active_timing.is_none());
+    assert_eq!(decoded.complete_active.coverage.excluded, 0);
+    let text = format_duration_report(&decoded, UsageDepth::Execution);
+    assert!(text.contains("Sleep-clean active (complete, unflagged): not reported (no turn-timing evidence)"));
 }

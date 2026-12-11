@@ -8,9 +8,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use boss_protocol::{
-    DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DRIVER_SLUG_KIRO,
-    DriverSource, ExecutionKind, InputConvention, MIXED_MODEL_SENTINEL, RunCoverage, RunToolCalls, SpendClass,
-    TokenClasses, UsageCaveat, UsageDimension, coordinator_usage_kind_label, is_coordinator_usage_kind,
+    ActiveSleepOverlap, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK,
+    DRIVER_SLUG_KIRO, DriverSource, ExecutionKind, InputConvention, MIXED_MODEL_SENTINEL, RunActiveTiming, RunCoverage,
+    RunToolCalls, SpendClass, TokenClasses, UsageCaveat, UsageDimension, coordinator_usage_kind_label,
+    is_coordinator_usage_kind,
 };
 
 use crate::end_reason::{EndReason, EndReasonInput, classify_end_reason};
@@ -57,6 +58,16 @@ pub mod caveat {
     /// rather than exact token classes, so token classes stay unknown (NULL)
     /// and the run is left out of token totals and comparisons.
     pub const CREDIT_BILLED: &str = "credit_billed";
+    /// At least one measured turn in this run had confirmed host-sleep overlap.
+    /// Provider-reported `agent_active_ms` stays unchanged.
+    pub const ACTIVE_SLEEP_OVERLAP: &str = "active_sleep_overlap";
+    /// Sleep overlap for one or more measured turns in this run is unknown
+    /// (absent turn bounds, partial sleep bracket, uncovered/pre-coverage
+    /// ledger, or clock discontinuity).
+    pub const ACTIVE_SLEEP_UNKNOWN: &str = "active_sleep_unknown";
+    /// One or more turns in this run were open/untimed or delegated subagent
+    /// transcripts were unreadable; recorded active time is a lower bound.
+    pub const ACTIVE_TURNS_INCOMPLETE: &str = "active_turns_incomplete";
 }
 
 /// Why a run has no USD estimate. Closed for this engine build.
@@ -695,6 +706,8 @@ pub struct CaveatInput<'a> {
     /// Canonical provider credit unit recorded on this run (e.g. `kiro_credit`),
     /// when any credit portion was recorded.
     pub provider_credit_unit: Option<&'a str>,
+    /// Projected turn-boundary completeness and host-sleep overlap evidence.
+    pub active_timing: Option<&'a RunActiveTiming>,
 }
 
 /// Single source of truth for per-run caveat predicates. Detail strings are
@@ -750,6 +763,49 @@ pub(crate) fn visit_run_caveats(
     }
     if !overlapping.is_empty() {
         visit(caveat::OVERLAPPING_EXECUTION, &|| Some(overlapping.join(", ")));
+    }
+    if let Some(timing) = input.active_timing {
+        if timing.turns_incomplete > 0 || timing.subagents_incomplete {
+            visit(caveat::ACTIVE_TURNS_INCOMPLETE, &|| {
+                let mut parts = Vec::new();
+                if timing.turns_incomplete > 0 {
+                    parts.push(format!("{} incomplete/untimed turn(s)", timing.turns_incomplete));
+                }
+                if timing.subagents_incomplete {
+                    parts.push("subagent transcripts unreadable".to_owned());
+                }
+                Some(format!("{}; active time is a lower bound", parts.join(", ")))
+            });
+        }
+        match timing.sleep_overlap {
+            ActiveSleepOverlap::Confirmed => {
+                visit(caveat::ACTIVE_SLEEP_OVERLAP, &|| {
+                    Some(format!(
+                        "{} of {} measured turn(s) overlapped host sleep (provider total unchanged)",
+                        timing.turns_sleep_overlap_confirmed, timing.turns_measured
+                    ))
+                });
+            }
+            ActiveSleepOverlap::Unknown if timing.turns_measured > 0 => {
+                visit(caveat::ACTIVE_SLEEP_UNKNOWN, &|| {
+                    let reasons: Vec<&str> = timing.unknown_reasons.iter().map(|r| r.as_str()).collect();
+                    if reasons.is_empty() {
+                        Some(format!(
+                            "sleep overlap unknown for {} of {} measured turn(s)",
+                            timing.turns_sleep_overlap_unknown, timing.turns_measured
+                        ))
+                    } else {
+                        Some(format!(
+                            "sleep overlap unknown for {} of {} measured turn(s): {}",
+                            timing.turns_sleep_overlap_unknown,
+                            timing.turns_measured,
+                            reasons.join(", ")
+                        ))
+                    }
+                });
+            }
+            ActiveSleepOverlap::Clean | ActiveSleepOverlap::Unknown => {}
+        }
     }
     match input.usd {
         UsdOutcome::Estimate {
@@ -808,6 +864,7 @@ fn visit_caveats(
             .capture_start_epoch_s(ctx.capture_start_epoch_s)
             .overlapping_executions(facts.overlapping_executions.as_slice())
             .maybe_provider_credit_unit(rec.provider_credits.as_ref().map(|credits| credits.unit.as_str()))
+            .maybe_active_timing(rec.active_timing.as_ref())
             .build(),
         visit,
     );

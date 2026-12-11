@@ -758,6 +758,11 @@ pub struct RunUsageRow {
     /// absent on token-billed runs or when no credits were recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_credits: Option<RunProviderCredits>,
+    /// Turn-boundary completeness and host-sleep overlap evidence projected for
+    /// this run. Absent for runs predating turn-timing capture or drivers
+    /// without turn-duration semantics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_timing: Option<RunActiveTiming>,
 }
 
 /// One `work_executions` row with its runs.
@@ -1087,8 +1092,13 @@ pub enum DurationMetric {
     /// Diagnostic only: excludes the union of sleep and engine unavailability.
     WallExclSleepAndEngineDown,
     /// Sum of recorded `agent_active_ms` across every recovered run of one
-    /// execution. Only complete measurements enter quantiles.
+    /// execution. Only complete measurements enter quantiles. Preserves raw
+    /// provider totals including any turns overlapping host sleep.
     CompleteActive,
+    /// Complete active duration restricted to executions whose every
+    /// contributing turn is closed, measured, and explicitly proven free of
+    /// host-sleep overlap.
+    SleepCleanActive,
     /// Age of a still-running (right-censored) execution at `as_of`.
     CensoredAge,
 }
@@ -1100,6 +1110,7 @@ impl DurationMetric {
             Self::WallExclSleep => "wall_excl_sleep",
             Self::WallExclSleepAndEngineDown => "wall_excl_sleep_and_engine_down",
             Self::CompleteActive => "complete_active",
+            Self::SleepCleanActive => "sleep_clean_active",
             Self::CensoredAge => "censored_age",
         }
     }
@@ -1107,8 +1118,14 @@ impl DurationMetric {
 
 /// Mutually exclusive eligibility counts for one duration metric.
 ///
-/// For `RawWall` and `CompleteActive`:
+/// For `RawWall`, `WallExclSleep`, `WallExclSleepAndEngineDown`, and
+/// `CompleteActive`:
 /// `measured + missing + partial + unsupported + invalid == eligible`.
+/// For `SleepCleanActive`:
+/// `measured + excluded + missing + partial + unsupported + invalid == eligible`,
+/// where `excluded` counts complete-active executions excluded because at least
+/// one contributing turn had confirmed host-sleep overlap.
+///
 /// `eligible` is the terminal, started population. `censored` (started,
 /// non-terminal), `never_started` (terminal, unstarted), and `pending`
 /// (non-terminal, unstarted) sit outside that denominator.
@@ -1124,6 +1141,12 @@ pub struct DurationCoverage {
     #[serde(default)]
     #[builder(default)]
     pub eligible: u32,
+    /// Complete-active executions excluded from a filtered sample (for example
+    /// `sleep_clean_active` excluding executions with confirmed host-sleep
+    /// overlap). Always zero on unfiltered metrics.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[builder(default)]
+    pub excluded: u32,
     #[serde(default)]
     #[builder(default)]
     pub invalid: u32,
@@ -1216,6 +1239,12 @@ pub struct ExecutionDurationGroup {
     pub wall_excl_sleep: Option<DurationStatistic>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wall_excl_sleep_and_engine_down: Option<DurationStatistic>,
+    /// Complete active duration restricted to explicitly sleep-clean executions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleep_clean_active: Option<DurationStatistic>,
+    /// Orthogonal breakdown of active turn completeness and host-sleep overlap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_timing: Option<ActiveTimingSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver_label: Option<String>,
     /// Execution counts and raw-wall statistics broken down by `end_reason` / status.
@@ -1264,6 +1293,13 @@ pub struct ExecutionDurationReport {
     /// Diagnostic only: detached workers can progress while the engine is down.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wall_excl_sleep_and_engine_down: Option<DurationStatistic>,
+    /// Complete active duration restricted to explicitly sleep-clean executions.
+    /// Separately labelled from raw `complete_active`; absent on older engines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleep_clean_active: Option<DurationStatistic>,
+    /// Orthogonal breakdown of active turn completeness and host-sleep overlap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_timing: Option<ActiveTimingSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_timing_since_epoch_s: Option<i64>,
     /// Per-execution bounds and quality, including samples excluded from quantiles.
@@ -1331,6 +1367,249 @@ pub struct ExecutionDurationTimingRow {
     pub execution_id: String,
     pub execution_wall_ms: i64,
     pub timing: ExecutionDurationTiming,
+    /// Per-execution active-time completeness and turn-level sleep overlap diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_timing: Option<ExecutionActiveTiming>,
+}
+
+/// Three-valued host-sleep overlap verdict for active turn measurements.
+///
+/// Missing turn bounds, partial sleep brackets, clock discontinuities, and
+/// pre-coverage history remain [`Self::Unknown`] — never guessed as clean.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActiveSleepOverlap {
+    /// At least one measured turn has proven positive host-sleep overlap
+    /// (`suspended_min_ms > 0` with no discontinuity).
+    Confirmed,
+    /// Every measured turn has genuine start/end bounds within host-timing
+    /// coverage, full continuous bracket coverage, and zero sleep overlap.
+    Clean,
+    /// Insufficient turn bounds, partial-bracket placement ambiguity,
+    /// uncovered/pre-coverage ledger, discontinuity, or legacy capture.
+    #[default]
+    Unknown,
+}
+
+impl ActiveSleepOverlap {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::Clean => "clean",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Why one or more turns could not be classified as proven sleep-clean or
+/// confirmed sleep-overlapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActiveTimingUnknownReason {
+    /// Turn carried a duration without genuine provider-emitted start and end timestamps.
+    AbsentBounds,
+    /// Turn partially overlapped a sleep-bearing bracket where sleep may have
+    /// occurred outside the turn (`suspended_min_ms == 0 < suspended_max_ms`).
+    PartialSleepBracket,
+    /// Turn started before `metadata.host_timing_since` (or coverage start is absent).
+    BeforeCoverage,
+    /// No valid same-host timing bracket overlapped the turn window.
+    Uncovered,
+    /// Valid brackets covered only part of the turn window with gaps remaining.
+    PartialCoverage,
+    /// Reboot, clock reset, wall-clock jump, or overlapping brackets touched the turn window.
+    Discontinuity,
+    /// Ledger window query hit its row cap, withholding a clean verdict.
+    QueryLimit,
+    /// Observed turn boundaries were negative or inverted (`end < start`).
+    InvalidBounds,
+    /// Run predated per-turn boundary capture (`run_turn_timing_captures` absent).
+    UnprovenLegacy,
+    /// Recorded `work_runs.agent_active_ms` did not match the stored measured turn sum.
+    SumMismatch,
+}
+
+impl ActiveTimingUnknownReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AbsentBounds => "absent_bounds",
+            Self::PartialSleepBracket => "partial_sleep_bracket",
+            Self::BeforeCoverage => "before_coverage",
+            Self::Uncovered => "uncovered",
+            Self::PartialCoverage => "partial_coverage",
+            Self::Discontinuity => "discontinuity",
+            Self::QueryLimit => "query_limit",
+            Self::InvalidBounds => "invalid_bounds",
+            Self::UnprovenLegacy => "unproven_legacy",
+            Self::SumMismatch => "sum_mismatch",
+        }
+    }
+}
+
+/// Projected turn-boundary completeness and host-sleep overlap for one `work_runs` row.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+pub struct RunActiveTiming {
+    /// True when capture proved all turns of this run are closed and measured,
+    /// no subagent transcripts were unreadable, and the stored turn sum matches
+    /// `work_runs.agent_active_ms`.
+    #[serde(default)]
+    #[builder(default)]
+    pub complete: bool,
+    /// Three-valued sleep-overlap verdict across this run's measured turns.
+    #[serde(default)]
+    #[builder(default)]
+    pub sleep_overlap: ActiveSleepOverlap,
+    /// True when subagent transcripts were unreadable or omitted by spoke custody.
+    #[serde(default)]
+    #[builder(default)]
+    pub subagents_incomplete: bool,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_absent_bounds: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_incomplete: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_measured: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_nested: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_partial_sleep_bracket: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_sleep_clean: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_sleep_overlap_confirmed: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_sleep_overlap_unknown: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub unknown_reasons: Vec<ActiveTimingUnknownReason>,
+    /// Conservative sum of per-turn lower suspension bounds over bounded measured turns (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_suspended_min_ms: Option<u64>,
+    /// Conservative sum of per-turn upper suspension bounds over bounded measured turns (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_suspended_max_ms: Option<u64>,
+}
+
+/// Per-execution active-time completeness and turn-level sleep overlap diagnostics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+pub struct ExecutionActiveTiming {
+    #[serde(default)]
+    #[builder(default)]
+    pub complete: bool,
+    #[serde(default)]
+    #[builder(default)]
+    pub sleep_clean: bool,
+    #[serde(default)]
+    #[builder(default)]
+    pub sleep_overlap: ActiveSleepOverlap,
+    #[serde(default)]
+    #[builder(default)]
+    pub subagents_incomplete: bool,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_absent_bounds: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_incomplete: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_measured: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_nested: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_partial_sleep_bracket: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_sleep_clean: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_sleep_overlap_confirmed: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_sleep_overlap_unknown: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub unknown_reasons: Vec<ActiveTimingUnknownReason>,
+    /// Raw provider-reported active sum across recovered runs (unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_active_ms: Option<i64>,
+}
+
+/// Orthogonal breakdown of active turn completeness and host-sleep overlap
+/// across an execution cohort. Provider-reported `complete_active` totals stay
+/// unchanged; these counts explain exclusions from `complete_active` and
+/// `sleep_clean_active`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+pub struct ActiveTimingSummary {
+    /// Complete-active executions excluded from `sleep_clean_active` due to
+    /// confirmed or unknown sleep overlap.
+    #[serde(default)]
+    #[builder(default)]
+    pub complete_active_excluded_from_sleep_clean: u32,
+    /// Eligible executions excluded from `complete_active` because at least one
+    /// run had open/untimed turns or unreadable subagent transcripts.
+    #[serde(default)]
+    #[builder(default)]
+    pub executions_incomplete_turns: u32,
+    /// Complete-active executions explicitly proven free of host-sleep overlap.
+    #[serde(default)]
+    #[builder(default)]
+    pub executions_sleep_clean: u32,
+    /// Eligible executions with at least one measured turn confirmed to overlap
+    /// host sleep (`suspended_min_ms > 0`).
+    #[serde(default)]
+    #[builder(default)]
+    pub executions_sleep_overlap_confirmed: u32,
+    /// Eligible executions with recorded active time (and no confirmed sleep
+    /// overlap) whose sleep overlap could not be proven clean.
+    #[serde(default)]
+    #[builder(default)]
+    pub executions_sleep_overlap_unknown: u32,
+    /// Eligible executions with non-null `agent_active_ms` predating per-run
+    /// turn-boundary capture.
+    #[serde(default)]
+    #[builder(default)]
+    pub executions_unproven_completeness: u32,
+    /// Eligible executions whose contributing runs include nested or subagent
+    /// turns (intentional workload summation; summed active time is not capped
+    /// at wall duration).
+    #[serde(default)]
+    #[builder(default)]
+    pub executions_with_nested_turns: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_absent_bounds: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_incomplete: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_measured: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_nested: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_partial_sleep_bracket: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_sleep_clean: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_sleep_overlap_confirmed: u32,
+    #[serde(default)]
+    #[builder(default)]
+    pub turns_sleep_overlap_unknown: u32,
 }
 
 /// Reply to [`crate::FrontendRequest::GetTokenUsageRows`].

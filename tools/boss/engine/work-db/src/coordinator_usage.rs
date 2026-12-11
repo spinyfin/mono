@@ -1878,6 +1878,7 @@ fn map_usage_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
         inbound_turns: row.get(23)?,
         tool_calls_json: None,
         provider_credits: None,
+        active_timing: None,
         execution_started_at_epoch_s: Some(session_started_at),
         execution_finished_at_epoch_s: is_completed.then_some(session_last_event_at),
         execution_pr_url: None,

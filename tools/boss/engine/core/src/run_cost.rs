@@ -99,6 +99,8 @@ pub use active_time::TurnSettlement;
 mod active_time_tests;
 mod native;
 mod tool_classes;
+#[cfg(test)]
+mod turn_timing_tests;
 
 /// Placeholder model Claude stamps on locally synthesized assistant records;
 /// it never priced anything, so it is not an observed model.
@@ -515,7 +517,7 @@ impl CostAccumulator {
         self.native.provider_credit_records()
     }
 
-    fn merge_from(&mut self, other: &Self) {
+    fn merge_from_scoped(&mut self, scope: &str, other: &Self) {
         self.native.merge_from(&other.native);
         self.tool_calls.merge_from(&other.tool_calls);
         self.provider_usage.extend(other.provider_usage.clone());
@@ -541,7 +543,7 @@ impl CostAccumulator {
             .extend(other.codex_usage_record_calls.iter().cloned());
         self.codex_token_count_calls
             .extend(other.codex_token_count_calls.iter().cloned());
-        self.active_time.merge_from(&other.active_time);
+        self.active_time.merge_from_scoped(scope, &other.active_time);
     }
 }
 
@@ -709,6 +711,7 @@ struct RunCostTail {
     tails: BTreeMap<PathBuf, TranscriptCostTail>,
     parent_path: Option<PathBuf>,
     subagents_unreadable_reason: Option<String>,
+    claude_subagents_incomplete: bool,
     warned_subagents_reason: Option<String>,
     capture_provider_usage: Option<bool>,
     /// Set whenever a transcript is reconstructed from scratch (first
@@ -716,11 +719,14 @@ struct RunCostTail {
     /// detected truncation) and cleared only after `sync_provider_credits`
     /// commits, so stale rows cannot survive restarts or transient DB failures.
     pending_credit_replacement: bool,
+    /// Same durable reconciliation flag for `run_turn_timings` /
+    /// `run_turn_timing_captures`.
+    pending_turn_timing_replacement: bool,
 }
 
 struct PollFileOutcome {
     full_replacement: bool,
-    credit_reconcile: bool,
+    reconcile: bool,
 }
 
 impl RunCostTail {
@@ -768,7 +774,7 @@ impl RunCostTail {
         }
         Ok(PollFileOutcome {
             full_replacement,
-            credit_reconcile: full_replacement || is_initial,
+            reconcile: full_replacement || is_initial,
         })
     }
 
@@ -797,8 +803,9 @@ impl RunCostTail {
             {
                 Ok(outcome) => {
                     full_replacement = outcome.full_replacement;
-                    if outcome.credit_reconcile {
+                    if outcome.reconcile {
                         self.pending_credit_replacement = true;
+                        self.pending_turn_timing_replacement = true;
                     }
                 }
                 Err(error) if sidecar_present => {
@@ -840,6 +847,15 @@ impl RunCostTail {
                     }
                 }
                 SubagentSource::Local => match enumerate_subagent_transcripts(transcript_path).await {
+                    // A parent that delegated but has no child transcripts on
+                    // disk lost (or has not yet flushed) child work: its totals
+                    // are parent-only lower bounds, never complete.
+                    Ok(paths) if paths.is_empty() && saw_subagent_delegation => {
+                        unreadable_reason = Some(
+                            "Parent transcript delegated to subagents but no subagent transcripts are available; usage excludes delegated subagent work"
+                                .to_owned(),
+                        );
+                    }
                     Ok(paths) => subagent_paths = paths,
                     Err(reason) => unreadable_reason = Some(reason),
                 },
@@ -857,8 +873,9 @@ impl RunCostTail {
             {
                 Ok(outcome) => {
                     full_replacement |= outcome.full_replacement;
-                    if outcome.credit_reconcile {
+                    if outcome.reconcile {
                         self.pending_credit_replacement = true;
+                        self.pending_turn_timing_replacement = true;
                     }
                 }
                 Err(error) => {
@@ -871,6 +888,7 @@ impl RunCostTail {
                 }
             }
         }
+        self.claude_subagents_incomplete = is_claude && unreadable_reason.is_some();
         self.subagents_unreadable_reason = unreadable_reason;
         Ok(full_replacement)
     }
@@ -887,12 +905,13 @@ impl RunCostTail {
             if self.parent_path.as_deref() == Some(path.as_path()) {
                 continue;
             }
-            combined.merge_from(&state.accumulator);
+            let scope = self.subagent_scope(path);
+            combined.merge_from_scoped(&scope, &state.accumulator);
         }
         if let Some(parent_path) = &self.parent_path
             && let Some(parent_state) = self.tails.get(parent_path)
         {
-            combined.merge_from(&parent_state.accumulator);
+            combined.merge_from_scoped("", &parent_state.accumulator);
             // Usage sums every transcript; the context shape is the parent
             // session's alone, so a subagent's small or large prompt cannot
             // become the run's first call or peak.
@@ -915,6 +934,41 @@ impl RunCostTail {
 
     fn provider_credit_records(&self) -> Vec<boss_engine_storage_values::provider_credits::ProviderCreditRecord> {
         self.combined_accumulator().provider_credit_records()
+    }
+
+    fn subagent_scope(&self, path: &Path) -> String {
+        if let Some(parent) = self.parent_path.as_deref()
+            && let Some(dir) = subagents_dir_for_transcript(parent)
+            && let Ok(rel) = path.strip_prefix(&dir)
+        {
+            return format!("subagent:{}", rel.to_string_lossy());
+        }
+        path.file_name()
+            .map(|name| format!("subagent:{}", name.to_string_lossy()))
+            .unwrap_or_else(|| format!("subagent:{}", path.display()))
+    }
+
+    /// Durable per-turn timing records across parent and subagent transcripts,
+    /// paired with whether Claude subagent transcripts were unreadable/missing.
+    ///
+    /// Returns an empty payload for native drivers (Grok / Antigravity / Kiro)
+    /// that do not report provider active-turn durations.
+    fn turn_timing_payload(&self) -> (Vec<crate::work::RunTurnTimingRecord>, bool) {
+        let combined = self.combined_accumulator();
+        if combined.native.snapshot().is_some() || combined.native.has_kiro_credits() {
+            return (Vec::new(), false);
+        }
+        let mut records = Vec::new();
+        for (path, state) in &self.tails {
+            let is_parent = self.parent_path.as_deref() == Some(path.as_path());
+            let scope = if is_parent {
+                String::new()
+            } else {
+                self.subagent_scope(path)
+            };
+            records.extend(state.accumulator.active_time.turn_timing_records(&scope, !is_parent));
+        }
+        (records, self.claude_subagents_incomplete)
     }
 
     fn ensure_parent_accumulator(&mut self, transcript_path: &Path) {
@@ -1267,6 +1321,9 @@ impl RunCostCapture {
         let credit_records = state.provider_credit_records();
         let credit_full_replacement = full_replacement || state.pending_credit_replacement;
         let sync_credits = !credit_records.is_empty() || credit_full_replacement;
+        let (turn_timing_records, subagents_incomplete) = state.turn_timing_payload();
+        let turn_timing_full_replacement = full_replacement || state.pending_turn_timing_replacement;
+        let sync_turn_timings = !turn_timing_records.is_empty() || subagents_incomplete || turn_timing_full_replacement;
         let mut wrote = false;
         if let Some(mut snapshot) = match state.snapshot() {
             Some(snapshot) => Some(snapshot),
@@ -1289,6 +1346,17 @@ impl RunCostCapture {
                 .sync_provider_credits(execution_id, &credit_records, credit_full_replacement)
                 .map_err(|error| CaptureError::Transient(error.to_string()))?;
             state.pending_credit_replacement = false;
+        }
+        if sync_turn_timings {
+            wrote |= work_db
+                .sync_run_turn_timings(
+                    execution_id,
+                    &turn_timing_records,
+                    subagents_incomplete,
+                    turn_timing_full_replacement,
+                )
+                .map_err(|error| CaptureError::Transient(error.to_string()))?;
+            state.pending_turn_timing_replacement = false;
         }
         Ok(wrote)
     }

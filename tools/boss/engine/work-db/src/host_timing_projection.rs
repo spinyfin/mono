@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use boss_host_suspension::{OverlapCoverage, bounded_suspension_overlap};
+use boss_host_suspension::{OverlapCoverage, SampleBracket, SuspensionOverlap, bounded_suspension_overlap};
 use boss_protocol::{DurationCorrection, ExecutionDurationTiming, TimingQuality};
 
 use super::*;
@@ -57,6 +57,79 @@ impl<T> IndexedWindows<T> {
     }
 }
 
+/// Host suspension brackets covering one host's span, indexed for window
+/// lookups. Shared by the execution projection and the per-turn projection so
+/// both read the ledger the same way.
+pub(crate) struct HostBracketWindows(IndexedWindows<StoredHostTimingBracket>);
+
+/// Single-target spans are bounded at the query level; batched spans are read
+/// whole and capped per window instead.
+fn single_target_limit(target_count: usize) -> Option<i64> {
+    (target_count == 1).then_some(HOST_TIMING_WINDOW_QUERY_MAX)
+}
+
+impl HostBracketWindows {
+    pub(crate) fn load(
+        conn: &Connection,
+        host: &str,
+        min_start: i64,
+        max_end: i64,
+        target_count: usize,
+    ) -> Result<Self> {
+        let brackets =
+            query_host_suspension_brackets(conn, host, min_start, max_end, single_target_limit(target_count))?;
+        Ok(Self(IndexedWindows::new(brackets, |b| {
+            (b.start_wall_unix_ms, b.end_wall_unix_ms)
+        })))
+    }
+
+    pub(crate) fn overlapping(&self, start: i64, end: i64) -> Vec<&StoredHostTimingBracket> {
+        self.0.overlapping(start, end, HOST_TIMING_WINDOW_QUERY_MAX as usize)
+    }
+}
+
+/// Sleep overlap of one wall window against the brackets that overlap it,
+/// with the discontinuity, query-cap and coverage-start facts every caller
+/// must apply before trusting the overlap.
+pub(crate) struct WindowOverlap {
+    pub sleep: SuspensionOverlap,
+    pub measured: Vec<SampleBracket>,
+    pub discontinuity: bool,
+    /// The bracket query hit its hard cap, so a later discontinuity may be omitted.
+    pub capped: bool,
+    /// The window starts before host timing was first recorded.
+    pub before_coverage: bool,
+}
+
+pub(crate) fn classify_window_overlap(
+    host: &str,
+    start: i64,
+    end: i64,
+    since: Option<i64>,
+    stored: &[&StoredHostTimingBracket],
+    resolution_ms: u64,
+) -> WindowOverlap {
+    let measured: Vec<_> = stored.iter().filter_map(|b| b.measured.clone()).collect();
+    let sleep = bounded_suspension_overlap(host, start, end, &measured, resolution_ms);
+    let discontinuity = sleep.coverage == OverlapCoverage::Discontinuity
+        || stored.iter().any(|b| {
+            b.discontinuity.is_some()
+                && touches(
+                    start,
+                    end,
+                    b.start_wall_unix_ms.min(b.end_wall_unix_ms),
+                    b.start_wall_unix_ms.max(b.end_wall_unix_ms),
+                )
+        });
+    WindowOverlap {
+        sleep,
+        measured,
+        discontinuity,
+        capped: stored.len() >= HOST_TIMING_WINDOW_QUERY_MAX as usize,
+        before_coverage: since.is_none_or(|s| start < s.saturating_mul(1000)),
+    }
+}
+
 pub(crate) fn project_execution_timings(
     conn: &Connection,
     windows: &[ExecutionTimingWindow<'_>],
@@ -76,22 +149,22 @@ pub(crate) fn project_execution_timings(
             })
             .or_insert_with(|| (window.start_wall_unix_ms, window.end_wall_unix_ms, vec![idx]));
     }
-    let cap = HOST_TIMING_WINDOW_QUERY_MAX as usize;
     let mut results: Vec<Option<ExecutionDurationTiming>> = vec![None; windows.len()];
     for (host, (min_start, max_end, indices)) in by_host {
-        let limit = (indices.len() == 1).then_some(HOST_TIMING_WINDOW_QUERY_MAX);
-        let brackets = IndexedWindows::new(
-            query_host_suspension_brackets(conn, host, min_start, max_end, limit)?,
-            |b| (b.start_wall_unix_ms, b.end_wall_unix_ms),
-        );
+        let limit = single_target_limit(indices.len());
+        let brackets = HostBracketWindows::load(conn, host, min_start, max_end, indices.len())?;
         let availability = IndexedWindows::new(
             query_engine_availability_intervals(conn, host, min_start, max_end, limit)?,
             |a| (a.lower_bound_wall_unix_ms, a.upper_bound_wall_unix_ms),
         );
         for idx in indices {
             let window = &windows[idx];
-            let exec_brackets = brackets.overlapping(window.start_wall_unix_ms, window.end_wall_unix_ms, cap);
-            let exec_availability = availability.overlapping(window.start_wall_unix_ms, window.end_wall_unix_ms, cap);
+            let exec_brackets = brackets.overlapping(window.start_wall_unix_ms, window.end_wall_unix_ms);
+            let exec_availability = availability.overlapping(
+                window.start_wall_unix_ms,
+                window.end_wall_unix_ms,
+                HOST_TIMING_WINDOW_QUERY_MAX as usize,
+            );
             results[idx] = Some(project(
                 host,
                 window.start_wall_unix_ms,
@@ -145,25 +218,20 @@ fn project(
     availability: &[&EngineAvailabilityInterval],
 ) -> ExecutionDurationTiming {
     let span = end.saturating_sub(start) as u64;
-    let measured: Vec<_> = stored.iter().filter_map(|b| b.measured.clone()).collect();
-    let sleep = bounded_suspension_overlap(host, start, end, &measured, RESOLUTION_MS);
-    let discontinuity = sleep.coverage == OverlapCoverage::Discontinuity
-        || stored.iter().any(|b| {
-            b.discontinuity.is_some()
-                && touches(
-                    start,
-                    end,
-                    b.start_wall_unix_ms.min(b.end_wall_unix_ms),
-                    b.start_wall_unix_ms.max(b.end_wall_unix_ms),
-                )
-        });
+    let WindowOverlap {
+        sleep,
+        measured,
+        discontinuity,
+        capped,
+        before_coverage,
+    } = classify_window_overlap(host, start, end, since, stored, RESOLUTION_MS);
     // Reaching the hard cap is conservatively incomplete, even if the rows
     // happen to cover the window: a later discontinuity may be omitted.
-    let quality = if stored.len() >= HOST_TIMING_WINDOW_QUERY_MAX as usize {
+    let quality = if capped {
         TimingQuality::QueryLimit
     } else if discontinuity {
         TimingQuality::Discontinuity
-    } else if since.is_none_or(|s| start < s.saturating_mul(1000)) {
+    } else if before_coverage {
         TimingQuality::BeforeCoverage
     } else {
         match sleep.coverage {

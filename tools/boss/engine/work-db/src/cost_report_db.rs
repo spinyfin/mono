@@ -325,6 +325,7 @@ fn map_usage_run_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
         inbound_turns: None,
         tool_calls_json: row.get(35)?,
         provider_credits: None,
+        active_timing: None,
         experiment_arms: row.get(32)?,
         review_member_role: row.get(33)?,
         owning_task_id: row.get(34)?,
@@ -525,6 +526,7 @@ fn map_duration_run_record(row: &Row) -> rusqlite::Result<UsageDurationRunRecord
         run_id: row.get(1)?,
         agent_active_ms: row.get(2)?,
         active_time_complete: None,
+        active_timing: None,
     })
 }
 
@@ -795,7 +797,7 @@ impl WorkDb {
     pub fn usage_records_for_window(&self, since_epoch_s: i64, until_epoch_s: i64) -> Result<UsageWindowRecords> {
         let mut runs;
         let mut duration_executions;
-        let duration_runs;
+        let mut duration_runs;
         let timing_since;
         let tasks;
         {
@@ -862,6 +864,95 @@ impl WorkDb {
                 .query_map([query_ensure::id_array(&duration_ids)], map_duration_run_record)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
             };
+
+            // A run's turns happened on the host that ran it. `work_runs.host_id`
+            // is preserved per run, while `work_executions.host_id` is
+            // overwritten on every run start, so the execution host is only a
+            // fallback for legacy rows whose run host is empty.
+            let exec_host_by_id: HashMap<&str, &str> = duration_executions
+                .iter()
+                .map(|e| {
+                    (
+                        e.execution_id.as_str(),
+                        e.execution_host_id
+                            .as_deref()
+                            .filter(|h| !h.is_empty())
+                            .unwrap_or(boss_protocol::LOCAL_HOST_ID),
+                    )
+                })
+                .collect();
+            let run_host_by_id: HashMap<String, String> = if duration_ids.is_empty() {
+                HashMap::new()
+            } else {
+                tx.prepare(
+                    "SELECT wr.id, wr.host_id
+                     FROM work_runs wr
+                     WHERE wr.execution_id IN (SELECT value FROM json_each(?1))",
+                )?
+                .query_map([query_ensure::id_array(&duration_ids)], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .filter(|(_, host)| !host.is_empty())
+                .collect()
+            };
+            let mut active_targets: Vec<crate::turn_timing::RunActiveTimingTarget<'_>> = Vec::new();
+            let mut seen_active_runs: HashSet<&str> = HashSet::new();
+            for run in &duration_runs {
+                if seen_active_runs.insert(run.run_id.as_str()) {
+                    let host_id = run_host_by_id
+                        .get(run.run_id.as_str())
+                        .map(String::as_str)
+                        .unwrap_or_else(|| {
+                            exec_host_by_id
+                                .get(run.execution_id.as_str())
+                                .copied()
+                                .unwrap_or(boss_protocol::LOCAL_HOST_ID)
+                        });
+                    active_targets.push(crate::turn_timing::RunActiveTimingTarget {
+                        run_id: run.run_id.as_str(),
+                        host_id,
+                        recorded_agent_active_ms: run.agent_active_ms,
+                    });
+                }
+            }
+            for run in &runs {
+                if !boss_protocol::is_coordinator_usage_kind(&run.execution_kind)
+                    && seen_active_runs.insert(run.run_id.as_str())
+                {
+                    let host_id = if !run.run_host_id.is_empty() {
+                        run.run_host_id.as_str()
+                    } else {
+                        run.execution_host_id
+                            .as_deref()
+                            .filter(|h| !h.is_empty())
+                            .unwrap_or(boss_protocol::LOCAL_HOST_ID)
+                    };
+                    active_targets.push(crate::turn_timing::RunActiveTimingTarget {
+                        run_id: run.run_id.as_str(),
+                        host_id,
+                        recorded_agent_active_ms: run.agent_active_ms,
+                    });
+                }
+            }
+            let projected_active = crate::turn_timing::project_run_active_timings(&tx, &active_targets, timing_since)?;
+            if !projected_active.is_empty() {
+                for run in &mut duration_runs {
+                    if let Some(timing) = projected_active.get(run.run_id.as_str()) {
+                        run.active_time_complete = Some(timing.complete);
+                        run.active_timing = Some(timing.clone());
+                    }
+                }
+                for run in &mut runs {
+                    if let Some(timing) = projected_active.get(run.run_id.as_str()) {
+                        run.active_timing = Some(timing.clone());
+                    }
+                }
+            }
 
             let mut work_item_ids: Vec<&str> = runs
                 .iter()

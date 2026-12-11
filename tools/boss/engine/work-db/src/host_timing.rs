@@ -22,7 +22,9 @@ use super::*;
 
 #[path = "host_timing_projection.rs"]
 mod projection;
-pub(crate) use projection::{ExecutionTimingWindow, project_execution_timings};
+pub(crate) use projection::{
+    ExecutionTimingWindow, HostBracketWindows, WindowOverlap, classify_window_overlap, project_execution_timings,
+};
 
 pub(crate) const MIGRATION_ID: &str = "20261206_0408_host_timing";
 

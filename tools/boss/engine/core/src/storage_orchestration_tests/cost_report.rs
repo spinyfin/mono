@@ -237,8 +237,234 @@ async fn capture_to_report_treats_measured_plus_truncated_turn_as_partial_not_co
         duration
             .notes
             .iter()
-            .any(|n| n.code == boss_usage_report::duration::note::ACTIVE_COMPLETENESS_UNPROVEN)
+            .any(|n| n.code == boss_usage_report::duration::note::ACTIVE_TURNS_INCOMPLETE)
     );
+    let active_summary = duration.active_timing.expect("active timing summary");
+    assert_eq!(active_summary.executions_incomplete_turns, 1);
+    assert_eq!(active_summary.turns_incomplete, 1);
+    assert_eq!(
+        duration
+            .sleep_clean_active
+            .expect("sleep_clean_active")
+            .coverage
+            .partial,
+        1
+    );
+    capture.forget(&execution.id);
+}
+
+#[tokio::test(start_paused = true)]
+async fn capture_and_host_timing_monitor_project_sleep_clean_and_flagged_active_to_wire() {
+    use crate::host_timing::{HostTimingConfig, spawn_with_store};
+    use boss_host_suspension::FakeHostClock;
+    use boss_protocol::{ActiveSleepOverlap, ActiveTimingUnknownReason};
+    use std::{sync::Arc, time::Duration};
+
+    let (dir, db) = open_db();
+    let base = db.host_timing_since().unwrap().unwrap() + 1;
+    let product = create_product(&db);
+    let task = create_test_chore(&db, &product, "active sleep monitor e2e");
+
+    // 1. Clean execution running during [base + 2s, base + 8s] (awake).
+    let clean_exec = create_ready_chore_execution(&db, &task.id);
+    db.record_execution_launch_config(&clean_exec.id, "codex", SOL_MODEL, None)
+        .unwrap();
+    let (_, clean_run) = db
+        .start_execution_run(&clean_exec.id, "worker", "repo-1", "lease-1", "ws-1", "/tmp/ws-1")
+        .unwrap();
+    db.finish_execution_run(
+        crate::work::FinishExecutionRunInput::builder()
+            .execution_id(&clean_exec.id)
+            .run_id(&clean_run.id)
+            .execution_status(boss_protocol::ExecutionStatus::Completed)
+            .run_status("completed")
+            .build(),
+    )
+    .unwrap();
+    raw(&db)
+        .execute(
+            "UPDATE work_executions SET status='completed', started_at=?2, finished_at=?3, host_id='local' WHERE id=?1",
+            params![clean_exec.id, (base + 2).to_string(), (base + 8).to_string()],
+        )
+        .unwrap();
+    raw(&db)
+        .execute(
+            "UPDATE work_runs SET created_at=?2 WHERE id=?1",
+            params![clean_run.id, (base + 2).to_string()],
+        )
+        .unwrap();
+
+    // 2. Sleep-overlapping execution running during [base + 10s, base + 55s] across a 30s sleep.
+    let sleep_exec = create_ready_chore_execution(&db, &task.id);
+    db.record_execution_launch_config(&sleep_exec.id, "codex", SOL_MODEL, None)
+        .unwrap();
+    let (_, sleep_run) = db
+        .start_execution_run(&sleep_exec.id, "worker", "repo-1", "lease-2", "ws-2", "/tmp/ws-2")
+        .unwrap();
+    db.finish_execution_run(
+        crate::work::FinishExecutionRunInput::builder()
+            .execution_id(&sleep_exec.id)
+            .run_id(&sleep_run.id)
+            .execution_status(boss_protocol::ExecutionStatus::Completed)
+            .run_status("completed")
+            .build(),
+    )
+    .unwrap();
+    raw(&db)
+        .execute(
+            "UPDATE work_executions SET status='completed', started_at=?2, finished_at=?3, host_id='local' WHERE id=?1",
+            params![sleep_exec.id, (base + 10).to_string(), (base + 55).to_string()],
+        )
+        .unwrap();
+    raw(&db)
+        .execute(
+            "UPDATE work_runs SET created_at=?2 WHERE id=?1",
+            params![sleep_run.id, (base + 10).to_string()],
+        )
+        .unwrap();
+
+    let fmt_rfc3339 = |epoch_s: i64| {
+        chrono::DateTime::<chrono::Utc>::from_timestamp(epoch_s, 0)
+            .expect("valid epoch")
+            .to_rfc3339()
+    };
+    let clean_path = dir.path().join("clean-codex.jsonl");
+    std::fs::write(
+        &clean_path,
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "timestamp": fmt_rfc3339(base + 2),
+                "ordinal": 1,
+                "type": "event_msg",
+                "payload": {"type": "task_started", "turn_id": "t-clean"}
+            }),
+            serde_json::json!({
+                "timestamp": fmt_rfc3339(base + 8),
+                "ordinal": 2,
+                "type": "event_msg",
+                "payload": {"type": "task_complete", "turn_id": "t-clean", "duration_ms": 6000}
+            }),
+        ),
+    )
+    .unwrap();
+    let sleep_path = dir.path().join("sleep-codex.jsonl");
+    std::fs::write(
+        &sleep_path,
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "timestamp": fmt_rfc3339(base + 10),
+                "ordinal": 1,
+                "type": "event_msg",
+                "payload": {"type": "task_started", "turn_id": "t-sleep"}
+            }),
+            serde_json::json!({
+                "timestamp": fmt_rfc3339(base + 55),
+                "ordinal": 2,
+                "type": "event_msg",
+                "payload": {"type": "task_complete", "turn_id": "t-sleep", "duration_ms": 45000}
+            }),
+        ),
+    )
+    .unwrap();
+
+    let capture = crate::run_cost::RunCostCapture::new();
+    capture
+        .capture_and_persist(&db, &clean_exec.id, &clean_path, Some(dir.path()))
+        .await
+        .unwrap();
+    capture
+        .capture_and_persist(&db, &sleep_exec.id, &sleep_path, Some(dir.path()))
+        .await
+        .unwrap();
+
+    // Record awake bracket [base, base + 10s], sleep bracket [base + 10s, base + 55s] (30s sleep),
+    // and trailing awake bracket [base + 55s, base + 60s] through HostTimingMonitor.
+    let db = Arc::new(db);
+    let clock = FakeHostClock::new("local", "boot-e2e", base * 1000);
+    let first = spawn_with_store(
+        Box::new(clock.clone()),
+        HostTimingConfig::default(),
+        Arc::clone(&db),
+        Arc::clone(db.event_bus()),
+    );
+    clock.advance_awake(Duration::from_secs(10));
+    first.record_shutdown("boundary").await;
+    first.abort();
+    clock.advance_awake(Duration::from_secs(15));
+    clock.advance_asleep(Duration::from_secs(30));
+    let second = spawn_with_store(
+        Box::new(clock.clone()),
+        HostTimingConfig::default(),
+        Arc::clone(&db),
+        Arc::clone(db.event_bus()),
+    );
+    clock.advance_awake(Duration::from_secs(5));
+    second.record_shutdown("end").await;
+    second.abort();
+
+    let records = db.usage_records_for_window(base, base + 60).unwrap();
+    let query = boss_usage_report::UsageRowsQuery::builder()
+        .since_epoch_s(base)
+        .until_epoch_s(base + 60)
+        .generated_at_epoch_s(base + 70)
+        .capture_start_epoch_s(0)
+        .retention_max_age_secs(14 * 86_400)
+        .build();
+    let report = boss_usage_report::build_usage_rows_report(&query, &records, None);
+    let wire = serde_json::to_string(&boss_protocol::FrontendEvent::TokenUsageRows { report }).unwrap();
+    let boss_protocol::FrontendEvent::TokenUsageRows { report } = serde_json::from_str(&wire).unwrap() else {
+        panic!("rows event");
+    };
+
+    let dur = report.duration.expect("duration section");
+    // Raw complete_active retains both provider-reported totals (6s, 45s -> median 25.5s).
+    assert_eq!(dur.complete_active.coverage.measured, 2);
+    assert_eq!(dur.complete_active.median_ms, Some(25_500.0));
+    // Sleep-clean active keeps only the clean 6s run and excludes the 45s sleep-overlapping run.
+    let sleep_clean = dur.sleep_clean_active.expect("sleep_clean_active");
+    assert_eq!(sleep_clean.coverage.measured, 1);
+    assert_eq!(sleep_clean.coverage.excluded, 1);
+    assert_eq!(sleep_clean.median_ms, Some(6_000.0));
+    let summary = dur.active_timing.expect("active_timing summary");
+    assert_eq!(summary.executions_sleep_clean, 1);
+    assert_eq!(summary.executions_sleep_overlap_confirmed, 1);
+    assert_eq!(summary.executions_sleep_overlap_unknown, 0);
+
+    let clean_diag = dur
+        .timing
+        .iter()
+        .find(|row| row.execution_id == clean_exec.id)
+        .and_then(|row| row.active_timing.as_ref())
+        .expect("clean active diagnostics");
+    assert_eq!(clean_diag.sleep_overlap, ActiveSleepOverlap::Clean);
+    assert!(clean_diag.unknown_reasons.is_empty());
+
+    let sleep_diag = dur
+        .timing
+        .iter()
+        .find(|row| row.execution_id == sleep_exec.id)
+        .and_then(|row| row.active_timing.as_ref())
+        .expect("sleep active diagnostics");
+    assert_eq!(sleep_diag.sleep_overlap, ActiveSleepOverlap::Confirmed);
+    assert_eq!(sleep_diag.raw_active_ms, Some(45_000));
+    assert_eq!(sleep_diag.turns_sleep_overlap_confirmed, 1);
+    assert!(
+        !sleep_diag
+            .unknown_reasons
+            .contains(&ActiveTimingUnknownReason::AbsentBounds)
+    );
+    let sleep_run_timing = records
+        .duration_runs
+        .iter()
+        .find(|run| run.execution_id == sleep_exec.id)
+        .and_then(|run| run.active_timing.as_ref())
+        .expect("sleep run active timing");
+    assert_eq!(sleep_run_timing.turn_suspended_min_ms, Some(30_000));
+
+    capture.forget(&clean_exec.id);
+    capture.forget(&sleep_exec.id);
 }
 
 #[tokio::test(start_paused = true)]
