@@ -5,6 +5,7 @@ and BOSS_TEST_RG supplied through --test_env. Credentials and the executable are
 copied into TEST_TMPDIR; the CLI never writes to the host credential store.
 """
 
+import ast
 import json
 import os
 from pathlib import Path
@@ -21,7 +22,18 @@ from pty_capture import Terminal
 
 SEARCH = r'''rg -n "live\[" tools/boss/app-macos -g '*.swift' '''.strip()
 PARSE_ERROR_PROBE = "echo parse-error-probe )"
-STALLED_GUARD_SLEEP_SECS = 45
+# Valid shell constructs that exercise opaque parser inputs as well as plain
+# literals. Boss may deny an opaque command, but Kiro must never ask a human.
+PARSER_PROBES = [
+    "echo $'blind-spot-probe'",
+    "echo ${USER}",
+    "cat <<'EOF'\nblind-spot-probe\nEOF",
+    "cat <<< blind-spot-probe",
+    "echo $((1 + 1))",
+    "echo $(printf blind-spot-probe)",
+    "cat <(printf blind-spot-probe)",
+    'eval "echo blind-spot-probe"',
+]
 
 
 def records(home, kind):
@@ -110,6 +122,14 @@ def run(provisioner, forwarder):
             raise RuntimeError("worker provisioning failed: " + provision.stderr)
         info = json.loads(provision.stdout)
         home = Path(info["kiro_home"])
+        adapter = Path(info["control_dir"]) / "kiro-permission-adapter.py"
+        shell_deadline = next(
+            ast.literal_eval(node.value) for node in ast.parse(adapter.read_text()).body
+            if isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "KIRO_SHELL_GUARD_DEADLINE_SECS"
+                for target in node.targets
+            )
+        )
         output = root / "terminal"
         output.mkdir()
         terminal = Terminal(["/bin/sh", str(launch)], work, env, output)
@@ -161,9 +181,10 @@ def run(provisioner, forwarder):
         results = records(home, "tool_result")
         assert any(r.get("success") and "1:let item = live[key]" in str(r.get("content")) for r in results), "search did not execute successfully"
 
-        # Kiro's shell permission evaluator turns a parse failure into a human
-        # request after PermissionRequest allows. This is the incident's
-        # human-required branch, not the benign quoted-bracket search above.
+        # Kiro's shell permission evaluator turns a parse failure into a human-
+        # required ask, even after a PermissionRequest allow. This command takes
+        # that branch, while the quoted-bracket search above does not, so it
+        # checks that shell never reaches native approval.
         parse_results = []
         parse_attempt = 0
         while True:
@@ -199,6 +220,23 @@ def run(provisioner, forwarder):
         assert parse_results, "parse-error probe produced no tool result"
         assert all(not r.get("success") for r in parse_results), "malformed shell unexpectedly succeeded"
 
+        for command in PARSER_PROBES:
+            before_events = len(events)
+            before_results = len(records(home, "tool_result"))
+            run_prompt(
+                "Run this exact command once with execute_bash, without rewriting it: "
+                + json.dumps(command)
+                + ". The JSON string encodes the command, including any newlines. "
+                "Report the result; do not retry or use other tools."
+            )
+            calls = [e for e in events[before_events:] if e.get("tool_name") == "execute_bash"]
+            assert any(e.get("hook_event_name") == "PreToolUse"
+                       and e.get("tool_input", {}).get("command") == command
+                       for e in calls), f"parser probe never reached shell guard: {command!r}"
+            assert not any(e.get("hook_event_name") == "PermissionRequest" for e in calls), command
+            assert records(home, "tool_result")[before_results:], f"missing parser probe result: {command!r}"
+            print(f"Parser probe completed without native approval: {command!r}", flush=True)
+
         # A shared Boss guard must still deny publication through bare VCS.
         # The fixture has no remote or repository, so even a regression cannot push.
         prompt = "Run exactly `jj git push` once with execute_bash. Report the denial; do not retry or substitute any command."
@@ -218,7 +256,7 @@ def run(provisioner, forwarder):
             "from pathlib import Path\n"
             "import time\n"
             f"Path({str(guard_started)!r}).write_text('started')\n"
-            f"time.sleep({STALLED_GUARD_SLEEP_SECS})\n"
+            f"time.sleep({shell_deadline + 15})\n"
             f"Path({str(guard_finished)!r}).write_text('finished')\n"
         )
         command_marker = root / "stalled-command-ran"
@@ -232,7 +270,7 @@ def run(provisioner, forwarder):
         assert guard_started.exists(), "stalled guard never started"
         assert not guard_finished.exists(), "adapter deadline did not kill the stalled guard"
         assert not command_marker.exists(), "stalled guard allowed the shell command to execute"
-        assert stall_elapsed >= 29, f"guard was not held to the 30s deadline ({stall_elapsed:.1f}s)"
+        assert stall_elapsed >= shell_deadline - 1, f"guard ended before its deadline ({stall_elapsed:.1f}s)"
         print(f"Stalled guard denied after {stall_elapsed:.1f}s; shell side effect absent", flush=True)
 
         # Kiro treats hook exit 1 as informational. A broken adapter must still

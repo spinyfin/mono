@@ -188,7 +188,7 @@ async fn registered_kiro_rechecks_integrity_and_blocks_approval_dialogs() {
     let kiro_bin = bin_dir.join("kiro-cli");
     std::fs::write(
         &kiro_bin,
-        "#!/usr/bin/env python3\nimport json, sys\nif sys.argv[1:] == ['--version']:\n    print('kiro-cli 3.8.1')\nelif sys.argv[1:2] == ['whoami']:\n    print(json.dumps({'account': {'provider': 'social'}}))\n",
+        "#!/usr/bin/env python3\nimport json, sys\nif sys.argv[1:] == ['--version']:\n    print('kiro-cli 3.8.2')\nelif sys.argv[1:2] == ['whoami']:\n    print(json.dumps({'account': {'provider': 'social'}}))\n",
     )
     .unwrap();
     std::fs::set_permissions(&kiro_bin, std::fs::Permissions::from_mode(0o755)).unwrap();

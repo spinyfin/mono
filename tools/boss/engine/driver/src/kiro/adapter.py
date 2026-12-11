@@ -42,6 +42,7 @@ RELAY_FAILURE_FILENAME = "permission-relay-failure.json"
 # Exact qualified tools on Kiro CLI 3.8.1 / KAS 0.66.145 -> (capability, canonical Boss tool name),
 # rendered from `profile::QUALIFIED_KIRO_TOOL_SPECS` so Rust and Python share one table.
 # KIRO_KNOWN_TOOLS_FRAGMENT
+# KIRO_SHELL_GUARD_CONSTANTS_FRAGMENT
 
 EXPORTED_PATH_VARS = (
     "BOSS_BIN",
@@ -1088,16 +1089,17 @@ def command_grant_covers(command, grants, policy):
 
 def main():
     if PRE_TOOL_USE_DENY_ONLY and "--guard-child" not in sys.argv[1:]:
-        # Kiro ignores its own hook timeouts. Bound the entire guard chain
-        # here, kill its process group on timeout, and translate every failure
-        # to Kiro's blocking exit code. Never accept unexpected stdout.
+        # Kiro's outer timeout is disabled (`timeout: 0`), because a Kiro hook
+        # timeout lets a natively allowed tool run. Bound the whole guard chain
+        # here, kill its process group on expiry, and turn every failure into
+        # Kiro's blocking exit code. Never accept unexpected stdout.
         try:
             result = run_bounded(
                 [sys.executable, "-I", __file__, *sys.argv[1:], "--guard-child"],
                 new_session=not PROBE_MODE,
                 inherit_stdin=True,
                 text=True,
-                timeout=30,
+                timeout=KIRO_SHELL_GUARD_DEADLINE_SECS,
             )
         except Exception as exc:
             fail_closed("Boss shell authorization failed (%s)" % type(exc).__name__)

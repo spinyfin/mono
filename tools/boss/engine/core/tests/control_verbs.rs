@@ -577,7 +577,7 @@ async fn kiro_execution_transcript_survives_resume_and_home_teardown() -> Result
     let binary = fixture.path().join("kiro-cli");
     std::fs::write(
         &binary,
-        "#!/bin/sh\ncase \"$1\" in\n--version) echo 'kiro-cli 3.8.1';;\nwhoami) echo '{\"account\":{\"provider\":\"social\"}}';;\nesac\n",
+        "#!/bin/sh\ncase \"$1\" in\n--version) echo 'kiro-cli 3.8.2';;\nwhoami) echo '{\"account\":{\"provider\":\"social\"}}';;\nesac\n",
     )?;
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))?;
 

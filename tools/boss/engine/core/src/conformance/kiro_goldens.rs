@@ -5,7 +5,7 @@
 //! reports an incompatible version (outside the same major version at or above
 //! [`crate::driver::kiro::ADMITTED_KIRO_CLI_VERSION`]). Set
 //! `BOSS_REQUIRE_KIRO_CLI=1` to require a compatible 3.x binary at or above
-//! `3.8.1`. The host binary is not hermetically supplied under Bazel, so an
+//! `3.8.2`. The host binary is not hermetically supplied under Bazel, so an
 //! absent or incompatible installed CLI must not fail every `engine_lib_test`
 //! shard; the floor contract is pinned by the constants and
 //! [`verify_admitted_cli_version`] instead.
@@ -106,16 +106,16 @@ fn golden_pane_command(resume: Option<&str>) -> String {
 
 #[test]
 fn admitted_kiro_cli_and_kas_versions_enforce_major_floor() {
-    assert_eq!(ADMITTED_KIRO_CLI_VERSION, "3.8.1");
+    assert_eq!(ADMITTED_KIRO_CLI_VERSION, "3.8.2");
     assert_eq!(ADMITTED_KAS_VERSION, "0.66.145");
     assert_eq!(
-        parse_kiro_cli_version("kiro-cli 3.8.1\n").unwrap(),
+        parse_kiro_cli_version("kiro-cli 3.8.2\n").unwrap(),
         ADMITTED_KIRO_CLI_VERSION
     );
-    for admitted in [ADMITTED_KIRO_CLI_VERSION, "3.8.2", "3.9.0"] {
+    for admitted in [ADMITTED_KIRO_CLI_VERSION, "3.8.3", "3.9.0"] {
         verify_admitted_cli_version(admitted).unwrap();
     }
-    for refused in ["3.8.0", "2.9.9", "4.0.0", "not-a-version", "3.8", "3.8.x"] {
+    for refused in ["3.8.1", "3.8.0", "2.9.9", "4.0.0", "not-a-version", "3.8", "3.8.x"] {
         let err = verify_admitted_cli_version(refused).unwrap_err();
         assert_eq!(err.kind, KiroPreflightFailureKind::UnsupportedVersion);
         assert!(

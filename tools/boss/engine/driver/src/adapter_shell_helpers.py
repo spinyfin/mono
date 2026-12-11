@@ -714,7 +714,13 @@ def run_bounded(argv, new_session=True, **kwargs):
             stdout, stderr = child.communicate(data, timeout=timeout)
     except subprocess.TimeoutExpired:
         os.killpg(child.pid if new_session else os.getpgrp(), signal.SIGKILL)
-        child.communicate()
+        try:
+            child.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            # A descendant may have escaped the killed process group while
+            # retaining these pipes. Do not wait for that descendant's EOF.
+            child.stdout.close()
+            child.stderr.close()
         raise
     return subprocess.CompletedProcess(argv, child.returncode, stdout, stderr)
 
