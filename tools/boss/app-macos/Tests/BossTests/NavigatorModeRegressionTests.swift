@@ -138,7 +138,7 @@ final class NavigatorModeRegressionTests: XCTestCase {
         XCTAssertTrue(model.navigatorSections[1].rows.isEmpty)
         model.workSearchText = ""
         NavigatorTestFixture.snapshot(model, [NavigatorTestFixture.task(section: "landed")])
-        XCTAssertEqual(model.navigatorSections[4].rows.count, 1)
+        XCTAssertEqual(model.navigatorSections[5].rows.count, 1)
     }
 
     func testArchivedProjectFiltersUseTheSharedVisibleScope() {

@@ -72,7 +72,7 @@ final class NavigatorLifecycleIntegrationTests: XCTestCase {
             INSERT INTO work_runs(id,execution_id,agent_id,status,created_at)
             VALUES ('nav-repair-run','nav-repair','fixture','active','102');
             """)
-        try await refresh(model, section: .working)
+        try await refresh(model, section: .ready)
         try assertWorkerActivity(model, executionID: "nav-repair", taskID: "task_nav_revision")
         XCTAssertEqual(model.navigator.askID, "task_nav_revision")
         model.setNavigatorDocument(.currentAsk, rootID: "task_nav_root")
@@ -93,7 +93,7 @@ final class NavigatorLifecycleIntegrationTests: XCTestCase {
             VALUES ('oq_nav','task_nav_revision','nav-repair','fixture-proposal',
               '{"text":"Keep the current keyboard shortcuts?","answer_type":{"kind":"yes_no"},"explanation":"The revision needs a choice."}','open','103');
             """)
-        try await refresh(model, section: .needsAttention)
+        try await refresh(model, section: .ready)
         let revision = try XCTUnwrap(model.task(withID: "task_nav_revision"))
         XCTAssertNotNil(revision.operatorQuestion)
         XCTAssertTrue(WorkNavigatorAttention.entries(model: model, root: try XCTUnwrap(model.navigatorSelectedTask))
@@ -117,7 +117,7 @@ final class NavigatorLifecycleIntegrationTests: XCTestCase {
         model.navigator.tab = .review
         try await capture(host, name: "review")
         try fixture.sql("UPDATE tasks SET merge_queue_state='queued' WHERE id='task_nav_root'")
-        try await refresh(model, section: .backlog)
+        try await refresh(model, section: .merging)
         XCTAssertFalse(try XCTUnwrap(model.navigatorSelectedTask).isMergeWhenReadyEligible)
         try await capture(host, name: "merging")
 
@@ -205,12 +205,12 @@ final class NavigatorLifecycleIntegrationTests: XCTestCase {
         let after = Set(model.boardReadFences["prod_nav"]?.trees.keys.map { $0 } ?? [])
         let requestID = try XCTUnwrap(after.subtracting(before).first)
         let replyPending = { model.boardReadFences["prod_nav"]?.trees[requestID] != nil }
-        let root = { model.task(withID: "task_nav_root")?.navigator?.root }
+        let root = { model.task(withID: "task_nav_root") }
         try await wait(
-            "engine projected \(section): app holds \(root()?.section ?? "no root"), reply \(replyPending() ? "pending" : "applied")",
+            "board section \(section): app holds \(root().map { model.navigatorSection(for: $0).rawValue } ?? "no root"), reply \(replyPending() ? "pending" : "applied")",
             line: line
         ) {
-            !replyPending() && root()?.knownSection == section
+            !replyPending() && root().map { model.navigatorSection(for: $0) } == section
         }
         if model.navigator.selectedRootID != nil { XCTAssertEqual(model.navigator.selectedRootID, "task_nav_root") }
     }

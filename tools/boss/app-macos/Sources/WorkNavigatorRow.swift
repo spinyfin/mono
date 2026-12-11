@@ -47,11 +47,11 @@ struct NavigatorRowPresentation {
             return NavigatorRowHealth(label: "CI pending", symbol: "clock")
         }
         if row.task.reviewRequiredState == "approved" {
-            if row.projection.knownSection == .ready { return nil }
+            if row.section == .ready { return nil }
             return NavigatorRowHealth(label: "Review approved", symbol: "checkmark.circle")
         }
         if row.task.ciRequiredState == "success" {
-            if row.projection.knownSection == .ready { return nil }
+            if row.section == .ready { return nil }
             return NavigatorRowHealth(label: "CI passed", symbol: "checkmark.circle")
         }
         return nil
@@ -89,10 +89,10 @@ struct NavigatorRowPresentation {
     }
     var accessibilityLabel: String {
         var parts: [String] = [
-            row.projection.displaySection.title, row.task.kindLabel, row.task.name,
+            row.section.title, row.task.kindLabel, row.task.name,
             row.projection.reasonLabel, project,
             row.task.shortID.map { "ID T\($0)" },
-            row.projection.knownSection == .working ? (isWorkerActive ? "Worker active" : "Worker idle") : nil,
+            (row.section == .working || isWorkerActive) ? (isWorkerActive ? "Worker active" : "Worker idle") : nil,
             "\(row.projection.questionCount) questions or input requests",
             "\(row.projection.revisions.open) open revisions",
             health?.label,
@@ -147,7 +147,7 @@ struct WorkNavigatorRow: View {
             // The status-dot column is always reserved so kind icons and titles
             // share one left edge across every section.
             ZStack {
-                if row.projection.knownSection == .working && isWorkerActive {
+                if isWorkerActive {
                     Image(systemName: "circle.fill").font(.system(size: 5))
                         .foregroundStyle(Color.green)
                         .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)

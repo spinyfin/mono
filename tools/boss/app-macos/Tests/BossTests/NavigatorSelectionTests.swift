@@ -47,7 +47,7 @@ final class NavigatorSelectionTests: XCTestCase {
         let model = readyMergeModel()
         NavigatorTestFixture.snapshot(model, [NavigatorTestFixture.task("middle", section: "landed")])
         XCTAssertEqual(model.navigator.selectedRootID, "middle")
-        XCTAssertEqual(model.navigatorSelectedTask?.navigator?.root?.displaySection, .landed)
+        XCTAssertEqual(model.navigatorSelectedTask.map { model.navigatorSection(for: $0) }, .landed)
         XCTAssertNil(model.navigator.pendingReadyMerge)
     }
 
@@ -95,13 +95,13 @@ final class NavigatorSelectionTests: XCTestCase {
     func testReadyIsTheFirstNavigatorSectionAndCountsLikeTheOthers() {
         XCTAssertEqual(
             NavigatorSection.allCases.map(\.title),
-            ["Ready", "Working", "Needs attention", "Backlog", "Landed"]
+            ["Ready", "Working", "Needs attention", "Backlog", "Merging", "Landed"]
         )
         let ready = NavigatorTestFixture.task("ready", section: "ready", order: "0")
         let working = NavigatorTestFixture.task("working", section: "working", order: "1")
         let model = NavigatorTestFixture.model([ready, working])
         XCTAssertEqual(model.navigatorSections.map(\.section), NavigatorSection.allCases)
-        XCTAssertEqual(model.navigatorSections.map(\.total), [1, 1, 0, 0, 0])
+        XCTAssertEqual(model.navigatorSections.map(\.total), [1, 1, 0, 0, 0, 0])
         XCTAssertEqual(model.navigatorSections[0].rows.map(\.id), ["ready"])
         XCTAssertEqual(model.navigatorSections[1].rows.map(\.id), ["working"])
         model.setNavigatorSection(.ready, expanded: false)
@@ -133,7 +133,11 @@ final class NavigatorSelectionTests: XCTestCase {
     func testDeltaRecoveryKeepsRootSelectedAndRejectsOldConnectionBase() throws {
         func wire(_ section: String, detail: String) -> [String: Any] {
             ["id": "root", "product_id": "product", "kind": "task", "name": "Root", "description": "Brief",
-             "status": "active", "created_at": "", "updated_at": "", "navigator": [
+             "status": section == "needs_attention" ? "blocked" : "active",
+             "blocked_reason": "awaiting_operator_answer",
+             "operator_question": ["id": "question", "text": "Proceed?", "answer_type": ["kind": "yes_no"],
+                                   "explanation": "", "asked_at": "2026-12-09T12:00:00Z", "execution_id": "execution"],
+             "created_at": "", "updated_at": "", "navigator": [
                 "version": 1, "root_task_id": "root", "root": [
                     "section": section, "sort_key": "0", "default_detail": detail,
                     "reason": ["type": "future_reason"], "reason_label": "Engine reason",
@@ -159,7 +163,7 @@ final class NavigatorSelectionTests: XCTestCase {
         let patch: [String: Any] = ["product_id": "product", "sequence": UInt64(2), "base_sequence": UInt64(1),
                                    "changes": ["tasks": ["upserts": [wire("needs_attention", detail: "attention")]]]]
         try apply(XCTUnwrap(cache.apply(patch)))
-        XCTAssertEqual(model.navigatorSections.map(\.total), [0, 0, 1, 0, 0])
+        XCTAssertEqual(model.navigatorSections.map(\.total), [0, 0, 1, 0, 0, 0])
         XCTAssertEqual(model.navigator.selectedRootID, "root")
         XCTAssertEqual(model.navigator.tab, .history)
         cache.startConnection(2)
@@ -199,7 +203,7 @@ final class NavigatorSelectionTests: XCTestCase {
         XCTAssertEqual(model.navigator.selectedRootID, "root")
         XCTAssertEqual(model.navigator.tab, .history)
         XCTAssertEqual(model.navigator.revealGeneration, reveal)
-        XCTAssertEqual(model.navigatorSections.map(\.total), [0, 0, 0, 0, 1])
+        XCTAssertEqual(model.navigatorSections.map(\.total), [0, 0, 0, 0, 0, 1])
         XCTAssertTrue(model.navigatorVisibleRows.isEmpty)
         XCTAssertEqual(model.navigatorSelectionNotice, "Moved to Landed.")
         model.revealNavigatorSelection()
@@ -356,13 +360,16 @@ final class NavigatorSelectionTests: XCTestCase {
         XCTAssertEqual(model.navigatorDocumentTask(for: root).id, "older")
     }
 
-    func testAcknowledgementDoesNotSpeculateAboutPlacement() {
+    func testAcknowledgementUsesBoardPlacementWhileRetainingDetailProjection() {
         let model = NavigatorTestFixture.model([NavigatorTestFixture.task()])
         var acknowledgement = NavigatorTestFixture.task(section: "landed")
         acknowledgement.navigator = nil
         acknowledgement.status = "done"
         model.applyIncrementalTaskUpdate(acknowledgement, isChore: false)
-        XCTAssertEqual(model.navigatorSections.map(\.total), [0, 1, 0, 0, 0])
+        XCTAssertEqual(model.navigatorSections.first { $0.section == .landed }?.rows.map(\.id),
+                       model.workItems(in: .done).map(\.id))
+        XCTAssertEqual(model.navigatorSections.first { $0.section == .landed }?.total, 1)
+        XCTAssertNotNil(model.task(withID: "root")?.navigator?.root)
     }
 
     func testKeyboardSkipsCollapsedAndFilteredRowsAndSupportsEdges() {

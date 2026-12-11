@@ -263,16 +263,19 @@ final class NavigatorKanbanOrderTests: XCTestCase {
         let model = NavigatorTestFixture.model([beta, completed, mergingSecond, alpha, mergingFirst])
         model.workBoardGrouping = .project
 
-        for (section, column) in [(NavigatorSection.backlog, WorkBoardColumnKey.backlog), (.landed, .done)] {
+        for (section, column) in [(NavigatorSection.backlog, WorkBoardColumnKey.backlog)] {
             XCTAssertEqual(
                 model.navigatorSections.first { $0.section == section }?.rows.map(\.id),
                 model.workSections(in: column).flatMap { $0.items.map(\.id) }
             )
         }
+        XCTAssertEqual(model.navigatorSections.filter { $0.section == .merging || $0.section == .landed }.flatMap { $0.rows.map(\.id) },
+                       model.workSections(in: .done).flatMap { $0.items.map(\.id) })
+        XCTAssertEqual(model.navigatorSections.first { $0.section == .merging }?.rows.map(\.id), ["merging_first", "merging_second"])
         XCTAssertEqual(model.navigatorSections.first { $0.section == .backlog }?.rows.map(\.id), ["alpha", "beta"])
         XCTAssertEqual(
             model.navigatorSections.first { $0.section == .landed }?.rows.map(\.id),
-            ["merging_first", "merging_second", "completed"]
+            ["completed"]
         )
     }
 
@@ -308,4 +311,59 @@ final class NavigatorKanbanOrderTests: XCTestCase {
             model.workItems(in: .backlog).map(\.id)
         )
     }
+    func testMergingMatchesBoardMembershipOrderCountsAndCollapse() throws {
+        var queued = Self.makeTask(id: "queued", name: "Queued", status: "in_review",
+                                  navigatorSection: "backlog", sortKey: "9")
+        queued.mergeQueueState = "queued"
+        queued.mergeQueueDetail = "{\"section_order\":1}"
+        var armed = Self.makeTask(id: "armed", name: "Armed", status: "in_review",
+                                 navigatorSection: "ready", sortKey: "0")
+        armed.mergeQueueState = "auto_merge_enabled"
+        armed.mergeQueueDetail = "{\"section_order\":2}"
+        var landed = NavigatorTestFixture.task("landed", section: "backlog")
+        landed.status = "done"
+        landed.mergeQueueState = "queued"
+        let review = Self.makeTask(id: "review", name: "Review", status: "in_review",
+                                  navigatorSection: "working", sortKey: "0", reviewSection: .ready)
+        let model = NavigatorTestFixture.model([armed, review, landed, queued])
+        func merging() throws -> NavigatorSectionRows {
+            try XCTUnwrap(model.navigatorSections.first { $0.section == .merging })
+        }
+        let board = model.workSections(in: .done).first { $0.groupKey == .merging }
+        XCTAssertEqual(try merging().rows.map(\.id), board?.items.map(\.id))
+        XCTAssertEqual(try merging().rows.map(\.id), ["queued", "armed"])
+        XCTAssertEqual(try merging().total, 2)
+        let sections = model.navigatorSections.map(\.section)
+        XCTAssertLessThan(try XCTUnwrap(sections.firstIndex(of: .merging)),
+                          try XCTUnwrap(sections.firstIndex(of: .landed)))
+        model.setNavigatorSection(.merging, expanded: false)
+        XCTAssertFalse(model.navigatorVisibleRows.contains { $0.id == queued.id })
+        XCTAssertEqual(try merging().total, 2)
+        model.selectNavigatorRoot(queued.id)
+        model.revealNavigatorSelection()
+        XCTAssertFalse(model.navigatorCollapsed.contains(.merging))
+        XCTAssertTrue(model.navigatorVisibleRows.contains { $0.id == queued.id })
+        model.workSearchText = "Queued"
+        XCTAssertEqual(try merging().rows.map(\.id), ["queued"])
+        XCTAssertEqual(try merging().total, 2)
+        model.workSearchText = ""
+        NavigatorTestFixture.snapshot(model, [review])
+        XCTAssertEqual(try merging().total, 0)
+        XCTAssertTrue(try merging().rows.isEmpty)
+    }
+
+    func testDoneWithoutPRUsesBoardDoneLaneForEveryWorkKind() throws {
+        for kind in ["followup", "chore", "task", "investigation", "revision"] {
+            var task = NavigatorTestFixture.task(kind, section: "backlog", kind: kind)
+            task.status = "done"
+            task.prURL = nil
+            task.autostart = false
+            let model = NavigatorTestFixture.model([task])
+            let board = model.workItems(in: .done).map(\.id)
+            XCTAssertEqual(board, [task.id], kind)
+            XCTAssertEqual(model.navigatorSections.first { $0.section == .landed }?.rows.map(\.id), board, kind)
+            XCTAssertTrue(model.navigatorSections.first { $0.section == .backlog }?.rows.isEmpty == true, kind)
+        }
+    }
+
 }

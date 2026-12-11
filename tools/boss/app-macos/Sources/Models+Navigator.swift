@@ -7,7 +7,7 @@ enum WorkViewMode: String, CaseIterable, Identifiable {
 }
 
 enum NavigatorSection: String, CaseIterable, Identifiable, Decodable {
-    case ready, working, needsAttention = "needs_attention", backlog, landed
+    case ready, working, needsAttention = "needs_attention", backlog, merging, landed
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -15,6 +15,7 @@ enum NavigatorSection: String, CaseIterable, Identifiable, Decodable {
         case .working: "Working"
         case .needsAttention: "Needs attention"
         case .backlog: "Backlog"
+        case .merging: "Merging"
         case .landed: "Landed"
         }
     }
@@ -31,10 +32,8 @@ enum NavigatorDetailSlot: String, CaseIterable, Identifiable {
 }
 
 /// Unknown enum strings remain decodable. A missing projection or a version
-/// other than 1 still disables the navigator. An unrecognized section string
-/// stays on the card and is shown in Backlog so an additive variant does not
-/// hide the rest of the list. An unfamiliar reason still has an engine-authored
-/// label.
+/// other than 1 still disables the navigator. Section placement comes from
+/// the board rules; an unfamiliar reason still has an engine-authored label.
 struct NavigatorProjection: Decodable, Hashable {
     let version: Int
     let rootTaskId: String
@@ -69,9 +68,6 @@ struct NavigatorRoot: Decodable, Hashable {
         case actionValues = "actions", activityValues = "activities", commandValues = "commands"
     }
     var knownSection: NavigatorSection? { NavigatorSection(rawValue: section) }
-    /// Unrecognized engine sections stay in Backlog. Swift must not invent a
-    /// new section from an unknown string.
-    var displaySection: NavigatorSection { knownSection ?? .backlog }
     var questionCount: Int { actions.filter { $0.kind == "question" || $0.type == "open_input" }.count }
 }
 
@@ -125,11 +121,19 @@ struct NavigatorRow: Identifiable, Equatable {
     let task: WorkTask
     let projection: NavigatorRoot
     let matchingAskID: String?
+    let section: NavigatorSection
+
+    init(task: WorkTask, projection: NavigatorRoot, matchingAskID: String?, section: NavigatorSection? = nil) {
+        self.task = task
+        self.projection = projection
+        self.matchingAskID = matchingAskID
+        self.section = section ?? task.navigatorSection(column: task.boardColumn, doingMembership: [:])
+    }
     var id: String { task.id }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         NavigatorWorkCounters.shared.record(.rowComparison)
-        return lhs.task == rhs.task && lhs.projection == rhs.projection && lhs.matchingAskID == rhs.matchingAskID
+        return lhs.task == rhs.task && lhs.projection == rhs.projection && lhs.matchingAskID == rhs.matchingAskID && lhs.section == rhs.section
     }
 }
 
@@ -202,4 +206,16 @@ struct WorkNavigatorState {
     var activityByRoot: [String: NavigatorActivity] = [:]
     /// Dirty markdown keyed by the document's task id.
     var briefDrafts: [String: NavigatorBriefDraft] = [:]
+}
+
+extension WorkTask {
+    func navigatorSection(column: WorkBoardColumnKey, doingMembership: [String: DoingSection]) -> NavigatorSection {
+        switch column {
+        case .backlog: return .backlog
+        case .review: return .ready
+        case .doing:
+            return isInDoingAttentionSection(membership: doingMembership) ? .needsAttention : .working
+        case .done: return isInMergingSection ? .merging : .landed
+        }
+    }
 }

@@ -74,7 +74,7 @@ final class NavigatorRowTests: XCTestCase {
         XCTAssertNil(model.navigatorCompatibilityMessage,
                      "An unrecognized section must not hide the rest of the navigator")
         XCTAssertEqual(unknown.navigator?.root?.knownSection, nil)
-        XCTAssertEqual(unknown.navigator?.root?.displaySection, .backlog)
+        XCTAssertEqual(model.navigatorSection(for: unknown), .backlog)
         let backlogIDs = model.navigatorSections.first { $0.section == .backlog }?.rows.map(\.id) ?? []
         XCTAssertEqual(backlogIDs, ["root"])
         XCTAssertEqual(model.navigatorSections.first { $0.section == .working }?.rows.map(\.id), ["supported"])
@@ -362,7 +362,7 @@ final class NavigatorRowTests: XCTestCase {
         host.frame = NSRect(x: 0, y: 0, width: 1000, height: 650)
         try capture(host, name: "navigator-ready-section")
         XCTAssertEqual(model.navigatorSections.map(\.section.title),
-                       ["Ready", "Working", "Needs attention", "Backlog", "Landed"])
+                       ["Ready", "Working", "Needs attention", "Backlog", "Merging", "Landed"])
         XCTAssertEqual(model.navigatorSections[0].rows.map(\.id), ["ready"])
     }
 

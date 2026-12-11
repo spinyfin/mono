@@ -88,8 +88,7 @@ final class NavigatorRowLiveState: ObservableObject {
             && model.recentlyClearedConflictPRs.isEmpty {
             return
         }
-        let nextActive = row.projection.knownSection == .working
-            && NavigatorRowPresentation.isWorkerActive(row: row, liveStates: model.liveWorkerStates.byRunID)
+        let nextActive = NavigatorRowPresentation.isWorkerActive(row: row, liveStates: model.liveWorkerStates.byRunID)
         let column = task.boardColumn
         let resolved = model.attachedWorkersForStatus(for: task, column: column)
         if mode == .liveOnly

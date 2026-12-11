@@ -51,8 +51,8 @@ struct WorkNavigatorView: View, @MainActor Equatable {
                             guard let id = model.navigator.selectedRootID else { return .ignored }
                             if model.navigatorVisibleRows.contains(where: { $0.id == id }) {
                                 focus = .row(id)
-                            } else if let root = model.navigatorSelectedTask?.navigator?.root {
-                                focus = .section(root.displaySection)
+                            } else if let root = model.navigatorSelectedTask {
+                                focus = .section(model.navigatorSection(for: root))
                             }
                             return .handled
                         }
@@ -173,7 +173,7 @@ struct WorkNavigatorView: View, @MainActor Equatable {
         if key == .leftArrow || key == .rightArrow {
             let section: NavigatorSection?
             if case .section(let value) = focus { section = value }
-            else { section = model.navigatorSelectedTask?.navigator?.root?.displaySection }
+            else { section = model.navigatorSelectedTask.map { model.navigatorSection(for: $0) } }
             guard let section else { return .ignored }
             self.focus = .section(section)
             model.setNavigatorSection(section, expanded: key == .rightArrow)

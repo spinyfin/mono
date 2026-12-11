@@ -29,12 +29,12 @@ extension ChatViewModel {
         // visible while connecting to an older engine or moving optimistically.
         let grouped = Dictionary(grouping: items) { membership[$0.id] ?? .queued }
         let waiting = grouped[.queued] ?? []
-        let decisions = waiting.filter(\.isAwaitingOperatorAnswer)
+        let decisions = waiting.filter { $0.isInDoingAttentionSection(membership: membership) }
         var sections = [needsAttentionSection(items: decisions)].compactMap { $0 }
         for section in DoingSection.allCases {
             guard let rows = grouped[section], !rows.isEmpty else { continue }
             if section == .queued {
-                if let queued = queuedSection(items: rows.filter { !$0.isAwaitingOperatorAnswer }, dispatch: dispatch) {
+                if let queued = queuedSection(items: rows.filter { !$0.isInDoingAttentionSection(membership: membership) }, dispatch: dispatch) {
                     sections.append(queued)
                 }
                 continue
@@ -45,5 +45,11 @@ extension ChatViewModel {
             ))
         }
         return sections
+    }
+}
+
+extension WorkTask {
+    func isInDoingAttentionSection(membership: [String: DoingSection]) -> Bool {
+        (membership[id] ?? .queued) == .queued && isAwaitingOperatorAnswer
     }
 }

@@ -469,12 +469,13 @@ final class NavigatorPerformanceTests: XCTestCase {
         let model = largeBoard()
         for (projectID, var tasks) in model.tasksByProjectID {
             for index in tasks.indices where tasks[index].navigator?.root?.knownSection == .needsAttention {
-                tasks[index].status = "in_review"
+                // Keep these operator-decision cards in the shared Doing attention section.
+                tasks[index].status = "blocked"
+                tasks[index].blockedReason = "awaiting_operator_answer"
                 tasks[index].shortID = 1000 + index
                 switch index % 3 {
                 case 0:
                     tasks[index].ciRequiredState = "fail"
-                    tasks[index].blockedReason = "ci_failure_exhausted"
                 case 1:
                     tasks[index].prMergeableState = "conflicting"
                 default:
