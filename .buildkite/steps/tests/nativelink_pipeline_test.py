@@ -50,8 +50,32 @@ class PipelineTest(unittest.TestCase):
         fragment = (self.path.parent / 'pipeline-nativelink-verify.yml').read_text()[len('steps:\n'):]
         restored = result.removesuffix('\n' + fragment).replace(
             '    depends_on:\n      - "nativelink-verify-linux"\n'
-            '      - "nativelink-verify-darwin"\n', '')
+            '      - "nativelink-verify-darwin"\n    allow_dependency_failure: true\n', '')
+        restored = restored.replace('bash .buildkite/steps/nativelink-release.sh verify-result && ', '')
         self.assertEqual(restored.encode(), self.original)
+
+    def test_required_reporter_fails_for_every_nonpassing_dependency(self):
+        commands = self.root / 'commands'
+        commands.mkdir()
+        agent = commands / 'buildkite-agent'
+        agent.write_text('#!/bin/bash\n'
+                         '[[ "$*" == "step get outcome --step nativelink-verify-linux" ]] && '
+                         '{ echo "$LINUX_OUTCOME"; exit "$API_EXIT"; }\n'
+                         'echo "$MAC_OUTCOME"\nexit "$API_EXIT"\n')
+        agent.chmod(0o755)
+        env = {**os.environ, 'PATH': str(commands) + ':' + os.environ['PATH'],
+               'BUILDKITE': 'true', 'BUILDKITE_BRANCH': 'feature'}
+        for linux, mac, api_exit, expected in [
+                ('passed', 'passed', '0', 0), ('hard_failed', 'passed', '0', 1),
+                ('passed', 'hard_failed', '0', 1), ('soft_failed', 'passed', '0', 1),
+                ('passed', 'neutral', '0', 1), ('errored', 'passed', '0', 1),
+                ('', 'passed', '0', 1), ('passed', 'passed', '42', 42)]:
+            with self.subTest(linux=linux, mac=mac, api_exit=api_exit):
+                result = subprocess.run(['bash', str(ROOT / '.buildkite/steps/nativelink-release.sh'),
+                                         'verify-result'], capture_output=True,
+                                        env={**env, 'LINUX_OUTCOME': linux, 'MAC_OUTCOME': mac,
+                                             'API_EXIT': api_exit})
+                self.assertEqual(result.returncode, expected, result.stderr)
 
     def test_native_merge_group_uses_full_event_base(self):
         workspace = Mock()

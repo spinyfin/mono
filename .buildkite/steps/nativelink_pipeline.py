@@ -44,11 +44,18 @@ def extend_pipeline(pipeline, fragment):
     # cannot succeed until both platforms succeed; no extra status setup is
     # needed in branch protection or either merge queue.
     key = '    key: "checks"\n'
-    if pipeline.count(key) != 1 or not fragment.startswith('steps:\n'):
+    command = '    command: ".buildkite/steps/checks.sh"\n'
+    if pipeline.count(key) != 1 or pipeline.count(command) != 1 or not fragment.startswith('steps:\n'):
         raise ValueError('unexpected NativeLink verification pipeline shape')
-    return pipeline.replace(key, key + '    depends_on:\n'
-                            '      - "nativelink-verify-linux"\n'
-                            '      - "nativelink-verify-darwin"\n') + '\n' + fragment[len('steps:\n'):]
+    pipeline = pipeline.replace(key, key + '    depends_on:\n'
+                                '      - "nativelink-verify-linux"\n'
+                                '      - "nativelink-verify-darwin"\n'
+                                '    allow_dependency_failure: true\n')
+    # Only the reporter runs after failed dependencies. It requires both
+    # outcomes to be passed and fails the existing required GitHub status.
+    pipeline = pipeline.replace(command, '    command: "bash .buildkite/steps/nativelink-release.sh '
+                                'verify-result && .buildkite/steps/checks.sh"\n')
+    return pipeline + '\n' + fragment[len('steps:\n'):]
 
 
 def prepare(root, env, workspace):

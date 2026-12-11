@@ -120,11 +120,11 @@ grep -q 'startup --output_user_root=/mnt/ssd/bazel/output_base' "$linux_rc" \
 grep -q 'startup --output_user_root=/private/var/tmp/bazel_darwin_ci_output_base' "$darwin_rc" \
   || fail ".ci.darwin.startup.bazelrc does not set the Darwin CI output_user_root"
 
-# The build branch sources ci-env.sh before its bazel build/test, so those
+# The shared build/verify branch sources ci-env.sh before its bazel build/test, so those
 # invocations go through the bazel() wrapper (idle timeout + startup rc +
 # --config=ci-<os>). It must not write the idle time itself.
 source_line="$(awk '/source .*ci-env\.sh/ { print NR; exit }' "$release_sh")"
-build_case_line="$(awk '/^  build\)$/ { print NR; exit }' "$release_sh")"
+build_case_line="$(awk '/^  build\|verify\)$/ { print NR; exit }' "$release_sh")"
 bazel_build_line="$(awk '/bazel build --remote_download_outputs=toplevel/ { print NR; exit }' "$release_sh")"
 bazel_test_line="$(awk '/bazel test \/\/tools\/remote-execution/ { print NR; exit }' "$release_sh")"
 if [[ -z "$source_line" || -z "$build_case_line" || -z "$bazel_build_line" || -z "$bazel_test_line" ]]; then

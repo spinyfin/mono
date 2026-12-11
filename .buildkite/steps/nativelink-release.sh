@@ -3,6 +3,18 @@
 set -euo pipefail
 set +x
 [[ "${BUILDKITE:-}" == true ]] || { echo 'NativeLink jobs require Buildkite' >&2; exit 1; }
+if [[ "${1:-}" == verify-result ]]; then
+  # Run the required reporter even after a failed dependency: otherwise
+  # Buildkite leaves its GitHub status pending instead of reporting failure.
+  for step in nativelink-verify-linux nativelink-verify-darwin; do
+    outcome="$(buildkite-agent step get outcome --step "$step")"
+    [[ "$outcome" == passed ]] || {
+      echo "NativeLink verification failed: ${step} outcome=${outcome}" >&2
+      exit 1
+    }
+  done
+  exit 0
+fi
 if [[ "${1:-}" != verify ]]; then
   [[ "${BUILDKITE_BRANCH:-}" == main && "${BUILDKITE_PULL_REQUEST:-false}" == false ]] || {
     echo 'NativeLink releases require a main-branch Buildkite build' >&2
@@ -105,5 +117,5 @@ case "${1:-}" in
     python3 "$release/controller.py" deploy --artifacts "$artifacts" \
       --identity "${credentials}/identity" --known-hosts "${credentials}/known_hosts" --team "$team"
     ;;
-  *) echo 'usage: nativelink-release.sh select|build <platform>|verify <platform>|deploy' >&2; exit 1 ;;
+  *) echo 'usage: nativelink-release.sh select|build <platform>|verify <platform>|verify-result|deploy' >&2; exit 1 ;;
 esac

@@ -50,7 +50,7 @@ For non-main builds, the repository's `post-checkout` hook extends mono's existi
 
 Relevant builds add `nativelink-verify-linux` (worker and hub) and `nativelink-verify-darwin` (worker). Both call `nativelink-release.sh verify`, which uses the release's `build-worker.sh` recipe with the same opt build, strict lints, and integration tests, plus the release probe build and tests. Verification stops before staging/signing the NativeLink binary, packaging artifacts, or deployment; it loads no signing credentials.
 
-The existing required `checks` job depends on both verification jobs only in these builds, so a NativeLink failure prevents `buildkite/mono/checks` from succeeding in PRs and merge queues. No new branch-protection or queue status configuration is needed. Native merge groups use `BUILDKITE_MERGE_QUEUE_BASE_COMMIT`, covering the whole group; PR and Trunk builds use the freshly fetched base branch's merge base. An unreadable diff fails the bootstrap before it uploads any required checks.
+The existing required `checks` job depends on both verification jobs only in these builds. Its command first runs `nativelink-release.sh verify-result`, which requires both job outcomes to be `passed`, then runs the normal checks. The reporter is allowed to execute after failed dependencies so it can post a definite failure; without that, Buildkite leaves the required status pending. No new branch-protection or queue status configuration is needed. Native merge groups use `BUILDKITE_MERGE_QUEUE_BASE_COMMIT`, covering the whole group; PR and Trunk builds use the freshly fetched base branch's merge base. An unreadable diff fails the bootstrap before it uploads any required checks.
 
 ## Test retries and flaky reports
 

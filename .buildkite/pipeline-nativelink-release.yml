@@ -20,6 +20,8 @@ steps:
     agents:
       queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
       os: linux
+    concurrency: 1
+    concurrency_group: "mono-nativelink-linux"
     retry:
       automatic: false
 
