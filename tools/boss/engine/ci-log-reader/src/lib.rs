@@ -36,6 +36,9 @@ pub mod failure_detail;
 pub mod incomplete_build;
 pub mod transient;
 
+/// Bound on an individual GitHub/Buildkite CLI call made by CI recovery.
+pub const PROVIDER_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 pub use boss_github::CiProvider;
 pub use failure_detail::{
     CONTROL_EXCERPT_LINES, CollectedFailureDetail, FailureDetail, JobDetail, RecentTargetFailure, TargetDetail,
@@ -130,7 +133,7 @@ pub trait CiLogReader: Send + Sync {
 
     /// Re-trigger a failed build/run. The `id` argument is the
     /// provider-appropriate parent identifier — the **build number** for
-    /// Buildkite (`POST /pipelines/<slug>/builds/<n>/rebuild`, returning the
+    /// Buildkite (`PUT /pipelines/<slug>/builds/<n>/rebuild`, returning the
     /// rebuilt build's `web_url`) and the **run id** for GitHub Actions
     /// (`gh run rerun <run-id> --failed`, returning the same run id). Callers
     /// extract the correct id from the failing check's `target_url`
@@ -284,7 +287,7 @@ impl CiLogReader for BuildkiteLogReader {
 
     async fn read_build_record(&self) -> Result<Option<BuildkiteBuild>> {
         let metadata = self.load_validated_metadata().await?;
-        Ok(Some(script_jobs_ref(metadata)))
+        Ok(Some(jobs_from_validated_ref(metadata)))
     }
 
     async fn retry_job(&self, job_id: &str) -> Result<String> {
@@ -298,7 +301,7 @@ impl CiLogReader for BuildkiteLogReader {
         } else {
             format!("/pipelines/{}/builds/{id}/rebuild", self.pipeline_slug)
         };
-        let output = run_capture(&self.binary, &["api", &endpoint, "--method", "POST"]).await?;
+        let output = run_capture(&self.binary, &["api", &endpoint, "--method", "PUT"]).await?;
         let response: serde_json::Value = serde_json::from_str(&output).context("parsing rebuilt Buildkite build")?;
         response["web_url"]
             .as_str()
@@ -966,7 +969,7 @@ fn parse_buildkite_step_keys(output: &str, url: &str) -> Result<std::collections
     Ok(parse_validated_buildkite_build(output, url)?
         .jobs
         .into_iter()
-        .filter_map(|(_, job)| {
+        .filter_map(|job| {
             let key = job.step_key.filter(|k| !k.trim().is_empty())?;
             Some((job.id, key))
         })
@@ -1155,6 +1158,12 @@ async fn run_capture(binary: &str, args: &[&str]) -> Result<String> {
 #[builder(on(String, into))]
 pub struct BuildkiteJob {
     pub id: String,
+    /// Buildkite job type (`script`, `trigger`, `waiter`, …). Empty is treated
+    /// as script: Buildkite always sends `type` on current payloads, and the
+    /// retry/selector consumers historically treated a missing type as a
+    /// command job rather than dropping the row.
+    #[builder(default)]
+    pub job_type: String,
     /// Display label (`:white_check_mark: checks`).
     pub name: Option<String>,
     /// Stable step key (`checks`), when the pipeline declares one.
@@ -1167,6 +1176,14 @@ pub struct BuildkiteJob {
     pub finished_at: Option<String>,
     pub outcome: JobOutcome,
     pub retry: JobRetry,
+}
+
+impl BuildkiteJob {
+    /// Command jobs the retry, triage, and selector paths may act on.
+    /// Empty `job_type` counts as script.
+    pub fn is_script(&self) -> bool {
+        self.job_type.is_empty() || self.job_type == "script"
+    }
 }
 
 /// How a job ended: the structured fields the transient classifier reads
@@ -1203,6 +1220,13 @@ impl BuildkiteBuild {
     pub fn job(&self, job_id: &str) -> Option<&BuildkiteJob> {
         self.jobs.iter().find(|j| j.id == job_id)
     }
+
+    /// Script jobs only. Retry, triage, and selector consumers must iterate
+    /// this view: [`Self::jobs`] also holds trigger / waiter / block steps so
+    /// incomplete-build recovery can veto a failed child build.
+    pub fn script_jobs(&self) -> impl Iterator<Item = &BuildkiteJob> {
+        self.jobs.iter().filter(|job| job.is_script())
+    }
 }
 
 /// `bk` is scoped to its configured organization, so the API path is
@@ -1220,7 +1244,7 @@ pub fn buildkite_build_api_path(url: &str) -> Result<String> {
 
 /// Fetch the build (with its job records) that `url` points at.
 pub async fn fetch_buildkite_build(binary: &str, url: &str) -> Result<BuildkiteBuild> {
-    Ok(script_jobs(fetch_validated_buildkite_build(binary, url).await?))
+    Ok(jobs_from_validated(fetch_validated_buildkite_build(binary, url).await?))
 }
 
 async fn fetch_validated_buildkite_build(binary: &str, url: &str) -> Result<ValidatedBuildkiteBuild> {
@@ -1232,41 +1256,35 @@ async fn fetch_validated_buildkite_build(binary: &str, url: &str) -> Result<Vali
 /// Parse a build response, rejecting one from a different organization
 /// (the `web_url` echo must match the URL we asked about).
 ///
-/// Keeps command (`type == "script"`) jobs only: retry and classifier
-/// consumers act on runnable jobs, not waiters, triggers, or prompts.
+/// Keeps every job that has an id, including trigger / waiter / block
+/// steps. Incomplete-build recovery needs the unfiltered list so a failed
+/// trigger is not mistaken for infrastructure. Retry, triage, and selector
+/// consumers iterate [`BuildkiteBuild::script_jobs`] rather than `jobs`.
 pub fn parse_buildkite_build(output: &str, url: &str) -> Result<BuildkiteBuild> {
-    Ok(script_jobs(parse_validated_buildkite_build(output, url)?))
+    Ok(jobs_from_validated(parse_validated_buildkite_build(output, url)?))
 }
 
-fn script_jobs(parsed: ValidatedBuildkiteBuild) -> BuildkiteBuild {
+fn jobs_from_validated(parsed: ValidatedBuildkiteBuild) -> BuildkiteBuild {
     BuildkiteBuild {
-        commit: parsed.commit.clone(),
+        commit: parsed.commit,
         number: parsed.number,
         branch: parsed.branch,
         state: parsed.state,
         web_url: parsed.web_url,
-        jobs: parsed
-            .jobs
-            .into_iter()
-            .filter_map(|(job_type, job)| (job_type.as_str() == "script").then_some(job))
-            .collect(),
+        jobs: parsed.jobs,
     }
 }
 
-fn script_jobs_ref(parsed: &ValidatedBuildkiteBuild) -> BuildkiteBuild {
-    BuildkiteBuild {
+fn jobs_from_validated_ref(parsed: &ValidatedBuildkiteBuild) -> BuildkiteBuild {
+    jobs_from_validated(ValidatedBuildkiteBuild {
         commit: parsed.commit.clone(),
         number: parsed.number,
         branch: parsed.branch.clone(),
         state: parsed.state.clone(),
         web_url: parsed.web_url.clone(),
-        jobs: parsed
-            .jobs
-            .iter()
-            .filter(|(job_type, _)| job_type.as_str() == "script")
-            .map(|(_, job)| job.clone())
-            .collect(),
-    }
+        jobs: parsed.jobs.clone(),
+        hosts: parsed.hosts.clone(),
+    })
 }
 
 /// Shared JSON parse and organization `web_url` guard. Returns every job
@@ -1283,27 +1301,25 @@ fn parse_validated_buildkite_build(output: &str, url: &str) -> Result<ValidatedB
         .context("missing jobs")?
         .iter()
         .filter_map(|job| {
-            Some((
-                job["type"].as_str().unwrap_or_default().to_owned(),
-                BuildkiteJob {
-                    id: job["id"].as_str()?.to_owned(),
-                    name: job["name"].as_str().map(str::to_owned),
-                    step_key: job["step_key"].as_str().map(str::to_owned),
-                    command: job["command"].as_str().map(str::to_owned),
-                    agent_name: job["agent"]["name"].as_str().map(str::to_owned),
-                    started_at: job["started_at"].as_str().map(str::to_owned),
-                    finished_at: job["finished_at"].as_str().map(str::to_owned),
-                    outcome: JobOutcome {
-                        state: job["state"].as_str().unwrap_or_default().to_owned(),
-                        exit_status: job["exit_status"].as_i64(),
-                        signal_reason: job["signal_reason"].as_str().map(str::to_owned),
-                    },
-                    retry: JobRetry {
-                        superseded: job["retried"].as_bool().unwrap_or(false),
-                        source_job_id: job["retry_source"]["job_id"].as_str().map(str::to_owned),
-                    },
+            Some(BuildkiteJob {
+                id: job["id"].as_str()?.to_owned(),
+                job_type: job["type"].as_str().unwrap_or_default().to_owned(),
+                name: job["name"].as_str().map(str::to_owned),
+                step_key: job["step_key"].as_str().map(str::to_owned),
+                command: job["command"].as_str().map(str::to_owned),
+                agent_name: job["agent"]["name"].as_str().map(str::to_owned),
+                started_at: job["started_at"].as_str().map(str::to_owned),
+                finished_at: job["finished_at"].as_str().map(str::to_owned),
+                outcome: JobOutcome {
+                    state: job["state"].as_str().unwrap_or_default().to_owned(),
+                    exit_status: job["exit_status"].as_i64(),
+                    signal_reason: job["signal_reason"].as_str().map(str::to_owned),
                 },
-            ))
+                retry: JobRetry {
+                    superseded: job["retried"].as_bool().unwrap_or(false),
+                    source_job_id: job["retry_source"]["job_id"].as_str().map(str::to_owned),
+                },
+            })
         })
         .collect();
     let hosts = build["jobs"]
@@ -1341,7 +1357,7 @@ fn parse_validated_buildkite_build(output: &str, url: &str) -> Result<ValidatedB
     })
 }
 
-#[derive(Debug, bon::Builder)]
+#[derive(Debug, Clone, bon::Builder)]
 #[builder(on(String, into))]
 struct ValidatedBuildkiteBuild {
     commit: String,
@@ -1349,7 +1365,7 @@ struct ValidatedBuildkiteBuild {
     branch: String,
     state: String,
     web_url: String,
-    jobs: Vec<(String, BuildkiteJob)>,
+    jobs: Vec<BuildkiteJob>,
     hosts: std::collections::HashMap<String, (Option<String>, Option<String>)>,
 }
 
@@ -1383,8 +1399,7 @@ pub fn follow_retry_chain<'a>(build: &'a BuildkiteBuild, start_job_id: &str) -> 
     let mut hops = 0usize;
     while current.retry.superseded && hops < 16 {
         let Some(next) = build
-            .jobs
-            .iter()
+            .script_jobs()
             .find(|j| j.retry.source_job_id.as_deref() == Some(current.id.as_str()))
         else {
             break;
@@ -2027,7 +2042,7 @@ if [ "$1" = "job" ] && [ "$2" = "log" ]; then
         "coordinates: pipeline=$4 build=$6 job=$7"
     exit 0
 fi
-if [ "$1" = "api" ] && [ "$2" = "/pipelines/mypipeline/builds/123/rebuild" ] && [ "$3" = "--method" ] && [ "$4" = "POST" ]; then
+if [ "$1" = "api" ] && [ "$2" = "/pipelines/mypipeline/builds/123/rebuild" ] && [ "$3" = "--method" ] && [ "$4" = "PUT" ]; then
     echo '{"number":124,"web_url":"https://buildkite.com/myorg/mypipeline/builds/124"}'
     exit 0
 fi
@@ -2201,15 +2216,20 @@ exit 2
     }
 
     #[test]
-    fn parse_build_keeps_script_jobs_with_structured_fields() {
+    fn parse_build_keeps_every_job_with_structured_fields() {
         let build =
             parse_buildkite_build(BUILD_JSON, "https://buildkite.com/flunge/mono/builds/21619#new-job").unwrap();
         assert_eq!(build.number, 21619);
         assert_eq!(build.branch, "boss/exec_18ded62e4bfc9058_21c");
-        assert_eq!(build.jobs.len(), 3, "non-script jobs are dropped");
-        assert!(build.job("w1").is_none());
-        assert!(build.job("trig").is_none());
+        assert_eq!(build.jobs.len(), 5, "trigger and waiter jobs are kept");
+        assert_eq!(
+            build.script_jobs().map(|j| j.id.as_str()).collect::<Vec<_>>(),
+            vec!["01a15a8c-97ac-4218-a4c3-e2d4edcfa502", "new-job", "lost"]
+        );
+        assert_eq!(build.job("w1").unwrap().job_type, "waiter");
+        assert_eq!(build.job("trig").unwrap().job_type, "trigger");
         let original = build.job("01a15a8c-97ac-4218-a4c3-e2d4edcfa502").unwrap();
+        assert_eq!(original.job_type, "script");
         assert_eq!(original.outcome.state, "failed");
         assert_eq!(original.outcome.exit_status, Some(1));
         assert!(original.retry.superseded);
@@ -2228,6 +2248,20 @@ exit 2
     #[test]
     fn parse_build_rejects_another_organizations_echo() {
         assert!(parse_buildkite_build(BUILD_JSON, "https://buildkite.com/other/mono/builds/21619").is_err());
+    }
+
+    #[test]
+    fn untyped_job_counts_as_script() {
+        let json = r#"{
+            "number": 1,
+            "branch": "main",
+            "state": "failed",
+            "web_url": "https://buildkite.com/flunge/mono/builds/1",
+            "jobs": [{"id": "untyped", "name": "checks", "state": "failed"}]
+        }"#;
+        let build = parse_buildkite_build(json, "https://buildkite.com/flunge/mono/builds/1").unwrap();
+        assert!(build.job("untyped").unwrap().is_script());
+        assert_eq!(build.script_jobs().count(), 1);
     }
 
     #[test]
@@ -2254,7 +2288,7 @@ if [ "$1" = "api" ] && [ "$2" = "/pipelines/mono/builds/7" ]; then
     printf '%s\n' '{"number":7,"branch":"feature","state":"failed","web_url":"https://buildkite.com/flunge/mono/builds/7","jobs":[{"type":"script","id":"j1","state":"failed","exit_status":3}]}'
     exit 0
 fi
-if [ "$1" = "api" ] && [ "$2" = "/pipelines/mono/builds/7/rebuild" ] && [ "$3" = "--method" ] && [ "$4" = "POST" ]; then
+if [ "$1" = "api" ] && [ "$2" = "/pipelines/mono/builds/7/rebuild" ] && [ "$3" = "--method" ] && [ "$4" = "PUT" ]; then
     echo '{"number":8,"web_url":"https://buildkite.com/flunge/mono/builds/8"}'
     exit 0
 fi

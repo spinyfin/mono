@@ -62,8 +62,7 @@ fn verify_passed_step(
     // Buildkite retains an `if: false` native job as `broken` on PR builds.
     // Select the branch equivalent before checking every shard of that step.
     let branch_step_present = build
-        .jobs
-        .iter()
+        .script_jobs()
         .any(|job| job.step_key.as_deref() == Some("mac-app-build-branch") && !job.retry.superseded);
     let step = boss_engine_storage_values::ci_contract::head_step_key(job_key, branch_step_present)
         .context("invalid captured job key")?;
@@ -74,8 +73,7 @@ fn verify_passed_step(
         );
     }
     let jobs: Vec<_> = build
-        .jobs
-        .iter()
+        .script_jobs()
         .filter(|job| job.step_key.as_deref() == Some(step) && !job.retry.superseded)
         .collect();
     anyhow::ensure!(

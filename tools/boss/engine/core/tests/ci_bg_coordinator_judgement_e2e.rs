@@ -824,8 +824,8 @@ async fn ambiguous_classification_infrastructure_retries_job_and_enforces_single
         event_id: event_id.clone(),
         spawn_token: db.bg_coordinator_record()?.expect("bg record").spawn_token,
     };
-    let preflight = db.check_bg_ci_retry_allowed(&binding, pr_url, "bazel-build-test");
-    let reserve = db.reserve_gatekeeper_ci_retry(&binding, pr_url, "bazel-build-test", serde_json::json!({}));
+    let preflight = db.check_bg_ci_retry_allowed(&binding, pr_url, "bazel-build-test", None);
+    let reserve = db.reserve_gatekeeper_ci_retry(&binding, pr_url, "bazel-build-test", None, serde_json::json!({}));
     for refusal in [preflight.err(), reserve.err()] {
         let message = refusal.expect("CI retry must be refused").to_string();
         assert!(message.contains("CI judgement events permit only"), "{message}");

@@ -7,13 +7,14 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex as StdMutex;
-use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use boss_ci_log_reader::failure_detail::parse_job;
 use boss_ci_log_reader::incomplete_build;
 use boss_ci_log_reader::transient::{JobEvidence, LOG_TAIL_LINES, Verdict, classify_job, clean_buildkite_log};
-use boss_ci_log_reader::{BuildkiteBuild, BuildkiteJob, CiLogReader, parse_buildkite_build_id, tail_lines};
+use boss_ci_log_reader::{
+    BuildkiteBuild, BuildkiteJob, CiLogReader, PROVIDER_CALL_TIMEOUT, parse_buildkite_build_id, tail_lines,
+};
 use boss_github::{CiProvider, RequiredCheckFailure, pr_url};
 use boss_protocol::{
     CiFailureClassification, CiJobFailureClassification, CiJobLogExcerpt, CiJobRetryReceipt, CiJobTargetDetail,
@@ -27,9 +28,6 @@ use boss_ci_log_reader::{
 };
 
 use super::*;
-
-/// Bound on individual external GitHub/Buildkite CLI calls made by CI verbs.
-const PROVIDER_CALL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Per-PR/job async mutexes so two retries of the same job serialize around
 /// reserve-then-retry without blocking retries of a different job behind a
@@ -386,8 +384,7 @@ async fn resolve_target_job(
                 continue;
             };
             let matches: Vec<_> = build
-                .jobs
-                .iter()
+                .script_jobs()
                 .filter(|j| !j.retry.superseded && selector_matches_bk_job(j, sel))
                 .cloned()
                 .collect();
@@ -461,8 +458,7 @@ async fn resolve_target_job(
             failure.name.rsplit_once('/').map(|(_, suffix)| suffix),
         ];
         let matches: Vec<_> = b
-            .jobs
-            .iter()
+            .script_jobs()
             .filter(|j| {
                 !j.retry.superseded
                     && is_terminal_failure_state(&j.outcome.state)
@@ -519,8 +515,38 @@ impl ResolvedCiJob {
         if let Some(build) = &self.incomplete_build {
             return incomplete_build::retry(self.reader.as_ref(), build).await;
         }
-        self.reader.retry_job(&self.job_id).await
+        match tokio::time::timeout(PROVIDER_CALL_TIMEOUT, self.reader.retry_job(&self.job_id)).await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow!("{}", incomplete_build::PROVIDER_TIMEOUT_HINT)),
+        }
     }
+
+    fn build_scope(&self) -> Option<String> {
+        self.incomplete_build.as_ref().map(incomplete_build::scope_key)
+    }
+}
+
+/// Buildkite commonly reports a build-level check and per-step checks for the
+/// same build. A no-`--job` recovery is unambiguous when every failure points
+/// at one Buildkite build (pipeline + number).
+fn failures_share_one_buildkite_build(failures: &[RequiredCheckFailure]) -> bool {
+    let mut unique: Option<&str> = None;
+    for failure in failures {
+        let url = failure
+            .target_url
+            .split('#')
+            .next()
+            .unwrap_or(failure.target_url.as_str());
+        if parse_buildkite_build_id(url).is_none() {
+            return false;
+        }
+        match unique {
+            None => unique = Some(url),
+            Some(existing) if existing == url => {}
+            Some(_) => return false,
+        }
+    }
+    unique.is_some()
 }
 
 async fn resolve_retry_target(server: &ServerState, ci: &DiscoveredPrCi, job: &str) -> Result<ResolvedCiJob> {
@@ -528,7 +554,7 @@ async fn resolve_retry_target(server: &ServerState, ci: &DiscoveredPrCi, job: &s
     if selector.is_none() && !ci.currently_failing {
         bail!("PR is not currently failing CI; stored failure history does not authorize a retry");
     }
-    if selector.is_none() && ci.failures.len() != 1 {
+    if selector.is_none() && ci.failures.len() != 1 && !failures_share_one_buildkite_build(&ci.failures) {
         bail!("specify --job to select a unique failing check");
     }
     let resolved = resolve_target_job(server, ci, selector).await?;
@@ -838,18 +864,10 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: FrontendRequest) {
         resolved.incomplete_build.as_ref(),
     );
 
-    let provider_output = match tokio::time::timeout(PROVIDER_CALL_TIMEOUT, resolved.retry()).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(err)) => {
+    let provider_output = match resolved.retry().await {
+        Ok(out) => out,
+        Err(err) => {
             send_work_error(&sink, &request_id, &err);
-            return;
-        }
-        Err(_) => {
-            send_work_error(
-                &sink,
-                &request_id,
-                anyhow!("timed out retrying CI job `{}`", resolved.job_id),
-            );
             return;
         }
     };
@@ -982,10 +1000,11 @@ pub(super) async fn handle_bg_retry_ci_job(
         .lock_for(&pr_url, &resolved.job_key);
     let _guard = retry_lock.lock().await;
 
+    let build_scope = resolved.build_scope();
     // Validate active-event PR scope and rate limit BEFORE touching Buildkite.
-    if let Err(err) = ctx
-        .work_db
-        .check_bg_ci_retry_allowed(&binding, &pr_url, &resolved.job_key)
+    if let Err(err) =
+        ctx.work_db
+            .check_bg_ci_retry_allowed(&binding, &pr_url, &resolved.job_key, build_scope.as_deref())
     {
         send_gatekeeper_error(&ctx, &binding, err);
         return;
@@ -1065,7 +1084,7 @@ pub(super) async fn handle_bg_retry_ci_job(
         "job_name": resolved.job_name,
         "job_id": resolved.job_id,
         "build_id": resolved.build_id,
-        "build_scope": resolved.incomplete_build.as_ref().map(incomplete_build::scope_key),
+        "build_scope": build_scope.as_deref(),
         "verdict": classification.verdict,
         "classification_source": classification.source,
         "matched_signature": classification.matched_signature,
@@ -1074,10 +1093,13 @@ pub(super) async fn handle_bg_retry_ci_job(
         "reason": reason,
     });
 
-    let action_id = match ctx
-        .work_db
-        .reserve_gatekeeper_ci_retry(&binding, &pr_url, &resolved.job_key, detail.clone())
-    {
+    let action_id = match ctx.work_db.reserve_gatekeeper_ci_retry(
+        &binding,
+        &pr_url,
+        &resolved.job_key,
+        build_scope.as_deref(),
+        detail.clone(),
+    ) {
         Ok(id) => id,
         Err(err) => {
             send_gatekeeper_error(&ctx, &binding, err);
@@ -1085,9 +1107,17 @@ pub(super) async fn handle_bg_retry_ci_job(
         }
     };
 
-    let provider_output = match tokio::time::timeout(PROVIDER_CALL_TIMEOUT, resolved.retry()).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(err)) => {
+    let provider_output = match resolved.retry().await {
+        Ok(out) => out,
+        Err(err) if incomplete_build::is_provider_timeout(&err) => {
+            send_work_error(
+                &ctx.sink,
+                &ctx.request_id,
+                anyhow!("timed out retrying CI job `{}`", resolved.job_id),
+            );
+            return;
+        }
+        Err(err) => {
             if let Err(audit_err) = ctx.work_db.complete_gatekeeper_ci_retry(
                 &action_id,
                 serde_json::json!({"status": "failed", "error": format!("{err:#}")}),
@@ -1096,14 +1126,6 @@ pub(super) async fn handle_bg_retry_ci_job(
                 return;
             }
             send_work_error(&ctx.sink, &ctx.request_id, &err);
-            return;
-        }
-        Err(_) => {
-            send_work_error(
-                &ctx.sink,
-                &ctx.request_id,
-                anyhow!("timed out retrying CI job `{}`", resolved.job_id),
-            );
             return;
         }
     };

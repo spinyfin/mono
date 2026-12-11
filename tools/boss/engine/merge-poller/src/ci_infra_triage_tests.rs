@@ -1684,6 +1684,73 @@ async fn job_fragment_with_genuinely_failed_command_is_not_classified_as_incompl
     );
 }
 
+#[tokio::test]
+async fn failed_trigger_beside_failing_script_is_not_retried() {
+    let (_dir, db) = open_temp_db();
+    let pr_url = "https://github.com/spinyfin/mono/pull/4299";
+    let candidate = setup_in_review_chore(&db, pr_url, "sha-trigger-script");
+    let mock = install_mock(MockBuildkiteState {
+        build: Some(BuildkiteBuild {
+            commit: String::new(),
+            number: 40018,
+            branch: "feature/test".into(),
+            state: "failed".into(),
+            web_url: "https://buildkite.com/spinyfin/mono/builds/40018".into(),
+            jobs: vec![
+                failed_job("job-script", "bazel-build-test", "rascal"),
+                BuildkiteJob {
+                    id: "job-trigger".into(),
+                    job_type: "trigger".into(),
+                    name: Some("trigger-downstream".into()),
+                    step_key: Some("trigger-downstream".into()),
+                    outcome: JobOutcome {
+                        state: "failed".into(),
+                        exit_status: None,
+                        signal_reason: None,
+                    },
+                    retry: JobRetry::default(),
+                    ..Default::default()
+                },
+            ],
+        }),
+        logs: HashMap::from([("job-script".into(), DISK_FULL_LOG.into())]),
+        ..Default::default()
+    });
+
+    let (probe, failures) = failing_probe(
+        pr_url,
+        "sha-trigger-script",
+        RequiredCheckFailure {
+            name: "buildkite/mono".into(),
+            conclusion: "FAILURE".into(),
+            target_url: "https://buildkite.com/spinyfin/mono/builds/40018".into(),
+            provider: CiProvider::Buildkite,
+            provider_job_id: None,
+            job_key: None,
+        },
+    );
+    let pub_on = FlagPublisher {
+        infra_flag_enabled: true,
+    };
+    let checker = StaticPrStateChecker(PrOpenState::Open);
+    let flagged = on_ci_failure_detected(&db, &pub_on, &checker, &candidate, &probe, &failures).await;
+    crate::ci_watch::ci_log_reader_hooks::reset();
+
+    assert!(
+        !flagged,
+        "infra retry of the script job must not spawn a CI-fix revision"
+    );
+    assert_eq!(mock.lock().unwrap().retried_jobs, vec!["job-script"]);
+    let records = db
+        .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
+        .unwrap();
+    assert!(records.iter().any(|r| r.job_id == "job-script" && r.is_auto_retry()));
+    assert!(
+        records.iter().all(|r| r.job_id != "job-trigger"),
+        "a failed trigger must not be classified or retried as a script job: {records:?}"
+    );
+}
+
 #[test]
 fn infra_retry_flag_name_matches_the_registered_constant() {
     assert_eq!(CI_INFRA_FAILURE_RETRY_FLAG, "ci_infra_failure_retry");
