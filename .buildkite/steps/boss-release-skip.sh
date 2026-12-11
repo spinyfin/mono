@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Shared early no-op decision; a confirmed no-op exits the caller.
-# Cheap already-tagged / no-relevant-changes / scheduled-draft skip. ci-env.sh
+# Cheap already-tagged / no-relevant-changes skip. ci-env.sh
 # installs bin/release via repobin, which builds //tools/release before
 # `prepare` can see that the run is a no-op. On a no-op check that build is
 # most of the step. Fetch tags first (Buildkite checkouts do not). Skip here
@@ -15,9 +15,7 @@
 #        b. BUILDKITE_SOURCE=schedule, HEAD is untagged, and `git diff
 #           --name-only <latest-published-sha> HEAD` matches no change_paths
 #           from release.toml. Matches `should_skip` NoRelevantChanges.
-#        c. BUILDKITE_SOURCE=schedule and HEAD carries a family tag that is
-#           an unpublished draft. `prepare` refuses to resume that draft.
-# A HEAD pinned to an older published family tag, a UI/API draft, a missing
+# A HEAD pinned to an older published family tag, an unpublished draft, a missing
 # release, a gh error, a config parse error, resume-draft, an untagged UI/API
 # HEAD, and a scheduled HEAD with release-affecting changes all fall through
 # to `bin/release prepare` (or, for decide, to uploading the release
@@ -47,9 +45,6 @@ elif tag="$(ci_boss_head_release_tag)"; then
     head_draft="$(printf '%s\n' "$CI_BOSS_RELEASE_ROWS" | ci_boss_row_draft_for_tag "$tag")"
     if [[ "$head_draft" == "false" ]]; then
       ci_boss_early_skip_not_taken "newer published release exists"
-    elif [[ "$head_draft" == "true" && "${BUILDKITE_SOURCE:-}" == "schedule" ]]; then
-      echo "$(ci_boss_scheduled_draft_skip_message "$tag")"
-      exit 0
     else
       ci_boss_early_skip_not_taken "release is a draft"
     fi

@@ -6,8 +6,8 @@
 //! - The draft is for the commit being released. A manual run resumes it. A
 //!   scheduled run resumes it too, but only a configured number of times, and
 //!   never while another run may still be building it. Once the attempts are
-//!   used up scheduled runs fail until a person steps in, so a release that
-//!   cannot be published is not retried forever.
+//!   used up scheduled runs cut a fresh release and abandon the exhausted
+//!   draft, so a stalled release cannot block later runs.
 //! - The draft is for a commit the branch has since moved past. No run will
 //!   ever resume it, so a run that releases a newer commit deletes the draft
 //!   and its tag.
@@ -27,10 +27,6 @@ use crate::commands::{ensure_full_history, nonempty, resolve_tag_sha, run_checke
 use crate::draft_claim::DraftClaim;
 use crate::release_state::family_drafts;
 use crate::{Command, CommandRunner, GitHubRelease, RecoveryConfig, ReleaseConfig, Trigger};
-
-/// Environment override that lets a scheduled build resume a draft regardless
-/// of its claim and of the attempts already used.
-pub(crate) const FORCE_RESUME_VARIABLE: &str = "RELEASE_RESUME_DRAFT";
 
 /// A draft in the configured version family and what is known about it.
 #[derive(Debug, Clone)]
@@ -109,6 +105,8 @@ pub(crate) enum HeadDraftAction {
 pub(crate) enum HeadDraftOutcome {
     Resumed,
     LeftInProgress,
+    /// Resume attempts are exhausted; create a fresh release before cleanup.
+    Replace,
 }
 
 /// What became of an older draft that a new release replaces.
@@ -210,7 +208,7 @@ pub(crate) fn fresh_claim<R>(context: &RecoveryContext<'_, R>, tag: &str) -> Dra
     }
 }
 
-/// Resumes, waits on, or refuses the unpublished draft for the commit being
+/// Resumes, waits on, or replaces the unpublished draft for the commit being
 /// released, and reports which.
 ///
 /// A resume is recorded on the draft before anything else happens, and is
@@ -261,7 +259,7 @@ pub(crate) fn handle_head_draft<R: CommandRunner>(
             };
             let next = if attempts_left == 0 {
                 format!(
-                    "Scheduled runs have no resume attempts left for it (the limit is {}), so if it is still unpublished in about {minutes_left} minutes they will report it as stranded and a person will have to retry or abandon it.",
+                    "Scheduled runs have no resume attempts left for it (the limit is {}), so if it is still unpublished in about {minutes_left} minutes they will replace it with a fresh release.",
                     recovery.scheduled_resume_attempts
                 )
             } else {
@@ -276,14 +274,16 @@ pub(crate) fn handle_head_draft<R: CommandRunner>(
             Ok(HeadDraftOutcome::LeftInProgress)
         }
         HeadDraftAction::Stranded { attempts_used } => {
-            let message = format!(
-                "Release `{tag}` is stranded as an unpublished draft for this commit: scheduled runs resumed it {attempts_used} time(s), the limit is {}, and it is still not published. {} Scheduled runs will not retry it again. To retry it, start this pipeline by hand on this commit, or set `{FORCE_RESUME_VARIABLE}=1` on a scheduled build. To abandon it, run `gh api -X DELETE repos/{repo}/releases/{}` and `git push origin :refs/tags/{tag}`. A release of a newer commit abandons it automatically.",
-                recovery.scheduled_resume_attempts,
-                sentence(&last_run, "last worked on it."),
-                draft.release.id,
+            report(
+                context,
+                Severity::Warning,
+                tag,
+                &format!(
+                    "Release `{tag}` exhausted its scheduled resume attempts ({attempts_used} of {}). Unless the commit needs no release, this run cuts a fresh release before abandoning the draft and its tag.",
+                    recovery.scheduled_resume_attempts,
+                ),
             );
-            annotate(context, Severity::Error, tag, &message);
-            bail!(message)
+            Ok(HeadDraftOutcome::Replace)
         }
         HeadDraftAction::Resume { scheduled_attempt } => {
             let next_claim = DraftClaim {
@@ -329,7 +329,8 @@ pub(crate) fn handle_head_draft<R: CommandRunner>(
 }
 
 /// Deletes the drafts, and their tags, that `superseding_tag` replaces: those
-/// with a lower counter whose commit is behind the one being released.
+/// with a lower counter whose commit is behind the one being released, or
+/// exhausted drafts for the same commit.
 ///
 /// Nothing here can fail the release. A draft that cannot be judged or deleted
 /// is reported and left for a later run. A draft is left untouched when a run
@@ -361,12 +362,15 @@ pub(crate) fn abandon_stale_drafts<R: CommandRunner>(
             ));
             continue;
         };
-        if commit == context.head_sha {
+        if commit == context.head_sha
+            && draft.claim.as_ref().map_or(0, |claim| claim.scheduled_resumes)
+                < context.config.recovery.scheduled_resume_attempts
+        {
             continue;
         }
         if let Protection::InFlight { .. } = protection(draft.claim.as_ref(), context.now, &context.config.recovery) {
             eprintln!(
-                "draft release {tag} is for an older commit, but {} was working on it recently and may still be building it; leaving it alone",
+                "draft release {tag} is superseded, but {} was working on it recently and may still be building it; leaving it alone",
                 last_run_phrase(draft.claim.as_ref())
             );
             continue;
@@ -405,7 +409,7 @@ pub(crate) fn abandon_stale_drafts<R: CommandRunner>(
     let mut sections = Vec::new();
     if !abandoned.is_empty() {
         sections.push(format!(
-            "Abandoned {} draft release(s) that were never published and are behind the commit being released (`{}`), which ships as `{superseding_tag}`. Each draft and its tag were deleted:\n\n{}",
+            "Abandoned {} draft release(s) that were never published and are superseded by the commit being released (`{}`), which ships as `{superseding_tag}`. Each draft and its tag were deleted:\n\n{}",
             abandoned.len(),
             short_sha(context.head_sha),
             bullets(&abandoned)
@@ -460,7 +464,7 @@ pub(crate) fn report_unpublished<R: CommandRunner>(
             let left = limit.saturating_sub(used);
             if left == 0 {
                 format!(
-                    "It is still an unpublished draft. Scheduled runs have no resume attempts left for it ({used} of {limit} used), so it stays a draft until someone starts this pipeline by hand on this commit, or until a release of a newer commit abandons it and deletes its tag."
+                    "It is still an unpublished draft. Scheduled runs have no resume attempts left for it ({used} of {limit} used), so the next scheduled run replaces it with a fresh release once its claim expires."
                 )
             } else {
                 let wait = if recovery.in_flight_minutes == 0 {
@@ -655,6 +659,12 @@ fn abandon_if_behind<R: CommandRunner>(
     let current_claim = current.body.as_deref().and_then(DraftClaim::from_notes);
     if protection(current_claim.as_ref(), context.now, recovery) != Protection::None {
         eprintln!("a run started working on draft release {tag} while this run was preparing; leaving it alone");
+        return Ok(Abandonment::Kept);
+    }
+
+    if commit == context.head_sha
+        && current_claim.as_ref().map_or(0, |claim| claim.scheduled_resumes) < recovery.scheduled_resume_attempts
+    {
         return Ok(Abandonment::Kept);
     }
 
@@ -1103,6 +1113,13 @@ source = "github-generated"
             self
         }
 
+        /// The first read of this draft sees the list snapshot; later reads see
+        /// `notes`.
+        fn claimed_after_first_read(mut self, counter: u64, notes: String) -> Self {
+            self.github = self.github.claimed_after_first_read(counter, notes);
+            self
+        }
+
         fn claimed_meanwhile(self, counter: u64) -> Self {
             self.claimed_meanwhile_as(counter, claimed(0, 0))
         }
@@ -1202,7 +1219,7 @@ source = "github-generated"
                 },
                 ("git", ["diff", "--name-only", _]) => ok("tool/src/main.rs\n"),
                 ("git", ["merge-base", commit, _]) => {
-                    if self.behind_head.iter().any(|behind| behind == commit) {
+                    if *commit == HEAD || self.behind_head.iter().any(|behind| behind == commit) {
                         ok(&format!("{commit}\n"))
                     } else {
                         ok("0000000000000000000000000000000000000000\n")
@@ -1478,30 +1495,87 @@ source = "github-generated"
         );
         let (message, _) = forge.annotation().expect("the wait is reported");
         assert!(message.contains("no resume attempts left"), "{message}");
-        assert!(message.contains("report it as stranded"), "{message}");
+        assert!(message.contains("replace it with a fresh release"), "{message}");
         assert!(!message.contains("a scheduled run resumes it"), "{message}");
     }
 
     #[test]
-    fn a_scheduled_run_refuses_a_draft_whose_attempts_are_used_up() {
+    fn a_scheduled_run_replaces_a_draft_whose_attempts_are_used_up() {
         let forge = FakeForge::new().published(4, "c4").draft(5, HEAD, &claimed(120, 3));
 
-        let error = prepare(&forge, &config(""), scheduled()).expect_err("a stuck release is not retried forever");
+        let outcome = prepare(&forge, &config(""), scheduled()).expect("fresh release");
 
-        let rendered = format!("{error:#}");
-        assert!(rendered.contains("`demo-v1.0.5` is stranded"), "{rendered}");
-        assert!(rendered.contains("resumed it 3 time(s), the limit is 3"), "{rendered}");
-        assert!(rendered.contains("RELEASE_RESUME_DRAFT=1"), "{rendered}");
-        assert!(
-            rendered.contains("gh api -X DELETE repos/example/project/releases/5"),
-            "{rendered}"
+        assert_eq!(
+            outcome,
+            PrepareOutcome::Created {
+                tag: "demo-v1.0.6".into()
+            }
         );
-        assert!(rendered.contains(BUILD), "{rendered}");
-        let (message, style) = forge.annotation().expect("the refusal is reported on the build page");
-        assert_eq!(style, "error");
-        assert_eq!(message, rendered);
-        assert!(!forge.ran("gh api -X PATCH"));
-        assert!(!forge.ran("buildkite-agent meta-data set"));
+        assert!(forge.github.release_by_id(5).is_none());
+        assert!(forge.ran("git push origin :refs/tags/demo-v1.0.5"));
+        let calls = forge.calls.borrow();
+        let created = calls
+            .iter()
+            .position(|call| call.starts_with("gh release create"))
+            .expect("created");
+        let deleted = calls
+            .iter()
+            .position(|call| call.starts_with("gh api -X DELETE"))
+            .expect("deleted");
+        assert!(
+            created < deleted,
+            "reserve the next version before deleting the exhausted draft"
+        );
+    }
+
+    #[test]
+    fn an_exhausted_draft_is_not_replaced_when_the_commit_is_already_released() {
+        let forge = FakeForge::new().published(4, HEAD).draft(5, HEAD, &claimed(120, 3));
+
+        let outcome = prepare(&forge, &config(""), scheduled()).expect("skipped");
+
+        assert_eq!(outcome, PrepareOutcome::Skipped);
+        assert!(!forge.ran("gh release create"), "no duplicate release is cut");
+        assert!(forge.github.release_by_id(5).expect("draft kept").draft);
+        assert!(!forge.ran("gh api -X DELETE"));
+    }
+
+    #[test]
+    fn an_exhausted_draft_is_kept_when_a_run_claims_it_after_the_replacement_is_created() {
+        for attempts in [3, 0] {
+            let forge = FakeForge::new()
+                .published(4, "c4")
+                .draft(5, HEAD, &claimed(120, attempts))
+                .claimed_after_first_read(5, claimed(0, attempts));
+            let config = config(&format!("scheduled_resume_attempts = {attempts}"));
+
+            let outcome = prepare(&forge, &config, scheduled()).expect("replacement");
+
+            assert_eq!(
+                outcome,
+                PrepareOutcome::Created {
+                    tag: "demo-v1.0.6".to_owned()
+                },
+                "attempts = {attempts}"
+            );
+            assert!(forge.github.release_by_id(5).expect("draft kept").draft, "{attempts}");
+            assert!(!forge.ran("gh api -X DELETE"), "{attempts}");
+            assert!(!forge.ran("git push origin :refs/tags/demo-v1.0.5"), "{attempts}");
+        }
+    }
+
+    #[test]
+    fn an_exhausted_draft_stays_when_its_replacement_cannot_be_created() {
+        let forge = FakeForge::new()
+            .published(4, "c4")
+            .draft(5, HEAD, &claimed(120, 3))
+            .failing("gh release create");
+
+        prepare(&forge, &config(""), scheduled()).expect_err("replacement failed");
+
+        assert!(forge.github.release_by_id(5).expect("original draft").draft);
+        assert!(!forge.ran("gh api -X DELETE"));
+        assert!(!forge.ran("git push origin :refs/tags/demo-v1.0.5"));
     }
 
     #[test]
@@ -1788,32 +1862,38 @@ source = "github-generated"
 
     #[test]
     fn stranded_drafts_recover_upload_and_publish_on_one_github() {
-        for legacy in [true, false] {
+        for notes_kind in ["legacy", "claimed", "exhausted", "unclaimed"] {
+            let exhausted = notes_kind == "exhausted";
             for older in [true, false] {
-                let notes = if legacy {
+                let notes = if notes_kind == "unclaimed" {
+                    "notes".to_owned()
+                } else if notes_kind == "legacy" {
                     claimed_before_tags_were_recorded()
                 } else {
                     DraftClaim {
                         tag: Some("demo-v1.0.5".into()),
-                        ..DraftClaim::from_notes(&claimed(180, 0)).expect("claim")
+                        ..DraftClaim::from_notes(&claimed(180, if exhausted { 3 } else { 0 })).expect("claim")
                     }
                     .write_into("notes")
                 };
-                let forge = FakeForge::new()
-                    .published(4, "c4")
-                    .stranded_draft(5, if older { "c5" } else { HEAD }, &notes)
-                    .behind_head("c5");
+                let forge = FakeForge::new().published(4, "c4").behind_head("c5");
+                let commit = if older { "c5" } else { HEAD };
+                let forge = if notes_kind == "unclaimed" {
+                    forge.draft(5, commit, &notes)
+                } else {
+                    forge.stranded_draft(5, commit, &notes)
+                };
                 assert!(forge.github.release_by_id(5).expect("draft").assets.is_empty());
                 // A failed publish can leave both uploads on the stranded draft.
                 // Recovery must replace them or supersede the entire release.
-                if !legacy {
+                if notes_kind != "legacy" {
                     forge.github.add_verified_asset(5, "demo-linux", b"previous upload");
                 }
                 let config = one_job_config();
                 let outcome = prepare(&forge, &config, scheduled()).expect("prepare");
                 let (tag, id) = match outcome {
-                    PrepareOutcome::Resumed { tag } if !older => (tag, 5),
-                    PrepareOutcome::Created { tag } if older => (tag, 100),
+                    PrepareOutcome::Resumed { tag } if !older && !exhausted => (tag, 5),
+                    PrepareOutcome::Created { tag } if older || exhausted => (tag, 100),
                     other => panic!("unexpected outcome: {other:?}"),
                 };
                 let asset = forge.root.path().join("demo-linux");
@@ -1844,7 +1924,7 @@ source = "github-generated"
                 );
                 assert!(release.assets.iter().any(|asset| asset.name == "demo-linux.sha256"));
                 assert!(DraftClaim::from_notes(&release.body).is_none());
-                if older {
+                if older || exhausted {
                     assert!(forge.github.release_by_id(5).is_none());
                     assert!(forge.ran("git push origin :refs/tags/demo-v1.0.5"));
                     for edit in forge.github.edits_of(5) {

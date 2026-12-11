@@ -36,8 +36,8 @@ pub struct ReleaseConfig {
 pub struct RecoveryConfig {
     /// How many times scheduled runs may resume one unpublished draft for the
     /// commit being released. Once they are used up, scheduled runs stop
-    /// retrying and fail until a person intervenes or a newer commit replaces
-    /// the draft. `0` never resumes from a schedule.
+    /// retrying that draft and replace it with a fresh release. `0` always
+    /// replaces stale drafts from a schedule.
     #[serde(default = "default_scheduled_resume_attempts")]
     pub scheduled_resume_attempts: u32,
     /// Minutes after a run last worked on a draft during which other runs
