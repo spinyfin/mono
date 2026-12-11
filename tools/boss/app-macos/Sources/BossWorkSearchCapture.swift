@@ -114,12 +114,44 @@ enum BossWorkSearchCapture {
 
     static func verifyToolbar(_ window: NSWindow, mode: NavigationMode) {
         let identifiers = window.toolbar?.items.map(\.itemIdentifier.rawValue) ?? []
-        let toggles = identifiers.filter { $0 == "com.apple.SwiftUI.navigationSplitView.toggleSidebar" }
-        precondition(toggles.count == (mode == .agents ? 0 : 1),
+        let toggles = identifiers.filter { $0.contains("boss.sidebarToggle") }
+        precondition(toggles.count == 1,
                      "Unexpected sidebar toggle count on \(mode): \(identifiers)")
+        precondition(!identifiers.contains("com.apple.SwiftUI.navigationSplitView.toggleSidebar"),
+                     "Automatic duplicate sidebar toggle remains")
+        let items = window.toolbar!.items
+        let toggleIndex = items.firstIndex { $0.itemIdentifier.rawValue.contains("boss.sidebarToggle") }!
+        precondition(items[..<toggleIndex].allSatisfy {
+            $0.itemIdentifier == .space || $0.itemIdentifier == .flexibleSpace
+                || $0.itemIdentifier.rawValue.contains("trackingSeparator")
+        }, "Sidebar toggle must be the first toolbar control: \(identifiers)")
         precondition(identifiers.contains("com.apple.SwiftUI.search") == (mode == .work),
                      "Work search must appear only on Work")
         fputs("Verified \(mode) toolbar: \(toggles.count) sidebar toggles; search \(mode == .work)\n", stderr)
+    }
+
+    static func pressSidebarToggle(_ window: NSWindow) {
+        let item = window.toolbar!.items.first { $0.itemIdentifier.rawValue.contains("boss.sidebarToggle") }!
+        func property(_ name: String, of node: NSObject) -> Any? {
+            let selector = NSSelectorFromString(name)
+            return node.responds(to: selector) ? node.perform(selector)?.takeUnretainedValue() : nil
+        }
+        func button(in element: Any) -> NSObject? {
+            guard let node = element as? NSObject else { return nil }
+            if property("accessibilityRole", of: node) as? String == NSAccessibility.Role.button.rawValue {
+                return node
+            }
+            let children = property("accessibilityChildren", of: node) as? [Any] ?? []
+            return children.lazy.compactMap { button(in: $0) }.first
+        }
+        guard let control = item.view.flatMap({ button(in: $0) }) else {
+            preconditionFailure("Sidebar toolbar item must expose an accessible button")
+        }
+        let press = NSSelectorFromString("accessibilityPerformPress")
+        precondition(control.responds(to: press))
+        typealias Press = @convention(c) (AnyObject, Selector) -> Bool
+        let performPress = unsafeBitCast(control.method(for: press), to: Press.self)
+        precondition(performPress(control, press))
     }
 
     private static func finishCapture(_ captureWindow: NSWindow, path: String, state: String) {

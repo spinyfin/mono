@@ -1040,6 +1040,8 @@ final class ChatViewModel: ObservableObject {
     @Published var isWorkSidebarHidden = false {
         didSet { defaults.set(isWorkSidebarHidden, forKey: "boss.work.sidebarHidden") }
     }
+    @Published var isDesignsSidebarHidden = false
+    @Published var isIdeasSidebarHidden = false
     @Published var isAutomationsSidebarHidden = false {
         didSet { defaults.set(isAutomationsSidebarHidden, forKey: "boss.automations.sidebarHidden") }
     }

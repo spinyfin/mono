@@ -38,47 +38,51 @@ final class AutomationsSidebarToggleTests: XCTestCase {
         model.selectedAutomationID = "auto-1"
     }
 
-    func testSharedSystemBindingKeepsWorkGeometryStableOnAutomations() {
+    func testToolbarToggleKeepsWorkGeometryStableOnAutomations() {
         withDefaults { defaults in
             let model = model(defaults)
             for workHidden in [false, true] {
                 model.isWorkSidebarHidden = workHidden
                 model.isAutomationsSidebarHidden = false
                 model.setNavigationMode(.automations, refreshWorkOnEntry: false)
-                let binding = model.workColumnVisibility
                 let workVisibility: NavigationSplitViewVisibility = workHidden ? .detailOnly : .all
-                let toggleVisibility: NavigationSplitViewVisibility = workHidden ? .all : .detailOnly
-                XCTAssertEqual(binding.wrappedValue, workVisibility)
-                XCTAssertTrue(WindowSidebarChrome.keepsWorkSplitSidebarToggle(.automations))
-                XCTAssertFalse(WindowSidebarChrome.disablesWorkSplitView(.automations))
-
-                binding.wrappedValue = toggleVisibility
+                model.toggleCurrentSidebar()
                 XCTAssertTrue(model.isAutomationsSidebarHidden)
                 XCTAssertEqual(model.isWorkSidebarHidden, workHidden)
-                XCTAssertEqual(binding.wrappedValue, workVisibility)
-                binding.wrappedValue = toggleVisibility
+                XCTAssertEqual(model.workColumnVisibility.wrappedValue, workVisibility)
+                model.toggleCurrentSidebar()
                 XCTAssertFalse(model.isAutomationsSidebarHidden)
-                XCTAssertEqual(binding.wrappedValue, workVisibility)
+                XCTAssertEqual(model.workColumnVisibility.wrappedValue, workVisibility)
 
                 model.setNavigationMode(.work, refreshWorkOnEntry: false)
-                binding.wrappedValue = toggleVisibility
+                model.toggleCurrentSidebar()
                 XCTAssertEqual(model.isWorkSidebarHidden, !workHidden)
                 XCTAssertFalse(model.isAutomationsSidebarHidden)
             }
         }
     }
 
-    func testOtherTabsDoNotChangeWorkVisibility() {
+    func testToolbarToggleRoutesToEachPageAndDoesNothingOnAgents() {
         withDefaults { defaults in
             let model = model(defaults)
-            for mode in [NavigationMode.agents, .designs, .ideas] {
-                model.setNavigationMode(mode, refreshWorkOnEntry: false)
-                XCTAssertFalse(WindowSidebarChrome.keepsWorkSplitSidebarToggle(mode))
-                XCTAssertTrue(WindowSidebarChrome.disablesWorkSplitView(mode))
-                model.workColumnVisibility.wrappedValue = .detailOnly
-                XCTAssertFalse(model.isWorkSidebarHidden)
-                XCTAssertFalse(model.isAutomationsSidebarHidden)
-            }
+            model.setNavigationMode(.designs, refreshWorkOnEntry: false)
+            model.toggleCurrentSidebar()
+            XCTAssertTrue(model.isDesignsSidebarHidden)
+            XCTAssertFalse(model.isIdeasSidebarHidden)
+            model.setNavigationMode(.ideas, refreshWorkOnEntry: false)
+            model.toggleCurrentSidebar()
+            XCTAssertTrue(model.isIdeasSidebarHidden)
+            XCTAssertTrue(model.isDesignsSidebarHidden)
+            model.setNavigationMode(.agents, refreshWorkOnEntry: false)
+            model.toggleCurrentSidebar()
+            XCTAssertFalse(model.isWorkSidebarHidden)
+            XCTAssertFalse(model.isAutomationsSidebarHidden)
+            XCTAssertTrue(model.isDesignsSidebarHidden)
+            XCTAssertTrue(model.isIdeasSidebarHidden)
+            model.setNavigationMode(.designs, refreshWorkOnEntry: false)
+            model.toggleCurrentSidebar()
+            XCTAssertFalse(model.isDesignsSidebarHidden)
+            XCTAssertTrue(model.isIdeasSidebarHidden)
         }
     }
 
@@ -120,7 +124,7 @@ final class AutomationsSidebarToggleTests: XCTestCase {
             XCTAssertEqual(findDivider(host)?.convert(.zero, to: host).x ?? 0, 360, accuracy: 1)
             XCTAssertEqual(defaults.double(forKey: "boss.automations.sidebarWidth"), 360)
 
-            model.workColumnVisibility.wrappedValue = .detailOnly
+            model.toggleCurrentSidebar()
             host.layoutSubtreeIfNeeded()
             XCTAssertNil(findDivider(host))
 

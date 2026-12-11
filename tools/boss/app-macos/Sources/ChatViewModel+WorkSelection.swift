@@ -37,23 +37,21 @@ extension ChatViewModel {
         }
     }
 
-    /// Keep the mounted Work layout stable while its system toggle controls Automations.
+    /// Each page owns its visibility; the window toolbar routes to the active page.
+    func toggleCurrentSidebar() {
+        switch navigationMode {
+        case .work: isWorkSidebarHidden.toggle()
+        case .automations: isAutomationsSidebarHidden.toggle()
+        case .designs: isDesignsSidebarHidden.toggle()
+        case .ideas: isIdeasSidebarHidden.toggle()
+        case .agents: break
+        }
+    }
+
     var workColumnVisibility: Binding<NavigationSplitViewVisibility> {
         Binding(
             get: { self.isWorkSidebarHidden ? .detailOnly : .all },
-            set: { visibility in
-                switch self.navigationMode {
-                case .automations:
-                    // A system toggle proposes the opposite Work visibility.
-                    // Treat it as an action without changing the mounted split.
-                    let toggled: NavigationSplitViewVisibility = self.isWorkSidebarHidden ? .all : .detailOnly
-                    if visibility == toggled { self.isAutomationsSidebarHidden.toggle() }
-                case .work:
-                    self.isWorkSidebarHidden = visibility == .detailOnly
-                case .agents, .designs, .ideas:
-                    break
-                }
-            }
+            set: { if self.navigationMode == .work { self.isWorkSidebarHidden = $0 == .detailOnly } }
         )
     }
 

@@ -94,13 +94,18 @@ struct DesignsView: View {
     @StateObject private var model = DesignsViewModel()
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: Binding(
+            get: { chat.isDesignsSidebarHidden ? .detailOnly : .all },
+            set: { chat.isDesignsSidebarHidden = $0 == .detailOnly }
+        )) {
             sidebar
+                .toolbar(removing: .sidebarToggle)
                 .navigationSplitViewColumnWidth(min: 240, ideal: 320, max: 460)
         } detail: {
             detail
                 .background(Color(nsColor: .windowBackgroundColor))
         }
+        .toolbar(removing: .sidebarToggle)
         // Both loads run from `.task(id:)` rather than `.onChange` so
         // they fire after the render commits. Mutating ChatViewModel's
         // @Published state synchronously during an update it triggered

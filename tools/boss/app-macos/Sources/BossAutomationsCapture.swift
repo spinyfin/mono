@@ -59,19 +59,19 @@ enum BossAutomationsCapture {
             let workFrames = splitColumnFrames(captureWindow.contentView!)
             precondition(!workFrames.isEmpty, "Mounted Work split must have measurable columns")
             let workHidden = model.isWorkSidebarHidden
-            model.workColumnVisibility.wrappedValue = workHidden ? .all : .detailOnly
+            BossWorkSearchCapture.pressSidebarToggle(captureWindow)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                 captureWindow.contentView?.layoutSubtreeIfNeeded()
                 precondition(model.isAutomationsSidebarHidden == !hidden)
                 precondition(model.isWorkSidebarHidden == workHidden)
                 precondition(splitColumnFrames(captureWindow.contentView!) == workFrames,
                              "Automations toggle resized a mounted Work split column")
-                model.workColumnVisibility.wrappedValue = workHidden ? .all : .detailOnly
+                BossWorkSearchCapture.pressSidebarToggle(captureWindow)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                     captureWindow.contentView?.layoutSubtreeIfNeeded()
                     precondition(model.isAutomationsSidebarHidden == hidden)
                     precondition(splitColumnFrames(captureWindow.contentView!) == workFrames)
-                    fputs("Automations binding toggled twice; mounted Work column frames stayed \(workFrames)\n", stderr)
+                    fputs("Automations toolbar button clicked twice; mounted Work column frames stayed \(workFrames)\n", stderr)
                     BossWorkSearchCapture.verifyToolbar(captureWindow, mode: .automations)
                     do {
                         try BossWindowCapture.captureWindow(captureWindow, to: path)

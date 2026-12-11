@@ -19,22 +19,6 @@ enum NavigationMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-/// Work and Automations share the mounted Work split’s system toggle.
-/// Designs and Ideas own nested splits; Agents has no sidebar. The Work split
-/// stays enabled on Automations so AppKit keeps its toolbar control enabled.
-enum WindowSidebarChrome {
-    static func keepsWorkSplitSidebarToggle(_ mode: NavigationMode) -> Bool {
-        switch mode {
-        case .work, .automations: return true
-        case .agents, .designs, .ideas: return false
-        }
-    }
-
-    static func disablesWorkSplitView(_ mode: NavigationMode) -> Bool {
-        !keepsWorkSplitSidebarToggle(mode)
-    }
-}
-
 /// Trigger specification for an automation. Only the `schedule` variant
 /// is implemented in v1; the enum mirrors the Rust `AutomationTrigger`
 /// tagged-union shape so new variants can be decoded without a migration.

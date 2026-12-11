@@ -83,21 +83,13 @@ private struct WindowContentView: View, @MainActor Equatable {
                         sidebar
                     }
                 }
-                // Agents has no sidebar in any mounted column.
-                .toolbar(removing: model.navigationMode == .agents ? .sidebarToggle : nil)
             } detail: {
                 detail
             }
-            // Work and Automations share this system toggle. Designs and Ideas
-            // own nested splits. Keep this split enabled on Automations so
-            // AppKit keeps the shared toggle enabled.
-            .toolbar(
-                removing: WindowSidebarChrome.keepsWorkSplitSidebarToggle(model.navigationMode)
-                    ? nil : .sidebarToggle
-            )
+            .toolbar(removing: .sidebarToggle)
             .opacity(model.navigationMode == .work ? 1 : 0)
             .allowsHitTesting(model.navigationMode == .work)
-            .disabled(WindowSidebarChrome.disablesWorkSplitView(model.navigationMode))
+            .disabled(model.navigationMode != .work)
             .background {
                 Button("Find tasks") { workSearchFocused = true }
                     .keyboardShortcut("f", modifiers: .command)
@@ -268,6 +260,15 @@ private struct WindowContentView: View, @MainActor Equatable {
             model.startIfNeeded()
         }
         .toolbar {
+            ToolbarItem(id: "boss.sidebarToggle", placement: .navigation) {
+                Button(action: model.toggleCurrentSidebar) {
+                    Image(systemName: "sidebar.left")
+                }
+                .help("Toggle Sidebar")
+                .accessibilityLabel("Toggle Sidebar")
+                .accessibilityIdentifier("boss.sidebarToggle")
+                .disabled(model.navigationMode == .agents)
+            }
             if WorkSwitcherToolbar.isVisible(model: model) {
                 ToolbarItem(placement: .navigation) { WorkSwitcherToolbar(model: model) }
                     .separatedFromNeighborGlass()
