@@ -38,9 +38,10 @@ bound_hook() {
   fi
 }
 hold_before_ready="$(bound_hook "${MONO_WRAPPER_TEST_HOLD_BEFORE_READY:-}")"
+hold_before_announce="$(bound_hook "${MONO_WRAPPER_TEST_HOLD_BEFORE_ANNOUNCE:-}")"
 hold_before_setpgid="$(bound_hook "${MONO_WRAPPER_TEST_HOLD_BEFORE_SETPGID:-}")"
 capture_hold="$(bound_hook "${MONO_CAPTURE_TEST_HOLD:-}")"
-unset MONO_CAPTURE_TEST_HOLD
+unset MONO_CAPTURE_TEST_HOLD MONO_WRAPPER_TEST_HOLD_BEFORE_ANNOUNCE
 unset MONO_WRAPPER_TEST_HOLD_BEFORE_READY MONO_WRAPPER_TEST_HOLD_BEFORE_SETPGID
 
 runtime_root="${TEST_SRCDIR:?}/+test_runtime_repository+test_runtime_tools"
@@ -538,9 +539,11 @@ else:
 # good, a healthy one keeps running against a build that is over, and the
 # private root is never removed.
 #
-# The lifeline FIFO (this shell holds the only write end on fd 8) tells the
-# watchdog whether cleanup already happened. The launcher writes its pid to a
-# regular file so publishing it never depends on a FIFO reader. The watchdog starts
+# The lifeline FIFO (fd 8) tells the watchdog whether cleanup already happened.
+# The launcher inherits its write end until its pid is published: EOF then
+# proves that no unannounced launcher can still start a test. The launcher
+# writes its pid to a regular file so publication never needs a FIFO reader.
+# The watchdog starts
 # first and publishes watchdog-ready before the test can run, so a kill of
 # this group cannot leave a test with no cleanup owner. The kernel closes the
 # lifeline write end however this shell dies. A line on the lifeline says
@@ -571,31 +574,20 @@ set -m
     done
   fi
   printf '%s\n' "${wrapper_pid}" >"${ready_file}"
-  child_pid=""
-  while true; do
-    if [[ -s "${announce}" ]]; then
-      IFS= read -r child_pid <"${announce}" || true
-      if [[ -n "${child_pid}" ]]; then
-        break
-      fi
-    fi
-    if IFS= read -r -t 1 _ <&9; then
-      exit 0
-    fi
-    if ! kill -0 "${wrapper_pid}" 2>/dev/null; then
-      if [[ -s "${announce}" ]]; then
-        IFS= read -r child_pid <"${announce}" || true
-      fi
-      break
-    fi
-  done
-  if [[ -z "${child_pid}" ]]; then
-    # The wrapper is gone and no launcher pid was published, so no test was
-    # started or it exited without announcing. Only the private root is left.
-    remove_private_root
+  # A cleanup line means the wrapper finished. EOF means both the wrapper
+  # and any unannounced launcher released ownership; only then is it safe
+  # to decide whether there is a child to clean up.
+  if IFS= read -r _ <&9; then
     exit 0
   fi
-  if IFS= read -r _ <&9; then
+  child_pid=""
+  if [[ -s "${announce}" ]]; then
+    IFS= read -r child_pid <"${announce}" || true
+  fi
+  if [[ -z "${child_pid}" ]]; then
+    # All startup owners are gone and no launcher pid was published, so
+    # no test can start. Only the private root is left.
+    remove_private_root
     exit 0
   fi
   terminate_child_group 2>&7 || true
@@ -628,10 +620,11 @@ exit_if_cancelled
 
 # The launcher stays in this shell's group, writes its pid, then setpgid's
 # into its own group and execs sandbox-exec. Until the pid reaches the
-# watchdog, a kill of this group still takes the launcher with it. Neither
-# lifeline end is passed through the exec, so a surviving test descendant
-# cannot hold it open.
+# watchdog, a kill of this group still takes the launcher with it. A kill of
+# only the wrapper leaves the launcher's lifeline open until publication.
+# Neither lifeline end reaches the test exec, so descendants cannot hold it open.
 MONO_WRAPPER_ANNOUNCE="${announce}" \
+MONO_WRAPPER_TEST_HOLD_BEFORE_ANNOUNCE="${hold_before_announce}" \
 MONO_WRAPPER_TEST_HOLD_BEFORE_SETPGID="${hold_before_setpgid}" "${runtime_bin}/python3" -c \
   'import os, signal, sys
 # A non-interactive shell starts an asynchronous command with SIGINT and
@@ -642,6 +635,15 @@ signal.signal(signal.SIGQUIT, signal.SIG_DFL)
 announce = os.environ.pop("MONO_WRAPPER_ANNOUNCE", "")
 if not announce:
     sys.exit("wrapper announce path missing")
+# Hold before publication to exercise wrapper loss while this process owns
+# the startup lifeline, including when the whole wrapper group is killed.
+hold = os.environ.pop("MONO_WRAPPER_TEST_HOLD_BEFORE_ANNOUNCE", "")
+if hold:
+    import time
+    with open(hold + ".paused", "w") as marker:
+        marker.write("%d %s\n" % (os.getpid(), os.path.dirname(announce)))
+    while os.path.exists(hold):
+        time.sleep(0.01)
 with open(announce, "w") as pidfile:
     pidfile.write("%d\n" % os.getpid())
     pidfile.flush()
@@ -667,7 +669,7 @@ if hold:
 os.setpgid(0, 0)
 os.execvp(sys.argv[1], sys.argv[1:])
 os._exit(127)' \
-  /usr/bin/sandbox-exec -f "${profile}" "$@" 0<&0 8<&- 9<&- &
+  /usr/bin/sandbox-exec -f "${profile}" "$@" 0<&0 9<&- &
 child_pid=$!
 exit_if_cancelled
 start_pre_deadline_capture

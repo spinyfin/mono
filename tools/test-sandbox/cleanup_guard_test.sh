@@ -256,6 +256,65 @@ run_startup_kill_case() {
   assert_no_marker_process "${marker}" "startup KILL"
 }
 
+# Kill before publication, with the launcher still holding startup ownership.
+# Wrapper-only death must preserve the root until the launcher publishes;
+# whole-group death must release ownership even though it never publishes.
+run_pre_announce_case() {
+  local mode="$1"
+  local hold="${TEST_TMPDIR}/announce-${mode}"
+  local marker="cleanup-$$-ANNOUNCE-${mode}"
+  local inner_pid launcher_pid inner_root
+  : >"${hold}"
+  set -m
+  MONO_WRAPPER_TEST_HOLD_BEFORE_ANNOUNCE="${hold}" "${wrapper}" "${child}" "${marker}" &
+  inner_pid=$!
+  set +m
+  for _ in {1..400}; do
+    [[ -s "${hold}.paused" ]] && break
+    sleep 0.05
+  done
+  if [[ ! -s "${hold}.paused" ]]; then
+    kill -KILL -- "-${inner_pid}" 2>/dev/null || true
+    wait "${inner_pid}" 2>/dev/null || true
+    rm -f "${hold}"
+    printf '%s\n' "launcher did not reach the pre-announcement hold" >&2
+    return 1
+  fi
+  read -r launcher_pid inner_root <"${hold}.paused"
+  [[ ! -e "${inner_root}/wrapper-child-pid" ]]
+  if [[ "${mode}" == group ]]; then
+    kill -KILL -- "-${inner_pid}"
+  else
+    kill -KILL "${inner_pid}"
+  fi
+  wait "${inner_pid}" 2>/dev/null || true
+  local premature_cleanup=0
+  if [[ "${mode}" == wrapper ]]; then
+    # Keep publication held beyond the old watchdog's one-second poll.
+    sleep 2
+    [[ -d "${inner_root}" ]] || premature_cleanup=1
+  fi
+  rm -f "${hold}"
+  for _ in {1..400}; do
+    if [[ ! -e "${inner_root}" ]] && ! kill -0 "${launcher_pid}" 2>/dev/null &&
+      [[ -z "$(marker_processes "${marker}")" ]]; then
+      break
+    fi
+    sleep 0.05
+  done
+  if kill -0 "${launcher_pid}" 2>/dev/null; then
+    kill -KILL "${launcher_pid}" 2>/dev/null || true
+    printf '%s\n' "unannounced launcher survived wrapper death" >&2
+    return 1
+  fi
+  [[ "${premature_cleanup}" == 0 ]] || {
+    printf '%s\n' "watchdog removed the root before the launcher published" >&2
+    return 1
+  }
+  [[ ! -e "${inner_root}" ]]
+  assert_no_marker_process "${marker}" "KILL before announcement (${mode})"
+}
+
 # Park the launcher after it announced its pid but before it created its
 # process group, then signal only the wrapper's pid. Until the group exists
 # the launcher pid is all there is to signal, so TERM and HUP must reach it,
@@ -549,6 +608,7 @@ run_unbound_hook_case() {
   set -m
   MONO_WRAPPER_TEST_HOLD_BEFORE_READY="${outside}" \
     MONO_WRAPPER_TEST_HOLD_BEFORE_SETPGID="${outside}" \
+    MONO_WRAPPER_TEST_HOLD_BEFORE_ANNOUNCE="${outside}" \
     "${wrapper}" /bin/sh -c 'exit 7' "${marker}" &
   inner_pid=$!
   set +m
@@ -570,6 +630,8 @@ run_interruption_case KILL dropped
 run_interruption_case KILL takeover
 run_interruption_case KILL remove-runfiles
 run_startup_kill_case
+run_pre_announce_case wrapper
+run_pre_announce_case group
 run_pre_setpgid_case TERM
 run_pre_setpgid_case HUP
 run_pre_setpgid_case KILL
