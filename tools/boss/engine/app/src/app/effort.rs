@@ -94,9 +94,9 @@ fn spawn_config_object(
     event.details.get("spawn_config")?.as_object()
 }
 
-/// `record_execution_launch` overwrites the row's driver/model on every
-/// launch, so only a spawn event with that exact pair is evidence for the
-/// row's current configuration. Missing model values match only missing
+/// `record_execution_launch` preserves the first launch's driver/model,
+/// so only a spawn event with that exact pair is evidence for the
+/// row's persisted configuration. Missing model values match only missing
 /// model values; a different string never does.
 fn spawn_matches_execution(
     event: &boss_dispatch_events::DispatchEvent,
@@ -147,7 +147,7 @@ pub(crate) fn extract_spawn_effort_from_event(
     // `effort_value`.
     if let Some(value) = raw_effort_value {
         let source = if execution_kind == "pr_review_guide" {
-            "review_guide_profile"
+            boss_engine_effort::EffortResolutionSource::ReviewGuideProfile.as_str()
         } else {
             boss_engine_effort::EffortResolutionSource::HistoricalDispatchEvent.as_str()
         };
@@ -232,6 +232,7 @@ pub(super) fn spawn_execution_effort_backfill(work_db: Arc<WorkDb>, dispatch_eve
 /// Returns `(backfilled_count, remaining_unknown_count)`. On the first full
 /// pass, rows still lacking exact evidence stay NULL and a completion marker is
 /// recorded so later engine starts do not rescan the dispatch logs for them.
+/// Read errors leave the marker unset so the next startup retries those rows.
 pub(crate) fn backfill_execution_effort_from_dispatch_events(
     work_db: &WorkDb,
     dispatch_event_root: &Path,
@@ -247,66 +248,76 @@ pub(crate) fn backfill_execution_effort_from_dispatch_events(
     }
     let registry = boss_engine_driver::DriverRegistry::default();
     let mut updated = 0usize;
-    // Candidates with no successful pane_spawned in their per-execution
+    // Candidates with no matching successful pane_spawned in their per-execution
     // mirror, keyed by execution id: (kind, driver, model).
     let mut remaining: HashMap<String, (String, String, Option<String>)> = HashMap::new();
 
+    let mut read_errors = false;
     for candidate in candidates {
-        let read = boss_dispatch_reader::read_execution(dispatch_event_root, &candidate.execution_id)?;
-        // Use the newest successful spawn in the mirror, not the first one.
-        // A mirror with a newest spawn that disagrees with the row's current
-        // driver/model is evidence of a different configuration, so do not
-        // fall through to the flat stream and resurrect an older value.
-        let latest_spawn = read.events.iter().rev().find(|event| is_successful_pane_spawn(event));
-        match latest_spawn {
-            Some(event) if spawn_matches_execution(event, &candidate.driver, candidate.model.as_deref()) => {
-                if let Some((effort_value, effort_source)) =
-                    extract_spawn_effort_from_event(event, &candidate.kind, &registry)
-                    && work_db.backfill_execution_effort(
-                        &candidate.execution_id,
-                        effort_value.as_deref(),
-                        &effort_source,
-                    )?
-                {
-                    updated += 1;
-                }
+        let read = match boss_dispatch_reader::read_execution(dispatch_event_root, &candidate.execution_id) {
+            Ok(read) => read,
+            Err(err) => {
+                read_errors = true;
+                tracing::warn!(execution_id = %candidate.execution_id, ?err, "execution effort backfill: could not read mirror");
+                continue;
             }
-            Some(_) => {}
-            None => {
-                remaining.insert(
-                    candidate.execution_id,
-                    (candidate.kind, candidate.driver, candidate.model),
-                );
+        };
+        // The persisted tuple belongs to the first successful matching launch.
+        let first_spawn = read
+            .events
+            .iter()
+            .find(|event| spawn_matches_execution(event, &candidate.driver, candidate.model.as_deref()));
+        if let Some(event) = first_spawn {
+            if let Some((effort_value, effort_source)) =
+                extract_spawn_effort_from_event(event, &candidate.kind, &registry)
+                && work_db.backfill_execution_effort(
+                    &candidate.execution_id,
+                    effort_value.as_deref(),
+                    &effort_source,
+                )?
+            {
+                updated += 1;
             }
+        } else {
+            remaining.insert(
+                candidate.execution_id,
+                (candidate.kind, candidate.driver, candidate.model),
+            );
         }
     }
 
     if !remaining.is_empty() {
-        let current = boss_dispatch_reader::read_current(dispatch_event_root)?;
-        // The flat stream is chronological. Reverse it so the first successful
-        // spawn seen for each execution is the row's latest launch.
-        for event in current.events.iter().rev() {
-            if !is_successful_pane_spawn(event) {
-                continue;
+        let current = match boss_dispatch_reader::read_current(dispatch_event_root) {
+            Ok(read) => read,
+            Err(err) => {
+                read_errors = true;
+                tracing::warn!(?err, "execution effort backfill: could not read flat stream");
+                boss_dispatch_reader::StreamRead::default()
             }
-            let Some((kind, driver, model)) = remaining.remove(&event.execution_id) else {
+        };
+        // Rotated segments and the live stream are read oldest-first.
+        for event in &current.events {
+            let Some((kind, driver, model)) = remaining.get(&event.execution_id) else {
                 continue;
             };
-            if !spawn_matches_execution(event, &driver, model.as_deref()) {
+            if !spawn_matches_execution(event, driver, model.as_deref()) {
                 continue;
             }
-            if let Some((effort_value, effort_source)) = extract_spawn_effort_from_event(event, &kind, &registry)
+            if let Some((effort_value, effort_source)) = extract_spawn_effort_from_event(event, kind, &registry)
                 && work_db.backfill_execution_effort(&event.execution_id, effort_value.as_deref(), &effort_source)?
             {
                 updated += 1;
             }
+            remaining.remove(&event.execution_id);
             if remaining.is_empty() {
                 break;
             }
         }
     }
 
-    work_db.mark_execution_effort_backfill_completed()?;
+    if !read_errors {
+        work_db.mark_execution_effort_backfill_completed()?;
+    }
     Ok((updated, candidate_count.saturating_sub(updated)))
 }
 
@@ -432,105 +443,102 @@ mod effort_backfill_tests {
     }
 
     #[test]
-    fn backfill_uses_latest_matching_spawn_not_an_older_value() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("state.db")).unwrap();
-        let conn = db.connect().unwrap();
-        conn.execute_batch(
-            "INSERT INTO products (id, name, slug, status, created_at, updated_at)
+    fn backfill_preserves_first_launch_effort_across_later_launches() {
+        for mirror in [true, false] {
+            for later_model in ["sonnet", "opus"] {
+                let dir = tempfile::tempdir().unwrap();
+                let db = backfill_test_db(dir.path());
+                for model in ["sonnet", later_model] {
+                    db.record_execution_launch_config("exec_good", "claude", model, None)
+                        .unwrap();
+                }
+                assert_eq!(db.get_execution("exec_good").unwrap().model.as_deref(), Some("sonnet"));
+                let root = dir.path().join("state");
+                let events = [
+                    spawn("exec_good", "sonnet", "low"),
+                    spawn("exec_good", later_model, "xhigh"),
+                ];
+                if mirror {
+                    write_jsonl(&boss_dispatch_reader::execution_path(&root, "exec_good"), &events);
+                } else {
+                    write_jsonl(&root.join("dispatch-events/current.jsonl.1700000000"), &events[..1]);
+                    write_jsonl(&boss_dispatch_reader::current_path(&root), &events[1..]);
+                }
+                assert_eq!(
+                    backfill_execution_effort_from_dispatch_events(&db, &root).unwrap(),
+                    (1, 1)
+                );
+                assert_eq!(stored_effort(&db, "exec_good").as_deref(), Some("low"));
+            }
+        }
+    }
+
+    fn backfill_test_db(path: &Path) -> WorkDb {
+        let db = WorkDb::open(path.join("state.db")).unwrap();
+        db.connect()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO products (id, name, slug, status, created_at, updated_at)
                VALUES ('p1', 'P', 'p', 'active', '1', '1');
              INSERT INTO tasks (id, product_id, kind, name, status, created_at, updated_at)
                VALUES ('t1', 'p1', 'chore', 'T', 'done', '1', '1');
-             INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at, driver, model, effort_level)
-               VALUES ('exec_mirror_latest', 't1', 'chore_implementation', 'completed', 'u', '100', 'codex', 'gpt-6-astra', 'medium'),
-                      ('exec_mirror_stale', 't1', 'chore_implementation', 'completed', 'u', '101', 'claude', 'opus', 'high'),
-                      ('exec_same_pair', 't1', 'chore_implementation', 'completed', 'u', '102', 'claude', 'sonnet', 'medium'),
-                      ('exec_current_latest', 't1', 'chore_implementation', 'completed', 'u', '103', 'codex', 'gpt-6-astra', 'small');",
-        )
-        .unwrap();
-        drop(conn);
-
-        let root = dir.path().join("state");
-        let spawn = |driver: &str, model: &str, value: &str| {
-            DispatchEvent::new(Stage::PaneSpawned, Outcome::Ok, "exec").with_details(serde_json::json!({
-                "spawn_config": {
-                    "effort_level": "medium",
-                    "effort_value": value,
-                    "effort_source": "effort_level",
-                    "driver": driver,
-                    "model": model,
-                }
-            }))
-        };
-        let spawn_for = |execution_id: &str, driver: &str, model: &str, value: &str| {
-            let mut event = spawn(driver, model, value);
-            event.execution_id = execution_id.to_owned();
-            event
-        };
-
-        // Two successful launches with different configurations and effort
-        // values. The row reflects the later launch, so only its value is
-        // exact evidence for the row.
-        write_jsonl(
-            &boss_dispatch_reader::execution_path(&root, "exec_mirror_latest"),
-            &[
-                spawn_for("exec_mirror_latest", "claude", "opus", "high"),
-                spawn_for("exec_mirror_latest", "codex", "gpt-6-astra", "medium"),
-            ],
-        );
-        // The row matches the older launch. The newer launch used a different
-        // driver/model, so the row must stay NULL rather than inherit the
-        // older launch's effort.
-        write_jsonl(
-            &boss_dispatch_reader::execution_path(&root, "exec_mirror_stale"),
-            &[
-                spawn_for("exec_mirror_stale", "claude", "opus", "high"),
-                spawn_for("exec_mirror_stale", "codex", "gpt-6-astra", "medium"),
-            ],
-        );
-        // Same driver/model across launches: the latest effort value wins.
-        write_jsonl(
-            &boss_dispatch_reader::execution_path(&root, "exec_same_pair"),
-            &[
-                spawn_for("exec_same_pair", "claude", "sonnet", "low"),
-                spawn_for("exec_same_pair", "claude", "sonnet", "xhigh"),
-            ],
-        );
-        // The rotated flat stream is read oldest-first; the backfill must
-        // still pick the latest launch for a row with no mirror.
-        write_jsonl(
-            &root.join("dispatch-events").join("current.jsonl.1700000000"),
-            &[
-                spawn_for("exec_current_latest", "claude", "opus", "high"),
-                spawn_for("exec_current_latest", "codex", "gpt-6-astra", "medium"),
-            ],
-        );
-
-        let (updated, remaining) = backfill_execution_effort_from_dispatch_events(&db, &root).unwrap();
-        assert_eq!(updated, 3);
-        assert_eq!(remaining, 1, "exec_mirror_stale has no matching latest launch");
-
-        let conn = db.connect().unwrap();
-        let read = |id: &str| -> (Option<String>, Option<String>) {
-            conn.query_row(
-                "SELECT effort_value, effort_source FROM work_executions WHERE id = ?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+             INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at)
+               VALUES ('exec_good', 't1', 'chore_implementation', 'completed', 'u', '100'),
+                      ('exec_bad', 't1', 'chore_implementation', 'completed', 'u', '101');",
             )
+            .unwrap();
+        db.record_execution_launch_config("exec_bad", "claude", "sonnet", None)
+            .unwrap();
+        db
+    }
+
+    fn stored_effort(db: &WorkDb, id: &str) -> Option<String> {
+        db.connect()
             .unwrap()
-        };
-        assert_eq!(
-            read("exec_mirror_latest"),
-            (Some("medium".to_owned()), Some("effort_level".to_owned()))
-        );
-        assert_eq!(read("exec_mirror_stale"), (None, None));
-        assert_eq!(
-            read("exec_same_pair"),
-            (Some("xhigh".to_owned()), Some("effort_level".to_owned()))
-        );
-        assert_eq!(
-            read("exec_current_latest"),
-            (Some("medium".to_owned()), Some("effort_level".to_owned()))
-        );
+            .query_row("SELECT effort_value FROM work_executions WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    fn spawn(id: &str, model: &str, value: &str) -> DispatchEvent {
+        DispatchEvent::new(Stage::PaneSpawned, Outcome::Ok, id).with_details(serde_json::json!({
+            "spawn_config": {"driver": "claude", "model": model, "effort_value": value}
+        }))
+    }
+
+    #[test]
+    fn backfill_continues_after_read_errors_and_retries_before_marking_complete() {
+        for bad_mirror in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = backfill_test_db(dir.path());
+            db.record_execution_launch_config("exec_good", "claude", "sonnet", None)
+                .unwrap();
+            let root = dir.path().join("state");
+            write_jsonl(
+                &boss_dispatch_reader::execution_path(&root, "exec_good"),
+                &[spawn("exec_good", "sonnet", "low")],
+            );
+            let bad_path = if bad_mirror {
+                boss_dispatch_reader::execution_path(&root, "exec_bad")
+            } else {
+                root.join("dispatch-events/current.jsonl.1700000000")
+            };
+            std::fs::create_dir_all(bad_path.parent().unwrap()).unwrap();
+            std::fs::write(&bad_path, [0xff, b'\n']).unwrap();
+            assert_eq!(
+                backfill_execution_effort_from_dispatch_events(&db, &root).unwrap(),
+                (1, 1)
+            );
+            assert!(!db.execution_effort_backfill_completed().unwrap());
+            assert_eq!(stored_effort(&db, "exec_good").as_deref(), Some("low"));
+            write_jsonl(&bad_path, &[spawn("exec_bad", "sonnet", "high")]);
+            assert_eq!(
+                backfill_execution_effort_from_dispatch_events(&db, &root).unwrap(),
+                (1, 0)
+            );
+            assert!(db.execution_effort_backfill_completed().unwrap());
+            assert_eq!(stored_effort(&db, "exec_bad").as_deref(), Some("high"));
+        }
     }
 }
