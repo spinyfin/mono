@@ -9,7 +9,7 @@
 //!   across the nine qualified tools (`includeMcpJson: false`,
 //!   `includePowers: false`), enforced through the attested adapter over the
 //!   shared Boss policy and guard chain,
-//! - compatible-version (`kiro-cli >= 3.8.1` / `KAS >= 0.66.145`, same major), auth, and remote-host
+//! - compatible-version (`kiro-cli >= 3.8.2` / `KAS >= 0.66.145`, same major), auth, and remote-host
 //!   preflight gates,
 //! - automatic updates disabled (`app.disableAutoupdates: true` + `KIRO_NO_AUTO_UPDATE=1`),
 //! - a five-part configuration-integrity gate (digests, on-disk scopes,

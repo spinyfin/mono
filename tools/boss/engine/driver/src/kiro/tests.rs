@@ -173,7 +173,7 @@ def write_dump(dump_root: Path, session_id: str, kiro_home: Path, workspace: Pat
 def main():
     args = sys.argv[1:]
     if args == ["--version"]:
-        ver = "9.9.9" if MODE == "wrong_version" else ("3.8.2" if MODE == "newer_version" else "3.8.1")
+        ver = "9.9.9" if MODE == "wrong_version" else ("3.8.3" if MODE == "newer_version" else "3.8.2")
         print(f"kiro-cli {ver}")
         return 0
 
@@ -255,12 +255,12 @@ def main():
     log_dir = kiro_home / "logs" / "20261203T000000-1"
     log_dir.mkdir(parents=True, exist_ok=True)
     kas_ver = {"wrong_kas": "1.0.0", "kas_below_floor": "0.66.144", "kas_suffix": "0.66.145-preview", "newer_version": "0.66.146", "kas_missing": "", "kas_duplicate": "0.66.145 KAS/0.66.146"}.get(MODE, "0.66.145")
-    cli_ver = {"newer_version": "3.8.2", "cli_below_floor": "3.8.0", "cli_other_major": "4.0.0", "cli_malformed": "3.8.x", "cli_missing": "", "cli_duplicate": "3.8.1 KiroCLI/3.8.2"}.get(MODE, "3.8.1")
+    cli_ver = {"newer_version": "3.8.3", "cli_below_floor": "3.8.1", "cli_other_major": "4.0.0", "cli_malformed": "3.8.x", "cli_missing": "", "cli_duplicate": "3.8.2 KiroCLI/3.8.3"}.get(MODE, "3.8.2")
     cli_token = "" if MODE == "cli_missing" else f"KiroCLI/{cli_ver}"
     kas_token = "" if MODE == "kas_missing" else f"KAS/{kas_ver}"
     (log_dir / "kiro.log").write_text(
         json.dumps({"level": "info", "message": f"Initializing persistence at {(kiro_home / 'sessions').resolve() if MODE != 'wrong_home_path' else '/wrong-home/sessions'}"}) + "\n"
-        + json.dumps({"level": "info", "message": f'userAgent.gate.decided {{"customUserAgent":"{cli_token} {kas_token} os/darwin md/appVersion-3.8.1 app/AmazonQ-For-CLI acp-client/kiro-cli"}}'}) + "\n"
+        + json.dumps({"level": "info", "message": f'userAgent.gate.decided {{"customUserAgent":"{cli_token} {kas_token} os/darwin md/appVersion-3.8.2 app/AmazonQ-For-CLI acp-client/kiro-cli"}}'}) + "\n"
     )
     if MODE == "user_config_dir_ignored":
         with (log_dir / "kiro.log").open("a") as log:
@@ -803,25 +803,27 @@ fn preflight_classifies_missing_binary_unsupported_version_login_quota_network_a
             .find_map(|c| c.downcast_ref::<KiroPreflightError>())
             .unwrap();
         assert_eq!(pre.kind, KiroPreflightFailureKind::UnsupportedVersion);
-        assert!(pre.message.contains("3.8.1"), "{pre}");
+        assert!(pre.message.contains("3.8.2"), "{pre}");
     }
 
     // 3. Compatible and unsupported CLI / KAS versions
-    for admitted_cli in ["kiro-cli 3.8.1\n", "kiro-cli 3.8.2\n", "kiro-cli 3.9.0\n"] {
+    for admitted_cli in ["kiro-cli 3.8.2\n", "kiro-cli 3.8.3\n", "kiro-cli 3.9.0\n"] {
         let parsed = parse_kiro_cli_version(admitted_cli).unwrap();
         assert!(
             verify_admitted_cli_version(&parsed).is_ok(),
             "expected {parsed} to be admitted"
         );
     }
-    for refused_cli in ["3.8.0", "3.7.9", "2.9.9", "4.0.0", "abc", "3.8", "3.8.x", "", "+3.8.1"] {
+    for refused_cli in [
+        "3.8.1", "3.8.0", "3.7.9", "2.9.9", "4.0.0", "abc", "3.8", "3.8.x", "", "+3.8.2",
+    ] {
         assert_eq!(
             verify_admitted_cli_version(refused_cli).unwrap_err().kind,
             KiroPreflightFailureKind::UnsupportedVersion,
             "expected {refused_cli:?} to be refused"
         );
     }
-    for (cli_ver, kas_ver) in [("3.8.1", "0.66.145"), ("3.8.2", "0.66.146"), ("3.9.0", "0.67.0")] {
+    for (cli_ver, kas_ver) in [("3.8.2", "0.66.145"), ("3.8.3", "0.66.146"), ("3.9.0", "0.67.0")] {
         let line = format!(
             r#"{{"message":"userAgent.gate.decided {{\"customUserAgent\":\"KiroCLI/{cli_ver} KAS/{kas_ver}\"}}"}}"#
         );
@@ -832,11 +834,12 @@ fn preflight_classifies_missing_binary_unsupported_version_login_quota_network_a
         );
     }
     for (cli_ver, kas_ver) in [
-        ("3.8.1", "0.66.144"),
-        ("3.8.1", "0.65.999"),
-        ("3.8.1", "1.0.0"),
-        ("3.8.1", "0.66.x"),
-        ("3.8.1", "0.66"),
+        ("3.8.2", "0.66.144"),
+        ("3.8.2", "0.65.999"),
+        ("3.8.2", "1.0.0"),
+        ("3.8.2", "0.66.x"),
+        ("3.8.2", "0.66"),
+        ("3.8.1", "0.66.145"),
         ("3.8.0", "0.66.145"),
         ("2.9.9", "0.66.145"),
         ("4.0.0", "0.66.145"),

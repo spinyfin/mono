@@ -338,7 +338,11 @@ pub fn rendered_adapter_script() -> String {
         "# KIRO_KNOWN_TOOLS_FRAGMENT",
         &super::profile::render_kiro_known_tools_py(),
     );
-    crate::guard_python::with_conversation_scratch(&crate::guard_python::with_command_tokenizer(&with_tools))
+    let with_constants = with_tools.replace(
+        "# KIRO_SHELL_GUARD_CONSTANTS_FRAGMENT",
+        &super::profile::render_shell_guard_constants_py(),
+    );
+    crate::guard_python::with_conversation_scratch(&crate::guard_python::with_command_tokenizer(&with_constants))
 }
 
 /// Install the Kiro `PermissionRequest` adapter, per-run `boss-event` copy,

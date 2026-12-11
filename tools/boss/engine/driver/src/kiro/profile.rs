@@ -45,8 +45,10 @@ pub const KIRO_LIFECYCLE_HOOK_TIMEOUT_SECS: u64 = 15;
 /// 12 s socket connect-retry budget).
 pub const KIRO_PERMISSION_HOOK_TIMEOUT_SECS: u64 = 30;
 
-/// Mandatory deny-only shell guard hook name. Both the Rust and rendered
-/// Python integrity validators require this exact name.
+/// Adapter-owned deadline for the entire shell authorization chain.
+pub const KIRO_SHELL_GUARD_DEADLINE_SECS: u64 = 30;
+
+/// Mandatory deny-only shell guard hook name shared by both integrity validators.
 pub const SHELL_PRE_TOOL_USE_HOOK_NAME: &str = "boss-PreToolUse-shell";
 
 /// Argument that makes the permission adapter deny-only on `PreToolUse`.
@@ -56,14 +58,15 @@ pub const SHELL_PRE_TOOL_USE_DENY_ONLY_ARG: &str = "--pre-tool-use-deny-only";
 /// exit code. Kiro treats other non-zero hook exits as informational.
 pub const SHELL_PRE_TOOL_USE_EXIT_SUFFIX: &str = "|| exit 2";
 
-/// Python assignments shared with the standalone integrity verifier.
+/// Python assignments shared with the adapter and standalone integrity verifier.
 pub fn render_shell_guard_constants_py() -> String {
     let matcher = shell_pre_tool_use_matcher();
     let command_suffix = format!(" {SHELL_PRE_TOOL_USE_DENY_ONLY_ARG} {SHELL_PRE_TOOL_USE_EXIT_SUFFIX}");
     format!(
         "SHELL_PRE_TOOL_USE_HOOK_NAME = {SHELL_PRE_TOOL_USE_HOOK_NAME:?}\n\
          SHELL_PRE_TOOL_USE_MATCHER = {matcher:?}\n\
-         SHELL_PRE_TOOL_USE_COMMAND_SUFFIX = {command_suffix:?}\n"
+         SHELL_PRE_TOOL_USE_COMMAND_SUFFIX = {command_suffix:?}\n\
+         KIRO_SHELL_GUARD_DEADLINE_SECS = {KIRO_SHELL_GUARD_DEADLINE_SECS}\n"
     )
 }
 
@@ -350,10 +353,11 @@ pub fn render_agent_profile_json(hook_script_path: &Path, model: &str) -> anyhow
     Ok(serde_json::to_string_pretty(&profile).context("serializing Kiro agent profile")? + "\n")
 }
 
-/// Build the mediated Kiro agent profile exposing only the nine qualified tools
-/// Files use `PermissionRequest`; shell runs the same policy before native
-/// permission evaluation. Unconditional shell allow avoids Kiro's parse-error
-/// asks, whose hook allow decisions are discarded as requiring a human.
+/// Build the mediated Kiro agent profile exposing only the nine qualified tools.
+/// File capabilities use native `ask` answered by `boss-PermissionRequest`.
+/// Shell uses native `allow`, valid only together with the mandatory deny-only
+/// `boss-PreToolUse-shell` guard, because Kiro's shell evaluator can turn a
+/// PermissionRequest allow into a human-required ask.
 pub fn render_mediated_agent_profile(
     hook_script_path: &Path,
     permission_command: &str,

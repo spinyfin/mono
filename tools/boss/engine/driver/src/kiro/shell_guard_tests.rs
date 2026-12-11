@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::KiroDriver;
 use super::home::KiroRuntimeState;
-use super::profile::parse_and_validate_agent_profile_with_permission;
+use super::profile::{KIRO_SHELL_GUARD_DEADLINE_SECS, parse_and_validate_agent_profile_with_permission};
 use super::tests::KiroTestFixture;
 use crate::{AgentDriver, WorkerKind};
 
@@ -31,7 +31,7 @@ fn invoke(command: &str, workspace: &Path, shell: &str) -> Output {
             .stdin(Stdio::from(fd))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
-        Duration::from_secs(45),
+        Duration::from_secs(KIRO_SHELL_GUARD_DEADLINE_SECS + 15),
         |_| {},
     )
     .unwrap()
@@ -155,4 +155,44 @@ async fn shell_guard_deadline_denies_a_stalled_policy_guard() {
             result => panic!("deadline left the guard running: {result:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn shell_guard_deadline_denies_when_detached_descendant_retains_output_pipes() {
+    let fx = KiroTestFixture::new(None, true);
+    let driver = KiroDriver::default();
+    let run_id = "shell-detached-test";
+    let state = driver
+        .provision_workspace(&fx.workspace, "brief", run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
+    let guard = fx._temp.path().join("guard.py");
+    fs::write(&guard, crate::path_guard::PATH_GUARD_SCRIPT).unwrap();
+    let mut input = fx.permission_input(run_id, WorkerKind::Standard, false);
+    input.path_guard_script = Some(guard.clone());
+    driver.write_permission_config(&input, &fx.workspace).await.unwrap();
+    let pid_file = fx._temp.path().join("detached.pid");
+    fs::write(&guard, format!(
+        "import os, time\nfrom pathlib import Path\nif os.fork() == 0:\n    os.setsid()\n    Path({}).write_text(str(os.getpid()))\n    time.sleep(60)\nelse:\n    time.sleep(60)\n",
+        serde_json::to_string(&pid_file).unwrap(),
+    )).unwrap();
+    let command = super::permissions::pre_tool_use_deny_only_command(&runtime.control_dir, &input);
+    let started = Instant::now();
+    let result = invoke(&command, &fx.workspace, "pwd");
+    let elapsed = started.elapsed();
+    let pid: i32 = fs::read_to_string(&pid_file)
+        .expect("detached guard started")
+        .parse()
+        .unwrap();
+    // Terminate the escaped fixture before checking the result.
+    Command::new("/bin/kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("DENY"));
+    assert!(elapsed >= Duration::from_secs(KIRO_SHELL_GUARD_DEADLINE_SECS));
+    assert!(elapsed < Duration::from_secs(KIRO_SHELL_GUARD_DEADLINE_SECS + 10));
 }
