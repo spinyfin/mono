@@ -724,6 +724,8 @@ mod tests {
             ENGINE_HEALTH_COORDINATOR_RESTART_ATTENTION_KIND,
             ENGINE_HEALTH_COORDINATOR_RESTART_CHURN_ATTENTION_KIND,
             ENGINE_HEALTH_TMUX_ATTENTION_KIND,
+            FOREIGN_PR_REFUSED_ATTENTION_KIND,
+            RUN_DONE_FINALIZE_STUCK_ATTENTION_KIND,
         ];
         let mut seen = std::collections::HashSet::new();
         for kind in declared {

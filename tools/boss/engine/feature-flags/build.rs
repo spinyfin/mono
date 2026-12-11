@@ -1,5 +1,5 @@
 //! Cargo fallback for the Bazel `generated_flags` genrule: concatenates
-//! `src/flags/*.rs` into one generated file, exactly as the genrule does.
+//! `src/flags/*.rs` and `src/retired/*.rs` into one generated file.
 //! Bazel sets `BOSS_FEATURE_FLAGS_GENERATED_RS` itself and never runs this.
 
 use std::fmt::Write as _;
@@ -8,6 +8,7 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo:rerun-if-env-changed=BOSS_FEATURE_FLAGS_GENERATED_RS");
     println!("cargo:rerun-if-changed=src/flags");
+    println!("cargo:rerun-if-changed=src/retired");
     if std::env::var_os("BOSS_FEATURE_FLAGS_GENERATED_RS").is_some() {
         return;
     }
@@ -55,6 +56,41 @@ fn main() {
          pub(crate) const GENERATED_EXPERIMENTS: &[(u32, crate::ExperimentSpec)] = &[\n{experiments}];\n"
     )
     .unwrap();
+
+    let mut retired = Vec::new();
+    for entry in std::fs::read_dir(manifest_dir.join("src/retired")).expect("read src/retired") {
+        let file = entry.expect("read retired entry").path();
+        if !file.extension().is_some_and(|ext| ext == "rs") {
+            continue;
+        }
+        let module = file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .expect("retired file name")
+            .to_owned();
+        let body = std::fs::read_to_string(&file).expect("read retired file");
+        let order: u32 = body
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("pub const ORDER: u32 = ")?
+                    .strip_suffix(';')?
+                    .parse()
+                    .ok()
+            })
+            .expect("retirement order");
+        println!("cargo:rerun-if-changed={}", file.display());
+        retired.push((order, module, body));
+    }
+    retired.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    generated.push_str("pub(crate) mod retired {\n");
+    for (_, module, body) in &retired {
+        writeln!(generated, "mod {module} {{\n{body}}}").unwrap();
+    }
+    generated.push_str("pub(crate) const GENERATED: &[crate::RetiredExperiment] = &[\n");
+    for (_, module, _) in &retired {
+        writeln!(generated, "    {{ let _ = {module}::ORDER; {module}::RETIRED }},").unwrap();
+    }
+    generated.push_str("];\n}\n");
 
     let dest = out_dir.join("generated_flags.rs");
     std::fs::write(&dest, generated).expect("write generated_flags.rs");
