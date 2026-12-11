@@ -530,7 +530,7 @@ fn key_is_acceptable(execution_id: &str, kind: ProposalKind, canonical_json: &st
 fn accepted(proposal: &WorkerProposal, already_submitted: bool) -> Decision {
     Decision {
         accepted: true,
-        reason: String::new(),
+        reason: proposal.decision_reason.clone().unwrap_or_default(),
         result: json!({
             "proposal_id": proposal.idempotency_key,
             "hub_proposal": proposal.id,
@@ -538,6 +538,9 @@ fn accepted(proposal: &WorkerProposal, already_submitted: bool) -> Decision {
             "state": proposal.state,
             "applied_ref": proposal.applied_ref,
             "already_submitted": already_submitted,
+            "run_done_acknowledged": proposal.kind == ProposalKind::RunDone
+                && serde_json::from_str::<Value>(&proposal.payload_json).ok()
+                    .is_some_and(|payload| payload.get(boss_protocol::RUN_DONE_FILE_COUNT_ALLOWANCE_KEY).is_some()),
         }),
     }
 }

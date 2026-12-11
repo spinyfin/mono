@@ -99,6 +99,24 @@ pub fn record_in_tx(
     Ok(())
 }
 
+/// A delivered revision without a current-run allowance has passed the normal
+/// file-count gate. Remove obsolete allowances on it and its PR-owning root.
+/// A current-run acknowledgement remains visible for review and merge gates.
+pub(crate) fn clear_previous_on_delivery(tx: &Connection, work_item_id: &str, execution_id: &str) -> Result<()> {
+    let root_id = crate::chain_helpers::chain_root(tx, work_item_id)?;
+    tx.execute(
+        "DELETE FROM work_item_file_count_allowances
+         WHERE work_item_id IN (?1, ?2)
+           AND NOT EXISTS (
+               SELECT 1 FROM work_item_file_count_allowances current
+               WHERE current.work_item_id = work_item_file_count_allowances.work_item_id
+                 AND current.execution_id = ?3
+           )",
+        params![work_item_id, root_id, execution_id],
+    )?;
+    Ok(())
+}
+
 fn build_allowance(files: u32, limit: u32, execution_id: String, recorded_at: String) -> Option<FileCountAllowance> {
     let spec = FileCountBypassSpec::new(files, limit);
     if !spec.is_within_small_overage() {
@@ -318,6 +336,8 @@ mod tests {
             assert_eq!(root_latest.limit, 30);
             assert_eq!(root_latest.execution_id, "exec_rev");
             assert_eq!(root_latest.summary, "33 / 30 files: within small-overage allowance");
+            clear_previous_on_delivery(&conn, &revision.id, "exec_rev").unwrap();
+            assert_eq!(latest_for_work_item(&conn, &root.id).unwrap().unwrap().files, 33);
         }
 
         // Single-item read projection carries the allowance.
@@ -339,6 +359,26 @@ mod tests {
             tree_rev.file_count_allowance.as_ref().map(|a| a.summary.as_str()),
             Some("33 / 30 files: within small-overage allowance")
         );
+    }
+
+    #[test]
+    fn delivery_without_a_new_allowance_clears_revision_and_root() {
+        let (db, _, root) = open_memory_db();
+        let revision = db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(root.id.clone())
+                    .name("Reduce the change")
+                    .description("Return within the file limit")
+                    .build(),
+                &crate::FakePrStateChecker::always(crate::PrOpenState::Open),
+            )
+            .unwrap();
+        let conn = db.connect().unwrap();
+        record_in_tx(&conn, &revision.id, 31, 30, "exec_old", "2026-12-06T17:30:00Z").unwrap();
+        clear_previous_on_delivery(&conn, &revision.id, "exec_trimmed").unwrap();
+        assert_eq!(latest_for_work_item(&conn, &revision.id).unwrap(), None);
+        assert_eq!(latest_for_work_item(&conn, &root.id).unwrap(), None);
     }
 
     #[test]

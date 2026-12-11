@@ -1594,6 +1594,12 @@ pub(crate) fn print_gateway_result(ctx: &RunContext, status: &str, value: &serde
     }
     print_entity(ctx, &serde_json::json!({"status": status, "value": value}), || {
         println!("Spoke worker API: {status}");
+        if status == "hub_decision"
+            && let Some(reason) = value["receipt"]["decision"]["reason"].as_str()
+            && !reason.is_empty()
+        {
+            println!("{reason}");
+        }
         if status == "queued" {
             // Only a proposal receipt lets the worker park. An attachment or a
             // guide outcome is queued evidence for the hub, not a finish line.
@@ -1601,7 +1607,11 @@ pub(crate) fn print_gateway_result(ctx: &RunContext, status: &str, value: &serde
                 println!("Registered for streaming to the hub; keep working.");
             } else if value["receipt"]["kind"] == "guide_outcome" {
                 println!("Guide outcome durably queued for the hub; keep working.");
-            } else if !matches!(value["receipt"]["kind"].as_str(), Some("run_done" | "wait")) {
+            } else if value["receipt"]["kind"] == "run_done" {
+                println!(
+                    "Durably queued for hub validation. Repeat the same command to retrieve the hub decision before finishing this turn; an allowance acknowledgement requires you to keep working."
+                );
+            } else if value["receipt"]["kind"] != "wait" {
                 println!("Durably queued for hub validation; keep working.");
             } else {
                 println!(

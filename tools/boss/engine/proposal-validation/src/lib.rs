@@ -1695,6 +1695,14 @@ mod operator_question_tests {
             "explanation":"Context:\n33 files, limit 30.\nSplit:\nLand the first PR.\nBypass limit:\nKeep one PR.\nRecommendation:\nSplit."
         }});
         let canonical = validate_payload(ProposalKind::RunDone, &clunky).unwrap();
+        let forwarded = serde_json::from_str(&canonical.canonical_json).unwrap();
+        let hub = validate_payload(ProposalKind::RunDone, &forwarded).unwrap();
+        assert_eq!(hub.canonical_json, canonical.canonical_json);
+        assert!(
+            !canonical
+                .canonical_json
+                .contains(boss_protocol::RUN_DONE_FILE_COUNT_ALLOWANCE_KEY)
+        );
         let parsed: RunDoneProposalPayload = serde_json::from_str(&canonical.canonical_json).unwrap();
         let question = parsed.question.unwrap();
         assert!(question.text.contains("33-file"));

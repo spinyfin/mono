@@ -757,6 +757,9 @@ pub(super) async fn submit_for_caller(
         .feature_flags
         .is_enabled(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG);
     let auto_apply_effort_escalation_enabled = server_state.feature_flags.is_enabled("auto_apply_effort_escalation");
+    let file_count_small_overage_allowance_enabled = server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::FILE_COUNT_SMALL_OVERAGE_ALLOWANCE_FLAG);
     // A progression verb mutates the taxonomy, so it never takes the generic
     // auto-apply route: it is scope-checked and applied in its own transaction,
     // and only a live progression run may submit one (a worker's identical
@@ -772,6 +775,7 @@ pub(super) async fn submit_for_caller(
                 background_coordinator: background_coordinator_enabled,
                 bg_coordinator_followup_triage: bg_coordinator_followup_triage_enabled,
                 auto_apply_effort_escalation: auto_apply_effort_escalation_enabled,
+                file_count_small_overage_allowance: file_count_small_overage_allowance_enabled,
             },
             verified_ci.as_ref(),
             ci_probe_error.as_deref(),
@@ -955,7 +959,8 @@ pub(super) async fn submit_for_caller(
             // inside the Stop-boundary satisfied-deliverable gate instead,
             // exactly as it did before this seam's synchronous finalize
             // existed.
-            let finalize_run_done_declaration = run_done_declaration_accepted(server_state, kind, proposal.state);
+            let finalize_run_done_declaration =
+                run_done_declaration_accepted(server_state, kind, proposal.state, &proposal.payload_json);
             // Mirror completion.rs's legacy marker-detector paths
             // (`file_worker_signal_attention` / `record_deferred_scope_item`):
             // both publish `AttentionItemCreated` on the work item's product
@@ -1045,6 +1050,7 @@ pub(super) async fn submit_for_caller(
             let finalize_guide = guide_accepted(kind, proposal.state);
             let finalize_effort_escalation =
                 effort_escalation_run_release_owed(kind, proposal.state, proposal.applied_ref.as_deref());
+            let stored_payload_json = proposal.payload_json.clone();
             Ok(Submission::Accepted(Accepted {
                 proposal,
                 already_submitted,
@@ -1052,7 +1058,7 @@ pub(super) async fn submit_for_caller(
                     .server_state(Arc::clone(server_state))
                     .work_db(Arc::clone(work_db))
                     .execution_id(&caller.execution_id)
-                    .canonical_json(canonical_json)
+                    .canonical_json(stored_payload_json)
                     .finalize_guide(finalize_guide)
                     .finalize_reporting_member(finalize_reporting_member)
                     .finalize_run_done_declaration(finalize_run_done_declaration)
@@ -1108,11 +1114,25 @@ fn run_done_declaration_accepted(
     server_state: &ServerState,
     kind: ProposalKind,
     state: boss_protocol::ProposalState,
+    canonical_json: &str,
 ) -> bool {
-    kind == ProposalKind::RunDone
-        && state == boss_protocol::ProposalState::Applied
-        && server_state.feature_flags.is_enabled("worker_proposals")
-        && server_state.feature_flags.is_enabled("run_done_proposals_seam")
+    if kind != ProposalKind::RunDone
+        || state != boss_protocol::ProposalState::Applied
+        || !server_state.feature_flags.is_enabled("worker_proposals")
+        || !server_state.feature_flags.is_enabled("run_done_proposals_seam")
+    {
+        return false;
+    }
+    // A small-overage acknowledgement is applied so the worker receives the
+    // recorded allowance and exact bypass directive, but it is deliberately
+    // not a terminal declaration: the worker must still push and then declare
+    // `delivered`. The marker is an engine-managed side key written only by
+    // proposal apply after it has recorded the allowance, so an off-path
+    // replay cannot be mistaken for a terminal blocked declaration.
+    serde_json::from_str::<serde_json::Value>(canonical_json)
+        .ok()
+        .and_then(|value| value.get(boss_protocol::RUN_DONE_FILE_COUNT_ALLOWANCE_KEY).cloned())
+        .is_none()
 }
 
 fn guide_accepted(kind: ProposalKind, state: boss_protocol::ProposalState) -> bool {
@@ -1156,7 +1176,8 @@ impl Accepted {
     ) -> Option<Self> {
         let finalize_guide = guide_accepted(proposal.kind, proposal.state);
         let finalize_reporting_member = reporting_member_accepted(proposal.kind, proposal.state);
-        let finalize_run_done_declaration = run_done_declaration_accepted(server_state, proposal.kind, proposal.state);
+        let finalize_run_done_declaration =
+            run_done_declaration_accepted(server_state, proposal.kind, proposal.state, &proposal.payload_json);
         let finalize_effort_escalation =
             effort_escalation_run_release_owed(proposal.kind, proposal.state, proposal.applied_ref.as_deref());
         if !(finalize_guide || finalize_reporting_member || finalize_run_done_declaration || finalize_effort_escalation)

@@ -1465,6 +1465,67 @@ async fn a_rejected_done_reopens_capture_so_the_corrected_output_streams() {
     let _ = task.await;
 }
 
+#[tokio::test]
+async fn allowance_acknowledgement_reaches_cli_and_reopens_capture() {
+    let root = tempfile::tempdir().unwrap();
+    let execution = execution(root.path());
+    let gateway = open(root.path());
+    save(&gateway, &execution);
+    let socket = root.path().join("worker.sock");
+    let task = server(&gateway, &socket);
+    let done = [
+        "propose",
+        "done",
+        "--outcome",
+        "blocked",
+        "--summary",
+        "31 files against a limit of 30",
+    ];
+    let queued = success(cli(&socket, "execution", &done).await);
+    let id = queued["value"]["receipt"]["id"].as_str().unwrap().to_owned();
+    let queued_text = cli_format(&socket, "execution", &done, false).await;
+    assert!(queued_text.status.success());
+    let queued_text = String::from_utf8(queued_text.stdout).unwrap();
+    assert!(queued_text.contains("Repeat the same command"));
+    assert!(!queued_text.contains("You may finish this turn and park"));
+    let directive = "BYPASS_CHANGE_FILE_COUNT=Small-overage allowance: 31 / 30 files (within 33-file allowance)";
+    gateway
+        .apply(&command(
+            &identity(&execution),
+            command::Body::ProposalDecision(v1::ProposalDecision {
+                proposal_id: id,
+                code: v1::ResultCode::Ok as i32,
+                reason: format!("{directive}\nThen push and declare `delivered`."),
+                result_json: serde_json::to_vec(&serde_json::json!({"run_done_acknowledged":true})).unwrap(),
+            }),
+        ))
+        .unwrap();
+    let repeated = success(cli(&socket, "execution", &done).await);
+    assert_eq!(repeated["status"], "hub_decision");
+    assert!(
+        repeated["value"]["receipt"]["decision"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains(directive)
+    );
+    let acknowledged_text = cli_format(&socket, "execution", &done, false).await;
+    assert!(acknowledged_text.status.success());
+    let acknowledged_text = String::from_utf8(acknowledged_text.stdout).unwrap();
+    assert!(acknowledged_text.contains(directive));
+    assert!(acknowledged_text.contains("Then push and declare `delivered`"));
+    assert!(!acknowledged_text.contains("You may finish this turn and park"));
+    {
+        let journal = gateway.journal.lock().unwrap();
+        let (_, state) = super::state(&journal, &identity(&execution)).unwrap();
+        assert!(
+            state.capture.captured.is_empty(),
+            "later delivery must capture the worker's new outputs"
+        );
+    }
+    task.abort();
+    let _ = task.await;
+}
+
 fn pin_small_credit(gateway: &Gateway, execution: &ExecutionRecord) {
     gateway
         .journal

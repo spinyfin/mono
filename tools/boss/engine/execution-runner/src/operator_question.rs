@@ -27,6 +27,8 @@ The card presents Context, Question, Yes, No, Recommendation, then expandable De
 
 When a change would exceed the file-count limit and you can name the first PR (`--file-count`, `--prerequisite-name`, `--prerequisite-brief`), the engine creates that prerequisite and waits. It asks Split / Bypass limit only when the change is still within 20% of the limit (`files <= ceil(limit * 1.2)`) *and* you pass `--split-clunky-reason`; that question states the overage, why the split is clunky, and the proposed first PR. Far-over changes always split. When no coherent split exists, omit the first-PR name and description flags, still pass `--file-count` / `--file-count-limit`, and say why under `Why no split:`. Never apply a file-count exception without the recorded authorization.
 
+A small overage is allowed without a split or owner question: when the PR's cumulative non-deleted count against its base is over the limit but at most `ceil(limit * 1.1)` (31–33 files when the limit is 30), report the count through the same proposal. The engine records the allowance and returns an exact `BYPASS_CHANGE_FILE_COUNT` directive line for the commit description; push with it and then declare `delivered`. This applies to first implementations and revisions, measured on the whole PR: a revision that grows an allowed PR past the band takes the split path. The allowance absorbs small overruns, typically review or CI fixes; it is not planning budget, so estimate early and split before building. The only bypass a worker may apply without an owner answer is that engine-returned small-overage directive, and only for the recorded count and PR.
+
 An answer is a decision, never a board chore for the repo owner. Do not ask them to make board changes the engine supports (delete, archive, start or move a row, remove a dependency) or to run a board command, and do not word an option as the repo owner promising to act: an option label that speaks as "I" is refused. When a blocker is a genuinely human-only external action outside the workspace (for example, copying a script onto remote hosts or running a host-side maintenance command that workers cannot access), name the file, machines, and command in plain words in Context and state what happens under each answer when it is picked — for example:
 
   Question: Copy `sandbox.sh` onto the four Linux build hosts (build-1 through build-4) so CI can resume?
@@ -194,6 +196,16 @@ pub(crate) fn render_slim_guidance(execution_kind: &str, boss: &str) -> String {
              {boss} propose done --outcome blocked --summary \"<blocker>\" --answer-type create-prerequisite-task --prerequisite-name \"<first PR title>\" --prerequisite-brief \"<self-contained description of that first PR>\" --file-count <n> --file-count-limit <limit> --explanation-file /tmp/explanation.txt\n\
              ```\n\
              \n\
+             A PR whose cumulative non-deleted file count against its base is over the limit but at most \
+             `ceil(limit * 1.1)` (31–33 files when the limit is 30) is allowed without a split or owner \
+             question, for first implementations and revisions alike. Report the count through the same \
+             proposal; the engine records the allowance and returns the exact \
+             `BYPASS_CHANGE_FILE_COUNT` directive line to put in the commit description before pushing, \
+             then declare `delivered`. The allowance is not planning budget: estimate early and split \
+             before building, and a revision that grows an allowed PR past the band takes the split \
+             path. The only bypass a worker may apply without an owner answer is that engine-returned \
+             directive, for the recorded count and PR.\n\
+             \n\
              This is not a Yes/No question: the card shows buttons named **Split** and **Bypass \
              limit**, and the engine words the question and owns those labels. Replace `Yes:` and \
              `No:` with `Split:` and `Bypass limit:` in the order `Context`, `Split`, `Bypass limit`, \
@@ -217,11 +229,13 @@ pub(crate) fn render_slim_guidance(execution_kind: &str, boss: &str) -> String {
         ));
         if execution_kind == "revision_implementation" {
             out.push_str(
-                "\nRevisions re-run `checkleft run` before every push. If addressing review would push \
-                 the PR past the limit or a previously approved bound, stop adding scope, finish the \
-                 in-scope work that fits, and report the proposed split through the same proposal, \
-                 recommending Split; never silently grow the PR. An earlier approval covers only the \
-                 file count it was given.\n",
+                "\nRevisions re-run `checkleft run` before every push. If addressing review pushes the \
+                 PR's cumulative non-deleted count past the limit but not past `ceil(limit * 1.1)`, \
+                 report the count through the same proposal and push with the engine-returned \
+                 small-overage directive. Past the allowance band, or with the kill switch off, stop \
+                 adding scope, finish the in-scope work that fits, and report the proposed split \
+                 through the same proposal, recommending Split; never silently grow the PR. An earlier \
+                 approval or allowance covers only the file count it was given.\n",
             );
         }
     }

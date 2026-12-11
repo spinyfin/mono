@@ -924,14 +924,13 @@ impl Gateway {
                     .chain(state.superseded.iter())
                     .find(|p| p.id == decision.proposal_id)
                     .context("unknown proposal")?;
-                // A rejected done ends that completion boundary. The worker will
-                // correct its outputs and finish again, and the corrected files
-                // must be captured, not shadowed by the rejected attempt.
+                let result = serde_json::from_slice::<Value>(&decision.result_json).unwrap_or(Value::Null);
+                // Rejected declarations and non-terminal acknowledgements both
+                // leave more work to capture before the next declaration.
                 let reopens = receipt.kind == ProposalKind::RunDone.as_str()
-                    && decision.code != v1::ResultCode::Ok as i32
+                    && (decision.code != v1::ResultCode::Ok as i32 || result["run_done_acknowledged"] == true)
                     && !state.capture.captured.is_empty();
-                let value = json!({"code": decision.code, "reason": decision.reason,
-                    "result": serde_json::from_slice::<Value>(&decision.result_json).unwrap_or(Value::Null)});
+                let value = json!({"code": decision.code, "reason": decision.reason, "result": result});
                 let key = decision_key(&decision.proposal_id);
                 let bytes = serde_json::to_vec(&value)?;
                 let old = journal.source(run, &key)?;
@@ -1284,6 +1283,18 @@ impl Gateway {
             {
                 let journal = lock(&self.journal)?;
                 let (_, state) = state(&journal, &identity(execution))?;
+                // Retrieving a non-terminal acknowledgement must not capture
+                // another completion boundary before the worker resumes edits.
+                if let Some(receipt) = state.proposals.iter().find(|p| p.id == queued.id)
+                    && let Some(bytes) = journal.source(&identity(execution), &decision_key(&queued.id))?
+                {
+                    let decision: Value = serde_json::from_slice(&bytes)?;
+                    if decision["result"]["run_done_acknowledged"] == true {
+                        let mut receipt = receipt.clone();
+                        receipt.decision = Some(decision);
+                        return Ok(receipt_event(&receipt, true));
+                    }
+                }
                 if !state.proposals.iter().any(|p| p.id == queued.id)
                     && let Err(error) = validation::check_rate_caps(
                         kind,

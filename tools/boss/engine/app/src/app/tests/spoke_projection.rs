@@ -2809,3 +2809,58 @@ async fn spoke_claude_non_delegated_transcript_stays_complete_across_stop_hook()
     assert_eq!(input_tokens, Some(17));
     assert_eq!(usage_unavailable, None);
 }
+
+#[tokio::test]
+async fn spoke_small_overage_round_trip_and_flag_off_replay() {
+    for enabled in [true, false] {
+        let mut fx = delivered_with_a_resolvable_pr();
+        fx.state
+            .feature_flags
+            .set("file_count_small_overage_allowance", enabled)
+            .unwrap();
+        let payload = json!({"outcome":"blocked", "summary":"31 files against a limit of 30", "question":{
+            "answer_type":{"kind":"create_prerequisite_task", "name":"Extract the first capability",
+                "brief":"Land the first capability as its own PR.", "file_count_bypass":{"files":31,"limit":30}},
+            "explanation":"Context:\n31 files against a limit of 30.\nRecommendation:\nLand the first capability separately."
+        }});
+        // The gateway canonicalizes before forwarding; the hub validates again.
+        let canonical = boss_engine_proposal_validation::validate_payload(ProposalKind::RunDone, &payload).unwrap();
+        fx.receive_done(
+            "small-overage",
+            serde_json::from_str(&canonical.canonical_json).unwrap(),
+        );
+        fx.projector().drain().await;
+        let decisions = fx.wire.decisions();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].code, ResultCode::Ok as i32, "{}", decisions[0].reason);
+        if enabled {
+            assert!(decisions[0].reason.contains(
+                "BYPASS_CHANGE_FILE_COUNT=Small-overage allowance: 31 / 30 files (within 33-file allowance)"
+            ));
+            assert!(decisions[0].reason.contains("Then push and declare `delivered`"));
+            assert_eq!(
+                fx.state.work_db.execution_run_done_outcome(&fx.execution_id).unwrap(),
+                None
+            );
+            fx.state
+                .feature_flags
+                .set("file_count_small_overage_allowance", false)
+                .unwrap();
+            fx.crash_before_the_cursor_moved(0);
+            fx.projector().drain().await;
+            assert_eq!(
+                fx.state.work_db.execution_run_done_outcome(&fx.execution_id).unwrap(),
+                None
+            );
+            assert!(!is_terminal(&fx));
+            assert_eq!(fx.proposals().len(), 1);
+        } else {
+            eventually("flag-off split to finalize", || is_terminal(&fx)).await;
+            assert_eq!(
+                fx.state.work_db.execution_run_done_outcome(&fx.execution_id).unwrap(),
+                Some(boss_protocol::RunDoneOutcome::Blocked)
+            );
+            assert!(!fx.proposals()[0].payload_json.contains("file_count_allowance"));
+        }
+    }
+}
