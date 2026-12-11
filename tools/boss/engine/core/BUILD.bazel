@@ -1180,6 +1180,42 @@ sh_test(
     ],
 )
 
+# ── Native credential compile-input boundary ────────────────────────────────
+#
+# The GitHub tracker and runtime consume the lower-level credential-store
+# contract. Native keychain construction belongs to the app composition root
+# for this first cut, so runtime, its test-support fixture, its unit-test
+# binary, and the tracker must not see //tools/boss/keychain in any compile
+# attribute. App must still reach it: that positive control proves native
+# construction remains exercised rather than silently dropping credential
+# persistence. Runfiles `data` is deliberately not compile input; the test
+# walks the declared graph accordingly.
+genquery(
+    name = "credential_compile_boundary_graph",
+    expression = "deps(set(//tools/boss/engine/core:runtime //tools/boss/engine/core:runtime_test_support //tools/boss/engine/core:engine_lib_test //tools/boss/github_tracker:github_tracker //tools/boss/github_tracker:github_tracker_test //tools/boss/engine/app:app //tools/boss/engine/app:app_test))",
+    opts = ["--output=xml"],
+    scope = [
+        ":engine_lib_test",
+        ":runtime",
+        ":runtime_test_support",
+        "//tools/boss/engine/app",
+        "//tools/boss/engine/app:app_test",
+        "//tools/boss/github_tracker",
+        "//tools/boss/github_tracker:github_tracker_test",
+    ],
+)
+
+sh_test(
+    name = "credential_compile_boundary_test",
+    size = "small",
+    srcs = ["tests/credential_compile_boundary_test.sh"],
+    args = ["$(location :credential_compile_boundary_graph)"],
+    data = [
+        "tests/credential_compile_boundary_test.py",
+        ":credential_compile_boundary_graph",
+    ],
+)
+
 filegroup(
     name = "kiro_credit_fixture",
     srcs = ["src/run_cost/testdata/kiro.jsonl"],

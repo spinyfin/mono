@@ -1,0 +1,8 @@
+[package]
+name = "boss-credential-store"
+version.workspace = true
+edition.workspace = true
+workspace = "../../.."
+
+[dependencies]
+thiserror = { workspace = true }
