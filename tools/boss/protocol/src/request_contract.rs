@@ -465,9 +465,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::EvaluateDispatchAdmission { .. } => bulk_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::EvaluateEditorialRules { .. } => bulk_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::ExecutionTranscript { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
-        R::FeatureFlagCleanup { .. } => {
-            ordered_unreplayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
-        }
+        R::FeatureFlagCleanup { .. } => ordered_unreplayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::FindWorkItemsByPr { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
         R::FocusWorkerPane { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::GatekeeperBossBug { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
@@ -738,9 +736,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::SetDriverTrafficSplit { .. } => {
             ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
         }
-        R::SetExperimentState { .. } => {
-            ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
-        }
+        R::SetExperimentState { .. } => ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetFeatureFlag { .. } => ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetHostEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetLiveStatusEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
