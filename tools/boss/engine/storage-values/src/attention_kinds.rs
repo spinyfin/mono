@@ -622,6 +622,10 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for declaration in source.split("\npub const ").skip(1) {
             let (name, rest) = declaration.split_once(": &str =").expect("string constant");
+            // Display titles share this module but are not registry keys.
+            if name.ends_with("_TITLE") {
+                continue;
+            }
             let (_, value) = rest.split_once('"').expect("kind string literal");
             let (kind, _) = value.split_once('"').expect("closed kind string literal");
             assert!(seen.insert(kind), "attention kind {kind} is declared twice ({name})");
