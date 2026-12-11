@@ -131,10 +131,6 @@ assert_eq \
   "release skipped: no release-affecting changes since boss-v1.0.1102" \
   "$(ci_boss_no_relevant_changes_skip_message "boss-v1.0.1102")" \
   "no-relevant-changes skip message"
-assert_eq \
-  "release skipped: boss-v1.0.1102 is an unpublished draft for HEAD; scheduled runs do not resume drafts automatically" \
-  "$(ci_boss_scheduled_draft_skip_message "boss-v1.0.1102")" \
-  "scheduled-draft skip message"
 
 # Path matching agrees with should_skip in tools/release/src/decision.rs.
 if ! ci_boss_path_matches_change_path "tools/boss/release.toml" "tools/boss/"; then
@@ -380,19 +376,16 @@ if grep -q 'ci-env stub sourced' "$TRACE_FILE"; then
   fail "ui published should not source ci-env.sh: $(cat "$TRACE_FILE")"
 fi
 
-# 3. Scheduled + stranded draft: skips without prepare (prepare would refuse).
+# 3. Scheduled + stranded draft: reaches authoritative recovery in prepare.
 : > "$TRACE_FILE"
-if ! out="$(BUILDKITE_SOURCE=schedule STUB_GH_RELEASE_ROWS=$'boss-v1.0.2\tfalse\nboss-v1.0.3\ttrue' \
-  run_stub_step "${tmpdir}/tagged")"; then
-  fail "scheduled draft tagged boss-release.sh should exit 0"
+if ! (BUILDKITE_SOURCE=schedule STUB_GH_RELEASE_ROWS=$'boss-v1.0.2\tfalse\nboss-v1.0.3\ttrue' \
+  run_stub_step "${tmpdir}/tagged"); then
+  fail "scheduled draft tagged boss-release.sh should exit 0 through stub prepare"
 fi
-assert_eq \
-  "release skipped: boss-v1.0.3 is an unpublished draft for HEAD; scheduled runs do not resume drafts automatically" \
-  "$out" \
-  "scheduled draft skip output"
-if grep -q 'ci-env stub sourced\|prepare-invoked' "$TRACE_FILE"; then
-  fail "scheduled draft should not source ci-env or prepare: $(cat "$TRACE_FILE")"
+if ! grep -q 'prepare-invoked' "$TRACE_FILE"; then
+  fail "scheduled draft HEAD should invoke bin/release prepare: $(cat "$TRACE_FILE")"
 fi
+assert_stderr_has "release early-skip not taken: release is a draft" "scheduled draft should reach recovery"
 
 # 4. UI trigger + stranded draft: reaches prepare and logs the reason.
 : > "$TRACE_FILE"
@@ -581,11 +574,7 @@ for source_kind in schedule ui api; do
     cd "${tmpdir}/tagged"
     BUILDKITE_SOURCE="$source_kind" bash "${steps_dir}/boss-release-decide.sh"
   )
-  if [[ "$source_kind" == schedule ]]; then
-    if grep -q 'upload\|bazel invoked\|ci-env' "$TRACE_FILE"; then
-      fail "scheduled draft HEAD must upload no verification or warm jobs: $(cat "$TRACE_FILE")"
-    fi
-  elif ! grep -qF 'upload pipeline upload .buildkite/pipeline-verify.yml' "$TRACE_FILE"; then
+  if ! grep -qF 'upload pipeline upload .buildkite/pipeline-verify.yml' "$TRACE_FILE"; then
     fail "draft HEAD $source_kind must upload the release fragment: $(cat "$TRACE_FILE")"
   fi
 done

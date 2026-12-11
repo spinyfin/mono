@@ -122,10 +122,10 @@ pub fn resolve_config_path(path: &Path, bazel_workspace: Option<&Path>) -> PathB
 /// Performs the prepare phase: resolve state, optionally create the tag and
 /// draft, then hand the tag to later Buildkite phases.
 ///
-/// An unpublished draft for this commit is resumed, waited on, or refused, and
-/// never passed over. Drafts for older commits are deleted once this run has a
-/// release of its own, so a run that skips leaves them for the next run that
-/// releases. `draft_recovery` holds the rules.
+/// An unpublished draft for this commit is resumed, waited on, or replaced
+/// after its scheduled resume attempts are exhausted. Superseded drafts are
+/// deleted once this run has a release of its own, so a run that skips leaves
+/// them for the next run that releases. `draft_recovery` holds the rules.
 pub fn prepare(
     runner: &impl CommandRunner,
     config: &ReleaseConfig,
@@ -152,19 +152,21 @@ pub fn prepare(
 
     // Drafts are ordered from the highest counter down, so this finds the
     // newest draft for the commit being released.
+    let mut replace_head_draft = false;
     if let Some(draft) = drafts
         .iter()
         .find(|draft| draft.commit.as_deref() == Some(head_sha.as_str()))
     {
         let tag = draft.release.tag_name.clone();
-        return match handle_head_draft(&recovery, draft, trigger, request.resume_draft)? {
-            HeadDraftOutcome::LeftInProgress => Ok(PrepareOutcome::InProgress { tag }),
+        match handle_head_draft(&recovery, draft, trigger, request.resume_draft)? {
+            HeadDraftOutcome::LeftInProgress => return Ok(PrepareOutcome::InProgress { tag }),
             HeadDraftOutcome::Resumed => {
                 record_tag(runner, buildkite_job_id, &tag)?;
                 abandon_stale_drafts(&recovery, &drafts, &state.releases, draft.counter, &tag);
-                Ok(PrepareOutcome::Resumed { tag })
+                return Ok(PrepareOutcome::Resumed { tag });
             }
-        };
+            HeadDraftOutcome::Replace => replace_head_draft = true,
+        }
     }
 
     let changed_paths =
@@ -173,14 +175,16 @@ pub fn prepare(
         } else {
             Vec::new()
         };
-    if let SkipDecision::Skip(reason) = should_skip(crate::SkipInput {
-        trigger,
-        head_sha: &head_sha,
-        last_published: state.last.published.as_ref(),
-        last_published_sha: last_published_sha.as_deref(),
-        change_paths: &config.change_paths,
-        changed_paths: &changed_paths,
-    }) {
+    if !replace_head_draft
+        && let SkipDecision::Skip(reason) = should_skip(crate::SkipInput {
+            trigger,
+            head_sha: &head_sha,
+            last_published: state.last.published.as_ref(),
+            last_published_sha: last_published_sha.as_deref(),
+            change_paths: &config.change_paths,
+            changed_paths: &changed_paths,
+        })
+    {
         eprintln!("{}", crate::skip_log_line(&reason));
         return Ok(PrepareOutcome::Skipped);
     }

@@ -316,12 +316,6 @@ ci_boss_no_relevant_changes_skip_message() {
   printf 'release skipped: no release-affecting changes since %s' "$tag"
 }
 
-# Scheduled builds refuse to resume an unpublished draft for HEAD.
-ci_boss_scheduled_draft_skip_message() {
-  local tag="$1"
-  printf 'release skipped: %s is an unpublished draft for HEAD; scheduled runs do not resume drafts automatically' "$tag"
-}
-
 # ci_boss_path_matches_change_path <changed> <release_path>
 #
 # Same prefix rule as should_skip in tools/release/src/decision.rs: trim a
