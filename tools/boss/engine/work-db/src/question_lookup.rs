@@ -5,8 +5,7 @@ use std::collections::HashSet;
 use super::*;
 use crate::mappers::{OPERATOR_QUESTION_RECORD_SELECT, map_question};
 use boss_protocol::{
-    OpenOperatorQuestionSummary, OperatorAnswer, OperatorQuestion, OperatorQuestionError, OperatorQuestionRecord,
-    OperatorQuestionStatus,
+    OpenOperatorQuestionSummary, OperatorAnswer, OperatorQuestionError, OperatorQuestionRecord, OperatorQuestionStatus,
 };
 
 /// Whether `work_item_id` currently has an open question (either directly in
@@ -479,47 +478,6 @@ impl WorkDb {
             .into_iter()
             .map(|record| crate::finding_confirmation::refresh_scope_question_record(&conn, record))
             .collect()
-    }
-
-    pub fn execution_operator_question(&self, execution_id: &str) -> Result<Option<OperatorQuestion>> {
-        let conn = self.connect()?;
-        let payload: Option<String> = conn
-            .query_row(
-                "SELECT payload_json FROM worker_proposals
-             WHERE execution_id = ?1 AND kind = 'run_done' AND state = 'applied'
-             ORDER BY created_at DESC, id DESC LIMIT 1",
-                [execution_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let declared = payload
-            .map(|json| {
-                serde_json::from_str::<boss_protocol::RunDoneProposalPayload>(&json).map(|payload| payload.question)
-            })
-            .transpose()
-            .map(Option::flatten)?;
-        if declared.is_some() {
-            return Ok(declared);
-        }
-        // A question the engine raised on the run's behalf (an
-        // architectural-mismatch stop or a review-finding confirmation
-        // decision) is stored with the run, not in what the worker declared.
-        let stored: Option<String> = conn
-            .query_row(
-                "SELECT question_json FROM operator_questions
-                 WHERE execution_id = ?1 AND status = 'open'
-                   AND (conflict_resolution_id IS NOT NULL
-                        OR id IN (SELECT confirmation_question_id FROM pr_review_finding_dispositions
-                                  WHERE confirmation_question_id IS NOT NULL))
-                 ORDER BY created_at DESC, id DESC LIMIT 1",
-                [execution_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        stored
-            .map(|json| serde_json::from_str(&json))
-            .transpose()
-            .map_err(Into::into)
     }
 
     /// The selector is a question id or a canonical task id (RPC resolves short ids).

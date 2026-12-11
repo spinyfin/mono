@@ -2582,6 +2582,10 @@ impl std::error::Error for OperatorQuestionError {}
 mod tests;
 
 #[cfg(test)]
+#[path = "proposal_tests.rs"]
+mod lookup_tests;
+
+#[cfg(test)]
 mod explanation_tests {
     #[test]
     fn no_section_stops_before_details() {

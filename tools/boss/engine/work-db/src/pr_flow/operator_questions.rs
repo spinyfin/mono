@@ -206,7 +206,6 @@ pub(crate) fn insert_question_with_liveness(
 
 pub(crate) use crate::mappers::{OPERATOR_QUESTION_RECORD_SELECT, map_question};
 
-
 pub use crate::operator_answer_outcome::OperatorAnswerOutcome;
 pub(crate) use crate::proposals::{
     authorization_block, choice_block, declined_block, file_count_bypass_authorization_block,
