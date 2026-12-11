@@ -760,9 +760,12 @@ async fn declined_live_attach_records_session_and_terminal_reasons() {
     ));
     assert!(!state.reattach_worker_pane_for_run(&run_id).await);
     assert!(
-        tokio::time::timeout(Duration::from_millis(200), sink.next())
-            .await
-            .is_err()
+        tokio::time::timeout(
+            crate::app::live_worker_broadcast::LIVE_WORKER_BROADCAST_INTERVAL + Duration::from_millis(50),
+            sink.next(),
+        )
+        .await
+        .is_err()
     );
     state.live_worker_states.mark_errored(1);
     assert!(!state.reattach_worker_pane_for_run(&run_id).await);

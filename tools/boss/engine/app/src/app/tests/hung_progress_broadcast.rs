@@ -120,9 +120,12 @@ async fn check_resumed_progress(
     )
     .await;
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(50), sink.next())
-            .await
-            .is_err()
+        tokio::time::timeout(
+            crate::app::live_worker_broadcast::LIVE_WORKER_BROADCAST_INTERVAL + std::time::Duration::from_millis(50),
+            sink.next(),
+        )
+        .await
+        .is_err()
     );
 }
 
