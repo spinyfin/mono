@@ -276,22 +276,8 @@ async fn profile_validation_enforces_fifteen_leaf_rules_nine_tools_and_refuses_e
     //    and exits 0 with empty stdout (never allow) on permitted calls.
     {
         let deny_only_cmd = pre_tool_use_deny_only_command(&control_dir, &input);
-        let mut with_deny_only = base_val.clone();
-        with_deny_only["hooks"].as_array_mut().unwrap().push(json!({
-            "name": "boss-PreToolUse-deny-only",
-            "trigger": "PreToolUse",
-            "timeout": 15,
-            "action": {
-                "type": "command",
-                "command": deny_only_cmd,
-            }
-        }));
-        parse_and_validate_agent_profile_with_permission(
-            &with_deny_only.to_string(),
-            Some(&hook_script),
-            Some(&perm_cmd),
-        )
-        .unwrap();
+        parse_and_validate_agent_profile_with_permission(&base_val.to_string(), Some(&hook_script), Some(&perm_cmd))
+            .unwrap();
 
         // Execute `--pre-tool-use-deny-only` directly on a denied call -> exit 2, empty stdout.
         let denied_pre = json!({

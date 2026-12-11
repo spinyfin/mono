@@ -26,6 +26,30 @@ bazel test //tools/boss/docs/investigations/kiro-driver-artifacts:evidence_test 
 
 The offline test checks the committed evidence, not a fresh authenticated trial. The live probe is an explicitly invoked binary, tagged `requires-credentials`, rather than an unattended CI test. Normal Bazel builds and tests do not run inference or use the account.
 
+The opt-in `shell_approval_test` runs the production provisioner and pane launcher under `bazel test`. It copies the CLI and a read-only SQLite backup of the login into the test's private temporary directory. It requires the quoted `rg -n "live\[" ... -g '*.swift'` search to execute through the Boss `PreToolUse` guard, a parse-error shell command to stay out of native approval, a bare VCS push to be denied by Boss exactly once, a stalled policy guard to be killed by the adapter deadline, and an adapter syntax error to deny the next shell call. It never answers an approval dialog. Hermetic shell-policy, integrity, and deadline tests run in `//tools/boss/engine/driver:driver_test` without credentials.
+
+```sh
+bazel test //tools/boss/docs/investigations/kiro-driver-artifacts:shell_approval_test \
+  --test_env=BOSS_TEST_KIRO="$(command -v kiro-cli)" \
+  --test_env=BOSS_TEST_KIRO_AUTH_DIR="$HOME/Library/Application Support/kiro-cli" \
+  --test_env=BOSS_TEST_RG="$(command -v rg)" --test_output=errors
+```
+
+The default model is `claude-sonnet-5.5`; `--test_env=BOSS_TEST_KIRO_MODEL=amazon-ergo` exercises Ergo when its quota is available. The test is tagged `manual`, `local`, and `requires-credentials`; normal CI does not invoke it.
+
+### Why shell needs the `PreToolUse` guard (CLI 3.8.2 inspection)
+
+Inspection on 2026-12-11 used `/Users/brianduff/.local/bin/kiro-cli`, version 3.8.2, SHA-256 `0b0e049ba806d02b7e9f40aa97db5eb14774c1b52aaccc34cf02a6ea22fa9bb7` (the executable used by the live regression below). The Mach-O contains the source path `crates/agent/src/agent/shell_permission/mod.rs` and these log messages:
+
+- `shell_permission: parse failed, asking`
+- `parser blind spot detected, downgrading Allow to Ask`
+
+Thus Kiro's shell evaluator can turn an allow into a human-required ask after the PermissionRequest hook has allowed the call. The test's `echo parse-error-probe )` scenario takes the parse-failed branch: under the previous native `ask` profile it reaches the interactive approval prompt after PermissionRequest allows, while the quoted `rg` search alone could succeed under that profile and did not reproduce the incident. Under the current profile the command reaches `boss-PreToolUse-shell`, completes as a shell syntax error (or is denied), and produces neither `requires approval` text nor a `tool_approval` pending interaction.
+
+### `timeout: 0` and the adapter-owned deadline
+
+The rendered shell hook object sets `timeout: 0`; the Rust validator and the standalone integrity verifier both require zero for this hook. The live stall case replaces a shared policy guard with a script that records its start, sleeps 45 seconds, then records completion. The shell command would create a marker file if it ran. With Kiro CLI 3.8.2 the guard started, the adapter killed the supervised process group at its 30-second deadline (33.3–33.7 seconds end-to-end across the 2026-12-11 runs), neither the completion marker nor the shell-command marker appeared, and no approval prompt or pending interaction occurred. A zero timeout therefore does not let Kiro execute the command while the hook is stalled, and the adapter—not Kiro's hook timer—is what bounds the guard chain. `timeout: 0` must not be replaced with a positive value: a Kiro-enforced timeout is informational for a natively allowed tool, so the outer timer cannot be the enforcement boundary.
+
 Each private capture has `launch.json`, `controller.json`, `terminal.raw` and `terminal.txt`; its profile contains native session records and hook stdin. `terminal.raw` retains terminal control sequences; `terminal.txt` removes ANSI sequences but retains redraws, so it is not a reconstructed screen grid. The projection includes selected observed terminal lines, controller times in seconds relative to each launch, and native UTC timestamps. It preserves native file order; timestamps need not be sorted. Identity aliases are scoped to a case and remain consistent across lifecycle resume. The hook-stdin projection lists field names to demonstrate the absence of a turn ID without disclosing full payloads.
 
 Do not publish the raw captures: they can include account identity, system context and reasoning. The projection exports only selected event fields, public fixture markers and UI lines; it aliases session/turn/tool IDs and fixture paths. Raw capture SHA-256 values identify the private source files but do not make them publicly available. Earlier headless projections remain embedded in the investigation reports rather than duplicated here; the exact numeric accounting table is the source for the interval calculation.

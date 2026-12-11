@@ -4,10 +4,10 @@
 //! - a private per-run `KIRO_HOME` and scoped `HOME` delegating only minimum
 //!   credential material (`Library/Application Support/kiro-cli` symlinked,
 //!   never copied or opened),
-//! - native `ask` mediation on the three qualified leaf capabilities (`fs_read`,
-//!   `fs_write`, `shell`) and `deny` on all twelve remaining leaf capabilities
+//! - native `ask` mediation for files and mandatory `PreToolUse` shell checks
+//!   before native shell `allow`, with `deny` on all twelve remaining leaf capabilities
 //!   across the nine qualified tools (`includeMcpJson: false`,
-//!   `includePowers: false`), enforced through `boss-PermissionRequest` over the
+//!   `includePowers: false`), enforced through the attested adapter over the
 //!   shared Boss policy and guard chain,
 //! - compatible-version (`kiro-cli >= 3.8.1` / `KAS >= 0.66.145`, same major), auth, and remote-host
 //!   preflight gates,
@@ -73,6 +73,8 @@ mod model_menu_tests;
 mod permissions_tests;
 #[cfg(test)]
 mod progress_tests;
+#[cfg(test)]
+mod shell_guard_tests;
 #[cfg(test)]
 mod tests;
 

@@ -1,7 +1,32 @@
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//tools/test-sandbox:defs.bzl", "network_enabled_sh_test")
 
 package(default_visibility = ["//visibility:private"])
+
+# Opt-in real CLI regression. CI runs the hermetic shell guard tests in driver_test.
+network_enabled_sh_test(
+    name = "shell_approval_test",
+    size = "large",
+    srcs = ["terminal_probe.sh"],
+    args = [
+        "$(location :shell_approval_test.py)",
+        "$(location //tools/boss/engine/driver:kiro_provision_probe)",
+        "$(location //tools/boss/event-shim:boss-event)",
+    ],
+    data = [
+        "pty_capture.py",
+        "shell_approval_test.py",
+        "//tools/boss/engine/driver:kiro_provision_probe",
+        "//tools/boss/event-shim:boss-event",
+        "@driver_signature_test_tools//:runtime",
+    ],
+    tags = [
+        "local",
+        "manual",
+        "requires-credentials",
+    ],
+)
 
 # An explicitly invoked, authenticated qualification tool, never a CI test.
 sh_binary(

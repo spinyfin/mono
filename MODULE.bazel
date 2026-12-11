@@ -90,7 +90,10 @@ test_runtime_repository(
 test_runtime_repository(
     name = "driver_signature_test_tools",
     required = ["true"],
-    runtime_visibility = ["@@//tools/boss/engine/driver:__pkg__"],
+    runtime_visibility = [
+        "@@//tools/boss/engine/driver:__pkg__",
+        "@@//tools/boss/docs/investigations/kiro-driver-artifacts:__pkg__",
+    ],
     tools = ["true"],
     tools_by_os = {"mac os x": ["codesign"]},
 )
