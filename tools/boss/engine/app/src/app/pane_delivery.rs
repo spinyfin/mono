@@ -804,10 +804,13 @@ impl ServerState {
             .await
             .map_err(PaneSendFailure::Tmux)?;
         // `send_keys` strips trailing newlines itself and submits
-        // with a separate Return, so the caller passes the payload
-        // verbatim here. The settle is the driver's own: a composer that
+        // with a separate Return. Prepare the payload once so authorization,
+        // paste, and revocation all use the same composer-stable text.
+        // The settle is the driver's own: a composer that
         // reads a Return landing right behind typed text as part of a paste
         // would keep the text and never submit it.
+        let text = driver.prepare_pane_text(text);
+        let text = text.as_ref();
         let control_options = self.boundary_control_options();
         let control = driver.boundary_control_with_options(run_id, control_options);
         let prepared_text = match control.as_ref() {

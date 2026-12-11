@@ -1211,7 +1211,6 @@ fn agent_rules_preamble_with_options_respects_skip_prepush_checkleft_gate_for_ev
         }
     }
 }
-
 #[test]
 fn interception_uses_resolved_feature_flags_path_only_for_local_workers() {
     let mut input = crate::PermissionInput::builder()
@@ -1280,5 +1279,19 @@ fn disable_ci_polling_guard_defaults_false_and_propagates_for_local_and_remote()
             off_cfg.disable_ci_polling_guard,
             "explicit-off disable_ci_polling_guard must propagate (is_remote={is_remote})"
         );
+    }
+}
+
+#[test]
+fn non_kiro_pane_text_preserves_composer_sensitive_bytes() {
+    let text = "Follow-up\r\n\t\u{1b}[31mCI failure\u{1b}[0m\u{200b}\r\n";
+    let drivers: [&dyn AgentDriver; 4] = [
+        &ClaudeDriver,
+        &CodexDriver::default(),
+        &GrokDriver::default(),
+        &AgyDriver::default(),
+    ];
+    for driver in drivers {
+        assert_eq!(driver.prepare_pane_text(text), text, "{}", driver.descriptor().name);
     }
 }
