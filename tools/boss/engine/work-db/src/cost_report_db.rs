@@ -110,6 +110,12 @@ pub(crate) const COST_RECORD_COLUMNS: &str = "
     CAST(wr.finished_at AS INTEGER)
 ";
 
+/// [`COST_RECORD_COLUMNS`] plus the launch-time driver reasoning effort. Used
+/// only by the cost window/top read; callers that append their own columns
+/// keep using [`COST_RECORD_COLUMNS`] so their positional indexes stay stable.
+pub(crate) static COST_RECORD_COLUMNS_WITH_EFFORT: LazyLock<String> =
+    LazyLock::new(|| format!("{COST_RECORD_COLUMNS}, we.effort_value, we.effort_source"));
+
 pub(crate) fn map_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
     Ok(CostRunRecord {
         inbound_turns: None,
@@ -125,6 +131,8 @@ pub(crate) fn map_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> 
         model: row.get(9)?,
         reasoning: row.get(10)?,
         effort_level: row.get(11)?,
+        effort_value: None,
+        effort_source: None,
         input_tokens: row.get(12)?,
         output_tokens: row.get(13)?,
         cache_creation_tokens: row.get(14)?,
@@ -153,6 +161,16 @@ pub(crate) fn map_staged_cost_run_record(row: &Row) -> rusqlite::Result<CostRunR
     let role = row.get_ref(28)?.as_str_or_null()?;
     let created_via = row.get_ref(29)?.as_str_or_null()?;
     run.pipeline_stage = Some(boss_usage_report::pipeline_stage_of(&run.execution_kind, role, created_via).to_owned());
+    Ok(run)
+}
+
+/// [`map_cost_run_record`] for [`COST_RECORD_COLUMNS_WITH_EFFORT`].
+pub(crate) fn map_cost_run_record_with_effort(row: &Row) -> rusqlite::Result<CostRunRecord> {
+    let mut run = map_cost_run_record(row)?;
+    let effort_source: Option<String> = row.get(29)?;
+    run.effort_value =
+        boss_protocol::reported_effort_value(row.get::<_, Option<String>>(28)?.as_deref(), effort_source.as_deref());
+    run.effort_source = effort_source;
     Ok(run)
 }
 
@@ -266,7 +284,9 @@ static USAGE_RUN_COLUMNS: LazyLock<String> = LazyLock::new(|| {
          ORDER BY a.id DESC
          LIMIT 1
     ) END,
-    {launch_failed}
+    {launch_failed},
+    we.effort_value,
+    we.effort_source
 "
     )
 });
@@ -284,6 +304,11 @@ fn map_launch_driver(raw: Option<String>, model: Option<String>) -> RecordedDriv
 
 fn map_usage_run_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
     let driver = map_launch_driver(row.get(25)?, row.get(26)?);
+    let execution_effort_source: Option<String> = row.get(41)?;
+    let execution_effort_value = boss_protocol::reported_effort_value(
+        row.get::<_, Option<String>>(40)?.as_deref(),
+        execution_effort_source.as_deref(),
+    );
     Ok(UsageRunRecord {
         execution_peers: Vec::new(),
         run_id: row.get(0)?,
@@ -314,6 +339,8 @@ fn map_usage_run_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
         driver,
         execution_model: row.get(26)?,
         execution_effort: row.get(27)?,
+        execution_effort_value,
+        execution_effort_source,
         execution_run_done_outcome: row.get(36)?,
         execution_error_text: row.get(37)?,
         execution_abandon_reason: row.get(38)?,
@@ -489,13 +516,20 @@ static USAGE_EXECUTION_COLUMNS: LazyLock<String> = LazyLock::new(|| {
          ORDER BY a.id DESC
          LIMIT 1
     ) END,
-    {launch_failed}
+    {launch_failed},
+    we.effort_value,
+    we.effort_source
 "
     )
 });
 
 fn map_duration_execution_record(row: &Row) -> rusqlite::Result<UsageDurationExecutionRecord> {
     let driver = map_launch_driver(row.get(9)?, row.get(10)?);
+    let execution_effort_source: Option<String> = row.get(20)?;
+    let execution_effort_value = boss_protocol::reported_effort_value(
+        row.get::<_, Option<String>>(19)?.as_deref(),
+        execution_effort_source.as_deref(),
+    );
     Ok(UsageDurationExecutionRecord {
         timing: None,
         execution_id: row.get(0)?,
@@ -510,6 +544,8 @@ fn map_duration_execution_record(row: &Row) -> rusqlite::Result<UsageDurationExe
         driver,
         execution_model: row.get(10)?,
         execution_effort: row.get(11)?,
+        execution_effort_value,
+        execution_effort_source,
         execution_run_done_outcome: row.get(15)?,
         execution_error_text: row.get(16)?,
         execution_abandon_reason: row.get(17)?,
@@ -1275,15 +1311,16 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
         let source = cost_record_source();
+        let columns = &*COST_RECORD_COLUMNS_WITH_EFFORT;
         let sql = format!(
-            "SELECT {COST_RECORD_COLUMNS}
+            "SELECT {columns}
              FROM {source}
              WHERE CAST(wr.created_at AS INTEGER) >= ?1 AND CAST(wr.created_at AS INTEGER) < ?2
              ORDER BY wr.created_at ASC, wr.id ASC"
         );
         let mut out = tx
             .prepare(&sql)?
-            .query_map(params![since_epoch_s, until_epoch_s], map_cost_run_record)?
+            .query_map(params![since_epoch_s, until_epoch_s], map_cost_run_record_with_effort)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         out.extend(coordinator_usage::query_coordinator_cost_records(
             &tx,

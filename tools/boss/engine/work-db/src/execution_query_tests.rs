@@ -42,7 +42,8 @@ fn filters_compose_and_preserve_recorded_values_and_task_labels() {
         .unwrap()
         .execute(
             "UPDATE work_executions SET created_via = 'progression_sweep', driver = 'codex',
-         model = 'model-x', effort_level = 'large', last_error = 'literal %_ error',
+         model = 'model-x', effort_level = 'large', effort_value = 'high',
+         effort_source = 'effort_level', last_error = 'literal %_ error',
          dispatch_wait_reason = 'pool_exhausted', progression_disposition = 'progressed'
          WHERE id = ?1",
             [&matching],
@@ -56,6 +57,8 @@ fn filters_compose_and_preserve_recorded_values_and_task_labels() {
         .model(vec!["model-x".into()])
         .reasoning(vec!["investigation".into()])
         .effort(vec!["large".into()])
+        .effort_value(vec!["high".into()])
+        .effort_source(vec!["effort_level".into()])
         .since_epoch_s(100)
         .product(&product)
         .error_match("%_")
@@ -78,6 +81,8 @@ fn filters_compose_and_preserve_recorded_values_and_task_labels() {
     assert_eq!(row.dispatch_wait_reason.as_deref(), Some("pool_exhausted"));
     assert_eq!(row.progression_disposition.as_deref(), Some("progressed"));
     assert_eq!(row.effort.as_deref(), Some("large"));
+    assert_eq!(row.effort_value.as_deref(), Some("high"));
+    assert_eq!(row.effort_source.as_deref(), Some("effort_level"));
     let by_slug = ExecutionQuery {
         product: Some("test-product".into()),
         ..query.clone()
@@ -91,6 +96,8 @@ fn filters_compose_and_preserve_recorded_values_and_task_labels() {
         "model",
         "reasoning",
         "effort",
+        "effort_value",
+        "effort_source",
         "product",
         "error_match",
     ] {
@@ -252,6 +259,76 @@ fn product_filter_also_includes_product_project_and_automation_executions() {
         assert!(row.work_item_short_id.is_none());
         assert!(row.owning_task_id.is_none());
     }
+}
+
+#[test]
+fn driver_effort_none_is_explicit_and_distinct_from_unknown() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let task = create_active_chore(&db, &product, "driver effort");
+    let high = execution(&db, &task, "1");
+    let no_knob = execution(&db, &task, "2");
+    let unknown = execution(&db, &task, "3");
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE work_executions SET effort_value = 'high', effort_source = 'effort_level' WHERE id = ?1",
+        [&high],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_executions SET effort_value = NULL, effort_source = 'no_effort_knob' WHERE id = ?1",
+        [&no_knob],
+    )
+    .unwrap();
+    drop(conn);
+
+    let rows = db.query_executions(&ExecutionQuery::default()).unwrap().rows;
+    let row = |id: &str| rows.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(row(&high).effort_value.as_deref(), Some("high"));
+    assert_eq!(row(&high).effort_source.as_deref(), Some("effort_level"));
+    assert_eq!(row(&no_knob).effort_value.as_deref(), Some("none"));
+    assert_eq!(row(&no_knob).effort_source.as_deref(), Some("no_effort_knob"));
+    assert_eq!(row(&unknown).effort_value, None);
+    assert_eq!(row(&unknown).effort_source, None);
+
+    let only_no_knob = db
+        .query_executions(&ExecutionQuery::builder().effort_value(vec!["none".into()]).build())
+        .unwrap();
+    assert_eq!(only_no_knob.rows.len(), 1);
+    assert_eq!(only_no_knob.rows[0].id, no_knob);
+
+    let only_unknown = db
+        .query_executions(&ExecutionQuery::builder().effort_value(vec!["(unset)".into()]).build())
+        .unwrap();
+    assert_eq!(only_unknown.rows.len(), 1);
+    assert_eq!(only_unknown.rows[0].id, unknown);
+
+    let groups = db
+        .query_executions(
+            &ExecutionQuery::builder()
+                .group_by(vec![Dim::EffortValue, Dim::EffortSource])
+                .build(),
+        )
+        .unwrap()
+        .groups;
+    let group = |value: Option<&str>| {
+        groups
+            .iter()
+            .find(|group| group.keys["effort_value"].as_deref() == value)
+            .unwrap()
+    };
+    assert_eq!(group(Some("high")).count, 1);
+    assert_eq!(
+        group(Some("high")).keys["effort_source"].as_deref(),
+        Some("effort_level")
+    );
+    assert_eq!(group(Some("none")).count, 1);
+    assert_eq!(
+        group(Some("none")).keys["effort_source"].as_deref(),
+        Some("no_effort_knob")
+    );
+    assert_eq!(group(None).count, 1);
+    assert_eq!(group(None).keys["effort_source"], None);
 }
 
 #[test]

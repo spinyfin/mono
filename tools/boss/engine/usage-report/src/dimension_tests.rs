@@ -367,6 +367,70 @@ fn new_dimensions_conserve_runs_and_tokens_at_every_level() {
 }
 
 #[test]
+fn driver_effort_groups_filters_and_distinguishes_no_knob_from_unknown() {
+    let mut high = tokens(run("r_high", "e_high", "t_high", BASE_EPOCH_S), 1, 0, 0, 0);
+    high.execution_effort_value = Some("high".into());
+    high.execution_effort_source = Some("effort_level".into());
+
+    let mut no_knob = tokens(run("r_none", "e_none", "t_none", BASE_EPOCH_S + 1), 2, 0, 0, 0);
+    no_knob.execution_effort_value = None;
+    no_knob.execution_effort_source = Some("no_effort_knob".into());
+
+    let unknown = tokens(run("r_unknown", "e_unknown", "t_unknown", BASE_EPOCH_S + 2), 4, 0, 0, 0);
+
+    let records = records(
+        vec![high, no_knob, unknown],
+        vec![
+            task("t_high", "t_high", 1),
+            task("t_none", "t_none", 1),
+            task("t_unknown", "t_unknown", 1),
+        ],
+    );
+    let mut q = window();
+    q.group_by = vec![UsageDimension::EffortValue, UsageDimension::EffortSource];
+    let report = build_usage_rows_report(&q, &records, None);
+    let groups = leaves(&report.groups);
+    let group = |value: &str| groups.iter().find(|group| group.key[0].value == value).unwrap();
+    assert_eq!(group("high").key[0].label, "high");
+    assert_eq!(group("high").key[1].value, "effort_level");
+    assert_eq!(group("high").measurement.runs_total, 1);
+    assert_eq!(group("none").key[0].label, "none");
+    assert_eq!(group("none").key[1].value, "no_effort_knob");
+    assert_eq!(group("none").measurement.runs_total, 1);
+    assert_eq!(group("(none)").key[0].label, "unknown");
+    assert_eq!(group("(none)").key[1].value, "(none)");
+    assert_eq!(group("(none)").measurement.runs_total, 1);
+
+    q.group_by.clear();
+    q.filters = vec![UsageFilter {
+        dimension: UsageDimension::EffortValue,
+        values: vec!["none".into()],
+    }];
+    let report = build_usage_rows_report(&q, &records, None);
+    assert_eq!(report.overall.runs_total, 1);
+    let execution = report
+        .tasks
+        .iter()
+        .flat_map(|task| &task.executions)
+        .find(|execution| execution.execution_id == "e_none")
+        .unwrap();
+    let json = serde_json::to_value(execution).unwrap();
+    assert_eq!(json["effort_value"], "none");
+    assert_eq!(json["effort_source"], "no_effort_knob");
+
+    let unknown_report = build_usage_rows_report(&window(), &records, None);
+    let unknown_execution = unknown_report
+        .tasks
+        .iter()
+        .flat_map(|task| &task.executions)
+        .find(|execution| execution.execution_id == "e_unknown")
+        .unwrap();
+    let json = serde_json::to_value(unknown_execution).unwrap();
+    assert_eq!(json.get("effort_value"), Some(&serde_json::Value::Null));
+    assert_eq!(json.get("effort_source"), Some(&serde_json::Value::Null));
+}
+
+#[test]
 fn execution_nodes_project_recorded_experiment_arms_and_omit_when_absent() {
     let mut with_arms = tokens(run("r_arms", "e_arms", "t_arms", BASE_EPOCH_S), 10, 2, 0, 0);
     with_arms.experiment_arms = Some(r#"{"alpha":"treatment"}"#.into());

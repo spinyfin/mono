@@ -20,8 +20,8 @@ pub(crate) enum CostCommand {
     /// show` / `boss chore show`.
     Task(CostTaskArgs),
     /// Token cost recorded in a time window, broken down by execution
-    /// kind, model, reasoning mode, and effort level — the groupings
-    /// that answer "where did the budget go."
+    /// kind, model, reasoning mode, effort level, and resolved driver
+    /// reasoning effort — the groupings that answer "where did the budget go."
     Window(CostWindowArgs),
     /// Provider quota change over a window beside engine token totals for the same intervals.
     Quota(CostQuotaArgs),
@@ -218,10 +218,12 @@ pub(crate) struct CostRowsArgs {
 
     /// Group runs by up to two dimensions, outermost first (e.g.
     /// `driver,model`). Dimensions: product, project, task_kind,
-    /// execution_kind, spend_class, driver, model, effort, reasoning,
-    /// task_status, execution_status, end_reason, coverage, host,
-    /// experiment_arm, pipeline_stage. Reasoning is the task's current
-    /// setting; the launch tuple does not record it.
+    /// execution_kind, spend_class, driver, model, effort, effort_value,
+    /// effort_source, reasoning, task_status, execution_status, end_reason,
+    /// coverage, host, experiment_arm, pipeline_stage. `effort` is the work
+    /// item's size label; `effort_value` is the resolved driver-level
+    /// reasoning effort. Reasoning is the task's current setting; the launch
+    /// tuple does not record it.
     #[arg(long, value_delimiter = ',', value_name = "DIMENSION")]
     pub(crate) group_by: Vec<boss_protocol::UsageDimension>,
 
@@ -775,7 +777,16 @@ fn print_top_cost_report(report: &TopCostReport, tz: &DisplayTz) {
             .sum();
         println!("  Displayed top rows — {}", format_unpriced_share(unpriced, total));
     }
-    let mut headers = vec!["WORK ITEM", "KIND", "DRIVER", "MODEL", "TOKENS", "STARTED", "STATUS"];
+    let mut headers = vec![
+        "WORK ITEM",
+        "KIND",
+        "DRIVER",
+        "MODEL",
+        "EFFORT",
+        "TOKENS",
+        "STARTED",
+        "STATUS",
+    ];
     if include_usd {
         headers.push("USD (EST)");
     }
@@ -792,6 +803,7 @@ fn print_top_cost_report(report: &TopCostReport, tz: &DisplayTz) {
             row.kind.clone(),
             row.driver.clone().unwrap_or_else(|| "—".to_owned()),
             row.model.clone().unwrap_or_else(|| "—".to_owned()),
+            format_effort_value(row.effort_value.as_deref()),
             format_token_total(row.total_tokens, row.tokens_partial),
             started,
             row.status.clone(),
@@ -1297,6 +1309,7 @@ fn print_usage_tree(
         "KIND",
         "DRIVER",
         "MODEL",
+        "EFFORT",
         "STATUS",
         "TOKENS",
         "RUNS",
@@ -1335,6 +1348,12 @@ fn task_node_has_credits(task: &boss_protocol::TaskUsageNode) -> bool {
 }
 
 const NOT_RECORDED: &str = "not recorded";
+
+/// Effort columns use an explicit `none` for a driver without a knob and
+/// `unknown` for a historical row whose value was not recoverable.
+fn format_effort_value(value: Option<&str>) -> String {
+    value.unwrap_or("unknown").to_owned()
+}
 
 /// A priced run that costs under half a cent must not print as `$0.00`, which
 /// reads as "free"; only an unpriceable run prints a dash.
@@ -1387,6 +1406,7 @@ fn usage_tree_rows(
             task.kind.clone(),
             String::new(),
             String::new(),
+            String::new(),
             task.status.clone(),
             tokens,
             runs,
@@ -1436,6 +1456,7 @@ fn usage_tree_rows(
             String::new(),
             execution.driver.clone().unwrap_or_else(|| NOT_RECORDED.to_owned()),
             execution.model_launched.clone().unwrap_or_else(|| "—".to_owned()),
+            format_effort_value(execution.effort_value.as_deref()),
             execution.status.clone(),
             format_measurement_tokens(&execution.measurement),
             format!(
@@ -1464,6 +1485,7 @@ fn usage_tree_rows(
             let [peak, compacted] = coordinator_day_cells(day, &execution.kind);
             let mut row = vec![
                 format!("{indent}  day {} UTC", format_utc_day(day.day_start_epoch_s)),
+                String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -1503,6 +1525,7 @@ fn usage_tree_rows(
                     String::new(),
                     String::new(),
                     run.model_observed.clone().unwrap_or_else(|| "—".to_owned()),
+                    format_effort_value(run.effort_value.as_deref()),
                     run.status.clone(),
                     tokens,
                     run.coverage.as_str().to_owned(),
@@ -1542,7 +1565,7 @@ fn usage_tree_rows(
             .clone()
             .unwrap_or_else(|| format!("(no task) {}", execution.work_item_id));
         let mut row = vec![heading];
-        row.resize(14 + usize::from(show_credits) + usize::from(usd), String::new());
+        row.resize(15 + usize::from(show_credits) + usize::from(usd), String::new());
         rows.push(row);
         push_execution(&mut rows, execution, "  ", depth, usd, show_credits);
     }
