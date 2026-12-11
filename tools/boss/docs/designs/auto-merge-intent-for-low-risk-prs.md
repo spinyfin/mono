@@ -147,7 +147,7 @@ The current human intent and a proposed automatic intent are equivalent only in 
 
 #### Selected next step: live backend probes
 
-Run the [probe ledger](../investigations/auto-merge-backend-head-contract.md#9-probe-ledger-still-owed) before adding an authorization gate. The hypothesis is that Boss can submit a merge bound to the reviewed head through GitHub `enqueuePullRequest` / merge with `expectedHeadOid` (also probe the documented asynchronous merge endpoint), or a Trunk equivalent if one exists. The backend must evict or refuse a submission whose head changes; the engine also cancels promptly on an observed push. Engine observation alone cannot establish the property while the engine is down or between polls.
+Run the [probe ledger](../investigations/auto-merge-backend-head-contract.md#9-probe-ledger) before adding an authorization gate. The hypothesis is that Boss can submit a merge bound to the reviewed head through GitHub `enqueuePullRequest` / merge with `expectedHeadOid` (also probe the documented asynchronous merge endpoint), or a Trunk equivalent if one exists. The backend must evict or refuse a submission whose head changes; the engine also cancels promptly on an observed push. Engine observation alone cannot establish the property while the engine is down or between polls.
 
 For **each backend**, the probes must establish whether a head-bound submit exists, whether a push after submission evicts the entry, rebuilds it on the new head, or merges the old/new head, and whether cancellation takes effect reliably. Include checks-pending, queued, testing and landing windows; record the submitted, observed and actually merged heads. A queue that silently rebuilds and merges a replacement head does not satisfy the hypothesis.
 
