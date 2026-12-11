@@ -371,7 +371,7 @@ async fn confinement_allows_bg_read_and_infra_retry_records_audit_and_allows_res
         .send(json!({
             "type": "resolve_gatekeeper_event",
             "event_id": "gk_ci",
-            "decision_summary": "Retried disk-full Buildkite job",
+            "decision_summary": {"situation":"A worker requested help.","decision":"Retried disk-full Buildkite job","reason":"The recorded evidence supports this resolution.","actions":["Applied the resolution."]},
             "resolution": {"outcome": "answer"}
         }))
         .await;
@@ -622,7 +622,7 @@ mod retry_safety {
     }
 
     async fn resolve(fx: &BgCiFixture) -> Value {
-        fx.send(json!({"type": "resolve_gatekeeper_event", "event_id": "gk_ci", "decision_summary": "Retry handled CI", "resolution": {"outcome": "answer"}})).await
+        fx.send(json!({"type": "resolve_gatekeeper_event", "event_id": "gk_ci", "decision_summary": {"situation":"A worker requested help.","decision":"Retry handled CI","reason":"The recorded evidence supports this resolution.","actions":["Applied the resolution."]}, "resolution": {"outcome": "answer"}})).await
     }
 
     fn retry_status(fx: &BgCiFixture) -> String {

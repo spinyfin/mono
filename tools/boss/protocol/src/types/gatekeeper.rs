@@ -7,6 +7,35 @@
 
 use serde::{Deserialize, Serialize, Serializer};
 
+/// Structured explanation submitted for each newly resolved coordinator event.
+/// Actions are Markdown strings so each concrete action can link to its result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatekeeperOutcome {
+    pub situation: String,
+    pub decision: String,
+    pub reason: String,
+    pub actions: Vec<String>,
+}
+
+impl GatekeeperOutcome {
+    pub fn validate(&self) -> Result<(), String> {
+        for (field, value) in [
+            ("situation", &self.situation),
+            ("decision", &self.decision),
+            ("reason", &self.reason),
+        ] {
+            if value.trim().is_empty() {
+                return Err(format!("Outcome {field} must not be empty."));
+            }
+        }
+        if self.actions.is_empty() || self.actions.iter().any(|action| action.trim().is_empty()) {
+            return Err("Outcome actions must contain at least one nonempty concrete action.".into());
+        }
+        Ok(())
+    }
+}
+
 /// Classification returned by the background coordinator for an ambiguous CI failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -889,6 +918,38 @@ pub struct OperatorQuestionProvenance {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn outcome_requires_each_part_without_requiring_template_wording() {
+        let valid = serde_json::json!({
+            "situation": "The engine reported a planner error.",
+            "decision": "Reject the duplicate proposal.",
+            "reason": "The incident is already being handled.",
+            "actions": ["Rejected the proposal."]
+        });
+        let outcome: super::GatekeeperOutcome = serde_json::from_value(valid.clone()).unwrap();
+        outcome.validate().unwrap();
+        for field in ["situation", "decision", "reason", "actions"] {
+            let mut missing = valid.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            let error = serde_json::from_value::<super::GatekeeperOutcome>(missing).unwrap_err();
+            assert!(
+                error.to_string().contains(&format!("missing field `{field}`")),
+                "{error}"
+            );
+            let mut empty = valid.clone();
+            empty[field] = if field == "actions" {
+                serde_json::json!([])
+            } else {
+                serde_json::json!(" \n ")
+            };
+            let outcome: super::GatekeeperOutcome = serde_json::from_value(empty).unwrap();
+            assert!(outcome.validate().unwrap_err().contains(field));
+        }
+        let mut blank_action = outcome;
+        blank_action.actions.push("  ".into());
+        assert!(blank_action.validate().unwrap_err().contains("actions"));
+    }
+
     use super::*;
 
     fn sample_event() -> GatekeeperEvent {

@@ -6,6 +6,22 @@ import XCTest
 
 @MainActor
 final class GatekeeperDigestTests: XCTestCase {
+    func testStructuredOutcomeRendersInOrderWithActionLinks() {
+        let summary = #"{"situation":"A worker asked for help.","decision":"Repair the brief.","reason":"The requirement was unclear.","actions":["Updated [the PR](https://github.com/spinyfin/mono/pull/1).","Re-briefed the worker."]}"#
+        let sections = GatekeeperOutcomePresentation.sections(summary)
+        XCTAssertEqual(sections.map(\.label), ["Situation", "Decision and reason", "Actions"])
+        XCTAssertEqual(sections.map(\.text), [
+            "A worker asked for help.",
+            "Repair the brief.\n\nThe requirement was unclear.",
+            "- Updated [the PR](https://github.com/spinyfin/mono/pull/1).\n- Re-briefed the worker.",
+        ])
+    }
+
+    func testLegacyOutcomeRendersUnchangedWithoutStructuredLabels() {
+        let summary = "Triaged a proposal and repaired the brief."
+        XCTAssertEqual(GatekeeperOutcomePresentation.sections(summary), [.init(label: "", text: summary)])
+    }
+
     private let referenceNow = Date(timeIntervalSince1970: 1_796_400_000)
 
     func testUnloadedDoneSubjectUsesEngineIdentity() throws {

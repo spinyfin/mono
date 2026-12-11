@@ -166,8 +166,10 @@ pub(crate) struct ResolveArgs {
     event: String,
     #[arg(long)]
     outcome: Outcome,
+    /// JSON outcome with situation, decision, reason, and actions (a list of Markdown strings).
     #[arg(long)]
     summary: Option<String>,
+    /// File containing the same structured JSON outcome accepted by --summary.
     #[arg(long)]
     summary_file: Option<std::path::PathBuf>,
     /// Yes/no, or an existing multiple-choice option label verbatim.
@@ -234,6 +236,9 @@ impl ResolveArgs {
             (None, Some(path)) => read_file(&path)?.trim().to_owned(),
             (None, None) => return Err(CliError::usage("Pass --summary or --summary-file.")),
         };
+        let decision_summary: boss_protocol::GatekeeperOutcome = serde_json::from_str(&decision_summary)
+            .map_err(|error| CliError::usage(format!("Invalid outcome JSON: {error}")))?;
+        decision_summary.validate().map_err(CliError::usage)?;
         let resolution = match self.outcome {
             Outcome::Answer => {
                 let answer = self.answer.map(|value| match value.as_str() {
@@ -521,7 +526,7 @@ mod tests {
             "--outcome",
             "answer",
             "--summary",
-            "Linked prerequisite",
+            r#"{"situation":"A worker asked for help.","decision":"Repair the brief.","reason":"The brief was incomplete.","actions":["Updated the brief."]}"#,
         ]) else {
             panic!("resolve")
         };
@@ -540,7 +545,7 @@ mod tests {
             "--outcome",
             "answer",
             "--summary",
-            "Evidence supplied",
+            r#"{"situation":"A worker asked for help.","decision":"Repair the brief.","reason":"The brief was incomplete.","actions":["Updated the brief."]}"#,
             "--answer",
             "yes",
         ]) else {
@@ -615,7 +620,7 @@ mod tests {
             "--outcome",
             "re-brief",
             "--summary",
-            "Evidence supplied",
+            r#"{"situation":"A worker asked for help.","decision":"Repair the brief.","reason":"The brief was incomplete.","actions":["Updated the brief."]}"#,
             "--brief-file",
             file.path().to_str().unwrap(),
         ]) else {
@@ -632,7 +637,7 @@ mod tests {
             "--outcome",
             "forward",
             "--summary",
-            "Human decision",
+            r#"{"situation":"A worker asked for help.","decision":"Repair the brief.","reason":"The brief was incomplete.","actions":["Updated the brief."]}"#,
             "--question",
             "Continue?",
             "--explanation-file",
@@ -777,7 +782,7 @@ mod tests {
             "--classification",
             "infrastructure",
             "--summary",
-            "network reset fetching crates",
+            r#"{"situation":"A worker asked for help.","decision":"Repair the brief.","reason":"The brief was incomplete.","actions":["Updated the brief."]}"#,
         ]) else {
             panic!("ci-classify")
         };
@@ -801,7 +806,7 @@ mod tests {
             "--refund",
             "yes",
             "--summary",
-            "runner OOM did not test fix",
+            r#"{"situation":"A worker asked for help.","decision":"Repair the brief.","reason":"The brief was incomplete.","actions":["Updated the brief."]}"#,
         ]) else {
             panic!("ci-refund")
         };
@@ -825,7 +830,7 @@ mod tests {
             "--focus",
             "Linux-only: argv over 128 KiB in permissions_tests.rs:1274; pass the policy path instead of inlining it",
             "--summary",
-            "prior attempts missed Linux argv cap",
+            r#"{"situation":"A worker asked for help.","decision":"Repair the brief.","reason":"The brief was incomplete.","actions":["Updated the brief."]}"#,
         ]) else {
             panic!("ci-extra-attempt")
         };
@@ -850,7 +855,7 @@ mod tests {
             "--grant",
             "yes",
             "--summary",
-            "missing focus",
+            r#"{"situation":"A worker asked for help.","decision":"Repair the brief.","reason":"The brief was incomplete.","actions":["Updated the brief."]}"#,
         ]) else {
             panic!("ci-extra-attempt missing focus")
         };

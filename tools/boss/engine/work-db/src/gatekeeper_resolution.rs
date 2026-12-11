@@ -665,13 +665,36 @@ impl WorkDb {
         })
     }
 
+    pub fn resolve_structured_gatekeeper_event(
+        &self,
+        binding: &GatekeeperBinding,
+        outcome: &boss_protocol::GatekeeperOutcome,
+        resolution: GatekeeperResolution,
+    ) -> Result<GatekeeperEventDetail> {
+        outcome
+            .validate()
+            .map_err(|message| refuse(Refusal::InvalidResolution, message))?;
+        let stored = serde_json::to_string(outcome)?;
+        self.resolve_gatekeeper_outcome(binding, &outcome.decision, &stored, resolution)
+    }
+
     pub fn resolve_gatekeeper_event(
         &self,
         binding: &GatekeeperBinding,
         summary: &str,
         resolution: GatekeeperResolution,
     ) -> Result<GatekeeperEventDetail> {
-        if summary.trim().is_empty() || summary.len() > 8192 {
+        self.resolve_gatekeeper_outcome(binding, summary, summary, resolution)
+    }
+
+    fn resolve_gatekeeper_outcome(
+        &self,
+        binding: &GatekeeperBinding,
+        summary: &str,
+        stored: &str,
+        resolution: GatekeeperResolution,
+    ) -> Result<GatekeeperEventDetail> {
+        if stored.trim().is_empty() || stored.len() > 8192 {
             return Err(refuse(
                 Refusal::InvalidResolution,
                 "A nonempty decision summary of at most 8 KiB is required.",
@@ -685,7 +708,7 @@ impl WorkDb {
                     resolve_ci_judgement_in_tx(tx, pending, event, summary, &resolution, &now)?;
                 tx.execute(
                     "UPDATE gatekeeper_events SET state = 'resolved', disposition = ?2, decision_summary = ?3, result_question_id = ?4, resolved_at = ?5 WHERE id = ?1",
-                    params![event.id, disposition.as_str(), summary.trim(), result_question, now],
+                    params![event.id, disposition.as_str(), stored, result_question, now],
                 )?;
                 return Ok((
                     (),
@@ -988,7 +1011,7 @@ impl WorkDb {
             }
             };
             tx.execute("UPDATE gatekeeper_events SET state = 'resolved', disposition = ?2, decision_summary = ?3, result_question_id = ?4, resolved_at = ?5 WHERE id = ?1",
-                params![event.id, disposition.as_str(), summary, result_question, now])?;
+                params![event.id, disposition.as_str(), stored, result_question, now])?;
             Ok(((), kind, target, serde_json::json!({"disposition": disposition, "summary": summary, "resolution": resolution_detail})))
         })?;
         self.gatekeeper_event_detail(&binding.event_id)

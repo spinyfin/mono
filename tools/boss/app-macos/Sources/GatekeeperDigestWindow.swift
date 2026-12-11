@@ -359,9 +359,7 @@ struct GatekeeperDigestEventCard: View {
                     .help(AutomationTime.absolute(detail.event.createdAt) ?? detail.event.createdAt)
             }
 
-            Text(headlineText)
-                .font(.body)
-                .fixedSize(horizontal: false, vertical: true)
+            GatekeeperOutcomeView(summary: headlineText)
 
             HStack(alignment: .center, spacing: 8) {
                 if !detail.headlineActionChips.isEmpty {
@@ -501,10 +499,7 @@ struct GatekeeperBeforeAfterInspector: View {
             VStack(alignment: .leading, spacing: 8) {
                 if let summary = detail.event.decisionSummary,
                    !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(summary)
-                        .font(.callout.weight(.medium))
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                    GatekeeperOutcomeView(summary: summary)
                 }
 
                 if detail.actions.isEmpty {
@@ -614,5 +609,28 @@ struct GatekeeperCoordinatorNotesMarkdown: View {
             .foregroundStyle(style == .compact ? .secondary : .primary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+private struct GatekeeperOutcomeView: View {
+    let summary: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(GatekeeperOutcomePresentation.sections(summary).enumerated()), id: \.offset) { _, section in
+                if section.label.isEmpty {
+                    Text(section.text)
+                        .textSelection(.enabled)
+                } else {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(section.label)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        GatekeeperCoordinatorNotesMarkdown(markdown: section.text)
+                    }
+                }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 }

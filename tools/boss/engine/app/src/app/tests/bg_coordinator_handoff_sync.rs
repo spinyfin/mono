@@ -669,7 +669,7 @@ async fn background_notes_and_actions_surface_in_interactive_reads_without_touch
             json!({
                 "type": "resolve_gatekeeper_event",
                 "event_id": "gk_sync",
-                "decision_summary": "Linked asking item to shared Bazel rule prerequisite",
+                "decision_summary": {"situation":"A worker requested help.","decision":"Linked asking item to shared Bazel rule prerequisite","reason":"The recorded evidence supports this resolution.","actions":["Applied the resolution."]},
                 "resolution": {"outcome": "answer"}
             }),
         ],
