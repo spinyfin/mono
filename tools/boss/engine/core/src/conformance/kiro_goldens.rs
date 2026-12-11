@@ -231,7 +231,7 @@ fn kiro_interrupt_is_escape_and_never_awaiting_input() {
 }
 
 #[test]
-fn mediated_profile_asks_three_leaf_capabilities_and_denies_the_rest() {
+fn mediated_profile_requires_boss_shell_guard_and_file_permission_requests() {
     let hook = Path::new("/boss-test-absent/kiro-homes/run-1/control/kiro-hook.sh");
     let perm = "/boss-test-absent/kiro-homes/run-1/control/kiro-permission-adapter.py";
     let profile = render_mediated_agent_profile(hook, perm, KIRO_ERGO_MODEL).unwrap();
@@ -257,7 +257,18 @@ fn mediated_profile_asks_three_leaf_capabilities_and_denies_the_rest() {
         .filter(|rule| rule.effect == "deny")
         .map(|rule| rule.capability.as_str())
         .collect();
-    assert_eq!(asks, QUALIFIED_KIRO_CAPABILITIES);
+    let file_capabilities: Vec<_> = QUALIFIED_KIRO_CAPABILITIES
+        .into_iter()
+        .filter(|cap| *cap != "shell")
+        .collect();
+    assert_eq!(asks, file_capabilities);
+    assert!(
+        profile
+            .permissions
+            .rules
+            .iter()
+            .any(|rule| rule.capability == "shell" && rule.effect == "allow")
+    );
     assert_eq!(denials, DENIED_LEAF_KIRO_CAPABILITIES);
     assert!(
         !profile
@@ -275,10 +286,23 @@ fn mediated_profile_asks_three_leaf_capabilities_and_denies_the_rest() {
             && hook.action.command == perm),
         "mediated profile must arm boss-PermissionRequest"
     );
-    assert!(
-        !profile.hooks.iter().any(|hook| hook.trigger == "PreToolUse"),
-        "mediated profile must not install PreToolUse (PermissionRequest is the only allow path)"
+    let shell_guard = profile.hooks.iter().find(|hook| hook.trigger == "PreToolUse").unwrap();
+    assert_eq!(shell_guard.matcher.as_deref(), Some("^execute_bash$"));
+    assert_eq!(shell_guard.timeout, 0);
+    assert_eq!(
+        shell_guard.action.command,
+        format!("{perm} --pre-tool-use-deny-only || exit 2")
     );
+    parse_and_validate_agent_profile_with_permission(&serde_json::to_string(&profile).unwrap(), Some(hook), Some(perm))
+        .unwrap();
+    let mut unguarded = profile.clone();
+    unguarded.hooks.retain(|hook| hook.trigger != "PreToolUse");
+    parse_and_validate_agent_profile_with_permission(
+        &serde_json::to_string(&unguarded).unwrap(),
+        Some(hook),
+        Some(perm),
+    )
+    .expect_err("shell allow without the Boss authorization hook must fail closed");
     const {
         assert!(KIRO_UNANSWERED_APPROVAL_DEADLINE_SECS > KIRO_PERMISSION_HOOK_TIMEOUT_SECS);
     }

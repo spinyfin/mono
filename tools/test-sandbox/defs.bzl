@@ -1,6 +1,7 @@
 """Target-level test sandbox policy helpers."""
 
 load("@rules_rust//rust:defs.bzl", "rust_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 XCODE_TEST_ENV = {
     "CFFIXED_USER_HOME": "__MONO_TEST_HOME__",
@@ -33,6 +34,23 @@ def network_enabled_rust_test(name, env = None, tags = None, **kwargs):
     """
     network_env, network_tags = _network_opt_in(env, tags)
     rust_test(
+        name = name,
+        env = network_env,
+        tags = network_tags,
+        **kwargs
+    )
+
+def network_enabled_sh_test(name, env = None, tags = None, **kwargs):
+    """Declares a shell test with the cross-platform external-network opt-in.
+
+    Args:
+      name: Bazel target name.
+      env: Additional test environment variables.
+      tags: Additional Bazel target tags.
+      **kwargs: Remaining arguments forwarded to sh_test.
+    """
+    network_env, network_tags = _network_opt_in(env, tags)
+    sh_test(
         name = name,
         env = network_env,
         tags = network_tags,

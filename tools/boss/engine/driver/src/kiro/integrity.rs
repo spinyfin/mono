@@ -172,7 +172,7 @@ pub fn hash_private_file(path: &Path) -> anyhow::Result<String> {
 ///
 /// `UserPromptSubmit` blocks the integrity check line and consumes an exact,
 /// one-shot Boss prompt permit for real turns. Prompt text is never written to
-/// this hook's state or logs. Tool authorization remains PermissionRequest-only.
+/// this hook's state or logs. Tool authorization uses the attested Boss adapter.
 pub fn render_hook_script(
     control_dir: &Path,
     handshake_token: &str,
@@ -1888,13 +1888,13 @@ def verify_digests_and_profile(manifest: dict) -> None:
         auth_policy = json.loads(Path(manifest["digests"]["auth_policy"]["path"]).read_text())
         expected_perm_cmd = auth_policy.get("permission_command")
         if isinstance(expected_perm_cmd, str) and expected_perm_cmd:
-            expected_deny_only_cmd = f"{expected_perm_cmd} --pre-tool-use-deny-only"
+            expected_deny_only_cmd = f"{expected_perm_cmd} --pre-tool-use-deny-only || exit 2"
     rules = profile.get("permissions", {}).get("rules", [])
     hooks = profile.get("hooks", [])
     for hook in hooks:
         if "timeout" in hook.get("action", {}):
             raise IntegrityError(f"hook {hook.get('name')!r} places timeout inside action")
-        if not isinstance(hook.get("timeout"), int) or hook["timeout"] <= 0:
+        if not isinstance(hook.get("timeout"), int) or hook["timeout"] < 0 or (hook["timeout"] == 0 and hook.get("trigger") != "PreToolUse"):
             raise IntegrityError(f"hook {hook.get('name')!r} missing positive top-level timeout")
         if hook.get("trigger") == "PreToolUse":
             cmd = hook.get("action", {}).get("command", "")
@@ -1937,14 +1937,15 @@ def verify_digests_and_profile(manifest: dict) -> None:
             eff = rule.get("effect")
             if "match" in rule or "exclude" in rule or cap in seen:
                 raise IntegrityError(f"invalid or duplicate capability rule {cap!r}")
-            if eff == "allow":
+            if eff == "allow" and cap != "shell":
                 raise IntegrityError(f"capability {cap!r} uses forbidden allow effect")
             seen[cap] = eff
         expected_map = {c: "ask" for c in QUALIFIED_CAPABILITIES}
+        expected_map["shell"] = "allow"
         expected_map.update({c: "deny" for c in DENIED_LEAF_CAPABILITIES})
         if seen != expected_map:
             raise IntegrityError(f"mediated capability rules mismatch: {seen!r}")
-        if len(hooks) < 6 or len(hooks) > 7:
+        if len(hooks) != 7:
             raise IntegrityError(f"mediated agent profile hook count mismatch ({len(hooks)})")
         for hook, event in zip(hooks[:5], MEDIATED_HOOK_EVENTS):
             if hook.get("trigger") != event:
@@ -1960,6 +1961,18 @@ def verify_digests_and_profile(manifest: dict) -> None:
             or ph.get("action", {}).get("command") != expected_perm_cmd
         ):
             raise IntegrityError("boss-PermissionRequest hook mismatch against auth_policy")
+        shell_hooks = [h for h in hooks[5:] if h.get("trigger") == "PreToolUse"]
+        if len(shell_hooks) != 1:
+            raise IntegrityError("shell allow requires exactly one Boss PreToolUse guard")
+        sh = shell_hooks[0]
+        if (
+            sh.get("name") != "boss-PreToolUse-shell"
+            or sh.get("matcher") != "^execute_bash$"
+            or sh.get("timeout") != 0
+            or sh.get("action", {}).get("type") != "command"
+            or sh.get("action", {}).get("command") != expected_deny_only_cmd
+        ):
+            raise IntegrityError("boss-PreToolUse-shell mismatch against auth_policy")
 
     cli_settings = json.loads(Path(manifest["digests"]["cli_settings"]["path"]).read_text())
     if cli_settings != {"app.disableAutoupdates": True}:

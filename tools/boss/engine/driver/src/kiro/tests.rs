@@ -1029,8 +1029,14 @@ async fn all_eighteen_capabilities_are_denied_and_restricted_worker_kinds_preser
         }
 
         let profile_raw = fs::read_to_string(runtime.kiro_home.join("agents/boss-worker.json")).unwrap();
-        let parsed =
-            parse_and_validate_agent_profile(&profile_raw, Some(&runtime.control_dir.join("kiro-hook.py"))).unwrap();
+        let permission_command =
+            super::permissions::permission_command(&runtime.control_dir, &fx.permission_input(&run_id, kind, false));
+        let parsed = super::profile::parse_and_validate_agent_profile_with_permission(
+            &profile_raw,
+            Some(&runtime.control_dir.join("kiro-hook.py")),
+            Some(&permission_command),
+        )
+        .unwrap();
         assert_eq!(parsed.permissions.rules.len(), 15);
         assert_eq!(
             parsed
@@ -1040,7 +1046,7 @@ async fn all_eighteen_capabilities_are_denied_and_restricted_worker_kinds_preser
                 .filter(|r| r.effect == "ask")
                 .map(|r| r.capability.as_str())
                 .collect::<Vec<_>>(),
-            vec!["fs_read", "fs_write", "shell"]
+            vec!["fs_read", "fs_write"]
         );
         assert_eq!(
             parsed.permissions.rules.iter().filter(|r| r.effect == "deny").count(),
@@ -1050,7 +1056,7 @@ async fn all_eighteen_capabilities_are_denied_and_restricted_worker_kinds_preser
         assert_eq!(parsed.excluded_tools.len(), 8);
         assert!(!parsed.include_mcp_json);
         assert!(!parsed.include_powers);
-        assert!(parsed.hooks.iter().all(|h| h.timeout > 0));
+        assert!(parsed.hooks.iter().all(|h| h.timeout > 0 || h.trigger == "PreToolUse"));
         assert!(
             parsed
                 .hooks

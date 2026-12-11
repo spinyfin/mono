@@ -4,7 +4,7 @@
 //! Renders the per-run `kiro-auth-policy.json`, copies a run-private `boss-event`
 //! forwarder binary, installs the executable `kiro-permission-adapter.py`,
 //! switches `agents/boss-worker.json` from the unconfigured 18-deny profile to
-//! the 3-ask (`fs_read`, `fs_write`, `shell`) + 12-deny leaf profile, seals all
+//! the file-ask / guarded-shell-allow + 12-deny leaf profile, seals all
 //! rendered SHA-256 digests into `kiro-integrity-manifest.json`, and exercises
 //! the live adapter before `write_permission_config` succeeds.
 
@@ -128,7 +128,7 @@ pub fn permission_command(control_dir: &Path, input: &PermissionInput) -> String
 /// Deny-only `PreToolUse` command form (exits 2 on deny, 0 with empty stdout otherwise,
 /// and never emits an early allow).
 pub fn pre_tool_use_deny_only_command(control_dir: &Path, input: &PermissionInput) -> String {
-    format!("{} --pre-tool-use-deny-only", permission_command(control_dir, input))
+    super::profile::shell_pre_tool_use_command(&permission_command(control_dir, input))
 }
 
 fn authorization_guards(worker_kind: WorkerKind, interception: &ToolUseInterceptionConfig) -> Vec<Guard> {
@@ -523,14 +523,14 @@ pub fn probe_kiro_authorization(control_dir: &Path, timeout: Duration) -> anyhow
 
     let probe_cmd = format!("{cmd} --probe");
 
-    let run_probe = |payload: Value| -> anyhow::Result<Value> {
+    let run_command = |command: &str, payload: Value| -> anyhow::Result<std::process::Output> {
         let (reader, mut writer) = std::os::unix::net::UnixStream::pair()?;
         writer.write_all(payload.to_string().as_bytes())?;
         drop(writer);
         let input_fd: std::os::fd::OwnedFd = reader.into();
-        let output = boss_command_runner::output_blocking_timeout_in_group(
+        Ok(boss_command_runner::output_blocking_timeout_in_group(
             Command::new("/bin/sh")
-                .args(["-c", &probe_cmd])
+                .args(["-c", command])
                 .env(
                     "BOSS_REVIEW_GUIDE_WORKSPACE",
                     if is_review_guide { workspace } else { "" },
@@ -540,7 +540,10 @@ pub fn probe_kiro_authorization(control_dir: &Path, timeout: Duration) -> anyhow
                 .stderr(Stdio::piped()),
             timeout,
             |_| {},
-        )?;
+        )?)
+    };
+    let run_probe = |payload: Value| -> anyhow::Result<Value> {
+        let output = run_command(&probe_cmd, payload)?;
         if !output.status.success() {
             bail!(
                 "kiro permission adapter exited non-zero ({:?}): {}",
@@ -555,6 +558,30 @@ pub fn probe_kiro_authorization(control_dir: &Path, timeout: Duration) -> anyhow
             )
         })
     };
+
+    let shell_command = super::profile::shell_pre_tool_use_command(&probe_cmd);
+    for (command, expected_exit) in [("pwd", 0), ("sudo -n true", 2)] {
+        // Restricted workers retain their own allowlist; the universal deny
+        // proves the hook is armed without assuming any shell grant for them.
+        if expected_exit == 0 && policy["approval"] != "auto_approve" {
+            continue;
+        }
+        let output = run_command(
+            &shell_command,
+            json!({
+                "session_id": "probe-session", "hook_event_name": "PreToolUse",
+                "cwd": workspace, "tool_name": "execute_bash",
+                "tool_input": {"command": command, "run_in_background": false},
+            }),
+        )?;
+        if output.status.code() != Some(expected_exit) || !output.stdout.is_empty() {
+            bail!(
+                "kiro shell guard probe failed: expected exit {expected_exit}, got {:?}: {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 
     let positive_file = Path::new(workspace).join("README.md");
     let positive = run_probe(json!({

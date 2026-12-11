@@ -17,8 +17,8 @@ in PermissionRequest mode. An unexpected adapter exception forwards a minimal
 `permission-relay-failure.json` sidecar fallback) so Boss fails the run
 immediately, and still emits an explicit deny so the tool never runs. When
 invoked with `--pre-tool-use-deny-only`, this adapter never emits allow: it
-exits 2 on deny and exits 0 with empty stdout otherwise so Kiro still consults
-native ask + PermissionRequest.
+exits 2 on deny and exits 0 with empty stdout otherwise. Shell uses this mode
+before its native allow rule, avoiding Kiro's human-only shell parse-error asks.
 """
 
 import fnmatch
@@ -208,7 +208,7 @@ def forward_event_best_effort(event_payload, policy):
     try:
         run_bounded(
             [forwarder],
-            new_session=not PROBE_MODE,
+            new_session=not (PROBE_MODE or PRE_TOOL_USE_DENY_ONLY),
             env=os.environ.copy(),
             input=json.dumps(event_payload),
             text=True,
@@ -592,7 +592,7 @@ def forward_event(event_payload, policy):
         encoded = json.dumps(event_payload)
         result = run_bounded(
             [forwarder],
-            new_session=not PROBE_MODE,
+            new_session=not (PROBE_MODE or PRE_TOOL_USE_DENY_ONLY),
             env=env,
             input=encoded,
             text=True,
@@ -1071,7 +1071,7 @@ def run_guards(policy, canonical, synthetic=False):
         canonical,
         on_deny=emit_deny,
         on_rewrite=on_rewrite,
-        new_session=not PROBE_MODE,
+        new_session=not (PROBE_MODE or PRE_TOOL_USE_DENY_ONLY),
         synthetic=synthetic,
     )
 
@@ -1087,6 +1087,22 @@ def command_grant_covers(command, grants, policy):
 
 
 def main():
+    if PRE_TOOL_USE_DENY_ONLY and "--guard-child" not in sys.argv[1:]:
+        # Kiro ignores its own hook timeouts. Bound the entire guard chain
+        # here, kill its process group on timeout, and translate every failure
+        # to Kiro's blocking exit code. Never accept unexpected stdout.
+        try:
+            result = run_bounded(
+                [sys.executable, "-I", __file__, *sys.argv[1:], "--guard-child"],
+                new_session=not PROBE_MODE,
+                input=sys.stdin.read(), text=True, timeout=30,
+            )
+        except Exception as exc:
+            fail_closed("Boss shell authorization failed (%s)" % type(exc).__name__)
+        sys.stderr.write(result.stderr)
+        if result.returncode != 0 or result.stdout.strip():
+            fail_closed("Boss shell authorization did not complete successfully")
+        sys.exit(0)
     raw_stdin = sys.stdin.read()
     policy = load_policy()
     try:
@@ -1109,8 +1125,7 @@ def authorize(payload, policy):
     native_tool, cap, effective_paths, canonical, forward_record = canonicalise_permission_request(payload, policy)
 
     # Always forward through boss-event before any allow decision can be emitted.
-    if not PRE_TOOL_USE_DENY_ONLY:
-        forward_event(forward_record, policy)
+    forward_event(forward_record, policy)
 
     reason = structural_reason(native_tool, cap, effective_paths, canonical, policy)
     if reason:

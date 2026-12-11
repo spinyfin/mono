@@ -8,8 +8,9 @@
 //!    omitted, MCP and Powers disabled, and the four lifecycle hooks installed.
 //! 2. **Mediated approval posture** ([`render_mediated_agent_profile`], written by
 //!    `write_permission_config`): the fifteen concrete leaf capabilities are
-//!    listed explicitly — `effect: "ask"` on the three qualified capabilities
-//!    (`fs_read`, `fs_write`, `shell`) and `effect: "deny"` on the remaining
+//!    listed explicitly — `effect: "ask"` on the file capabilities
+//!    (`fs_read`, `fs_write`), `allow` on shell after the mandatory Boss
+//!    `PreToolUse` check, and `effect: "deny"` on the remaining
 //!    twelve concrete capabilities — because KAS 0.66.145 compiles umbrella
 //!    meta-capabilities (`all`, `builtin`, `filesystem`) to Cedar `forbid`
 //!    statements that override `ask`. Only the nine qualified tools are exposed,
@@ -43,6 +44,12 @@ pub const KIRO_LIFECYCLE_HOOK_TIMEOUT_SECS: u64 = 15;
 /// `boss-event`, all three shared guard scripts, and attested session binding, plus headroom above `boss-event`'s
 /// 12 s socket connect-retry budget).
 pub const KIRO_PERMISSION_HOOK_TIMEOUT_SECS: u64 = 30;
+
+/// The adapter owns the deadline and exits 2 on failure. Kiro treats its own
+/// hook timeout as informational, so it must not time out the shell guard.
+pub fn shell_pre_tool_use_command(permission_command: &str) -> String {
+    format!("{permission_command} --pre-tool-use-deny-only || exit 2")
+}
 
 /// Fixed unanswered-approval deadline (seconds) after which an unresolved
 /// `pending_interaction` (`tool_approval`) is treated as a permission-relay
@@ -79,7 +86,7 @@ pub const ALL_KIRO_CAPABILITIES: [&str; 18] = [
 /// Aggregate Cedar meta-capabilities in KAS 0.66.145 (`isMetaCapability == true`).
 pub const UMBRELLA_KIRO_CAPABILITIES: [&str; 3] = ["all", "builtin", "filesystem"];
 
-/// Concrete leaf capabilities qualified on CLI 3.8.1 / KAS 0.66.145 (`effect: "ask"`).
+/// Concrete leaf capabilities mediated by the Boss authorization adapter.
 pub const QUALIFIED_KIRO_CAPABILITIES: [&str; 3] = ["fs_read", "fs_write", "shell"];
 
 /// Concrete leaf capabilities kept unconditionally `effect: "deny"` in v1.
@@ -306,7 +313,9 @@ pub fn render_agent_profile_json(hook_script_path: &Path, model: &str) -> anyhow
 }
 
 /// Build the mediated Kiro agent profile exposing only the nine qualified tools
-/// under `fs_read`/`fs_write`/`shell` `ask` + 12 leaf `deny` rules and `boss-PermissionRequest`.
+/// Files use `PermissionRequest`; shell runs the same policy before native
+/// permission evaluation. Unconditional shell allow avoids Kiro's parse-error
+/// asks, whose hook allow decisions are discarded as requiring a human.
 pub fn render_mediated_agent_profile(
     hook_script_path: &Path,
     permission_command: &str,
@@ -326,7 +335,7 @@ pub fn render_mediated_agent_profile(
     for cap in QUALIFIED_KIRO_CAPABILITIES {
         rules.push(KiroPermissionRule {
             capability: cap.to_owned(),
-            effect: "ask".to_owned(),
+            effect: if cap == "shell" { "allow" } else { "ask" }.to_owned(),
             match_cond: None,
             exclude: None,
         });
@@ -349,6 +358,16 @@ pub fn render_mediated_agent_profile(
         action: KiroHookAction {
             action_type: "command".to_owned(),
             command: permission_command.to_owned(),
+        },
+    });
+    hooks.push(KiroHookEntry {
+        name: "boss-PreToolUse-shell".to_owned(),
+        trigger: "PreToolUse".to_owned(),
+        matcher: Some("^execute_bash$".to_owned()),
+        timeout: 0,
+        action: KiroHookAction {
+            action_type: "command".to_owned(),
+            command: shell_pre_tool_use_command(permission_command),
         },
     });
 
@@ -473,13 +492,13 @@ pub fn validate_agent_profile_with_permission(
                 rule.capability
             );
         }
-        if rule.effect == "allow" {
+        if rule.effect == "allow" && !(has_ask && rule.capability == "shell") {
             bail!(
                 "kiro configuration integrity mismatch: capability {:?} has effect \"allow\"; native allow rules bypass PermissionRequest",
                 rule.capability
             );
         }
-        if rule.effect != "deny" && rule.effect != "ask" {
+        if !matches!(rule.effect.as_str(), "deny" | "ask" | "allow") {
             bail!(
                 "kiro agent profile capability {:?} has unsupported effect {:?}",
                 rule.capability,
@@ -487,6 +506,9 @@ pub fn validate_agent_profile_with_permission(
             );
         }
         if has_ask {
+            if rule.capability == "shell" && rule.effect != "allow" {
+                bail!("kiro mediated shell capability must allow after the mandatory Boss PreToolUse guard");
+            }
             if UMBRELLA_KIRO_CAPABILITIES.contains(&rule.capability.as_str()) {
                 bail!(
                     "kiro mediated agent profile must not include umbrella capability {:?} (KAS compiles umbrella deny to Cedar forbid over child capabilities)",
@@ -546,7 +568,7 @@ pub fn validate_agent_profile_with_permission(
         return Ok(());
     }
 
-    // Posture B: mediated 3-ask + 12-deny profile.
+    // Posture B: file asks + guarded shell allow + 12 leaf denies.
     let expected_leafs: BTreeSet<&str> = QUALIFIED_KIRO_CAPABILITIES
         .iter()
         .chain(DENIED_LEAF_KIRO_CAPABILITIES.iter())
@@ -575,7 +597,7 @@ pub fn validate_agent_profile_with_permission(
         );
     }
 
-    if profile.hooks.len() < 6 || profile.hooks.len() > 7 {
+    if profile.hooks.len() != 7 {
         bail!(
             "kiro mediated agent profile must define lifecycle, PostToolUse, and PermissionRequest hooks (got {} hooks)",
             profile.hooks.len()
@@ -589,8 +611,9 @@ pub fn validate_agent_profile_with_permission(
     }
 
     let mut saw_permission_request = false;
+    let mut saw_shell_guard = false;
     for hook in &profile.hooks[5..] {
-        if hook.timeout == 0 {
+        if hook.timeout == 0 && hook.trigger != "PreToolUse" {
             bail!("kiro agent profile hook {:?} must set a positive timeout", hook.name);
         }
         if hook.action.action_type != "command" {
@@ -636,6 +659,14 @@ pub fn validate_agent_profile_with_permission(
                         hook.name
                     );
                 }
+                if saw_shell_guard
+                    || hook.name != "boss-PreToolUse-shell"
+                    || hook.matcher.as_deref() != Some("^execute_bash$")
+                    || hook.timeout != 0
+                {
+                    bail!("kiro mediated shell requires exactly one bounded Boss PreToolUse guard");
+                }
+                saw_shell_guard = true;
             }
             other => {
                 bail!(
@@ -647,6 +678,9 @@ pub fn validate_agent_profile_with_permission(
     }
     if !saw_permission_request {
         bail!("kiro configuration integrity mismatch: ask capabilities require boss-PermissionRequest");
+    }
+    if !saw_shell_guard {
+        bail!("kiro mediated shell allow requires boss-PreToolUse-shell");
     }
 
     Ok(())
@@ -721,7 +755,7 @@ pub fn validate_cli_settings_json(raw: &str) -> anyhow::Result<()> {
 /// Check whether a `PreToolUse` hook command can allow early.
 ///
 /// Only exact equality with the attested deny-only command
-/// (`<expected_permission_command> --pre-tool-use-deny-only`) is permitted on
+/// (`<expected_permission_command> --pre-tool-use-deny-only || exit 2`) is permitted on
 /// `PreToolUse`, because that form exits 2 on deny and 0 silently without ever
 /// emitting an allow decision. Any other command — including a different script
 /// path or chained shell command containing the same substrings — is refused.
@@ -732,7 +766,7 @@ pub fn pre_tool_use_command_can_allow_early(command: &str, expected_permission_c
     let Some(expected_perm_cmd) = expected_permission_command.filter(|s| !s.is_empty()) else {
         return true;
     };
-    command != format!("{expected_perm_cmd} --pre-tool-use-deny-only")
+    command != shell_pre_tool_use_command(expected_perm_cmd)
 }
 
 fn command_can_allow_early_inline(command: &str) -> bool {
