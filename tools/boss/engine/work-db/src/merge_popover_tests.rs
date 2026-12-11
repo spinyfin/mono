@@ -1259,10 +1259,10 @@ fn review_fix_hold_and_minor_continuation_popovers_are_clear() {
 #[test]
 fn review_guidance_uses_stored_kind_even_when_summary_mentions_another_kind() {
     let review = boss_protocol::MergeRepairReview::fallback("The conflict repair mentions a review fix.");
-    let conflict = review_status_for_kind(review, false);
+    let conflict = review_status_for_kind(&card(), review, false);
     assert!(conflict.detail.contains("Compare the conflict-fix commits"));
     let review = boss_protocol::MergeRepairReview::fallback("The updated changes need attention.");
-    let finding = review_status_for_kind(review, true);
+    let finding = review_status_for_kind(&card(), review, true);
     assert!(finding.detail.contains("Compare the updated commits"));
 }
 

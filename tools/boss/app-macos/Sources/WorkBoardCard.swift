@@ -161,7 +161,7 @@ struct WorkBoardCardItem: View {
             requestMerge: onMergeWhenReady,
             willConfirmMergeRequest: { model.presentInitialMergeConfirmation(for: task.id) },
             openRevision: task.hasInProgressRevision ? revealActiveRevision : nil,
-            readReviewFindings: onRevealAIReviewFindings,
+            readReviewFindings: popover.onRevealFindings,
             unpark: task.hasOwnParkStamp && !task.isParkedViaProject ? { model.unpark(id: task.id) } : nil,
             unparkProject: parkedProjectID.map { projectID in { model.unpark(id: projectID) } },
             resumeDispatch: { model.resumeDispatch() }

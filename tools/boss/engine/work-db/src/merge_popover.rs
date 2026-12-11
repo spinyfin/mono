@@ -233,7 +233,14 @@ pub(crate) fn attach(
                 } else {
                     review.items = enriched.items;
                 }
-                status.repair_review = Some(review);
+                let review_fix = card
+                    .merge_intent
+                    .as_ref()
+                    .and_then(|intent| intent.detail.as_deref())
+                    .is_some_and(|detail| {
+                        detail.starts_with(crate::merge_intent_continuation::REVIEW_FIX_REVIEW_PREFIX)
+                    });
+                card.merge_popover_status = Some(review_status_for_kind(card, review, review_fix));
             }
         }
     }
@@ -1592,6 +1599,7 @@ fn strip_presentation_prefixes(mut cause: &str) -> &str {
         {
             rest
         } else if let Some(rest) = [
+            "Merge blocked:",
             "Merge paused:",
             "Merge cancelled:",
             "Merge again to retry:",
