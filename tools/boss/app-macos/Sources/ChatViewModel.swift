@@ -677,6 +677,20 @@ final class ChatViewModel: ObservableObject {
     @Published var driverEffectiveRouting: DriverEffectiveRouting = .empty
     @Published var codexSolPercentage: Int = 100
 
+    /// Configured two-driver pre-merge code-review pair and the engine's
+    /// sorted list of eligible review-capable drivers, sourced from
+    /// `review_drivers_result` (fetched on connect and Settings appear, and
+    /// pushed live on `review.drivers`). `eligibleReviewDrivers` stays empty
+    /// until the engine answers so unavailable drivers cannot be chosen.
+    @Published var reviewDrivers: ReviewDrivers = .engineDefault
+    @Published var eligibleReviewDrivers: [String] = []
+    /// Last engine-confirmed pair, kept so a rejected or dropped
+    /// `set_review_drivers` can restore Settings instead of leaving the
+    /// optimistic edit stuck (which also blocked retrying the same value).
+    var confirmedReviewDrivers: ReviewDrivers = .engineDefault
+    /// Envelope id of an in-flight `set_review_drivers`. `nil` when idle.
+    var pendingReviewDriversRequestId: String?
+
     /// Per-driver provider quota usage, sourced from
     /// `driver_quota_usage_result`. Starts empty (`neverChecked`), which the
     /// Engine settings pane renders as "not checked yet" — deliberately not

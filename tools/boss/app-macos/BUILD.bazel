@@ -381,6 +381,7 @@ _SHARD2_SRCS = [
     "Tests/BossTests/ProjectArchiveContextMenuTests.swift",
     "Tests/BossTests/ProjectNavigatorCountBadgeTests.swift",
     "Tests/BossTests/OptimisticKanbanMoveTests.swift",
+    "Tests/BossTests/SecondaryWindowControlsTests.swift",
     "Tests/BossTests/WorkDependencyKanbanTests.swift",
     "Tests/BossTests/WorkItemRepoRowTests.swift",
 ]

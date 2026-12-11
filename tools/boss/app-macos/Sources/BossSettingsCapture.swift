@@ -49,6 +49,7 @@ enum BossSettingsCapture {
                 model.refreshFeatureFlags()
             } else if tab == .engine {
                 model.refreshDriverTrafficSplit()
+                model.refreshReviewDrivers()
                 // Seed a split with five funded shares so the capture shows the new row
                 // and its colour; live installs stay at the engine default
                 // of 0% until the share is funded.
@@ -65,7 +66,7 @@ enum BossSettingsCapture {
                     if tab == .flags, model.featureFlags.isEmpty {
                         throw BossWindowCapture.CaptureError.invalidArguments(["isolated engine returned no feature flags"])
                     }
-                    print("Settings tab=\(tab.rawValue) flags=\(model.featureFlags.count) content=\(window.contentLayoutRect.size) resizable=true visible=\(window.isVisible)")
+                    print("Settings tab=\(tab.rawValue) flags=\(model.featureFlags.count) reviewDrivers=\(model.reviewDrivers.drivers.joined(separator: ",")) eligible=\(model.eligibleReviewDrivers.joined(separator: ",")) content=\(window.contentLayoutRect.size) resizable=true visible=\(window.isVisible)")
                     try BossWindowCapture.captureWindow(window, to: path)
                     NSApp.terminate(nil)
                 } catch {

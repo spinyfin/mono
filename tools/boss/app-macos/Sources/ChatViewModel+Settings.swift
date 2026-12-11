@@ -50,6 +50,45 @@ extension ChatViewModel {
         engine.sendSetCodexSolPercentage(percentage)
     }
 
+    /// Ask the engine for the configured pre-merge reviewer pair and eligible
+    /// review drivers.
+    func refreshReviewDrivers() {
+        engine.sendGetReviewDrivers()
+    }
+
+    /// Update one slot of the pre-merge code-review pair, rejecting duplicates
+    /// and any driver outside `eligibleReviewDrivers`.
+    ///
+    /// Settings patches the displayed pair immediately. A matching
+    /// `review_drivers_result` confirms it; a `work_error` or a send the
+    /// client could not retain restores `confirmedReviewDrivers` so the
+    /// same value can be chosen again.
+    func setReviewDriver(_ slot: ReviewDrivers.Slot, to driver: String) {
+        guard let next = reviewDrivers.setting(slot, to: driver, eligible: eligibleReviewDrivers),
+              next != reviewDrivers else {
+            return
+        }
+        reviewDrivers = next
+        if let requestId = engine.sendSetReviewDrivers(next) {
+            pendingReviewDriversRequestId = requestId
+        } else {
+            restoreConfirmedReviewDrivers()
+            engine.sendGetReviewDrivers()
+        }
+    }
+
+    /// Roll back a rejected `set_review_drivers` so Settings shows the last
+    /// confirmed pair and the same value can be chosen again.
+    func settleReviewDriversWorkError(requestId: String?) {
+        guard let requestId, pendingReviewDriversRequestId == requestId else { return }
+        restoreConfirmedReviewDrivers()
+    }
+
+    private func restoreConfirmedReviewDrivers() {
+        reviewDrivers = confirmedReviewDrivers
+        pendingReviewDriversRequestId = nil
+    }
+
     /// Ask the engine for the per-driver provider quota snapshot. Called on
     /// Settings appear (cached, so usually free) and by the pane's Refresh
     /// button (`refresh: true`).

@@ -1528,6 +1528,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     state_root,
                 },
         } => review::review_stats(cli.json, state_root, product, since, until),
+        Command::Review {
+            action: review::ReviewAction::Drivers { action },
+        } => review::review_drivers(&cli.socket_path, cli.json, action).await,
         Command::LiveStatus {
             action: LiveStatusAction::Debug,
         } => live_status_debug(&cli.socket_path, cli.json).await,

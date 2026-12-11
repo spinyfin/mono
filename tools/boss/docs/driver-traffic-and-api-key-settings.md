@@ -20,11 +20,12 @@ the model requirements. Kiro is registered with zero default allocation and can 
 such as `agy excluded: 0% share` when a driver holds no share, including when
 allocation is refused because every eligible driver is at 0%.
 
-- **PR reviews and automation keep their own pinned driver, outside the
-  split.** This is the single most useful fact here: it explains why a
-  driver with a large configured share can still appear to receive almost
-  no work — reviews and automation never draw from the split at all, so a
-  high share only ever governs the work-item traffic that does.
+- **PR reviews and automation sit outside the traffic split.** Pre-merge
+  two-reviewer batches use the configured **Code Review Drivers** pair (see
+  below), while Light single-reviewer batches and automation keep their own
+  pinned driver. This explains why a driver with a large configured traffic
+  share can still appear to receive no review traffic — the split only governs
+  allocated work items.
 - **An explicit per-row driver, or a product's default driver, overrides
   the split** for that row.
 - **Changing the split only affects work dispatched afterwards.** Nothing
@@ -63,6 +64,37 @@ CI retrigger attempts and stranded-attempt recovery in
 `rescue_stranded_ci_remediation_attempt` for pending attempts with no
 revision task), so the Claude-only capability pin and quota hold still
 apply to that live work. Only `fix` attempts ride `revision_implementation`.
+
+## Code review drivers
+
+Automated pre-merge two-reviewer code review runs on a persisted pair of two
+distinct review-capable drivers, defaulting to **`claude` + `codex`**. The
+eligible review drivers are **`agy`** (Antigravity), **`claude`**, and
+**`codex`**; other drivers (`grok`, `agy-3p`, `kiro`) are not eligible for new
+review pairs.
+
+- **Configuring.** Pick the two reviewers in **Settings → Engine → Code Review
+  Drivers** (placed directly above **Driver Quota**), or script the same engine
+  RPCs with `bossctl review drivers` / `bossctl review drivers get` and
+  `bossctl review drivers set <first> <second>` (add `--json` for machine
+  output). Both the UI and the engine reject duplicate drivers and ineligible
+  drivers. Connected app sessions subscribe to `review.drivers` and reflect CLI
+  updates live.
+- **Scope and timing.** Changing the pair applies to two-reviewer pre-merge
+  batches dispatched afterwards; batches already collecting keep the members
+  written at dispatch. Light single-reviewer batches always use `claude` and
+  ignore the configured pair. Post-merge reviews always use `claude` at `large`
+  effort.
+- **Independence from the authored PR.** Engine dispatch uses the configured
+  pair as-is. The pair is independent of the reviewed row's authoring driver
+  and model: there is no author-exclusion and no per-author substitution. A PR
+  authored by `claude`, `codex`, or `agy` still receives whichever two
+  reviewers are configured, including a second leaf of the author's own
+  driver. That rule shipped with the persisted pair in #4003; this settings
+  surface does not change it.
+- **Antigravity (`agy`) review model and effort.** `agy` review leaves use
+  `gemini-4-neon` (the standard model family, matching `claude` and `codex`
+  leaf tiers) at `medium` provider effort (`gemini-4-neon-high`).
 
 ## Quota exhaustion and effective routing
 

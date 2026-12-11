@@ -262,6 +262,9 @@ final class EngineReconnectIntegrationTests: XCTestCase {
             if kind == "set_experiment_state" { payload["state"] = "off" }
             if kind == "add_host" { payload["id"] = "local" }
             if kind == "answer_operator_question" { payload["answer"] = ["kind": "yes_no", "value": false] }
+            if kind == "set_review_drivers" {
+                payload["drivers"] = ["drivers": ["claude", "codex"]]
+            }
             XCTAssertTrue(EngineClient.isRetainable(payload), kind)
             let id = try XCTUnwrap(client.sendLine(payload))
             XCTAssertTrue(waitUntil(5) { replies.withLock { $0.contains(id) } }, "missing correlated reply for \(kind)")
