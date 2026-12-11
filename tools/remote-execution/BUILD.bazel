@@ -71,13 +71,17 @@ sh_test(
     name = "hub_compression_test",
     size = "medium",
     srcs = ["tests/hub_compression_test.sh"],
-    args = ["$(location @nativelink_hub_source//file)"],
+    args = [
+        "$(location @nativelink_hub_source//file)",
+        "$(location @nativelink_rustfmt//:rustfmt)",
+    ],
     data = glob(["nativelink/patches/*.patch"]) + [
         "nativelink/build-worker.sh",
         "nativelink/hub.json5",
         "nativelink/release/hosts.json",
         "tests/hub_compression_test.py",
         "@nativelink_hub_source//file",
+        "@nativelink_rustfmt//:rustfmt",
     ],
 )
 

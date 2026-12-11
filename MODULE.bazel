@@ -577,6 +577,16 @@ http_file(
     urls = ["https://github.com/TraceMachina/nativelink/archive/37f3b206a8e6d55613abae2b18a0665fff24e096.tar.gz"],
 )
 
+# The same rustfmt the pinned NativeLink release build checks patched Rust
+# with, so the pre-merge patch test runs the release's exact formatting check
+# without building NativeLink. See rustfmt_repository.bzl.
+nativelink_rustfmt_repository = use_repo_rule("//tools/remote-execution:nativelink/rustfmt_repository.bzl", "nativelink_rustfmt_repository")
+
+nativelink_rustfmt_repository(
+    name = "nativelink_rustfmt",
+    visible_to = ["@@//tools/remote-execution:__pkg__"],
+)
+
 http_file(
     name = "buildkite_agent_metrics_linux_amd64",
     downloaded_file_path = "buildkite-agent-metrics",
