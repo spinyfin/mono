@@ -2242,6 +2242,10 @@ pub(crate) fn resolve_scope_decision_question(
     if let OperatorAnswerType::PerItemChoice { items, .. } = &question.answer_type {
         let (owed, titles) = owed_rejections(conn, work_item_id)?;
         let mut resolved = question.clone();
+        if has_scope(&owed) {
+            resolved.text =
+                build_scope_decision_question(&owed, &titles, resolve_question_subject(conn, work_item_id)?).text;
+        }
         let mut resolved_items = items.clone();
         for item in &mut resolved_items {
             let rows: Vec<_> = owed
@@ -2431,6 +2435,7 @@ pub(crate) fn refresh_scope_task_question(conn: &Connection, task: &mut Task) ->
                 explanation: view.explanation.clone(),
             },
         )?;
+        view.text = question.text;
         view.answer_type = question.answer_type;
         view.explanation = question.explanation;
     }
@@ -2457,6 +2462,7 @@ pub(crate) fn refresh_scope_question_record(
                 answer_type: record.question.answer_type.clone(),
             },
         )?;
+        record.question.text = resolved.text;
         record.question.answer_type = resolved.answer_type;
         record.question.explanation = resolved.explanation;
     }

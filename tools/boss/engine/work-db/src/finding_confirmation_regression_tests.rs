@@ -2829,6 +2829,20 @@ fn scope_cards_name_each_finding_only_in_its_item() {
                 "Ship #42 without these findings?"
             }
         );
+        drop(conn);
+        // Simulate an open card stored before questions stopped repeating titles.
+        let mut legacy = question.clone();
+        legacy.text = "Ship #42 without this work: old finding titles?".into();
+        run_done(&db, &task, &execution, RunDoneOutcome::Blocked, Some(legacy.clone())).unwrap();
+        db.record_worker_awaiting_operator_answer(&execution, "scope decision", &legacy)
+            .unwrap();
+        restore_legacy_scope_question(&db, &execution, &legacy);
+        let record = db.list_operator_questions(&task).unwrap().remove(0);
+        assert_eq!(record.question.text, question.text);
+        let (WorkItem::Task(projected) | WorkItem::Chore(projected)) = db.get_work_item(&task).unwrap() else {
+            panic!("expected task")
+        };
+        assert_eq!(projected.operator_question.unwrap().text, question.text);
         let OperatorAnswerType::PerItemChoice { items, .. } = &question.answer_type else {
             panic!("expected finding choices")
         };
