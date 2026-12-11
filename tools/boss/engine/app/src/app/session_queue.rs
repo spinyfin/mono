@@ -512,6 +512,10 @@ pub(super) struct SessionSink {
     #[builder(skip)]
     wakers: SinkWakers,
     shutdown: StdMutex<Option<oneshot::Sender<()>>>,
+    /// Why the session was shut down, recorded by the first
+    /// [`Self::trigger_shutdown`] so the teardown log names the cause.
+    #[builder(default)]
+    shutdown_reason: StdMutex<Option<super::session_end::SessionEndReason>>,
     /// In-flight population-timing traces for this session, keyed by the
     /// envelope `request_id`. The `get_work_tree` handler stashes a partial
     /// trace here (decode + DB + assemble segments) right before enqueueing
@@ -590,8 +594,7 @@ impl SessionSink {
                 self.wakers.writer.notify_one()
             }
             EnqueueOutcome::Slow => {
-                self.close();
-                self.trigger_shutdown();
+                self.shutdown_with_reason(super::session_end::SessionEndReason::SlowConsumer);
             }
             EnqueueOutcome::Closed => {}
         }
@@ -647,10 +650,38 @@ impl SessionSink {
         self.wakers.writer.notify_one();
     }
 
-    pub(super) fn trigger_shutdown(&self) {
+    /// Record `reason` unless an earlier shutdown already did.
+    fn record_shutdown_reason(&self, reason: super::session_end::SessionEndReason) {
+        self.shutdown_reason
+            .lock()
+            .expect("shutdown reason lock poisoned")
+            .get_or_insert(reason);
+    }
+
+    /// Stop the session's reader loop. Only the first call records its
+    /// `reason`; later calls (for example the writer task's exit path after a
+    /// write failure already shut the session down) are no-ops.
+    pub(super) fn trigger_shutdown(&self, reason: super::session_end::SessionEndReason) {
+        self.record_shutdown_reason(reason);
         if let Some(tx) = self.shutdown.lock().expect("shutdown lock poisoned").take() {
             let _ = tx.send(());
         }
+    }
+
+    /// Close the outbound queue and stop the reader loop for `reason`. The
+    /// reason is recorded before the queue is closed: closing wakes the
+    /// writer task, which can drain and fall back to
+    /// `SessionEndReason::WriterStopped` on another thread, and the first
+    /// recorded reason must be the one that initiated the shutdown.
+    pub(super) fn shutdown_with_reason(&self, reason: super::session_end::SessionEndReason) {
+        self.record_shutdown_reason(reason);
+        self.close();
+        self.trigger_shutdown(reason);
+    }
+
+    /// The reason recorded by the first [`Self::trigger_shutdown`], if any.
+    pub(super) fn shutdown_reason(&self) -> Option<super::session_end::SessionEndReason> {
+        *self.shutdown_reason.lock().expect("shutdown reason lock poisoned")
     }
 
     /// Pop an available envelope without waiting for a producer.
@@ -915,8 +946,7 @@ impl TopicBroker {
 
         for (session_id, sink) in slow {
             sink.log_stuck(&session_id, "outbound queue full", Some(topic));
-            sink.close();
-            sink.trigger_shutdown();
+            sink.shutdown_with_reason(super::session_end::SessionEndReason::SlowConsumer);
             self.remove_session(&session_id).await;
         }
     }

@@ -2362,9 +2362,11 @@ mod dispatch;
 mod frontend_connection;
 mod read_admission;
 mod read_freshness;
+mod session_end;
 mod session_queue;
 mod session_write;
 mod work_tree_loads;
 use broker_publisher::BrokerExecutionPublisher;
+#[cfg(test)]
 use frontend_connection::handle_frontend_connection;
 use session_queue::*;

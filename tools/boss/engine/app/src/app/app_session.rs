@@ -163,8 +163,7 @@ impl ServerState {
                 if outcome == EnqueueOutcome::Slow {
                     sink.log_stuck(&session_id, "priority queue full", None);
                 }
-                sink.close();
-                sink.trigger_shutdown();
+                sink.shutdown_with_reason(super::session_end::SessionEndReason::AppSessionWedged);
                 return Err(SendToAppError::SessionWedged);
             }
             (request_id, sink)

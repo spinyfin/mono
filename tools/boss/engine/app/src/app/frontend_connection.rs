@@ -9,17 +9,45 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::oneshot;
 
+use super::session_end::{SessionEndReason, peer_tier};
 use super::{
     Dispatch, ServerState, SessionSink, board_progress, coordinator_handoff, dispatch, frontend_metrics,
-    read_admission, read_error_is_peer_disconnect, sanitize_event_for_worker, send_push, send_response, variant_name,
+    read_admission, sanitize_event_for_worker, send_push, send_response, variant_name,
 };
 
+#[cfg(test)]
 pub(super) async fn handle_frontend_connection(
     stream: UnixStream,
     server_state: Arc<ServerState>,
     peer_pid: Option<libc::pid_t>,
 ) -> Result<()> {
-    tracing::info!("frontend connected");
+    let peer_process = super::session_end::peer_process_name(peer_pid);
+    handle_frontend_connection_named(stream, server_state, peer_pid, peer_process).await
+}
+
+/// Like [`handle_frontend_connection`], with the peer's process name already
+/// resolved by the caller. The accept loop resolves it immediately beside the
+/// pid so a short-lived peer is still attributable.
+pub(super) async fn handle_frontend_connection_named(
+    stream: UnixStream,
+    server_state: Arc<ServerState>,
+    peer_pid: Option<libc::pid_t>,
+    peer_process: Option<String>,
+) -> Result<()> {
+    serve_frontend_connection(stream, server_state, peer_pid, peer_process)
+        .await
+        .1
+}
+
+/// Serve one frontend connection to completion, returning why the session
+/// ended alongside the outcome of the read loop.
+pub(super) async fn serve_frontend_connection(
+    stream: UnixStream,
+    server_state: Arc<ServerState>,
+    peer_pid: Option<libc::pid_t>,
+    peer_process: Option<String>,
+) -> (SessionEndReason, Result<()>) {
+    let connected_at = Instant::now();
     let work_db = server_state.work_db.clone();
     let session_id = server_state.allocate_session_id();
 
@@ -34,6 +62,17 @@ pub(super) async fn handle_frontend_connection(
     // keeps `User` tier — the same fail-open direction `PeerClass::Other`
     // documents for broken lineage.
     let peer_class = server_state.classify_peer(peer_pid);
+    // Every frontend client logs here, not just the app: each `boss` CLI
+    // invocation is its own connection. The peer's pid, process name and
+    // tier are what tell a CLI burst apart from an app reconnect loop.
+    let tier = peer_tier(&peer_class);
+    tracing::info!(
+        session_id = %session_id,
+        peer_pid = ?peer_pid,
+        peer_process = peer_process.as_deref().unwrap_or("<unknown>"),
+        peer_tier = tier,
+        "frontend connected",
+    );
     if let Some(run_id) = peer_class.worker_run_id() {
         tracing::debug!(
             session_id = %session_id,
@@ -163,9 +202,9 @@ pub(super) async fn handle_frontend_connection(
             }
         }
         // Make sure the reader loop wakes if we exited from a write failure
-        // rather than an explicit shutdown.
-        writer_sink.close();
-        writer_sink.trigger_shutdown();
+        // rather than an explicit shutdown. A write failure already recorded
+        // its own reason; this only names the exit when nothing else did.
+        writer_sink.shutdown_with_reason(SessionEndReason::WriterStopped);
     });
 
     // Every exit from the read loop — EOF, peer disconnect, or a genuine
@@ -173,11 +212,11 @@ pub(super) async fn handle_frontend_connection(
     // the session registered with the broker (and, for the app, as the live
     // app session) with nobody left to drain it.
     let mut read_failure: Option<anyhow::Error> = None;
-    loop {
+    let mut requests: u64 = 0;
+    let end_reason = loop {
         let line_result = tokio::select! {
             _ = &mut shutdown_rx => {
-                tracing::info!(session_id = %session_id, "session shutdown triggered");
-                break;
+                break sink.shutdown_reason().unwrap_or(SessionEndReason::WriterStopped);
             }
             // Stop reading requests while the outbound lane is nearly full so
             // replies are never evicted for a client that is not draining.
@@ -191,14 +230,15 @@ pub(super) async fn handle_frontend_connection(
         };
         let line = match line_result {
             Ok(Some(line)) => line,
-            Ok(None) => break,
-            Err(error) if read_error_is_peer_disconnect(&error) => {
-                tracing::info!(session_id = %session_id, %error, "peer closed the socket with frames unread; ending session");
-                break;
-            }
+            Ok(None) => break SessionEndReason::PeerClosed,
             Err(error) => {
-                read_failure = Some(anyhow::Error::new(error).context("socket read failed"));
-                break;
+                let reason = SessionEndReason::from_read_error(&error);
+                if reason == SessionEndReason::PeerReset {
+                    tracing::info!(session_id = %session_id, %error, "peer closed the socket with frames unread; ending session");
+                } else {
+                    read_failure = Some(anyhow::Error::new(error).context("socket read failed"));
+                }
+                break reason;
             }
         };
         // Population-timing window opens at line receipt, before decode, so
@@ -222,6 +262,7 @@ pub(super) async fn handle_frontend_connection(
             }
         };
         let decode_ms = boss_metrics::population_timing::elapsed_ms(decode_start);
+        requests += 1;
         let request_id = envelope.request_id.clone();
         let request = envelope.payload;
         if let FrontendRequest::MergeWhenReady { work_item_id, .. } = &request {
@@ -382,9 +423,21 @@ pub(super) async fn handle_frontend_connection(
         } else {
             dispatch_fut.await;
         }
-    }
+    };
 
-    tracing::info!(session_id = %session_id, "frontend connection reader loop exited; tearing down session");
+    // One line per session end, carrying the same peer identity as the
+    // connect line so the pair can be joined on `session_id`.
+    tracing::info!(
+        session_id = %session_id,
+        peer_pid = ?peer_pid,
+        peer_process = peer_process.as_deref().unwrap_or("<unknown>"),
+        peer_tier = tier,
+        reason = end_reason.as_str(),
+        engine_initiated = end_reason.engine_initiated(),
+        duration_ms = connected_at.elapsed().as_millis() as u64,
+        requests,
+        "frontend disconnected",
+    );
     let dropped_topics = server_state.topic_broker.remove_session(&session_id).await;
     // A disconnected viewer must not keep a remote pane capture alive. A
     // session that never watched a pane is not worth waking anyone for.
@@ -398,5 +451,5 @@ pub(super) async fn handle_frontend_connection(
     server_state.drop_app_session_if_matches(&session_id).await;
     sink.close();
     let _ = writer_task.await;
-    read_failure.map_or(Ok(()), Err)
+    (end_reason, read_failure.map_or(Ok(()), Err))
 }

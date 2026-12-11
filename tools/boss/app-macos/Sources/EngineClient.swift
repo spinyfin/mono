@@ -90,13 +90,30 @@ final class EngineClient: @unchecked Sendable {
     /// consumed, since the unscanned region starts over from the new front.
     private var unscannedPrefixLength = 0
     private var shouldReconnect = false
-    /// Consecutive reconnect attempts since the last completed
-    /// `RegisterAppSession` handshake, used to index `reconnectDelays`.
-    /// Reset to 0 once `app_session_registered` arrives (and on
-    /// `start()`/`stop()`) so a fresh session always begins at the
-    /// shortest delay. Deliberately NOT reset on the raw socket `.ready`
-    /// state — see the reset site for why.
+    /// Consecutive reconnect attempts since the last *stable* session, used
+    /// to index `reconnectDelays`. Reset to 0 on `start()`/`stop()`, and on
+    /// disconnect only when the dropped connection had completed the
+    /// `RegisterAppSession` handshake at least `stableSessionInterval`
+    /// earlier (see `attemptAfterDisconnect`). Deliberately NOT reset on the
+    /// raw socket `.ready` state, nor the moment `app_session_registered`
+    /// arrives: a session that registers and is then dropped straight away
+    /// (an undecodable frame, an evicted session) would otherwise restart at
+    /// the shortest delay every cycle and reconnect twice a second forever,
+    /// re-running the full start-up reads each time.
     private var reconnectAttempt = 0
+    /// When the current connection completed `RegisterAppSession`; `nil`
+    /// until it does. Socket queue only.
+    private var sessionRegisteredAt: Date?
+    /// How long a registered session must stay up before its loss counts as
+    /// a fresh failure (backoff restarts at the shortest delay) rather than
+    /// the next step of an ongoing reconnect loop.
+    static let stableSessionInterval: TimeInterval = 10
+    /// Upward-only jitter applied to each `reconnectDelays` step: the delay
+    /// is drawn from `[base, base * (1 + reconnectJitterFraction)]`. Spreads
+    /// reconnects from clients that dropped together without ever retrying
+    /// sooner than the schedule, and keeps each step strictly longer than
+    /// the previous one's maximum.
+    static let reconnectJitterFraction: Double = 0.25
     /// Backoff schedule for `scheduleReconnect()`, indexed by
     /// `reconnectAttempt` and clamped to the last entry once exhausted —
     /// mirrors the escalating-schedule shape `boss-event`'s
@@ -104,7 +121,25 @@ final class EngineClient: @unchecked Sendable {
     /// engine" problem, tuned for a long-lived session instead of a
     /// short-lived CLI invocation. Without backoff a wedged/restarting
     /// engine gets hammered with a fresh connect attempt every second.
-    private static let reconnectDelays: [TimeInterval] = [0.5, 1, 2, 4, 8, 15, 30]
+    static let reconnectDelays: [TimeInterval] = [0.5, 1, 2, 4, 8, 15, 30]
+
+    /// The jittered delay before reconnect attempt `attempt` (0-based).
+    /// `unitRandom` is a uniform draw in `[0, 1]`, injected so tests can pin
+    /// the bounds. Bounded above by the last step plus its jitter.
+    static func reconnectDelay(attempt: Int, unitRandom: Double) -> TimeInterval {
+        let base = reconnectDelays[min(max(attempt, 0), reconnectDelays.count - 1)]
+        let draw = min(max(unitRandom, 0), 1)
+        return base * (1 + reconnectJitterFraction * draw)
+    }
+
+    /// The backoff step to use after a disconnect. Only a session that was
+    /// registered for at least `stableSessionInterval` resets the backoff;
+    /// anything shorter — never registered, or dropped right after
+    /// registering — keeps escalating.
+    static func attemptAfterDisconnect(current: Int, registeredFor: TimeInterval?) -> Int {
+        guard let registeredFor, registeredFor >= stableSessionInterval else { return current }
+        return 0
+    }
     /// Guards against double-scheduling: a single dropped connection can
     /// reach `scheduleReconnect()` twice (once from the state handler's
     /// terminal state, once from the receive loop's EOF/error path), and
@@ -204,13 +239,25 @@ final class EngineClient: @unchecked Sendable {
             self.reconnectAttempt = 0
             self.reconnectScheduled = false
             self.reconnectGeneration &+= 1
-            self.closeConnection()
+            self.closeConnection(reason: "client stopped")
         }
     }
 
     /// A byte stream and its scan cursor belong to exactly one connection.
-    private func closeConnection() {
+    /// `reason` says why the connection is going away; it is logged at
+    /// `notice` (persisted in the unified log) so a reconnect loop can be
+    /// diagnosed after the fact.
+    private func closeConnection(reason: String) {
         guard let oldConnection = connection, terminate(oldConnection, generation: connectionGeneration) else { return }
+        let registeredFor = sessionRegisteredAt.map { Date().timeIntervalSince($0) }
+        sessionRegisteredAt = nil
+        reconnectAttempt = Self.attemptAfterDisconnect(current: reconnectAttempt, registeredFor: registeredFor)
+        let registeredForText = registeredFor.map { String(format: "%.1f", $0) } ?? "never"
+        let reachedReady = reachedReady
+        let attempt = reconnectAttempt
+        Self.log.notice(
+            "engine connection closed: reason=\(reason, privacy: .public) reached_ready=\(reachedReady, privacy: .public) registered_for_s=\(registeredForText, privacy: .public) reconnect_attempt=\(attempt, privacy: .public)"
+        )
         oldConnection.cancel()
         reachableState.withLock { $0 = false }
         if !buffer.isEmpty {
@@ -251,9 +298,9 @@ final class EngineClient: @unchecked Sendable {
                 self.flushQueuedReads()
             case .waiting(let error), .failed(let error):
                 self.emit(.transportError(message: "socket failed: \(error.localizedDescription)"))
-                self.closeConnection()
+                self.closeConnection(reason: "socket failed: \(error.localizedDescription)")
             case .cancelled:
-                self.closeConnection()
+                self.closeConnection(reason: "connection cancelled")
             default:
                 break
             }
@@ -648,7 +695,7 @@ final class EngineClient: @unchecked Sendable {
                     // Teardown reports unanswered writes as uncertain, never replayable.
                     guard self.connection === connection else { return }
                     self.emit(.transportError(message: "socket send failed: \(error.localizedDescription)"))
-                    self.closeConnection()
+                    self.closeConnection(reason: "send failed: \(error.localizedDescription)")
                 }
             })
             return envelopeRequestId
@@ -681,7 +728,7 @@ final class EngineClient: @unchecked Sendable {
 
             if let error {
                 self.emit(.transportError(message: "socket receive failed: \(error.localizedDescription)"))
-                self.closeConnection()
+                self.closeConnection(reason: "receive failed: \(error.localizedDescription)")
                 return
             }
 
@@ -704,7 +751,7 @@ final class EngineClient: @unchecked Sendable {
             }
 
             if isComplete {
-                self.closeConnection()
+                self.closeConnection(reason: "engine closed the connection")
                 return
             }
 
@@ -787,7 +834,7 @@ final class EngineClient: @unchecked Sendable {
             rejectedDecodeGeneration = generation
             queue.async { [weak self] in
                 guard let self, self.connectionGeneration == generation else { return }
-                self.closeConnection()
+                self.closeConnection(reason: "invalid frame from engine")
             }
             return
         }
@@ -1076,14 +1123,18 @@ final class EngineClient: @unchecked Sendable {
             let message = payload["message"] as? String ?? "unknown engine error"
             emit(.error(message: message, requestId: envelopeRequestId))
         case "app_session_registered":
-            // Only a completed handshake counts as "recovered" — resetting
-            // on the raw socket `.ready` state instead would let a session
-            // that connects but is immediately evicted again (e.g. a
-            // trust-check rejection, or the engine tearing down a session
-            // it can't register) hot-loop reconnects at the shortest delay
-            // forever instead of backing off.
-            // `reconnectAttempt` is confined to `queue`; decode runs elsewhere.
-            queue.async { [weak self] in self?.reconnectAttempt = 0 }
+            // Only a completed handshake that then stays up counts as
+            // "recovered": record when it happened, and let the disconnect
+            // path decide (`attemptAfterDisconnect`) whether the session was
+            // stable long enough to restart the backoff. Resetting here would
+            // let a session that registers and is immediately dropped again
+            // hot-loop reconnects at the shortest delay forever.
+            // Socket state is confined to `queue`; decode runs elsewhere.
+            let registeredGeneration = decodingGeneration
+            queue.async { [weak self] in
+                guard let self, self.connectionGeneration == registeredGeneration, self.connection != nil else { return }
+                self.sessionRegisteredAt = Date()
+            }
             emit(.appSessionRegistered)
         case "engine_pool_config":
             let workerSlots = (payload["worker_slots"] as? NSNumber)?.intValue ?? 8
@@ -2138,7 +2189,12 @@ final class EngineClient: @unchecked Sendable {
         }
         reconnectScheduled = true
 
-        let delay = Self.reconnectDelays[min(reconnectAttempt, Self.reconnectDelays.count - 1)]
+        let delay = Self.reconnectDelay(attempt: reconnectAttempt, unitRandom: Double.random(in: 0...1))
+        let attempt = reconnectAttempt
+        let delayText = String(format: "%.2f", delay)
+        Self.log.notice(
+            "engine reconnect scheduled: attempt=\(attempt, privacy: .public) delay_s=\(delayText, privacy: .public)"
+        )
         reconnectAttempt += 1
         let generation = reconnectGeneration
 
