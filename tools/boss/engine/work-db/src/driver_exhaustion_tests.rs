@@ -1915,8 +1915,138 @@ fn hard_auth_refusal_reprobes_after_expiry_without_clearing_weekly_quota_notice(
     assert_eq!(exhaustion["claude"].until_epoch_s, ninety_eight_hours);
 }
 
+/// The configured split from the reported incident: Codex 60, Kiro 30,
+/// Antigravity (Claude) 10, every other share 0.
+fn incident_split() -> boss_protocol::DriverTrafficSplit {
+    boss_protocol::DriverTrafficSplit {
+        claude: 0,
+        codex: 60,
+        grok: 0,
+        agy: 0,
+        agy_3p: 10,
+        kiro: 30,
+    }
+}
+
+fn incident_gemini_refusal(reset: i64) -> ProviderLimitSignal {
+    ProviderLimitSignal {
+        kind: ProviderLimitKind::QuotaExhausted,
+        provider_message:
+            "transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 46h31m1s.".into(),
+        reset_epoch_s: Some(reset),
+        retry_after_secs: None,
+    }
+}
+
+fn assert_driver_held(db: &WorkDb, driver: &str, until: i64) {
+    let conn = db.connect().unwrap();
+    let err = available_drivers(&conn, &[driver], None).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<DriverAllocationWait>().unwrap().until_epoch_s,
+        until,
+        "{driver} must stay held on its own exhausted bucket",
+    );
+}
+
+fn assert_driver_available(db: &WorkDb, driver: &str) {
+    let conn = db.connect().unwrap();
+    assert_eq!(
+        available_drivers(&conn, &[driver], None).unwrap().available,
+        vec![driver]
+    );
+}
+
 #[test]
-fn pinned_zero_share_agy_3p_run_is_withheld_while_agy_hold_is_active() {
+fn agy_failed_run_gemini_exhaustion_leaves_agy_3p_in_effective_routing() {
+    let (_dir, db) = open_db();
+    let observed = now();
+    let reset = observed + 46 * 3600;
+    db.set_driver_traffic_split(incident_split()).unwrap();
+    {
+        let conn = db.connect().unwrap();
+        record_exhaustion(
+            &conn,
+            boss_protocol::DRIVER_SLUG_AGY,
+            "agy-gemini-run",
+            &incident_gemini_refusal(reset),
+            observed,
+        )
+        .unwrap();
+    }
+
+    assert_driver_held(&db, boss_protocol::DRIVER_SLUG_AGY, reset);
+    assert_driver_available(&db, boss_protocol::DRIVER_SLUG_AGY_3P);
+
+    let availability = db.driver_availability().unwrap();
+    let effective = availability.effective.unwrap();
+    assert_eq!(
+        (effective.codex, effective.kiro, effective.agy_3p, effective.agy),
+        (60, 30, 10, 0),
+        "an agy Gemini hold must not remove agy-3p from effective routing",
+    );
+    assert!(
+        availability
+            .blocked
+            .iter()
+            .all(|block| block.driver != boss_protocol::DRIVER_SLUG_AGY_3P),
+        "{:?}",
+        availability.blocked,
+    );
+    assert!(
+        availability
+            .exclusions
+            .iter()
+            .any(|line| line.starts_with("agy excluded: quota exhausted until ")),
+        "{:?}",
+        availability.exclusions,
+    );
+    assert!(
+        !availability
+            .exclusions
+            .iter()
+            .any(|line| line.starts_with("agy-3p excluded")),
+        "{:?}",
+        availability.exclusions,
+    );
+}
+
+#[test]
+fn agy_3p_failed_run_exhaustion_leaves_agy_in_effective_routing() {
+    let (_dir, db) = open_db();
+    let observed = now();
+    let reset = observed + 3600;
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::with_agy_3p(0, 0, 0, 50, 50))
+        .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        record_exhaustion(
+            &conn,
+            boss_protocol::DRIVER_SLUG_AGY_3P,
+            "agy-3p-claude-run",
+            &quota(Some(reset)),
+            observed,
+        )
+        .unwrap();
+    }
+
+    assert_driver_held(&db, boss_protocol::DRIVER_SLUG_AGY_3P, reset);
+    assert_driver_available(&db, boss_protocol::DRIVER_SLUG_AGY);
+
+    let availability = db.driver_availability().unwrap();
+    let effective = availability.effective.unwrap();
+    assert_eq!((effective.agy, effective.agy_3p), (100, 0));
+    assert!(
+        availability
+            .exclusions
+            .iter()
+            .any(|line| line.starts_with("agy-3p excluded: quota exhausted until ")),
+        "{:?}",
+        availability.exclusions,
+    );
+}
+
+#[test]
+fn pinned_zero_share_agy_3p_run_dispatches_while_agy_gemini_bucket_is_exhausted() {
     let (_dir, db) = open_db();
     let observed = now();
     let reset = observed + 3600;
@@ -1925,44 +2055,16 @@ fn pinned_zero_share_agy_3p_run_is_withheld_while_agy_hold_is_active() {
         0,
         "agy-3p starts at 0% share",
     );
-
-    let agy_exhausted = boss_protocol::DriverQuotaSnapshot {
-        entries: vec![boss_protocol::DriverQuotaEntry {
-            driver: boss_protocol::DRIVER_SLUG_AGY.into(),
-            observed_at_epoch_s: observed,
-            outcome: boss_protocol::DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading::from_windows(
-                vec![
-                    boss_protocol::DriverQuotaLimit::builder()
-                        .id("gemini-weekly")
-                        .label("weekly")
-                        .model_group("Gemini Models")
-                        .applies_to_dispatch(true)
-                        .used_percent(100.0)
-                        .window(boss_protocol::DriverQuotaWindow::Weekly)
-                        .resets_at_epoch_s(reset)
-                        .source("agy --print /usage")
-                        .build(),
-                    boss_protocol::DriverQuotaLimit::builder()
-                        .id("3p-weekly")
-                        .label("weekly")
-                        .model_group("Claude and GPT models")
-                        .applies_to_dispatch(false)
-                        .used_percent(10.0)
-                        .window(boss_protocol::DriverQuotaWindow::Weekly)
-                        .resets_at_epoch_s(reset)
-                        .source("agy --print /usage")
-                        .build(),
-                ],
-                0,
-            )),
-        }],
-        generated_at_epoch_s: Some(observed),
-        ..Default::default()
-    };
-    assert!(db.record_quota_snapshot(&agy_exhausted, observed).unwrap());
+    let snapshot = agy_fanout_snapshot(
+        observed,
+        vec![agy_limit("gemini-weekly", "Gemini Models", 100.0, reset, true)],
+        vec![agy_limit("3p-weekly", "Claude and GPT models", 71.3, reset, true)],
+    );
+    assert!(db.record_quota_snapshot(&snapshot, observed).unwrap());
+    assert_driver_held(&db, boss_protocol::DRIVER_SLUG_AGY, reset);
 
     let product = create_test_product(&db);
-    let chore = create_test_chore_manual(&db, &product.id, "pinned agy-3p withheld by agy hold");
+    let chore = create_test_chore_manual(&db, &product.id, "pinned agy-3p during agy hold");
     db.connect()
         .unwrap()
         .execute("UPDATE tasks SET driver='agy-3p' WHERE id=?1", [&chore.id])
@@ -1970,72 +2072,10 @@ fn pinned_zero_share_agy_3p_run_is_withheld_while_agy_hold_is_active() {
     let exec = create_ready_chore_execution(&db, &chore.id);
     let loaded = db.get_execution(&exec.id).unwrap();
     assert!(
-        loaded.dispatch_wait_reason.as_deref().unwrap().contains("agy-3p"),
-        "zero-share pinned agy-3p execution must be parked while agy hold is active: {:?}",
+        loaded.dispatch_not_before.is_none(),
+        "a pinned agy-3p execution must not park on the agy Gemini hold: {:?}",
         loaded.dispatch_wait_reason,
     );
-    assert_eq!(loaded.dispatch_not_before.as_deref(), Some(reset.to_string().as_str()));
-
-    {
-        let conn = db.connect().unwrap();
-        let err = available_drivers(&conn, &[boss_protocol::DRIVER_SLUG_AGY_3P], None).unwrap_err();
-        assert_eq!(err.downcast_ref::<DriverAllocationWait>().unwrap().until_epoch_s, reset);
-    }
-
-    // Even if agy-3p is funded in the configured split, effective routing must
-    // exclude it while the conservative agy gate is active.
-    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit::with_agy_3p(0, 50, 0, 0, 50))
-        .unwrap();
-    let availability = db.driver_availability().unwrap();
-    assert_eq!(availability.effective.unwrap().claude, 100);
-    assert_eq!(availability.effective.unwrap().agy_3p, 0);
-    assert!(
-        availability
-            .exclusions
-            .iter()
-            .any(|line| line.starts_with("agy-3p excluded: gated by agy quota hold until ")),
-        "{:?}",
-        availability.exclusions,
-    );
-
-    // Once agy recovers, the parked pinned agy-3p execution is unparked.
-    let recovered = observed + 10;
-    let agy_healthy = boss_protocol::DriverQuotaSnapshot {
-        entries: vec![boss_protocol::DriverQuotaEntry {
-            driver: boss_protocol::DRIVER_SLUG_AGY.into(),
-            observed_at_epoch_s: recovered,
-            outcome: boss_protocol::DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading::from_windows(
-                vec![
-                    boss_protocol::DriverQuotaLimit::builder()
-                        .id("gemini-weekly")
-                        .label("weekly")
-                        .model_group("Gemini Models")
-                        .applies_to_dispatch(true)
-                        .used_percent(15.0)
-                        .window(boss_protocol::DriverQuotaWindow::Weekly)
-                        .resets_at_epoch_s(reset)
-                        .source("agy --print /usage")
-                        .build(),
-                    boss_protocol::DriverQuotaLimit::builder()
-                        .id("3p-weekly")
-                        .label("weekly")
-                        .model_group("Claude and GPT models")
-                        .applies_to_dispatch(false)
-                        .used_percent(10.0)
-                        .window(boss_protocol::DriverQuotaWindow::Weekly)
-                        .resets_at_epoch_s(reset)
-                        .source("agy --print /usage")
-                        .build(),
-                ],
-                0,
-            )),
-        }],
-        generated_at_epoch_s: Some(recovered),
-        ..Default::default()
-    };
-    assert!(db.record_quota_snapshot(&agy_healthy, recovered).unwrap());
-    let unparked = db.get_execution(&exec.id).unwrap();
-    assert!(unparked.dispatch_not_before.is_none());
     assert_eq!(
         db.get_execution_driver_decision(&exec.id)
             .unwrap()
@@ -2113,13 +2153,8 @@ fn gemini_exhaustion_does_not_write_an_agy_3p_quota_read_hold() {
         !entries.contains_key(boss_protocol::DRIVER_SLUG_AGY_3P),
         "gemini windows must not create an agy-3p quota-read hold"
     );
-    let conn = db.connect().unwrap();
-    let err = available_drivers(&conn, &[boss_protocol::DRIVER_SLUG_AGY_3P], None).unwrap_err();
-    assert_eq!(
-        err.downcast_ref::<DriverAllocationWait>().unwrap().until_epoch_s,
-        reset,
-        "conservative overlay still withholds agy-3p while agy is held"
-    );
+    assert_driver_held(&db, boss_protocol::DRIVER_SLUG_AGY, reset);
+    assert_driver_available(&db, boss_protocol::DRIVER_SLUG_AGY_3P);
 }
 
 #[test]
@@ -2263,8 +2298,8 @@ fn expired_agy_hold_does_not_serialize_or_clear_on_agy_3p_claims() {
         original_agy,
     );
 
-    // An agy-owned claim reserves the agy probe, gates agy-3p while in-flight,
-    // and clears the agy entry when its own probe exits.
+    // An agy-owned claim reserves the agy probe, leaves agy-3p claimable
+    // while in-flight, and clears the agy entry when its own probe exits.
     let agy_task = create_test_chore_manual(&db, &product.id, "pinned agy probe");
     db.connect()
         .unwrap()
@@ -2279,17 +2314,14 @@ fn expired_agy_hold_does_not_serialize_or_clear_on_agy_3p_claims() {
     assert_eq!(agy_owned.probe_execution_id.as_deref(), Some(agy_exec.id.as_str()));
     assert!(agy_owned.until_epoch_s > now());
 
-    // While the agy-owned probe is in-flight, agy-3p is gated by it.
+    // The agy-owned probe tests only the Gemini bucket, so agy-3p is not gated by it.
     assert_eq!(
         db.claim_execution_for_dispatch(&fourth.id).unwrap(),
-        DispatchClaimOutcome::Rejected,
-        "in-flight agy probe must still gate agy-3p",
+        DispatchClaimOutcome::Won,
+        "an in-flight agy probe must not gate agy-3p",
     );
-    assert!(
-        db.check_provider_before_launch(&fourth.id, boss_protocol::DRIVER_SLUG_AGY_3P)
-            .is_err(),
-        "agy-3p must fail launch recheck while an agy-owned probe is in-flight",
-    );
+    db.check_provider_before_launch(&fourth.id, boss_protocol::DRIVER_SLUG_AGY_3P)
+        .expect("agy-3p must pass launch recheck while an agy-owned probe is in-flight");
 
     clear_own_probe(&db.connect().unwrap(), boss_protocol::DRIVER_SLUG_AGY, &agy_exec.id).unwrap();
     assert!(
@@ -2300,65 +2332,48 @@ fn expired_agy_hold_does_not_serialize_or_clear_on_agy_3p_claims() {
 }
 
 #[test]
-fn driver_availability_uses_binding_inherited_deadline_when_agy_outlasts_agy_3p() {
+fn each_antigravity_slug_is_held_until_its_own_bucket_resets() {
     let (_dir, db) = open_db();
     let observed = now();
     let shorter_3p_reset = observed + 600;
     let longer_agy_reset = observed + 3600;
-    let snapshot = boss_protocol::DriverQuotaSnapshot {
-        entries: vec![boss_protocol::DriverQuotaEntry {
-            driver: boss_protocol::DRIVER_SLUG_AGY.into(),
-            observed_at_epoch_s: observed,
-            outcome: boss_protocol::DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading::from_windows(
-                vec![
-                    boss_protocol::DriverQuotaLimit::builder()
-                        .id("gemini-weekly")
-                        .label("weekly")
-                        .model_group("Gemini Models")
-                        .applies_to_dispatch(true)
-                        .used_percent(100.0)
-                        .window(boss_protocol::DriverQuotaWindow::Weekly)
-                        .resets_at_epoch_s(longer_agy_reset)
-                        .source("agy --print /usage")
-                        .build(),
-                    boss_protocol::DriverQuotaLimit::builder()
-                        .id("3p-5h")
-                        .label("5h")
-                        .model_group("Claude and GPT models")
-                        .applies_to_dispatch(false)
-                        .used_percent(100.0)
-                        .window(boss_protocol::DriverQuotaWindow::from_minutes(300))
-                        .resets_at_epoch_s(shorter_3p_reset)
-                        .source("agy --print /usage")
-                        .build(),
-                ],
-                0,
-            )),
-        }],
-        generated_at_epoch_s: Some(observed),
-        ..Default::default()
-    };
+    let snapshot = agy_fanout_snapshot(
+        observed,
+        vec![agy_limit(
+            "gemini-weekly",
+            "Gemini Models",
+            100.0,
+            longer_agy_reset,
+            true,
+        )],
+        vec![agy_limit(
+            "3p-5h",
+            "Claude and GPT models",
+            100.0,
+            shorter_3p_reset,
+            true,
+        )],
+    );
     assert!(db.record_quota_snapshot(&snapshot, observed).unwrap());
 
-    {
-        let conn = db.connect().unwrap();
-        let dispatch_wait = available_drivers(&conn, &[boss_protocol::DRIVER_SLUG_AGY_3P], None)
-            .unwrap_err()
-            .downcast::<DriverAllocationWait>()
-            .unwrap();
-        assert_eq!(dispatch_wait.until_epoch_s, longer_agy_reset);
-    }
+    assert_driver_held(&db, boss_protocol::DRIVER_SLUG_AGY, longer_agy_reset);
+    assert_driver_held(&db, boss_protocol::DRIVER_SLUG_AGY_3P, shorter_3p_reset);
 
-    let expected_until = boss_engine_utils::iso8601::format_epoch_iso8601(longer_agy_reset);
     let availability = db.driver_availability().unwrap();
-    assert!(
-        availability
-            .exclusions
-            .iter()
-            .any(|line| line == &format!("agy-3p excluded: gated by agy quota hold until {expected_until}")),
-        "presentation exclusion must match dispatch's binding deadline: {:?}",
-        availability.exclusions,
-    );
+    for (driver, until) in [
+        (boss_protocol::DRIVER_SLUG_AGY, longer_agy_reset),
+        (boss_protocol::DRIVER_SLUG_AGY_3P, shorter_3p_reset),
+    ] {
+        let expected = format!(
+            "{driver} excluded: quota exhausted until {}",
+            boss_engine_utils::iso8601::format_epoch_iso8601(until)
+        );
+        assert!(
+            availability.exclusions.contains(&expected),
+            "presentation exclusion must match dispatch's own-bucket deadline: {:?}",
+            availability.exclusions,
+        );
+    }
 }
 
 #[path = "review_quota_hold_tests.rs"]
