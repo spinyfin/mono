@@ -1,10 +1,11 @@
 //! The per-request replay, admission, and authorization contract.
 //!
-//! Every [`FrontendRequest`] has four independent per-request properties:
+//! Every [`FrontendRequest`] has five independent per-request properties:
 //! whether a request whose outcome is unknown may be sent again (replay),
 //! which engine admission lane it uses, whether a worker session may call it,
-//! and whether a progression session may call it. [`request_contract`] answers
-//! all four for each request.
+//! whether a progression session may call it, and whether an interactive
+//! coordinator session may call it or the action is human-only.
+//! [`request_contract`] answers all five for each request.
 //!
 //! [`request_contract`] is a single exhaustive `match` with no catch-all, so a
 //! new `FrontendRequest` variant does not compile until someone deliberately
@@ -182,6 +183,16 @@ pub enum ProgressionAccess {
     Deny,
 }
 
+/// Whether a coordinator session (`RpcTier::Coordinator`, descendants of
+/// `current_boss_pid` or `current_bg_coordinator_pid`) may execute a request,
+/// or whether the action requires the human directly. Independent of worker
+/// and progression access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoordinatorAccess {
+    Allow,
+    HumanOnly,
+}
+
 /// Everything the client and the engine need to know about a request before
 /// they handle it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +201,7 @@ pub struct RequestContract {
     pub admission: AdmissionLane,
     pub worker: WorkerAccess,
     pub progression: ProgressionAccess,
+    pub coordinator: CoordinatorAccess,
 }
 
 impl RequestContract {
@@ -198,30 +210,76 @@ impl RequestContract {
         admission: AdmissionLane,
         worker: WorkerAccess,
         progression: ProgressionAccess,
+        coordinator: CoordinatorAccess,
     ) -> Self {
         Self {
             replay,
             admission,
             worker,
             progression,
+            coordinator,
         }
     }
 }
 
 const fn bulk_read(worker: WorkerAccess, progression: ProgressionAccess) -> RequestContract {
-    RequestContract::new(ReplayContract::Always, AdmissionLane::Bulk, worker, progression)
+    RequestContract::new(
+        ReplayContract::Always,
+        AdmissionLane::Bulk,
+        worker,
+        progression,
+        CoordinatorAccess::Allow,
+    )
 }
 
 const fn ordered_replayable(worker: WorkerAccess, progression: ProgressionAccess) -> RequestContract {
-    RequestContract::new(ReplayContract::Always, AdmissionLane::Ordered, worker, progression)
+    RequestContract::new(
+        ReplayContract::Always,
+        AdmissionLane::Ordered,
+        worker,
+        progression,
+        CoordinatorAccess::Allow,
+    )
+}
+
+const fn ordered_replayable_human_only(worker: WorkerAccess, progression: ProgressionAccess) -> RequestContract {
+    RequestContract::new(
+        ReplayContract::Always,
+        AdmissionLane::Ordered,
+        worker,
+        progression,
+        CoordinatorAccess::HumanOnly,
+    )
+}
+
+const fn ordered_unreplayable_human_only(worker: WorkerAccess, progression: ProgressionAccess) -> RequestContract {
+    RequestContract::new(
+        ReplayContract::Never,
+        AdmissionLane::Ordered,
+        worker,
+        progression,
+        CoordinatorAccess::HumanOnly,
+    )
 }
 
 const fn bulk_unreplayable(worker: WorkerAccess, progression: ProgressionAccess) -> RequestContract {
-    RequestContract::new(ReplayContract::Never, AdmissionLane::Bulk, worker, progression)
+    RequestContract::new(
+        ReplayContract::Never,
+        AdmissionLane::Bulk,
+        worker,
+        progression,
+        CoordinatorAccess::Allow,
+    )
 }
 
 const fn ordered_unreplayable(worker: WorkerAccess, progression: ProgressionAccess) -> RequestContract {
-    RequestContract::new(ReplayContract::Never, AdmissionLane::Ordered, worker, progression)
+    RequestContract::new(
+        ReplayContract::Never,
+        AdmissionLane::Ordered,
+        worker,
+        progression,
+        CoordinatorAccess::Allow,
+    )
 }
 
 fn guarded_create(force_duplicate: bool, worker: WorkerAccess, progression: ProgressionAccess) -> RequestContract {
@@ -234,6 +292,7 @@ fn guarded_create(force_duplicate: bool, worker: WorkerAccess, progression: Prog
         AdmissionLane::Ordered,
         worker,
         progression,
+        CoordinatorAccess::Allow,
     )
 }
 
@@ -250,7 +309,13 @@ fn update_work_item_worker_access(patch: &WorkItemPatch) -> WorkerAccess {
 /// Cheap local reads still expose runtime state: admission priority does
 /// not grant workers access to pools, health, live status or metrics.
 const fn live_read(worker: WorkerAccess, progression: ProgressionAccess) -> RequestContract {
-    RequestContract::new(ReplayContract::Always, AdmissionLane::Live, worker, progression)
+    RequestContract::new(
+        ReplayContract::Always,
+        AdmissionLane::Live,
+        worker,
+        progression,
+        CoordinatorAccess::Allow,
+    )
 }
 
 #[cfg(test)]
@@ -398,7 +463,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::EvaluateDispatchAdmission { .. } => bulk_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::EvaluateEditorialRules { .. } => bulk_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::ExecutionTranscript { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
-        R::FeatureFlagCleanup { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+        R::FeatureFlagCleanup { .. } => ordered_unreplayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::FindWorkItemsByPr { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
         R::FocusWorkerPane { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::GenerateReviewGuide { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
@@ -431,6 +496,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
             AdmissionLane::Bulk,
             WorkerAccess::Coordinator,
             ProgressionAccess::Deny,
+            CoordinatorAccess::Allow,
         ),
         // Cost and usage reports are operator/coordinator diagnostics, not work context.
         R::GetCostWindowReport { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
@@ -481,6 +547,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
             },
             WorkerAccess::Allow,
             ProgressionAccess::Allow,
+            CoordinatorAccess::Allow,
         ),
         // Product design docs read the product's own repo, already accessible
         // through the worker's shell; this adds no authority over other repos.
@@ -641,13 +708,17 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::SendInputToWorker { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetAutomationPaused { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::SetCiBudget { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::SetCodexSolPercentage { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+        R::SetCodexSolPercentage { .. } => {
+            ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
+        }
         R::SetCoordinatorHandoff { .. } => ordered_replayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::SetDispatchConcurrency { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetDispatchPaused { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
-        R::SetDriverTrafficSplit { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
-        R::SetExperimentState { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
-        R::SetFeatureFlag { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+        R::SetDriverTrafficSplit { .. } => {
+            ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
+        }
+        R::SetExperimentState { .. } => ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny),
+        R::SetFeatureFlag { .. } => ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetHostEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetLiveStatusEnabled { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::SetOffsiteBackup { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
@@ -686,7 +757,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::TrunkStatus => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::UnlinkWorkItemExternalRef { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
         R::UnpopulateProject { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-        R::UnsetFeatureFlag { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+        R::UnsetFeatureFlag { .. } => ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::Unsubscribe { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::UpdateAutomation { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::UpdateDispatchFocus { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
@@ -698,6 +769,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
             AdmissionLane::Ordered,
             update_work_item_worker_access(patch),
             ProgressionAccess::Deny,
+            CoordinatorAccess::Allow,
         ),
         R::VerifyCoordinatorResetRequest { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::WorkerPoolSummary => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),

@@ -78,6 +78,48 @@ async fn production_session_does_not_export_a_socket_path() {
     );
 }
 
+#[tokio::test]
+async fn coordinator_spawn_passes_current_app_pid_and_refreshes_on_reattach() {
+    let (db, tmux, server, dir) = fixture(FakeTmux::new(vec![], None, "0"));
+    let mut initial = spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe);
+    initial.app_pid = Some(13280);
+    let created = ensure_for_attach(&initial).await.unwrap();
+    let create_call = server
+        .calls()
+        .into_iter()
+        .find(|call| call.get(2).map(String::as_str) == Some("new-session"))
+        .expect("expected new-session call");
+    assert!(
+        create_call.windows(2).any(|pair| pair == ["-e", "BOSS_APP_PID=13280"]),
+        "initial spawn must pass BOSS_APP_PID per session: {create_call:?}"
+    );
+
+    let (reattach_tmux, reattach_server) = tmux_for(FakeTmux::new(
+        vec![COORDINATOR_SESSION_NAME],
+        Some(&created.spawn_token),
+        "0",
+    ));
+    let mut reattach = spawn_ctx(&db, &reattach_tmux, &reattach_tmux, "opus", dir.path(), &NoneProbe);
+    reattach.app_pid = Some(96758);
+    ensure_for_attach(&reattach).await.unwrap();
+    assert!(
+        reattach_server.calls().iter().any(|call| {
+            call.get(2..)
+                == Some(
+                    &[
+                        "set-environment".to_owned(),
+                        "-t".to_owned(),
+                        COORDINATOR_SESSION_NAME.to_owned(),
+                        "BOSS_APP_PID".to_owned(),
+                        "96758".to_owned(),
+                    ][..],
+                )
+        }),
+        "re-attach after app restart must refresh session-scoped BOSS_APP_PID for new panes: {:?}",
+        reattach_server.calls()
+    );
+}
+
 // --- coordinator prompt re-read nudge ---
 
 #[tokio::test]

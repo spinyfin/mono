@@ -53,7 +53,8 @@ pub use planner::{
 };
 pub use queued_dispatch::*;
 pub use request_contract::{
-    AdmissionLane, ProgressionAccess, ReplayContract, RequestContract, WorkerAccess, WorkerRedirect, request_contract,
+    AdmissionLane, CoordinatorAccess, ProgressionAccess, ReplayContract, RequestContract, WorkerAccess, WorkerRedirect,
+    request_contract,
 };
 pub use tmux_worker_status::*;
 pub use types::*;

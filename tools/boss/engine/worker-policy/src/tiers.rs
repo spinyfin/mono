@@ -21,13 +21,14 @@ use crate::WorkerVerbDecision;
 ///   gated strictly on app/Boss subtree membership and locked the
 ///   coordinator out whenever it ran from a shell outside both
 ///   (e.g. a tmux pane started before the app launched).
-/// - `BossOnly`: reserved for future control verbs that must reject
-///   worker-pane callers. No live verb uses this tier today; the
-///   `bossctl` verbs that previously gated on it (`probe_run`,
-///   `tail_run_transcript`, `stop_run`) were all downgraded after
-///   they kept locking the coordinator out of legitimate calls. Keep
-///   the tier so any future verb can opt into it explicitly rather
-///   than accidentally inheriting it.
+/// - `BossOnly`: privilege gate for operations reserved to the human/app
+///   and the Boss session (for example `ReapRun`, `RetirePane`). Evaluated
+///   by `authorize_rpc`: admits descendants of `current_boss_pid`, and when
+///   that pid is unregistered, descendants of the app that are not registered
+///   worker shells. This is *not* a verb-policy classification;
+///   [`crate::verb_decision`] treats it as trusted (`Allow`), matching
+///   `User` / `AppOrBoss`. Coordinator HumanOnly verbs use
+///   [`RpcTier::Coordinator`] instead.
 /// - `Worker`: the odd one out — a *classification* rather than a
 ///   privilege level. `authorize_rpc(Worker, peer)` asks "is this
 ///   peer a live worker session?", i.e. does its process ancestry
@@ -43,13 +44,20 @@ use crate::WorkerVerbDecision;
 ///   `authorize_rpc(Worker, ..)` — in the engine core crate's
 ///   `app/trust.rs` it calls `ServerState::classify_peer` once per
 ///   connection, then enforces `Worker` behind the `worker_rpc_tier`
-///   flag and `Progression` unconditionally (`handle_frontend_connection`,
+///   flag, `Progression` unconditionally, and `Coordinator` against
+///   [`boss_protocol::CoordinatorAccess`] (`handle_frontend_connection`,
 ///   `worker_tier_denial`). `authorize_rpc(Worker, ..)` delegates to
 ///   the same `classify_peer` call and exists for handlers or tests
 ///   that want to ask the classification question through the generic
 ///   `authorize_rpc` entry point rather than reaching for
 ///   `classify_peer` directly; it is not itself on the production
 ///   dispatch path.
+/// - `Coordinator`: a classification like `Worker` and `Progression`.
+///   `verb_decision(Coordinator, request)` evaluates
+///   [`boss_protocol::CoordinatorAccess`] so verbs marked
+///   [`boss_protocol::CoordinatorAccess::HumanOnly`] are refused before
+///   dispatch. `authorize_rpc(Coordinator, peer)` asks whether the peer
+///   classifies as an interactive or background coordinator.
 /// - `Progression`: a classification like `Worker`, for a progression
 ///   session (an agent that unblocks stuck work). Its verb surface is
 ///   deny-by-default and smaller than a worker's (each request names an
@@ -60,6 +68,7 @@ pub enum RpcTier {
     User,
     AppOrBoss,
     BossOnly,
+    Coordinator,
     Worker,
     Progression,
 }
@@ -99,7 +108,9 @@ pub fn proposal_kind_decision(tier: RpcTier, kind: ProposalKind) -> WorkerVerbDe
                 format!("proposal kind `{kind}` is not enabled for them."),
                 None,
             ))),
-            RpcTier::Worker | RpcTier::User | RpcTier::AppOrBoss | RpcTier::BossOnly => WorkerVerbDecision::Allow,
+            RpcTier::Worker | RpcTier::User | RpcTier::AppOrBoss | RpcTier::BossOnly | RpcTier::Coordinator => {
+                WorkerVerbDecision::Allow
+            }
         },
         ProposalKind::FollowupTask | ProposalKind::RunDone | ProposalKind::EffortEscalation => {
             WorkerVerbDecision::Allow
@@ -117,7 +128,9 @@ pub fn proposal_kind_decision(tier: RpcTier, kind: ProposalKind) -> WorkerVerbDe
                 verb(),
                 WorkerTierDenialReason::MutatingTaxonomy,
             ))),
-            RpcTier::Progression | RpcTier::User | RpcTier::AppOrBoss | RpcTier::BossOnly => WorkerVerbDecision::Allow,
+            RpcTier::Progression | RpcTier::User | RpcTier::AppOrBoss | RpcTier::BossOnly | RpcTier::Coordinator => {
+                WorkerVerbDecision::Allow
+            }
         },
     }
 }

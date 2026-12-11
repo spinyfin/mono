@@ -414,7 +414,7 @@ mod unverified_local_worker_adoption_tests {
                 }
                 Some("capture-pane") => Ok(ok(String::new())),
                 Some("show-options") => Ok(fail("unknown option")),
-                Some("set-option") => Ok(ok(String::new())),
+                Some("set-option" | "set-environment") => Ok(ok(String::new())),
                 _ => Ok(fail("unsupported tmux command in test")),
             }
         }

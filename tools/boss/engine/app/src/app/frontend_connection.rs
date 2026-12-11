@@ -290,7 +290,7 @@ pub(super) async fn serve_frontend_connection(
         // later cannot slip through unclassified.
         let row_scope_denial = server_state.worker_row_scope_denial(&peer_class, &request);
         if let Some(denial) = server_state
-            .worker_tier_denial(&peer_class, &request)
+            .worker_tier_denial_for_peer(&peer_class, peer_pid, &request)
             .or(row_scope_denial)
             .or_else(|| server_state.coordinator_denial(&peer_class, peer_pid, &request))
         {

@@ -40,6 +40,35 @@ use crate::types::validate_value;
 /// the caller's to destroy.
 const BOSS_SPAWN_TOKEN_ENV: &str = "BOSS_SPAWN_TOKEN";
 
+/// Per-launch `BOSS_*` variables that the macOS app or an engine launcher may
+/// set on `boss-engine` and that must never persist in a long-lived `tmux`
+/// server's global environment across app or engine restarts.
+///
+/// Newly spawned `tmux` clients already strip `BOSS_*` via
+/// [`RealCommandRunner::without_boss_env`], so a freshly started server never
+/// captures them; [`Tmux::start_private_server`] also explicitly unsets them in
+/// the server's global environment so a surviving pre-upgrade `tmux` server is
+/// scrubbed in place without tearing down live sessions.
+pub const PER_LAUNCH_GLOBAL_ENV_UNSETS: [&str; 17] = [
+    "BOSS_APP_PID",
+    "BOSS_ENGINE_STDERR_LOGGING",
+    "BOSS_BIN_DIR",
+    "BOSS_BIN",
+    "BOSS_SOCKET_PATH",
+    "BOSS_EVENTS_SOCKET",
+    "BOSS_DB_PATH",
+    "BOSS_ENGINE_PID_PATH",
+    "BOSS_ENGINE_LOG_PATH",
+    "BOSS_ENGINE_AUDIT_PATH",
+    "BOSS_ENGINE_CONTROL_TOKEN_PATH",
+    "BOSS_ENGINE_CMD",
+    "BOSS_ENGINE_FORCE_RESTART",
+    "BOSS_ENGINE_STOP_ON_EXIT",
+    "BOSS_ENGINE_AUTOSTART",
+    "BOSS_ENGINE_RESTART_BACKOFF_SECONDS",
+    "BOSS_ENGINE_RESTART_MAX_ATTEMPTS",
+];
+
 /// Outcome of a successful [`Tmux::kill_session_verified`] call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KillSessionOutcome {
@@ -212,7 +241,7 @@ impl Tmux {
 
     /// Creates a production controller targeting one explicit private socket.
     pub fn from_path_with_socket(program: impl Into<PathBuf>, socket_path: impl Into<PathBuf>) -> Result<Self> {
-        Self::with_runner_and_socket(program, Arc::new(RealCommandRunner), socket_path)
+        Self::with_runner_and_socket(program, Arc::new(RealCommandRunner::without_boss_env()), socket_path)
     }
 
     /// Creates a controller with an explicit socket, for production and
@@ -252,7 +281,7 @@ impl Tmux {
     /// boot-time drain that adopts or surfaces sessions that survived the
     /// socket relocation. New sessions must not be created on this handle.
     pub fn for_legacy_label_server(program: impl Into<PathBuf>) -> Result<Self> {
-        Self::for_legacy_label_server_with_runner(program, Arc::new(RealCommandRunner))
+        Self::for_legacy_label_server_with_runner(program, Arc::new(RealCommandRunner::without_boss_env()))
     }
 
     /// Test/drain variant of [`Self::for_legacy_label_server`] with an
@@ -424,26 +453,37 @@ impl Tmux {
     /// `history-limit` only affects windows created afterwards, so it must be
     /// set here; `remain-on-exit` lets a dead pane's exit status be observed.
     /// Driver transcripts, not tmux history, are the durable record, so the
-    /// history is bounded at [`PRIVATE_SERVER_HISTORY_LIMIT`].
+    /// history is bounded at [`PRIVATE_SERVER_HISTORY_LIMIT`]. Also clears any
+    /// per-launch `BOSS_*` variables from the server's global environment so
+    /// surviving servers do not hand stale values to later sessions.
     pub async fn start_private_server(&self) -> Result<()> {
-        self.start_server_with_options(&[
-            OptionSetting {
-                scope: OptionScope::Server,
-                option: "exit-empty",
-                value: "off",
-            },
-            OptionSetting {
-                scope: OptionScope::Global,
-                option: "history-limit",
-                value: PRIVATE_SERVER_HISTORY_LIMIT,
-            },
-            OptionSetting {
-                scope: OptionScope::Global,
-                option: "remain-on-exit",
-                value: "on",
-            },
-        ])
-        .await
+        let mut args = self.server_args();
+        args.push("start-server".into());
+        push_option_commands(
+            &mut args,
+            &[
+                OptionSetting {
+                    scope: OptionScope::Server,
+                    option: "exit-empty",
+                    value: "off",
+                },
+                OptionSetting {
+                    scope: OptionScope::Global,
+                    option: "history-limit",
+                    value: PRIVATE_SERVER_HISTORY_LIMIT,
+                },
+                OptionSetting {
+                    scope: OptionScope::Global,
+                    option: "remain-on-exit",
+                    value: "on",
+                },
+            ],
+            true,
+        )?;
+        for name in PER_LAUNCH_GLOBAL_ENV_UNSETS {
+            args.extend([";".into(), "set-environment".into(), "-gu".into(), name.into()]);
+        }
+        self.invoke(args).await.map(|_| ())
     }
 
     /// Creates a detached, single-command session with environment set atomically.
@@ -517,6 +557,24 @@ impl Tmux {
             return Ok(None);
         }
         command_failed(&args, &output)
+    }
+
+    /// Sets or unsets (`value: None`) a session-scoped environment variable.
+    pub async fn set_environment(&self, session: &str, name: &str, value: Option<&str>) -> Result<()> {
+        validate_value("session name", session)?;
+        validate_value("environment name", name)?;
+        let mut args = self.server_args();
+        args.extend(["set-environment".into(), "-t".into(), session.into()]);
+        match value {
+            Some(value) => {
+                validate_value("environment value", value)?;
+                args.extend([name.into(), value.into()]);
+            }
+            None => {
+                args.extend(["-u".into(), name.into()]);
+            }
+        }
+        self.invoke(args).await.map(|_| ())
     }
 
     /// Sources tmux commands from `content` into `session`'s scope, as

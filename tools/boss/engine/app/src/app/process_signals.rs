@@ -79,17 +79,18 @@ pub(super) fn register_app_session_trust_ok(
 /// stamp `"engine"` directly in SQL and never call this function.
 pub(super) fn resolve_status_actor(server_state: &ServerState, peer_pid: Option<libc::pid_t>) -> &'static str {
     match server_state.classify_peer(peer_pid) {
-        PeerClass::Progression { .. } => return boss_protocol::LAST_STATUS_ACTOR_PROGRESSION,
-        PeerClass::BackgroundCoordinator => return boss_protocol::StatusActor::BgCoordinator.as_str(),
-        PeerClass::Worker { .. } | PeerClass::Other => {}
+        PeerClass::Progression { .. } => boss_protocol::LAST_STATUS_ACTOR_PROGRESSION,
+        PeerClass::BackgroundCoordinator => boss_protocol::StatusActor::BgCoordinator.as_str(),
+        PeerClass::Coordinator => boss_protocol::LAST_STATUS_ACTOR_BOSS,
+        PeerClass::Worker { .. } | PeerClass::Other => {
+            if let (Some(boss_pid), Some(peer_pid)) = (server_state.current_boss_pid(), peer_pid)
+                && is_descendant_of_any(peer_pid, &[boss_pid])
+            {
+                return boss_protocol::LAST_STATUS_ACTOR_BOSS;
+            }
+            boss_protocol::LAST_STATUS_ACTOR_HUMAN
+        }
     }
-    let boss_pid = server_state.current_boss_pid();
-    if let (Some(boss_pid), Some(peer_pid)) = (boss_pid, peer_pid)
-        && is_descendant_of_any(peer_pid, &[boss_pid])
-    {
-        return boss_protocol::LAST_STATUS_ACTOR_BOSS;
-    }
-    boss_protocol::LAST_STATUS_ACTOR_HUMAN
 }
 
 /// The ledger basis for a work-item write that arrived over the socket: the
@@ -140,10 +141,11 @@ pub(super) fn current_parent_pid() -> Option<libc::pid_t> {
     // coordinator tmux pane becomes the real trust root once created.
     // Production is unaffected: the app always sets BOSS_APP_PID via
     // `EngineProcessController`.
-    std::env::var("BOSS_APP_PID")
-        .ok()
-        .and_then(|raw| raw.parse::<libc::pid_t>().ok())
-        .filter(|&pid| pid > 1)
+    //
+    // Liveness matches `audit::app_pid_from_env`: an inherited PID from an
+    // exited app is dropped so the trust root stays unset until
+    // `RegisterAppSession` pins the live app.
+    boss_engine_runtime::audit::app_pid_from_env().and_then(|pid| libc::pid_t::try_from(pid).ok())
 }
 
 /// Await cleanup of the execution's registered and inherited process identities.
