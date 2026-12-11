@@ -988,6 +988,8 @@ mod workitems;
 
 pub use attachments::{SubmitAttachmentInput, SubmitAttachmentOutcome, check_attachment_caps};
 pub use attention_filing::reraise_open_work_item_attention;
+// Exported for core's attention_lifecycle; its references to this helper use plain
+// code spans rather than intra-doc links.
 pub use attention_filing::warn_if_lifecycle_undeclared;
 pub use attention_reconcile::AttentionReconcileOutcome;
 pub use attentions::ActionedAttentionGroup;
@@ -1234,12 +1236,16 @@ pub use unverified_local_workers::INTERRUPTED_SPAWN_REASON;
 
 // ---- crate-internal re-exports ----
 
+// Private on purpose: only the create-path gate that needs to file an attention item
+// inside its own transaction (WorkDb::create_automation_task) reaches for the in-tx
+// variant; every other caller uses the public, tx-owning WorkDb::create_attention.
 use attentions::create_attention_in_tx;
 use board_notifications::stage_task_board_change;
 use cached_task_runtimes::*;
 use create_entities::create_project_in_tx;
 pub(crate) use decision_terminal::{DoomedExecution, stage_decision_terminal, stage_doomed_audit_only};
 use ideas::list_ideas_in_tx;
+// Private on purpose: only the list-read submodules in this crate build these queries.
 use list_filter::ListFilterQuery;
 pub(crate) use query_ensure::{parse_epoch_opt, read_metadata_epoch};
 
@@ -1255,6 +1261,8 @@ pub use pr_flow::insert_question;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use pr_state::FakePrStateChecker;
+// Only the unit-test suite (and the resolver itself) call this directly; production
+// attach sites go through attach_task_doc_link_state.
 #[cfg(test)]
 pub use products_design::resolve_task_doc_pointer;
 #[cfg(test)]
