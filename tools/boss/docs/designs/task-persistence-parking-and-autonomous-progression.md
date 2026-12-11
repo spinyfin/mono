@@ -419,7 +419,7 @@ A stuck item whose work failed with a connection timeout, a DNS failure, a TLS o
 
 The rule: **the engine verifies such a failure against live conditions before anything is done about it, and an agent is never asked to guess.**
 
-**Where it runs.** A network gate runs at the start of every progression sweep pass, before the mint (`progression_network_gate` in `engine/core`, with the stateless detection, probes and decision table in the `network-verification` crate and the durable state in `work-db`'s `progression_network`). The mint is restricted to the candidates the gate cleared. If the gate cannot read the candidates, the pass mints nothing.
+**Where it runs.** A network gate runs at the start of every progression sweep pass, before the mint (the `progression-network-gate` crate, with the stateless detection, probes and decision table in the `network-verification` crate and the durable state in `work-db`'s `progression_network`). The mint is restricted to the candidates the gate cleared. If the gate cannot read the candidates, the pass mints nothing.
 
 **Why engine code and not agent instructions.** The progression agent is a restricted session with no network tools, and the decision has no judgment in it. Engine probes are deterministic and bounded, and one probe result is shared by every item waiting on an endpoint; an agent probing per item would repeat the same checks once per stuck item, at the cost of an agent run each, and would still return prose. The agent's part is reduced to what the brief and the verb layer tell it (below).
 
