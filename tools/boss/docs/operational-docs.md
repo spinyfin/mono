@@ -120,8 +120,8 @@
   native-dialect fixtures, and failed live dispatch items before funding the
   share; allocated traffic stays at 0%):
   [`tools/boss/docs/designs/kiro-driver-acceptance-ledger.md`](designs/kiro-driver-acceptance-ledger.md)
-- Kiro V3 agent and V2 removal (workers always launch `--v3` and ignore the
-  host's own engine choice; the credit probe is the only V2 launch):
+- Kiro V3 agent and V2 removal (workers and the credit probe always launch
+  `--v3` and ignore the host's own engine choice):
   [`tools/boss/docs/investigations/kiro-v3-agent-qualification.md`](investigations/kiro-v3-agent-qualification.md)
 - Operator runbooks:
   [`tools/boss/docs/runbooks/`](runbooks/)

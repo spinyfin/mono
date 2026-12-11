@@ -19,10 +19,12 @@
 //! source documentation: Gemini buckets become the `agy` entry, `3p-*` buckets
 //! become `agy-3p`, and an unrecognised group stays display-only under `agy`.
 //!
-//! Kiro uses the explicit V2 headless `/usage` command through the driver
-//! crates scoped runner. V3 treats the same input as a model prompt. Kiro
-//! reports plan credits and a reset date; separately expiring bonus pools
-//! mean that this reading cannot establish dispatch eligibility.
+//! Kiro uses the V3 interactive TUI's local `/usage` panel in a private PTY
+//! through the driver crate's scoped runner. V3 headless `/usage` is a model
+//! prompt, and KAS's ACP surface advertises no account-usage method, so neither
+//! is a source. Kiro reports plan credits and a reset date; separately
+//! expiring bonus pools mean that this reading cannot establish dispatch
+//! eligibility.
 //!
 //! # What this must never become
 //!

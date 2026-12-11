@@ -1,4 +1,6 @@
-//! Kiro 3.8.1's V2 local `/usage` report. V3 sends `/usage` to the model.
+//! Kiro's `/usage` report, from the V2 headless command (retired with V2) or
+//! the V3 interactive TUI panel. V3 headless `/usage` goes to the model and is
+//! never a source.
 
 use boss_protocol::{
     DriverQuotaFailureKind, DriverQuotaLimit, DriverQuotaOutcome, DriverQuotaReading, DriverQuotaWindow,
@@ -6,7 +8,7 @@ use boss_protocol::{
 
 use crate::parse::unavailable;
 
-pub const SOURCE: &str = "kiro-cli chat --v2 --no-interactive /usage";
+pub const SOURCE: &str = "kiro-cli chat --v3 /usage (private PTY)";
 
 /// Keep the provider's plan percentage and date, without guessing a reset
 /// timezone or combining separately expiring trial/add-on credits. This
@@ -19,9 +21,10 @@ pub fn parse_usage(report: &str) -> DriverQuotaOutcome {
             "Kiro returned no recognized credit usage report",
         )
     };
-    let mut headers = report
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("Estimated Usage | resets on "));
+    let lines: Vec<&str> = report.lines().map(str::trim).collect();
+    let mut headers = lines
+        .iter()
+        .filter_map(|line| line.strip_prefix("Estimated Usage | resets on "));
     let Some(header) = headers.next() else {
         return malformed();
     };
@@ -34,24 +37,49 @@ pub fn parse_usage(report: &str) -> DriverQuotaOutcome {
     if chrono::NaiveDate::parse_from_str(reset, "%Y-%m-%d").is_err() || !plan.starts_with("KIRO ") {
         return malformed();
     }
-    let mut credits = report.lines().filter_map(|line| line.trim().strip_prefix("Credits ("));
-    let Some(credits_line) = credits.next() else {
+    let mut credits = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| line.strip_prefix("Credits (").map(|rest| (index, rest)));
+    let Some((credits_index, credits_line)) = credits.next() else {
         return malformed();
     };
     if credits.next().is_some() {
         return malformed();
     }
-    let Some((amounts, percentage)) = credits_line.split_once(" covered in plan), ") else {
+    let Some((amounts, suffix)) = credits_line.split_once(" covered in plan)") else {
         return malformed();
     };
     let Some((used, total)) = amounts.split_once(" of ") else {
         return malformed();
     };
-    let (Some(used), Some(total), Some(percent)) = (
-        number(used),
-        number(total),
-        percentage.strip_suffix('%').and_then(number),
-    ) else {
+    // V2 put the percentage on the Credits line. V3's TUI renders it on the
+    // bar line below, so take it from there only when no other section or
+    // second percentage could be mistaken for it.
+    let percent = if suffix.is_empty() {
+        let mut candidates = lines
+            .iter()
+            .skip(credits_index + 1)
+            .take_while(|line| !is_usage_section_boundary(line))
+            .filter_map(|line| percentage_token(line));
+        let Some(percent) = candidates.next() else {
+            return malformed();
+        };
+        if candidates.next().is_some() {
+            return malformed();
+        }
+        percent
+    } else {
+        let Some(percent) = suffix
+            .strip_prefix(',')
+            .and_then(|rest| rest.trim().strip_suffix('%'))
+            .and_then(number)
+        else {
+            return malformed();
+        };
+        percent
+    };
+    let (Some(used), Some(total)) = (number(used), number(total)) else {
         return malformed();
     };
     if total <= 0.0 || used < 0.0 || percent < 0.0 {
@@ -77,6 +105,26 @@ pub fn parse_usage(report: &str) -> DriverQuotaOutcome {
     DriverQuotaOutcome::Reading(reading)
 }
 
+fn is_usage_section_boundary(line: &str) -> bool {
+    [
+        "Additional credits",
+        "Bonus credits",
+        "To manage",
+        "Manage your plan",
+        "esc to close",
+    ]
+    .iter()
+    .any(|prefix| line.starts_with(prefix))
+}
+
+fn percentage_token(line: &str) -> Option<f64> {
+    line.split_whitespace().find_map(|token| {
+        let value = token.strip_suffix('%')?;
+        let start = value.find(|c: char| c.is_ascii_digit() || c == '.' || c == '-')?;
+        number(&value[start..])
+    })
+}
+
 fn number(text: &str) -> Option<f64> {
     text.parse::<f64>().ok().filter(|value| value.is_finite())
 }
@@ -89,6 +137,10 @@ mod tests {
 
     // Captured from an isolated Kiro CLI 3.8.1 V2 /usage command. No account identifiers.
     const REPORT: &str = "Estimated Usage | resets on 2027-01-01 | KIRO POWER\nBonus credits\nTrial credits: 0.00/500 credits used, expires in 359 days\nCredits (20.07 of 9326 covered in plan), 0.2%\nAdditional credits:\n  Add-on credits available for purchase\n";
+
+    // Captured from Kiro CLI 3.8.2's V3 interactive TUI /usage panel, after
+    // terminal rendering. The percentage is on the bar line, not Credits.
+    const V3_REPORT: &str = " Estimated Usage | resets on 2027-01-01 | KIRO POWER\n Credits (2597.52 of 9326 covered in plan)\n ██████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ 27.9%\n Additional credits\n Add-on credits available for purchase\n Bonus credits\n Trial credits: 0/500 credits used, expires in 356 days\n To manage your plan or purchase add-on credits navigate to app.kiro.dev/account/usage\n esc to close   Tab to switch to /context\n";
 
     #[test]
     fn captured_plan_usage_preserves_percentage_and_date_without_inventing_a_reset_instant() {
@@ -108,6 +160,17 @@ mod tests {
     }
 
     #[test]
+    fn v3_tui_usage_reads_the_bar_percentage_and_the_same_plan_credits() {
+        let DriverQuotaOutcome::Reading(reading) = parse_usage(V3_REPORT) else {
+            panic!("expected reading")
+        };
+        assert_eq!(reading.used_percent, 27.9);
+        assert_eq!(reading.resets_at_text.as_deref(), Some("2027-01-01"));
+        assert_eq!(reading.windows[0].label, "Plan credits (2597.52 of 9326)");
+        assert_eq!(reading.source, SOURCE);
+    }
+
+    #[test]
     fn missing_malformed_and_model_generated_output_never_become_zero() {
         for report in [
             String::new(),
@@ -117,6 +180,12 @@ mod tests {
             REPORT.replace("9326", "0"),
             REPORT.replace("2027-01-01", "tomorrow"),
             format!("{REPORT}{REPORT}"),
+            V3_REPORT.replace(" 27.9%", ""),
+            V3_REPORT.replace("27.9%", "NaN%"),
+            V3_REPORT.replace("2597.52", "-1"),
+            V3_REPORT.replace("9326", "0"),
+            V3_REPORT.replace(" Additional credits", " 12.5% extra\n Additional credits"),
+            format!("{V3_REPORT}{V3_REPORT}"),
         ] {
             assert!(matches!(
                 parse_usage(&report),
