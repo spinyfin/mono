@@ -141,4 +141,17 @@ it never shows a window, never takes focus, and needs no
 screen-recording permission. Read the PNG back and state in the PR
 what you verified and what you could not.
 
+Every PR that changes what the Boss macOS app shows (layout, text,
+cards, popovers, panes, or settings) must embed before/after screenshots
+in its PR body, captured through the quiet isolated instance above.
+Cover every visual state touched, including single/multiple items,
+empty, and error states where applicable. If a state genuinely cannot
+be captured, name it and explain why in the PR body.
+
+Register captures with `"$BOSS_BIN" attach /tmp/shot.png --caption "…"`
+for local review; see the [attachment design](tools/boss/docs/designs/worker-screenshot-evidence-attachments.md).
+The live attachment mechanism serves local-only URLs: never embed those
+in a PR body. Use GitHub-accessible images for PR embeds; local
+attachments alone do not satisfy the screenshot requirement.
+
 `bazel build` and `bazel test` are unaffected.

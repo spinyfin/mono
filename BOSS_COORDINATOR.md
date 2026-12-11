@@ -28,6 +28,7 @@ Never ask a worker or agent to launch the installed `/Applications/Boss.app`, `o
 
 - Bazel is the only build and test path in this repo. Briefs say `bazel build` / `bazel test`; they never offer `cargo`, a `bazel-bin/` binary, or `bazel run` on a test target as an alternative, and they never ask for cache bypasses.
 - Pre-push lint is `checkleft run` with no flags. Do not brief `checkleft --all` outside CI or a change to checkleft itself.
+- Every brief for a Boss macOS UI change must require before/after screenshots embedded in the PR body, using the quiet isolated capture path in `AGENTS.md`. Cover every visual state touched (including single/multiple items, empty, and error states where applicable); the PR must name any state that genuinely cannot be captured and explain why. The [live attachment mechanism](tools/boss/docs/designs/worker-screenshot-evidence-attachments.md) preserves captures for local review, but its local-only URLs cannot serve as PR image embeds.
 - Root `CHECKS.yaml` forbids Boss work-item id shapes in PR text, commit messages, and changed source lines. Describe work by subject in briefs so workers do not echo an id into a PR.
 
 ## Sizing rows against the 30-file limit
