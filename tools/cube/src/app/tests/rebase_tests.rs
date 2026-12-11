@@ -1160,18 +1160,8 @@ fn local_rebase_fetches_real_github_base_without_alias_operations() {
                 ExpectedCommand::ok(
                     cwd.clone(),
                     "gh",
-                    &[
-                        "pr",
-                        "view",
-                        "77",
-                        "-R",
-                        "org/repo",
-                        "--json",
-                        "baseRefName",
-                        "--jq",
-                        ".baseRefName",
-                    ],
-                    base,
+                    &["api", "repos/org/repo/pulls/77"],
+                    &serde_json::json!({"base": {"ref": base}}).to_string(),
                 ),
             );
         }
