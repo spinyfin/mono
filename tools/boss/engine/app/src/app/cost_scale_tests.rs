@@ -1,17 +1,18 @@
 //! End-to-end comparison measurements include DB reads, aggregation and reply encoding.
 use super::super::tests::{make_session_sink, test_server_state};
 use super::*;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[tokio::test]
 async fn experiment_comparison_rpc_at_scale() {
     let (state, _dir) = test_server_state();
-    {
+    let steps = {
         let conn = state.work_db.connect().unwrap();
         conn.execute_batch(include_str!(env!("BOSS_USAGE_SEED_SQL"))).unwrap();
         conn.execute_batch(include_str!(env!("BOSS_EXPERIMENT_SCALE_SQL")))
             .unwrap();
-    }
+        boss_work_db::test_support::SqliteVmSteps::install(&conn)
+    };
     for (label, since) in [("7d", Some(1796700000 - 7 * 86400)), ("all-time", None)] {
         let sink = make_session_sink();
         let dispatch = Dispatch::builder()
@@ -49,12 +50,18 @@ async fn experiment_comparison_rpc_at_scale() {
         }
         let encoded = serde_json::to_vec(&response.payload).unwrap();
         let elapsed = start.elapsed();
-        eprintln!("COMPARISON RPC {label}: {elapsed:?}, {} bytes", encoded.len());
-        // The unfixed fallback query takes ~94 s on this fixture; see
-        // `family_outcomes_scale_tests` for the measured DB timings. With the shared
-        // all-time run read and temp-table family roots, end to end the RPC measured
-        // ~0.11 s (7d) and ~0.87 s (all-time) in fastbuild on an unloaded machine.
-        let budget = Duration::from_secs(3);
-        assert!(elapsed < budget, "{label}: {elapsed:?}");
+        let vm_steps = steps.take();
+        eprintln!(
+            "COMPARISON RPC {label}: {elapsed:?}, {vm_steps} VM steps, {} bytes",
+            encoded.len()
+        );
+        // Keep the RPC's database work bounded even when shared CI load makes
+        // its elapsed time exceed an otherwise healthy unloaded measurement.
+        // Measured 1,902,000 (7d) / 8,521,000 (all-time) VM steps, matching the
+        // work-db scale test. The all-time limit has about 15% headroom and
+        // rejects losing the shared run read (10,100,000 steps).
+        let budget = if since.is_some() { 2_400_000 } else { 9_800_000 };
+        assert!(vm_steps > 0, "the RPC's production connection must be measured");
+        assert!(vm_steps < budget, "{label}: {vm_steps} VM steps (budget {budget})");
     }
 }
