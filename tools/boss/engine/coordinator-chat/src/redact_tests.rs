@@ -27,6 +27,7 @@ fn redacts_every_chat_item_kind_and_text_field() {
                 client_message_id: Some("client-1".to_owned()),
                 message_id: Some("m-1".to_owned()),
                 sender: Some(format!("peer-{TEST_SECRET}")),
+                hidden_from_chat: false,
             }),
         },
         CoordinatorChatItem {
@@ -343,6 +344,7 @@ fn opaque_identifier_fields_are_deliberately_not_redacted() {
             client_message_id: Some(format!("client-{TEST_SECRET}")),
             message_id: Some(format!("m-{TEST_SECRET}")),
             sender: None,
+            hidden_from_chat: false,
         }),
     };
     redactor.redact_item(&mut item);

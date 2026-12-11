@@ -308,7 +308,7 @@ async fn timed_out_reset_mid_turn_is_withdrawn_and_never_delivered_late() {
         .find_map(|rec| match &rec.kind {
             IntentRecordKind::Queued {
                 intent_id,
-                origin: PromptOrigin::Engine,
+                origin: PromptOrigin::EngineControl,
                 text,
                 ..
             } if text.starts_with(RESET_REQUEST_MARKER_PREFIX) => Some((*intent_id, text.clone())),
