@@ -17,18 +17,16 @@ artifacts="${repo}/nativelink-artifacts/${version}"
 export PYTHONDONTWRITEBYTECODE=1
 case "${1:-}" in
   select)
+    mode=binary
     if [[ "${NATIVELINK_RELEASE:-}" != 1 ]]; then
-      changed=0
-      git -C "$repo" diff --quiet HEAD^ HEAD -- \
-        tools/remote-execution/nativelink tools/remote-execution/tests \
-        tools/boss/installer/sign-boss-app.sh tools/boss/installer/sign-standalone-tool.sh \
-        .buildkite/steps/boss-signing-env.sh .buildkite/steps/nativelink-release.sh \
-        .buildkite/pipeline-nativelink-release.yml .buildkite/pipeline.yml || changed=$?
-      [[ "$changed" != 0 ]] || exit 0
-      [[ "$changed" == 1 ]] || exit "$changed"
+      changed="$(git -C "$repo" diff --name-only --no-renames HEAD^ HEAD)"
+      mode="$(printf '%s\n' "$changed" | python3 "$release/selection.py")"
     fi
+    [[ "$mode" != none ]] || exit 0
     export NATIVELINK_RELEASE_VERSION="$version"
-    buildkite-agent pipeline upload "${repo}/.buildkite/pipeline-nativelink-release.yml"
+    pipeline=pipeline-nativelink-release.yml
+    [[ "$mode" != config ]] || pipeline=pipeline-nativelink-config-release.yml
+    buildkite-agent pipeline upload "${repo}/.buildkite/${pipeline}"
     ;;
   build)
     target="${2:?platform required}"
@@ -70,14 +68,21 @@ case "${1:-}" in
     ;;
   deploy)
     [[ "$(hostname -s)" == headcrash ]] || { echo 'Rollout controller must run on headcrash' >&2; exit 1; }
+    mode="${2:-binary}"
+    [[ "$mode" == binary || "$mode" == config ]] || { echo 'Invalid rollout mode' >&2; exit 1; }
     # A release is selected by this build's immutable artifact path and step.
     for target in darwin-arm64 linux-x86_64; do
+      if [[ "$mode" == config ]]; then
+        python3 "$release/bundle.py" pack --repo "$repo" --mode config \
+          --output "$artifacts" --version "$version" --platform "$target"
+        continue
+      fi
       step=nativelink-build-linux
       [[ "$target" != darwin-arm64 ]] || step=nativelink-build-darwin
       buildkite-agent artifact download "nativelink-artifacts/${version}/${target}.tar.gz*" "$repo" --step "$step"
     done
     source "${repo}/.buildkite/steps/boss-signing-env.sh"
-    credentials="$(mktemp -d)"
+    credentials="$(mktemp -d "${TMPDIR:-/tmp}/nativelink-credentials.XXXXXXXX")"
     trap 'rm -rf -- "$credentials"' EXIT
     umask 077
     deploy_key="$(_read_secret NATIVELINK_DEPLOY_SSH_KEY)"
@@ -90,8 +95,8 @@ case "${1:-}" in
     printf '%s\n' "$deploy_key" >"${credentials}/identity"
     printf '%s\n' "$known_hosts" >"${credentials}/known_hosts"
     unset deploy_key known_hosts NATIVELINK_DEPLOY_SSH_KEY NATIVELINK_DEPLOY_KNOWN_HOSTS
-    python3 "$release/controller.py" deploy --artifacts "$artifacts" \
+    python3 "$release/controller.py" deploy --artifacts "$artifacts" --mode "$mode" \
       --identity "${credentials}/identity" --known-hosts "${credentials}/known_hosts" --team "$team"
     ;;
-  *) echo 'usage: nativelink-release.sh select|build <platform>|deploy' >&2; exit 1 ;;
+  *) echo 'usage: nativelink-release.sh select|build <platform>|deploy [binary|config]' >&2; exit 1 ;;
 esac

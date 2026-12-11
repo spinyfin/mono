@@ -33,9 +33,10 @@ import macos_metadata
 from local_network_test import IdentityTests, LocalNetworkTests
 from local_network_scan_test import LocalNetworkScanTests
 from log_rotation_test import LogReleaseMixin, LogWriterTests
+from config_release_test import ConfigReleaseMixin
 
 
-class ReleaseTests(LogReleaseMixin, unittest.TestCase):
+class ReleaseTests(ConfigReleaseMixin, LogReleaseMixin, unittest.TestCase):
     def setUp(self):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
@@ -906,8 +907,8 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         bins.mkdir()
         log = self.root / "uploaded"
         scripts = {
-            "git": '#!/bin/bash\nif [[ "$3" == rev-parse ]]; then printf "%040d\\n" 1; else exit "$DIFF_RESULT"; fi\n',
-            "buildkite-agent": '#!/bin/bash\nprintf "%s\\n" "$NATIVELINK_RELEASE_VERSION" > "$UPLOAD_LOG"\n',
+            "git": '#!/bin/bash\nif [[ "$3" == rev-parse ]]; then printf "%040d\\n" 1; else printf "%s\\n" "$CHANGED_PATH"; exit "$DIFF_RESULT"; fi\n',
+            "buildkite-agent": '#!/bin/bash\nprintf "%s\\n" "$NATIVELINK_RELEASE_VERSION" "$3" > "$UPLOAD_LOG"\n',
         }
         for name, text in scripts.items():
             (bins / name).write_text(text)
@@ -917,14 +918,20 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
                "BUILDKITE_BUILD_NUMBER": "123", "BUILDKITE_BUILD_CHECKOUT_PATH": str(REPO),
                "UPLOAD_LOG": str(log)}
         script = REPO / ".buildkite/steps/nativelink-release.sh"
-        for manual, diff, success, uploaded in (("0", "0", True, False), ("0", "1", True, True),
-                                               ("0", "128", False, False), ("1", "128", True, True)):
+        for manual, diff, changed, success, pipeline in (
+                ("0", "0", "", True, None),
+                ("0", "0", "tools/remote-execution/nativelink/build-worker.sh", True, "release"),
+                ("0", "0", "tools/remote-execution/nativelink/release/hosts.json", True, "config-release"),
+                ("0", "128", "", False, None), ("1", "128", "", True, "release")):
             if log.exists():
                 log.unlink()
             result = subprocess.run(["bash", str(script), "select"], capture_output=True,
-                                    env={**env, "NATIVELINK_RELEASE": manual, "DIFF_RESULT": diff})
+                                    env={**env, "NATIVELINK_RELEASE": manual, "DIFF_RESULT": diff,
+                                         "CHANGED_PATH": changed})
             self.assertEqual(result.returncode == 0, success, result.stderr)
-            self.assertEqual(log.exists(), uploaded)
+            self.assertEqual(log.exists(), pipeline is not None)
+            if pipeline:
+                self.assertIn(f"pipeline-nativelink-{pipeline}.yml", log.read_text())
 
 
     def test_controller_rejects_wrong_account_and_home_before_touching_state(self):

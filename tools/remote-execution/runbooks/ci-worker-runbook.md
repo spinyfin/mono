@@ -2641,11 +2641,13 @@ These are ongoing maintenance procedures rather than per-host onboarding steps (
 
 ### N1. Upgrade workers only through the release pipeline
 
-Merge to main, inspect the "NativeLink release" build, and unblock **Roll out NativeLink <version>?**. Never copy a binary into `~/nativelink/nativelink` by hand on a host that is in `hosts.json`. The next approved release also installs the bounded worker log (`com.brianduff.nativelink-log`, 32 MiB × 8) on every Mac.
+Merge binary/build-recipe changes to main, inspect both platform builds in the "NativeLink release" pipeline, and unblock **Roll out NativeLink <version>?**. This mode builds and signs the worker and rolls out the full fleet. `NATIVELINK_RELEASE=1` also forces this mode. Inventory/config-only changes use N2 instead. Never copy a binary into `~/nativelink/nativelink` by hand on a host that is in `hosts.json`. The next approved release also installs the bounded worker log (`com.brianduff.nativelink-log`, 32 MiB × 8) on every Mac.
 
 ### N2. Change slots or store caps through `hosts.json`
 
-From a laptop main checkout, prepare a PR changing only the desired host's capacity. Preserve its other fields and record the prior slot count. On Linux, re-run J14 on the host as `bduff` with `SLOTS=<slots>` before approving any slot increase so `memory.conf` matches the new slot count. For `ethicsgradient` also pass `MEMORY_HIGH_GIB=36 MEMORY_MAX_GIB=40` (the measured exception documented in J14), or the RAM guard will reject the per-slot limits. The gated N1 rollout applies the inventory after merge; never edit the running worker's plist/config to change capacity.
+From a laptop main checkout, prepare a PR changing only the desired host's capacity. Preserve its other fields and record the prior slot count. On Linux, re-run J14 on the host as `bduff` with `SLOTS=<slots>` before approving any slot increase so `memory.conf` matches the new slot count. For `ethicsgradient` also pass `MEMORY_HIGH_GIB=36 MEMORY_MAX_GIB=40` (the measured exception documented in J14), or the RAM guard will reject the per-slot limits. Memory limits remain separate from the release renderer. Never edit the running worker's plist/config to change capacity.
+
+After merge, inspect and approve **Roll out NativeLink config <version>?**. There are no binary build/signing/download steps in this pipeline. Each host must already have a completed managed binary release. The controller compares all rendered files with the installed files and skips unchanged hosts without a drain or restart. Changed hosts keep their installed executable and digests, pass preflight, drain, restart, re-register with the new slots, and pass the action health probe; a failure restores the previous configuration. Both modes retain the approval gate and the same interrupted-rollout recovery procedure in the [release README](../nativelink/release/README.md). If the same commit also changes binary inputs, N1's full-fleet mode takes precedence.
 
 ```sh
 REPO='<absolute-mono-checkout>' HOST='<host>' SLOTS='<slots>' CAP='<store-cap-bytes>' python3 - <<'PY'
