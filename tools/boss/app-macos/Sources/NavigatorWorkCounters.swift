@@ -4,7 +4,7 @@ import os
 /// bound on each interaction. Like `UIUpdateCounters`, a call site costs one
 /// unfair-lock increment.
 enum NavigatorWork: Int, CaseIterable, Sendable {
-    case navigatorBody, rowBody, detailBody, activityBody, attentionBody, reviewBody, historyBody, detailComponentBody
+    case navigatorBody, rowBody, detailBody, activityBody, agentBody, attentionBody, reviewBody, historyBody, detailComponentBody
     case sectionDerivation, chromeComparison, rowComparison
     case taskIndexBuild, deferredIndexBuild
     case projectScanStep, revisionScanStep

@@ -67,7 +67,7 @@ struct NavigatorTabValue: Equatable {
         active = model.navigator.tab == slot
         paneActive = active && model.navigationMode == .work && model.navigator.mode == .navigator
         switch slot {
-        case .activity:
+        case .activity, .agent:
             family = model.navigatorFamily(of: root)
             selectedActivity = model.navigatorSelectedActivity(for: root)
             currentAsk = root.navigator?.root?.revisions.currentTaskId.flatMap { model.task(withID: $0) }
@@ -98,7 +98,7 @@ struct NavigatorTabValue: Equatable {
     }
 }
 
-/// Once visited, Activity retains its editor and terminal owners. Its snapshot
+/// Once visited, Activity and Agent retain their editor and terminal owners. Its snapshot
 /// freezes while hidden, apart from the visibility transition that stops pane
 /// watching/attachment. Activation reads fresh data before showing the body.
 @MainActor
@@ -138,30 +138,33 @@ struct NavigatorDetailTabs: View {
     let tab: NavigatorDetailSlot
     let familyIDs: [String]
     let registry: NavigatorDetailRegistry
-    @State private var visitedActivity = false
+    /// Slots that stay mounted (hidden) once opened so the editor and the
+    /// terminal are not rebuilt on every tab switch.
+    @State private var retained: Set<NavigatorDetailSlot> = []
+    private static let retainedSlots: [NavigatorDetailSlot] = [.activity, .agent]
     @State private var historyConsumer = WorkExecutionsConsumer()
     @State private var drafts = NavigatorDetailDrafts()
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            if tab == .activity || visitedActivity {
-                slot(.activity)
-                    .opacity(tab == .activity ? 1 : 0)
-                    .allowsHitTesting(tab == .activity)
-                    .disabled(tab != .activity)
-                    .accessibilityHidden(tab != .activity)
+            ForEach(Self.retainedSlots.filter { $0 == tab || retained.contains($0) }, id: \.self) { retainedSlot in
+                slot(retainedSlot)
+                    .opacity(tab == retainedSlot ? 1 : 0)
+                    .allowsHitTesting(tab == retainedSlot)
+                    .disabled(tab != retainedSlot)
+                    .accessibilityHidden(tab != retainedSlot)
             }
-            if tab != .activity { slot(tab).id(tab) }
+            if !Self.retainedSlots.contains(tab) { slot(tab).id(tab) }
         }
         .onAppear {
-            if tab == .activity { visitedActivity = true }
+            if Self.retainedSlots.contains(tab) { retained.insert(tab) }
             historyConsumer.update(taskIDs: Set(familyIDs), model: model, live: false)
         }
         .onChange(of: familyIDs) { _, ids in
             historyConsumer.update(taskIDs: Set(ids), model: model, live: false)
         }
         .onDisappear { historyConsumer.update(taskIDs: [], model: model) }
-        .onChange(of: tab) { _, next in if next == .activity { visitedActivity = true } }
+        .onChange(of: tab) { _, next in if Self.retainedSlots.contains(next) { retained.insert(next) } }
     }
 
     @ViewBuilder private func slot(_ slot: NavigatorDetailSlot) -> some View {
@@ -195,7 +198,7 @@ private struct NavigatorDetailTab: View, @MainActor Equatable {
     var body: some View {
         let value = state.value
         let context = NavigatorDetailContext(model: model, root: value.root, ask: value.ask,
-                                             isReadOnly: value.readOnly, isActive: slot == .activity ? value.paneActive : value.active,
+                                             isReadOnly: value.readOnly, isActive: slot == .activity || slot == .agent ? value.paneActive : value.active,
                                              drafts: drafts)
         if let body = registry.bodies[slot] {
             body(context).disabled(value.readOnly && slot != .review && slot != .history)

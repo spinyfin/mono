@@ -3,12 +3,14 @@ import Foundation
 import SwiftUI
 import UpdateCore
 
-/// Isolated Activity-slot fixtures: `--capture-reveal-state=navigator-activity-*
-/// --capture-to`. States: working, backlog, failure, landed, revision.
+/// Isolated Activity- and Agent-slot fixtures:
+/// `--capture-reveal-state=navigator-activity-* --capture-to`. States:
+/// working, backlog, failure, landed, revision. A `-agent` suffix (for
+/// example `working-agent`) opens the Agent tab instead of Activity.
 ///
-/// Isolated captures do not mount Agents Ghostty surfaces, so the working
-/// pane shows the slim "Agent not started" row rather than a live PTY.
-/// A workspace awaiting attachment shows the slim "Agent starting…" row.
+/// Isolated captures do not mount Agents Ghostty surfaces, so the Agent tab
+/// of a working root shows its "Connecting to the agent pane…" notice rather
+/// than a live PTY; the other states show their plain statement of the last run.
 @MainActor
 enum BossNavigatorActivityCapture {
     private static var window: NSWindow?
@@ -31,7 +33,9 @@ enum BossNavigatorActivityCapture {
         model.isConnected = true
         model.setNavigationMode(.work, refreshWorkOnEntry: false)
 
-        let kind = String(state.dropFirst("navigator-activity-".count))
+        var kind = String(state.dropFirst("navigator-activity-".count))
+        let agentTab = kind.hasSuffix("-agent")
+        if agentTab { kind.removeLast("-agent".count) }
         let tasks: [WorkTask]
         var runtimes: [WorkTaskRuntime] = []
         var dependencies: [WorkItemDependency] = []
@@ -129,7 +133,7 @@ enum BossNavigatorActivityCapture {
         if !live.isEmpty {
             model.applyEventForTest(.workerLiveStatesList(states: live, doingSections: ["root": .coding]))
         }
-        model.navigator.tab = .activity
+        model.navigator.tab = agentTab ? .agent : .activity
 
         let captureWindow = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),

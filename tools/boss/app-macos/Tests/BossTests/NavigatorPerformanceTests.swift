@@ -257,6 +257,7 @@ final class NavigatorPerformanceTests: XCTestCase {
         model.setWorkViewMode(.navigator)
         let id = try XCTUnwrap(model.navigatorVisibleRows.first?.id)
         model.selectNavigatorRoot(id)
+        model.navigator.tab = .activity
         model.navigator.tabs = Set(NavigatorDetailSlot.allCases)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1400, height: 900),
                               styleMask: [.titled], backing: .buffered, defer: false)
@@ -267,7 +268,7 @@ final class NavigatorPerformanceTests: XCTestCase {
         let mounted = NavigatorWorkCounters.shared.drain()
         XCTAssertGreaterThan(mounted[.detailBody, default: 0], 0)
         XCTAssertGreaterThan(mounted[.activityBody, default: 0], 0)
-        for kind: NavigatorWork in [.attentionBody, .reviewBody, .historyBody] {
+        for kind: NavigatorWork in [.agentBody, .attentionBody, .reviewBody, .historyBody] {
             XCTAssertEqual(mounted[kind, default: 0], 0, "Unvisited tabs must not be built")
         }
         for tab in NavigatorDetailSlot.allCases {
@@ -288,7 +289,7 @@ final class NavigatorPerformanceTests: XCTestCase {
                     model.applyIncrementalTaskUpdate(other, isChore: false)
                 }
             })
-            for kind: NavigatorWork in [.detailBody, .activityBody, .attentionBody, .reviewBody, .historyBody, .detailComponentBody] {
+            for kind: NavigatorWork in [.detailBody, .activityBody, .agentBody, .attentionBody, .reviewBody, .historyBody, .detailComponentBody] {
                 XCTAssertEqual(unrelated[kind, default: 0], 0, "\(tab): \(kind)")
             }
         }
@@ -303,6 +304,10 @@ final class NavigatorPerformanceTests: XCTestCase {
         model.navigator.tab = .activity
         try await settle(model, host)
         XCTAssertGreaterThan(NavigatorWorkCounters.shared.drain()[.activityBody, default: 0], 0)
+        XCTAssertEqual(relevant[.agentBody, default: 0], 0, "Hidden Agent waits until activation")
+        model.navigator.tab = .agent
+        try await settle(model, host)
+        XCTAssertGreaterThan(NavigatorWorkCounters.shared.drain()[.agentBody, default: 0], 0)
     }
 
     func testActivitySnapshotTracksLiveStateDraftsAndHiddenUpdates() throws {
