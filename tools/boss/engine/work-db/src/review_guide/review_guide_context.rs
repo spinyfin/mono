@@ -15,7 +15,7 @@ use boss_review_guide::{
     Relation, Revision, RevisionOrigin, RootTask,
 };
 
-use super::*;
+use crate::*;
 
 /// Project pieces listed to the guide. A project with more pieces than this
 /// keeps the declared dependencies first and truncates the unrelated rest.

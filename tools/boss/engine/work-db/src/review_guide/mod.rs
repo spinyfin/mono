@@ -1,0 +1,16 @@
+//! Review-guide persistence, source capture, and lifecycle operations.
+
+pub(crate) mod review_guide_context;
+pub(crate) mod review_guide_findings;
+pub(crate) mod review_guide_jobs;
+pub(crate) mod review_guide_recovery;
+pub(crate) mod review_guide_sources;
+pub(crate) mod review_guide_submission;
+pub(crate) mod review_guide_when_ready;
+
+pub use review_guide_jobs::{
+    GuideRunner, PrReviewGuideAttempt, PrReviewGuideVersion, PublishReviewGuideOutcome, RetryReviewGuideOutcome,
+    ReviewGuideReenqueueReport, to_wire_review_guide_summary,
+};
+pub use review_guide_recovery::OrphanedGuideSubmission;
+pub use review_guide_sources::{PrReviewGuideSourceCapture, PrSourceCapturePersistOutcome, PrSourceCaptureTrigger};

@@ -5,7 +5,7 @@
 //! Both are cheap, indexed reads so the merge poller can ask them every pass
 //! for a PR it has just observed with green required checks.
 
-use super::*;
+use crate::*;
 
 /// Executions of kind `pr_review` in these statuses are a review still in
 /// progress for the family (the legacy single-reviewer path, which has no

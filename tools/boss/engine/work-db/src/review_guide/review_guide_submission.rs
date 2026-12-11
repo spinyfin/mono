@@ -7,16 +7,16 @@
 //! [`GuideForValidation::validated`]; [`accept`] then judges the submission
 //! against live attempt state inside the proposal transaction.
 
-use super::proposal_apply::{ApplyDecision, ApplyOutcome};
-use super::*;
+use crate::proposal_apply::{ApplyDecision, ApplyOutcome};
+use crate::*;
 
 type PacketReference = (String, Option<String>, String);
 
 /// Refusal reason when the attributed execution has no `running` attempt (or
 /// is not itself `running`). Shared with
-/// [`super::review_guide_recovery`], which recovers the guides that older
+/// [`crate::review_guide_recovery`], which recovers the guides that older
 /// engines stored as `rejected` rows under exactly this reason.
-pub(super) const NO_RUNNING_ATTEMPT_REASON: &str = "this execution has no running review-guide attempt";
+pub(crate) const NO_RUNNING_ATTEMPT_REASON: &str = "this execution has no running review-guide attempt";
 
 /// A submitted guide body and the comparison packet it must satisfy, loaded
 /// without holding the connection mutex or a write transaction. Everything a
@@ -53,7 +53,7 @@ fn load_for_validation(db: &WorkDb, execution_id: &str, payload_json: &str) -> R
         let conn = db.connect()?;
         packet_reference(&conn, execution_id)?.context("the comparison this attempt was generated from is gone")?
     };
-    let packet = super::review_guide_sources::load_packet(&db.artifact_root()?, reference.1.as_deref(), &reference.2)?;
+    let packet = crate::review_guide_sources::load_packet(&db.artifact_root()?, reference.1.as_deref(), &reference.2)?;
     let payload: boss_protocol::ReviewGuideProposalPayload = serde_json::from_str(payload_json)?;
     Ok(GuideForValidation {
         reference,
@@ -74,7 +74,7 @@ fn packet_reference(conn: &rusqlite::Connection, execution_id: &str) -> Result<O
         .optional()?)
 }
 
-pub(super) fn accept(
+pub(crate) fn accept(
     tx: &rusqlite::Transaction<'_>,
     execution_id: &str,
     prepared: &Result<PreparedGuide>,

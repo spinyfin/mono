@@ -944,13 +944,7 @@ mod review_batch_solo;
 mod review_batches;
 mod review_drivers;
 mod review_findings_followup;
-mod review_guide_context;
-mod review_guide_findings;
-mod review_guide_jobs;
-mod review_guide_recovery;
-mod review_guide_sources;
-mod review_guide_submission;
-mod review_guide_when_ready;
+mod review_guide;
 mod review_outcomes;
 mod review_quota_policy;
 mod review_recovery_eligibility;
@@ -1199,12 +1193,7 @@ pub use review_batches::{
 pub use review_drivers::eligible_review_drivers;
 pub use review_findings_followup::ReviewFindingsFollowupInsert;
 pub use review_findings_followup::*;
-pub use review_guide_jobs::{
-    GuideRunner, PrReviewGuideAttempt, PrReviewGuideVersion, PublishReviewGuideOutcome, RetryReviewGuideOutcome,
-    ReviewGuideReenqueueReport, to_wire_review_guide_summary,
-};
-pub use review_guide_recovery::OrphanedGuideSubmission;
-pub use review_guide_sources::{PrReviewGuideSourceCapture, PrSourceCapturePersistOutcome, PrSourceCaptureTrigger};
+pub use review_guide::*;
 pub use review_outcomes::ReviewRemediationIncomplete;
 pub use review_scope_gate::{
     CHOICE_FOLLOW_UP, CHOICE_IN_SCOPE, CHOICE_OUT_OF_SCOPE, CREATED_VIA_ACCEPTED_PREFIX, CREATED_VIA_FOLLOWUP_PREFIX,
