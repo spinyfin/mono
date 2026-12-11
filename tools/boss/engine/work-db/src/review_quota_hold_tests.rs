@@ -265,7 +265,7 @@ fn legacy_pool_review_and_synthetic_guide_cannot_fall_through_quota_holds() {
 }
 
 #[test]
-fn quota_reset_readmits_the_review_and_serializes_the_first_probe() {
+fn quota_reset_readmits_reviews_without_renewing_the_hold() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, &product.id, "review after reset");
@@ -302,12 +302,13 @@ fn quota_reset_readmits_the_review_and_serializes_the_first_probe() {
         db.list_driver_exhaustion().unwrap()["claude"]
             .probe_execution_id
             .as_deref(),
-        Some(executions[0].id.as_str())
+        None
     );
-    assert!(
+    assert_eq!(
         available_drivers_for_review_pool(&db.connect().unwrap(), &["claude"], None)
-            .unwrap_err()
-            .is::<DriverAllocationWait>()
+            .unwrap()
+            .available,
+        vec!["claude"]
     );
 }
 

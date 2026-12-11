@@ -121,7 +121,7 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
         &tracker,
         t0 + 10,
     );
-    assert_eq!(first.len(), 3);
+    assert_eq!(first.len(), 4);
     let cred = first
         .iter()
         .find(|c| c.kind == ConditionKind::DriverCredentialFailure)
@@ -623,4 +623,88 @@ async fn cli_admission_condition_preserves_refusal_and_clears_on_recovery() {
             .iter()
             .any(|c| c.kind == ConditionKind::DriverCliAdmissionRefused)
     );
+}
+
+#[test]
+fn probe_failures_do_not_renew_known_resets() {
+    use boss_engine_driver::{ProviderLimitKind, ProviderLimitSignal};
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    for kind in [
+        DriverQuotaFailureKind::Timeout,
+        DriverQuotaFailureKind::NotAuthenticated,
+        DriverQuotaFailureKind::ProbeFailed,
+    ] {
+        for reset in [Some(now - 1), Some(now + 3600), None] {
+            let db = boss_work_db::WorkDb::open_in_memory().unwrap();
+            db.set_driver_traffic_split(DriverTrafficSplit::new(0, 100, 0, 0))
+                .unwrap();
+            let observed = now - 300;
+            db.record_driver_exhaustion(
+                "claude",
+                "failed-run",
+                &ProviderLimitSignal {
+                    kind: ProviderLimitKind::QuotaExhausted,
+                    provider_message: "five-hour limit reached".into(),
+                    reset_epoch_s: reset,
+                    retry_after_secs: None,
+                },
+                observed,
+            )
+            .unwrap();
+            let snapshot = DriverQuotaSnapshot {
+                entries: vec![DriverQuotaEntry {
+                    driver: "claude".into(),
+                    observed_at_epoch_s: now,
+                    outcome: DriverQuotaOutcome::Unavailable {
+                        kind,
+                        reason: "probe could not run".into(),
+                    },
+                }],
+                ..Default::default()
+            };
+            db.record_quota_snapshot(&snapshot, now).unwrap();
+            let availability = db.driver_availability().unwrap();
+            let entries = db.list_driver_exhaustion().unwrap();
+            let conditions = aggregate_conditions(
+                ConditionInputs {
+                    cli_refusals: &BTreeMap::new(),
+                    availability: Some(&availability),
+                    exhaustion_entries: &entries,
+                    quota_snapshot: &snapshot,
+                    spawn_streaks: &[],
+                    active_ci_infra: &[],
+                },
+                &ConditionSinceTracker::default(),
+                now,
+            );
+            let failure = conditions
+                .iter()
+                .find(|c| c.kind == ConditionKind::DriverQuotaProbeFailure)
+                .unwrap();
+            assert!(failure.evidence.contains(kind.as_str()));
+            assert!(failure.evidence.contains("probe could not run"));
+            let held = reset.is_none_or(|reset| reset > now);
+            assert_eq!(availability.all_unavailable, held);
+            assert_eq!(
+                conditions.iter().any(|c| c.kind == ConditionKind::DriverQuotaExhausted),
+                held
+            );
+            assert_eq!(
+                entries["claude"].until_epoch_s,
+                reset.unwrap_or(observed + boss_work_db::DRIVER_REPROBE_SECS)
+            );
+            if held {
+                assert!(
+                    availability
+                        .exclusions
+                        .iter()
+                        .any(|reason| reason.contains("claude excluded:")
+                            && reason.contains("quota probe failed")
+                            && reason.contains("probe could not run"))
+                );
+            } else {
+                assert_eq!(availability.effective.unwrap().share_for("claude"), Some(100));
+            }
+        }
+    }
 }

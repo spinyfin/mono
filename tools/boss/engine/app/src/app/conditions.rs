@@ -261,6 +261,18 @@ pub(super) fn aggregate_conditions(
         }
         let observation_fresh =
             now_epoch_s.saturating_sub(entry.observed_at_epoch_s) <= boss_work_db::DRIVER_REPROBE_SECS;
+        if let DriverQuotaOutcome::Unavailable { kind, reason } = &entry.outcome {
+            conditions.push(
+                EngineCondition::builder()
+                    .kind(ConditionKind::DriverQuotaProbeFailure)
+                    .scope(ConditionScope::Driver(entry.driver.clone()))
+                    .since_epoch_s(entry.observed_at_epoch_s)
+                    .last_seen_epoch_s(entry.observed_at_epoch_s)
+                    .evidence(format!("Quota probe failed ({}): {}", kind.as_str(), reason.trim()))
+                    .recommended_handling("Quota could not be checked. Inspect the probe failure; a failed check does not extend a recorded quota reset or prevent routing after that reset.")
+                    .build(),
+            );
+        }
         match &entry.outcome {
             DriverQuotaOutcome::Unavailable {
                 kind: DriverQuotaFailureKind::NotAuthenticated,
@@ -503,6 +515,7 @@ fn condition_priority(kind: ConditionKind) -> u8 {
         ConditionKind::HostDiskHeadroom => 3,
         ConditionKind::DriverQuotaExhausted => 4,
         ConditionKind::DriverQuotaNearLimit => 5,
+        ConditionKind::DriverQuotaProbeFailure => 2,
     }
 }
 
