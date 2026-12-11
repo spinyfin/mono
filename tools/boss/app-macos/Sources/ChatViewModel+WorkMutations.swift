@@ -450,7 +450,7 @@ extension ChatViewModel {
         return isConnected && task.deletedAt == nil && root.deletedAt == nil
             && !["done", "landed", "archived"].contains(task.status)
             && !["done", "landed", "archived"].contains(root.status)
-            && root.navigator?.root?.knownSection != .landed
+            && navigatorSection(for: root) != .landed
     }
 
     /// Writes the stored document. It does not send input to a running agent.

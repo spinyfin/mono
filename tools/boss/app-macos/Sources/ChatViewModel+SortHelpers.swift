@@ -79,6 +79,12 @@ func doneDateSort(lhsDate: Date, lhsID: String, rhsDate: Date, rhsID: String) ->
 }
 
 extension ChatViewModel {
+    /// Placement consumes the same column and section builders as the board.
+    /// The navigator projection supplies family/detail data, never placement.
+    func navigatorSection(for task: WorkTask) -> NavigatorSection {
+        task.navigatorSection(column: effectiveBoardColumn(for: task), doingMembership: doingSectionsByID)
+    }
+
     /// Use the board's section builders as well as its within-section order.
     /// Sort before search filtering so matching rows retain their lane order.
     func sortNavigatorSectionRows(_ rows: [NavigatorRow], for section: NavigatorSection) -> [NavigatorRow] {
@@ -86,7 +92,9 @@ extension ChatViewModel {
         let ordered: [WorkTask]
         switch section {
         case .ready:
-            ordered = items.sorted(by: reviewBoardSort)
+            ordered = Self.reviewSections(
+                items: items.sorted(by: reviewBoardSort), missingSectionIsExpected: missingReviewSectionIsExpected(for:)
+            ).flatMap(\.items)
         case .working:
             ordered = Self.doingSections(
                 items: items.sorted(by: boardTaskSort),
@@ -96,6 +104,8 @@ extension ChatViewModel {
             ordered = projectSections(items: items.sorted(by: boardTaskSort), column: .backlog).flatMap(\.items)
         case .needsAttention:
             ordered = items.sorted(by: needsAttentionSort)
+        case .merging:
+            ordered = Self.mergingSection(items: items)?.items ?? []
         case .landed:
             ordered = Self.doneSections(items: items).flatMap(\.items)
         }

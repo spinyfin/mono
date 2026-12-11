@@ -235,7 +235,7 @@ struct WorkNavigatorBrief: View {
                 isEditing: model.navigatorBriefIsEditing(document.id),
                 remoteChanged: model.navigatorBriefChangedRemotely(document),
                 readOnly: context.isReadOnly || !model.navigatorBriefCanEdit(document),
-                showsAgentNotice: root.navigator?.root?.knownSection == .working,
+                showsAgentNotice: model.navigatorSection(for: root) == .working,
                 headerLeading: hasMultipleDocuments ? AnyView(documentPicker) : nil,
                 preparedDocument: prepared,
                 isLoadingPreview: isLoading,

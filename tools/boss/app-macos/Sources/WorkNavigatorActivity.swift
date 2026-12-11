@@ -32,11 +32,12 @@ struct WorkNavigatorActivity: View {
 
     var variant: NavigatorActivityVariant {
         let wait = projection?.reason.wait?.kind
-        if projection?.knownSection == .landed { return .landed }
+        let section = model.navigatorSection(for: root)
+        if section == .landed { return .landed }
         if wait == "failed" || wait == "interrupted" || root.dispatchFailedReason != nil {
             return .failed
         }
-        if projection?.knownSection == .working, !liveActivities.isEmpty { return .working }
+        if section == .working, !liveActivities.isEmpty { return .working }
         if wait == "starting" { return .starting }
         return .backlog
     }

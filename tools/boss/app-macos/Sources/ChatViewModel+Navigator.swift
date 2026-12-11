@@ -42,8 +42,8 @@ extension ChatViewModel {
                 return task.sourceAutomationId != nil || task.kind == "revision"
             }
             guard projection.version == 1 else { return false }
-            // Family roots need a payload. An unrecognized section is still a
-            // payload: bucket it into Backlog rather than hiding the navigator.
+            // Family roots need detail data. Placement comes from board state,
+            // so an unfamiliar projection section does not hide the navigator.
             return projection.rootTaskId != task.id || projection.root != nil
         }) else {
             return "Navigator is unavailable for this engine projection. Use Kanban or update the engine and app."
@@ -90,9 +90,9 @@ extension ChatViewModel {
             .compactMap { task -> NavigatorRow? in
                 guard let projection = task.navigator, projection.version == 1,
                       projection.rootTaskId == task.id, let root = projection.root else { return nil }
-                return NavigatorRow(task: task, projection: root, matchingAskID: nil)
+                return NavigatorRow(task: task, projection: root, matchingAskID: nil, section: navigatorSection(for: task))
             }
-        let grouped = Dictionary(grouping: roots, by: \.projection.displaySection)
+        let grouped = Dictionary(grouping: roots, by: \.section)
         let query = activeWorkSearchQuery
         let matchingAsks = tasks.filter { task in
             guard let query else { return false }
@@ -107,7 +107,7 @@ extension ChatViewModel {
                 if row.task.name.localizedCaseInsensitiveContains(query)
                     || row.task.description.localizedCaseInsensitiveContains(query) { return row }
                 guard let ask = asksByRoot[row.id]?.first else { return nil }
-                return NavigatorRow(task: row.task, projection: row.projection, matchingAskID: ask.id)
+                return NavigatorRow(task: row.task, projection: row.projection, matchingAskID: ask.id, section: row.section)
             }
             return NavigatorSectionRows(section: section, rows: shown, total: all.count)
         }
@@ -134,8 +134,8 @@ extension ChatViewModel {
         if !navigatorSnapshot.rowIDs.contains(id) {
             return "This task is hidden by the current search."
         }
-        if let root = selected.navigator?.root {
-            let section = root.displaySection
+        if selected.navigator?.root != nil {
+            let section = navigatorSection(for: selected)
             if section != navigator.selectedAtSection || navigatorCollapsed.contains(section) {
                 return "Moved to \(section.title)."
             }
@@ -155,8 +155,8 @@ extension ChatViewModel {
         let isNewRoot = navigator.selectedRootID != root.id
         if isNewRoot {
             navigator.selectedRootID = root.id
-            navigator.selectedAtSection = detail.displaySection
-            navigator.tab = NavigatorDefaultTab.slot(for: detail)
+            navigator.selectedAtSection = navigatorSection(for: root)
+            navigator.tab = NavigatorDefaultTab.slot(for: detail, section: navigatorSection(for: root))
             navigator.tabs = [.activity, .agent, .history, navigator.tab]
         }
         if let historicalID = askID ?? (task.id != root.id ? task.id : nil) {
@@ -192,7 +192,7 @@ extension ChatViewModel {
 
     func beginNavigatorReadyMerge(for taskID: String) {
         guard navigator.mode == .navigator, navigator.selectedRootID == taskID,
-              task(withID: taskID)?.navigator?.root?.displaySection == .ready else { return }
+              task(withID: taskID).map({ navigatorSection(for: $0) }) == .ready else { return }
         navigator.pendingReadyMerge = .init(taskID: taskID, scope: navigatorScopeKey, readyIDs: [])
         captureNavigatorReadyMergeOrder()
     }
@@ -220,7 +220,7 @@ extension ChatViewModel {
             navigator.pendingReadyMerge = nil
             return
         }
-        guard let section = task(withID: pending.taskID)?.navigator?.root?.displaySection,
+        guard let section = task(withID: pending.taskID).map({ navigatorSection(for: $0) }),
               section != .ready else { return }
         navigator.pendingReadyMerge = nil
         guard let index = pending.readyIDs.firstIndex(of: pending.taskID) else { return }
@@ -379,8 +379,8 @@ extension ChatViewModel {
 
     func revealNavigatorSelection() {
         workSearchText = ""
-        guard let root = navigatorSelectedTask?.navigator?.root else { return }
-        let section = root.displaySection
+        guard let root = navigatorSelectedTask else { return }
+        let section = navigatorSection(for: root)
         setNavigatorSection(section, expanded: true)
         navigator.selectedAtSection = section
         navigator.revealGeneration = UUID()

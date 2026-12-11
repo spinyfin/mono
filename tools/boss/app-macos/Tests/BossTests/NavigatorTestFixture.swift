@@ -13,6 +13,17 @@ enum NavigatorTestFixture {
                             description: "A readable **brief** for \(id).", status: "active", priority: "medium",
                             ordinal: nil, prURL: "https://github.com/spinyfin/mono/pull/3629", deletedAt: nil,
                             createdAt: "", updatedAt: "")
+        switch section {
+        case "ready": task.status = "in_review"
+        case "landed": task.status = "done"
+        case "working": break
+        case "needs_attention":
+            task.status = "blocked"
+            task.blockedReason = "awaiting_operator_answer"
+            task.operatorQuestion = OperatorQuestion(id: "question", text: "Proceed?", answerType: .yesNo,
+                explanation: "", askedAt: "2026-12-09T12:00:00Z", executionID: "execution")
+        default: task.status = "todo"
+        }
         var wire: [String: Any] = ["version": 1, "root_task_id": rootID ?? id]
         if rootID == nil {
             wire["root"] = [

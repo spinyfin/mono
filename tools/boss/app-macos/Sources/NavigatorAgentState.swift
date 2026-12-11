@@ -90,15 +90,15 @@ extension NavigatorAgentState {
 /// (Review for an item in review, Attention for open questions) wins; only the
 /// Activity default is upgraded, and only while a run is live or starting.
 enum NavigatorDefaultTab {
-    static func slot(for projection: NavigatorRoot) -> NavigatorDetailSlot {
+    static func slot(for projection: NavigatorRoot, section: NavigatorSection) -> NavigatorDetailSlot {
         let engineChoice = NavigatorDetailSlot(rawValue: projection.defaultDetail) ?? .activity
-        guard engineChoice == .activity, hasWorkingRun(projection) else { return engineChoice }
+        guard engineChoice == .activity, hasWorkingRun(projection, section: section) else { return engineChoice }
         return .agent
     }
 
     /// Working with a live activity, or a run the engine reports as starting.
-    static func hasWorkingRun(_ projection: NavigatorRoot) -> Bool {
-        if projection.knownSection == .working, !projection.activities.isEmpty { return true }
+    static func hasWorkingRun(_ projection: NavigatorRoot, section: NavigatorSection) -> Bool {
+        if section == .working, !projection.activities.isEmpty { return true }
         return projection.reason.wait?.kind == "starting"
     }
 }
