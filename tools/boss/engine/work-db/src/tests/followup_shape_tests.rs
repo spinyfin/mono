@@ -13,13 +13,46 @@ fn triage_fixture(
     String,
     tempfile::TempDir,
 ) {
+    triage_fixture_with_placement(Some(kind), description, false, None)
+}
+
+fn triage_fixture_with_placement(
+    kind: Option<&str>,
+    description: &str,
+    in_project: bool,
+    effort: Option<&str>,
+) -> (
+    WorkDb,
+    crate::gatekeeper_guard::GatekeeperBinding,
+    String,
+    String,
+    tempfile::TempDir,
+) {
     let (dir, db) = open_db();
     let product = create_test_product(&db);
     let origin = create_test_chore(&db, product.id, "Origin");
+    if in_project {
+        let project = db
+            .create_project(
+                CreateProjectInput::builder()
+                    .product_id(&origin.product_id)
+                    .name("Origin project")
+                    .build(),
+            )
+            .unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET project_id = ?2 WHERE id = ?1",
+                params![origin.id, project.id],
+            )
+            .unwrap();
+    }
     let execution = create_ready_chore_execution(&db, &origin.id);
     let payload = serde_json::json!({
         "proposed_name": "Improve attention filing", "proposed_description": description,
-        "proposed_work_kind": kind, "rationale": "Unfixed follow-on work"
+        "proposed_work_kind": kind, "proposed_effort": effort, "rationale": "Unfixed follow-on work"
     })
     .to_string();
     let result = db
@@ -220,4 +253,69 @@ fn human_acceptance_of_project_followup_creates_design_seed() {
     let project = db.get_project(seed.project_id.as_deref().unwrap()).unwrap();
     assert_eq!(project.product_id, product.id);
     assert_eq!(project.name, "Typed attention filing");
+}
+
+#[test]
+fn unspecified_kind_retains_origin_project_on_accept_and_forward() {
+    for forward in [false, true] {
+        let (db, binding, proposal, origin, _dir) =
+            triage_fixture_with_placement(None, "Improve one parser.", true, None);
+        let action = if forward {
+            GatekeeperFollowupAction::Forward {
+                overrides: Default::default(),
+                shape: small_followup_shape(),
+                question: Box::new(sample_question("Approve improving the parser?")),
+            }
+        } else {
+            GatekeeperFollowupAction::Accept {
+                overrides: Default::default(),
+                reason: None,
+                shape: small_followup_shape(),
+            }
+        };
+        let result = db.triage_followup_proposal(&binding, &proposal, action).unwrap();
+        let task = load_task(&db, &result.created_task_id.unwrap());
+        assert_eq!(task.kind, TaskKind::Task);
+        assert_eq!(task.project_id, load_task(&db, &origin).project_id);
+        assert!(task.project_id.is_some());
+        if forward {
+            assert!(
+                task.operator_question
+                    .unwrap()
+                    .explanation
+                    .contains("container is a task")
+            );
+        }
+    }
+}
+
+#[test]
+fn project_seed_retains_proposed_effort_and_honors_override() {
+    for override_effort in [None, Some(boss_protocol::EffortLevel::Max)] {
+        let (db, binding, proposal, _, _dir) = triage_fixture_with_placement(
+            Some("task"),
+            "Migrate callers across multiple PRs.",
+            false,
+            Some("large"),
+        );
+        let result = db
+            .triage_followup_proposal(
+                &binding,
+                &proposal,
+                GatekeeperFollowupAction::Accept {
+                    overrides: FollowupMemberOverride {
+                        effort: override_effort.map(|effort| effort.to_string()),
+                        ..Default::default()
+                    },
+                    reason: None,
+                    shape: large_shape(),
+                },
+            )
+            .unwrap();
+        let seed = load_task(&db, &result.created_task_id.unwrap());
+        assert_eq!(
+            seed.effort_level,
+            Some(override_effort.unwrap_or(boss_protocol::EffortLevel::Large))
+        );
+    }
 }

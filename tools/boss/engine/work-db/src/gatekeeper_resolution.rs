@@ -353,8 +353,9 @@ impl WorkDb {
 
             match action {
                 GatekeeperFollowupAction::Accept { mut overrides, reason, shape } => {
-                    let shape_summary = crate::followup_shape::normalize(&member, &origin, &mut overrides, &shape)
+                    let normalized = crate::followup_shape::normalize(&member, &origin, &mut overrides, &shape)
                         .map_err(|err| refuse(Refusal::InvalidResolution, err.to_string()))?;
+                    let shape_summary = normalized.summary;
                     let reason = Some(format!("{}; {shape_summary}", reason.as_deref().unwrap_or("accepted")));
                     if overrides
                         .product_id
@@ -468,15 +469,16 @@ impl WorkDb {
                     ))
                 }
                 GatekeeperFollowupAction::Forward { mut question, mut overrides, shape } => {
-                    let shape_summary = crate::followup_shape::normalize(&member, &origin, &mut overrides, &shape)
+                    let normalized = crate::followup_shape::normalize(&member, &origin, &mut overrides, &shape)
                         .map_err(|err| refuse(Refusal::InvalidResolution, err.to_string()))?;
-                    let shape_note = if overrides.work_kind.as_deref() == Some("project") {
+                    let shape_summary = normalized.summary;
+                    let shape_note = if normalized.work_kind == "project" {
                         format!("This work needs a project with a design seed and ordered PRs (estimated {} PRs and {} changed files; target {} files per PR). Yes keeps the project and its design seed in the backlog; No declines them.",
-                            shape.estimated_pr_count.max(shape.estimated_file_count.div_ceil(shape.single_pr_file_target)),
+                            normalized.pr_count,
                             shape.estimated_file_count, shape.single_pr_file_target)
                     } else {
                         format!("This work fits one PR (estimated {} changed files); the recommended container is a {}.",
-                            shape.estimated_file_count, overrides.work_kind.as_deref().unwrap_or("chore"))
+                            shape.estimated_file_count, normalized.work_kind)
                     };
                     question.explanation = question.explanation.replacen("Context:", &format!("Context:\n{shape_note}"), 1);
                     if overrides

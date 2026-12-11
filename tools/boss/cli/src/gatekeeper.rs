@@ -52,7 +52,7 @@ pub(crate) struct FollowupShapeArgs {
     #[arg(long)]
     estimated_file_count: u32,
     /// Per-PR target below the repo file limit (Boss: 25 against a limit of 30).
-    #[arg(long, default_value_t = 25)]
+    #[arg(long, default_value_t = boss_protocol::FOLLOWUP_SINGLE_PR_FILE_TARGET)]
     single_pr_file_target: u32,
     /// Evidence for the estimates and split boundaries, citing repository guidance.
     #[arg(long)]

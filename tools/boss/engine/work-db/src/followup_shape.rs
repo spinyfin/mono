@@ -1,6 +1,12 @@
 //! Shape normalization and project materialization shared by follow-up triage.
 use super::*;
-use boss_protocol::{FollowupMemberOverride, FollowupShapeAssessment};
+use boss_protocol::{FOLLOWUP_SINGLE_PR_FILE_TARGET, FollowupMemberOverride, FollowupShapeAssessment};
+
+pub(crate) struct NormalizedShape {
+    pub summary: String,
+    pub pr_count: u32,
+    pub work_kind: String,
+}
 
 /// Estimates come from the coordinator's source inspection, not keyword matching
 /// on untrusted proposal prose. Enforce the resulting container at the write boundary.
@@ -9,21 +15,25 @@ pub(crate) fn normalize(
     origin: &Task,
     overrides: &mut FollowupMemberOverride,
     shape: &FollowupShapeAssessment,
-) -> Result<String> {
+) -> Result<NormalizedShape> {
     if shape.estimated_pr_count == 0
         || shape.estimated_file_count == 0
-        || !(1..=25).contains(&shape.single_pr_file_target)
+        || !(1..=FOLLOWUP_SINGLE_PR_FILE_TARGET).contains(&shape.single_pr_file_target)
         || shape.rationale.trim().is_empty()
     {
         bail!(
-            "Follow-up shape assessment requires positive PR/file estimates, a file target from 1 to 25, and source evidence"
+            "Follow-up shape assessment requires positive PR/file estimates, a file target from 1 to {FOLLOWUP_SINGLE_PR_FILE_TARGET}, and source evidence"
         );
     }
     let proposed = overrides
         .work_kind
         .as_deref()
         .or(member.proposed_work_kind.as_deref())
-        .unwrap_or("chore");
+        .unwrap_or(if overrides.project_id.is_some() || origin.project_id.is_some() {
+            "task"
+        } else {
+            "chore"
+        });
     if !matches!(proposed, "task" | "chore" | "project") {
         bail!("Follow-up work kind must be task, chore, or project");
     }
@@ -49,8 +59,16 @@ pub(crate) fn normalize(
         prs,
         shape.rationale.trim(),
     );
-    overrides.work_kind = Some(corrected.to_owned());
-    Ok(summary)
+    let changed = corrected != proposed;
+    let work_kind = corrected.to_owned();
+    if changed {
+        overrides.work_kind = Some(work_kind.clone());
+    }
+    Ok(NormalizedShape {
+        summary,
+        pr_count: prs,
+        work_kind,
+    })
 }
 
 /// Use the ordinary project factory so a project follow-up has a real design
@@ -79,12 +97,13 @@ pub(crate) fn create_project_seed(
         |row| row.get(0),
     )?;
     conn.execute(
-        "UPDATE tasks SET created_via = ?2, origin_task_short_id = ?3, origin_pr_number = ?4 WHERE id = ?1",
+        "UPDATE tasks SET created_via = ?2, origin_task_short_id = ?3, origin_pr_number = ?4, effort_level = COALESCE(?5, effort_level) WHERE id = ?1",
         params![
             seed_id,
             input.created_via,
             input.origin_task_short_id,
-            input.origin_pr_number
+            input.origin_pr_number,
+            input.effort_level.map(|effort| effort.to_string())
         ],
     )?;
     for prerequisite in input.depends_on {

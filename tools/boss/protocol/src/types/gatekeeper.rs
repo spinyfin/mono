@@ -84,6 +84,9 @@ pub enum GatekeeperResolution {
     },
 }
 
+/// Default and maximum follow-up file target, leaving margin below the PR limit.
+pub const FOLLOWUP_SINGLE_PR_FILE_TARGET: u32 = 25;
+
 /// Source-checked sizing recorded before accepting or forwarding a follow-up.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

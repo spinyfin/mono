@@ -1454,8 +1454,7 @@ pub(crate) fn create_followup_task_for_member_in_tx(
         FollowupAcceptMode::Human | FollowupAcceptMode::BackgroundCoordinatorForwardCard
     );
 
-    // Background triage supplies its normalized kind; human batch acceptance
-    // retains inherited project placement when no kind was specified.
+    // Preserve inherited project placement when no kind was specified.
     let as_chore = work_kind == Some("chore") || project_id.is_none();
 
     let created = if work_kind == Some("project") {
