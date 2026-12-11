@@ -18,6 +18,7 @@ use boss_protocol::{
     CostBucket, CostCreditTopRow, CostTopRow, CostUnmeasuredCoordinatorRow, DriverQuotaHistory,
     DriverQuotaHistoryInterval, DriverQuotaOutcome, DriverQuotaWindow, ExecutionCostRow, RunCoverage, RunHistoryRow,
     RunProviderCredits, RunsListReport, TaskCostReport, TopCostReport, UsageCaveat, WindowCostReport,
+    reported_effort_value,
 };
 
 use boss_usage_report::{
@@ -561,6 +562,18 @@ fn label_or_none(value: Option<&str>) -> String {
     value.map(str::to_owned).unwrap_or_else(|| NO_VALUE_LABEL.to_owned())
 }
 
+/// Report-facing launch effort. A driver with no effort knob is `none`;
+/// historical rows with no recorded value are `unknown`, never inferred from
+/// the work item's size label.
+fn effort_value_label(record: &CostRunRecord) -> String {
+    reported_effort_value(record.effort_value.as_deref(), record.effort_source.as_deref())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn effort_source_label(record: &CostRunRecord) -> String {
+    record.effort_source.clone().unwrap_or_else(|| "unknown".to_owned())
+}
+
 mod quota_history;
 pub use quota_history::build_quota_history;
 
@@ -674,6 +687,8 @@ pub fn build_window_cost_report(
     let mut by_model: BTreeMap<String, RunFold> = BTreeMap::new();
     let mut by_reasoning: BTreeMap<String, RunFold> = BTreeMap::new();
     let mut by_effort_level: BTreeMap<String, RunFold> = BTreeMap::new();
+    let mut by_effort_value: BTreeMap<String, RunFold> = BTreeMap::new();
+    let mut by_effort_source: BTreeMap<String, RunFold> = BTreeMap::new();
 
     for record in records {
         if is_event_only_coordinator_record(record) {
@@ -714,11 +729,25 @@ pub fn build_window_cost_report(
             want_usd,
             &mut gaps,
         );
+        fold_record(
+            by_effort_value.entry(effort_value_label(record)).or_default(),
+            record,
+            want_usd,
+            &mut gaps,
+        );
+        fold_record(
+            by_effort_source.entry(effort_source_label(record)).or_default(),
+            record,
+            want_usd,
+            &mut gaps,
+        );
     }
 
     WindowCostReport::builder()
         .by_driver(finish_buckets(by_driver))
         .by_effort_level(finish_buckets(by_effort_level))
+        .by_effort_source(finish_buckets(by_effort_source))
+        .by_effort_value(finish_buckets(by_effort_value))
         .by_kind(finish_buckets(by_kind))
         .by_model(finish_buckets(by_model))
         .by_reasoning(finish_buckets(by_reasoning))
@@ -822,6 +851,11 @@ pub fn build_top_cost_report(
                 .maybe_driver(record.driver.clone())
                 .maybe_model(record.model.clone())
                 .maybe_effort_level(record.effort_level.clone())
+                .maybe_effort_value(reported_effort_value(
+                    record.effort_value.as_deref(),
+                    record.effort_source.as_deref(),
+                ))
+                .maybe_effort_source(record.effort_source.clone())
                 .maybe_started_at_epoch_s(record.started_at_epoch_s)
                 .maybe_provider_credits(wire_credits(record))
                 .maybe_unpriceable_cause(unpriceable_cause)
@@ -858,6 +892,11 @@ pub fn build_top_cost_report(
                         .any(Option::is_none),
                 )
                 .maybe_effort_level(record.effort_level.clone())
+                .maybe_effort_value(reported_effort_value(
+                    record.effort_value.as_deref(),
+                    record.effort_source.as_deref(),
+                ))
+                .maybe_effort_source(record.effort_source.clone())
                 .maybe_driver(record.driver.clone())
                 .caveats(record_caveats(record, usd))
                 .input_convention(input_convention(record_driver_slug(record)))
@@ -999,6 +1038,57 @@ mod tests {
         r.cache_creation_tokens = Some(cache_creation);
         r.cache_read_tokens = Some(cache_read);
         r
+    }
+
+    fn bucket<'a>(buckets: &'a [CostBucket], label: &str) -> &'a CostBucket {
+        buckets
+            .iter()
+            .find(|bucket| bucket.label == label)
+            .unwrap_or_else(|| panic!("missing {label:?} bucket in {buckets:?}"))
+    }
+
+    #[test]
+    fn window_and_top_report_driver_effort_and_explicit_none() {
+        let mut high = measured(record("run_high", "exec_high"), 10, 1, 0, 0);
+        high.effort_level = Some("medium".into());
+        high.effort_value = Some("high".into());
+        high.effort_source = Some("effort_level".into());
+
+        let mut no_knob = measured(record("run_none", "exec_none"), 20, 1, 0, 0);
+        no_knob.effort_value = None;
+        no_knob.effort_source = Some("no_effort_knob".into());
+
+        let unknown = measured(record("run_unknown", "exec_unknown"), 30, 1, 0, 0);
+
+        let records = [high, no_knob, unknown];
+        let window = build_window_cost_report(0, i64::MAX, &records, false, 0);
+        assert_eq!(bucket(&window.by_effort_value, "high").measurement.runs_total, 1);
+        assert_eq!(bucket(&window.by_effort_value, "none").measurement.runs_total, 1);
+        assert_eq!(bucket(&window.by_effort_value, "unknown").measurement.runs_total, 1);
+        assert_eq!(
+            bucket(&window.by_effort_source, "effort_level").measurement.runs_total,
+            1
+        );
+        assert_eq!(
+            bucket(&window.by_effort_source, "no_effort_knob")
+                .measurement
+                .runs_total,
+            1
+        );
+        assert_eq!(bucket(&window.by_effort_source, "unknown").measurement.runs_total, 1);
+
+        let top = build_top_cost_report(0, i64::MAX, 10, &records, false, 0);
+        let row = |id: &str| top.rows.iter().find(|row| row.run_id == id).unwrap();
+        let high_json = serde_json::to_value(row("run_high")).unwrap();
+        assert_eq!(high_json["effort_value"], "high");
+        assert_eq!(high_json["effort_source"], "effort_level");
+        assert_eq!(high_json["effort_level"], "medium");
+        let none_json = serde_json::to_value(row("run_none")).unwrap();
+        assert_eq!(none_json["effort_value"], "none");
+        assert_eq!(none_json["effort_source"], "no_effort_knob");
+        let unknown_json = serde_json::to_value(row("run_unknown")).unwrap();
+        assert_eq!(unknown_json.get("effort_value"), Some(&serde_json::Value::Null));
+        assert_eq!(unknown_json.get("effort_source"), Some(&serde_json::Value::Null));
     }
 
     #[test]

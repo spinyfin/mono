@@ -9,7 +9,7 @@ use boss_protocol::{
     CostCreditTopRow, CostMeasurement, ProviderCreditTotals, RunProviderCredits, TopCostReport, UnpricedCauseCount,
 };
 
-use super::{DisplayTz, format_epoch, new_dynamic_table, print_table};
+use super::{DisplayTz, format_effort_value, format_epoch, new_dynamic_table, print_table};
 
 /// Format a credit quantity without truncating small sub-cent credits to zero
 /// or emitting trailing decimal noise.
@@ -189,7 +189,16 @@ pub(super) fn print_credit_top_section(report: &TopCostReport, tz: &DisplayTz) {
     }
     println!();
     let include_usd = report.credit_rows.iter().any(|row| row.unpriceable_cause.is_some());
-    let mut headers = vec!["WORK ITEM", "KIND", "DRIVER", "MODEL", "CREDITS", "STARTED", "STATUS"];
+    let mut headers = vec![
+        "WORK ITEM",
+        "KIND",
+        "DRIVER",
+        "MODEL",
+        "EFFORT",
+        "CREDITS",
+        "STARTED",
+        "STATUS",
+    ];
     if include_usd {
         headers.push("USD (EST)");
     }
@@ -220,6 +229,7 @@ fn credit_top_row_cells(row: &CostCreditTopRow, include_usd: bool, tz: &DisplayT
         row.kind.clone(),
         row.driver.clone().unwrap_or_else(|| "—".to_owned()),
         row.model.clone().unwrap_or_else(|| "—".to_owned()),
+        format_effort_value(row.effort_value.as_deref()),
         format_run_credits_cell(row.provider_credits.as_ref(), true),
         started,
         row.status.clone(),

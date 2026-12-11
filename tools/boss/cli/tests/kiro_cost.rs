@@ -99,6 +99,7 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
             .driver(DRIVER_SLUG_KIRO)
             .model("claude-sonnet-5-5")
             .effort_level(EffortLevel::Small)
+            .effort_source("no_effort_knob")
             .experiment_arms(exp_arms)
             .build(),
     )?;
@@ -118,6 +119,7 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
             .driver(DRIVER_SLUG_KIRO)
             .model("claude-sonnet-5-5")
             .effort_level(EffortLevel::Small)
+            .effort_source("no_effort_knob")
             .build(),
     )?;
     db.start_execution_run(
@@ -144,6 +146,8 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
             .driver("claude")
             .model("claude-sonnet-5-5")
             .effort_level(EffortLevel::Medium)
+            .effort_value("medium")
+            .effort_source("effort_level")
             .experiment_arms(exp_arms)
             .build(),
     )?;
@@ -282,6 +286,19 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
     assert_eq!(window_credits["runs_with_main"], 1);
     assert_eq!(window_credits["runs_with_auxiliary"], 2);
     assert!((window_credits["auxiliary"].as_f64().unwrap() - 0.0183450264013267).abs() < 1e-12);
+    let effort_buckets = window_json["by_effort_value"].as_array().unwrap();
+    assert!(
+        effort_buckets
+            .iter()
+            .any(|bucket| bucket["label"] == "none" && bucket["measurement"]["runs_total"] == 2),
+        "{window_json}"
+    );
+    assert!(
+        effort_buckets
+            .iter()
+            .any(|bucket| bucket["label"] == "medium" && bucket["measurement"]["runs_total"] == 1),
+        "{window_json}"
+    );
 
     let window_human = run_boss_human(engine.socket_str(), &["cost", "window", "--since", "1d", "--usd"])?;
     assert!(window_human.contains("CREDITS"), "{window_human}");
@@ -294,8 +311,14 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
     let top_json = &top_envelope["report"];
     assert_eq!(top_json["rows"].as_array().unwrap().len(), 1, "{top_json}");
     assert_eq!(top_json["rows"][0]["driver"], "claude");
+    assert_eq!(top_json["rows"][0]["effort_value"], "medium");
+    assert_eq!(top_json["rows"][0]["effort_source"], "effort_level");
     assert_eq!(top_json["excluded_credit_billed_count"], 2);
     assert_eq!(top_json["credit_rows"].as_array().unwrap().len(), 2);
+    for row in top_json["credit_rows"].as_array().unwrap() {
+        assert_eq!(row["effort_value"], "none", "{top_json}");
+        assert_eq!(row["effort_source"], "no_effort_knob", "{top_json}");
+    }
     assert_eq!(
         top_json["credit_rows"][0]["unpriceable_cause"],
         "credit_billed_unpriced"
@@ -325,6 +348,26 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
     assert!(rows_human.contains("CREDITS"), "{rows_human}");
     assert!(rows_human.contains("credit_billed_unpriced"), "{rows_human}");
     assert!(rows_human.contains("kiro_credit"), "{rows_human}");
+    let effort_groups = run_boss(
+        engine.socket_str(),
+        &[
+            "cost",
+            "rows",
+            "--since",
+            "1d",
+            "--group-by",
+            "effort_value,effort_source",
+        ],
+    )?;
+    let groups = effort_groups["report"]["groups"].as_array().unwrap();
+    assert!(
+        groups.iter().any(|group| {
+            group["key"][0]["value"] == "none"
+                && group["subgroups"][0]["key"][1]["value"] == "no_effort_knob"
+                && group["subgroups"][0]["measurement"]["runs_excluded_credit_billed"] == 2
+        }),
+        "{effort_groups}"
+    );
 
     // ── `boss cost series` ─────────────────────────────────────────────
     let series_envelope = run_boss(

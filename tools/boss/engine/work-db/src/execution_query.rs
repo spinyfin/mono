@@ -16,6 +16,14 @@ const SOURCE: &str = "
     LEFT JOIN products p ON p.id = COALESCE(t.product_id, project.product_id,
                                            automation.product_id, e.work_item_id)";
 
+/// Report projection of the persisted launch value. A recorded `NULL` plus
+/// `no_effort_knob` is the explicit value `none`; any other NULL is unknown.
+const EFFORT_VALUE_EXPR: &str = "CASE
+    WHEN e.effort_value IS NOT NULL AND e.effort_value != '' THEN e.effort_value
+    WHEN e.effort_source = 'no_effort_knob' THEN 'none'
+    ELSE NULL
+END";
+
 fn filters(query: &ExecutionQuery) -> (String, Vec<Value>) {
     let mut predicates = vec!["1 = 1".to_owned()];
     let mut values = Vec::new();
@@ -27,6 +35,8 @@ fn filters(query: &ExecutionQuery) -> (String, Vec<Value>) {
         ("e.model", &query.model),
         ("t.reasoning", &query.reasoning),
         ("e.effort_level", &query.effort),
+        (EFFORT_VALUE_EXPR, &query.effort_value),
+        ("e.effort_source", &query.effort_source),
     ] {
         if choices.is_empty() {
             continue;
@@ -81,7 +91,9 @@ fn map_query_row(row: &Row) -> rusqlite::Result<ExecutionQueryRow> {
         model: row.get(12)?,
         reasoning: row.get(13)?,
         effort: row.get(14)?,
-        last_error: row.get(15)?,
+        effort_value: row.get(15)?,
+        effort_source: row.get(16)?,
+        last_error: row.get(17)?,
     })
 }
 
@@ -101,7 +113,8 @@ impl WorkDb {
                 "SELECT e.id, e.work_item_id, t.id, t.short_id, p.slug,
                         CAST(e.created_at AS INTEGER), e.created_via, e.kind, e.status,
                         e.dispatch_wait_reason, e.progression_disposition, e.driver,
-                        e.model, t.reasoning, e.effort_level, e.last_error
+                        e.model, t.reasoning, e.effort_level,
+                        {EFFORT_VALUE_EXPR}, e.effort_source, e.last_error
                  {SOURCE} WHERE {predicate}
                  ORDER BY CAST(e.created_at AS INTEGER) DESC, e.id"
             );
@@ -116,6 +129,8 @@ impl WorkDb {
                 .map(|dimension| match dimension {
                     boss_protocol::ExecutionQueryDimension::Reasoning => "t.reasoning".to_owned(),
                     boss_protocol::ExecutionQueryDimension::Effort => "e.effort_level".to_owned(),
+                    boss_protocol::ExecutionQueryDimension::EffortValue => EFFORT_VALUE_EXPR.to_owned(),
+                    boss_protocol::ExecutionQueryDimension::EffortSource => "e.effort_source".to_owned(),
                     other => format!("e.{}", other.as_str()),
                 })
                 .collect::<Vec<_>>()

@@ -15,6 +15,24 @@ pub const WORK_ITEM_TAG_MAX_LEN: usize = 24;
 /// set larger than this after set/add/remove are applied.
 pub const WORK_ITEM_TAG_MAX_COUNT: usize = 5;
 
+/// Report-facing value for a driver that genuinely has no reasoning-effort
+/// knob. The persisted `effort_value` stays NULL; `no_effort_knob` in
+/// `effort_source` is what distinguishes this from an unknown historical row.
+pub const REPORTED_EFFORT_NONE: &str = "none";
+/// Persisted provenance value for a driver without a reasoning-effort knob.
+pub const EFFORT_SOURCE_NO_KNOB: &str = "no_effort_knob";
+
+/// Report projection of a launch-time effort value. `Some("none")` is an
+/// explicit, known no-knob state; `None` remains unknown. Never infer a value
+/// from the work item's size label.
+pub fn reported_effort_value(value: Option<&str>, source: Option<&str>) -> Option<String> {
+    match value.filter(|value| !value.is_empty()) {
+        Some(value) => Some(value.to_owned()),
+        None if source == Some(EFFORT_SOURCE_NO_KNOB) => Some(REPORTED_EFFORT_NONE.to_owned()),
+        None => None,
+    }
+}
+
 /// Which naming strategy to use for worker branches pushed to this
 /// product's repo. The execution-id suffix is always appended for
 /// uniqueness; only the leading prefix component varies.

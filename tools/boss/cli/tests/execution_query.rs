@@ -13,7 +13,7 @@ async fn execution_query_lists_and_groups_across_products() -> Result<()> {
     let mut client = BossClient::connect_socket(engine.socket_str()).await?;
     let db = engine.db()?;
     let mut ids = Vec::new();
-    for name in ["Query alpha", "Query beta"] {
+    for (idx, name) in ["Query alpha", "Query beta"].into_iter().enumerate() {
         let product = create_product(&mut client, name).await?;
         let chore = create_chore_with(
             &mut client,
@@ -33,6 +33,17 @@ async fn execution_query_lists_and_groups_across_products() -> Result<()> {
                 .build(),
         )?;
         db.record_execution_launch_config(&execution.id, "codex", "model-x", Some(EffortLevel::Medium))?;
+        if idx == 0 {
+            db.connect()?.execute(
+                "UPDATE work_executions SET effort_value = 'high', effort_source = 'effort_level' WHERE id = ?1",
+                [&execution.id],
+            )?;
+        } else {
+            db.connect()?.execute(
+                "UPDATE work_executions SET effort_value = NULL, effort_source = 'no_effort_knob' WHERE id = ?1",
+                [&execution.id],
+            )?;
+        }
         ids.push((execution.id, product.slug, format!("T{}", chore.short_id.unwrap())));
     }
     let rows = run_boss(
@@ -65,6 +76,34 @@ async fn execution_query_lists_and_groups_across_products() -> Result<()> {
         assert_eq!(row["product_slug"], *slug);
         assert_eq!(row["work_item_short_id"], *label);
     }
+    let alpha = rows["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == ids[0].0.as_str())
+        .unwrap();
+    assert_eq!(alpha["effort_value"], "high");
+    assert_eq!(alpha["effort_source"], "effort_level");
+    let beta = rows["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == ids[1].0.as_str())
+        .unwrap();
+    assert_eq!(beta["effort_value"], "none");
+    assert_eq!(beta["effort_source"], "no_effort_knob");
+
+    let no_knob = run_boss(engine.socket_str(), &["execution", "list", "--effort-value", "none"])?;
+    assert_eq!(no_knob["rows"].as_array().unwrap().len(), 1, "{no_knob}");
+    assert_eq!(no_knob["rows"][0]["id"], ids[1].0.as_str());
+    let by_source = run_boss(
+        engine.socket_str(),
+        &["execution", "list", "--effort-source", "no_effort_knob"],
+    )?;
+    assert_eq!(by_source["rows"].as_array().unwrap().len(), 1, "{by_source}");
+    assert_eq!(by_source["rows"][0]["id"], ids[1].0.as_str());
+    let unknown = run_boss(engine.socket_str(), &["execution", "list", "--effort-value", "(unset)"])?;
+    assert!(unknown["rows"].as_array().unwrap().is_empty(), "{unknown}");
     let grouped = run_boss(
         engine.socket_str(),
         &[
@@ -79,6 +118,21 @@ async fn execution_query_lists_and_groups_across_products() -> Result<()> {
     assert_eq!(grouped["group_by"], serde_json::json!(["status", "model", "reasoning"]));
     assert_eq!(grouped["groups"][0]["count"], 2);
     assert_eq!(grouped["groups"][0]["keys"]["reasoning"], "investigation");
+    let effort_groups = run_boss(
+        engine.socket_str(),
+        &["execution", "list", "--group-by", "effort_value,effort_source"],
+    )?;
+    let groups = effort_groups["groups"].as_array().unwrap();
+    assert!(groups.iter().any(|group| {
+        group["keys"]["effort_value"] == "high"
+            && group["keys"]["effort_source"] == "effort_level"
+            && group["count"] == 1
+    }));
+    assert!(groups.iter().any(|group| {
+        group["keys"]["effort_value"] == "none"
+            && group["keys"]["effort_source"] == "no_effort_knob"
+            && group["count"] == 1
+    }));
     let scoped = run_boss(engine.socket_str(), &["execution", "list", "--product", &ids[0].1])?;
     assert_eq!(scoped["rows"].as_array().unwrap().len(), 1);
     let human = run_boss_human(engine.socket_str(), &["execution", "list", "--product", &ids[0].1])?;

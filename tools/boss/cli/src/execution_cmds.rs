@@ -10,7 +10,7 @@ pub(crate) enum ExecutionCommand {
 
 #[derive(Debug, Args)]
 #[command(
-    after_help = "Filters combine with AND; repeated or comma-separated values combine with OR.\nUse '(unset)' for missing values. Driver is recorded when allocated, including runs that fail before the first turn. Model and effort are recorded at launch; reasoning is the current task setting.\nExamples:\n  boss execution list --created-via progression_sweep --status queued,ready,waiting_dependency,claimed,running --group-by status,dispatch_wait_reason\n  boss execution list --since 3d --group-by reasoning,model --json"
+    after_help = "Filters combine with AND; repeated or comma-separated values combine with OR.\nUse '(unset)' for missing values, and 'none' for a driver with no effort knob. Driver is recorded when allocated, including runs that fail before the first turn. Model, effort, driver effort and its source are recorded at launch; reasoning is the current task setting.\nExamples:\n  boss execution list --created-via progression_sweep --status queued,ready,waiting_dependency,claimed,running --group-by status,dispatch_wait_reason\n  boss execution list --since 3d --group-by reasoning,model --json"
 )]
 pub(crate) struct ExecutionListArgs {
     #[arg(long, value_delimiter = ',')]
@@ -28,6 +28,12 @@ pub(crate) struct ExecutionListArgs {
     reasoning: Vec<String>,
     #[arg(long, value_delimiter = ',')]
     effort: Vec<String>,
+    /// Resolved driver-level reasoning effort (`low`, `high`, `none`, ...).
+    #[arg(long, value_delimiter = ',')]
+    effort_value: Vec<String>,
+    /// Effort provenance (`effort_level`, `review_profile`, `no_effort_knob`, ...).
+    #[arg(long, value_delimiter = ',')]
+    effort_source: Vec<String>,
     /// Inclusive creation-time bound: RFC3339 or duration ago (24h, 3d).
     #[arg(long)]
     since: Option<String>,
@@ -37,7 +43,8 @@ pub(crate) struct ExecutionListArgs {
     /// Case-sensitive literal substring of execution or run error text.
     #[arg(long)]
     error_match: Option<String>,
-    /// status, dispatch_wait_reason, progression_disposition, model, driver, reasoning, effort.
+    /// status, dispatch_wait_reason, progression_disposition, model, driver,
+    /// reasoning, effort, effort_value, effort_source.
     #[arg(long, value_delimiter = ',')]
     group_by: Vec<ExecutionQueryDimension>,
 }
@@ -57,6 +64,8 @@ impl ExecutionListArgs {
             .model(self.model)
             .reasoning(self.reasoning)
             .effort(self.effort)
+            .effort_value(self.effort_value)
+            .effort_source(self.effort_source)
             .maybe_since_epoch_s(since)
             .maybe_product(self.product)
             .maybe_error_match(self.error_match)
@@ -78,6 +87,7 @@ fn table(result: &ExecutionQueryResult) -> Table {
     let mut table = Table::new();
     table.set_content_arrangement(ContentArrangement::Dynamic);
     let value = |v: &Option<String>| v.clone().unwrap_or_else(|| "(unset)".to_owned());
+    let effort_value = |v: &Option<String>| v.clone().unwrap_or_else(|| "unknown".to_owned());
     if result.group_by.is_empty() {
         table.set_header([
             "Execution",
@@ -93,6 +103,8 @@ fn table(result: &ExecutionQueryResult) -> Table {
             "Model",
             "Reasoning",
             "Effort",
+            "Driver effort",
+            "Effort source",
             "Last error",
         ]);
         for row in &result.rows {
@@ -110,6 +122,8 @@ fn table(result: &ExecutionQueryResult) -> Table {
                 value(&row.model),
                 value(&row.reasoning),
                 value(&row.effort),
+                effort_value(&row.effort_value),
+                effort_value(&row.effort_source),
                 value(&row.last_error),
             ]);
         }
@@ -121,7 +135,12 @@ fn table(result: &ExecutionQueryResult) -> Table {
             let mut cells = result
                 .group_by
                 .iter()
-                .map(|d| value(&group.keys[d.as_str()]))
+                .map(|d| match d {
+                    ExecutionQueryDimension::EffortValue | ExecutionQueryDimension::EffortSource => {
+                        effort_value(&group.keys[d.as_str()])
+                    }
+                    _ => value(&group.keys[d.as_str()]),
+                })
                 .collect::<Vec<_>>();
             cells.push(group.count.to_string());
             table.add_row(cells);
