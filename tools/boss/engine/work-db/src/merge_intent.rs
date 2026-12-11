@@ -311,6 +311,12 @@ pub(crate) fn prepare_merge_intent_for_review_revision_in_tx(
     let Some(intent) = query_active(conn, root_id, pr_url)? else {
         return Ok(false);
     };
+    let origin: String = conn.query_row("SELECT origin FROM merge_intents WHERE id = ?1", [&intent.id], |row| {
+        row.get(0)
+    })?;
+    if origin == MERGE_INTENT_ORIGIN_AUTOMATIC {
+        return Ok(false);
+    }
     if !hold_enabled {
         if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX) {
             conn.execute(

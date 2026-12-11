@@ -9,6 +9,35 @@ use boss_protocol::{
 };
 
 pub(super) const MIGRATION_ID: &str = "20261209_0022_auto_merge";
+pub(super) const REVISION_HOLD_MIGRATION_ID: &str = "20261211_0410_auto_merge_revision_hold";
+
+/// Combine automatic-origin invalidation with human review-fix continuation
+/// after the review-fix hold migration has installed its historical trigger.
+pub(super) fn migrate_revision_hold(conn: &Connection) -> Result<()> {
+    let trigger = origin_aware_revision_trigger().replace(
+        "Review the result, then merge again.'",
+        "The revision that ended this request was “' || NEW.name || '”. Review the result, then merge again.'",
+    );
+    let hold = format!("AND NEW.created_via NOT LIKE '{CREATED_VIA_MERGE_CONFLICT_PREFIX}%'");
+    let trigger = trigger.replace(
+        &hold,
+        &format!(
+            "{hold}
+             AND NOT (
+                 NEW.created_via LIKE '{CREATED_VIA_PR_REVIEW_PREFIX}%'
+                 AND NEW.created_via NOT LIKE 'pr_review:scope%'
+                 AND NEW.created_via NOT LIKE '{post_merge}%'
+                 AND COALESCE(reason, '') = '{waiting}'
+             )",
+            post_merge = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
+            waiting = boss_protocol::MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX,
+        ),
+    );
+    conn.execute_batch(&format!(
+        "DROP TRIGGER IF EXISTS merge_intents_end_on_revision; {trigger}"
+    ))?;
+    Ok(())
+}
 
 pub(crate) const HEAD_MOVE_DETAIL: &str =
     "Automatic merge ended: the PR head changed. The new head must qualify again.";
@@ -279,8 +308,8 @@ pub(crate) fn drop_for_upgrade_test(conn: &Connection) {
     .unwrap();
     crate::merge_intent_audit::migrate(conn).unwrap();
     conn.execute(
-        "DELETE FROM schema_migrations WHERE id IN (?1, '20261209_0145_auto_merge_decision_guards')",
-        [MIGRATION_ID],
+        "DELETE FROM schema_migrations WHERE id IN (?1, '20261209_0145_auto_merge_decision_guards', ?2)",
+        [MIGRATION_ID, REVISION_HOLD_MIGRATION_ID],
     )
     .unwrap();
 }
