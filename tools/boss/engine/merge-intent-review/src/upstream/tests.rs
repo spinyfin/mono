@@ -63,6 +63,7 @@ async fn needs_review(comparison: &RangeDiff) {
     assert_eq!(prompts.len(), 1);
     let prompt = &prompts[0];
     assert!(prompt.contains("Flag only a specific behavior change"));
+    assert!(prompt.contains("The current_main patch shows"));
     assert!(!prompt.contains("or equivalence cannot be established"));
     let data: Value = serde_json::from_str(prompt.split("RESULT:\n").nth(1).unwrap()).unwrap();
     assert_eq!(data["current_main"]["merge_base"], "old-main");
@@ -81,16 +82,16 @@ async fn dropped_hunk_already_on_main_is_equivalent() {
 }
 
 #[tokio::test]
-async fn dropped_hunk_whose_target_main_deleted_is_equivalent() {
-    equivalent(&comparison(APPROVED, Some(DELETED), None)).await;
+async fn dropped_hunk_whose_target_main_deleted_needs_semantic_review() {
+    needs_review(&comparison(APPROVED, Some(DELETED), None)).await;
 }
 
 #[tokio::test]
 async fn remaining_feature_in_same_file_is_preserved() {
     equivalent(&comparison(
         &format!("{APPROVED}\n{FEATURE}"),
-        Some(DELETED),
-        Some(FEATURE),
+        Some(APPROVED),
+        Some(&FEATURE.replace("-30 +30", "-31 +31")),
     ))
     .await;
 }
@@ -180,7 +181,7 @@ async fn runtime_flag_restores_legacy_evidence_and_review_policy() {
         .repair_comparison_with(&fetcher, "url", "approved", "repaired")
         .await
         .unwrap();
-    equivalent(&comparison).await;
+    needs_review(&comparison).await;
     assert!(
         fetcher
             .requests
@@ -213,21 +214,49 @@ async fn runtime_flag_restores_legacy_evidence_and_review_policy() {
 
 #[tokio::test]
 async fn missing_or_unrelated_main_evidence_cannot_authorize_merge() {
+    let fetcher = Fetcher {
+        upstream: Err(SourceError::Fetch("upstream unavailable".into())),
+        requests: Mutex::new(vec![]),
+    };
+    assert!(matches!(
+        LiveRepairReview::new()
+            .repair_comparison_with(&fetcher, "url", "approved", "repaired")
+            .await,
+        Err(SourceError::Fetch(_))
+    ));
+    let mut capped = diff("old-main", None);
+    capped["files"] = json!(vec![json!({}); 300]);
+    let mut patchless = diff("old-main", Some(DELETED));
+    patchless["files"][0].as_object_mut().unwrap().remove("patch");
     for upstream in [
-        Err(SourceError::Fetch("upstream unavailable".into())),
+        Err(SourceError::Incomplete("missing evidence".into())),
+        Ok(capped),
+        Ok(patchless),
         Ok(diff("rewritten-base", Some(DELETED))),
         Ok(diff("old-main", Some("@@ -10,3 +9,0 @@\n-truncated"))),
+        Ok(diff(
+            "old-main",
+            Some(&format!("@@ -1 +1 @@\n-old\n+{}", "x".repeat(MAX_COMPARISON_BYTES))),
+        )),
     ] {
         let fetcher = Fetcher {
             upstream,
             requests: Mutex::new(vec![]),
         };
-        assert!(
-            LiveRepairReview::new()
-                .repair_comparison_with(&fetcher, "url", "approved", "repaired")
-                .await
-                .is_err()
-        );
+        let comparison = LiveRepairReview::new()
+            .repair_comparison_with(&fetcher, "url", "approved", "repaired")
+            .await
+            .unwrap();
+        assert!(comparison.current_main.is_none());
+        assert!(!super::accounts_for_dropped_changes(&comparison));
+        let reviewer = Reviewer(Mutex::new(vec![]));
+        assert!(matches!(
+            assess_comparison(&comparison, &reviewer).await.unwrap(),
+            Decision::StructuredNeedsReview(_)
+        ));
+        let prompts = reviewer.0.lock().unwrap();
+        assert!(prompts[0].contains("or equivalence cannot be established"));
+        assert!(!prompts[0].contains("The current_main patch shows"));
     }
 }
 
@@ -252,5 +281,51 @@ async fn unrelated_binary_main_change_does_not_hide_relevant_evidence() {
         .repair_comparison_with(&fetcher, "url", "approved", "repaired")
         .await
         .unwrap();
-    equivalent(&comparison).await;
+    needs_review(&comparison).await;
+}
+
+#[tokio::test]
+async fn surviving_edit_moved_to_matching_target_needs_semantic_review() {
+    let approved =
+        format!("{APPROVED}\n@@ -30,3 +31,3 @@\n fn main_window_close() {{\n-keep_running();\n+quit_on_close();\n }}");
+    let repaired = "@@ -100,3 +100,3 @@\n fn child_window_close() {\n-keep_running();\n+quit_on_close();\n }";
+    needs_review(&comparison(&approved, Some(APPROVED), Some(repaired))).await;
+    // Even identical context/text at a different coordinate is not the same target.
+    needs_review(&comparison(
+        &format!("{APPROVED}\n{FEATURE}"),
+        Some(APPROVED),
+        Some(&FEATURE.replace("30", "100")),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn deleted_target_moved_to_another_file_needs_semantic_review() {
+    let mut comparison = comparison(APPROVED, Some(DELETED), None);
+    let moved = "@@ -0,0 +1,3 @@\n+fn registration_test() {\n+    register_twice();\n+}";
+    let mut value = diff("old-main", Some(moved));
+    value["files"][0]["filename"] = json!("extracted.rs");
+    value["files"][0]["status"] = json!("added");
+    let other = source::parse_diff(&value, "current-main").unwrap();
+    let main = comparison.current_main.as_mut().unwrap();
+    main.files.extend(other.files);
+    main.positioned_patches.extend(other.positioned_patches);
+    needs_review(&comparison).await;
+}
+
+#[tokio::test]
+async fn registry_macro_rewrite_serializes_all_three_positioned_patches() {
+    let approved = "@@ -10,4 +10,3 @@\n kind!(attention);\n-kind!(attention);\n fn registered_kinds_are_unique() {\n     assert_unique();";
+    let main = "@@ -10,5 +10,3 @@\n-kind!(attention);\n-kind!(attention);\n-fn registered_kinds_are_unique() {\n-    assert_unique();\n-}\n+declare_attention_kinds! {\n+    attention,\n+}";
+    let comparison = comparison(approved, Some(main), None);
+    let reviewer = Reviewer(Mutex::new(vec![]));
+    assert!(matches!(
+        assess_comparison(&comparison, &reviewer).await.unwrap(),
+        Decision::StructuredNeedsReview(_)
+    ));
+    let prompts = reviewer.0.lock().unwrap();
+    let data: Value = serde_json::from_str(prompts[0].split("RESULT:\n").nth(1).unwrap()).unwrap();
+    assert_eq!(data["original_pr_change"]["files"][0]["patch"], approved);
+    assert_eq!(data["current_main"]["files"][0]["patch"], main);
+    assert_eq!(data["conflict_fix_result"]["files"], json!([]));
 }

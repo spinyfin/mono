@@ -1,4 +1,34 @@
-pub(super) fn review_prompt(serialized: &str) -> String {
+const LEGACY_POLICY: &str = "Return equivalent only when the approved behavior is preserved: mechanical merges \
+of adjacent edits, moves or renames adapting to main, formatting/lint repairs, \
+test-only repairs that preserve coverage and assertions, or structural reconciliation \
+that preserves both main's behavior and the approved feature. A small diff can change behavior; \
+a large structural diff need not.\n\
+Return needs_review if behavior is added, removed or changed beyond the approved \
+feature, tests are weakened, or equivalence cannot be established from the evidence. \
+";
+
+const MAIN_POLICY: &str = "The current_main patch shows main's changes from the approved merge base to its pinned current tip. \
+Its removed lines and context describe the code the approved PR originally edited. \
+Compare all three patches. An approved hunk omitted by the fix is equivalent when main already contains \
+its effect, or main deleted or replaced the code it edited. Do not demand resurrection of code or tests \
+that main intentionally removed. A change elsewhere in the same file is not evidence of supersession. \
+Deletion alone does not prove supersession: main may have moved or extracted the target, \
+and the approved behavior must still be preserved in that code. \
+If current_main.head differs from conflict_fix_result.merge_base, main's latest changes may not be \
+incorporated yet; verify preservation from the available patches rather than assuming they are. \
+Re-authoring deleted code or tests in the fix is new behavior and needs review, as does dropping \
+a PR feature that main neither implements nor supersedes. Return equivalent when the approved behavior \
+is preserved or accounted for by main: mechanical merges \
+of adjacent edits, moves or renames adapting to main, formatting/lint repairs, \
+test-only repairs that preserve coverage and assertions, or structural reconciliation \
+that preserves both main's behavior and the approved feature. A small diff can change behavior; \
+a large structural diff need not.\n\
+Return needs_review if behavior is added, removed or changed beyond the approved \
+feature, tests are weakened by the fix rather than main, or approved behavior is lost without \
+being implemented or superseded by main. Flag only a specific behavior change you can name and support \
+with these patches; absence from the repaired PR diff or uncertainty alone is not a behavior change. ";
+
+fn prompt(serialized: &str, policy: &str) -> String {
     format!(
         "Decide whether an automatic conflict or CI repair needs renewed human approval. \
 The owner approved the original PR change. The conflict-fix result is the repaired PR \
@@ -7,14 +37,7 @@ these two patches as a range-diff: judge only changes to the PR's contribution. 
 new code appearing in context or reconciled signatures is not a new feature of the PR.\n\
 JSON keys: original_pr_change is what the original PR did; conflict_fix_result is what \
 the automatic repair produced. Describe them in those plain terms.\n\
-Return equivalent only when the approved behavior is preserved: mechanical merges \
-of adjacent edits, moves or renames adapting to main, formatting/lint repairs, \
-test-only repairs that preserve coverage and assertions, or structural reconciliation \
-that preserves both main's behavior and the approved feature. A small diff can change behavior; \
-a large structural diff need not.\n\
-Return needs_review if behavior is added, removed or changed beyond the approved \
-feature, tests are weakened, or equivalence cannot be established from the evidence. \
-Name the changed behavior, not merely that files or SHAs changed. Review all files.\n\
+{policy}Name the changed behavior, not merely that files or SHAs changed. Review all files.\n\
 Write a plain-language one-sentence verdict (at most 180 characters, no lists, no colon or semicolon, no before patch or after patch jargon). Sentence punctuation followed by whitespace ends a sentence unless inside backticks; dots within paths or versions do not. \
 Say the conflict fix or before/after the fix, never use patch-comparison jargon. \
 List each affected file as its own item with file (an exact path from the PR), \
@@ -31,26 +54,10 @@ ORIGINAL PR CHANGE AND CONFLICT-FIX RESULT:\n{serialized}"
     )
 }
 
+pub(super) fn review_prompt(serialized: &str) -> String {
+    prompt(serialized, LEGACY_POLICY)
+}
+
 pub(super) fn main_aware_review_prompt(serialized: &str) -> String {
-    let instructions = review_prompt("")
-        .replace(
-            "Return equivalent only when the approved behavior is preserved:",
-            "The current_main patch shows main's changes from the approved merge base to its pinned current tip. \
-Its removed lines and context describe the code the approved PR originally edited. \
-Compare all three patches. An approved hunk omitted by the fix is equivalent when main already contains \
-its effect, or main deleted or replaced the code it edited. Do not demand resurrection of code or tests \
-that main intentionally removed. A change elsewhere in the same file is not evidence of supersession. \
-If current_main.head differs from conflict_fix_result.merge_base, main's latest changes may not be \
-incorporated yet; verify preservation from the available patches rather than assuming they are. \
-Re-authoring deleted code or tests in the fix is new behavior and needs review, as does dropping \
-a PR feature that main neither implements nor supersedes. Return equivalent when the approved behavior \
-is preserved or accounted for by main:",
-        )
-        .replace(
-            "feature, tests are weakened, or equivalence cannot be established from the evidence.",
-            "feature, tests are weakened by the fix rather than main, or approved behavior is lost without \
-being implemented or superseded by main. Flag only a specific behavior change you can name and support \
-with these patches; absence from the repaired PR diff or uncertainty alone is not a behavior change.",
-        );
-    format!("{instructions}{serialized}")
+    prompt(serialized, MAIN_POLICY)
 }

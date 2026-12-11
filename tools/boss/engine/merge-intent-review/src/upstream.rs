@@ -1,4 +1,4 @@
-//! Conservative evidence that omitted approved hunks were absorbed or deleted by main.
+//! Conservative evidence that main absorbed omitted hunks and preserved surviving targets.
 
 use crate::reviewable_authored_files;
 use crate::source::RangeDiff;
@@ -70,23 +70,30 @@ fn hunks(patch: &str) -> Option<Vec<Hunk<'_>>> {
 }
 
 fn absorbed(hunk: &Hunk<'_>, main: &[Hunk<'_>]) -> bool {
-    let exact = hunk
-        .edits
+    hunk.edits
         .iter()
-        .all(|edit| main.iter().flat_map(|h| &h.edits).any(|other| other == edit));
-    if exact {
-        return true;
+        .all(|edit| main.iter().flat_map(|h| &h.edits).any(|other| other == edit))
+}
+
+// Only map unchanged ranges. Overlap (including context) needs semantic review;
+// matching authored text alone cannot identify the intended call site.
+fn survives(original: &Hunk<'_>, repaired: &Hunk<'_>, main: &[Hunk<'_>]) -> bool {
+    let mut shift = 0i128;
+    let end = original.start + original.old_lines.len() as u64;
+    for edit in main.iter().flat_map(|h| &h.edits) {
+        let edit_end = edit.start + edit.removed.len() as u64;
+        if edit_end < original.start {
+            shift += edit.added.len() as i128 - edit.removed.len() as i128;
+        } else if edit.start <= end {
+            return false;
+        }
     }
-    // Require deletion of the whole old hunk, including its context, at the same
-    // base coordinates. A nearby deletion or replacement of one line is not proof
-    // that main superseded the approved behavior.
-    !hunk.old_lines.is_empty()
-        && main.iter().flat_map(|h| &h.edits).any(|edit| {
-            if !edit.added.is_empty() || edit.start > hunk.start {
-                return false;
-            }
-            let offset = (hunk.start - edit.start) as usize;
-            edit.removed.get(offset..offset.saturating_add(hunk.old_lines.len())) == Some(hunk.old_lines.as_slice())
+    repaired.start as i128 == original.start as i128 + shift
+        && repaired.old_lines == original.old_lines
+        && repaired.authored == original.authored
+        && repaired.edits.len() == original.edits.len()
+        && original.edits.iter().zip(&repaired.edits).all(|(old, new)| {
+            new.start as i128 == old.start as i128 + shift && old.removed == new.removed && old.added == new.added
         })
 }
 
@@ -132,13 +139,23 @@ pub(super) fn accounts_for_dropped_changes(comparison: &RangeDiff) -> bool {
         let (Some(original), Some(upstream)) = (original, upstream) else {
             return false;
         };
-        let remaining: Vec<&str> = original
-            .iter()
-            .filter(|hunk| !absorbed(hunk, &upstream))
-            .flat_map(|hunk| hunk.authored.iter().copied())
-            .collect();
+        let remaining: Vec<_> = original.iter().filter(|hunk| !absorbed(hunk, &upstream)).collect();
         match new {
-            Some(new) => !remaining.is_empty() && remaining == new.lines,
+            Some(new) => {
+                let repaired = comparison
+                    .after
+                    .positioned_patches
+                    .get(&new.path)
+                    .and_then(|patch| hunks(patch));
+                repaired.is_some_and(|repaired| {
+                    !remaining.is_empty()
+                        && remaining.len() == repaired.len()
+                        && remaining
+                            .iter()
+                            .zip(&repaired)
+                            .all(|(old, new)| survives(old, new, &upstream))
+                })
+            }
             None => remaining.is_empty(),
         }
     })

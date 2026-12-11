@@ -167,7 +167,15 @@ impl LiveRepairReview {
     ) -> Result<RangeDiff, SourceError> {
         let mut comparison = self.comparison_with(fetcher, pr_url, approved, repaired).await?;
         if (self.main_aware_enabled)() && !authored_file_changes(&comparison).is_empty() {
-            source::load_current_main(fetcher, pr_url, &mut comparison).await?;
+            match source::load_current_main(fetcher, pr_url, &mut comparison).await {
+                Ok(()) => {
+                    if upstream::serialize(&comparison).map_or(true, |value| value.len() > MAX_COMPARISON_BYTES) {
+                        comparison.current_main = None;
+                    }
+                }
+                Err(SourceError::Incomplete(_)) => comparison.current_main = None,
+                Err(error @ SourceError::Fetch(_)) => return Err(error),
+            }
         }
         Ok(comparison)
     }
