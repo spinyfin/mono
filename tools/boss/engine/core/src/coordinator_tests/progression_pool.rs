@@ -199,7 +199,7 @@ async fn nothing_spills_into_or_out_of_the_progression_pool() {
             rusqlite::params![older.id, younger.id],
         )
         .unwrap();
-    let chore = create_test_chore_manual(&f.db, f.product.clone(), "Ordinary work");
+    let chore = create_test_chore(&f.db, f.product.clone(), "Ordinary work");
     let mainline = create_ready_chore_execution(&f.db, chore.id.clone());
 
     coordinator.drain_ready_queue_for_test().await;

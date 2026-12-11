@@ -346,9 +346,11 @@ impl ExecutionCoordinator {
     /// residue) instead of "queued, maybe."
     pub async fn dispatch_with_pause_bypass(
         self: &Arc<Self>,
-        input: RequestExecutionInput,
+        mut input: RequestExecutionInput,
         live_states: Arc<dyn LiveWorkerLiveness>,
     ) -> Result<PauseBypassOutcome> {
+        // Pause-overriding CLI / drag dispatch is always an explicit start.
+        input.explicit_start = true;
         let entry_point = input
             .entry_point
             .context("bypass_dispatch_pause requires entry_point")?;

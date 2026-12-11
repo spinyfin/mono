@@ -142,6 +142,9 @@ impl ExecutionCoordinator {
                             .with_error(&err),
                     )
                     .await;
+                if err.is::<crate::work::WorkItemDispatchHold>() {
+                    return Err(err);
+                }
                 self.record_start_failure(
                     Arc::clone(self),
                     execution,

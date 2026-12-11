@@ -354,6 +354,9 @@ impl ExecutionCoordinator {
             }
             .into());
         }
+        if matches!(admission, DispatchAdmission::OperatorForced) {
+            self.work_db.record_operator_forced_start(&execution.id)?;
+        }
         // Take the durable claim before the reservation. If the drain won,
         // it must remain free to reserve the item and finish its dispatch.
         match self.work_db.claim_execution_for_dispatch(&execution.id) {

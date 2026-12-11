@@ -211,10 +211,7 @@ async fn slow_bound_recheck_does_not_block_other_ready_rows_or_fail_early() {
     age_predecessor(&s);
     let product = create_test_product(s.db());
     let chore = create_test_chore_manual(s.db(), product.id, "Independent ready work");
-    let other = s
-        .db()
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id).build())
-        .unwrap();
+    let other = request_manual_execution(s.db(), chore.id);
     s.coordinator
         .mark_requested_host_for_test(&other.id, "local".to_owned());
     tokio::time::timeout(

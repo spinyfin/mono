@@ -86,6 +86,8 @@ fn exec(db: &WorkDb, id: &str, kind: ExecutionKind, status: &str, run: Option<&s
         )
         .unwrap();
     if run.is_some() {
+        // Historical concurrent workers each had their own launch authorization.
+        crate::dispatch_helpers::stamp_owner_or_board_start(&db.connect().unwrap(), &execution.id).unwrap();
         db.start_execution_run(&execution.id, "synthetic", "repo", "lease", "ws", "/tmp/ws")
             .unwrap();
     }

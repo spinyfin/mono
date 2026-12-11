@@ -33,10 +33,10 @@ use boss_engine_coordinator_chat::GenerationStore;
 use boss_engine_coordinator_chat_mock_host::MockHost;
 use boss_protocol::{
     AddDependencyInput, BG_COORDINATOR_USAGE_KIND, BLOCKED_REASON_AWAITING_GATEKEEPER, CreateChoreInput,
-    CreateExecutionInput, CreateProductInput, ExecutionKind, ExecutionStatus, FrontendEvent, FrontendEventEnvelope,
-    FrontendRequest, FrontendRequestEnvelope, GatekeeperDisposition, GatekeeperEventState, GatekeeperRefusal,
-    GatekeeperResolution, OperatorAnswer, OperatorAnswerType, OperatorQuestion, OperatorQuestionProvenanceOrigin,
-    OperatorQuestionStatus, ProposalKind, RunDoneOutcome, RunDoneProposalPayload, Task, TaskStatus,
+    CreateProductInput, ExecutionStatus, FrontendEvent, FrontendEventEnvelope, FrontendRequest,
+    FrontendRequestEnvelope, GatekeeperDisposition, GatekeeperEventState, GatekeeperRefusal, GatekeeperResolution,
+    OperatorAnswer, OperatorAnswerType, OperatorQuestion, OperatorQuestionProvenanceOrigin, OperatorQuestionStatus,
+    ProposalKind, RequestExecutionInput, RunDoneOutcome, RunDoneProposalPayload, Task, TaskStatus,
     TokenUsageRowsRequest, WorkItem, WorkItemPatch, WorkerTierDenialReason,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -643,11 +643,10 @@ async fn create_chore(human: &mut HumanPeer, product_id: &str, name: &str) -> Re
 
 fn start_running(db: &WorkDb, work_item_id: &str) -> Result<String> {
     db.update_task(work_item_id, WorkItemPatch::builder().status("active").build(), "human")?;
-    let execution = db.create_execution(
-        CreateExecutionInput::builder()
+    let execution = db.request_execution(
+        RequestExecutionInput::builder()
             .work_item_id(work_item_id)
-            .kind(ExecutionKind::ChoreImplementation)
-            .status(ExecutionStatus::Ready)
+            .explicit_start(true)
             .build(),
     )?;
     db.start_execution_run(&execution.id, "w", "s", "lease", "ws", "/tmp/ws")?;

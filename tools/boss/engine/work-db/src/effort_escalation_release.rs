@@ -51,6 +51,12 @@ impl WorkDb {
             return Ok(None);
         }
 
+        let continuation_admitted: bool = tx.query_row(
+            "SELECT continuation_admitted = 1 FROM work_executions WHERE id = ?1",
+            [execution_id],
+            |row| row.get(0),
+        )?;
+
         let preferred_workspace_id = exec_tail::preserve_execution_workspace_preference(&tx, execution_id)?;
         let released_lease_id = existing.cube_lease_id.clone();
         let released_workspace_path = existing.workspace_path.clone();
@@ -101,14 +107,15 @@ impl WorkDb {
         // so `task.autostart` is already `false` while a worker is executing.
         // Because the worker was already running this work item, queue a
         // successor `ready` execution for the next dispatch at the escalated
-        // effort level unless the item has been deleted, finished, parked,
-        // deferred, marked human-driven, gated on prerequisites, or already has
-        // another non-terminal execution.
+        // effort level unless continuation was withdrawn while running or the
+        // item has been deleted, finished, parked, deferred, marked
+        // human-driven, gated on prerequisites, or already has another
+        // non-terminal execution.
         let has_other_live_or_queued: bool = tx.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM work_executions
                 WHERE work_item_id = ?1
-                  AND id != ?2
+                   AND id != ?2
                   AND status NOT IN ('completed', 'failed', 'cancelled', 'orphaned', 'abandoned')
             )",
             params![existing.work_item_id, execution_id],
@@ -118,7 +125,8 @@ impl WorkDb {
         // (review-batch membership, conflict/CI attempt rows keyed by worker
         // stamp). Those kinds recover through their own retry paths — a
         // cancelled PrReview member is already a dead-member candidate.
-        let successor_execution = if mints_generic_effort_escalation_successor(&existing.kind)
+        let successor_execution = if continuation_admitted
+            && mints_generic_effort_escalation_successor(&existing.kind)
             && !has_other_live_or_queued
             && let Some(task) = query_task(&tx, &existing.work_item_id)?
             && task.deleted_at.is_none()
@@ -128,6 +136,13 @@ impl WorkDb {
             && !super::parking::is_parked(&tx, &task.id)?
             && super::deps::gating_prereqs_for(&tx, &task.id)?.is_empty()
         {
+            crate::task_status_audit::execute(
+                &tx,
+                "effort_escalation_release",
+                boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+                "UPDATE tasks SET autostart = 1 WHERE id = ?1",
+                [&task.id],
+            )?;
             let prefer_is_soft = preferred_workspace_id.is_some() || existing.prefer_is_soft;
             let allow_dirty = preferred_workspace_id.is_some() || existing.allow_dirty;
             // Canonical insert: also records the driver allocation decision.
