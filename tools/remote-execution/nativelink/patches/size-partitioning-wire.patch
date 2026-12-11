@@ -118,7 +118,7 @@ diff --git a/nativelink-store/src/size_partitioning_store.rs b/nativelink-store/
 diff --git a/nativelink-store/tests/zstd_store_test.rs b/nativelink-store/tests/zstd_store_test.rs
 --- a/nativelink-store/tests/zstd_store_test.rs
 +++ b/nativelink-store/tests/zstd_store_test.rs
-@@ -2404,3 +2404,148 @@
+@@ -2404,3 +2404,172 @@
      }
      Ok(())
  }
@@ -137,8 +137,14 @@ diff --git a/nativelink-store/tests/zstd_store_test.rs b/nativelink-store/tests/
 +        lower_store: StoreSpec::Memory(MemorySpec::default()),
 +        upper_store: StoreSpec::Memory(MemorySpec::default()),
 +    };
-+    let store = Store::new(SizePartitioningStore::new(&partition_spec, lower_zstd, upper_zstd));
-+    let wire = store.wire_compression_store().expect("transparent router capability");
++    let store = Store::new(SizePartitioningStore::new(
++        &partition_spec,
++        lower_zstd,
++        upper_zstd,
++    ));
++    let wire = store
++        .wire_compression_store()
++        .expect("transparent router capability");
 +    for size in [THRESHOLD - 1, THRESHOLD, THRESHOLD + 1] {
 +        let data = vec![b'x'; size as usize];
 +        let digest = digest_for(&data);
@@ -150,9 +156,12 @@ diff --git a/nativelink-store/tests/zstd_store_test.rs b/nativelink-store/tests/
 +        assert!((frames.len() as u64) < THRESHOLD);
 +        if size == THRESHOLD {
 +            let (mut tx, rx) = make_buf_channel_pair();
-+            let upload = wire
-+                .clone()
-+                .update_compressed(digest, DigestHasherFunc::Sha256, WireCompressor::Zstd, rx);
++            let upload = wire.clone().update_compressed(
++                digest,
++                DigestHasherFunc::Sha256,
++                WireCompressor::Zstd,
++                rx,
++            );
 +            let send = async {
 +                tx.send(frames.clone()).await?;
 +                tx.send_eof()
@@ -161,7 +170,12 @@ diff --git a/nativelink-store/tests/zstd_store_test.rs b/nativelink-store/tests/
 +            assert_eq!(written, frames.len() as u64);
 +        } else {
 +            wire.clone()
-+                .update_compressed_oneshot(digest, DigestHasherFunc::Sha256, WireCompressor::Zstd, frames.clone())
++                .update_compressed_oneshot(
++                    digest,
++                    DigestHasherFunc::Sha256,
++                    WireCompressor::Zstd,
++                    frames.clone(),
++                )
 +                .await?;
 +        }
 +        let (selected, other) = if size < THRESHOLD {
@@ -172,10 +186,15 @@ diff --git a/nativelink-store/tests/zstd_store_test.rs b/nativelink-store/tests/
 +        assert_eq!(selected.get_part_unchunked(digest, 0, None).await?, frames);
 +        assert_eq!(other.has(digest).await?, None);
 +        let (tx, mut rx) = make_buf_channel_pair();
-+        let read = wire.clone().get_compressed(digest, WireCompressor::Zstd, tx);
++        let read = wire
++            .clone()
++            .get_compressed(digest, WireCompressor::Zstd, tx);
 +        let ((), streamed) = tokio::try_join!(read, rx.consume(None))?;
 +        assert_eq!(streamed, frames);
-+        let (batch, compressor) = wire.clone().get_for_batch(digest, &[WireCompressor::Zstd]).await?;
++        let (batch, compressor) = wire
++            .clone()
++            .get_for_batch(digest, &[WireCompressor::Zstd])
++            .await?;
 +        assert_eq!(compressor, Some(WireCompressor::Zstd));
 +        assert_eq!(batch, frames);
 +        let (identity, compressor) = wire.clone().get_for_batch(digest, &[]).await?;
@@ -207,8 +226,13 @@ diff --git a/nativelink-store/tests/zstd_store_test.rs b/nativelink-store/tests/
 +        assert!(store.wire_compression_store().is_none());
 +        let data = b"identity fallback";
 +        let digest = digest_for(data);
-+        store.update_oneshot(digest, Bytes::from_static(data)).await?;
-+        assert_eq!(store.get_part_unchunked(digest, 0, None).await?.as_ref(), data);
++        store
++            .update_oneshot(digest, Bytes::from_static(data))
++            .await?;
++        assert_eq!(
++            store.get_part_unchunked(digest, 0, None).await?.as_ref(),
++            data
++        );
 +    }
 +    Ok(())
 +}

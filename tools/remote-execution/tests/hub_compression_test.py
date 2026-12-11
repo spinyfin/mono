@@ -14,6 +14,7 @@ import unittest
 REPO = Path(os.environ["TEST_SRCDIR"]) / os.environ["TEST_WORKSPACE"]
 SOURCE = REPO / "tools/remote-execution/nativelink"
 ARCHIVE = Path(sys.argv.pop(1)).resolve()
+RUSTFMT = Path(sys.argv.pop(1)).resolve()
 
 
 def hub_config():
@@ -31,6 +32,65 @@ def hub_config():
     text = re.sub(r"//[^\n]*", "", text)
     text = re.sub(r'([\{,]\s*)([a-zA-Z_][a-zA-Z_0-9]*)(\s*:)', r'\1"\2"\3', text)
     return json.loads(re.sub(r",\s*([}\]])", r"\1", text))
+
+
+def hub_fixture(test, root):
+    """Materialize the pinned source and a hub recipe that prepares it."""
+    base = root / "base"
+    base.mkdir()
+    with tarfile.open(ARCHIVE) as archive:
+        for member in archive.getmembers():
+            parts = Path(member.name).parts[1:]
+            if not parts:
+                continue
+            test.assertNotIn("..", parts)
+            destination = base.joinpath(*parts)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if member.isdir():
+                destination.mkdir(exist_ok=True)
+            elif member.isfile():
+                with archive.extractfile(member) as src, destination.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                destination.chmod(member.mode & 0o777)
+            elif member.issym():
+                test.assertTrue(str((destination.parent / member.linkname).resolve()).startswith(str(base) + os.sep))
+                destination.symlink_to(member.linkname)
+            else:
+                test.fail(f"Unexpected archive member: {member.name}")
+    env = dict(os.environ, TMPDIR=str(root), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid",
+               GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid")
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(base), *args], env=env, text=True).strip()
+
+    git("init", "--quiet")
+    git("add", ".")
+    git("commit", "--quiet", "-m", "NativeLink source fixture")
+    commit = git("rev-parse", "HEAD")
+    recipe = root / "recipe"
+    recipe.mkdir()
+    shutil.copytree(SOURCE / "patches", recipe / "patches")
+    text = (SOURCE / "build-worker.sh").read_text()
+    test.assertIn('NATIVELINK_COMMIT="37f3b206a8e6d55613abae2b18a0665fff24e096"', text)
+    text = re.sub(r'^NATIVELINK_REPOSITORY=.*$', f'NATIVELINK_REPOSITORY="{base.as_uri()}"', text, flags=re.M)
+    text = re.sub(r'^NATIVELINK_COMMIT=.*$', f'NATIVELINK_COMMIT="{commit}"', text, flags=re.M)
+    script = recipe / "build-worker.sh"
+    script.write_text(text)
+    # The hub is Linux-only; preparation is platform-independent.
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    uname = bin_dir / "uname"
+    uname.write_text('#!/bin/sh\necho Linux\n')
+    uname.chmod(0o755)
+    env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
+    checkout = root / "checkout"
+    command = ["bash", str(script), "--role", "hub", "--src", str(checkout), "--prepare-only"]
+
+    def prepare():
+        return subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    return checkout, text, prepare
 
 
 class HubCompressionTests(unittest.TestCase):
@@ -74,60 +134,7 @@ class HubCompressionTests(unittest.TestCase):
     def test_real_recipe_applies_and_reuses_exact_patch_set(self):
         with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as tmp:
             root = Path(tmp)
-            base = root / "base"
-            base.mkdir()
-            with tarfile.open(ARCHIVE) as archive:
-                for member in archive.getmembers():
-                    parts = Path(member.name).parts[1:]
-                    if not parts:
-                        continue
-                    self.assertNotIn("..", parts)
-                    destination = base.joinpath(*parts)
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    if member.isdir():
-                        destination.mkdir(exist_ok=True)
-                    elif member.isfile():
-                        with archive.extractfile(member) as src, destination.open("wb") as dst:
-                            shutil.copyfileobj(src, dst)
-                        destination.chmod(member.mode & 0o777)
-                    elif member.issym():
-                        self.assertTrue(str((destination.parent / member.linkname).resolve()).startswith(str(base) + os.sep))
-                        destination.symlink_to(member.linkname)
-                    else:
-                        self.fail(f"Unexpected archive member: {member.name}")
-            env = dict(os.environ, TMPDIR=str(root), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-                       GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid",
-                       GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid")
-
-            def git(*args):
-                return subprocess.check_output(["git", "-C", str(base), *args], env=env, text=True).strip()
-
-            git("init", "--quiet")
-            git("add", ".")
-            git("commit", "--quiet", "-m", "NativeLink source fixture")
-            commit = git("rev-parse", "HEAD")
-            recipe = root / "recipe"
-            recipe.mkdir()
-            shutil.copytree(SOURCE / "patches", recipe / "patches")
-            text = (SOURCE / "build-worker.sh").read_text()
-            self.assertIn('NATIVELINK_COMMIT="37f3b206a8e6d55613abae2b18a0665fff24e096"', text)
-            text = re.sub(r'^NATIVELINK_REPOSITORY=.*$', f'NATIVELINK_REPOSITORY="{base.as_uri()}"', text, flags=re.M)
-            text = re.sub(r'^NATIVELINK_COMMIT=.*$', f'NATIVELINK_COMMIT="{commit}"', text, flags=re.M)
-            script = recipe / "build-worker.sh"
-            script.write_text(text)
-            # The hub is Linux-only; preparation is platform-independent.
-            bin_dir = root / "bin"
-            bin_dir.mkdir()
-            uname = bin_dir / "uname"
-            uname.write_text('#!/bin/sh\necho Linux\n')
-            uname.chmod(0o755)
-            env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
-            checkout = root / "checkout"
-            command = ["bash", str(script), "--role", "hub", "--src", str(checkout), "--prepare-only"]
-
-            def prepare():
-                return subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-
+            checkout, text, prepare = hub_fixture(self, root)
             for _ in range(2):
                 result = prepare()
                 self.assertEqual(result.returncode, 0, result.stdout)
@@ -159,6 +166,34 @@ class HubCompressionTests(unittest.TestCase):
             result = prepare()
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("does not differ from the pinned commit by exactly", result.stdout)
+
+    def test_patched_rust_sources_are_rustfmt_clean(self):
+        with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as tmp:
+            root = Path(tmp)
+            checkout, _, prepare = hub_fixture(self, root)
+            result = prepare()
+            self.assertEqual(result.returncode, 0, result.stdout)
+            # The release build's rustfmt aspect checks every source file of
+            # every patched target. Stage the prepared tree so the comparison
+            # with the pinned commit covers every patch in the stack, even on
+            # git versions where `git apply --intent-to-add` leaves a partial
+            # index and `git diff HEAD` would hide earlier patches' files.
+            env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+            subprocess.run(["git", "-C", str(checkout), "add", "-A"], env=env, check=True)
+            rust_files = subprocess.check_output(
+                ["git", "-C", str(checkout), "diff", "--cached", "--name-only",
+                 "--diff-filter=ACMR", "HEAD", "--", "*.rs"],
+                env=env, text=True,
+            ).splitlines()
+            self.assertIn("nativelink-service/src/bytestream_server.rs", rust_files)
+            self.assertIn("nativelink-store/tests/zstd_store_test.rs", rust_files)
+            result = subprocess.run(
+                [str(RUSTFMT), "--config-path", str(checkout / ".rustfmt.toml"),
+                 "--edition", "2024", "--config", "skip_children=true",
+                 "--check", *rust_files],
+                cwd=checkout, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout)
 
 
 if __name__ == "__main__":

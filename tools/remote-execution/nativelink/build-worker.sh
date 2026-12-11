@@ -283,8 +283,10 @@ expected_diff() {
   git -C "$src" worktree add --quiet --detach "$scratch/tree" "$NATIVELINK_COMMIT"
   local patch
   for patch in "${patches[@]}"; do
-    git -C "$scratch/tree" apply --intent-to-add "$patch"
+    git -C "$scratch/tree" apply "$patch"
   done
+  # See the other apply loop for why new files are marked separately.
+  git -C "$scratch/tree" add --intent-to-add .
   stamp_version "$scratch/tree"
   git -C "$scratch/tree" diff --no-color --no-ext-diff "$NATIVELINK_COMMIT" --
   git -C "$src" worktree remove --force "$scratch/tree"
@@ -299,8 +301,12 @@ if [[ ! -e "$src" ]]; then
   git -C "$src" checkout --quiet --detach FETCH_HEAD
   for patch in "${patches[@]}"; do
     echo "--- [build-worker] applying $(basename "$patch")"
-    git -C "$src" apply --intent-to-add "$patch"
+    git -C "$src" apply "$patch"
   done
+  # Record new files as intent-to-add so `git diff` includes them. Do not use
+  # `git apply --intent-to-add`: before git 2.52 it wrote the index from an
+  # empty one, recording every existing file as deleted.
+  git -C "$src" add --intent-to-add .
   stamp_version "$src"
 fi
 
