@@ -774,11 +774,13 @@ mod tests {
     fn diff(before: Vec<FilePatch>, after: Vec<FilePatch>) -> RangeDiff {
         RangeDiff::new(
             PrDiff {
+                positioned_patches: Default::default(),
                 merge_base: "base".into(),
                 head: "approved".into(),
                 files: before,
             },
             PrDiff {
+                positioned_patches: Default::default(),
                 merge_base: "base".into(),
                 head: "repaired".into(),
                 files: after,

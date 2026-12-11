@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -37,6 +37,8 @@ pub struct PrDiff {
     pub merge_base: String,
     pub head: String,
     pub files: Vec<FilePatch>,
+    #[serde(skip)]
+    pub positioned_patches: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -56,6 +58,8 @@ pub struct RangeDiff {
     pub after: PrDiff,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub verified_lockfiles: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_main: Option<PrDiff>,
 }
 
 impl RangeDiff {
@@ -64,6 +68,7 @@ impl RangeDiff {
             before,
             after,
             verified_lockfiles: Vec::new(),
+            current_main: None,
         }
     }
 }
@@ -178,7 +183,48 @@ pub(super) async fn load_verified(
         before: finalize_raw_diff(before_raw)?,
         after: finalize_raw_diff(after_raw)?,
         verified_lockfiles,
+        current_main: None,
     })
+}
+
+/// Collect main's changes from the approved merge base, pinned to one metadata read.
+/// Keep only PR paths before validating text patches, so unrelated binary files do
+/// not prevent a comparison. Inventory truncation and relevant missing patches still fail closed.
+pub(super) async fn load_current_main(
+    fetcher: &dyn SourceFetcher,
+    pr_url: &str,
+    comparison: &mut RangeDiff,
+) -> Result<(), SourceError> {
+    let metadata = fetcher.metadata(pr_url).await?;
+    let (repository, base, _) = comparison_endpoints(&metadata, &comparison.before.head, &comparison.after.head)?;
+    let value = fetcher.compare(repository, &comparison.before.merge_base, base).await?;
+    let mut raw = parse_raw_diff(&value, base)?;
+    if raw.merge_base != comparison.before.merge_base {
+        return Err(SourceError::incomplete(
+            "main no longer descends from the approved merge base",
+        ));
+    }
+    let paths: BTreeSet<&str> = comparison
+        .before
+        .files
+        .iter()
+        .chain(&comparison.after.files)
+        .flat_map(|file| std::iter::once(file.path.as_str()).chain(file.previous_path.as_deref()))
+        .collect();
+    raw.entries.retain(|entry| {
+        paths.contains(entry.file.filename.as_str())
+            || entry
+                .file
+                .previous_filename
+                .as_deref()
+                .is_some_and(|path| paths.contains(path))
+    });
+    let missing = collect_missing_text_patch_paths(&raw, &raw);
+    if !missing.is_empty() {
+        populate_missing_patches_from_diff(fetcher, repository, &mut raw, &missing).await?;
+    }
+    comparison.current_main = Some(finalize_raw_diff(raw)?);
+    Ok(())
 }
 
 pub(super) fn comparison_endpoints<'a>(
@@ -309,8 +355,12 @@ fn parse_raw_diff(value: &Value, head: &str) -> Result<RawDiff, SourceError> {
 
 fn finalize_raw_diff(raw: RawDiff) -> Result<PrDiff, SourceError> {
     let mut patches = Vec::with_capacity(raw.entries.len());
+    let mut positioned_patches = BTreeMap::new();
     for entry in raw.entries {
         let file = entry.file;
+        if let Some(patch) = &file.patch {
+            positioned_patches.insert(file.filename.clone(), patch.clone());
+        }
         let patch = match file.patch {
             None if file.status == "renamed" && file.additions == 0 && file.deletions == 0 => String::new(),
             Some(patch) => boss_engine_unified_patch::normalize(
@@ -341,6 +391,7 @@ fn finalize_raw_diff(raw: RawDiff) -> Result<PrDiff, SourceError> {
         merge_base: raw.merge_base,
         head: raw.head,
         files: patches,
+        positioned_patches,
     })
 }
 
