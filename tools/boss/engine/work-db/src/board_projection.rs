@@ -30,6 +30,13 @@ impl CachedProjection {
 
 const MAX_RETAINED_BYTES: usize = 32 * 1024 * 1024;
 
+/// Per-refresh knobs: the done-lane selection and an injectable retained-size
+/// bound.
+pub(crate) struct RefreshLimits<'a> {
+    pub(crate) done_sections: Option<&'a boss_protocol::DoneSectionSelection>,
+    pub(crate) max_retained_bytes: usize,
+}
+
 impl WorkDb {
     pub fn refresh_board_projection(
         &self,
@@ -51,6 +58,35 @@ impl WorkDb {
         now: i64,
         done_sections: Option<&boss_protocol::DoneSectionSelection>,
     ) -> Result<(WorkTree, Refresh)> {
+        self.refresh_board_projection_limited(
+            product,
+            projection,
+            trace,
+            caches,
+            now,
+            RefreshLimits {
+                done_sections,
+                max_retained_bytes: MAX_RETAINED_BYTES,
+            },
+        )
+    }
+
+    /// Same as [`Self::refresh_board_projection_for_selection`], with an
+    /// injectable retained-size bound. Production uses 32 MiB; tests inject a
+    /// few KiB so eviction does not allocate a 32 MiB card.
+    pub(crate) fn refresh_board_projection_limited(
+        &self,
+        product: &str,
+        projection: &mut Option<CachedProjection>,
+        trace: &mut PopulationTrace,
+        caches: &board_caches::BoardCaches,
+        now: i64,
+        limits: RefreshLimits<'_>,
+    ) -> Result<(WorkTree, Refresh)> {
+        let RefreshLimits {
+            done_sections,
+            max_retained_bytes,
+        } = limits;
         // Everything before the board's own queries: the connection, and the
         // first read, which is what pins this transaction's snapshot. A wait
         // for the connection or for a database lock is spent here, so it is
@@ -74,7 +110,7 @@ impl WorkDb {
                 Ok(count) => {
                     let mut tree = model.tree().clone();
                     trace.set_items(tree.tasks.len() + tree.chores.len());
-                    if !retainable(&tree, model.retained_bytes) {
+                    if !retainable(&tree, model.retained_bytes, max_retained_bytes) {
                         *projection = None;
                     }
                     let runtimes = tree
@@ -120,7 +156,7 @@ impl WorkDb {
             card.merge_popover_status = None;
         }
         let retained_bytes = serde_json::to_vec(&retained)?.len() + 3;
-        *projection = if retainable(&retained, retained_bytes) {
+        *projection = if retainable(&retained, retained_bytes, max_retained_bytes) {
             Some(CachedProjection {
                 model: Projection::snapshot(revision, retained),
                 validity,
@@ -135,8 +171,8 @@ impl WorkDb {
     }
 }
 
-fn retainable(tree: &WorkTree, bytes: usize) -> bool {
-    tree.tasks.len() + tree.chores.len() <= MAX_CARDS && bytes <= MAX_RETAINED_BYTES
+fn retainable(tree: &WorkTree, bytes: usize, max_retained_bytes: usize) -> bool {
+    tree.tasks.len() + tree.chores.len() <= MAX_CARDS && bytes <= max_retained_bytes
 }
 
 fn record_bytes(record: &impl serde::Serialize) -> Result<usize> {

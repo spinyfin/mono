@@ -1978,8 +1978,9 @@ impl ServerState {
         // conflict-detection path can wake the scheduler after inserting
         // a ready execution. The coordinator must exist before this is
         // called — hence the late bind.
-        let coord_for_kick = server_state.execution_coordinator.clone();
-        publisher_impl.set_kick(move || coord_for_kick.kick());
+        // Weak: the coordinator owns this publisher, so a strong handle is a cycle.
+        let coord_for_kick = Arc::downgrade(&server_state.execution_coordinator);
+        publisher_impl.set_kick(move || coord_for_kick.upgrade().iter().for_each(|c| c.kick()));
         let weak_for_queue = Arc::downgrade(&server_state);
         let queue_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if let Some(state) = weak_for_queue.upgrade() {

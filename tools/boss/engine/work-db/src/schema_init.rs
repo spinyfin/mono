@@ -1688,12 +1688,12 @@ mod floor_tests {
         let upgrade = |version: i32| {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("supported.db");
+            copy_floor_schema(&path);
             let conn = Connection::open(&path).unwrap();
             // Preparing historical input is fixture work, not the upgrade under test.
             conn.execute_batch("BEGIN").unwrap();
             // Construct an existing DB from the independent released-chain
             // golden, rather than opening through the implementation under test.
-            seed_released_schema(&conn);
             if version >= 33 {
                 project_postmortem::migrate_project_postmortem_signals(&conn).unwrap();
             }
@@ -1881,6 +1881,18 @@ mod floor_tests {
                 .unwrap();
             assert_eq!(hosts, 0, "rejection must precede local-host initialization");
         }
+    }
+
+    fn copy_floor_schema(path: &std::path::Path) {
+        static TEMPLATE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let dir = TEMPLATE.get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let conn = Connection::open(dir.path().join("floor.db")).unwrap();
+            seed_released_schema(&conn);
+            drop(conn);
+            dir
+        });
+        std::fs::copy(dir.path().join("floor.db"), path).unwrap();
     }
 
     fn seed_released_schema(conn: &Connection) {
