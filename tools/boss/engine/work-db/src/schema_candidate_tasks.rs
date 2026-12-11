@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "CREATE TABLE candidate_tasks (
+        "CREATE TABLE IF NOT EXISTS candidate_tasks (
             id TEXT PRIMARY KEY,
             product_id TEXT NOT NULL REFERENCES products(id),
             project_id TEXT REFERENCES projects(id),
@@ -20,8 +20,8 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
             rejected_at TEXT,
             CHECK((state = 'accepted') = (accepted_task_id IS NOT NULL))
         );
-        CREATE INDEX candidate_tasks_product_state ON candidate_tasks(product_id, state, rejected_at);
-        CREATE TABLE candidate_origins (
+        CREATE INDEX IF NOT EXISTS candidate_tasks_product_state ON candidate_tasks(product_id, state, rejected_at);
+        CREATE TABLE IF NOT EXISTS candidate_origins (
             candidate_id TEXT NOT NULL REFERENCES candidate_tasks(id),
             source_key TEXT NOT NULL UNIQUE,
             work_item_id TEXT NOT NULL,
@@ -31,7 +31,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
             created_at TEXT NOT NULL,
             PRIMARY KEY(candidate_id, source_key)
         );
-        CREATE INDEX candidate_origins_work_item ON candidate_origins(work_item_id);",
+        CREATE INDEX IF NOT EXISTS candidate_origins_work_item ON candidate_origins(work_item_id);",
     )?;
     Ok(())
 }
