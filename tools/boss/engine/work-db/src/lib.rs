@@ -1102,8 +1102,9 @@ pub use mappers::*;
 pub use merge_conflict_merging::human_reason as human_conflict_stop_reason;
 pub use merge_evidence::{MergeEvidence, MergeObservation};
 pub use merge_intent::{
-    MERGE_INTENT_CLAIMED_REASON, MergeIntentCiFixDecline, MergeIntentEnd, MergeIntentRearm, MergeIntentRemediation,
-    MergeIntentReviewClearance, MergeQueueDeparture,
+    MERGE_INTENT_CLAIMED_REASON, MERGE_QUEUE_ENGINE_FIXABLE_REASONS, MergeIntentCiFixDecline, MergeIntentEnd,
+    MergeIntentRearm, MergeIntentRemediation, MergeIntentReviewClearance, MergeQueueDeparture,
+    merge_queue_reason_keeps_request,
 };
 pub use merge_intent_continuation::MergeIntentReviewFixContext;
 pub use output_types::AutomationDedupSuppression;

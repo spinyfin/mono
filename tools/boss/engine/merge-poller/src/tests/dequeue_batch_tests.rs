@@ -12,9 +12,53 @@ fn card(db: &WorkDb, task: &str) -> boss_protocol::Task {
 
 const PR_BASE: &str = "https://github.com/foo/bar/pull";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueExit {
+    /// The PR left the queue because it merged; the lifecycle poll settles it.
+    Merged,
+    /// A genuine departure. The bool is whether work-db ends the standing
+    /// merge request; `merge_conflict` stays standing for the conflict lane.
+    Removed { request_ends: bool },
+}
+
+fn removal_exit(reason: &str) -> (String, QueueExit) {
+    (
+        reason.to_owned(),
+        QueueExit::Removed {
+            request_ends: !boss_work_db::merge_queue_reason_keeps_request(reason),
+        },
+    )
+}
+
+/// One source of truth for dequeue-reason coverage. The success spellings
+/// derive from the production list so these cases cannot drift from the
+/// guard. The engine-fixable removals come from work-db's own list, and the
+/// representative unknown/removal reasons take their expectation from the
+/// same classifier, so no reason-to-outcome table is hand-copied here.
+fn queue_exit_cases() -> Vec<(String, QueueExit)> {
+    MERGE_QUEUE_SUCCESS_REASONS
+        .iter()
+        .flat_map(|reason| [reason.to_ascii_lowercase(), reason.to_ascii_uppercase()])
+        .map(|reason| (reason, QueueExit::Merged))
+        .chain(
+            boss_work_db::MERGE_QUEUE_ENGINE_FIXABLE_REASONS
+                .iter()
+                .map(|reason| removal_exit(reason))
+                .chain(
+                    ["manual_removal", "queue_cleared", "new_github_reason"]
+                        .into_iter()
+                        .map(removal_exit),
+                ),
+        )
+        .collect()
+}
+
 #[tokio::test]
-async fn successful_or_unresolved_queue_exit_waits_for_lifecycle_without_removal_alarm() {
-    for reason in ["merged", "MERGED", "", "unknown", "new_github_reason"] {
+async fn successful_queue_exit_waits_for_lifecycle_without_removal_alarm() {
+    for (reason, exit) in queue_exit_cases() {
+        if exit != QueueExit::Merged {
+            continue;
+        }
         let (_dir, db) = open_db();
         let pr = format!("{PR_BASE}/94");
         let (product_id, task) = make_chore_in_review(&db, "Queue merge", &pr);
@@ -52,7 +96,7 @@ async fn successful_or_unresolved_queue_exit_waits_for_lifecycle_without_removal
             .build();
         let events = TEST_DEQUEUE_RUNNER
             .scope(
-                github(Arc::new(StdMutex::new(Vec::new())), reason),
+                github(Arc::new(StdMutex::new(Vec::new())), &reason),
                 fetch_merge_queue_dequeue_events_batch(std::slice::from_ref(&pr)),
             )
             .await;
@@ -98,6 +142,122 @@ async fn successful_or_unresolved_queue_exit_waits_for_lifecycle_without_removal
     }
 }
 
+#[tokio::test]
+async fn genuine_queue_removals_end_intent_and_persist_removal_on_first_observation() {
+    for (reason, exit) in queue_exit_cases() {
+        let QueueExit::Removed { request_ends } = exit else {
+            continue;
+        };
+        let (_dir, db) = open_db();
+        let pr = format!("{PR_BASE}/94");
+        let (product_id, task) = make_chore_in_review(&db, "Queue departure", &pr);
+        let candidate = PendingMergeCheck {
+            work_item_id: task.clone(),
+            product_id,
+            pr_url: pr.clone(),
+        };
+        let publisher = RecordingPublisher::default();
+        db.record_github_merge_intent(
+            crate::work::GithubMergeIntentInsertInput::builder()
+                .work_item_id(task.clone())
+                .pr_url(pr.clone())
+                .head_sha("head-94")
+                .build(),
+            "{}",
+        )
+        .unwrap();
+        let request = db.record_merge_intent(&task, &pr, Some("head-94")).unwrap();
+        for table in ["github_merge_intents", "merge_intents"] {
+            db.connect()
+                .unwrap()
+                .execute(
+                    &format!("UPDATE {table} SET created_at = '100' WHERE work_item_id = ?1"),
+                    [&task],
+                )
+                .unwrap();
+        }
+        let probe = PrLifecycleProbe::builder()
+            .url(pr.clone())
+            .state(PrLifecycleState::Open(OpenPrStatus::clean()))
+            .head_ref_oid("head-94")
+            .labels(Vec::new())
+            .review(PrReviewState::Unknown)
+            .build();
+        update_pr_poll_state(&db, &publisher, &candidate, &probe, None, "test").await;
+        assert_eq!(card(&db, &task).merge_queue_state.as_deref(), Some("queued"));
+        let events = TEST_DEQUEUE_RUNNER
+            .scope(
+                github(Arc::new(StdMutex::new(Vec::new())), &reason),
+                fetch_merge_queue_dequeue_events_batch(std::slice::from_ref(&pr)),
+            )
+            .await;
+
+        // One observation is enough: a genuine removal must not wait for a
+        // later lifecycle poll, a timer, or an engine-known reason.
+        clear_github_merge_intent_on_observed_dequeue(&db, &publisher, &candidate, &events).await;
+
+        let current = card(&db, &task);
+        assert!(current.merge_queue_state.is_none(), "{reason}");
+        assert!(
+            db.get_active_github_merge_intent(&task, &pr).unwrap().is_none(),
+            "{reason}"
+        );
+        let stored_reason: Option<String> = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT last_dequeue_reason FROM merge_intents WHERE work_item_id = ?1",
+                [&task],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_reason.as_deref(), Some(reason.as_str()), "{reason}");
+        assert!(
+            publisher
+                .events
+                .lock()
+                .await
+                .iter()
+                .any(|(_, _, event)| event == "github_merge_intent_dequeued"),
+            "{reason}"
+        );
+        if request_ends {
+            assert!(db.active_merge_intent(&task, &pr).unwrap().is_none(), "{reason}");
+            // The ended request owns the card's removal state, so the
+            // task-level dequeue columns are cleared with it.
+            let task_reason: Option<String> = db
+                .connect()
+                .unwrap()
+                .query_row(
+                    "SELECT github_dequeue_reason FROM tasks WHERE id = ?1",
+                    [&task],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(task_reason, None, "{reason}");
+            let ended = current.merge_intent.unwrap();
+            assert_eq!(ended.status, "lapsed", "{reason}");
+            assert_eq!(ended.reason.as_deref(), Some("removed_from_merge_queue"), "{reason}");
+            assert!(ended.detail.unwrap().contains(reason.as_str()), "{reason}");
+        } else {
+            // A conflict eviction keeps the request standing, so the
+            // task-level dequeue columns are the persisted removal state.
+            let task_reason: Option<String> = db
+                .connect()
+                .unwrap()
+                .query_row(
+                    "SELECT github_dequeue_reason FROM tasks WHERE id = ?1",
+                    [&task],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(task_reason.as_deref(), Some(reason.as_str()), "{reason}");
+            let standing = db.active_merge_intent(&task, &pr).unwrap().unwrap();
+            assert_eq!(standing.id, request.id, "{reason}");
+        }
+    }
+}
+
 fn output(success: bool, body: serde_json::Value) -> std::io::Result<std::process::Output> {
     Ok(std::process::Output {
         status: std::process::ExitStatus::from_raw(if success { 0 } else { 256 }),
@@ -138,7 +298,8 @@ fn timeline(number: u64, reason: &str) -> serde_json::Value {
 
 // Model the observed GitHub response: oversized queries succeed but omit
 // departures, whereas bounded queries include the authoritative timeline.
-fn github(calls: Arc<StdMutex<Vec<Vec<u64>>>>, reason: &'static str) -> crate::probe::TestProbeRunner {
+fn github(calls: Arc<StdMutex<Vec<Vec<u64>>>>, reason: &str) -> crate::probe::TestProbeRunner {
+    let reason = reason.to_owned();
     Arc::new(move |args| {
         let prs = queried(&args);
         calls.lock().unwrap().push(prs.iter().map(|(_, n)| *n).collect());
@@ -146,7 +307,7 @@ fn github(calls: Arc<StdMutex<Vec<Vec<u64>>>>, reason: &'static str) -> crate::p
         let nodes: serde_json::Map<_, _> = prs
             .into_iter()
             .map(|(alias, number)| {
-                let mut node = timeline(number, reason);
+                let mut node = timeline(number, &reason);
                 if !complete {
                     node["timelineItems"]["nodes"].as_array_mut().unwrap().pop();
                 }

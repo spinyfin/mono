@@ -29,6 +29,30 @@ pub(crate) const DEQUEUE_EVENTS_FIELDS: &str = concat!(
 /// chunks of 25 returned 19, including the missing failed-checks departure.
 pub(crate) const DEQUEUE_CHUNK_SIZE: usize = 25;
 
+/// `RemovedFromMergeQueueEvent.reason` values that mean the PR left the
+/// merge queue because it merged. These are successes, not rejections: the
+/// card stays in Merging until the lifecycle poll observes the merge.
+/// GitHub's `reason` is a free-form string; `already_merged` is accepted as
+/// the same outcome so a success under that spelling never raises a removal
+/// alarm.
+///
+/// Every other reason is a genuine departure. WorkDb's
+/// `note_merge_intent_left_queue_at_head` keeps the standing request only for
+/// `MERGE_QUEUE_ENGINE_FIXABLE_REASONS` (`failed_checks` and
+/// `merge_conflict`), which the engine remediates itself, and ends it for
+/// every other reason, including one GitHub adds later. Skipping anything
+/// outside this list would strand such a removal in Merging with no alarm.
+pub(crate) const MERGE_QUEUE_SUCCESS_REASONS: &[&str] = &["merged", "already_merged"];
+
+/// Whether a dequeue reason reports a successful merge rather than a
+/// genuine removal. GitHub has emitted both `merged` and `MERGED` for the
+/// same event, so compare case-insensitively.
+pub(crate) fn is_successful_merge_queue_exit(reason: &str) -> bool {
+    MERGE_QUEUE_SUCCESS_REASONS
+        .iter()
+        .any(|success| reason.eq_ignore_ascii_case(success))
+}
+
 /// Fetch each unique PR in bounded batches, sharing the lifecycle probe
 /// query builder and error scoping. A failed chunk does not discard earlier
 /// observations or prevent later chunks from being read. Rate-limit rejection
@@ -259,14 +283,13 @@ pub(crate) async fn clear_github_merge_intent_on_observed_dequeue(
     });
     for event in ordered_events {
         // GitHub also emits RemovedFromMergeQueueEvent with reason `merged`
-        // before the lifecycle probe observes the merge (mono#4620). Only
-        // affirmative rejection reasons may retire the submission here.
-        // Leave successful or unresolved exits in Merging for the lifecycle
-        // poll to settle; never turn missing/unknown evidence into an alarm.
-        if !matches!(
-            event.reason.to_ascii_lowercase().as_str(),
-            "failed_checks" | "merge_conflict" | "manual_removal" | "queue_cleared"
-        ) {
+        // before the lifecycle probe observes the merge (mono#4620). A
+        // successful exit must not retire the submission as a rejection:
+        // leave it in Merging for the lifecycle poll to settle. Every other
+        // reason is a genuine removal — including one this engine does not
+        // know — so retire the intent and persist the removal state now
+        // rather than leaving the card in Merging with no alarm.
+        if is_successful_merge_queue_exit(&event.reason) {
             continue;
         }
         let Some(head_sha) = event.pr_head_oid.as_deref() else {
