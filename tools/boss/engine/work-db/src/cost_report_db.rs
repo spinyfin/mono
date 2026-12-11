@@ -912,16 +912,23 @@ impl WorkDb {
                 duration_executions[idx].timing = Some(timing);
             }
             let duration_ids: Vec<&str> = duration_executions.iter().map(|e| e.execution_id.as_str()).collect();
+            let mut run_host_by_id = HashMap::new();
             duration_runs = if duration_ids.is_empty() {
                 Vec::new()
             } else {
                 tx.prepare(
-                    "SELECT wr.execution_id, wr.id, wr.agent_active_ms
+                    "SELECT wr.execution_id, wr.id, wr.agent_active_ms, wr.host_id
                      FROM work_runs wr
                      WHERE wr.execution_id IN (SELECT value FROM json_each(?1))
                      ORDER BY wr.id",
                 )?
-                .query_map([query_ensure::id_array(&duration_ids)], map_duration_run_record)?
+                .query_map([query_ensure::id_array(&duration_ids)], |row| {
+                    let run = map_duration_run_record(row)?;
+                    if let Some(host) = row.get::<_, Option<String>>(3)?.filter(|host| !host.is_empty()) {
+                        run_host_by_id.insert(run.run_id.clone(), host);
+                    }
+                    Ok(run)
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
             };
 
@@ -941,25 +948,6 @@ impl WorkDb {
                     )
                 })
                 .collect();
-            let run_host_by_id: HashMap<String, String> = if duration_ids.is_empty() {
-                HashMap::new()
-            } else {
-                tx.prepare(
-                    "SELECT wr.id, wr.host_id
-                     FROM work_runs wr
-                     WHERE wr.execution_id IN (SELECT value FROM json_each(?1))",
-                )?
-                .query_map([query_ensure::id_array(&duration_ids)], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .filter(|(_, host)| !host.is_empty())
-                .collect()
-            };
             let mut active_targets: Vec<crate::turn_timing::RunActiveTimingTarget<'_>> = Vec::new();
             let mut seen_active_runs: HashSet<&str> = HashSet::new();
             for run in &duration_runs {
@@ -1028,7 +1016,11 @@ impl WorkDb {
             task_ids.sort_unstable();
             task_ids.dedup();
 
-            let task_columns = usage_task_columns();
+            let task_columns = if include_tokens {
+                usage_task_columns()
+            } else {
+                USAGE_SERIES_TASK_COLUMNS.to_owned()
+            };
             let sql = format!(
                 "SELECT {task_columns}
                  FROM tasks t
