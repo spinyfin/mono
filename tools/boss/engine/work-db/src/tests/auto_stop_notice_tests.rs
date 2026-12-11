@@ -237,8 +237,13 @@ fn a_queued_execution_clears_an_autostart_off_notice_without_rearming() {
     );
     assert!(stop_notice(&db, &chore.id).unwrap().autostart_disabled);
 
-    db.request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
-        .unwrap();
+    db.request_execution(
+        RequestExecutionInput::builder()
+            .explicit_start(true)
+            .work_item_id(chore.id.clone())
+            .build(),
+    )
+    .unwrap();
     assert!(!card(&db, &chore.id).autostart);
     assert_eq!(
         stop_notice(&db, &chore.id),

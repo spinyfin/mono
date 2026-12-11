@@ -875,7 +875,7 @@ fn archived_broken_ancestor_keeps_visible_revision_fallback() {
 fn active_spawn_and_readopted_runs_are_working() {
     let db = WorkDb::open(temp_db_path("navigator-spawn-readopt")).unwrap();
     let product = make_revision_product(&db, "navigator-spawn-readopt");
-    let task = create_test_chore_manual(&db, &product, "live worker").id;
+    let task = create_test_chore(&db, &product, "live worker").id;
     let execution = db
         .create_execution(
             CreateExecutionInput::builder()

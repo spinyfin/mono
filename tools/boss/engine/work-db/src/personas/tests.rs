@@ -5,7 +5,12 @@ fn start(db: &WorkDb, host: &str) -> (WorkExecution, WorkRun) {
     let product = create_test_product(db);
     let chore = create_test_chore_manual(db, product.id, "persona worker");
     let execution = db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id).build())
+        .request_execution(
+            RequestExecutionInput::builder()
+                .explicit_start(true)
+                .work_item_id(chore.id)
+                .build(),
+        )
         .unwrap();
     db.start_execution_run_on_host_with_tmux_hosting(
         &execution.id,

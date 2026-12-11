@@ -188,7 +188,7 @@ fn dispatch_claim_reallocates_a_driver_disabled_while_queued_even_after_restart(
     let product = create_test_product(&db);
     db.set_driver_traffic_split(DriverTrafficSplit::new(100, 0, 0, 0))
         .unwrap();
-    let chore = create_test_chore_manual(&db, &product.id, "queued before share change");
+    let chore = create_test_chore(&db, &product.id, "queued before share change");
     let execution = create_ready_chore_execution(&db, &chore.id);
     assert_eq!(
         db.get_execution_driver_decision(&execution.id)
@@ -225,7 +225,7 @@ fn every_dispatch_kind_respects_zero_share_or_its_explicit_pool_policy() {
         let product = create_test_product(&db);
         db.set_driver_traffic_split(DriverTrafficSplit::new(100, 0, 0, 0))
             .unwrap();
-        let chore = create_test_chore_manual(&db, &product.id, "queued dispatch");
+        let chore = create_test_chore(&db, &product.id, "queued dispatch");
         let execution = db
             .create_execution(
                 CreateExecutionInput::builder()
@@ -256,7 +256,7 @@ fn every_dispatch_kind_respects_zero_share_or_its_explicit_pool_policy() {
 fn failed_reallocation_rolls_back_the_claim_and_records_the_failed_decision() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);
-    let chore = create_test_chore_manual(&db, &product.id, "disabled eligible driver");
+    let chore = create_test_chore(&db, &product.id, "disabled eligible driver");
     // A model restriction to Claude is not a capability pin: zero still
     // means off for ordinary work, even if only one driver owns the model.
     db.update_work_item(
@@ -294,7 +294,7 @@ fn revalidation_covers_legacy_and_missing_decisions_without_reassigning_live_rea
         let product = create_test_product(&db);
         db.set_driver_traffic_split(DriverTrafficSplit::new(100, 0, 0, 0))
             .unwrap();
-        let chore = create_test_chore_manual(&db, &product.id, "old execution");
+        let chore = create_test_chore(&db, &product.id, "old execution");
         let execution = create_ready_chore_execution(&db, &chore.id);
         {
             let conn = db.connect().unwrap();

@@ -912,7 +912,12 @@ fn request_execution_still_dispatches_a_blocked_declaration() {
     let (chore_id, exec_id) = parked_active_chore(&db, "explicit-start");
 
     let minted = db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore_id.clone()).build())
+        .request_execution(
+            RequestExecutionInput::builder()
+                .explicit_start(true)
+                .work_item_id(chore_id.clone())
+                .build(),
+        )
         .unwrap();
     assert_ne!(minted.id, exec_id, "explicit start must mint a fresh execution");
     assert_eq!(minted.status, ExecutionStatus::Ready);

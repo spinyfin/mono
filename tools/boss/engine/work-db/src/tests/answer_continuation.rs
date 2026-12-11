@@ -45,6 +45,14 @@ fn retired_conflict_revision_awaiting_answer(label: &str) -> RetiredConflictRevi
     let revision_id = insert_conflict_revision_row(&db, &product_id, &chore_id, &attempt.id);
     db.set_conflict_resolution_revision_task_id(&attempt.id, &revision_id)
         .unwrap();
+    db.update_work_item(
+        &revision_id,
+        WorkItemPatch {
+            autostart: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     db.reconcile_product_executions(&product_id).unwrap();
     let first = executions_for(&db, &revision_id)[0].0.clone();
     db.start_execution_run(

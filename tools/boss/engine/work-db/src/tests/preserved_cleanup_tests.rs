@@ -11,11 +11,10 @@ fn sql(db: &WorkDb, statement: &str, parameters: impl rusqlite::Params) {
 /// a preserved tip.
 fn preserved_execution(db: &WorkDb, work_item_id: &str, finished_secs_ago: i64) -> String {
     let execution = db
-        .create_execution(
-            CreateExecutionInput::builder()
+        .request_execution(
+            RequestExecutionInput::builder()
+                .explicit_start(true)
                 .work_item_id(work_item_id)
-                .kind(ExecutionKind::ChoreImplementation)
-                .status(ExecutionStatus::Ready)
                 .build(),
         )
         .unwrap();

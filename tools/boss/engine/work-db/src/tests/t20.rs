@@ -1882,7 +1882,10 @@ fn start_execution_run_non_pr_review_still_advances_todo_to_active() {
 
     let exec = db
         .request_execution_with_live_check(
-            RequestExecutionInput::builder().work_item_id(chore.id.clone()).build(),
+            RequestExecutionInput::builder()
+                .explicit_start(true)
+                .work_item_id(chore.id.clone())
+                .build(),
             |_| false,
         )
         .unwrap();

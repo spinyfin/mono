@@ -269,7 +269,7 @@ fn live_execution_ids_for_host_skips_terminal_rows() {
     let db = WorkDb::open_in_memory().unwrap();
     let product = crate::test_support::create_test_product(&db);
     let task = crate::test_support::create_test_chore_manual(&db, product.id, "timing");
-    let live = crate::test_support::create_ready_chore_execution(&db, &task.id);
+    let live = crate::test_support::request_manual_execution(&db, &task.id);
     db.start_execution_run(&live.id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
         .unwrap();
     let queued = crate::test_support::create_ready_chore_execution(&db, &task.id);

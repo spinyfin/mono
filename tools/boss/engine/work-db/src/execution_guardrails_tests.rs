@@ -3,7 +3,7 @@ use super::*;
 fn seed_running_execution(db: &WorkDb, name: &str) -> String {
     let product = crate::test_support::create_test_product(db);
     let task = crate::test_support::create_test_chore_manual(db, product.id, name);
-    let exec = crate::test_support::create_ready_chore_execution(db, &task.id);
+    let exec = crate::test_support::request_manual_execution(db, &task.id);
     db.start_execution_run(&exec.id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
         .unwrap();
     exec.id

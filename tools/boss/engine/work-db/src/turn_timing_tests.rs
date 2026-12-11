@@ -4,7 +4,7 @@ use boss_protocol::{ActiveSleepOverlap, ActiveTimingUnknownReason};
 use super::*;
 use crate::{
     HostClockSampleTrigger, OpenEngineHostSession, PersistHostTimingStep,
-    test_support::{create_ready_chore_execution, create_test_chore_manual, create_test_product, open_db},
+    test_support::{create_test_chore_manual, create_test_product, open_db, request_manual_execution},
 };
 
 const BASE_MS: i64 = 1_800_000_000_000;
@@ -24,7 +24,7 @@ fn sample(host: &str, boot: &str, offset_ms: i64, awake_ms: u64, read_uncertaint
 fn setup_execution_and_run(db: &WorkDb, active_ms: Option<i64>) -> (String, String) {
     let product = create_test_product(db);
     let task = create_test_chore_manual(db, product.id, "turn timing test");
-    let exec = create_ready_chore_execution(db, &task.id);
+    let exec = request_manual_execution(db, &task.id);
     let (_exec, run) = db
         .start_execution_run(&exec.id, "worker", "repo-1", "lease-1", "ws-1", "/tmp/ws-1")
         .unwrap();

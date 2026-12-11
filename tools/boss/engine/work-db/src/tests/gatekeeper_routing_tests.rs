@@ -37,6 +37,8 @@ pub(super) fn load_task(db: &WorkDb, id: &str) -> Task {
 }
 
 pub(super) fn start_chore_execution(db: &WorkDb, chore_id: &str) -> String {
+    // Historical concurrent and PR-bound workers must remain distinct: a start
+    // request would reuse a live execution or resolve its unanswered question.
     let exec = create_ready_chore_execution(db, chore_id.to_owned());
     db.start_execution_run(&exec.id, "w", "s", "lease", "ws", "/tmp/ws")
         .unwrap();

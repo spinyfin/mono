@@ -221,12 +221,10 @@ fn link_question(prerequisite: &Task) -> OperatorQuestion {
 /// Store the declaration while its asking execution is still running.
 fn store_live_question(db: &WorkDb, asking: &Task, question: &OperatorQuestion) -> String {
     let execution = db
-        .create_execution(
-            CreateExecutionInput::builder()
+        .request_execution(
+            RequestExecutionInput::builder()
+                .explicit_start(true)
                 .work_item_id(&asking.id)
-                .kind(ExecutionKind::ChoreImplementation)
-                .status(ExecutionStatus::Ready)
-                .repo_remote_url(crate::test_support::TEST_REPO_REMOTE_URL)
                 .build(),
         )
         .unwrap();

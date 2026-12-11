@@ -514,7 +514,10 @@ fn request_execution_requeues_stale_ci_remediation_drag_to_doing() {
 
     let requeued = db
         .request_execution_with_live_check(
-            RequestExecutionInput::builder().work_item_id(chore.id.clone()).build(),
+            RequestExecutionInput::builder()
+                .explicit_start(true)
+                .work_item_id(chore.id.clone())
+                .build(),
             |_| false,
         )
         .unwrap();
@@ -601,7 +604,10 @@ fn request_execution_requeues_ci_remediation_from_blocked_bossctl_path() {
 
     let requeued = db
         .request_execution_with_live_check(
-            RequestExecutionInput::builder().work_item_id(chore.id.clone()).build(),
+            RequestExecutionInput::builder()
+                .explicit_start(true)
+                .work_item_id(chore.id.clone())
+                .build(),
             |_| false,
         )
         .unwrap();
@@ -635,7 +641,7 @@ fn request_execution_clears_ci_failure_block_for_failed_start_ci_remediation() {
     let path = temp_db_path("req-ci-remediation-failed-start");
     let db = WorkDb::open(path.clone()).unwrap();
     let product = create_test_product(&db);
-    let chore = create_test_chore_manual(&db, product.id.clone(), "CI failed-start chore");
+    let chore = create_test_chore(&db, product.id.clone(), "CI failed-start chore");
     let pr_url = "https://github.com/spinyfin/mono/pull/777".to_owned();
     db.update_work_item(
         &chore.id,
@@ -680,7 +686,12 @@ fn request_execution_clears_ci_failure_block_for_failed_start_ci_remediation() {
     assert!(failed.pre_start_failure_count > 0);
 
     let requeued = db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
+        .request_execution(
+            RequestExecutionInput::builder()
+                .explicit_start(true)
+                .work_item_id(chore.id.clone())
+                .build(),
+        )
         .unwrap();
 
     assert_eq!(requeued.id, ci_exec.id, "must reuse the failed-start ci_remediation");
@@ -707,7 +718,7 @@ fn request_execution_keeps_pre_start_failure_count_for_failed_start_ci_remediati
     let path = temp_db_path("req-ci-remediation-keep-pre-start-count");
     let db = WorkDb::open(path.clone()).unwrap();
     let product = create_test_product(&db);
-    let chore = create_test_chore_manual(&db, product.id.clone(), "CI keep-count chore");
+    let chore = create_test_chore(&db, product.id.clone(), "CI keep-count chore");
     let ci_exec = db
         .create_execution(
             CreateExecutionInput::builder()
@@ -736,6 +747,7 @@ fn request_execution_keeps_pre_start_failure_count_for_failed_start_ci_remediati
     assert_eq!(before.dispatch_not_before.as_deref(), Some("999"));
     assert_eq!(before.last_error.as_deref(), Some("no eligible host"));
 
+    // Automatic retry retains its failure count and backoff; a manual start resets them.
     let requeued = db
         .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
         .unwrap();
@@ -1924,12 +1936,10 @@ fn start_execution_run_clears_autostart() {
 fn make_chore_execution_962(db: &WorkDb, label: &str) -> String {
     let product = create_test_product_named(db, &format!("Prod-{label}"));
     let chore = create_test_chore_manual(db, product.id.clone(), format!("Chore-{label}"));
-    db.create_execution(
-        CreateExecutionInput::builder()
+    db.request_execution(
+        RequestExecutionInput::builder()
+            .explicit_start(true)
             .work_item_id(chore.id.clone())
-            .kind(ExecutionKind::ChoreImplementation)
-            .status(ExecutionStatus::Ready)
-            .repo_remote_url("git@github.com:spinyfin/mono.git")
             .build(),
     )
     .unwrap()

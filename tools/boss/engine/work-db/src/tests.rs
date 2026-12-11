@@ -283,12 +283,10 @@ fn make_waiting_human_chore(db: &WorkDb, label: &str) -> (String, String, String
     let product = create_test_product_with_repo(db, &format!("Prod-{label}"), Some("git@github.com:foo/bar.git"));
     let chore = create_test_chore_manual(db, product.id.clone(), format!("Chore-{label}"));
     let exec = db
-        .create_execution(
-            CreateExecutionInput::builder()
+        .request_execution(
+            RequestExecutionInput::builder()
+                .explicit_start(true)
                 .work_item_id(chore.id.clone())
-                .kind(ExecutionKind::ChoreImplementation)
-                .status(ExecutionStatus::Ready)
-                .repo_remote_url("git@github.com:foo/bar.git")
                 .build(),
         )
         .unwrap();

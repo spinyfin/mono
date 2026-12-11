@@ -87,6 +87,14 @@ fn stopped_conflict_revision(db: &WorkDb, pr_number: i64, ask: bool) -> StoppedC
     db.set_conflict_resolution_revision_task_id(&crz.id, &revision_id)
         .unwrap();
 
+    db.update_work_item(
+        &revision_id,
+        WorkItemPatch {
+            autostart: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     db.reconcile_product_executions(&product_id).unwrap();
     let first = executions_for(db, &revision_id);
     assert_eq!(first.len(), 1, "{first:?}");

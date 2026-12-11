@@ -36,7 +36,7 @@ fn provenance_of(db: &WorkDb, execution_id: &str) -> boss_protocol::CancelProven
 fn seed_ready_chore(db: &WorkDb, label: &str) -> (Task, WorkExecution) {
     let product = create_test_product(db);
     let chore = create_test_chore_manual(db, product.id.clone(), label);
-    let execution = create_ready_chore_execution(db, chore.id.clone());
+    let execution = request_manual_execution(db, chore.id.clone());
     (chore, execution)
 }
 

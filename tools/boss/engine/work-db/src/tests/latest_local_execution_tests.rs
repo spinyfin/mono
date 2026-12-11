@@ -16,7 +16,12 @@ fn start_pinned_run_for_test(
 ) -> String {
     let chore = create_test_chore_manual(db, product_id.to_owned(), name);
     let execution = db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
+        .request_execution(
+            RequestExecutionInput::builder()
+                .explicit_start(true)
+                .work_item_id(chore.id.clone())
+                .build(),
+        )
         .unwrap();
     db.start_execution_run_on_host(&execution.id, agent_id, "mono", "lease-1", "ws-1", "/tmp/ws-1", host_id)
         .unwrap();
@@ -71,7 +76,12 @@ fn latest_local_agent_id_for_execution_follows_created_at_not_transcript() {
     let product = create_test_product_named(&db, "p");
     let chore = create_test_chore_manual(&db, product.id, "transcript trap");
     let execution = db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
+        .request_execution(
+            RequestExecutionInput::builder()
+                .explicit_start(true)
+                .work_item_id(chore.id.clone())
+                .build(),
+        )
         .unwrap();
     let (_exec, older) = db
         .start_execution_run(&execution.id, "worker-1", "mono", "lease-1", "ws-1", "/tmp/ws-1")

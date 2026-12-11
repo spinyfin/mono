@@ -58,6 +58,14 @@ fn ci_fix_revision_question_answered_yes_resumes_after_attempt_retired() {
     let (rem_id, revision_id) = setup_ci_fix_revision(&db, &product_id, &chore_id, pr_url, 3142);
 
     // Normal dispatch while the attempt is live.
+    db.update_work_item(
+        &revision_id,
+        WorkItemPatch {
+            autostart: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     db.reconcile_product_executions(&product_id).unwrap();
     let first = executions_for(&db, &revision_id);
     assert_eq!(first.len(), 1, "{first:?}");
@@ -542,6 +550,14 @@ fn active_revision_with_retired_attempt(db: &WorkDb, label: &str, succeeded: boo
     let chore_id = make_in_review_chore(db, &product_id, pr_url);
     let (rem_id, revision_id) = setup_ci_fix_revision(db, &product_id, &chore_id, pr_url, 3148);
 
+    db.update_work_item(
+        &revision_id,
+        WorkItemPatch {
+            autostart: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     db.reconcile_product_executions(&product_id).unwrap();
     let exec_id = executions_for(db, &revision_id)[0].0.clone();
     start_run(db, &exec_id, "worker-1");

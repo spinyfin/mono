@@ -58,11 +58,10 @@ fn sql(db: &WorkDb, statement: &str, parameters: impl rusqlite::Params) {
 /// A started execution with a recovery record in `repo_path` on `host_id`.
 fn recorded_execution(db: &WorkDb, work_item_id: &str, host_id: &str, repo_path: &str, cube_repo: &str) -> String {
     let execution = db
-        .create_execution(
-            CreateExecutionInput::builder()
+        .request_execution(
+            RequestExecutionInput::builder()
+                .explicit_start(true)
                 .work_item_id(work_item_id)
-                .kind(ExecutionKind::ChoreImplementation)
-                .status(ExecutionStatus::Ready)
                 .build(),
         )
         .unwrap();
