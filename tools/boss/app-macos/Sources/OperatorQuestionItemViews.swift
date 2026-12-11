@@ -207,6 +207,7 @@ struct OperatorQuestionItemChoiceButtons: View {
     let selection: String?
     var recommendation: FindingDecisionExplanation? = nil
     var recommendedChoice: String? = nil
+    var scopeDeferral: ScopeDeferralStatus? = nil
     let onSelect: (String) -> Void
 
     var body: some View {
@@ -228,6 +229,13 @@ struct OperatorQuestionItemChoiceButtons: View {
                 .help(choice)
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityIdentifier("operator-question-item-\(itemID)-choice-\(index)")
+                if let effect = index == 0 ? scopeDeferral?.confirmEffect : scopeDeferral?.rejectEffect {
+                    Text(effect)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("operator-question-item-\(itemID)-effect-\(index)")
+                }
             }
         }
     }

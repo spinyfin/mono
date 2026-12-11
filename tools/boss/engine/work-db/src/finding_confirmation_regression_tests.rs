@@ -313,10 +313,7 @@ fn mixed_decision_names_scope_and_rejections_and_renders_clean_details() {
     let (owed, titles) = owed_rejections(&conn, &task).unwrap();
     let subject = resolve_question_subject(&conn, &task).unwrap();
     let question = build_decision_question(&owed, &titles, subject);
-    assert_eq!(
-        question.text,
-        "Proceed on #42 without these changes: Finding 1; Add a test for edge case?"
-    );
+    assert_eq!(question.text, "Proceed on #42 without these changes?");
     let OperatorAnswerType::PerItemChoice { items, choices, .. } = &question.answer_type else {
         panic!(
             "mixed owed findings must be a per-item card, got {:?}",
@@ -790,7 +787,7 @@ fn stored_legacy_scope_and_mixed_questions_show_plain_labels_before_and_after_ex
 }
 
 #[test]
-fn refusal_shell_quotes_a_headline_with_backticks_and_quotes() {
+fn refusal_uses_short_question_for_finding_with_backticks_and_quotes() {
     let mut review = high_deferred_scope(true);
     review.findings[0].title = r#"Fix `broken` "quote" handling"#.into();
     let (db, revision_id, execution_id, _) = fixture_for_review("quoted-headline", &review);
@@ -805,7 +802,7 @@ fn refusal_shell_quotes_a_headline_with_backticks_and_quotes() {
     let refusal = run_done(&db, &revision_id, &execution_id, RunDoneOutcome::Delivered, None)
         .expect_err("owed confirmation must refuse");
     assert!(
-        refusal.contains("--question 'Ship #42 without this work: Fix `broken` \"quote\" handling?'"),
+        refusal.contains("--question 'Ship #42 without this finding?'"),
         "{refusal}"
     );
     assert!(
@@ -2297,7 +2294,7 @@ fn scope_disposition_requires_owner_confirmation() {
         let questions = db.list_operator_questions(&revision_id).unwrap();
         assert_eq!(questions.len(), 1, "reconciliation is idempotent");
         let question = &questions[0].question;
-        assert_eq!(question.text, "Ship #42 without this work: Case left without a hunk?");
+        assert_eq!(question.text, "Ship #42 without this finding?");
         let OperatorAnswerType::PerItemChoice {
             items,
             choices,
@@ -2798,5 +2795,49 @@ fn two_finding_scope_decision_mixed_and_all_accept_answers() {
         );
         assert_eq!(rec, "No recommendation.");
         assert_eq!(choice, None);
+    }
+}
+
+#[test]
+fn scope_cards_name_each_finding_only_in_its_item() {
+    for count in [1, 3] {
+        let mut review = medium_findings(count);
+        for finding in &mut review.findings {
+            finding.required_resolution = Some(ReviewFindingResolution::ScopeDisposition);
+            finding.resolution_rationale = Some("Cite mono#3780 and src/lib.rs:42.".into());
+        }
+        let (db, task, execution, _) = fixture_for_review("concise-scope", &review);
+        for finding in &review.findings {
+            dispose(
+                &db,
+                &task,
+                &execution,
+                finding.id.as_deref().unwrap(),
+                FindingDisposition::ScopeDisposition,
+            )
+            .unwrap();
+        }
+        let conn = db.connect().unwrap();
+        let (owed, titles) = owed_rejections(&conn, &task).unwrap();
+        let question = build_scope_decision_question(&owed, &titles, resolve_question_subject(&conn, &task).unwrap());
+        let question = resolve_scope_decision_question(&conn, &task, &execution, &question).unwrap();
+        assert_eq!(
+            question.text,
+            if count == 1 {
+                "Ship #42 without this finding?"
+            } else {
+                "Ship #42 without these findings?"
+            }
+        );
+        let OperatorAnswerType::PerItemChoice { items, .. } = &question.answer_type else {
+            panic!("expected finding choices")
+        };
+        for item in items {
+            assert!(!question.text.contains(&item.label));
+            let status = item.scope_deferral.as_ref().unwrap();
+            assert!(status.gives_up.is_empty());
+            assert!(!status.confirm_effect.is_empty());
+            assert!(status.reject_effect.is_some());
+        }
     }
 }

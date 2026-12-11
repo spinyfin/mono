@@ -530,6 +530,47 @@ final class OperatorQuestionCardRenderTests: XCTestCase {
         XCTAssertFalse(isUniformlyBlank(rep), "two-finding scope-disposition card must paint content")
     }
 
+    func testSingleFindingHasOneTitleAndInlineEffects() throws {
+        try assertFindingCard(items: 1)
+    }
+
+    func testMultipleFindingsHaveOneTitleEachAndInlineEffects() throws {
+        try assertFindingCard(items: 3)
+    }
+
+    private func assertFindingCard(items count: Int) throws {
+        var question = scopePresentation(items: count, choices: ["Accept: leave out of this PR", "Fix in this PR"])
+        for index in question.choiceItems.indices {
+            question.choiceItems[index].scopeDeferral = ScopeDeferralStatus(
+                claimedTracking: true,
+                confirmEffect: "Accept files a follow-up after this PR merges.",
+                rejectEffect: "Fix resumes this revision."
+            )
+        }
+        XCTAssertFalse(isUniformlyBlank(try render(question)))
+        withAccessibilityTree {
+            let host = NSHostingView(rootView: block(question))
+            host.frame = NSRect(x: 0, y: 0, width: width, height: 1600)
+            host.layoutSubtreeIfNeeded()
+            for item in question.choiceItems {
+                XCTAssertEqual(countText(item.label, in: host), 1, "Each finding title appears once")
+                XCTAssertNotNil(findIdentifier("operator-question-item-\(item.id)-effect-0", in: host))
+                XCTAssertNotNil(findIdentifier("operator-question-item-\(item.id)-effect-1", in: host))
+            }
+            XCTAssertNotNil(findIdentifier("operator-question-no-followup-filed", in: host))
+            XCTAssertNil(findIdentifier("operator-question-confirm-effect", in: host))
+            XCTAssertNil(findIdentifier("operator-question-reject-effect", in: host))
+        }
+    }
+
+    private func countText(_ text: String, in element: Any) -> Int {
+        guard let node = element as? NSObject else { return 0 }
+        let label = axProperty("accessibilityLabel", of: node) as? String
+        let value = axProperty("accessibilityValue", of: node) as? String
+        let matches = label == text || value == text
+        return (matches ? 1 : 0) + accessibilityChildren(of: node).reduce(0) { $0 + countText(text, in: $1) }
+    }
+
     private func presentation(
         text: String = "Approve bypass of the 30 max file limit (48 needed)?",
         explanation: String = "Sweeps 48 files.",

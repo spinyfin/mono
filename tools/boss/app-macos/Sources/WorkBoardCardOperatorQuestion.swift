@@ -129,8 +129,6 @@ struct OperatorQuestionContent: View {
                 )
             }
 
-            OperatorQuestionItemDeferrals(items: question.choiceItems, onOpenWorkItem: onOpenWorkItem)
-
             if question.preparing {
                 Text("Preparing a plain-language explanation and recommendation…")
                     .font(.callout)
@@ -204,12 +202,18 @@ struct OperatorQuestionContent: View {
                             item: item, subject: question.subject, choices: question.choices,
                             compact: isSummary, onShowDetails: onShowDetails
                         )
+                        if let status = item.scopeDeferral {
+                            OperatorQuestionScopeDeferralView(
+                                status: status, showsEffects: false, onOpenWorkItem: onOpenWorkItem
+                            )
+                        }
                         OperatorQuestionItemChoiceButtons(
                             itemID: item.id,
                             choices: question.choices,
                             selection: itemAnswers.selections[item.id],
                             recommendation: FindingDecisionExplanation(item.detail ?? "", choices: question.choices),
-                            recommendedChoice: item.recommendedChoice
+                            recommendedChoice: item.recommendedChoice,
+                            scopeDeferral: item.scopeDeferral
                         ) { choice in
                             itemAnswers.select(item.id, choice: choice, question: question, onAnswer: onAnswer)
                         }
@@ -480,24 +484,10 @@ struct OperatorQuestionFullView: View {
     }
 }
 
-/// Each finding's deferral status on a per-finding question, under its label.
-struct OperatorQuestionItemDeferrals: View {
-    let items: [OperatorChoiceItem]
-    var onOpenWorkItem: ((String) -> Void)? = nil
-
-    var body: some View {
-        ForEach(items, id: \.id) { item in
-            if let status = item.scopeDeferral {
-                Text(item.label).font(.caption).bold()
-                OperatorQuestionScopeDeferralView(status: status, onOpenWorkItem: onOpenWorkItem)
-            }
-        }
-    }
-}
-
 /// Engine-verified deferral tracking block on a scope-disposition card.
 struct OperatorQuestionScopeDeferralView: View {
     let status: ScopeDeferralStatus
+    var showsEffects = true
     var onOpenWorkItem: ((String) -> Void)? = nil
 
     var body: some View {
@@ -570,20 +560,22 @@ struct OperatorQuestionScopeDeferralView: View {
                 }
             }
 
-            Text(status.confirmEffect)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-                .accessibilityIdentifier("operator-question-confirm-effect")
-
-            if let rejectEffect = status.rejectEffect, !rejectEffect.isEmpty {
-                Text(rejectEffect)
-                    .font(.caption2)
+            if showsEffects {
+                Text(status.confirmEffect)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
-                    .accessibilityIdentifier("operator-question-reject-effect")
+                    .accessibilityIdentifier("operator-question-confirm-effect")
+
+                if let rejectEffect = status.rejectEffect, !rejectEffect.isEmpty {
+                    Text(rejectEffect)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .accessibilityIdentifier("operator-question-reject-effect")
+                }
             }
         }
         .padding(8)
