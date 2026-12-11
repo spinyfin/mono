@@ -279,8 +279,17 @@ fn review_status_for_kind(review: boss_protocol::MergeRepairReview, review_fix: 
             review.primary_concern.as_deref().unwrap_or(&review.summary)
         ),
         tone: "attention".into(),
+        request_merge: false,
         repair_review: Some(review),
     }
+}
+
+/// Current work-item blockers, independent of the historical ended request.
+pub(crate) fn ended_request_still_blocked(task: &Task) -> bool {
+    task.status == boss_protocol::TaskStatus::Blocked
+        || task.blocked_reason.is_some()
+        || task.blocked_signals.iter().any(|signal| signal.cleared_at.is_none())
+        || task.in_revision_blocked_only
 }
 
 #[cfg(test)]
@@ -290,6 +299,7 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
 
 fn resolve_with_head(task: &Task, review_hold: Option<&TaskRuntime>, current_head: Option<&str>) -> MergePopoverStatus {
     let status = |summary: &str, detail: &str, tone: &str| MergePopoverStatus {
+        request_merge: false,
         repair_review: None,
         summary: summary.into(),
         detail: detail.into(),
@@ -735,6 +745,7 @@ fn ended_intent_with_in_flight_revision(task: &Task, intent: &MergeIntent) -> Me
             .unwrap_or("Check the pull request, then request the merge again.")
     };
     MergePopoverStatus {
+        request_merge: false,
         repair_review: None,
         summary: "Merge: request ended".into(),
         detail: format!("{cause}\n{work}. {action}"),
@@ -749,6 +760,7 @@ pub(crate) fn resolve_ended_intent(
     default_tone: &str,
 ) -> MergePopoverStatus {
     let status = |summary: &str, detail: String, tone: &str| MergePopoverStatus {
+        request_merge: false,
         repair_review: None,
         summary: summary.into(),
         detail,
@@ -831,6 +843,15 @@ pub(crate) fn resolve_ended_intent(
             );
         }
         Some(MERGE_INTENT_REASON_BLOCKED) => {
+            if !ended_request_still_blocked(task) {
+                let mut resolved = status(
+                    "Merge: request again",
+                    "The merge request ended because this item became blocked.\nThe blocker has since been resolved. Request the merge again when ready.".into(),
+                    "pending",
+                );
+                resolved.request_merge = true;
+                return resolved;
+            }
             return status(
                 "Merge: request ended",
                 with_action(
@@ -886,6 +907,7 @@ pub(crate) fn resolve_ended_intent(
 
 fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
     let status = |summary: &str, detail: String| MergePopoverStatus {
+        request_merge: false,
         repair_review: None,
         summary: summary.into(),
         detail,

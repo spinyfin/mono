@@ -1039,6 +1039,21 @@ fn resolve_ended_merge_intent(
         };
     }
 
+    if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_BLOCKED)
+        && !crate::merge_popover::ended_request_still_blocked(task)
+    {
+        let status = crate::merge_popover::resolve_ended_intent(task, intent, None, "pending");
+        return MergeBlockingState {
+            kind: MERGE_BLOCKING_KIND_MERGE_PAUSED.to_owned(),
+            badge_label: "Request merge again".to_owned(),
+            status_line: status.summary.clone(),
+            tooltip: status.detail,
+            next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
+            next_step: Some("Your action: request the merge again when ready.".to_owned()),
+            popover_title: Some(status.summary),
+        };
+    }
+
     let (popover_title, status_line, next_step) = if intent.status == MERGE_INTENT_NEEDS_REVIEW {
         let next_step = if intent.is_ci_budget_exhausted() {
             "Your action: fix the failing checks or grant another CI-fix attempt, then request the merge again."
@@ -1194,6 +1209,10 @@ pub(crate) fn ended_intent_suppressed(
     intent: &boss_protocol::MergeIntent,
     current_head: Option<&str>,
 ) -> bool {
+    if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_BLOCKED) {
+        // A new head does not reactivate the request that ended on a blocker.
+        return false;
+    }
     if intent.is_active()
         || !matches!(
             intent.status.as_str(),

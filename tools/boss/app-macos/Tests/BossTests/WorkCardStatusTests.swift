@@ -2346,6 +2346,34 @@ final class WorkCardStatusTests: XCTestCase {
         assertNoBodyLineRepeatsTitle(merge)
     }
 
+    func testEndedBlockerToneIsRenderedFromEngine() {
+        var ended = task()
+        ended.mergeIntent = .init(status: "invalidated", reason: "blocked")
+        for (engineTone, expectedTone) in [("attention", WorkCardStatus.Tone.attention), ("pending", .pending)] {
+            ended.mergePopoverStatus = WorkMergePopoverStatus.parse([
+                "request_merge": engineTone == "pending",
+                "summary": "Merge: request again", "detail": "Engine explanation", "tone": engineTone
+            ])
+            let merge = status(ended, .merge)
+            XCTAssertEqual(merge.tone, expectedTone)
+            XCTAssertEqual(merge.summary, "Merge: request again")
+            XCTAssertEqual(merge.detail, "Engine explanation")
+            XCTAssertEqual(merge.linkTitle, "Open pull request")
+            XCTAssertEqual(merge.requestMerge, engineTone == "pending")
+        }
+    }
+
+    func testMergePopoverRedrawsWhenRequestActionBecomesUnavailable() {
+        var ended = task()
+        ended.mergePopoverStatus = WorkMergePopoverStatus(
+            requestMerge: true, summary: "Merge: request again", detail: "Blocker resolved", tone: "pending"
+        )
+        let merge = status(ended, .merge)
+        let available = WorkBoardCardStatusRow(statuses: [merge], onRequestMerge: {})
+        let sending = WorkBoardCardStatusRow(statuses: [merge])
+        XCTAssertNotEqual(available, sending)
+    }
+
     func testEndedMergeRequestWithRunningReviewRevisionIsNotRed() {
         var paused = task()
         paused.mergeIntent = .init(

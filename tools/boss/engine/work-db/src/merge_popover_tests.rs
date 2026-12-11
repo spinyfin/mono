@@ -994,6 +994,9 @@ fn current_findings_do_not_replace_the_recorded_end_reason_or_required_action() 
     ] {
         let mut task = card();
         intent_with(&mut task, "invalidated", Some(reason), None, None);
+        if reason == MERGE_INTENT_REASON_BLOCKED {
+            task.blocked_reason = Some("owner_question".into());
+        }
         task.ai_review_state = Some("reviewed_with_findings".into());
         task.merge_revision_work = Some("Fix CI is running".into());
         let result = resolve(&task, None);
@@ -1556,4 +1559,54 @@ fn blocking_only_review_gate_never_emits_changes_above_copy() {
     );
     assert!(!result.detail.to_ascii_lowercase().contains("changes above"));
     assert!(result.repair_review.is_some());
+}
+
+#[test]
+fn ended_blocked_request_follows_current_blockers_without_reactivating() {
+    let mut task = card();
+    task.pr_mergeable_state = Some("mergeable".into());
+    task.ci_required_state = Some("success".into());
+    task.ai_review_state = Some("reviewed_all_clear".into());
+    intent_with(&mut task, "invalidated", Some(MERGE_INTENT_REASON_BLOCKED), None, None);
+    task.status = TaskStatus::Blocked;
+    task.blocked_reason = Some("owner_question".into());
+    task.blocked_detail = Some("Choose how to proceed.".into());
+    let blocked = resolve(&task, None);
+    assert_eq!(blocked.summary, "Merge: request ended");
+    assert_eq!(blocked.tone, "attention");
+    assert!(!blocked.request_merge);
+    assert!(blocked.detail.contains("Unblock this item"));
+    assert!(blocked.detail.contains("Choose how to proceed"));
+
+    task.status = TaskStatus::InReview;
+    task.blocked_reason = None;
+    task.blocked_detail = None;
+    let cleared = resolve(&task, None);
+    assert_eq!(cleared.summary, "Merge: request again");
+    assert_eq!(cleared.tone, "pending");
+    assert!(cleared.request_merge);
+    assert!(cleared.detail.contains("blocker has since been resolved"));
+    assert!(!cleared.detail.contains("Unblock"));
+    assert!(!task.merge_intent.as_ref().unwrap().is_active());
+
+    // A blocked descendant still needs attention even when the root is clear.
+    task.has_in_progress_revision = true;
+    task.in_revision_blocked_only = true;
+    assert_eq!(resolve(&task, None).tone, "attention");
+    task.has_in_progress_revision = false;
+    task.in_revision_blocked_only = false;
+    assert_eq!(resolve(&task, None), cleared);
+    task.blocked_signals.push(boss_protocol::BlockedSignal {
+        work_item_id: task.id.clone(),
+        created_at: "1".into(),
+        reason: "owner_question".into(),
+        attempt_id: None,
+        cleared_at: None,
+    });
+    assert_eq!(resolve(&task, None).tone, "attention");
+    task.blocked_signals[0].cleared_at = Some("2".into());
+    assert_eq!(resolve(&task, None), cleared);
+    task.merge_intent.as_mut().unwrap().decided_head_sha = Some("old-head".into());
+    task.last_reviewed_sha = Some("new-head".into());
+    assert_eq!(resolve_with_head(&task, None, Some("new-head")), cleared);
 }
