@@ -241,6 +241,36 @@ fn human_requests_keep_ci_and_conflict_repairs() {
 }
 
 #[test]
+fn review_fix_hold_preserves_only_human_pre_merge_requests() {
+    for automatic in [false, true] {
+        for source in ["pr_review:findings", "pr_review:scope", "pr_review:post_merge:findings"] {
+            let f = fixture();
+            if automatic {
+                f.propose();
+                f.accept();
+            } else {
+                f.db.record_merge_intent(&f.task, PR, Some(HEAD)).unwrap();
+            }
+            f.db.create_review_finding_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&f.task)
+                    .description("Review fix")
+                    .created_via(source)
+                    .build(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                f.active_intent().is_some(),
+                !automatic && source == "pr_review:findings",
+                "automatic={automatic}, source={source}"
+            );
+        }
+    }
+}
+
+#[test]
 fn automatic_requests_end_on_any_revision_and_any_head_move() {
     let f = fixture();
     let decision = f.propose();

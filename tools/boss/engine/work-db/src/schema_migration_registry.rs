@@ -289,6 +289,21 @@ pub(super) fn all() -> Vec<Migration> {
             apply: attentions::lifecycle::migrate,
         },
         Migration {
+            id: auto_merge_migration::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: auto_merge_migration::migrate,
+        },
+        Migration {
+            id: "20261209_0145_auto_merge_decision_guards".into(),
+            legacy_version: None,
+            apply: auto_merge_migration::migrate_decision_guards,
+        },
+        Migration {
+            id: auto_merge_migration::REVISION_HOLD_MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: auto_merge_migration::migrate_revision_hold,
+        },
+        Migration {
             id: schema_automation_provenance::MIGRATION_ID.into(),
             legacy_version: None,
             apply: schema_automation_provenance::migrate,
@@ -307,16 +322,6 @@ pub(super) fn all() -> Vec<Migration> {
                 )?;
                 Ok(())
             },
-        },
-        Migration {
-            id: auto_merge_migration::MIGRATION_ID.into(),
-            legacy_version: None,
-            apply: auto_merge_migration::migrate,
-        },
-        Migration {
-            id: "20261209_0145_auto_merge_decision_guards".into(),
-            legacy_version: None,
-            apply: auto_merge_migration::migrate_decision_guards,
         },
         Migration {
             id: schema_gatekeeper::MIGRATION_ID.into(),
