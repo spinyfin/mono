@@ -11,8 +11,9 @@
 //! Resolution was not: each kind's producer was left to invent its own
 //! clearing path, so whether a signal could ever come down depended
 //! entirely on whether whoever added that kind happened to also write a
-//! resolve call. A survey of the 40 kinds below found only six with any
-//! automatic path at all — `churn_guard_parked`, `dispatch_stage_stalled`,
+//! resolve call. A survey of the kinds declared in [`crate::attention_kinds`]
+//! found only six with any automatic path at all — `churn_guard_parked`,
+//! `dispatch_stage_stalled`,
 //! `chain_serialized_stall`, `abandoned_branch_no_pr`,
 //! `pr_review_died_without_findings`, and the external-tracker fetch
 //! family. Everything else could be raised but never lowered, which is how
@@ -37,8 +38,9 @@
 //! A signal comes down when, and only when, there is positive evidence that
 //! the condition it describes is over. Not on a timer, not on a lane change,
 //! not on operator hand-dismissal. [`ClearedBy`] enumerates the six shapes
-//! that evidence can take, and every kind below declares one — including
-//! the kinds whose honest answer is "a human has to decide this", which are
+//! that evidence can take, and every kind declared in
+//! [`crate::attention_kinds`] declares one — including the kinds whose honest
+//! answer is "a human has to decide this", which are
 //! marked [`ClearedBy::HumanDecision`] rather than left silently blank.
 //!
 //! The engine applies the automatic variants; see
@@ -109,8 +111,9 @@ pub enum ClearedBy {
     /// than a failure at all. Auto-resolving these would destroy the record
     /// the item exists to keep.
     ///
-    /// This is not "we didn't get around to it": each entry below carries
-    /// the reason no automatic evidence is sufficient.
+    /// This is not "we didn't get around to it": each entry in
+    /// [`crate::attention_kinds`] carries the reason no automatic evidence
+    /// is sufficient.
     HumanDecision,
 }
 

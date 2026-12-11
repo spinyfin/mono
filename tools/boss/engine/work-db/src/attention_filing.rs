@@ -36,9 +36,9 @@ use super::*;
 /// since callers file attentions on best-effort paths that must not abort.
 ///
 /// This is also the only check that catches a *wholly new* kind constant:
-/// the storage-values attention-kinds test compares a
-/// hand-maintained list against the registry, so a constant added to neither
-/// slips past it. A filing call cannot be forgotten the same way.
+/// `declare_attention_kinds!` only sees the rows declared to it, so a
+/// standalone constant declared elsewhere is invisible to the compile-time
+/// registry. This warning is the backstop that surfaces it when it is filed.
 pub fn warn_if_lifecycle_undeclared(kind: &str) {
     if boss_engine_storage_values::attention_lifecycle::lifecycle_for(kind).is_none() {
         tracing::warn!(
