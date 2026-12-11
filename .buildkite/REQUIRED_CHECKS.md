@@ -52,6 +52,8 @@ Relevant builds add `nativelink-verify-linux` (worker and hub) and `nativelink-v
 
 The existing required `checks` job depends on both verification jobs only in these builds. Its command first runs `nativelink-release.sh verify-result`, which requires both job outcomes to be `passed`, then runs the normal checks. The reporter is allowed to execute after failed dependencies so it can post a definite failure; without that, Buildkite leaves the required status pending. No new branch-protection or queue status configuration is needed. Native merge groups use `BUILDKITE_MERGE_QUEUE_BASE_COMMIT`, covering the whole group; PR and Trunk builds use the freshly fetched base branch's merge base. An unreadable diff fails the bootstrap before it uploads any required checks.
 
+For a NativeLink failure, inspect the corresponding `nativelink-verify-linux` or `nativelink-verify-darwin` job first: the required `checks` job reports the failed dependency, while the verification job contains the compiler or integration-test diagnostic. The bootstrap job records the matching paths, or confirms that NativeLink verification is absent. Release and verification jobs share concurrency groups to protect their persistent patched-source checkouts.
+
 ## Test retries and flaky reports
 
 `bazel-build-test` passes `--flaky_test_attempts=2` on its test command:
