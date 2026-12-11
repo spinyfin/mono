@@ -457,6 +457,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
             on_heap(|| external_tracker::handle_sync_product_external_tracker(ctx, r))
         }
         r @ FrontendRequest::TailRunTranscript { .. } => on_heap(|| executions::handle_tail_run_transcript(ctx, r)),
+        r @ FrontendRequest::GatekeeperBossBug { .. } => on_heap(|| gatekeeper::handle(ctx, r)),
         r @ FrontendRequest::TriageFollowupProposal { .. } => on_heap(|| gatekeeper::handle(ctx, r)),
         r @ FrontendRequest::TriggerPrReview { .. } => on_heap(|| review_start::handle_trigger_pr_review(ctx, r)),
         r @ FrontendRequest::TrunkSetToken { .. } => on_heap(|| trunk_auth::handle_trunk_set_token(ctx, r)),

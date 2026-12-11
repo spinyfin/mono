@@ -682,6 +682,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
             ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny)
         }
         R::TailRunTranscript { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
+        R::GatekeeperBossBug { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::TriageFollowupProposal { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::TriggerPrReview { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::TrunkSetToken { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),

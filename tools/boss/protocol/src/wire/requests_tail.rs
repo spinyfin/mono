@@ -859,9 +859,15 @@ macro_rules! remaining_requests {
                 lines: usize,
             },
 
+            /// Developer-mode Boss defect search, reference, or filing. Replies with GatekeeperEvent.
+            GatekeeperBossBug {
+                event_id: String,
+                action: crate::GatekeeperBugAction,
+            },
+
             /// Background coordinator only: accept (optionally with edits), reject with a recorded reason, or forward as a
-            /// human card one pending member (`atn_…` or `prp_…`) of an evaluating `followup_proposals` gatekeeper event.
-            /// Replies with [`FrontendEvent::GatekeeperEvent`].
+            /// human card one pending member of an evaluating followup_proposals gatekeeper event.
+            /// Replies with GatekeeperEvent.
             TriageFollowupProposal {
                 event_id: String,
                 member_id: String,

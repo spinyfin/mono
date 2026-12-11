@@ -22,6 +22,31 @@ final class GatekeeperDigestTests: XCTestCase {
         XCTAssertEqual(GatekeeperOutcomePresentation.sections(summary, actionDetails: [#"{"summary":"Old resolution"}"#]), [.init(label: "", text: summary)])
     }
 
+    func testFiledBugNamesItsTargetAndNavigatesToBossFromAnotherProduct() {
+        let base = makeDetail(id: "gk_bug", createdAt: 1, disposition: .answered)
+        let action = GatekeeperAction(
+            id: "action_bug", gatekeeperEventID: base.id,
+            actionKind: GatekeeperActionKind(rawValue: "file_boss_bug"), createdAt: "1",
+            detailJSON: #"{"name":"Correct repair accounting","product_id":"prod_boss"}"#,
+            targetID: "task_bug"
+        )
+        let detail = GatekeeperEventDetail(event: base.event, actions: [action])
+        let presentation = GatekeeperActionDetailPresentation.parse(action: action)
+        XCTAssertEqual(presentation.chipLabel, "Filed bug")
+        XCTAssertEqual(presentation.summaryText, "Correct repair accounting")
+        XCTAssertEqual(detail.targetProductID(action.targetID), "prod_boss")
+        XCTAssertEqual(detail.targetProductID(base.event.workItemID), base.event.productID)
+        XCTAssertTrue(detail.headlineActionChips.contains(.fileBossBug))
+        let capped = GatekeeperAction(
+            id: "action_cap", gatekeeperEventID: base.id,
+            actionKind: GatekeeperActionKind(rawValue: "boss_bug_limit"), createdAt: "1",
+            detailJSON: #"{"summary":"Boss bug daily cap reached (5/5, UTC); no bug filed."}"#,
+            targetID: base.event.workItemID
+        )
+        XCTAssertEqual(GatekeeperActionDetailPresentation.parse(action: capped).chipLabel, "Bug filing cap reached")
+        XCTAssertTrue(GatekeeperActionDetailPresentation.parse(action: capped).summaryText?.contains("5/5") == true)
+    }
+
     private let referenceNow = Date(timeIntervalSince1970: 1_796_400_000)
 
     func testUnloadedDoneSubjectUsesEngineIdentity() throws {

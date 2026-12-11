@@ -859,6 +859,7 @@ mod finding_dispositions;
 mod finding_identity;
 mod followup_shape;
 pub mod gatekeeper;
+mod gatekeeper_bugs;
 pub mod gatekeeper_guard;
 mod gatekeeper_mutations;
 mod gatekeeper_resolution;

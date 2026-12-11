@@ -244,7 +244,7 @@ struct GatekeeperDigestWindow: View {
                                 }
                             },
                             onRevealWorkItem: { targetID in
-                                _ = model.revealWorkCard(targetID, productID: detail.event.productID)
+                                _ = model.revealWorkCard(targetID, productID: hydrated.targetProductID(targetID))
                             }
                         )
                     }
@@ -375,6 +375,17 @@ struct GatekeeperDigestEventCard: View {
                 }
                 .buttonStyle(.borderless)
                 .accessibilityIdentifier("boss.gatekeeperEventToggle.\(detail.event.id)")
+            }
+
+            ForEach(detail.actions.filter { $0.actionKind == .fileBossBug || $0.actionKind == .linkBossBug }) { action in
+                Button {
+                    onRevealWorkItem(action.targetID)
+                } label: {
+                    let presentation = GatekeeperActionDetailPresentation.parse(action: action)
+                    Label("\(presentation.chipLabel): \(presentation.summaryText ?? targetLabel(action.targetID))",
+                          systemImage: "arrow.up.right.square")
+                }
+                .buttonStyle(.link)
             }
 
             if isExpanded {

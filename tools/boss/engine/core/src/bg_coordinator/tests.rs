@@ -173,6 +173,13 @@ with tempfile.TemporaryDirectory() as directory:
     def bash(command):
         return permitted({'tool_name': 'Bash', 'tool_input': {'command': command}}, root)
     assert bash('boss task show example')
+    assert bash('boss gatekeeper bug search gk_1')
+    assert bash('boss gatekeeper bug duplicate gk_1 task_existing --reason "Same defect"')
+    assert bash('boss gatekeeper bug file gk_1 --report-file ' + str(root / 'scratch/bug.json'))
+    assert not bash('boss gatekeeper bug file gk_1 --report-file /etc/passwd')
+    assert not bash('boss gatekeeper bug file gk_1 --report-file ' + str(root / 'scratch/escape/bug.json'))
+    assert not bash('boss gatekeeper bug search gk_1 --socket /tmp/other.sock')
+
     assert bash('boss handoff show')
     assert bash('boss coordinator conversation')
     assert bash('boss coordinator conversation --since 4h --limit 20 --grep ci-host --json')

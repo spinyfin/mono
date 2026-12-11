@@ -709,6 +709,8 @@ impl WorkDb {
             .filter(|r| !r.is_empty())
             .unwrap_or(summary);
         self.gatekeeper_transaction(binding, |tx, pending, event| {
+            let summary = crate::gatekeeper_bugs::with_bug_outcomes(tx, &event.id, summary)?;
+            let summary = summary.as_str();
             let now = now_string();
             let resolution_detail = serde_json::to_value(&resolution)?;
             if event.trigger_kind.is_ci_judgement() {

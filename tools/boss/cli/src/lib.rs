@@ -177,6 +177,7 @@ mod dependency_filter_args;
 mod engine_cmds;
 mod execution_cmds;
 mod gatekeeper;
+mod gatekeeper_bug;
 mod guidance;
 mod handoff;
 mod idea_args;

@@ -193,7 +193,15 @@ impl WorkDb {
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         let prior_count: i64 = tx.query_row("SELECT COUNT(*) FROM gatekeeper_actions WHERE gatekeeper_event_id = ?1 AND action_kind IN ('create_followup', 'create_prerequisite', 'create_revision')", [&event.id], |row| row.get(0))?;
-        let is_followup_triage = event.trigger_kind == boss_protocol::GatekeeperTriggerKind::FollowupProposals;
+        let is_bug_filing = kind == GatekeeperActionKind::FileBossBug;
+        let is_followup_triage =
+            event.trigger_kind == boss_protocol::GatekeeperTriggerKind::FollowupProposals && !is_bug_filing;
+        if is_bug_filing && (created.len() != 1 || created[0].0 != target || !created[0].1) {
+            return Err(refuse(
+                GatekeeperRefusal::CreationLimit,
+                "A Boss bug filing must create exactly its one autostarting chore.",
+            ));
+        }
         if is_followup_triage {
             if created.len() > 1 {
                 return Err(refuse(
@@ -207,20 +215,21 @@ impl WorkDb {
                     "Follow-up tasks created by automatic triage must have autostart off.",
                 ));
             }
-        } else if prior_count + created.len() as i64 > 1 {
+        } else if !is_bug_filing && prior_count + created.len() as i64 > 1 {
             return Err(refuse(
                 GatekeeperRefusal::CreationLimit,
                 "An event may create at most one work item, including items created by answers.",
             ));
         }
         for (id, autostart) in created {
-            if autostart {
+            if autostart && !is_bug_filing {
                 check_autostart(&tx, &event, &id)?;
             }
             if target != id
                 || !matches!(
                     kind,
-                    GatekeeperActionKind::CreateFollowup
+                    GatekeeperActionKind::FileBossBug
+                        | GatekeeperActionKind::CreateFollowup
                         | GatekeeperActionKind::CreatePrerequisite
                         | GatekeeperActionKind::CreateRevision
                         | GatekeeperActionKind::RaiseCard

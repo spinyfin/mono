@@ -615,6 +615,10 @@ pub enum GatekeeperActionKind {
     ClassifyCiFailure,
     RefundCiAttempt,
     GrantCiExtraAttempt,
+    BossBugLimit,
+    LinkBossBug,
+    FileBossBug,
+    SearchBossBugs,
 }
 
 impl GatekeeperActionKind {
@@ -638,6 +642,10 @@ impl GatekeeperActionKind {
         Self::ClassifyCiFailure,
         Self::RefundCiAttempt,
         Self::GrantCiExtraAttempt,
+        Self::BossBugLimit,
+        Self::LinkBossBug,
+        Self::FileBossBug,
+        Self::SearchBossBugs,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -661,6 +669,10 @@ impl GatekeeperActionKind {
             Self::ClassifyCiFailure => "classify_ci_failure",
             Self::RefundCiAttempt => "refund_ci_attempt",
             Self::GrantCiExtraAttempt => "grant_ci_extra_attempt",
+            Self::BossBugLimit => "boss_bug_limit",
+            Self::LinkBossBug => "link_boss_bug",
+            Self::FileBossBug => "file_boss_bug",
+            Self::SearchBossBugs => "search_boss_bugs",
         }
     }
 }
@@ -695,6 +707,10 @@ impl std::str::FromStr for GatekeeperActionKind {
             "classify_ci_failure" => Ok(Self::ClassifyCiFailure),
             "refund_ci_attempt" => Ok(Self::RefundCiAttempt),
             "grant_ci_extra_attempt" => Ok(Self::GrantCiExtraAttempt),
+            "boss_bug_limit" => Ok(Self::BossBugLimit),
+            "link_boss_bug" => Ok(Self::LinkBossBug),
+            "file_boss_bug" => Ok(Self::FileBossBug),
+            "search_boss_bugs" => Ok(Self::SearchBossBugs),
             other => Err(format!("unknown gatekeeper action_kind `{other}`")),
         }
     }

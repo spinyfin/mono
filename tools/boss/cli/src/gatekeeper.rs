@@ -9,6 +9,11 @@ use clap::{Args, Subcommand, ValueEnum};
 #[derive(Debug, Subcommand)]
 pub(crate) enum GatekeeperCommand {
     Resolve(Box<ResolveArgs>),
+    /// Search open Boss items or file/reference an observed Boss defect (developer mode only).
+    Bug {
+        #[command(subcommand)]
+        command: super::gatekeeper_bug::BugCommand,
+    },
     Digest {
         #[arg(long = "product-id")]
         product: Option<String>,
@@ -439,6 +444,7 @@ pub(crate) async fn run(command: GatekeeperCommand, ctx: &RunContext) -> Result<
             body: read_file(&file)?,
         },
         GatekeeperCommand::Followup { command } => command.request()?,
+        GatekeeperCommand::Bug { command } => command.request()?,
     };
     let mut client = connect_for_work(ctx).await?;
     let value = match client.send_request(&request).await.map_err(CliError::internal)? {
