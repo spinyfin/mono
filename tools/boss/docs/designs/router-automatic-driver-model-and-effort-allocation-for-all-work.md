@@ -189,7 +189,8 @@ A work class is derived from fields fixed before routing: execution kind, task k
 | `revision_ci`       | CI-fix revisions; `CiRemediation`              | finish     |
 | `revision_review`   | revisions from review findings                 | finish     |
 | `revision_other`    | other revisions                                | finish     |
-| `review_member`     | `PrReview`, pre-merge member or solo reviewer  | finish     |
+| `review_member`     | `PrReview`, member of a multi-reviewer batch   | finish     |
+| `review_solo`       | `PrReview`, routine solo repeat round          | finish     |
 | `review_supervisor` | `PrReview`, supervisor role                    | finish     |
 | `review_guide`      | `PrReviewGuide`                                | finish     |
 | `answer_agent`      | `AnswerAgent`                                  | finish     |
@@ -219,12 +220,12 @@ Finish-before-start is existing practice extended from queue order to capacity. 
 **The fit table.** For each class the policy holds a tier and an ordered list of preference groups. Each group is a set of drivers treated as interchangeable at that tier. The router picks within the first group that has an admissible candidate (section 4) and moves to the next group only when the earlier ones have none.
 
 - For implementation, revisions and progression, the first group includes `claude`, `codex`, `grok`, `agy`, `agy-3p` and `kiro`, filtered by capabilities, tier and the owner's switch. Kiro is a normal candidate from the first router release, including investigation-reasoning revisions when their task and execution kinds pass the capability gate; it does not need a new entry trial. The 30% Kiro share is current traffic, not the seven-run historical baseline. `agy-3p` is also a normal candidate for its qualified standard tier; a migrated off switch and the missing strong-tier mapping have the explicit graduation path below.
-- For pre-merge review members, the first group is the owner's review pair and the second is the remaining review-eligible driver. All three already have member roles.
-- For a role whose driver is fixed in code today (supervisor, post-merge reviewer, review guide, automation triage, and the answer agent, which runs on the default driver), the first group is the incumbent driver and there is no second group. Running such a role on another driver is a combination nobody has observed, so an alternate is added only when a trial of that role on that driver graduates (section 11). Until then the role waits for its driver, holding nothing, and section 5 says what replaces it.
+- For members of a multi-reviewer batch, the first group is the owner's review pair and the second is the remaining review-eligible driver. All three already have member roles.
+- For a role whose driver is fixed in code today (routine solo reviewer, supervisor, post-merge reviewer, review guide, automation triage, and the answer agent, which runs on the default driver), the first group is the incumbent driver and there is no second group. Running such a role on another driver is a combination nobody has observed, so an alternate is added only when a trial of that role on that driver graduates (section 11). Until then the role waits for its driver, holding nothing, and section 5 says what replaces it.
 
 A review launch's route never reads the driver that authored the change under review. That keeps the reason recorded for today's pin (finding 7).
 
-**Coverage and qualification.** Native `agy` is eligible for implementation, all ordinary revision classes, progression, design, investigation and pre-merge review membership. Its [capability declaration](../../engine/driver/src/agy.rs) supplies both document requirements; its [work-type menu](../../engine/driver/src/agy/model_menu.rs) explicitly maps design and investigation to `gemini-4-carbon`, with the effort suffix clamped to `high`. It cannot run the two command-outcome kinds above. Supervisor, post-merge, guide, triage and answer roles can run on the harness but retain the existing role-trial policy; this is a qualification policy, not a capability refusal. The [review-driver list](../../engine/work-db/src/review_drivers.rs) currently admits `claude`, `codex` and `agy`; adding Kiro or `agy-3p` there also requires role qualification, not an invented capability exclusion.
+**Coverage and qualification.** Native `agy` is eligible for implementation, all ordinary revision classes, progression, design, investigation and pre-merge review membership. Its [capability declaration](../../engine/driver/src/agy.rs) supplies both document requirements; its [work-type menu](../../engine/driver/src/agy/model_menu.rs) explicitly maps design and investigation to `gemini-4-carbon`, with the effort suffix clamped to `high`. It cannot run the two command-outcome kinds above. Routine solo, supervisor, post-merge, guide, triage and answer roles can run on the harness but retain the existing role-trial policy; this is a qualification policy, not a capability refusal. The [review-driver list](../../engine/work-db/src/review_drivers.rs) currently admits `claude`, `codex` and `agy`; adding Kiro or `agy-3p` there also requires role qualification, not an invented capability exclusion.
 
 `agy-3p` shares `AgyDriver`'s capabilities. Its [menu](../../engine/driver/src/agy/model_menu_3p.rs) qualifies Sonnet and Opus with `low`, `medium` and `high` rungs; “Claude and GPT” names the provider's quota group, not a qualified GPT model. Its [descriptor](../../engine/driver/src/agy/quota_group.rs) currently has `design_investigation_model: None`, and the [acceptance ledger](antigravity-claude-gpt-acceptance-ledger.md#boundary-and-negative-checks-observed-live) records the resulting refusal. Design, investigation and investigation-reasoning work become normal candidates after an Opus strong-tier mapping is qualified through the section 11 trial; structured output and interception already exist. GPT joins only after catalogue, effort, hooks and output qualification, under that same trial contract. Grok's [descriptor](../../engine/driver/src/grok.rs) also lacks a dedicated design tier; that is a menu limitation, not a claim that it lacks the document capabilities.
 
@@ -346,6 +347,7 @@ Quota independence is a possible optimization, not an entry gate. To justify rem
 | Design, investigation                       | `claude`, `codex`, `agy` Carbon; `agy-3p` Opus after strong-tier qualification    | same                                                           | same; Kiro lacks structured output, Grok lacks the dedicated tier (section 3)                                                         |
 | Revisions                                   | as implementation, with the same capability and reasoning-tier filters            | keeps running                                                  | moves to another driver; a reserved driver takes it only when no other can; Kiro's plan budget and unknown-reading bounds still apply |
 | Pre-merge review members                    | the owner's review pair                                                           | keeps running                                                  | the unavailable member moves to the third review driver                                                                               |
+| Routine solo repeat round                   | `claude`, existing Light tier                                                     | keeps running                                                  | keeps running while reserved; if Claude cannot launch, recorded degraded single-reviewer shape or wait                                |
 | Supervisor                                  | `claude`                                                                          | keeps running                                                  | keeps running while reserved (the reserve is sized for it); when held or draining, the review runs in the single-reviewer shape       |
 | Review guide                                | `codex`                                                                           | keeps running                                                  | keeps running while reserved; waits when held or draining. A guide never blocks a merge or a revision.                                |
 | Answer agent                                | the default driver                                                                | keeps running                                                  | keeps running while reserved; waits when held or draining                                                                             |
@@ -354,11 +356,11 @@ Quota independence is a possible optimization, not an entry gate. To justify rem
 | `ConflictResolution`, `CiRemediation` kinds | `claude` only (capability)                                                        | keeps running                                                  | keeps running while reserved; waits when held or draining                                                                             |
 | Owner-pinned rows                           | the pinned driver                                                                 | follows the row's band                                         | waits, holding no slot, workspace or reservation                                                                                      |
 
-**What never moves.** A tier; an owner pin; work only one driver has the capability for; a role whose driver is fixed in code, until a trial graduates an alternate for it.
+**What never moves.** A tier; an owner pin; work only one driver has the capability for; a role whose driver is fixed in code, until a trial graduates an alternate for it. The recorded degraded review shape below is the explicit exception for review availability, not an alternate normal fit group.
 
 **Essential and discretionary.** Finish work is essential: it is the last to be refused and the reserve exists for the part of it that has one supplier. Background work is discretionary: it runs only on spare capacity. Start work is between the two: it is paced, never dropped.
 
-**Reviews.** A pre-merge review has three shapes, tried in order:
+**Reviews.** Routine solo repeat rounds are `review_solo`, fixed to `claude` at the existing Light tier. `router_reviews` does not spread them across the review pair. They use another review driver only when Claude cannot launch and `router_single_reviewer` permits the recorded degraded shape; otherwise they wait. Normal solo routing to another driver requires a graduated role trial. Multi-reviewer rounds have three shapes, tried in order:
 
 1. Two members on two different drivers, with a supervisor. When one driver of the owner's pair cannot launch, that member moves to the third review-eligible driver.
 2. One reviewer with no supervisor, on any review driver that can launch. This is used when the supervisor's driver cannot launch, or when only one review driver can. It generalises the single-reviewer batch that repeat review rounds already run on `claude` to the other two review drivers: a new combination of two existing parts, with its own tests. Each member's route decision records the reduced shape.
@@ -578,7 +580,7 @@ Observational per-driver outcomes are displayed and never used as a routing inpu
 The `ci_as_build` readout showed a time-to-merge difference that came from driver mix, and an arm imbalance by first driver whose cause was never found. Routing makes driver mix move with capacity, so the framework needs these rules.
 
 1. **Arm assignment never depends on routing.** It stays a pure hash of the experiment key and the family root id.
-2. **Routing never depends on an arm, except a declared route effect.** The router reads an arm only when the experiment declares that its treatment changes a tier or model. The existing `investigation_routing`, `post_merge_review_sonnet` and `ci_fix_standard_tier_v2` are honoured this way, with their keys unchanged, and appear in the decision's `overlays`. For every other experiment both arms meet the same routing policy and the same capacity states.
+2. **Routing never depends on an arm, except a declared route effect.** The router reads an arm only when the experiment declares that its treatment changes a tier or model. The existing `investigation_routing`, `post_merge_review_sonnet` and `ci_fix_standard_tier_v2` are honoured this way, with their keys unchanged, and appear in the decision's `overlays`. Compute these declared arms from the family root id and key before routing at admission, reuse stored assignments on retries, and pass their route effects in the request. Preserve flag/lane gating, first-driver eligibility and owner overrides. Spawn consumes the recorded arms and resolved values rather than drawing or applying them again. The router crate owns the pure overlay contract; Declared experiment route effects owns admission wiring; Launch from the stored route owns launch parity. For every other experiment both arms meet the same routing policy and the same capacity states.
 3. **The router's pick uses a different hash input from the experiment bucket**, so the two are independent by construction.
 4. **The readout checks balance as a standing matter.** For each experiment: arm by first-launch driver, and arm by product, with a warning below 0.01, the threshold the sample-ratio check already uses. This would have flagged `ci_as_build` without a hand analysis.
 5. **The readout shows per-driver stratified deltas beside the pooled delta**, so a driver-mix effect is visible as such.
@@ -627,12 +629,12 @@ Assignment by a running counter, to force exact balance, was rejected: it depend
 
 **Automatic pause.** A paused trial routes its treatment families normally. Families keep their arm. The pause is machine state (invariant I3): the trial's flag stays on and the app shows "on, paused" with the reason.
 
-| Signal                                                                                          | Pause       | Resume                                                                    |
-| ----------------------------------------------------------------------------------------------- | ----------- | ------------------------------------------------------------------------- |
-| The candidate driver is draining or unavailable (section 6)                                     | Immediate   | When the canary succeeds, or the mechanism that stopped the driver clears |
-| The candidate's allowance is held                                                               | Immediate   | When the hold ends                                                        |
-| A run of treatment launches end without usable output, longer than the calibrated run length    | Immediate   | When the owner turns the flag off and on                                  |
-| A guardrail is breached at the 40-family read (merge rate, first CI pass, revisions per family) | At the read | When the owner turns the flag off and on                                  |
+| Signal                                                                                                                                                     | Pause       | Resume                                                                    |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- | ------------------------------------------------------------------------- |
+| The candidate driver is draining or unavailable (section 6)                                                                                                | Immediate   | When the canary succeeds, or the mechanism that stopped the driver clears |
+| The candidate's allowance is held                                                                                                                          | Immediate   | When the hold ends                                                        |
+| A run of treatment launches end without usable output, longer than the calibrated run length                                                               | Immediate   | When the owner turns the flag off and on                                  |
+| A guardrail is breached at the declared read (40 families for implementation; document completion, output validity and review revisions for document work) | At the read | When the owner turns the flag off and on                                  |
 
 The first two would have covered Kiro's launcher failures without a person.
 
@@ -640,7 +642,7 @@ The first two would have covered Kiro's launcher failures without a person.
 
 **Antigravity graduation plan.** For a zero-share account, declare `route_trial_agy_3p_v1` at 10% of standard-reasoning implementation families at trivial, small and medium effort. Observe the already qualified Sonnet/Opus IDs, startup authorization, completion and both quota groups; never start it merely because native Claude is held. At the existing 15-family-per-arm comparability gate and 40-family guardrail read, require no unexplained model substitution, usable completion output, and merge-rate, first-CI and revision guardrails intact. Graduation enables normal standard-tier implementation, revisions and progression with both allowances still binding; progress-only completion is also verified in an isolated-engine run before that class is enabled. An account that already funds `agy-3p` retains normal standard-tier eligibility through migration without repeating entry qualification.
 
-For the missing strong tier, qualify the existing Opus family through the same resolver and an isolated design plus investigation run, each verifying structured output, permission interception, observed model/effort and both quota deltas. Then declare a separate class-specific trial with that mapping available only to its candidate. Its comparable completed artifacts, output validity and review revisions replace merge-specific metrics for document work, with sample size and acceptance limits fixed in the declaration before enrolment. Graduation publishes `design_investigation_model` and adds `agy-3p` to the first group for design, investigation and other investigation-tier work. GPT models require their own captured catalogue and harness qualification before a trial can name them. None of these gates waits for quota independence: the quiet-account study in section 4 can remove the extra constraint later, but a negative or inconclusive result keeps dual accounting and does not stop graduation.
+For the missing strong tier, qualify the existing Opus family through the same resolver and an isolated design plus investigation run, each verifying structured output, permission interception, observed model/effort and both quota deltas. Then declare a separate class-specific trial with that mapping available only to its candidate. Its comparable completed artifacts, output validity and review revisions replace merge-specific metrics for document work, with sample size, observation horizon and acceptance limits fixed in the declaration before enrolment. Document outcome capture and Document trial readout build these observations and their arm-level aggregation before the trial can enrol; Trial guardrails and automatic pause consumes that same aggregation. The family unit is the root design or investigation and its revisions, even when no PR exists. Completion and validity rates use all enrolled families whose declared observation horizon has elapsed; missing or invalid output is failure, while younger families remain pending. Report review revisions per enrolled mature family, separated by document class. A valid output meets the existing structured-output and artifact acceptance contract, not a model-judged quality score. Graduation publishes `design_investigation_model` and adds `agy-3p` to the first group for design, investigation and other investigation-tier work. GPT models require their own captured catalogue and harness qualification before a trial can name them. None of these gates waits for quota independence: the quiet-account study in section 4 can remove the extra constraint later, but a negative or inconclusive result keeps dual accounting and does not stop graduation.
 
 **Trials of a fixed role.** The same mechanism is how a role whose driver is fixed in code gains an alternate driver. A trial whose eligibility is, say, the supervisor role and whose candidate is `codex` routes its share of supervisor launches there in normal conditions, so the combination is observed and measured before anything depends on it.
 
@@ -667,7 +669,7 @@ For the missing strong tier, qualify the existing Opus family through the same r
 
 1. Shadow mode lands, on by default. Nothing changes. The Routing and Capacity tabs show what the router would do, and how often it differs from the legacy decision.
 2. After at least seven days, calibration sets the parameters.
-3. `router` lands, off. Before enabling, show the migrated switches and a replay using the current split, including Kiro at 30%; commit the initialization of unset switches atomically at first enable and never re-copy the split on a later toggle or restart. Until first enable, shadow mode derives proposed unset switches from the current split without persisting them. On a fresh installation use the shipped split as the initial configuration. The owner turns routing on: work the split allocates is routed by capacity, and percentage shares stop controlling its distribution.
+3. `router` lands, off. Before enabling, App Routing settings shows the proposed migrated switches from the current split, including Kiro at 30%, and identifies explicit overrides. The calibration replay is evidence in `router-calibration.md`, not a new interactive pre-enable replay. Commit the initialization of unset switches atomically at first enable and never re-copy the split on a later toggle or restart. Until first enable, shadow mode derives proposed unset switches from the current split without persisting them. On a fresh installation use the shipped split as the initial configuration. The owner turns routing on: work the split allocates is routed by capacity, and percentage shares stop controlling its distribution.
 4. `router_pacing`, `router_drain`, `router_reviews` and `router_pool_roles` land, each off, and are turned on one at a time.
 5. Trials land beside step 4, since they need only step 3. The Antigravity entry and strong-tier qualification work follows the concrete graduation plan in section 11. Kiro's ordinary eligibility does not depend on trials.
 
@@ -700,17 +702,17 @@ Risks:
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 25 entries (25 in-scope, 0 deferred) — one entry per seam: the pure policy crate in two steps, decision storage, the engine adapter, shadow recording, the protocol verbs and each consumer of them, calibration in two steps, one enforcing flag per scope, the experiment readout, and trials from declaration to the first declared trial.
+Breakdown size: 31 entries (31 in-scope, 0 deferred) — one entry per seam: the pure policy crate in two steps, decision storage, the engine adapter, shadow recording, the protocol verbs and each consumer of them, calibration in two steps, one enforcing flag per scope, the experiment readout, and trials from declaration to the first declared trial.
 
 Estimates include tests and build plumbing and stay within 25 files and 1,500 changed lines per entry, under the repository's 30-file limit.
 
 Order and parallelism:
 
-- Four entries can start at once: the router crate, route decision storage, the balance checks in the experiment readout, and trial declarations.
-- Storage adapter chain (shared `route_view.rs`, `route_enforce.rs` and `worker_spawn.rs`): fleet snapshot, shadow routing, per-driver switches, the router flag, launch from the stored route, pacing bands, drain, review members, fixed roles. These land in that order.
+- Independent starting entries: the router crate, route decision storage, typed Kiro credit retention, document outcome capture, balance checks in the experiment readout, and trial declarations.
+- Storage adapter chain (shared `route_view.rs`, `route_enforce.rs` and `worker_spawn.rs`): typed Kiro credit retention, fleet snapshot, declared experiment route effects, shadow routing, per-driver switches, the router flag, launch from the stored route, pacing bands, drain, review members, fixed roles. These land in that order.
 - Trial assignment needs only the stored route and the trial declarations, so it runs beside pacing and drain and the Antigravity trial does not wait for review routing. It shares `route_enforce.rs` with that chain, where it adds a branch ahead of the weighted pick and leaves admission alone.
 - App chain (shared `TokenUsageWindow.swift` and `TokenUsageWindowStore.swift`): the Routing tab, then the Capacity tab.
-- Readout chain (shared `outcomes.rs` and the experiment views): balance checks, trial readout, trial guardrails.
+- Readout chain (shared `outcomes.rs` and the experiment views): balance checks, trial readout, document trial readout, trial guardrails. Document outcome capture also precedes document trial readout. Antigravity strong-tier qualification and its trial declaration are separate entries; the declaration requires successful qualification evidence.
 - The two calibration entries precede every enforcing entry. They need at least seven days of shadow decisions, so shadow routing should land early.
 - Turning a flag on is the owner's action and is not an entry.
 
@@ -722,7 +724,7 @@ Major deliverables:
 
 1. The crate builds with minimal visibility and one-way edges to the `effort`, `driver` and `protocol` crates, and has no storage, clock or network access.
 2. `route()` returns a route or a wait and never an error; the same inputs always give the same decision, and the decision serialises to the stored shape.
-3. Same-driver parity and refusal tests follow section 3 across all six drivers, including Kiro Ergo's absent effort, native Gemini work-type overrides and `agy-3p` Claude effort ceilings. Kiro, `agy` and `agy-3p` are enumerated for every capable, qualified class; tests distinguish missing capability from pending tier or role qualification. Later graduated mappings carry their own behavioral assertions.
+3. A typed declared-overlay input and pure application before model/effort resolution preserve treatment and control semantics and record key, arm and effective route effect in `overlays`; non-route experiments never affect candidates. Same-driver parity and refusal tests follow section 3 across all six drivers, including Kiro Ergo's absent effort, native Gemini work-type overrides and `agy-3p` Claude effort ceilings. Kiro, `agy` and `agy-3p` are enumerated for every capable, qualified class; tests distinguish missing capability from pending tier or role qualification. Later graduated mappings carry their own behavioral assertions.
 
 Likely changed files:
 
@@ -750,7 +752,7 @@ Add the capacity half of the policy (section 4): allowances and their windows, i
 Major deliverables:
 
 1. Behavioral tests cover Kiro credit headroom, plan exhaustion without a fabricated hold, date-only reset bounds, unmeasured extra credits, stale projection and bounded missing-reading admission; `agy-3p` requires both pools and never double-counts a worker within one pool. A third-party hold leaves native Gemini available. A sustainable figure below one and zero-total weights retain the defined admission and pick behavior.
-2. A burn estimator that tolerates whole-percent steps and downward readings, uses typed Kiro credit deltas without crossing billing periods, and conservatively charges auxiliary Gemini usage until measured. Missing/reset-sentinel windows never imply unlimited capacity. The bounded fallback ledger survives retries and restart and cannot renew from unchanged or failed probes.
+2. A burn estimator that tolerates whole-percent steps and downward readings, uses typed Kiro credit deltas without crossing billing periods, and conservatively charges auxiliary Gemini usage until measured. Missing/reset-sentinel windows never imply unlimited capacity. Pure ledger transitions consume a supplied prior state and return the next state; unchanged or failed probes cannot renew admission. Persistence and restart coverage belong to Router flag with fallback and route wait, not this storage-free crate.
 3. A policy digest that changes whenever a parameter or the fit table changes.
 
 Likely changed files:
@@ -794,27 +796,50 @@ Dependencies: none
 
 Scope: in-scope
 
+### Typed Kiro credit retention
+
+Extend the existing Kiro parser, quota wire and quota history to retain numeric plan used/total amounts and the date-only reset instead of retaining them only in a display label. Reuse the existing probe/cache/sampler. This entry supplies data to the fleet adapter without changing dispatch policy.
+
+Major deliverables:
+
+1. Optional typed amounts and reset date in the parser and quota wire, with parser and wire compatibility tests for missing values and old payloads. Never invent bonus balances.
+2. An independent UTC-id history migration, schema bootstrap and upgrade coverage, and history round-trip tests preserving numeric amounts, missing values and billing-period boundaries.
+3. Existing sampler/cache consumers retain the fields end to end; old history remains explicitly unknown rather than being parsed back from labels.
+
+Likely changed files:
+
+- `tools/boss/engine/driver-quota/src/kiro.rs`
+- `tools/boss/protocol/src/types/driver_quota.rs`
+- `tools/boss/engine/work-db/src/driver_quota_history.rs`
+- `tools/boss/engine/work-db/src/driver_quota_history_tests.rs` (new)
+- `tools/boss/engine/work-db/src/schema_migration_registry.rs`
+- `tools/boss/engine/work-db/src/schema_init.rs`
+- `tools/boss/engine/work-db/src/schema_baseline.rs`
+- `tools/boss/engine/work-db/src/lib.rs`
+- Quota wire consumers, sampler and migration upgrade tests (~8 files)
+
+Estimated size: ~17 files / ~1,200 changed lines
+
+Effort hint: medium
+
+Dependencies: none
+
+Scope: in-scope
+
 ### Fleet snapshot from engine state
 
-Add the work-database adapter that builds the router's fleet snapshot from existing probes and stored state (section 4): quota windows, typed Kiro credit amounts and date-only reset, freshness, quota/credential/CLI holds, running launches, demand and burn history. Extend the existing Kiro parser, quota wire and history to retain amounts numerically rather than in the label alone, with an independent UTC-id schema migration. Reuse the existing probe/cache/sampler; the adapter itself makes no provider probe. Map `agy-3p` to both its own and native Gemini allowances. Nothing outside tests calls the adapter until shadow routing lands.
+Add the work-database adapter that builds the router's fleet snapshot from existing probes and stored state (section 4): quota windows, retained typed Kiro credit amounts and date-only reset, freshness, quota/credential/CLI holds, running launches, demand and burn history. The adapter itself makes no provider probe. Map `agy-3p` to both its own and native Gemini allowances. Nothing outside tests calls the adapter until shadow routing lands.
 
 Major deliverables:
 
 1. A snapshot builder reads inside one transaction, retains Kiro plan amounts/date and distinguishes a display-only legacy reading used for router pacing from a hard hold. Both Antigravity pools and their shared consumers are explicit.
-2. Parser, wire, history-upgrade and snapshot tests retain Kiro used/total/reset without inventing bonus balances; seeded histories cover stale/missing/unchanged samples, unknown reset sentinels, shared worker-hours, inherited Gemini holds and third-party-only holds. Preserve credential and CLI refusals.
+2. Seeded snapshot tests cover stale/missing/unchanged samples, unknown reset sentinels, shared worker-hours, inherited Gemini holds and third-party-only holds. Preserve credential and CLI refusals.
 3. The work database crate depends on the router crate, with visibility granted to it alone.
 
 Likely changed files:
 
 - `tools/boss/engine/work-db/src/route_view.rs` (new)
 - `tools/boss/engine/work-db/src/route_view_tests.rs` (new)
-- `tools/boss/engine/work-db/src/driver_quota_history.rs`
-- `tools/boss/engine/driver-quota/src/kiro.rs`
-- `tools/boss/protocol/src/types/driver_quota.rs`
-- `tools/boss/engine/work-db/src/schema_migration_registry.rs`
-- `tools/boss/engine/work-db/src/schema_init.rs`
-- `tools/boss/engine/work-db/src/schema_baseline.rs`
-- `tools/boss/engine/work-db/src/driver_quota_history_tests.rs` (new)
 - `tools/boss/engine/work-db/src/driver_exhaustion.rs`
 - `tools/boss/engine/work-db/src/driver_credentials.rs`
 - `tools/boss/engine/work-db/src/driver_cli_admission.rs`
@@ -824,11 +849,43 @@ Likely changed files:
 - `Cargo.lock`
 - `tools/boss/engine/router/BUILD.bazel` (visibility)
 
-Estimated size: ~18 files / ~1,500 changed lines
+Estimated size: ~11 files / ~1,100 changed lines
 
 Effort hint: medium
 
-Dependencies: Router capacity model and bands
+Dependencies: Router capacity model and bands; Typed Kiro credit retention
+
+Scope: in-scope
+
+### Declared experiment route effects
+
+Move route-effect preparation ahead of admission for `investigation_routing`, `post_merge_review_sonnet` and `ci_fix_standard_tier_v2`, retaining their keys and existing eligibility. Reuse the existing experiment bucketing and resolver; extract shared preparation from the runner into a lower-level helper callable by admission and legacy spawn, with no work-db dependency on execution-runner.
+
+Major deliverables:
+
+1. Declare each experiment's route effect beside its experiment spec. Compute buckets before routing from family root id and key. For existing families preserve first-launch-driver eligibility; for a new family compute buckets independently, then apply driver applicability per candidate using the existing eligibility rules. Persist the final eligible assignments with admission and reuse them across retries and spawn.
+2. Pass declared effects into the router request and store both control and treatment in `overlays`, including the effective model/tier rule. Preserve flags, lanes, owner overrides and retired-key behavior; unrelated arms are not routing inputs.
+3. Tests cover each declared experiment in both arms, flag-off behavior, first-driver eligibility, retries and admission-to-spawn consistency. Shadow preparation must not enrol families or change the legacy launch.
+
+Likely changed files:
+
+- `tools/boss/engine/feature-flags/src/experiments.rs`
+- `tools/boss/engine/feature-flags/src/flags/investigation_routing.rs`
+- `tools/boss/engine/feature-flags/src/flags/post_merge_review_sonnet.rs`
+- `tools/boss/engine/feature-flags/src/flags/ci_fix_standard_tier.rs`
+- `tools/boss/engine/work-db/src/route_overlays.rs` (new)
+- `tools/boss/engine/work-db/src/route_overlays_tests.rs` (new)
+- `tools/boss/engine/work-db/src/lib.rs`
+- `tools/boss/engine/execution-runner/src/runner/experiment_arms.rs`
+- `tools/boss/engine/router/src/lib.rs`
+- `tools/boss/engine/router/tests/overlays.rs` (new)
+- Shared experiment preparation helper and build wiring (~4 files)
+
+Estimated size: ~15 files / ~1,200 changed lines
+
+Effort hint: large
+
+Dependencies: Router crate with work classes and candidates; Route decision storage
 
 Scope: in-scope
 
@@ -862,7 +919,7 @@ Estimated size: ~14 files / ~1,300 changed lines
 
 Effort hint: medium
 
-Dependencies: Route decision storage; Fleet snapshot from engine state
+Dependencies: Route decision storage; Fleet snapshot from engine state; Declared experiment route effects
 
 Scope: in-scope
 
@@ -1002,7 +1059,7 @@ Add six boolean flags named `route_driver_<driver>` (section 8), initialized onc
 
 Major deliverables:
 
-1. Six flags and an idempotent initialization path, with tests for Kiro at 30%, zero-share `agy-3p`, an explicitly off switch despite a positive share, fresh installations and restarts. No periodic health or quota update writes a switch.
+1. Six flags and a pure proposed-switch derivation, with tests for Kiro at 30%, zero-share `agy-3p`, an explicitly off switch despite a positive share, fresh installations and restarts. First-enable persistence belongs to Router flag with fallback and route wait. No periodic health or quota update writes a switch.
 2. Candidate enumeration honours the switch, and a switched-off candidate is recorded as rejected with that reason.
 3. The router doc describes the switch as the owner's off control for a driver.
 
@@ -1085,7 +1142,9 @@ Major deliverables:
 
 1. The flag and fallback, with tests using a current split containing Kiro at 30%: off equals legacy decisions; on retains Kiro and qualified `agy-3p` in the first group without promising the old percentages; toggles apply without restart. With pacing off and known non-held allowances, all-zero free-capacity weights use remaining spendable then uniform, never basis `fallback`. Missing readings use the bounded admission ledger and cannot escape it through fault fallback.
 2. `route_wait` in the engine, the merge popover text, the work card ("waiting for a driver with capacity", with the next eligible time) and the wait-reasons doc.
-3. Tests for invariants I1 and I4: nothing is claimed without a route, and no caller surfaces a wait as an error.
+3. Persist unknown-reading admissions under an engine-owned `metadata` key `router_unknown_admissions_v1`, indexed by allowance and accounting interval, atomically with launch admission. Shared consumers spend the same allowance; retries are idempotent and restart, failed probes and unchanged unaccounted samples cannot replenish it. Tests reopen the database after consuming an admission and prove no second launch escapes through retry or fault fallback.
+4. First enable atomically commits unset switches derived from the current split, preserves explicit settings and records a one-time migration marker with enforcement activation. Route flag reads must not observe enforcement before this commit; failure leaves routing off. Tests cover a concurrent split edit, interrupted enable, later toggles and restart without recopying. Proposed values remain non-persistent before first enable.
+5. Tests for invariants I1 and I4: nothing is claimed without a route, and no caller surfaces a wait as an error.
 
 Likely changed files:
 
@@ -1095,6 +1154,9 @@ Likely changed files:
 - `tools/boss/engine/work-db/src/driver_allocation/dispatch.rs`
 - `tools/boss/engine/work-db/src/route_enforce.rs` (new)
 - `tools/boss/engine/work-db/src/route_enforce_tests.rs` (new)
+- `tools/boss/engine/work-db/src/route_flags.rs`
+- `tools/boss/engine/work-db/src/route_admissions.rs` (new)
+- `tools/boss/engine/work-db/src/route_admissions_tests.rs` (new)
 - `tools/boss/engine/work-db/src/route_shadow.rs`
 - `tools/boss/engine/work-db/src/lib.rs`
 - `tools/boss/engine/work-db/src/executions_runs.rs`
@@ -1108,7 +1170,7 @@ Likely changed files:
 - `tools/boss/docs/router.md`
 - `tools/boss/docs/driver-traffic-and-api-key-settings.md`
 
-Estimated size: ~19 files / ~1,400 changed lines
+Estimated size: ~22 files / ~1,500 changed lines
 
 Effort hint: large
 
@@ -1122,7 +1184,7 @@ Make the stored route the single source for what a routed launch runs on. The sp
 
 Major deliverables:
 
-1. Spawn uses the routed model and provider effort, with a test that the launched values equal the stored decision's.
+1. Spawn uses the routed model, provider effort and recorded experiment arms without redrawing or reapplying effects. For each of `investigation_routing`, `post_merge_review_sonnet` and `ci_fix_standard_tier_v2`, launch tests in both control and treatment compare model and effort with routing on versus off for the same driver; the launched values must also equal the stored decision. Exercise `router_pool_roles` for post-merge parity when that scope lands.
 2. Remote-host selection uses the routed driver for a routed launch.
 3. Flag-off tests show the spawn configuration and host choice are unchanged from the baseline.
 
@@ -1131,12 +1193,14 @@ Likely changed files:
 - `tools/boss/engine/execution-runner/src/runner/worker_spawn.rs`
 - `tools/boss/engine/execution-runner/src/runner/worker_spawn/tests.rs`
 - `tools/boss/engine/execution-runner/src/runner/worker_spawn/traffic_split_tests.rs`
+- `tools/boss/engine/execution-runner/src/runner/experiment_arms.rs`
+- `tools/boss/engine/execution-runner/src/runner/worker_spawn/experiment_arm_tests.rs`
 - `tools/boss/engine/dispatch/src/coordinator/execution.rs`
 - `tools/boss/engine/work-db/src/route_enforce.rs`
 - `tools/boss/engine/work-db/src/route_enforce_tests.rs`
 - `tools/boss/engine/work-db/src/route_decisions.rs`
 
-Estimated size: ~8 files / ~700 changed lines
+Estimated size: ~10 files / ~1,000 changed lines
 
 Effort hint: medium
 
@@ -1217,13 +1281,13 @@ Scope: in-scope
 
 ### Routed pre-merge review members
 
-Add the `router_reviews` and `router_single_reviewer` flags (section 5). With `router_reviews` on, pre-merge review members are routed among the three review-eligible drivers, with the owner's review pair as the first group, and a batch reserves review-pool capacity only after its launches have routes. When the supervisor's driver is held or draining, or only one review driver can launch, the batch takes the existing single-reviewer shape on a review driver that can launch. With `router_single_reviewer` off it waits instead and holds nothing. A review route never reads the driver that authored the change.
+Add the `router_reviews` and `router_single_reviewer` flags (section 5). With `router_reviews` on, members of multi-reviewer batches are routed among the three review-eligible drivers, with the owner's review pair as the first group, and a batch reserves review-pool capacity only after its launches have routes. When the supervisor's driver is held or draining, or only one review driver can launch, the batch takes the existing single-reviewer shape on a review driver that can launch. With `router_single_reviewer` off it waits instead and holds nothing. Routine solo rounds remain `review_solo` on Claude at Light tier and use another driver only as an explicitly recorded degraded shape when Claude cannot launch. A review route never reads the driver that authored the change.
 
 Major deliverables:
 
 1. Member routing and reserve-after-route behind `router_reviews`, with a test that reproduces the 2026-12-04 conditions (a quota notice and then a hold on `claude`) and shows that reviews continue and no batch holds capacity it cannot use.
 2. The single-reviewer shape on each of the three review drivers, with verdict-application tests, and the wait path with `router_single_reviewer` off.
-3. Flag-off tests equal to the baseline review dispatch.
+3. Flag-off tests equal to the baseline review dispatch. With all drivers available, routine solo rounds remain on Claude regardless of capacity weights; held-Claude tests cover the degraded route and, with `router_single_reviewer` off, the wait with no reservation.
 
 Likely changed files:
 
@@ -1257,7 +1321,7 @@ Add the `router_pool_roles` flag, off by default. With it on, the roles whose dr
 
 Major deliverables:
 
-1. The five roles routed behind the flag, with parity tests on driver, model and effort and band tests: background roles wait while their driver is paced, and finish roles run until it is held or draining.
+1. The five roles routed behind the flag, with parity tests on driver, model and effort (including both arms of `post_merge_review_sonnet`) and band tests: background roles wait while their driver is paced, and finish roles run until it is held or draining.
 2. Slot-independent routing of automation-produced tasks, with the measured count in the pull request.
 3. Router state lists these roles as depending on one driver, and flag-off tests equal the baseline.
 
@@ -1292,7 +1356,7 @@ Add a Routing section to Settings (section 12). It shows whether routing is in s
 
 Major deliverables:
 
-1. The Routing section with per-driver toggles and scope flags, with view-model tests.
+1. The Routing section with per-driver toggles and scope flags. Before first enable, show proposed migrated switches derived from the current split and mark explicit overrides; refresh when the split changes. View-model tests cover Kiro at 30%, zero shares, explicit overrides and the transition to committed values.
 2. The fallback label on the traffic split while `router` is on.
 3. A screenshot captured with the isolated capture recipe and registered as evidence, and the settings doc updated.
 
@@ -1444,13 +1508,79 @@ Dependencies: Balance checks in the experiment readout; Trial assignment and rou
 
 Scope: in-scope
 
-### Trial guardrails and automatic pause
+### Document outcome capture
 
-Add automatic pause (section 11). A trial pauses at once when its candidate driver is draining or unavailable or its allowance is held, and when a run of treatment launches longer than the calibrated length ends without usable output. It pauses at the 40-family read when a guardrail is breached; the engine evaluates that read in its periodic maintenance pass. A paused trial routes its treatment families normally and families keep their arm. Pause is machine state beside the health state, and the flag stays on. Resume is automatic for the first two signals and by the owner turning the flag off and on for the others.
+Persist document completion and structured-output validation outcomes at the existing acceptance boundary so trial reads survive worker teardown and do not depend on a PR or a temporary artifact. Key observations by root design/investigation family and execution, with class, artifact reference, validation result and terminal time. Reuse the structured-output validator and document detector; do not introduce a second definition of valid output.
 
 Major deliverables:
 
-1. Pause and resume logic in the router crate with a test for each signal, and its stored state in the engine.
+1. An independent UTC-id migration and append/upsert accessors for document observations, with bootstrap, upgrade and round-trip tests. Retried completion is idempotent; missing output and failed validation have explicit outcomes.
+2. Completion/detection hooks record accepted artifacts and rejected output before cleanup. Tests cover a successful design, successful investigation, malformed output, absent artifact, retry and restart; PR presence is irrelevant.
+3. Query observations by enrolled family, including review-derived revisions and terminal failures, preserving pending versus failed state. Existing families without observations remain unknown and cannot be counted as successful.
+
+Likely changed files:
+
+- `tools/boss/engine/work-db/src/document_outcomes.rs` (new)
+- `tools/boss/engine/work-db/src/document_outcomes_tests.rs` (new)
+- `tools/boss/engine/work-db/src/schema_migration_registry.rs`
+- `tools/boss/engine/work-db/src/schema_init.rs`
+- `tools/boss/engine/work-db/src/schema_baseline.rs`
+- `tools/boss/engine/work-db/src/lib.rs`
+- `tools/boss/engine/core/src/design_detector.rs`
+- `tools/boss/engine/core/src/completion_adapters.rs`
+- `tools/boss/engine/core/src/completion_integration_tests.rs`
+- `tools/boss/engine/core/src/completion_integration_tests/document_outcomes.rs` (new)
+- Structured-output acceptance hooks, migration tests and build wiring (~6 files)
+
+Estimated size: ~17 files / ~1,300 changed lines
+
+Effort hint: large
+
+Dependencies: none
+
+Scope: in-scope
+
+### Document trial readout
+
+Extend Trial readout with the document outcome profile defined in section 11. Join persisted document observations to enrolment by root family and retain intention-to-treat arms when a candidate pauses or spills. The trial declaration selects the metric profile, observation horizon, minimum mature sample per arm and acceptance limits before enrolment.
+
+Major deliverables:
+
+1. Aggregate artifact completion rate, valid-output rate and review revisions per mature enrolled family, stratified by design/investigation and effort. Report pending, missing and invalid output explicitly; do not filter the denominator to successful artifacts or to families with PRs. Tests include retries, paused trials, partial candidate exposure and no-PR families.
+2. CLI and app show both arms, denominators, class strata and guardrail deltas; merge and CI fields are not applicable for document trials, never fabricated successes. A fixture with malformed treatment artifacts must fail the validity guardrail even when all available PRs merged.
+3. Expose this same typed aggregate to automatic pause and graduation evaluation. Insufficient samples or unknown historical observations block graduation, and declared document thresholds replace merge thresholds rather than silently skipping quality checks.
+
+Likely changed files:
+
+- `tools/boss/engine/core/src/cost_report/outcomes/document_trials.rs` (new)
+- `tools/boss/engine/core/src/cost_report/outcomes/trials.rs`
+- `tools/boss/engine/core/src/cost_report/outcomes.rs` (wiring only)
+- `tools/boss/engine/work-db/src/document_outcomes.rs`
+- `tools/boss/engine/feature-flags/src/route_trials.rs`
+- `tools/boss/protocol/src/types/cost_report.rs`
+- `tools/boss/cli/src/cost_experiment_health.rs`
+- `tools/boss/cli/src/cost_experiment_format.rs`
+- `tools/boss/cli/src/cost_experiment_tests.rs`
+- `tools/boss/app-macos/Sources/TokenUsageExperimentHealth.swift`
+- `tools/boss/app-macos/Sources/TokenUsageCostModels.swift`
+- `tools/boss/app-macos/Tests/BossTests/TokenUsageExperimentTests.swift`
+- `tools/boss/docs/token-experiments.md`
+
+Estimated size: ~14 files / ~1,300 changed lines
+
+Effort hint: large
+
+Dependencies: Trial readout; Document outcome capture
+
+Scope: in-scope
+
+### Trial guardrails and automatic pause
+
+Add automatic pause (section 11). A trial pauses at once when its candidate driver is draining or unavailable or its allowance is held, and when a run of treatment launches longer than the calibrated length ends without usable output. It pauses at the declared read when the selected implementation or document metric profile breaches a guardrail; the engine evaluates that read in its periodic maintenance pass. A paused trial routes its treatment families normally and families keep their arm. Pause is machine state beside the health state, and the flag stays on. Resume is automatic for the first two signals and by the owner turning the flag off and on for the others.
+
+Major deliverables:
+
+1. Pause and resume logic in the router crate with a test for each signal, and its stored state in the engine. Consume the shared readout aggregate: merge/CI/revision guardrails at the 40-family implementation read, or artifact completion/validity/review-revision guardrails at the declared mature-sample document read. Tests breach each document threshold independently, keep insufficient samples pending and prove restart retains pause state.
 2. Pause state in router state, `boss route state`, the Experiments tab ("on, paused", with the reason) and a condition.
 3. A test replaying two launches that fail before the brief on a trial driver, showing that the trial pauses and its families route normally with no owner action.
 
@@ -1479,37 +1609,88 @@ Estimated size: ~19 files / ~1,400 changed lines
 
 Effort hint: large
 
-Dependencies: Automatic drain and canary recovery; Trial readout
+Dependencies: Automatic drain and canary recovery; Trial readout; Document trial readout
 
 Scope: in-scope
 
-### Antigravity entry and strong-tier qualification
+### Antigravity implementation entry trial
 
-Implement the section 11 graduation plan: `route_trial_agy_3p_v1`, off by default, takes 10% of standard implementation families at trivial, small and medium effort on an unfunded account. Verify progression completion and both allowance constraints. Qualify Opus design/investigation mapping through isolated artifact-producing runs, then declare its separate class-specific trial. Kiro's normal routing is already enabled by the earlier candidate, allowance and switch entries; it does not depend on this entry.
+Declare `route_trial_agy_3p_v1`, off by default, taking 10% of standard implementation families at trivial, small and medium effort on an unfunded account. This entry uses already qualified models and the implementation outcome profile. Kiro's normal routing does not depend on this entry.
 
 Major deliverables:
 
-1. Entry and strong-tier trial declarations with fixed eligibility, shares, sample requirements and guardrails, plus qualified resolver behavior available only to the strong-tier trial before graduation. Tests retain refusal for missing command-outcome observation.
-2. Record observed Sonnet/Opus models, hook denials, structured artifacts, progression completion and both quota groups in the acceptance ledger. Add the trial keys and readout requirements to the experiments doc; graduation publishes the tier mapping and fit-table change through the measured-trial process.
-3. Record the quiet-account bracket method and result if available. An inconclusive independence result retains dual accounting and is not a routing graduation failure. GPT entries require catalogue and harness evidence before adding another declared trial; the quota-group name alone never admits one.
+1. The entry trial declaration with fixed eligibility, share, sample requirements and merge/CI/revision guardrails. Tests retain refusal for missing command-outcome observation and both allowance constraints.
+2. Record an isolated progression-completion run and observed Sonnet/Opus IDs, startup authorization and both quota groups in the acceptance ledger, as required before progression graduation. The trial remains off; no live family trial or graduation is performed by this PR.
+3. Add the entry key, readout requirements and graduation procedure to the experiments doc, preserving explicit owner-off settings.
 
 Likely changed files:
 
-- `tools/boss/engine/feature-flags/src/flags/route_trial_agy_3p_*.rs` (~2 new files)
-- `tools/boss/engine/driver/src/agy/quota_group.rs`
-- `tools/boss/engine/driver/src/agy/model_menu_3p.rs`
+- `tools/boss/engine/feature-flags/src/flags/route_trial_agy_3p_v1.rs` (new)
 - `tools/boss/engine/driver/src/agy/third_party_tests.rs`
-- `tools/boss/engine/router/src/trial.rs`
 - `tools/boss/engine/router/tests/trial.rs`
 - `tools/boss/engine/app/src/app/tests/feature_flags.rs`
 - `tools/boss/docs/designs/antigravity-claude-gpt-acceptance-ledger.md`
 - `tools/boss/docs/token-experiments.md`
 - `tools/boss/docs/router.md`
 
-Estimated size: ~11 files / ~1,200 changed lines
+Estimated size: ~8 files / ~700 changed lines
+
+Effort hint: medium
+
+Dependencies: Trial guardrails and automatic pause
+
+Scope: in-scope
+
+### Antigravity strong-tier qualification
+
+Qualify the existing Opus family for document work in an isolated engine on a real `agy-3p` account. This is harness qualification before a trial declaration, not a live routing change. Keep ordinary strong-tier eligibility refused until measured graduation.
+
+Major deliverables:
+
+1. A trial-only resolver mapping with tests proving it is unavailable to normal routing and preserves capability refusals, model IDs and effort ceilings.
+2. An isolated design run and investigation run each produce an accepted artifact. Record observed model/effort, structured-output validation, permission-interception denials and fresh before/after readings of both allowance groups in the acceptance ledger.
+3. Publish a qualification verdict and reproducible commands. A failed observation is a qualification failure to resolve, not a conditional success; the subsequent trial declaration depends on positive evidence from both runs. Quota-independence measurement remains the optional study in section 4, not a deliverable here.
+
+Likely changed files:
+
+- `tools/boss/engine/driver/src/agy/quota_group.rs`
+- `tools/boss/engine/driver/src/agy/model_menu_3p.rs`
+- `tools/boss/engine/driver/src/agy/third_party_tests.rs`
+- `tools/boss/engine/router/src/trial.rs`
+- `tools/boss/engine/router/tests/trial.rs`
+- `tools/boss/docs/designs/antigravity-claude-gpt-acceptance-ledger.md`
+
+Estimated size: ~7 files / ~900 changed lines
 
 Effort hint: large
 
-Dependencies: Trial guardrails and automatic pause
+Dependencies: Trial assignment and routing; Document outcome capture
+
+Scope: in-scope
+
+### Antigravity strong-tier trial declaration
+
+After positive strong-tier qualification evidence, declare a separate default-off class-specific trial for design and investigation using the qualified mapping. Run it only after the implementation entry trial retires, respecting the single Routing lane. This PR declares the trial; the owner enables it and graduation requires its measured readout.
+
+Major deliverables:
+
+1. One strong-tier key with fixed classes, effort levels, treatment share, document observation horizon, sample requirements and completion/validity/review-revision acceptance limits. Reference the two successful qualification artifacts; do not infer document quality from implementation merges.
+2. Tests prove only enrolled eligible treatment launches can use the mapping, both arms enter the document readout, pause returns treatment to normal routing, and the lane prevents overlap with the entry trial.
+3. Document the readout and graduation procedure: publish the normal strong-tier mapping and fit-table change only after document guardrails and comparability pass. GPT remains subject to separate catalogue and harness evidence under section 11.
+
+Likely changed files:
+
+- `tools/boss/engine/feature-flags/src/flags/route_trial_agy_3p_strong_v1.rs` (new)
+- `tools/boss/engine/router/tests/trial.rs`
+- `tools/boss/engine/app/src/app/tests/feature_flags.rs`
+- `tools/boss/docs/designs/antigravity-claude-gpt-acceptance-ledger.md`
+- `tools/boss/docs/token-experiments.md`
+- `tools/boss/docs/router.md`
+
+Estimated size: ~7 files / ~650 changed lines
+
+Effort hint: medium
+
+Dependencies: Antigravity strong-tier qualification; Antigravity implementation entry trial; Trial guardrails and automatic pause; Document trial readout
 
 Scope: in-scope
