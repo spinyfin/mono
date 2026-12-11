@@ -1843,7 +1843,7 @@ source = "github-generated"
                 assert!(forge.github.release_by_id(5).expect("draft").assets.is_empty());
                 // A failed publish can leave both uploads on the stranded draft.
                 // Recovery must replace them or supersede the entire release.
-                if !legacy {
+                if notes_kind != "legacy" {
                     forge.github.add_verified_asset(5, "demo-linux", b"previous upload");
                 }
                 let config = one_job_config();
