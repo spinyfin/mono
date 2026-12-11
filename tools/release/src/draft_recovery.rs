@@ -1888,7 +1888,7 @@ source = "github-generated"
     fn a_scheduled_run_re_attaches_a_draft_whose_tag_was_detached_and_resumes_it() {
         // What a body-only edit of a draft left behind: the draft is reported
         // as untagged, holds no assets, and its tag is still on the remote.
-        // The claim names the tag, as claims written since this was fixed do.
+        // The claim names the tag, as every claim the tool writes does.
         let notes = DraftClaim {
             claimed_at: NOW - 120 * 60,
             scheduled_resumes: 0,

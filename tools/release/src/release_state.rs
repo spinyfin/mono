@@ -30,10 +30,6 @@ pub struct GitHubRelease {
     /// which is how an old draft whose claim names no tag is still recognised.
     #[serde(default)]
     pub name: Option<String>,
-    /// The branch or commit GitHub would tag if the tag did not exist. An edit
-    /// that sends the tag also sends this, so the edit changes nothing else.
-    #[serde(default)]
-    pub target_commitish: Option<String>,
     /// Set when `tag_name` was recovered from the draft's claim or title
     /// because GitHub reported the draft as `untagged-<hash>`.
     #[serde(skip)]
