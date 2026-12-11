@@ -261,13 +261,11 @@ private struct WindowContentView: View, @MainActor Equatable {
         }
         .toolbar {
             ToolbarItem(id: "boss.sidebarToggle", placement: .navigation) {
-                Button(action: model.toggleCurrentSidebar) {
-                    Image(systemName: "sidebar.left")
-                }
-                .help("Toggle Sidebar")
-                .accessibilityLabel("Toggle Sidebar")
-                .accessibilityIdentifier("boss.sidebarToggle")
-                .disabled(model.navigationMode == .agents)
+                SidebarToolbarButton(
+                    isEnabled: model.navigationMode != .agents,
+                    action: model.toggleCurrentSidebar
+                )
+                .frame(width: 32, height: 28)
             }
             if WorkSwitcherToolbar.isVisible(model: model) {
                 ToolbarItem(placement: .navigation) { WorkSwitcherToolbar(model: model) }

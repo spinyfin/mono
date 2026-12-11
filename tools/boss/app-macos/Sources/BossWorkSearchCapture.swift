@@ -132,28 +132,15 @@ enum BossWorkSearchCapture {
 
     static func pressSidebarToggle(_ window: NSWindow) {
         let item = window.toolbar!.items.first { $0.itemIdentifier.rawValue.contains("boss.sidebarToggle") }!
-        func property(_ name: String, of node: NSObject) -> Any? {
-            let selector = NSSelectorFromString(name)
-            return node.responds(to: selector) ? node.perform(selector)?.takeUnretainedValue() : nil
-        }
-        func button(in element: Any) -> NSObject? {
-            guard let node = element as? NSObject else { return nil }
-            if property("accessibilityRole", of: node) as? String == NSAccessibility.Role.button.rawValue {
-                return node
-            }
-            let children = (property("accessibilityChildren", of: node) as? [Any] ?? [])
-                + ((node as? NSView)?.subviews ?? [])
-            return children.lazy.compactMap { button(in: $0) }.first
+        func button(in view: NSView) -> NSButton? {
+            if let button = view as? NSButton { return button }
+            return view.subviews.lazy.compactMap { button(in: $0) }.first
         }
         guard let control = item.view.flatMap({ button(in: $0) }) else {
-            fputs("Sidebar toolbar target: \(String(describing: item.target)); action: \(String(describing: item.action)); children: \(String(describing: item.view?.accessibilityChildren()))\n", stderr)
-            preconditionFailure("Sidebar toolbar item must expose an accessible button")
+            preconditionFailure("Sidebar toolbar item must contain its native button")
         }
-        let press = NSSelectorFromString("accessibilityPerformPress")
-        precondition(control.responds(to: press))
-        typealias Press = @convention(c) (AnyObject, Selector) -> Bool
-        let performPress = unsafeBitCast(control.method(for: press), to: Press.self)
-        precondition(performPress(control, press))
+        precondition(control.isEnabled)
+        control.performClick(nil)
     }
 
     private static func finishCapture(_ captureWindow: NSWindow, path: String, state: String) {
