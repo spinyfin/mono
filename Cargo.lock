@@ -629,6 +629,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-credential-store"
+version = "0.1.0"
+dependencies = [
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "boss-design-doc-fetcher"
 version = "0.1.0"
 dependencies = [
@@ -783,6 +790,7 @@ dependencies = [
  "boss-gh-telemetry",
  "boss-github",
  "boss-http-retry",
+ "boss-keychain",
  "boss-log-files",
  "boss-metrics",
  "boss-prose-vocabulary",
@@ -1728,9 +1736,9 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bon",
+ "boss-credential-store",
  "boss-engine-utils",
  "boss-github",
- "boss-keychain",
  "boss-protocol",
  "boss-task-scope",
  "reqwest",
@@ -1816,13 +1824,13 @@ dependencies = [
 name = "boss-keychain"
 version = "0.1.0"
 dependencies = [
+ "boss-credential-store",
  "core-foundation 0.10.1",
  "core-foundation-sys",
  "keyring",
  "security-framework 3.7.0",
  "security-framework-sys",
  "tempfile",
- "thiserror 1.0.69",
  "tracing",
 ]
 
