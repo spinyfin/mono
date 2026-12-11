@@ -44,6 +44,16 @@ Branch protection accepts this check from the Buildkite GitHub App only, so noth
 
 Exactly one step in a build may report this context. Two steps reporting one context overwrite each other, and the last to finish wins. `//.buildkite/steps/tests:mac_app_build_decision_test` checks that the two `if` conditions in `pipeline.yml` never both hold, that the uploaded step is the one in `pipeline.yml`, and that no other step reports the context.
 
+## NativeLink patch and installation verification
+
+For non-main builds, the repository's `post-checkout` hook extends mono's existing bootstrap upload only when the diff touches `tools/remote-execution/nativelink/` or the exact NativeLink pipeline files listed in `steps/nativelink_pipeline.py`. Shared CI scripts and `pipeline.yml` are deliberately outside that list. Unrelated builds upload the original pipeline unchanged: no NativeLink jobs, dependencies, agents, or waits are added. Main retains its existing release selection.
+
+Relevant builds add `nativelink-verify-linux` (worker and hub) and `nativelink-verify-darwin` (worker). Both call `nativelink-release.sh verify`, which uses the release's `build-worker.sh` recipe with the same opt build, strict lints, and integration tests, plus the release probe build and tests. Verification stops before staging/signing the NativeLink binary, packaging artifacts, or deployment; it loads no signing credentials.
+
+The existing required `checks` job depends on both verification jobs only in these builds. Its command first runs `nativelink-release.sh verify-result`, which requires both job outcomes to be `passed`, then runs the normal checks. The reporter is allowed to execute after failed dependencies so it can post a definite failure; without that, Buildkite leaves the required status pending. No new branch-protection or queue status configuration is needed. Native merge groups use `BUILDKITE_MERGE_QUEUE_BASE_COMMIT`, covering the whole group; PR and Trunk builds use the freshly fetched base branch's merge base. An unreadable diff logs the reason and conservatively selects both NativeLink jobs, so bootstrap still uploads the required checks.
+
+For a NativeLink failure, inspect the corresponding `nativelink-verify-linux` or `nativelink-verify-darwin` job first: the required `checks` job reports the failed dependency, while the verification job contains the compiler or integration-test diagnostic. The bootstrap job records the matching paths, or confirms that NativeLink verification is absent. Verification uses a separate fixed checkout per host and platform, protected by a kernel file lock. Recipe changes replace only its worker and hub source trees, keeping Bazel output paths and caches stable; releases retain their own checkouts. Verification has no global concurrency group and cannot occupy the Boss release slot. Infrastructure interruptions retry automatically once. After manually retrying a verification job, also retry `checks` to refresh the required status.
+
 ## Test retries and flaky reports
 
 `bazel-build-test` passes `--flaky_test_attempts=2` on its test command:

@@ -38,6 +38,8 @@
 #   --out           Where to put the result: the `nativelink` binary and
 #                   `nativelink.sha256`.
 #   --prepare-only  Stop after the checkout is prepared and verified.
+#   --verify-only   Run the release build and patch tests, then stop before
+#                   staging, signing or publishing any binary.
 #
 # Run it on a Mac with the Xcode the workers have, for the macOS workers, and
 # on a Linux host with the distribution the workers have, for the Linux ones
@@ -80,18 +82,20 @@ role="worker"
 src=""
 out=""
 prepare_only=0
+verify_only=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --role) role="${2:-}"; shift 2 ;;
     --src) src="${2:-}"; shift 2 ;;
     --out) out="${2:-}"; shift 2 ;;
     --prepare-only) prepare_only=1; shift ;;
+    --verify-only) verify_only=1; shift ;;
     *) die "unknown argument: $1" ;;
   esac
 done
 [[ "$role" == "worker" || "$role" == "hub" ]] || die "--role must be worker or hub"
 [[ -n "$src" ]] || die "--src is required"
-[[ "$prepare_only" == 1 || -n "$out" ]] || die "--out is required"
+[[ "$prepare_only" == 1 || "$verify_only" == 1 || -n "$out" ]] || die "--out is required"
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 platform="$(uname -s)"
@@ -370,6 +374,7 @@ echo "--- [build-worker] building and running the tests that cover the patches"
   unset BOSS_CODESIGN_KEYCHAIN_PASSWORD APP_STORE_CONNECT_PRIVATE_KEY
   nativelink_bazel test -c opt --remote_download_outputs=toplevel "${patch_tests[@]}" //:nativelink
 )
+[[ "$verify_only" != 1 ]] || exit 0
 
 mkdir -p "$out"
 stage="$(mktemp -d "$out/.build.XXXXXX")"

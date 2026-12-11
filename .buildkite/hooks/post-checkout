@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Extend only mono's existing bootstrap upload, without another selection job.
+set -euo pipefail
+if [[ "${BUILDKITE_PIPELINE_SLUG:-}" == mono && "${BUILDKITE_COMMAND:-}" == 'buildkite-agent pipeline upload' ]]; then
+  python3 -B "${BUILDKITE_BUILD_CHECKOUT_PATH}/.buildkite/steps/nativelink_pipeline.py"
+fi

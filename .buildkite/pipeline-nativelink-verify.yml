@@ -1,0 +1,33 @@
+steps:
+  - label: ":linux: verify NativeLink worker and hub"
+    key: "nativelink-verify-linux"
+    command: "bash .buildkite/steps/nativelink-release.sh verify linux-x86_64"
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+    agents:
+      queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
+      os: linux
+    retry:
+      automatic:
+        - exit_status: -1 # agent lost
+          limit: 1
+        - exit_status: 143 # job killed / SIGTERM
+          limit: 1
+        - signal_reason: agent_stop
+          limit: 1
+
+  - label: ":apple: verify NativeLink worker"
+    key: "nativelink-verify-darwin"
+    command: "bash .buildkite/steps/nativelink-release.sh verify darwin-arm64"
+    artifact_paths:
+      - "bazel-execlogs/**/*"
+    agents:
+      queue: "${BUILDKITE_MACOS_QUEUE:-macos-arm64}"
+    retry:
+      automatic:
+        - exit_status: -1 # agent lost
+          limit: 1
+        - exit_status: 143 # job killed / SIGTERM
+          limit: 1
+        - signal_reason: agent_stop
+          limit: 1
