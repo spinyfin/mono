@@ -1329,6 +1329,33 @@ fn experiment_event_records_resolves_missing_launch_drivers_and_bounds_window() 
 }
 
 #[test]
+fn experiment_family_enrolment_records_include_launches_outside_an_execution_window() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let (root, first) = family(&db, &product, "mixed later", Some(ALPHA_CONTROL));
+    set_times(&db, &first.id, 50);
+    let revision = make_revision(&db, &product, &root.id, "later treatment");
+    let later = create_ready_chore_execution(&db, &revision.id);
+    launch(&db, &later, "claude", Some(ALPHA_TREATED));
+    set_times(&db, &later.id, 100);
+    let in_window = db.usage_duration_records_for_window(100, 101).unwrap();
+    assert_eq!(in_window.duration_executions.len(), 1);
+    assert_eq!(in_window.duration_executions[0].execution_id, later.id);
+    let enrolments = db
+        .experiment_family_enrolment_records("alpha", &[root.id.as_str()])
+        .unwrap();
+    assert_eq!(enrolments.len(), 1);
+    assert_eq!(enrolments[0].family_root, root.id);
+    assert_eq!(
+        enrolments[0].launch_arms,
+        vec![
+            RecordedLaunchArm::Arm("control".into()),
+            RecordedLaunchArm::Arm("treatment".into()),
+        ]
+    );
+}
+
+#[test]
 fn experiment_comparison_records_matches_separate_reads() {
     let (_dir, db) = open_db();
     let conn = db.connect().unwrap();

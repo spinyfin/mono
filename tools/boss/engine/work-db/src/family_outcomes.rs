@@ -28,12 +28,14 @@
 //! tracked: its first launch is gone, and opening a row at a later execution
 //! would call a mid-life family "new".
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::*;
 use crate::cost_report_db::{COST_RECORD_COLUMNS, map_staged_cost_run_record};
 use crate::schema_init::table_has_column;
-use boss_engine_storage_values::{CostRunRecord, ExperimentEventRecord, FamilyOutcomeRecord, RecordedLaunchArm};
+use boss_engine_storage_values::{
+    CostRunRecord, ExperimentEventRecord, FamilyEnrolmentRecord, FamilyOutcomeRecord, RecordedLaunchArm,
+};
 use boss_protocol::CREATED_VIA_CI_FIX_PREFIX;
 
 pub(crate) const MIGRATION_ID: &str = "20261127_2200_pr_family_outcomes";
@@ -368,6 +370,47 @@ impl WorkDb {
                 .chain(events.iter_mut().map(|event| &mut event.run)),
         );
         Ok((records, events))
+    }
+
+    /// Load canonical family enrolment evidence for the given family roots.
+    /// `launch_arms` is deliberately read without
+    /// the execution-start window: every launch up to the family's merge counts,
+    /// including launches before the window, so family eligibility and
+    /// arm-consistency are the same rules the family outcomes report uses.
+    pub fn experiment_family_enrolment_records(
+        &self,
+        experiment: &str,
+        family_roots: &[&str],
+    ) -> Result<Vec<FamilyEnrolmentRecord>> {
+        if family_roots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.connect()?;
+        let roots: BTreeSet<String> = family_roots.iter().map(|root| (*root).to_owned()).collect();
+        let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+        // The family report's own set-based read: one roots table shared by the
+        // launch scan, rather than re-deriving the family tree per statement.
+        populate_temp_family_roots(&conn, &root_refs)?;
+        let launch_arms = read_launch_arms_from_temp(&conn, experiment);
+        let _ = drop_temp_family_roots(&conn);
+        let mut launch_arms = launch_arms?;
+        let first_drivers: HashMap<String, Option<String>> = conn
+            .prepare(
+                "SELECT work_item_id, first_driver FROM pr_family_outcomes
+                 WHERE work_item_id IN (SELECT value FROM json_each(?1))",
+            )?
+            .query_map([query_ensure::id_array(&root_refs)], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(roots
+            .into_iter()
+            .map(|root| FamilyEnrolmentRecord {
+                first_driver: first_drivers.get(&root).cloned().flatten(),
+                launch_arms: launch_arms.remove(&root).unwrap_or_default(),
+                family_root: root,
+            })
+            .collect())
     }
 
     /// Every PR family in the ledger as outcome facts, oldest first.

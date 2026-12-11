@@ -73,6 +73,19 @@ pub struct ExperimentDurationDelta {
     pub p90_ms: Option<f64>,
 }
 
+/// One reason the execution cohort excluded families or executions. Family
+/// counts are distinct chain roots; execution counts are the selected-window
+/// execution rows that did not enter any duration or guardrail denominator.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[serde(default)]
+pub struct ExperimentCohortExclusion {
+    pub reason: String,
+    #[builder(default)]
+    pub families: u64,
+    #[builder(default)]
+    pub executions: u64,
+}
+
 /// Versioned measurement contract; changing cohort, coverage gates, or duration
 /// basis requires a new version. Older engines omit this whole section.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
@@ -86,6 +99,10 @@ pub struct ExperimentExecutionOutcomes {
     pub min_measured_families: u64,
     pub report: ExecutionDurationReport,
     pub guardrails_since_epoch_s: Option<i64>,
+    /// Explicit family/execution exclusions applied before sample construction.
+    #[serde(default)]
+    #[builder(default)]
+    pub exclusions: Vec<ExperimentCohortExclusion>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

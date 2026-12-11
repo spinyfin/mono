@@ -91,8 +91,8 @@ pub fn build_execution_duration_report(
     build_execution_duration_report_observing(query, records, true, |_| {})
 }
 
-/// A classified execution's identity and measurement membership, without
-/// allocating a singleton report or sorting singleton distributions.
+/// One classified execution's identity, cell key, metric-measurement flags,
+/// and whether it is still running (right-censored).
 #[derive(bon::Builder)]
 pub struct DurationObservation<'a> {
     pub execution: &'a UsageDurationExecutionRecord,

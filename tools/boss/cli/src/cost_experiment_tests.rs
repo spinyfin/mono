@@ -99,6 +99,98 @@ fn experiment_duration_table_labels_actual_drivers_coverage_and_old_instrumentat
     );
 }
 
+#[test]
+fn experiment_duration_deltas_and_cohort_exclusions_render_signed_values_and_reasons() {
+    use boss_protocol::*;
+    let mut report = experiment_report(Some("blocking_waits"), true);
+    let delta = |metric, stage: &str| {
+        ExperimentDurationDelta::builder()
+            .driver("claude")
+            .execution_kind("task_implementation")
+            .pipeline_stage(stage)
+            .metric(metric)
+            .control_measured_families(20)
+            .treatment_measured_families(18)
+    };
+    let comparable = delta(DurationMetric::RawWall, "filed_work")
+        .median_ms(10_000.0)
+        .p90_ms(20_000.0)
+        .mean_ms(-5_000.0)
+        .median_relative_change(0.25)
+        .build();
+    let zero_control = delta(DurationMetric::CompleteActive, "filed_work")
+        .median_ms(10_000.0)
+        .p90_ms(0.0)
+        .mean_ms(0.0)
+        .build();
+    let not_comparable = delta(DurationMetric::WallExclSleep, "ci_fix_revision")
+        .not_comparable_reason("treatment has 3 measured families; need 15")
+        .build();
+    let no_samples = |metric| {
+        DurationStatistic::builder()
+            .metric(metric)
+            .coverage(DurationCoverage::builder().build())
+            .build()
+    };
+    report.outcomes.execution_durations = Some(
+        ExperimentExecutionOutcomes::builder()
+            .basis("execution_first_start/family_enrolled_affected_stage/actual_execution_driver")
+            .version(1)
+            .comparisons(vec![comparable, zero_control, not_comparable])
+            .groups(vec![])
+            .min_measured_families(15)
+            .max_unmeasured_share(0.05)
+            .report(
+                ExecutionDurationReport::builder()
+                    .as_of_epoch_s(1000)
+                    .complete_active(no_samples(DurationMetric::CompleteActive))
+                    .wall(no_samples(DurationMetric::RawWall))
+                    .censored_age(no_samples(DurationMetric::CensoredAge))
+                    .sample_unit(DurationSampleUnit::Execution)
+                    .window_basis(DurationWindowBasis::ExecutionFirstStart)
+                    .build(),
+            )
+            .exclusions(vec![
+                ExperimentCohortExclusion::builder()
+                    .reason("family_mixed_or_unknown_arm".to_owned())
+                    .families(4)
+                    .executions(9)
+                    .build(),
+            ])
+            .build(),
+    );
+    let lines = experiment_outcome_lines(&report, &resolve_display_tz(true));
+    let delta_line = |needle: &str| {
+        lines
+            .iter()
+            .find(|line| line.contains("Delta") && line.contains(needle))
+            .unwrap_or_else(|| panic!("missing delta {needle}: {lines:#?}"))
+            .as_str()
+    };
+    let comparable = delta_line("raw wall (includes sleep)");
+    assert!(comparable.contains("median +10s (+25.0%)"), "{comparable}");
+    assert!(comparable.contains("p90 +20s"), "{comparable}");
+    assert!(comparable.contains("mean -5s"), "{comparable}");
+    assert!(
+        comparable.contains("measured families treatment/control 18/20"),
+        "{comparable}"
+    );
+    let zero = delta_line("complete active (raw)");
+    assert!(zero.contains("median +10s (unknown (zero control median))"), "{zero}");
+    assert!(zero.contains("p90 0s"), "{zero}");
+    let refused = delta_line("wall excluding sleep");
+    assert!(
+        refused.contains("claude | ci_fix_revision | task_implementation | wall excluding sleep: not comparable: treatment has 3 measured families; need 15"),
+        "{refused}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("Cohort exclusion family_mixed_or_unknown_arm: 4 families, 9 executions")),
+        "{lines:#?}"
+    );
+}
+
 fn measurement(runs_total: u32, runs_measured: u32, total_tokens: i64) -> CostMeasurement {
     CostMeasurement::builder()
         .agent_active_ms(0)

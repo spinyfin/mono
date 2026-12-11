@@ -484,7 +484,6 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             qualification_source: spec.map(|s| s.focus.qualification_source),
             expected_treatment_share,
             observed_at_epoch_s: Some(observed_at),
-
             experiment: experiment.as_deref(),
             primary_stage: spec.map(|s| s.focus.primary_stage),
             run_predicate_label: run_predicate.map(|p| p.label()),
@@ -497,40 +496,75 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             kiro: kiro.as_ref(),
         },
     );
-    let duration_query = boss_usage_report::UsageRowsQuery::builder()
-        .maybe_experiment(experiment.clone())
-        .since_epoch_s(since_epoch_s.unwrap_or(0))
-        .until_epoch_s(until_epoch_s.unwrap_or(i64::MAX))
-        .generated_at_epoch_s(observed_at)
-        .capture_start_epoch_s(boss_engine_runtime::cost_report::TOKEN_CAPTURE_START_EPOCH_S)
-        .retention_max_age_secs(boss_work_db::DEFAULT_RETENTION_MAX_AGE_SECS)
-        .build();
-    let duration_records =
-        match work_db.usage_duration_records_for_window(duration_query.since_epoch_s, duration_query.until_epoch_s) {
+    if let Some(key) = experiment.as_deref() {
+        let duration_query = boss_usage_report::UsageRowsQuery::builder()
+            .experiment(key)
+            .since_epoch_s(since_epoch_s.unwrap_or(0))
+            .until_epoch_s(until_epoch_s.unwrap_or(i64::MAX))
+            .generated_at_epoch_s(observed_at)
+            .capture_start_epoch_s(boss_engine_runtime::cost_report::TOKEN_CAPTURE_START_EPOCH_S)
+            .retention_max_age_secs(boss_work_db::DEFAULT_RETENTION_MAX_AGE_SECS)
+            .build();
+        let duration_records = match work_db
+            .usage_duration_records_for_window(duration_query.since_epoch_s, duration_query.until_epoch_s)
+        {
             Ok(records) => records,
             Err(err) => return send_work_error(&sink, &request_id, &err),
         };
-    let execution_ids: Vec<_> = duration_records
-        .duration_executions
-        .iter()
-        .map(|e| e.execution_id.clone())
-        .collect();
-    let guardrail_events = match work_db.execution_guardrail_counts(&execution_ids, observed_at) {
-        Ok(events) => events,
-        Err(err) => return send_work_error(&sink, &request_id, &err),
-    };
-    let guardrails_since = match work_db.execution_guardrails_since() {
-        Ok(since) => since,
-        Err(err) => return send_work_error(&sink, &request_id, &err),
-    };
-    outcomes.execution_durations = Some(
-        boss_engine_runtime::cost_report::duration_outcomes::build_experiment_execution_outcomes(
-            &duration_query,
-            &duration_records,
-            guardrails_since,
-            &guardrail_events,
-        ),
-    );
+        // The family report above already read every launch of the families it
+        // covers; only families outside its window need a separate read.
+        let execution_roots: std::collections::BTreeSet<&str> = duration_records
+            .duration_executions
+            .iter()
+            .filter_map(|execution| execution.experiment_family_root.as_deref())
+            .collect();
+        let mut family_enrolments: Vec<boss_engine_storage_values::FamilyEnrolmentRecord> = records
+            .iter()
+            .filter(|family| execution_roots.contains(family.family_root.as_str()))
+            .map(|family| boss_engine_storage_values::FamilyEnrolmentRecord {
+                family_root: family.family_root.clone(),
+                first_driver: family.first_driver.clone(),
+                launch_arms: family.launch_arms.clone(),
+            })
+            .collect();
+        let covered: std::collections::HashSet<&str> =
+            records.iter().map(|family| family.family_root.as_str()).collect();
+        let uncovered: Vec<&str> = execution_roots
+            .iter()
+            .copied()
+            .filter(|root| !covered.contains(root))
+            .collect();
+        match work_db.experiment_family_enrolment_records(key, &uncovered) {
+            Ok(extra) => family_enrolments.extend(extra),
+            Err(err) => return send_work_error(&sink, &request_id, &err),
+        }
+        let execution_ids: Vec<_> = duration_records
+            .duration_executions
+            .iter()
+            .map(|e| e.execution_id.clone())
+            .collect();
+        let guardrail_events = match work_db.execution_guardrail_counts(&execution_ids, observed_at) {
+            Ok(events) => events,
+            Err(err) => return send_work_error(&sink, &request_id, &err),
+        };
+        let guardrails_since = match work_db.execution_guardrails_since() {
+            Ok(since) => since,
+            Err(err) => return send_work_error(&sink, &request_id, &err),
+        };
+        outcomes.execution_durations = Some(
+            boss_engine_runtime::cost_report::duration_outcomes::build_experiment_execution_outcomes(
+                &duration_query,
+                &duration_records,
+                guardrails_since,
+                &guardrail_events,
+                boss_engine_runtime::cost_report::duration_outcomes::ExperimentExecutionCohort {
+                    experiment: key,
+                    focus: spec.map(|spec| spec.focus),
+                    family_enrolments: &family_enrolments,
+                },
+            ),
+        );
+    }
     if expected_treatment_share.is_some_and(|p| p == 0.0 || p == 1.0) {
         outcomes
             .notes
@@ -1341,6 +1375,27 @@ mod tests {
             Some("treatment has 2 families and control has 1 family; need 15 per arm")
         );
         assert!(outcomes.deltas.is_none());
+        let durations = outcomes
+            .execution_durations
+            .as_ref()
+            .expect("a keyed request reports execution durations");
+        assert!(
+            durations
+                .groups
+                .iter()
+                .all(|group| group.duration.experiment_arm == "treatment" || group.duration.experiment_arm == "control"),
+            "stopped and other-experiment families must not form duration groups: {:?}",
+            durations.groups.iter().map(|g| g.duration.experiment_arm.as_str()).collect::<Vec<_>>()
+        );
+        let exclusion_reasons: Vec<&str> = durations.exclusions.iter().map(|e| e.reason.as_str()).collect();
+        assert!(
+            exclusion_reasons.contains(&"family_experiment_stopped"),
+            "{exclusion_reasons:?}"
+        );
+        assert!(
+            exclusion_reasons.contains(&"family_not_enrolled"),
+            "{exclusion_reasons:?}"
+        );
         assert_eq!(outcomes.arms[0].outcomes.merge_rate, Some(0.5));
         assert_eq!(outcomes.arms[0].outcomes.median_time_to_merge_secs, Some(90.0));
         let by_driver = &outcomes.arms[0].by_driver;
@@ -1533,6 +1588,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn experiment_outcomes_restricts_duration_cohort_to_matching_affected_stage_runs() {
+        let (state, _dir) = test_server_state();
+        let product = boss_work_db::test_support::create_product(&state.work_db);
+        let key = "ci_fix_standard_tier_v2";
+        let arms = format!(r#"{{"{key}":"treatment"}}"#);
+        let root = seed_family(&state, &product, "ci-fix family", &arms, false);
+        let db = &state.work_db;
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET started_at = '100', finished_at = '140', status = 'completed' WHERE work_item_id = ?1",
+                [&root],
+            )
+            .unwrap();
+        for (name, matches, finish) in [("matching", &[key][..], "160"), ("investigation", &[][..], "180")] {
+            let revision = boss_work_db::test_support::create_test_chore(db, &product, name);
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET kind = 'revision', parent_task_id = ?2, created_via = 'ci-fix:attempt' WHERE id = ?1",
+                    [&revision.id, &root],
+                )
+                .unwrap();
+            let execution = boss_work_db::test_support::create_ready_chore_execution(db, &revision.id);
+            db.record_execution_launch(
+                &boss_work_db::ExecutionLaunchRecord::builder()
+                    .execution_id(&execution.id)
+                    .driver("claude")
+                    .model("model")
+                    .experiment_arms(&arms)
+                    .build(),
+            )
+            .unwrap();
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE work_executions SET kind = 'revision_implementation', started_at = '100', finished_at = ?2, status = 'completed' WHERE id = ?1",
+                    [&execution.id, finish],
+                )
+                .unwrap();
+            let run = db
+                .create_run(
+                    boss_protocol::CreateRunInput::builder()
+                        .execution_id(&execution.id)
+                        .agent_id("worker")
+                        .status("completed")
+                        .build(),
+                )
+                .unwrap();
+            db.record_run_experiment_matches(
+                &run.id,
+                &matches.iter().map(|item| (*item).to_owned()).collect::<Vec<_>>(),
+                None,
+            )
+            .unwrap();
+        }
+        let (_, payload) = ask_experiment(&state, Some(key), "req-duration-predicate").await;
+        let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
+            panic!("expected ExperimentOutcomesReport, got {payload:?}");
+        };
+        let durations = report
+            .outcomes
+            .execution_durations
+            .as_ref()
+            .expect("keyed request reports durations");
+        assert_eq!(durations.report.wall.coverage.measured, 1, "{:?}", durations.exclusions);
+        let group = durations
+            .groups
+            .iter()
+            .find(|group| group.duration.pipeline_stage == "ci_fix_revision")
+            .expect("matching CI-fix revision remains");
+        assert_eq!(group.duration.wall.median_ms, Some(60_000.0));
+        let reasons: Vec<&str> = durations.exclusions.iter().map(|e| e.reason.as_str()).collect();
+        assert!(reasons.contains(&"execution_predicate_not_matched"), "{reasons:?}");
+        assert!(reasons.contains(&"execution_outside_affected_stage"), "{reasons:?}");
+    }
+
+    #[tokio::test]
     async fn experiment_outcomes_without_a_key_reads_every_family_as_one_arm() {
         let (state, _dir) = test_server_state();
         let product = boss_work_db::test_support::create_product(&state.work_db);
@@ -1548,6 +1681,9 @@ mod tests {
         assert_eq!(report.outcomes.arms[0].outcomes.families, 2);
         assert_eq!(report.outcomes.arms[0].outcomes.merged_families, 1);
         assert!(!report.experiments.is_empty());
+        // Execution durations are only meaningful against one experiment's arms; a
+        // keyless listing neither reads nor reports them.
+        assert!(report.outcomes.execution_durations.is_none());
     }
 
     #[tokio::test]
