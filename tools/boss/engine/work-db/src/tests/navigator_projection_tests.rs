@@ -709,7 +709,7 @@ fn spawn_live(db: &WorkDb, work_item_id: &str, kind: ExecutionKind) -> String {
 fn a_completed_dispatch_run_under_a_live_execution_is_working_then_waiting_then_gone() {
     let db = WorkDb::open(temp_db_path("navigator-live-run")).unwrap();
     let product = make_revision_product(&db, "navigator-live-run");
-    let root = create_test_chore_manual(&db, product.clone(), "live worker").id;
+    let root = create_test_chore(&db, product.clone(), "live worker").id;
     let mut model = None;
     step(&db, &product, &mut model);
 

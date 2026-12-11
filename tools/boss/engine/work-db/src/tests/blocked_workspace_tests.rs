@@ -159,15 +159,19 @@ fn read_only_reviews_never_inherit_a_recovery_predecessor() {
         (ExecutionKind::PrReview, false),
         (ExecutionKind::ChoreImplementation, true),
     ] {
-        let prior = db
-            .create_execution(
+        let prior = if kind == ExecutionKind::ChoreImplementation {
+            request_manual_execution(&db, &chore.id)
+        } else {
+            // Seed a historical review predecessor; manual admission requests implementation work.
+            db.create_execution(
                 CreateExecutionInput::builder()
                     .work_item_id(chore.id.clone())
                     .kind(kind.clone())
                     .status(ExecutionStatus::Ready)
                     .build(),
             )
-            .unwrap();
+            .unwrap()
+        };
         db.start_execution_run(
             &prior.id,
             "worker",

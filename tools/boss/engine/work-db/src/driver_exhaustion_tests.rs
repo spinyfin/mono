@@ -644,6 +644,7 @@ fn board_launch_preserves_a_new_quota_wait() {
         .prepare_board_execution(
             boss_protocol::RequestExecutionInput::builder()
                 .work_item_id(&task.id)
+                .explicit_start(true)
                 .build(),
             |_| false,
         )
