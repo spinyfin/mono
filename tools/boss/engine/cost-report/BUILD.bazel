@@ -1,0 +1,38 @@
+load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+# Pure aggregation behind `boss cost`: folds per-run cost records into the
+# task, window, top, runs, quota-history and experiment-outcome reports. Kept
+# out of boss-engine so a report change rebuilds and retests only this crate.
+rust_library(
+    name = "cost-report",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_cost_report",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/core:__pkg__"],
+    deps = [
+        "//tools/boss/engine/cost-pricing",
+        "//tools/boss/engine/feature-flags",
+        "//tools/boss/engine/storage-values",
+        "//tools/boss/engine/usage-report",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "cost-report_test",
+    size = "small",
+    crate = ":cost-report",
+    edition = "2024",
+    deps = [
+        "//tools/boss/engine/cost-pricing",
+        "//tools/boss/engine/feature-flags",
+        "//tools/boss/engine/storage-values",
+        "//tools/boss/engine/usage-report",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)

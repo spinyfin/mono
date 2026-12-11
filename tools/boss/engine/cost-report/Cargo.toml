@@ -1,0 +1,17 @@
+[package]
+name = "boss-cost-report"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+bon = { workspace = true }
+boss-cost-pricing = { path = "../cost-pricing" }
+boss-engine-storage-values = { path = "../storage-values" }
+boss-feature-flags = { path = "../feature-flags" }
+boss-protocol = { path = "../../protocol" }
+boss-usage-report = { path = "../usage-report" }
+
+[dev-dependencies]
+chrono = { workspace = true }
+tempfile = { workspace = true }

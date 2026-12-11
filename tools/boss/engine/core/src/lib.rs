@@ -70,7 +70,7 @@ pub mod coordinator_handoff;
 pub mod coordinator_tmux;
 pub mod coordinator_usage;
 pub use boss_cost_pricing as cost_pricing;
-pub mod cost_report;
+pub use boss_cost_report as cost_report;
 pub use boss_host_execution::cube as cube_commands;
 pub mod cube_client;
 pub mod cube_lease_heartbeat;
