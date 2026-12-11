@@ -17,6 +17,7 @@ boss-protocol-spoke = { path = "../../protocol-spoke" }
 boss-spoke-custody = { path = "../spoke-custody" }
 boss-spoke-stream = { path = "../spoke-stream" }
 boss-engine-structured-output = { path = "../structured-output" }
+boss-engine-utils = { path = "../utils" }
 boss-work-db = { path = "../work-db" }
 prost = { workspace = true }
 serde = { workspace = true }

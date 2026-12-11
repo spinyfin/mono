@@ -27,6 +27,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use boss_claude_client::{self as claude_client, CallConfig, ClaudeError, Message, MessagesRequest, MessagesResponse};
+use boss_engine_utils::string_clip::clip_to_bytes;
 
 /// Everything one forced-tool-call needs, minus transport config (that is the
 /// [`CallConfig`]). Uses `#[derive(bon::Builder)]` per the repo's giant-struct
@@ -220,26 +221,15 @@ fn outcome_from_error<T>(err: ClaudeError) -> StructuredCallOutcome<T> {
     match err {
         ClaudeError::Api { status, body } => StructuredCallOutcome::ApiError {
             status,
-            snippet: clip(&body, 200),
+            snippet: clip_to_bytes(&body, ERROR_SNIPPET_MAX_BYTES),
         },
         ClaudeError::Transport(msg) => StructuredCallOutcome::Transport(msg),
         ClaudeError::Decode(msg) => StructuredCallOutcome::InvalidOutput(msg),
     }
 }
 
-/// Clip a string to `max` bytes on a char boundary, appending an ellipsis if
-/// truncated. Bounds the error snippet stored in the outcome.
-fn clip(s: &str, max: usize) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        if out.len() + c.len_utf8() > max {
-            out.push('…');
-            return out;
-        }
-        out.push(c);
-    }
-    out
-}
+/// Byte budget for the API error body snippet stored in the outcome.
+const ERROR_SNIPPET_MAX_BYTES: usize = 200;
 
 #[cfg(test)]
 mod tests {
@@ -414,9 +404,24 @@ mod tests {
     }
 
     #[test]
-    fn clip_truncates_on_char_boundary() {
-        assert_eq!(clip("hello", 100), "hello");
-        assert_eq!(clip("hello world", 5), "hello…");
+    fn api_error_snippet_is_clipped_on_char_boundary() {
+        let short = outcome_from_error::<()>(ClaudeError::Api {
+            status: 500,
+            body: "boom".into(),
+        });
+        assert!(matches!(short, StructuredCallOutcome::ApiError { snippet, .. } if snippet == "boom"));
+
+        // '世' is 3 bytes, so the byte budget lands mid-codepoint and the
+        // snippet must back off to the previous boundary before the ellipsis.
+        let long = outcome_from_error::<()>(ClaudeError::Api {
+            status: 500,
+            body: "世".repeat(100),
+        });
+        let StructuredCallOutcome::ApiError { snippet, .. } = long else {
+            panic!("expected ApiError");
+        };
+        let kept = ERROR_SNIPPET_MAX_BYTES / 3;
+        assert_eq!(snippet, format!("{}…", "世".repeat(kept)));
     }
 
     #[test]
