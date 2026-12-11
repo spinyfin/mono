@@ -1357,7 +1357,7 @@ pub const CURRENT_MAX_BYTES_ENV: &str = "BOSS_DISPATCH_EVENTS_MAX_BYTES";
 pub const CURRENT_MAX_FILES_ENV: &str = "BOSS_DISPATCH_EVENTS_MAX_FILES";
 
 /// Default maximum size of `current.jsonl` before it is rotated: 100 MiB.
-/// Matches `engine-trace.jsonl`'s threshold (`trace_rotation::DEFAULT_TRACE_MAX_BYTES`)
+/// Matches `engine-trace.jsonl`'s threshold (`boss_engine_log_rotation::trace_rotation::DEFAULT_TRACE_MAX_BYTES`)
 /// — `current.jsonl` is the forensic surface of last resort when the engine
 /// is wedged, so retention is generous rather than minimal. At the observed
 /// growth rate of ~1.5 MB/day (116 MB accumulated over 78 days with no
@@ -1629,7 +1629,7 @@ mod tests {
     }
 
     /// Rotation prunes segments beyond `max_files`, keeping only the most
-    /// recent ones — mirrors `trace_rotation::prune_old_rotated`.
+    /// recent ones — mirrors `boss_engine_log_rotation::trace_rotation::prune_old_rotated`.
     #[tokio::test]
     async fn prunes_old_segments_beyond_max_files() {
         let dir = TempDir::new().unwrap();

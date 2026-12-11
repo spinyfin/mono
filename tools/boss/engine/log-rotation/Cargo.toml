@@ -1,0 +1,13 @@
+[package]
+name = "boss-engine-log-rotation"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+bon = { workspace = true }
+boss-engine-utils = { path = "../utils" }
+boss-log-files = { path = "../../log-files" }
+
+[dev-dependencies]
+tempfile = { workspace = true }

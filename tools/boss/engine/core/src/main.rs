@@ -12,8 +12,8 @@ use boss_engine::app::{self, default_socket_path, isolation::IsolationPaths};
 use boss_engine::audit::{self, StartContext};
 use boss_engine::build_info;
 use boss_engine::cli::Cli;
-use boss_engine::rotating_file::{RotatingFileWriter, RotatingState, open_append_file};
-use boss_engine::trace_rotation::{self, RotatingJsonlWriter};
+use boss_engine_log_rotation::rotating_file::{RotatingFileWriter, RotatingState, open_append_file};
+use boss_engine_log_rotation::trace_rotation::{self, RotatingJsonlWriter};
 
 const TEXT_LOG_MAX_BYTES_ENV: &str = "BOSS_ENGINE_LOG_MAX_BYTES";
 const TEXT_LOG_MAX_FILES_ENV: &str = "BOSS_ENGINE_LOG_MAX_FILES";
@@ -141,7 +141,7 @@ fn open_log_file(path: &Path, max_files: usize) -> Result<RotatingState> {
     // A restart normally continues appending to the active segment, so prune
     // here as well as on rotation. Otherwise a restart storm could retain
     // arbitrarily many segments without ever writing enough to rotate again.
-    boss_engine::rotating_file::prune_old_rotated(path, max_files, "engine text log");
+    boss_engine_log_rotation::rotating_file::prune_old_rotated(path, max_files, "engine text log");
     open_append_file(path)
         .map(RotatingState::new)
         .with_context(|| format!("failed to open engine log file {}", path.display()))

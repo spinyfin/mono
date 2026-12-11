@@ -20,7 +20,7 @@
 //!
 //! Before this crate existed, the format lived in two places that had to be
 //! kept in lockstep by hand: the engine writer/pruner in
-//! `boss-engine`'s `trace_rotation` (which *creates* `<base>.<unix_seconds>`
+//! `boss-engine-log-rotation`'s `trace_rotation` (which *creates* `<base>.<unix_seconds>`
 //! files) and the `bossctl` reader added in PR #1197 (which *consumes* them).
 //! They had already drifted on the sort key — the writer sorted segment
 //! filenames lexicographically (correct only because the suffix is a
