@@ -24,18 +24,21 @@ struct Evidence {
 }
 
 fn cell_key(group: &ExecutionDurationGroup) -> CellKey {
-    let source = match group.driver_source {
-        DriverSource::LaunchTuple => 0,
-        DriverSource::Resolved => 1,
-        DriverSource::Unknown => 2,
-    };
     (
         group.driver.clone(),
-        source,
+        driver_source_rank(group.driver_source),
         group.pipeline_stage.clone(),
         group.execution_kind.clone(),
         group.experiment_arm.clone(),
     )
+}
+
+fn driver_source_rank(source: DriverSource) -> u8 {
+    match source {
+        DriverSource::LaunchTuple => 0,
+        DriverSource::Resolved => 1,
+        DriverSource::Unknown => 2,
+    }
 }
 
 fn add_counts(total: &mut ExecutionGuardrailCounts, counts: &ExecutionGuardrailCounts) {
@@ -62,17 +65,21 @@ pub fn build_experiment_execution_outcomes(
     events: &HashMap<String, ExecutionGuardrailCounts>,
 ) -> ExperimentExecutionOutcomes {
     let mut evidence: BTreeMap<CellKey, Evidence> = BTreeMap::new();
-    let mut report = boss_usage_report::duration::build_execution_duration_report_observing(
-        query,
-        records,
-        |execution, task, sample| {
-            let cell = evidence.entry(cell_key(sample)).or_default();
-            for stat in duration_statistics(sample) {
-                if stat.coverage.measured > 0
-                    && let Some(task) = task
-                {
+    let mut report =
+        boss_usage_report::duration::build_execution_duration_report_observing(query, records, false, |sample| {
+            let execution = sample.execution;
+            let key = (
+                sample.driver.to_owned(),
+                driver_source_rank(sample.driver_source),
+                sample.pipeline_stage.to_owned(),
+                execution.execution_kind.clone(),
+                sample.experiment_arm.to_owned(),
+            );
+            let cell = evidence.entry(key).or_default();
+            for (metric, measured) in sample.measured {
+                if measured && let Some(task) = sample.task {
                     cell.families
-                        .entry(stat.metric.as_str())
+                        .entry(metric.as_str())
                         .or_default()
                         .insert(task.chain_root_id.clone());
                 }
@@ -82,17 +89,13 @@ pub fn build_experiment_execution_outcomes(
             if let Some(start) = execution.execution_started_at_epoch_s {
                 if guardrails_since.is_some_and(|since| start >= since && start <= query.generated_at_epoch_s) {
                     cell.guardrails.instrumented_executions += 1;
-                    cell.guardrails.ongoing_instrumented_executions += u64::from(sample.wall.coverage.censored > 0);
+                    cell.guardrails.ongoing_instrumented_executions += u64::from(sample.censored);
                     add_counts(&mut cell.guardrails.covered, &counts);
                 } else {
                     cell.guardrails.uninstrumented_executions += 1;
                 }
             }
-        },
-    );
-    // Comparisons carry aggregates. Per-execution ledger diagnostics remain in
-    // `cost rows`; including them here would make all-time replies grow per run.
-    report.timing.clear();
+        });
     let groups: Vec<_> = report
         .groups
         .drain(..)
