@@ -418,16 +418,10 @@ pub fn publish(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str) -
         fields["body"] = serde_json::Value::from(notes);
     }
     let published = edit_draft(runner, &config.repo, view.id, tag, fields)
-        .with_context(|| format!("verification passed, but publishing {tag} failed"))?;
-    if published.is_draft || published.tag_name != tag {
+        .with_context(|| format!("verification passed, but the publish operation for {tag} could not be confirmed; check the release before using it"))?;
+    if published.is_draft {
         bail!(
-            "published {tag}, but GitHub now reports it as {} ({}); check the release before using it",
-            published.tag_name,
-            if published.is_draft {
-                "still a draft"
-            } else {
-                "published"
-            }
+            "requested publication of {tag}, but GitHub still reports it as a draft; check the release before using it"
         );
     }
     Ok(())
@@ -2192,6 +2186,11 @@ source = "github-generated"
         let error = publish(&github, &config, "demo-v1.0.0").expect_err("detached publish");
         assert!(format!("{error:#}").contains("GitHub now reports it as"), "{error:#}");
         assert!(github.edits_of(RELEASE_ID).iter().any(|edit| edit["draft"] == false));
+        assert!(error.to_string().contains("could not be confirmed"), "{error:#}");
+        assert!(
+            !format!("{error:#}").contains("publishing demo-v1.0.0 failed"),
+            "{error:#}"
+        );
         assert!(github.is_published(RELEASE_ID));
     }
 
