@@ -117,15 +117,21 @@ pub const PLANNER_MODEL: &str = UtilityTask::Planner.default_model();
 /// bounded, so we do not spend up at `xhigh`/`max`.
 pub const PLANNER_EFFORT: &str = "high";
 
-/// Output ceiling for 30 detailed task briefs, their graph, and rationale.
-/// The former 16K allowance could cut off the required trailing fields.
-/// Reserve 2K tokens per task plus 4K for graph and top-level metadata.
-pub const PLANNER_MAX_TOKENS: u32 = 30 * 2_048 + 4_096;
+/// Output ceiling for the non-streaming Messages call. Anthropic's SDKs
+/// require streaming above 21,333 tokens to avoid long-running HTTP timeouts:
+/// https://platform.claude.com/docs/en/build-with-claude/thinking
+/// Use 20K rather than the former 16K, staying below that transport boundary.
+/// Thinking tokens share this ceiling with tool output; this is a spend bound,
+/// not a guarantee that every 30-task graph fits. Exhaustion is reported as
+/// truncation instead of retrying partial output as a schema failure.
+pub const PLANNER_MAX_TOKENS: u32 = 20_480;
 
 /// Wall-clock budget for one planning round trip. A high-effort Opus call
 /// over a full design doc is far slower than the `live_status` one-liner, so
 /// this is generous — but still bounded so a wedged call cannot hang the
-/// caller indefinitely (design "bound … timeout").
+/// caller indefinitely (design "bound … timeout"). The non-streaming token
+/// ceiling stays below the documented SDK streaming threshold, but generation
+/// speed varies: this deadline bounds latency, not a promise of completion.
 pub const PLANNER_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Total attempts per Anthropic round trip: the design says "retry once,

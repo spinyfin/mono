@@ -40,7 +40,7 @@ async fn token_limit_is_truncation_even_when_tool_input_is_valid() {
 }
 
 #[tokio::test]
-async fn maximum_breakdown_has_room_for_detailed_briefs_and_graph() {
+async fn maximum_breakdown_parsing_smoke_check() {
     let input = sample_input();
     let mut response = tool_use_response();
     let graph = tool_input(&mut response);
@@ -69,13 +69,9 @@ async fn maximum_breakdown_has_room_for_detailed_briefs_and_graph() {
     graph["tasks"] = json!(tasks);
     graph["edges"] = json!(edges);
     graph["notes"] = json!("Each implementation entry is preserved with its prerequisites and acceptance criteria.");
-    // UTF-8 byte count is a conservative token upper bound for this ASCII
-    // JSON fixture. No tokenizer approximation such as chars / 4 is needed.
-    // Include pretty-print whitespace and reserve room for other output.
-    let bytes = serde_json::to_string_pretty(graph).unwrap().len();
-    let request = build_request_body(&input, PLANNER_MODEL);
-    let budget = request["max_tokens"].as_u64().unwrap() as usize;
-    assert!(bytes + 4_096 < budget, "{bytes} bytes plus headroom exceeds {budget}");
+    // Parsing smoke check for a detailed graph at the task cap. This mock
+    // does not measure tokenization, thinking usage, or live generation latency,
+    // and cannot establish that arbitrary task descriptions fit the budget.
     response["stop_reason"] = json!("tool_use");
     let server = MockServer::start().await;
     Mock::given(method("POST"))
