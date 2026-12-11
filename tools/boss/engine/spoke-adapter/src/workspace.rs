@@ -14,6 +14,7 @@ use boss_engine_recovery::execution_bookmark::{
     ExecutionBookmark, HostRecoveryRequest, PreserveOutcome, PreservedScope, PreservedTip, RestoreReport,
     WorkspaceTipSource,
 };
+use boss_engine_utils::string_clip::floor_char_boundary;
 use boss_execution_contracts::{
     CubeChangeHandle, CubeRepoHandle, CubeRepoSummary, CubeWorkspaceLease, CubeWorkspaceStatus, LeaseOutcomeUncertain,
     WorkerLife,
@@ -28,12 +29,9 @@ use serde::de::DeserializeOwned;
 use crate::{HostCallError, SpokeHostAdapter, expect_ok, request_digest, run_of};
 
 /// Keep a task label within what the host accepts without dropping its start.
+/// No suffix is appended: the host's label limit must not be exceeded.
 fn clip(text: &str, max: usize) -> String {
-    let mut end = text.len().min(max);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].replace('\0', "")
+    text[..floor_char_boundary(text, max)].replace('\0', "")
 }
 
 fn json<T: DeserializeOwned>(result: &WorkspaceResult, what: &str) -> Result<T> {
