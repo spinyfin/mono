@@ -21,6 +21,12 @@
 //! | `review_required_state` becomes `changes_requested` | `invalidated` | `changes_requested` |
 //! | blocked for a reason no automatic fix owns | `invalidated` | `blocked` |
 //! | a revision that is not a CI fix or conflict resolution is inserted | `invalidated` | `non_remediation_revision` |
+//! | an automatic-origin request sees any revision, including a CI or conflict fix | `invalidated` | `non_remediation_revision` |
+//! | an automatic-origin request sees the PR head move | `invalidated` | `changed_outside_remediation` |
+//!
+//! Human and unknown-origin requests keep the repair continuation above.
+//! Automatic-origin rows never inherit a later head or a repair revision;
+//! missing origin on a legacy row is unknown, never automatic.
 //!
 //! `blocked: ci_failure` and `merge_conflict` are the engine fixing what
 //! ended the merge attempt, so they keep the intent. Exhausted automatic CI
@@ -70,6 +76,13 @@ use boss_protocol::{
 
 pub(super) const MIGRATION_ID: &str = "20261118_2035_merge_intents";
 
+/// A person asked for this merge. Existing writers stamp this.
+pub const MERGE_INTENT_ORIGIN_HUMAN: &str = "human";
+/// An accepted automatic decision asked for this merge. Requires `decision_id`.
+pub const MERGE_INTENT_ORIGIN_AUTOMATIC: &str = "automatic";
+/// Legacy rows from before origin existed. Treated like human for continuation.
+pub const MERGE_INTENT_ORIGIN_UNKNOWN: &str = "unknown";
+
 /// The row as the JSON `MergeIntent` deserialises. Shared by the card view
 /// and every read here, so a row is never mapped two different ways.
 const INTENT_JSON: &str = "json_object(
@@ -80,7 +93,7 @@ const INTENT_JSON: &str = "json_object(
 
 /// `blocked_reason` values that mean the engine is fixing what ended the
 /// merge attempt. Any other block is not an automatic fix's to clear.
-const REMEDIATION_BLOCKED_REASONS: &str = "'merge_conflict', 'ci_failure', 'ci_failure_exhausted'";
+pub(crate) const REMEDIATION_BLOCKED_REASONS: &str = "'merge_conflict', 'ci_failure', 'ci_failure_exhausted'";
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(&format!(
@@ -298,6 +311,12 @@ pub(crate) fn prepare_merge_intent_for_review_revision_in_tx(
     let Some(intent) = query_active(conn, root_id, pr_url)? else {
         return Ok(false);
     };
+    let origin: String = conn.query_row("SELECT origin FROM merge_intents WHERE id = ?1", [&intent.id], |row| {
+        row.get(0)
+    })?;
+    if origin == MERGE_INTENT_ORIGIN_AUTOMATIC {
+        return Ok(false);
+    }
     if !hold_enabled {
         if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX) {
             conn.execute(
@@ -422,7 +441,7 @@ fn revision_trigger() -> String {
 /// The automatic review asking for changes is the commonest case and the one
 /// a person is least likely to have seen happen, so its sentence names it.
 /// An intent that had already ended keeps its sentence on the card.
-fn lasting_revision_trigger() -> String {
+pub(super) fn lasting_revision_trigger() -> String {
     format!(
         "CREATE TRIGGER IF NOT EXISTS merge_intents_end_on_revision
          AFTER INSERT ON tasks
@@ -808,6 +827,65 @@ pub(crate) fn record_merge_intent_in_tx(
     pr_url: &str,
     approved_head_sha: Option<&str>,
 ) -> Result<MergeIntent> {
+    record_merge_intent_with_origin_in_tx(
+        tx,
+        work_item_id,
+        pr_url,
+        approved_head_sha,
+        MERGE_INTENT_ORIGIN_HUMAN,
+        None,
+    )
+}
+
+pub(crate) enum AutomaticMergeIntentOutcome {
+    Recorded(Box<MergeIntent>),
+    HumanStands(String),
+}
+
+/// Record an automatic-origin request linked to an accepted decision.
+/// A standing human or unknown request is left in place; the caller must
+/// not replace it.
+pub(crate) fn record_automatic_merge_intent_in_tx(
+    tx: &Connection,
+    work_item_id: &str,
+    pr_url: &str,
+    approved_head_sha: Option<&str>,
+    decision_id: &str,
+) -> Result<AutomaticMergeIntentOutcome> {
+    let standing: Option<(String, String)> = tx
+        .query_row(
+            &format!(
+                "SELECT id, origin FROM merge_intents
+                 WHERE work_item_id = ?1 AND status = '{MERGE_INTENT_ACTIVE}'"
+            ),
+            [work_item_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((intent_id, origin)) = standing
+        && origin != MERGE_INTENT_ORIGIN_AUTOMATIC
+    {
+        return Ok(AutomaticMergeIntentOutcome::HumanStands(intent_id));
+    }
+    record_merge_intent_with_origin_in_tx(
+        tx,
+        work_item_id,
+        pr_url,
+        approved_head_sha,
+        MERGE_INTENT_ORIGIN_AUTOMATIC,
+        Some(decision_id),
+    )
+    .map(|intent| AutomaticMergeIntentOutcome::Recorded(Box::new(intent)))
+}
+
+fn record_merge_intent_with_origin_in_tx(
+    tx: &Connection,
+    work_item_id: &str,
+    pr_url: &str,
+    approved_head_sha: Option<&str>,
+    origin: &str,
+    decision_id: Option<&str>,
+) -> Result<MergeIntent> {
     let now = now_string();
     tx.execute(
         &format!(
@@ -825,15 +903,45 @@ pub(crate) fn record_merge_intent_in_tx(
     let id = next_id("mi");
     tx.execute(
         &format!(
-            "INSERT INTO merge_intents (id, work_item_id, pr_url, status, approved_head_sha, created_at)
+            "INSERT INTO merge_intents
+                (id, work_item_id, pr_url, status, approved_head_sha, created_at, origin, decision_id)
              VALUES (?1, ?2, ?3, '{MERGE_INTENT_ACTIVE}',
-                     COALESCE(NULLIF(?4, ''), (SELECT NULLIF(pr_head_sha, '') FROM tasks WHERE id = ?2)), ?5)"
+                     COALESCE(NULLIF(?4, ''), (SELECT NULLIF(pr_head_sha, '') FROM tasks WHERE id = ?2)),
+                     ?5, ?6, ?7)"
         ),
-        params![id, work_item_id, pr_url, approved_head_sha, now],
+        params![id, work_item_id, pr_url, approved_head_sha, now, origin, decision_id],
     )?;
     let intent = query_intent(tx, "id = ?1", [&id])?.context("merge intent vanished after insert")?;
     crate::merge_blocking::clear_github_queue_departure(tx, work_item_id, pr_url)?;
     Ok(intent)
+}
+
+pub(crate) fn query_intent_by_id(conn: &Connection, id: &str) -> Result<Option<MergeIntent>> {
+    query_intent(conn, "id = ?1", [id])
+}
+
+/// End the active automatic-origin request for this item and PR, if one stands.
+pub(crate) fn end_automatic_origin_in_tx(
+    conn: &Connection,
+    work_item_id: &str,
+    pr_url: &str,
+    end: &MergeIntentEnd,
+) -> Result<bool> {
+    let intent_id: Option<String> = conn
+        .query_row(
+            &format!(
+                "SELECT id FROM merge_intents
+                 WHERE work_item_id = ?1 AND pr_url = ?2 AND status = '{MERGE_INTENT_ACTIVE}'
+                   AND origin = '{MERGE_INTENT_ORIGIN_AUTOMATIC}'"
+            ),
+            params![work_item_id, pr_url],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(intent_id) = intent_id else {
+        return Ok(false);
+    };
+    end_by_id(conn, &intent_id, end)
 }
 
 /// Log that a standing merge request was kept when `revision`, an automatic
@@ -2372,10 +2480,11 @@ mod tests {
                 "board_changes_merge_intents_DELETE",
                 "board_changes_merge_intents_INSERT",
                 "board_changes_merge_intents_UPDATE",
+                "merge_intents_end_automatic_on_head_move",
                 "merge_intents_end_on_revision",
                 "merge_intents_follow_task",
             ],
-            "the head-move trigger is gone and the board journal is whole"
+            "the card-clearing head-move trigger is gone and the board journal is whole"
         );
         let journaled_after: i64 = conn
             .query_row("SELECT COUNT(*) FROM board_changes", [], |row| row.get(0))

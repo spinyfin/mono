@@ -1660,6 +1660,14 @@ mod floor_tests {
             Box::new(|c| super::super::attentions::lifecycle::migrate(c).unwrap()),
         ));
         steps.push((
+            super::super::auto_merge_migration::MIGRATION_ID,
+            Box::new(|c| super::super::auto_merge_migration::migrate(c).unwrap()),
+        ));
+        steps.push((
+            "20261209_0145_auto_merge_decision_guards",
+            Box::new(|c| super::super::auto_merge_migration::migrate_decision_guards(c).unwrap()),
+        ));
+        steps.push((
             super::super::attentions::ANSWER_ACTOR_MIGRATION_ID,
             Box::new(|c| super::super::attentions::migrate_answer_actor(c).unwrap()),
         ));
@@ -1726,6 +1734,10 @@ mod floor_tests {
         steps.push((
             super::super::turn_timing::MIGRATION_ID,
             Box::new(|c| super::super::turn_timing::migrate(c).unwrap()),
+        ));
+        steps.push((
+            super::super::auto_merge_migration::REVISION_HOLD_MIGRATION_ID,
+            Box::new(|c| super::super::auto_merge_migration::migrate_revision_hold(c).unwrap()),
         ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {

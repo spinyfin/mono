@@ -14,126 +14,8 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS merge_intent_audit_pending ON task_status_audit(id)
             WHERE property = 'merge_intent';",
     )?;
-    for (name, table, operation, condition, event, reason, head, path) in [
-        (
-            "accepted",
-            "merge_intents",
-            "INSERT",
-            "1",
-            "'accepted'",
-            "NEW.status",
-            "NEW.approved_head_sha",
-            "'record_merge_intent_in_tx'",
-        ),
-        (
-            "ended",
-            "merge_intents",
-            "UPDATE",
-            "NEW.status IS NOT OLD.status AND NEW.status != 'active'",
-            "CASE WHEN NEW.status = 'merged' THEN 'merged' ELSE 'cleared' END",
-            "COALESCE(NEW.reason, NEW.status)",
-            "COALESCE(NEW.decided_head_sha, (SELECT pr_head_sha FROM tasks WHERE id = NEW.work_item_id), NEW.approved_head_sha)",
-            "CASE WHEN NEW.reason = 'new_request' THEN 'record_merge_intent_in_tx' WHEN NEW.reason = 'non_remediation_revision' THEN 'merge_intents_end_on_revision' WHEN NEW.reason IN ('task_deleted', 'pr_rebound', 'task_finished', 'moved_out_of_review', 'parked', 'changes_requested', 'blocked') THEN 'merge_intents_follow_task' ELSE 'end_merge_intent' END",
-        ),
-        (
-            "waiting",
-            "merge_intents",
-            "UPDATE",
-            "NEW.status = 'active' AND NEW.reason = 'waiting_for_checks' AND NEW.reason IS NOT OLD.reason",
-            "'deferred'",
-            "NEW.reason",
-            "NEW.approved_head_sha",
-            "'record_waiting_merge_intent'",
-        ),
-        (
-            "dequeued",
-            "merge_intents",
-            "UPDATE",
-            "NEW.last_dequeue_at IS NOT OLD.last_dequeue_at",
-            "'dequeued'",
-            "NEW.last_dequeue_reason",
-            "(SELECT pr_head_sha FROM tasks WHERE id = NEW.work_item_id)",
-            "'note_merge_intent_left_queue'",
-        ),
-        (
-            "github_submitted",
-            "github_merge_intents",
-            "INSERT",
-            "1",
-            "'enqueued'",
-            "'github_accepted'",
-            "NEW.head_sha",
-            "'record_github_merge_intent_in_tx'",
-        ),
-        (
-            "github_outcome",
-            "github_merge_intents",
-            "UPDATE",
-            "NEW.status IS NOT OLD.status",
-            "CASE WHEN NEW.status = 'merged' THEN 'merged' WHEN NEW.status = 'dequeued' THEN 'dequeued' ELSE 'attempt_ended' END",
-            "NEW.status",
-            "COALESCE((SELECT pr_head_sha FROM tasks WHERE id = NEW.work_item_id), NEW.head_sha)",
-            "'github_merge_intents.status'",
-        ),
-        (
-            "trunk_recorded",
-            "trunk_merge_intents",
-            "INSERT",
-            "1",
-            "'attempt_recorded'",
-            "COALESCE(NEW.last_trunk_state, 'trunk_submission_pending')",
-            "(SELECT pr_head_sha FROM tasks WHERE id = NEW.work_item_id)",
-            "'insert_trunk_merge_intent'",
-        ),
-        (
-            "trunk_resubmitted",
-            "trunk_merge_intents",
-            "UPDATE",
-            "NEW.submit_count > OLD.submit_count",
-            "'enqueued'",
-            "'trunk_resubmitted'",
-            "(SELECT pr_head_sha FROM tasks WHERE id = NEW.work_item_id)",
-            "'record_trunk_merge_intent_resubmit'",
-        ),
-        (
-            "trunk_state",
-            "trunk_merge_intents",
-            "UPDATE",
-            "NEW.last_trunk_state IS NOT OLD.last_trunk_state",
-            "'queue_state'",
-            "NEW.last_trunk_state",
-            "(SELECT pr_head_sha FROM tasks WHERE id = NEW.work_item_id)",
-            "'record_trunk_merge_intent_state'",
-        ),
-        (
-            "trunk_outcome",
-            "trunk_merge_intents",
-            "UPDATE",
-            "NEW.status IS NOT OLD.status",
-            "CASE WHEN NEW.status = 'merged' THEN 'merged' ELSE 'attempt_ended' END",
-            "NEW.status",
-            "(SELECT pr_head_sha FROM tasks WHERE id = NEW.work_item_id)",
-            "'retire_trunk_merge_intent'",
-        ),
-    ] {
-        let detail = if table == "merge_intents" {
-            "CASE WHEN NEW.reason = 'new_request' THEN 'A newer merge request replaced this request.' ELSE NEW.detail END"
-        } else {
-            "NULL"
-        };
-        conn.execute_batch(&format!(
-            "CREATE TRIGGER IF NOT EXISTS merge_lifecycle_{name} AFTER {operation} ON {table}
-             WHEN {condition} BEGIN
-             INSERT INTO task_status_audit
-                (work_item_id, property, new_value, actor, changed_at, basis, reason_code, detail)
-             VALUES (NEW.work_item_id, 'merge_intent',
-                json_object('event', {event}, 'intent_id', NEW.id, 'pr_url', NEW.pr_url,
-                            'head_sha', {head}, 'surface', 'engine_internal'),
-                COALESCE((SELECT actor FROM task_status_audit_context), 'engine'),
-                strftime('%s', 'now'),
-                COALESCE((SELECT basis FROM task_status_audit_context), {path}), {reason}, {detail});
-             END;"
-        ))?;
+    for spec in LIFECYCLE_TRIGGER_SPECS {
+        install_one_lifecycle_trigger(conn, spec, false)?;
     }
     // Older requests have no recoverable caller or intermediate history. Keep
     // their stored final state visible without inventing lifecycle events.
@@ -154,19 +36,199 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
+struct LifecycleTriggerSpec {
+    name: &'static str,
+    table: &'static str,
+    operation: &'static str,
+    condition: &'static str,
+    event: &'static str,
+    reason: &'static str,
+    head: &'static str,
+    path: &'static str,
+}
+
+const LIFECYCLE_TRIGGER_SPECS: &[LifecycleTriggerSpec] = &[
+    LifecycleTriggerSpec {
+        name: "accepted",
+        table: "merge_intents",
+        operation: "INSERT",
+        condition: "1",
+        event: "'accepted'",
+        reason: "NEW.status",
+        head: "NEW.approved_head_sha",
+        path: "'record_merge_intent_in_tx'",
+    },
+    LifecycleTriggerSpec {
+        name: "ended",
+        table: "merge_intents",
+        operation: "UPDATE",
+        condition: "NEW.status IS NOT OLD.status AND NEW.status != 'active'",
+        event: "CASE WHEN NEW.status = 'merged' THEN 'merged' ELSE 'cleared' END",
+        reason: "COALESCE(NEW.reason, NEW.status)",
+        head: "COALESCE(NEW.decided_head_sha, (SELECT pr_head_sha FROM tasks WHERE id = NEW.work_item_id), NEW.approved_head_sha)",
+        path: "CASE WHEN NEW.reason = 'new_request' THEN 'record_merge_intent_in_tx' WHEN NEW.reason = 'non_remediation_revision' THEN 'merge_intents_end_on_revision' WHEN NEW.reason IN ('task_deleted', 'pr_rebound', 'task_finished', 'moved_out_of_review', 'parked', 'changes_requested', 'blocked') THEN 'merge_intents_follow_task' ELSE 'end_merge_intent' END",
+    },
+    LifecycleTriggerSpec {
+        name: "waiting",
+        table: "merge_intents",
+        operation: "UPDATE",
+        condition: "NEW.status = 'active' AND NEW.reason = 'waiting_for_checks' AND NEW.reason IS NOT OLD.reason",
+        event: "'deferred'",
+        reason: "NEW.reason",
+        head: "NEW.approved_head_sha",
+        path: "'record_waiting_merge_intent'",
+    },
+    LifecycleTriggerSpec {
+        name: "dequeued",
+        table: "merge_intents",
+        operation: "UPDATE",
+        condition: "NEW.last_dequeue_at IS NOT OLD.last_dequeue_at",
+        event: "'dequeued'",
+        reason: "NEW.last_dequeue_reason",
+        head: "(SELECT pr_head_sha FROM tasks WHERE id = NEW.work_item_id)",
+        path: "'note_merge_intent_left_queue'",
+    },
+    LifecycleTriggerSpec {
+        name: "github_submitted",
+        table: "github_merge_intents",
+        operation: "INSERT",
+        condition: "1",
+        event: "'enqueued'",
+        reason: "'github_accepted'",
+        head: "NEW.head_sha",
+        path: "'record_github_merge_intent_in_tx'",
+    },
+    LifecycleTriggerSpec {
+        name: "github_outcome",
+        table: "github_merge_intents",
+        operation: "UPDATE",
+        condition: "NEW.status IS NOT OLD.status",
+        event: "CASE WHEN NEW.status = 'merged' THEN 'merged' WHEN NEW.status = 'dequeued' THEN 'dequeued' ELSE 'attempt_ended' END",
+        reason: "NEW.status",
+        head: "COALESCE((SELECT pr_head_sha FROM tasks WHERE id = NEW.work_item_id), NEW.head_sha)",
+        path: "'github_merge_intents.status'",
+    },
+    LifecycleTriggerSpec {
+        name: "trunk_recorded",
+        table: "trunk_merge_intents",
+        operation: "INSERT",
+        condition: "1",
+        event: "'attempt_recorded'",
+        reason: "COALESCE(NEW.last_trunk_state, 'trunk_submission_pending')",
+        head: "(SELECT pr_head_sha FROM tasks WHERE id = NEW.work_item_id)",
+        path: "'insert_trunk_merge_intent'",
+    },
+    LifecycleTriggerSpec {
+        name: "trunk_resubmitted",
+        table: "trunk_merge_intents",
+        operation: "UPDATE",
+        condition: "NEW.submit_count > OLD.submit_count",
+        event: "'enqueued'",
+        reason: "'trunk_resubmitted'",
+        head: "(SELECT pr_head_sha FROM tasks WHERE id = NEW.work_item_id)",
+        path: "'record_trunk_merge_intent_resubmit'",
+    },
+    LifecycleTriggerSpec {
+        name: "trunk_state",
+        table: "trunk_merge_intents",
+        operation: "UPDATE",
+        condition: "NEW.last_trunk_state IS NOT OLD.last_trunk_state",
+        event: "'queue_state'",
+        reason: "NEW.last_trunk_state",
+        head: "(SELECT pr_head_sha FROM tasks WHERE id = NEW.work_item_id)",
+        path: "'record_trunk_merge_intent_state'",
+    },
+    LifecycleTriggerSpec {
+        name: "trunk_outcome",
+        table: "trunk_merge_intents",
+        operation: "UPDATE",
+        condition: "NEW.status IS NOT OLD.status",
+        event: "CASE WHEN NEW.status = 'merged' THEN 'merged' ELSE 'attempt_ended' END",
+        reason: "NEW.status",
+        head: "(SELECT pr_head_sha FROM tasks WHERE id = NEW.work_item_id)",
+        path: "'retire_trunk_merge_intent'",
+    },
+];
+
+fn install_one_lifecycle_trigger(conn: &Connection, spec: &LifecycleTriggerSpec, with_provenance: bool) -> Result<()> {
+    let detail = if spec.table == "merge_intents" {
+        "CASE WHEN NEW.reason = 'new_request' THEN 'A newer merge request replaced this request.' ELSE NEW.detail END"
+    } else {
+        "NULL"
+    };
+    let origin = if spec.table == "merge_intents" {
+        "NEW.origin"
+    } else {
+        "(SELECT origin FROM merge_intents WHERE work_item_id = NEW.work_item_id AND pr_url = NEW.pr_url ORDER BY (status = 'active') DESC, CAST(created_at AS INTEGER) DESC, rowid DESC LIMIT 1)"
+    };
+    let decision_id = if spec.table == "merge_intents" {
+        "NEW.decision_id"
+    } else {
+        "(SELECT decision_id FROM merge_intents WHERE work_item_id = NEW.work_item_id AND pr_url = NEW.pr_url ORDER BY (status = 'active') DESC, CAST(created_at AS INTEGER) DESC, rowid DESC LIMIT 1)"
+    };
+    let payload = if with_provenance {
+        format!(
+            "json_object('event', {event}, 'intent_id', NEW.id, 'pr_url', NEW.pr_url,
+                        'head_sha', {head}, 'surface', 'engine_internal',
+                        'origin', {origin}, 'decision_id', {decision_id},
+                        'policy_digest', (SELECT policy_digest FROM auto_merge_decisions WHERE id = {decision_id}))",
+            event = spec.event,
+            head = spec.head,
+        )
+    } else {
+        format!(
+            "json_object('event', {event}, 'intent_id', NEW.id, 'pr_url', NEW.pr_url,
+                        'head_sha', {head}, 'surface', 'engine_internal')",
+            event = spec.event,
+            head = spec.head,
+        )
+    };
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER IF NOT EXISTS merge_lifecycle_{name} AFTER {operation} ON {table}
+         WHEN {condition} BEGIN
+         INSERT INTO task_status_audit
+            (work_item_id, property, new_value, actor, changed_at, basis, reason_code, detail)
+         VALUES (NEW.work_item_id, 'merge_intent', {payload},
+            COALESCE((SELECT actor FROM task_status_audit_context), 'engine'),
+            strftime('%s', 'now'),
+            COALESCE((SELECT basis FROM task_status_audit_context), {path}), {reason}, {detail});
+         END;",
+        name = spec.name,
+        operation = spec.operation,
+        table = spec.table,
+        condition = spec.condition,
+        path = spec.path,
+        reason = spec.reason,
+    ))?;
+    Ok(())
+}
+
+/// Recreate lifecycle observers after origin and decision columns exist.
+pub(super) fn install_lifecycle_triggers_with_provenance(conn: &Connection) -> Result<()> {
+    drop_lifecycle_triggers(conn)?;
+    for spec in LIFECYCLE_TRIGGER_SPECS {
+        install_one_lifecycle_trigger(conn, spec, true)?;
+    }
+    Ok(())
+}
+
+pub(super) fn drop_lifecycle_triggers(conn: &Connection) -> Result<()> {
+    let names: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'merge_lifecycle_%'")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for name in names {
+        conn.execute_batch(&format!("DROP TRIGGER {name}"))?;
+    }
+    Ok(())
+}
+
 /// Fixtures that reconstruct the pre-ledger schema must remove its observers too.
 #[cfg(test)]
 pub(crate) fn drop_for_upgrade_test(conn: &Connection) {
-    let names: Vec<String> = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'merge_lifecycle_%'")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    for name in names {
-        conn.execute_batch(&format!("DROP TRIGGER {name}")).unwrap();
-    }
+    drop_lifecycle_triggers(conn).unwrap();
     conn.execute_batch("DROP TABLE merge_intent_audit_cursor; DROP INDEX merge_intent_audit_pending;")
         .unwrap();
     conn.execute("DELETE FROM schema_migrations WHERE id = ?1", [MIGRATION_ID])
