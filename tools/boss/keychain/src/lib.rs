@@ -6,6 +6,9 @@
 //! token string, a JSON-serialized record, etc.) via [`KeychainStore::get_raw`]
 //! / [`KeychainStore::set_raw`]. [`KeystoreBackend`] is exposed so tests can
 //! inject an in-memory fake instead of touching the real keychain.
+//!
+//! Runtime and GitHub tracker code must stay on the `boss_credential_store`
+//! contract; only native composition roots may name this implementation.
 
 pub use boss_credential_store::{CredentialStore, CredentialStoreError};
 
