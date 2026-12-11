@@ -533,11 +533,11 @@ async fn successor_failure_quotes_fresh_occupancy_not_the_original_list() {
     let err = format!("{err:#}");
     assert!(err.contains("Recovery cannot start"), "{err}");
     assert!(
-        err.contains(&live_pid),
+        err.contains(&format!("workspace occupants [{live_pid}]")),
         "fresh scan must name the current occupant: {err}"
     );
     assert!(
-        !err.contains(&original_pid),
+        !err.contains(&format!("[{original_pid}]")),
         "stale occupants must not appear in the successor failure: {err}"
     );
     assert_eq!(
