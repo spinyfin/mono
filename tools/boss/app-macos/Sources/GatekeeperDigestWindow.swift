@@ -359,7 +359,7 @@ struct GatekeeperDigestEventCard: View {
                     .help(AutomationTime.absolute(detail.event.createdAt) ?? detail.event.createdAt)
             }
 
-            GatekeeperOutcomeView(summary: headlineText)
+            GatekeeperOutcomeView(summary: headlineText, actionDetails: detail.actions.map(\.detailJSON))
 
             HStack(alignment: .center, spacing: 8) {
                 if !detail.headlineActionChips.isEmpty {
@@ -499,7 +499,7 @@ struct GatekeeperBeforeAfterInspector: View {
             VStack(alignment: .leading, spacing: 8) {
                 if let summary = detail.event.decisionSummary,
                    !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    GatekeeperOutcomeView(summary: summary)
+                    GatekeeperOutcomeView(summary: summary, actionDetails: detail.actions.map(\.detailJSON))
                 }
 
                 if detail.actions.isEmpty {
@@ -614,10 +614,11 @@ struct GatekeeperCoordinatorNotesMarkdown: View {
 
 private struct GatekeeperOutcomeView: View {
     let summary: String
+    let actionDetails: [String]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(GatekeeperOutcomePresentation.sections(summary).enumerated()), id: \.offset) { _, section in
+            ForEach(Array(GatekeeperOutcomePresentation.sections(summary, actionDetails: actionDetails).enumerated()), id: \.offset) { _, section in
                 if section.label.isEmpty {
                     Text(section.text)
                         .textSelection(.enabled)

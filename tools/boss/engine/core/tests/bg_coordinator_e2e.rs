@@ -1012,8 +1012,12 @@ async fn rebrief_repairs_omitted_run_history_without_a_human_card() -> Result<()
         FrontendEvent::GatekeeperEvent { detail } => {
             assert_eq!(detail.event.id, event_id);
             assert_eq!(detail.event.disposition, Some(GatekeeperDisposition::ReBriefed));
-            let stored: boss_protocol::GatekeeperOutcome =
-                serde_json::from_str(detail.event.decision_summary.as_deref().unwrap())?;
+            assert_eq!(
+                detail.event.decision_summary.as_deref(),
+                Some("Repaired the brief with the omitted 2026-12-03 run history")
+            );
+            let action: serde_json::Value = serde_json::from_str(&detail.actions.last().unwrap().detail_json)?;
+            let stored: boss_protocol::GatekeeperOutcome = serde_json::from_value(action["outcome"].clone())?;
             assert_eq!(
                 stored.decision,
                 "Repaired the brief with the omitted 2026-12-03 run history"

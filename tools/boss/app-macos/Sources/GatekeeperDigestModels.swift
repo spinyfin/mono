@@ -882,7 +882,7 @@ struct GatekeeperActionDetailPresentation: Equatable, Sendable {
     }
 }
 
-/// Stored structured outcomes share the legacy summary column; old text is untouched.
+/// Structured outcomes live in the resolution audit; legacy summary text is untouched.
 struct GatekeeperOutcomePresentation {
     struct Section: Equatable {
         let label: String
@@ -896,9 +896,16 @@ struct GatekeeperOutcomePresentation {
         let actions: [String]
     }
 
-    static func sections(_ summary: String) -> [Section] {
-        guard let data = summary.data(using: .utf8),
-              let outcome = try? JSONDecoder().decode(Outcome.self, from: data) else {
+    private struct Resolution: Decodable {
+        let outcome: Outcome
+    }
+
+    static func sections(_ summary: String, actionDetails: [String] = []) -> [Section] {
+        let outcome = actionDetails.reversed().compactMap { detail -> Outcome? in
+            guard let data = detail.data(using: .utf8) else { return nil }
+            return (try? JSONDecoder().decode(Resolution.self, from: data))?.outcome
+        }.first
+        guard let outcome else {
             return [Section(label: "", text: summary)]
         }
         return [
