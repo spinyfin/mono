@@ -137,6 +137,10 @@ enum BossOperatorQuestionCapture {
 
     static func start(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
+        if CommandLine.arguments.contains("--capture-finding-decisions") {
+            startFindingDecisions(path: path)
+            return
+        }
         var question = OperatorQuestionPresentation(
             questionID: "capture-question",
             text: "Only resend actions that definitely never left the app?",
@@ -310,5 +314,68 @@ enum BossOperatorQuestionCapture {
                 exit(1)
             }
         }
+    }
+
+    /// Focused single- and multi-finding evidence, rendered by the real card.
+    /// Use --capture-finding-decisions with the operator-question capture mode.
+    /// The before flag supplies legacy wording; reproduce the old layout using
+    /// the pre-change card and item-view sources as well.
+    private static func startFindingDecisions(path: String) {
+        let before = CommandLine.arguments.contains("--capture-finding-decisions-before")
+        let view = HStack(alignment: .top, spacing: 24) {
+            ForEach([1, 2], id: \.self) { count in
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(count == 1 ? "Single finding" : "Multiple findings").font(.title2.bold())
+                    WorkBoardCardOperatorQuestion(slice: .init(presentation: findingDecisionQuestion(count: count, before: before)))
+                }
+                .frame(width: 340)
+            }
+        }
+        .padding(24)
+        let captureWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 752, height: 1100),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        captureWindow.title = "Review finding decisions — \(before ? "before" : "after")"
+        captureWindow.appearance = NSAppearance(named: .aqua)
+        captureWindow.contentView = NSHostingView(rootView: view)
+        window = captureWindow
+        DispatchQueue.main.asyncAfter(deadline: .now() + BossCaptureArgs.shared.captureAfter) {
+            do {
+                try BossWindowCapture.captureWindow(captureWindow, to: path)
+                NSApp.terminate(nil)
+            } catch {
+                fputs("finding decision capture failed: \(error)\n", stderr)
+                exit(1)
+            }
+        }
+    }
+
+    private static func findingDecisionQuestion(count: Int, before: Bool) -> OperatorQuestionPresentation {
+        let choices = ["Accept: leave out of this PR", "Fix in this PR"]
+        let items = Array([
+            OperatorChoiceItem(id: "C2", label: "Missing empty-input coverage", severity: "medium"),
+            OperatorChoiceItem(id: "C3", label: "Production calibration snapshot missing", severity: "high"),
+        ].prefix(count))
+        let titles = items.map(\.label).joined(separator: "; ")
+        var question = OperatorQuestionPresentation(
+            questionID: "finding-decisions",
+            text: before ? "Ship #4315 without this work: \(titles)?"
+                : (count == 1 ? "Ship #4315 without this finding?" : "Ship #4315 without these \(count) findings?"),
+            explanation: "Choose whether to leave each finding out or fix it in this PR.",
+            askedAt: "2026-12-06T12:00:00Z", answerInFlight: false, errorMessage: nil,
+            choices: choices, choiceItems: items,
+            bulkLabels: ["Accept all", "Fix all"],
+            subject: scopeDispositionTwoFindingQuestion().subject
+        )
+        for index in question.choiceItems.indices {
+            question.choiceItems[index].scopeDeferral = ScopeDeferralStatus(
+                claimedTracking: true,
+                givesUp: before ? "Leaves this out of the PR: \(question.choiceItems[index].label)." : "",
+                confirmEffect: "Accept files a follow-up for this finding that starts once this PR merges.",
+                rejectEffect: "Fix resumes this revision to address this finding."
+            )
+        }
+        return question
     }
 }
