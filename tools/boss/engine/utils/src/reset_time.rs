@@ -76,6 +76,11 @@ pub fn parse_claude_reset_epoch(clause: &str, now_epoch_s: i64) -> Option<i64> {
 /// `Retry-After` (HTTP seconds). The first match wins. Unparseable input
 /// yields `None`.
 pub fn parse_retry_after_secs(text: &str) -> Option<u64> {
+    // Kiro reports an integer millisecond hint in its throttling error body.
+    // Round up so sub-second remainders never permit an early retry.
+    if let Some(ms) = scan_prefixed_duration(text, &["retryafterhintms"], true) {
+        return Some(ms.div_ceil(1000));
+    }
     scan_prefixed_duration(
         text,
         &[
@@ -286,6 +291,20 @@ mod tests {
         assert_eq!(parse_retry_after_secs("RetryDelay: 8s"), Some(8));
         assert_eq!(parse_retry_after_secs("Retry-After: 8"), Some(8));
         assert_eq!(parse_retry_after_secs("quota exceeded, retry in 20s"), Some(20));
+    }
+
+    #[test]
+    fn kiro_millisecond_retry_hint_sets_reset_without_rounding_down() {
+        for (hint, seconds) in [(3_600_000, 3600), (300_000, 300), (1001, 2)] {
+            let text = format!(r#"{{"retryAfterHintMs": {hint}}}"#);
+            assert_eq!(
+                parse_reset_fields(&text, 100),
+                (Some(100 + seconds), Some(seconds as u64))
+            );
+        }
+        for value in ["null", "-1", "0", "invalid", "18446744073709551616"] {
+            assert_eq!(parse_retry_after_secs(&format!("retryAfterHintMs: {value}")), None);
+        }
     }
 
     #[test]
