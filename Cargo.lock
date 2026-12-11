@@ -707,6 +707,7 @@ dependencies = [
  "boss-editorial",
  "boss-engine-app",
  "boss-engine-attachments",
+ "boss-engine-log-rotation",
  "boss-engine-planner-validation",
  "boss-engine-runtime",
  "boss-engine-utils",
@@ -1171,6 +1172,16 @@ dependencies = [
  "boss-work-db",
  "serde_json",
  "tracing",
+]
+
+[[package]]
+name = "boss-engine-log-rotation"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "boss-engine-utils",
+ "boss-log-files",
+ "tempfile",
 ]
 
 [[package]]

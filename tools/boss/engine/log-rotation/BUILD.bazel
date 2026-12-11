@@ -1,0 +1,38 @@
+load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+# Size-rotated engine text log and engine-trace.jsonl writers. Kept out of
+# boss-engine so a change here rebuilds and retests only this crate.
+rust_library(
+    name = "log-rotation",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_engine_log_rotation",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    visibility = ["//tools/boss/engine/core:__pkg__"],
+    deps = [
+        "//tools/boss/engine/utils",
+        "//tools/boss/log-files",
+    ] + all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "log-rotation_test",
+    size = "small",
+    crate = ":log-rotation",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//tools/boss/engine/utils",
+        "//tools/boss/log-files",
+    ] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)
