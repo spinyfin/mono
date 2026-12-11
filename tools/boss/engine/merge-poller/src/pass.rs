@@ -1041,12 +1041,16 @@ pub async fn run_one_pass_tracked(
                                     .filter(|candidate| !unwalked.contains(&candidate.pr_url))
                                     .cloned()
                                     .collect();
-                                run_merge_queue_rebounce_pass(
+                                run_merge_queue_rebounce_pass_with_context(
                                     work_db,
                                     publisher,
                                     &rebounce_in_review,
                                     &blocked_ci,
                                     Some(&parked_ids),
+                                    crate::merge_queue::QueueExitContext {
+                                        completion_handler,
+                                        host,
+                                    },
                                     &mut outcome,
                                 )
                                 .await;

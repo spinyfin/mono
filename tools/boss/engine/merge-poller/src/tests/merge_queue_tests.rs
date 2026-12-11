@@ -127,6 +127,18 @@ fn build_batch_query_with_dequeue_events_fields_requests_timeline_items() {
     assert!(query.contains("PULL_REQUEST_COMMIT"));
     assert!(query.contains("HEAD_REF_FORCE_PUSHED_EVENT"));
     assert!(
+        query.contains("state mergedAt closedAt mergeable mergeStateStatus"),
+        "the queue-exit read must carry the PR lifecycle state"
+    );
+    assert!(
+        query.contains("mergeCommit { oid }"),
+        "the queue-exit read must carry merge-commit evidence"
+    );
+    assert!(
+        query.contains("baseRefName") && query.contains("repository { defaultBranchRef { name } }"),
+        "the merged transition must retain the default-branch guard's inputs"
+    );
+    assert!(
         !query.contains("statusCheckRollup"),
         "must not pull in the PR-probe field set"
     );
