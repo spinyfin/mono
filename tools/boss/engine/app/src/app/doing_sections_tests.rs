@@ -3,6 +3,7 @@ use boss_engine_runtime::test_support::{
     create_test_chore_manual, create_test_product, open_db, seed_review_guide_series,
 };
 use boss_protocol::{ExecutionStatus, RequestExecutionInput, WorkItemBinding, WorkerActivity};
+use boss_work_db::WorkDb;
 
 fn worker(id: &str, kind: ExecutionKind, activity: WorkerActivity) -> LiveWorkerState {
     let mut state = LiveWorkerState::new_spawning_with_routing(
@@ -20,6 +21,12 @@ fn worker(id: &str, kind: ExecutionKind, activity: WorkerActivity) -> LiveWorker
     );
     state.activity = activity;
     state
+}
+
+fn classify(db: &WorkDb, states: &[LiveWorkerState]) -> BTreeMap<String, DoingSection> {
+    let projection = crate::app::live_worker_board_projection::LiveWorkerBoardProjection::default();
+    let inputs = projection.inputs_for(db, states);
+    classify_doing_sections(&inputs.doing, states)
 }
 
 #[test]
@@ -43,7 +50,7 @@ fn every_execution_kind_and_activity_has_a_section() {
     ] {
         for activity in [Spawning, Working, Idle, WaitingForInput, Errored, Terminated] {
             let state = worker("task_card", kind.clone(), activity);
-            let map = classify_doing_sections(&db, &[state]);
+            let map = classify(&db, &[state]);
             let actual = map.get("task_card").copied().unwrap_or_default();
             let expected = if activity.is_terminal() {
                 DoingSection::Queued
@@ -64,13 +71,10 @@ fn coding_wins_in_either_snapshot_order_and_release_reveals_review() {
         vec![coding.clone(), review.clone()],
         vec![review.clone(), coding.clone()],
     ] {
-        assert_eq!(classify_doing_sections(&db, &states)["task_card"], DoingSection::Coding);
+        assert_eq!(classify(&db, &states)["task_card"], DoingSection::Coding);
     }
-    assert_eq!(
-        classify_doing_sections(&db, &[review])["task_card"],
-        DoingSection::Reviewing
-    );
-    assert!(classify_doing_sections(&db, &[]).is_empty());
+    assert_eq!(classify(&db, &[review])["task_card"], DoingSection::Reviewing);
+    assert!(classify(&db, &[]).is_empty());
 }
 
 #[test]
@@ -119,12 +123,12 @@ fn dispatch_status_and_wait_reasons_never_invent_a_live_worker() {
             adopted.work_item_id = None;
             adopted.kind = None;
             assert!(
-                classify_doing_sections(&db, std::slice::from_ref(&adopted)).is_empty(),
+                classify(&db, std::slice::from_ref(&adopted)).is_empty(),
                 "{status:?}, {reason:?}: terminal slot is Queued"
             );
             adopted.activity = WorkerActivity::Working;
             assert_eq!(
-                classify_doing_sections(&db, &[adopted])[&task.id],
+                classify(&db, &[adopted])[&task.id],
                 DoingSection::Coding,
                 "{status:?}, {reason:?}: live slot is Coding"
             );
@@ -132,7 +136,7 @@ fn dispatch_status_and_wait_reasons_never_invent_a_live_worker() {
     }
     // A live slot remains authoritative even if bookkeeping is terminal.
     let state = worker(&task.id, ExecutionKind::ChoreImplementation, WorkerActivity::Working);
-    assert_eq!(classify_doing_sections(&db, &[state])[&task.id], DoingSection::Coding);
+    assert_eq!(classify(&db, &[state])[&task.id], DoingSection::Coding);
 }
 
 #[test]
@@ -143,7 +147,7 @@ fn review_guide_comparison_resolves_to_owning_card_including_after_adoption() {
     let (_, comparison) = seed_review_guide_series(&db, &task.id);
     let state = worker(&comparison, ExecutionKind::PrReviewGuide, WorkerActivity::Working);
     assert_eq!(
-        classify_doing_sections(&db, std::slice::from_ref(&state)),
+        classify(&db, std::slice::from_ref(&state)),
         BTreeMap::from([(task.id.clone(), DoingSection::Reviewing)])
     );
 
@@ -161,22 +165,16 @@ fn review_guide_comparison_resolves_to_owning_card_including_after_adoption() {
     adopted.run_id = execution.id;
     adopted.work_item_id = None;
     adopted.kind = None;
-    assert_eq!(
-        classify_doing_sections(&db, &[adopted])[&task.id],
-        DoingSection::Reviewing
-    );
+    assert_eq!(classify(&db, &[adopted])[&task.id], DoingSection::Reviewing);
 }
 
 #[test]
 fn unbound_slots_do_not_create_cards_and_untyped_bound_slots_remain_active() {
     let (_dir, db) = open_db();
     let mut state = LiveWorkerState::new_spawning(1, "missing", "model", 0, None);
-    assert!(classify_doing_sections(&db, std::slice::from_ref(&state)).is_empty());
+    assert!(classify(&db, std::slice::from_ref(&state)).is_empty());
     state.work_item_id = Some("task_card".into());
-    assert_eq!(
-        classify_doing_sections(&db, &[state])["task_card"],
-        DoingSection::Coding
-    );
+    assert_eq!(classify(&db, &[state])["task_card"], DoingSection::Coding);
 }
 
 /// A revision whose own worker has finished stays in Doing while the review
@@ -242,12 +240,12 @@ fn a_revision_held_for_ai_review_is_reviewing_without_a_worker_of_its_own() {
 
     // The reviewer is a live worker on the chain root, not on the revision.
     let reviewer = worker(&root.id, ExecutionKind::PrReview, WorkerActivity::Working);
-    let sections = classify_doing_sections(&db, &[reviewer]);
+    let sections = classify(&db, &[reviewer]);
     assert_eq!(sections[&revision.id], DoingSection::Reviewing);
     assert_eq!(sections[&root.id], DoingSection::Reviewing);
 
     // Even between reviewer processes the review cycle is still running.
-    assert_eq!(classify_doing_sections(&db, &[])[&revision.id], DoingSection::Reviewing);
+    assert_eq!(classify(&db, &[])[&revision.id], DoingSection::Reviewing);
 
     // A live implementation worker on the revision still wins.
     let coding = worker(
@@ -255,10 +253,7 @@ fn a_revision_held_for_ai_review_is_reviewing_without_a_worker_of_its_own() {
         ExecutionKind::RevisionImplementation,
         WorkerActivity::Working,
     );
-    assert_eq!(
-        classify_doing_sections(&db, &[coding])[&revision.id],
-        DoingSection::Coding
-    );
+    assert_eq!(classify(&db, &[coding])[&revision.id], DoingSection::Coding);
 
     // Review consolidated: the revision is released and has no Doing section.
     db.connect()
@@ -275,5 +270,5 @@ fn a_revision_held_for_ai_review_is_reviewing_without_a_worker_of_its_own() {
             rusqlite::params![revision.id],
         )
         .unwrap();
-    assert!(!classify_doing_sections(&db, &[]).contains_key(&revision.id));
+    assert!(!classify(&db, &[]).contains_key(&revision.id));
 }

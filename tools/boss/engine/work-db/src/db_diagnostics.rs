@@ -5,7 +5,7 @@ use std::{
     future::Future,
     panic::Location,
     rc::Rc,
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -376,19 +376,55 @@ pub(super) fn install_read_observer(conn: &rusqlite::Connection) {
     read_volume::install(conn);
 }
 
+/// A same-connection row-write observer. The engine's in-memory live-worker
+/// board projection uses it to invalidate inputs immediately after a row
+/// changes on the shared write connection.
+///
+/// The callback runs synchronously on the writing thread, before the write
+/// commits. It must therefore be cheap and must not execute SQL; bumping an
+/// in-memory epoch is the intended use. A rolled-back write conservatively
+/// invalidates too, which only costs a recompute.
+pub type DataChangeObserver = dyn Fn(&str) + Send + Sync + 'static;
+
+/// The table filter is shared by every projection in the process.
+static OBSERVED_TABLES: OnceLock<&'static [&'static str]> = OnceLock::new();
+
+/// Repeated registrations must describe the same dependency set.
+pub fn observe_tables(tables: &'static [&'static str]) {
+    let registered = OBSERVED_TABLES.get_or_init(|| tables);
+    assert!(
+        registered.len() == tables.len() && tables.iter().all(|table| registered.contains(table)),
+        "conflicting data change observer table sets"
+    );
+}
+
+/// The connection owns its callback, so dropping it removes the observer.
+pub fn set_data_change_observer(conn: &rusqlite::Connection, observer: Arc<DataChangeObserver>) {
+    install_update_hook(conn, Some(observer));
+}
+
 /// Called once a write actually changes a row, including autocommit writes
 /// that may still be executing when another connection reports BUSY.
 pub(super) fn install_update_observer(conn: &rusqlite::Connection) {
     read_volume::install(conn);
+    install_update_hook(conn, None);
+}
+
+fn install_update_hook(conn: &rusqlite::Connection, observer: Option<Arc<DataChangeObserver>>) {
     // SAFETY: callbacks run synchronously on this connection's thread. The
     // progress callback only inspects transaction state; it never executes SQL.
     let id = unsafe { conn.handle() } as usize;
-    conn.update_hook(Some(move |_: rusqlite::hooks::Action, _: &str, _: &str, _: i64| {
+    conn.update_hook(Some(move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
         ACTIVE.with_borrow(|active| {
             if let Some(observation) = active.get(&id) {
                 observation.set_writing(id, true);
             }
         });
+        if OBSERVED_TABLES.get().is_none_or(|tables| tables.contains(&table))
+            && let Some(observer) = &observer
+        {
+            observer(table);
+        }
     }));
     // A no-op UPDATE can hold the writer while scanning many rows without
     // firing an update hook. Observe that ownership during execution, too.

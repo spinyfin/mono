@@ -600,6 +600,16 @@ impl WorkDb {
         &self.persona_metrics
     }
 
+    /// Observe row writes made through this database's shared connection.
+    /// The engine's live-worker board projection uses this to invalidate the
+    /// inputs a snapshot would otherwise re-read. The observer must only bump
+    /// in-memory state; see [`db_diagnostics::DataChangeObserver`].
+    pub fn set_data_change_observer(&self, observer: Arc<db_diagnostics::DataChangeObserver>) -> Result<()> {
+        let conn = self.connect()?;
+        db_diagnostics::set_data_change_observer(&conn, observer);
+        Ok(())
+    }
+
     /// Commit `tx` and publish staged bus events plus decision provenance.
     pub(crate) fn commit_pending(&self, tx: rusqlite::Transaction<'_>, pending: PendingEvents) -> rusqlite::Result<()> {
         crate::event_publish::commit_and_publish_with_sink(tx, pending, &self.event_bus, self.dispatch_events.as_ref())

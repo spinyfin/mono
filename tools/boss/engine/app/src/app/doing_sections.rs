@@ -7,34 +7,32 @@ use std::sync::Arc;
 use boss_protocol::{DoingSection, ExecutionKind, FrontendEvent, LiveWorkerState, QueuedDispatch, WorkExecution};
 
 use super::ServerState;
+use super::live_worker_board_projection::{DoingSectionInputs, LiveWorkerBoardProjection};
 use super::queued_dispatch::{DispatchGate, classify_queued_dispatch};
 use super::republish_coalescer::ReopenOnDrop;
-use boss_work_db::WorkDb;
 
 impl ServerState {
-    /// Reads the stored queued-card order; it is recomputed only where it can
-    /// change ([`Self::refresh_queued_dispatch`]), not on every live-worker push.
+    /// Reads the in-memory projection; the database is touched only when a
+    /// write has invalidated one of the snapshot's inputs.
     pub(super) fn live_worker_board_snapshot(&self) -> FrontendEvent {
+        self.live_worker_board_snapshot_with(&self.live_worker_board_projection)
+    }
+
+    /// Build a snapshot from `projection`. Production uses the engine-owned
+    /// projection; the budget test passes a fresh one to measure the
+    /// uncached input cost.
+    pub(super) fn live_worker_board_snapshot_with(&self, projection: &LiveWorkerBoardProjection) -> FrontendEvent {
         let mut states = self.live_worker_states_snapshot();
-        let ids: Vec<_> = states
-            .iter()
-            .map(|s| s.execution_id.as_deref().unwrap_or(&s.run_id))
-            .collect();
-        match self
-            .work_db
-            .execution_experiments(&ids, &super::executions::experiment_applicable_drivers)
-        {
-            Ok(experiments) => {
-                for state in &mut states {
-                    state.experiments = experiments
-                        .get(state.execution_id.as_deref().unwrap_or(&state.run_id))
-                        .cloned()
-                        .unwrap_or_default();
-                }
+        let inputs = projection.inputs_for(&self.work_db, &states);
+        if let Some(experiments) = &inputs.experiments {
+            for state in &mut states {
+                state.experiments = experiments
+                    .get(state.execution_id.as_deref().unwrap_or(&state.run_id))
+                    .cloned()
+                    .unwrap_or_default();
             }
-            Err(err) => tracing::warn!(?err, "could not read recorded worker experiments"),
         }
-        let doing_sections = classify_doing_sections(&self.work_db, &states);
+        let doing_sections = classify_doing_sections(&inputs.doing, &states);
         let queued_dispatch = self.published_queued_dispatch.lock().unwrap().clone();
         FrontendEvent::WorkerLiveStatesList {
             states,
@@ -217,21 +215,27 @@ impl ServerState {
 /// status or dispatch wait reason (pause, capacity, dependency, deadline,
 /// retry, between runs, or an operator question).
 /// The sparse map's absent-key default is part of the wire contract.
-pub(super) fn classify_doing_sections(db: &WorkDb, states: &[LiveWorkerState]) -> BTreeMap<String, DoingSection> {
+pub(super) fn classify_doing_sections(
+    inputs: &DoingSectionInputs,
+    states: &[LiveWorkerState],
+) -> BTreeMap<String, DoingSection> {
     let mut sections = BTreeMap::new();
     for state in states.iter().filter(|state| !state.activity.is_terminal()) {
         // Adopted review-guide workers may have no binding: their execution
         // targets a source comparison, not a task. Reuse the durable owner
         // resolution used for attention/audit instead of guessing in Swift.
         let execution = if state.work_item_id.is_none() || state.kind.is_none() {
-            db.get_execution(&state.run_id).ok()
+            inputs
+                .execution_identities
+                .get(&state.run_id)
+                .and_then(|identity| identity.as_ref())
         } else {
             None
         };
         let Some(item_id) = state
             .work_item_id
             .as_deref()
-            .or_else(|| execution.as_ref().map(|e| e.work_item_id.as_str()))
+            .or_else(|| execution.map(|identity| identity.work_item_id.as_str()))
         else {
             continue;
         };
@@ -239,9 +243,13 @@ pub(super) fn classify_doing_sections(db: &WorkDb, states: &[LiveWorkerState]) -
             .kind
             .as_deref()
             .and_then(|kind| kind.parse().ok())
-            .or_else(|| execution.as_ref().map(|e| e.kind.clone()));
+            .or_else(|| execution.map(|identity| identity.kind.clone()));
         let section = section_for_live_kind(kind.as_ref());
-        let owner = db.owning_work_item_id(item_id);
+        let owner = inputs
+            .owners
+            .get(item_id)
+            .cloned()
+            .unwrap_or_else(|| item_id.to_owned());
         sections
             .entry(owner)
             .and_modify(|current| {
@@ -251,13 +259,8 @@ pub(super) fn classify_doing_sections(db: &WorkDb, states: &[LiveWorkerState]) -
             })
             .or_insert(section);
     }
-    match db.list_revisions_under_ai_review() {
-        Ok(revisions) => {
-            for revision in revisions {
-                sections.entry(revision).or_insert(DoingSection::Reviewing);
-            }
-        }
-        Err(err) => tracing::warn!(?err, "failed to list revisions under AI review; leaving them Queued"),
+    for revision in inputs.ai_review_revisions.iter() {
+        sections.entry(revision.clone()).or_insert(DoingSection::Reviewing);
     }
     sections
 }
