@@ -546,6 +546,15 @@ declare_attention_kinds! {
          that PR is still to be admitted. A later unrelated run start does not mean a review slot \
          opened.";
 
+    /// `work_attention_items.kind` filed once when the coordinator review of a
+    /// held deferred-scope item has failed repeatedly (for example the
+    /// originating PR is unreachable) and automatic retries have stopped. The
+    /// item stays held in Backlog.
+    DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND = "deferred_scope_review_stalled",
+        ClearedBy::HumanDecision,
+        "Automatic review retries for this held item are exhausted, so only a person can restore the \
+         originating PR reference or release the item. The item remains held until then.";
+
     /// `work_attention_items.kind` filed when a non-terminal review batch is
     /// reaped because its cycle root is gone or its members have been inert
     /// past `REVIEW_BATCH_STALE_SECS`.

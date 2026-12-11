@@ -1,6 +1,7 @@
 //! Durable holds and coordinator verdicts for deferred scope. Judgement belongs
 //! to the coordinator; storage only validates and applies its typed verdict.
 use super::*;
+use boss_engine_storage_values::attention_kinds::DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND;
 use boss_protocol::{DeferredScopeVerdict as Verdict, GatekeeperEvent, GatekeeperEventState, GatekeeperTriggerKind};
 
 pub(crate) const MIGRATION_ID: &str = "20261211_2100_deferred_scope_triage";
@@ -34,6 +35,21 @@ RAISE additionally requires --question and --explanation-file scratch/....
 Do not mutate the item separately or use another resolution to release it.
 "#;
 
+/// Review attempts after which automatic retries stop and one attention is filed.
+const MAX_REVIEW_ATTEMPTS: i64 = 8;
+
+fn add_column_if_missing(conn: &Connection, column: &str, ddl: &str) -> Result<()> {
+    let present: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('deferred_scope_reviews') WHERE name = ?1)",
+        [column],
+        |r| r.get(0),
+    )?;
+    if !present {
+        conn.execute_batch(&format!("ALTER TABLE deferred_scope_reviews ADD COLUMN {ddl}"))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS deferred_scope_reviews (
@@ -44,21 +60,30 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             verdict TEXT CHECK (verdict IN ('START', 'KEEP', 'REJECT', 'RAISE')),
             reason TEXT,
             decided_at TEXT
-         );
+         );",
+    )?;
+    // The owner's answer to a RAISE question, and the review-retry counter.
+    add_column_if_missing(conn, "attempts", "attempts INTEGER NOT NULL DEFAULT 0")?;
+    add_column_if_missing(
+        conn,
+        "owner_decision",
+        "owner_decision TEXT CHECK (owner_decision IN ('YES', 'NO'))",
+    )?;
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS deferred_scope_task_hold;
+         DROP TRIGGER IF EXISTS deferred_scope_execution_hold;
          CREATE INDEX IF NOT EXISTS deferred_scope_reviews_pending ON deferred_scope_reviews(task_id) WHERE verdict IS NULL;
          CREATE INDEX IF NOT EXISTS gatekeeper_deferred_scope_active ON gatekeeper_events(state) WHERE trigger_kind = 'deferred_scope';
-         CREATE TRIGGER IF NOT EXISTS deferred_scope_task_hold BEFORE UPDATE OF autostart, status ON tasks
-         WHEN (NEW.autostart = 1 OR NEW.status = 'active')
-           AND EXISTS (SELECT 1 FROM deferred_scope_reviews r WHERE r.task_id = NEW.id
-             AND (r.verdict IS NULL OR r.verdict = 'REJECT'
-               OR (r.verdict = 'RAISE' AND EXISTS (SELECT 1 FROM operator_questions q
-                   WHERE q.work_item_id = NEW.id AND q.status = 'open'))))
-         BEGIN SELECT RAISE(ABORT, 'Deferred scope requires a coordinator verdict and any owner answer before starting'); END;
-         CREATE TRIGGER IF NOT EXISTS deferred_scope_execution_hold BEFORE INSERT ON work_executions
-         WHEN EXISTS (SELECT 1 FROM deferred_scope_reviews r WHERE r.task_id = NEW.work_item_id
-           AND (r.verdict IS NULL OR r.verdict = 'REJECT'
-             OR (r.verdict = 'RAISE' AND EXISTS (SELECT 1 FROM operator_questions q
-                 WHERE q.work_item_id = NEW.work_item_id AND q.status = 'open'))))
+          CREATE TRIGGER deferred_scope_task_hold BEFORE UPDATE OF autostart, status ON tasks
+          WHEN (NEW.autostart = 1 OR NEW.status = 'active')
+            AND EXISTS (SELECT 1 FROM deferred_scope_reviews r WHERE r.task_id = NEW.id
+              AND (r.verdict IS NULL OR r.verdict = 'REJECT'
+                OR (r.verdict = 'RAISE' AND (r.owner_decision IS NULL OR r.owner_decision = 'NO'))))
+          BEGIN SELECT RAISE(ABORT, 'Deferred scope requires a coordinator verdict and any owner answer before starting'); END;
+          CREATE TRIGGER deferred_scope_execution_hold BEFORE INSERT ON work_executions
+          WHEN EXISTS (SELECT 1 FROM deferred_scope_reviews r WHERE r.task_id = NEW.work_item_id
+            AND (r.verdict IS NULL OR r.verdict = 'REJECT'
+              OR (r.verdict = 'RAISE' AND (r.owner_decision IS NULL OR r.owner_decision = 'NO'))))
          BEGIN SELECT RAISE(ABORT, 'Deferred scope has not been released for execution'); END;",
     )?;
     Ok(())
@@ -106,13 +131,15 @@ impl WorkDb {
                  LEFT JOIN gatekeeper_events e ON e.id = r.event_id
                  WHERE r.verdict IS NULL AND t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived')
                    AND origin.pr_url IS NOT NULL
+                   AND r.attempts < ?2
                    AND NOT EXISTS (SELECT 1 FROM gatekeeper_events active
                        WHERE active.work_item_id = t.id AND active.state IN ('queued', 'evaluating'))
                    AND (e.id IS NULL OR (e.state IN ('passthrough', 'resolved')
-                       AND CAST(e.resolved_at AS INTEGER) < CAST(strftime('%s', 'now') AS INTEGER) - 60))
+                        AND CAST(e.resolved_at AS INTEGER) < CAST(strftime('%s', 'now') AS INTEGER)
+                            - MIN(3600, 60 * (1 << (MAX(r.attempts, 1) - 1)))))
                  ORDER BY t.created_at, t.id LIMIT ?1",
             )?;
-            stmt.query_map([slots as i64], |r| {
+            stmt.query_map(params![slots as i64, MAX_REVIEW_ATTEMPTS], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -144,11 +171,48 @@ impl WorkDb {
                 .build();
             crate::gatekeeper::insert_gatekeeper_event_row(&tx, &event)?;
             tx.execute(
-                "UPDATE deferred_scope_reviews SET event_id = ?2 WHERE task_id = ?1",
+                "UPDATE deferred_scope_reviews SET event_id = ?2, attempts = attempts + 1 WHERE task_id = ?1",
                 params![id, event.id],
             )?;
         }
+        Self::file_stalled_review_attentions(&tx)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Items whose reviews failed `MAX_REVIEW_ATTEMPTS` times in a row stop
+    /// retrying; each gets one owner-visible attention and stays held.
+    fn file_stalled_review_attentions(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+        let stalled = {
+            let mut stmt = tx.prepare(
+                "SELECT r.task_id, r.attempts FROM deferred_scope_reviews r
+                 JOIN gatekeeper_events e ON e.id = r.event_id
+                 JOIN tasks t ON t.id = r.task_id
+                 WHERE r.verdict IS NULL AND r.attempts >= ?1 AND t.deleted_at IS NULL
+                   AND t.status NOT IN ('done', 'archived')
+                   AND e.state IN ('passthrough', 'resolved')
+                   AND NOT EXISTS (SELECT 1 FROM work_attention_items a
+                       WHERE a.work_item_id = r.task_id AND a.kind = ?2 AND a.status = 'open')",
+            )?;
+            stmt.query_map(
+                params![MAX_REVIEW_ATTEMPTS, DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (task_id, attempts) in stalled {
+            crate::workitems::upsert_refreshing_work_item_attention_in_tx(
+                tx,
+                &task_id,
+                DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND,
+                "Deferred-scope review keeps failing",
+                &format!(
+                    "The coordinator review of this held follow-up failed {attempts} times in a row, most often \
+                     because the originating PR could not be read. Automatic retries have stopped and the item \
+                     stays in Backlog until its originating PR reference is fixed or you decide what to do with it."
+                ),
+            )?;
+        }
         Ok(())
     }
 
@@ -172,6 +236,60 @@ impl WorkDb {
         tx.commit()?;
         Ok(updated)
     }
+}
+
+/// Apply the owner's answer to a RAISE question for a held deferred-scope item.
+/// Returns false when `question_id` is not such a question, so the generic
+/// answer path applies. The decision is recorded on the review row first, which
+/// is what lifts (Yes) or keeps (No) the hold. Yes schedules the item with
+/// autostart and its originating-PR dependency; No archives it with the
+/// owner's reason recorded on the origin, mirroring REJECT.
+pub(crate) fn answer_raise_in_tx(
+    pending: &mut PendingEvents,
+    tx: &Connection,
+    question_id: &str,
+    yes: bool,
+    actor: &str,
+    now: &str,
+) -> Result<bool> {
+    let held: Option<(String, String)> = tx
+        .query_row(
+            "SELECT r.task_id, r.origin_id FROM deferred_scope_reviews r
+             JOIN operator_questions q ON q.gatekeeper_event_id = r.event_id AND q.work_item_id = r.task_id
+             WHERE q.id = ?1 AND r.verdict = 'RAISE' AND r.owner_decision IS NULL",
+            [question_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((task_id, origin_id)) = held else {
+        return Ok(false);
+    };
+    tx.execute(
+        "UPDATE deferred_scope_reviews SET owner_decision = ?2 WHERE task_id = ?1",
+        params![task_id, if yes { "YES" } else { "NO" }],
+    )?;
+    crate::task_status_audit::execute(
+        tx,
+        "deferred_scope_owner_decision",
+        actor,
+        "UPDATE tasks SET status = ?2, autostart = ?3, blocked_reason = NULL, blocked_detail = NULL,
+         updated_at = ?4, last_status_actor = ?5 WHERE id = ?1",
+        params![task_id, if yes { "todo" } else { "archived" }, yes, now, actor],
+    )?;
+    if yes {
+        maybe_engine_block_dependent(pending, tx, &task_id, now)?;
+    }
+    let audit = format!(
+        "\n\n[deferred-scope owner decision] {} · item {task_id}",
+        if yes { "YES: scheduled" } else { "NO: archived" }
+    );
+    tx.execute(
+        "UPDATE tasks SET description = description || ?2, updated_at = ?3 WHERE id = ?1",
+        params![origin_id, audit, now],
+    )?;
+    stage_task_board_change(pending, tx, &task_id)?;
+    stage_task_board_change(pending, tx, &origin_id)?;
+    Ok(true)
 }
 
 pub(crate) fn resolve_in_tx(
@@ -206,6 +324,7 @@ pub(crate) fn resolve_in_tx(
         params![event.work_item_id, verdict.as_str(), summary.trim(), now],
     )?;
     let mut question_id = None;
+    resolve_attention_kind_in_tx(tx, &event.work_item_id, DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND)?;
     if let Some(question) = question {
         boss_protocol::validate_gatekeeper_card(question).map_err(anyhow::Error::msg)?;
         anyhow::ensure!(

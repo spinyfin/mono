@@ -880,7 +880,21 @@ pub(super) fn apply_item_answer_in_tx(
         suppress_start,
         attribution,
     };
+    let raise_answer = match ctx.chosen {
+        OperatorAnswer::YesNo { value } if ctx.is_canonical => crate::deferred_scope_triage::answer_raise_in_tx(
+            pending,
+            tx,
+            &question.question.id,
+            *value,
+            ctx.actor,
+            ctx.now,
+        )?,
+        _ => false,
+    };
     match (ctx.chosen, &question.question.answer_type) {
+        // The owner's answer to a held deferred-scope item decides it directly;
+        // it never takes the generic restart path.
+        _ if raise_answer => {}
         // The engine's own question when progression ran out of attempts.
         (OperatorAnswer::MultipleChoice { value }, OperatorAnswerType::MultipleChoice { .. }) if ladder_question => {
             let ladder_effect = crate::progression_ladder::answer_in_tx(
