@@ -103,3 +103,25 @@ fn arguments_select_the_action_and_reject_nonsense() {
     assert!(parse_args(&args(&["--fresh-executables", "5", "e", "h", "linux", "w"])).is_err());
     assert!(parse_args(&args(&["e", "h", "macos"])).is_err());
 }
+
+#[test]
+fn cas_health_requires_the_written_blob_and_finds_it() {
+    let expected = blob(PAYLOAD.to_vec());
+    let digest = expected.digest.clone().unwrap();
+    let good = ReadResponse {
+        digest: Some(digest.clone()),
+        data: expected.data.clone(),
+        compressor: "identity".into(),
+        status: Some(wire::Status {
+            code: 0,
+            message: String::new(),
+        }),
+    };
+    assert!(verify_cas_read(&expected, std::slice::from_ref(&good)).is_ok());
+    assert!(verify_found(&[], &digest).is_ok());
+
+    let mut wrong = good.clone();
+    wrong.data = b"different".to_vec();
+    assert!(verify_cas_read(&expected, &[wrong]).is_err());
+    assert!(verify_found(std::slice::from_ref(&digest), &digest).is_err());
+}

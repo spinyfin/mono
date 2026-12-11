@@ -39,6 +39,30 @@ Pause CI and stop the hub. Restore the saved **binary, config, environment, and 
 
 Only the repo owner, **by hand, later**, deletes old unpartitioned zstd or raw directories after warm builds, at least a full-day retention/hit-rate comparison, CPU/disk checks, and an explicit decision to retire that rollback option. Verify the running config/exporter and all processes no longer reference those paths. Retain saved release files and measurements. No release step deletes any hub CAS namespace.
 
+## CAS-only shard role
+
+`hosts.json` has a separate `cas_servers` list for NativeLink processes that serve CAS and ByteStream without a scheduler or worker. **This ships inert:** merging it does not create the data directory, install the unit, or start anything; first-time setup and every later role change are explicit owner actions.
+
+Today it declares one role on `ethicsgradient`: `data` `/mnt/ssd/nativelink-cas/v1.8`, `max_bytes` 3,000,000,000,000, and listen `port` 50051. These are the single source of truth; the role is not an entry in `hosts`, so worker preflight never expects it to register with the scheduler. The renderer gives its unit a 4G `MemoryHigh` and 6G `MemoryMax`.
+
+The Linux bundle renders the role as `cas/ethicsgradient/cas.json5` and `cas/ethicsgradient/service`. The config is CAS-only: a zstd at-rest store immediately over a dedicated filesystem namespace, CAS and ByteStream services with `remote_cache_compression`, and no scheduler, worker, action cache, or execution service. The unit is `nativelink-cas.service`, installed at `~/.config/systemd/user/nativelink-cas.service`; its binary is the bundle's `hub/nativelink`, because the role needs the hub's zstd patch set. The config and state live under `~/nativelink-cas/`, separate from the worker's `~/nativelink/`.
+
+**A release changes the CAS role only through an explicit command.** The ordinary gated `controller.py deploy` installs workers and never restarts or rewrites the CAS role. To deploy a reviewed role change on the named host:
+
+```sh
+python3 -B /absolute/mono/tools/remote-execution/nativelink/release/controller.py deploy-cas \
+  --artifacts /absolute/mono/nativelink-artifacts/<build>-<commit> \
+  --host ethicsgradient \
+  --identity /tmp/nl-creds/nativelink-key \
+  --known-hosts /tmp/nl-creds/nativelink-known-hosts --team APPLETEAM1
+```
+
+`deploy-cas` stages to `~/nativelink-cas/releases/<version>`, preflights every selected role before changing any, snapshots the current binary/config/unit, restarts only `nativelink-cas.service`, and checks health. `rollback-cas` restores the recorded snapshot; it uses the same `~/nativelink-cas/releases/<version>` runtime path and `--release` rules as worker recovery.
+
+The role's health check does not consult the scheduler. `release-probe cas http://127.0.0.1:50051` writes a probe blob, reads it back, and requires `FindMissingBlobs` not to report it. Preflight also requires the mounted data directory, the expected capacity/path (or a declared planned change), and an active `nativelink-cas.service`. First-time setup is manual, in the [CI worker runbook](../../runbooks/ci-worker-runbook.md#n9-cas-server-role-on-ethicsgradient).
+
+The hub's sharded big-blob configuration depends on this role: bring it up and verify its health before changing the hub, and keep the hub's local big-blob partition available for rollback. A CAS-role restart interrupts shard reads and writes, so it is not part of a worker rollout and should be coordinated with hub maintenance rather than run while the hub is sending traffic to the shard.
+
 ## Unique Mach-O UUID for the signed Mac worker
 
 macOS Local Network privacy resolves a blocked flow by the main executable's LC_UUID **before** the process's own signing identifier. [TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) warns that a main executable with no UUID, or one that shares a UUID with another program, makes that lookup behave unpredictably. Code signing does not change LC_UUID ([TN3178](https://developer.apple.com/documentation/technotes/tn3178-checking-for-and-resolving-build-uuid-problems): the signature covers the build UUID). Re-signing the same Mach-O the ad-hoc worker already runs therefore keeps the unsigned UUID, and Allow is stored under the ad-hoc identity.
@@ -62,7 +86,7 @@ Required setup:
 5. Keep the stable `~/nativelink/nativelink` executable path on each Mac. If a Mac is still running an unsigned or ad-hoc signed worker at that path, the first rollout deploys the signed release and records that existing installation (binary, config, and checksums) as a one-time bootstrap rollback target; once a signed release is healthy, the bootstrap target is retired and normal signed-to-signed rollback rules apply. For hosts whose store is on an external disk, complete the one-time [macOS disk-access grant](../macos-worker-signing.md#one-time-grant-and-action-responsibility) on that Mac. Complete the [one-time Local Network grant](#one-time-local-network-grant) and the [Developer Tools grant](#developer-tools-grant-check) on every Mac too. Deployment does not grant macOS privacy permissions or move zakalwe's store.
 6. Confirm every listed host in `hosts.json` is online, reachable over SSH, matches its declared settings, and is registered with the scheduler. On Linux workers, ensure `nativelink-worker.service` (including any resource-limit drop-ins) and an executable `~/nativelink/action-sandbox.sh` are installed; if automatic sandbox sync and drift reporting are enabled on the host, those use the `nativelink-sandbox-sync.service`, `nativelink-sandbox-sync.timer`, and `nativelink-sandbox-status.service` user units described in [the Linux agents runbook](../../../../.buildkite/linux-agents-runbook.md#automatic-linux-sandbox-sync-and-drift-reporting) (not required by the release installer itself). The rollout changes only the worker executable/config and a final `90-release.conf` `ExecStart` drop-in; it preserves resource-limit drop-ins and the separately maintained sandbox.
 
-`hosts.json` lists the full fleet of eight Macs (`anaplian`, `skaffen`, `arbitrary`, `determinist`, `rascal`, `zakalwe`, `gravitas`, `killingtime`) and four Linux workers (`empiricist`, `zoologist`, `diziet`, `headcrash`), using each host's live slot count and store cap (`20` slots on `empiricist`, `3` on `zoologist`, `2` slots and a `150` GB cap at `~/nativelink/worker-v1.8` on `diziet`). Preflight requires every inventoried host to be reachable over SSH, match its declared `hosts.json` settings against its live plist/config, and be registered with the scheduler with no missing, extra, duplicate, or draining workers before any drain or rollout begins.
+`hosts.json` lists the full fleet of eight Macs (`anaplian`, `skaffen`, `arbitrary`, `determinist`, `rascal`, `zakalwe`, `gravitas`, `killingtime`) and five Linux workers (`empiricist`, `zoologist`, `diziet`, `ethicsgradient`, `headcrash`), using each host's live slot count and store cap (`20` slots on `empiricist`, `3` on `zoologist`, `2` slots and a `150` GB cap at `~/nativelink/worker-v1.8` on `diziet`, `24` on `ethicsgradient`, `16` on `headcrash`). It also declares the separate CAS-only role on `ethicsgradient` under `cas_servers`. Preflight requires every inventoried worker to be reachable over SSH, match its declared `hosts.json` settings against its live plist/config, and be registered with the scheduler with no missing, extra, duplicate, or draining workers before any drain or rollout begins.
 
 ## One-time Local Network grant
 
@@ -157,7 +181,7 @@ nativelink-artifacts/<build-number>-<40-character-commit>/linux-x86_64.tar.gz
 nativelink-artifacts/<build-number>-<40-character-commit>/linux-x86_64.tar.gz.sha256
 ```
 
-The bundle includes the binary, upstream license, native health probe, host configs, installer, signer/verifier and a SHA-256 manifest for every file. Mac checksums are calculated after signing. Buildkite artifacts are the versioned publication; retain the build/artifacts for as long as that version might need redeployment. There is no mutable `latest` download.
+The bundle includes the binary, upstream license, native health probe, host configs, installer, signer/verifier and a SHA-256 manifest for every file. Mac checksums are calculated after signing. The Linux bundle also carries the rendered CAS-only roles from `cas_servers` and the hub-patched binary they run; the ordinary worker deploy does not install them. Buildkite artifacts are the versioned publication; retain the build/artifacts for as long as that version might need redeployment. There is no mutable `latest` download.
 
 Inspect both build jobs and their artifacts, then unblock **Roll out NativeLink <version>?**. The deploy job selects only those artifacts from the two named build steps in that same build. Approving another build selects another version. Retry the deploy job of an existing approved build to redeploy that exact version while its artifacts remain available.
 

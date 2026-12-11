@@ -96,3 +96,22 @@ class Scheduler:
         if self.worker(host, expected_slots=expected_slots)["id"] != worker["id"]:
             raise RuntimeError("Worker restarted during health action")
         return worker["id"]
+
+
+def cas_probe(probe, endpoint):
+    """One CAS-only health attempt: no scheduler or worker is consulted."""
+    subprocess.run([str(probe), "cas", endpoint], check=True)
+
+
+def cas_healthy(probe, endpoint, timeout=90):
+    """Wait for the CAS role to accept writes, serve reads and find blobs."""
+    until = time.monotonic() + timeout
+    while True:
+        try:
+            cas_probe(probe, endpoint)
+            return
+        except (OSError, subprocess.CalledProcessError) as error:
+            if time.monotonic() >= until:
+                raise RuntimeError(
+                    f"CAS server did not become healthy at {endpoint}: {error}") from error
+            time.sleep(2)

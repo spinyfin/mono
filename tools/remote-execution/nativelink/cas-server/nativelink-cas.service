@@ -1,0 +1,21 @@
+[Unit]
+Description=NativeLink CAS-only server for the hub's big-blob shard
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/mnt/ssd
+
+[Service]
+ExecStart=%h/@@CAS_ROOT@@/nativelink %h/@@CAS_ROOT@@/cas.json5
+WorkingDirectory=%h/@@CAS_ROOT@@
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+# Yield to the build agents and CI jobs on this host. The role is a
+# network/disk cache, not an executor; its memory must stay bounded so a
+# burst of transfers cannot take memory from scheduled actions.
+Nice=5
+MemoryHigh=@@CAS_MEMORY_HIGH@@
+MemoryMax=@@CAS_MEMORY_MAX@@
+
+[Install]
+WantedBy=default.target

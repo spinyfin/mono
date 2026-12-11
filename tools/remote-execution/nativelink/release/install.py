@@ -23,8 +23,9 @@ import xml.parsers.expat
 import developer_tools
 import log_service
 from bundle import digest, verify
-from config import capacity, check_rendered_macos_service, inventory
-from health import CLIENT_ENDPOINT, Scheduler
+from config import (CAS_CONFIG, CAS_ROOT, CAS_SERVICE, capacity, cas_capacity, cas_port,
+                   check_rendered_macos_service, inventory)
+from health import CLIENT_ENDPOINT, Scheduler, cas_healthy
 from local_network import check as check_local_network
 from macho_uuid import require_distinct, require_uuid
 from macos_metadata import verify as verify_macos_metadata
@@ -851,23 +852,354 @@ class Installation:
             shutil.rmtree(path)
 
 
+class CasInstallation:
+    """One host's CAS-only role; never touches the worker unit or scheduler.
+
+    The role runs the hub-patched binary from the same checksummed bundle.
+    Its unit, config, install directory, state file and rollback snapshots are
+    all distinct from the worker's, so a worker rollout cannot restart it.
+    """
+
+    def __init__(self, release, host, role, probe=None):
+        self.release = Path(release)
+        self.host = host
+        self.role = role
+        self.root = Path(host["home"]) / CAS_ROOT
+        self.config = CAS_CONFIG
+        self.service = Path(host["home"]) / ".config/systemd/user" / CAS_SERVICE
+        self.state_path = self.root / "release-state.json"
+        self.probe = Path(probe) if probe else self.release / "release-probe"
+        self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {}
+        self.role_files = self.release / "cas" / host["name"]
+
+    def installed_path(self, name):
+        if name == "service":
+            return self.service
+        return self.root / name
+
+    def _verify_release(self):
+        manifest = verify(self.release)
+        if manifest["platform"] != self.host["platform"]:
+            raise RuntimeError("Wrong release platform")
+        if not self.role_files.is_dir():
+            raise RuntimeError(f"Release has no CAS role for {self.host['name']}")
+        binary = self.release / "hub/nativelink"
+        if not binary.is_file() or binary.is_symlink():
+            raise RuntimeError("Release has no hub-patched CAS binary")
+        return manifest
+
+    def _expected_capacity(self):
+        return self.role["max_bytes"], self.role["data"]
+
+    def _last_deployed_capacity(self):
+        recorded = self.state.get("release")
+        if not recorded:
+            return None
+        config_path = Path(recorded) / "cas" / self.host["name"] / self.config
+        if not config_path.is_file() or config_path.is_symlink():
+            return None
+        return cas_capacity(self.role, config_path.read_bytes())
+
+    def _installed_capacity(self):
+        return cas_capacity(self.role, (self.root / self.config).read_bytes())
+
+    def _service_active(self):
+        return subprocess.run(
+            ["systemctl", "--user", "is-active", CAS_SERVICE],
+            capture_output=True).returncode == 0
+
+    def check_data(self):
+        data = Path(self.role["data"])
+        if not data.is_dir():
+            raise RuntimeError(f"CAS data directory is missing: {data}; complete the runbook setup")
+        if data.is_relative_to("/mnt/ssd") and not os.path.ismount("/mnt/ssd"):
+            raise RuntimeError("/mnt/ssd is not mounted")
+        # All three namespaces must share one filesystem so uploads commit by
+        # rename. Missing directories are created by the service on start.
+        device = data.stat().st_dev
+        for name in ("cas-zstd-content-v1", "cas-zstd-tmp-v1", "cas-zstd-stage-v1"):
+            path = data / name
+            if path.exists() and path.stat().st_dev != device:
+                raise RuntimeError(f"CAS namespace is on another filesystem: {path}")
+
+    def print_config_diff(self):
+        for candidate in sorted(self.role_files.iterdir()):
+            installed = self.installed_path(candidate.name)
+            old_lines = (installed.read_text().splitlines(keepends=True)
+                         if installed.exists() else [])
+            new_lines = candidate.read_text().splitlines(keepends=True)
+            fromfile = (f"installed:{installed}" if installed.exists()
+                        else f"installed:{installed} (missing)")
+            diff = list(difflib.unified_diff(
+                old_lines, new_lines, fromfile=fromfile, tofile=f"rendered:{candidate.name}"))
+            if diff:
+                print(f"--- preflight CAS config diff on {self.host['name']} "
+                      f"({candidate.name})", flush=True)
+                print("".join(diff), end="" if diff[-1].endswith("\n") else "\n", flush=True)
+            else:
+                print(f"preflight CAS config unchanged on {self.host['name']}: "
+                      f"{candidate.name}", flush=True)
+
+    def preflight(self):
+        if self.root.resolve() != self.root:
+            raise RuntimeError("CAS install directory must not traverse symlinks")
+        manifest = self._verify_release()
+        for name in ("nativelink", self.config):
+            path = self.root / name
+            if not path.is_file() or path.is_symlink():
+                raise RuntimeError(
+                    f"CAS role is not installed at {path}; complete the runbook setup")
+        if not self.service.is_file() or self.service.is_symlink():
+            raise RuntimeError(f"CAS unit is not installed at {self.service}")
+        actual = self._installed_capacity()
+        expected = self._expected_capacity()
+        if actual != expected:
+            last = self._last_deployed_capacity()
+            planned = last is not None and last == actual and actual != expected
+            if not planned:
+                raise RuntimeError(
+                    f"CAS capacity/path drift: installed={actual}, declared={expected}")
+            print(f"preflight planned CAS capacity update on {self.host['name']}: "
+                  f"installed={actual} -> declared={expected}", flush=True)
+        rendered = cas_capacity(self.role, (self.role_files / self.config).read_bytes())
+        if rendered != expected:
+            raise RuntimeError(
+                f"Rendered CAS capacity differs from hosts.json: {rendered} != {expected}")
+        self.check_data()
+        if not self._service_active():
+            raise RuntimeError(f"{CAS_SERVICE} is not active")
+        self.print_config_diff()
+        return manifest
+
+    def _snapshot(self):
+        directory = self.root / "release-snapshots" / str(time.time_ns())
+        directory.mkdir(parents=True)
+        for name in ("nativelink", self.config):
+            source = self.root / name
+            if not source.is_file() or source.is_symlink():
+                raise RuntimeError(f"Active CAS file is missing: {source}")
+            shutil.copy2(source, directory / name)
+        if not self.service.is_file() or self.service.is_symlink():
+            raise RuntimeError(f"Active CAS unit is missing: {self.service}")
+        shutil.copy2(self.service, directory / "service")
+        return {"directory": str(directory), "data": self.role["data"],
+                "version": self.state.get("version", "imported"),
+                "files": {p.name: digest(p) for p in directory.iterdir()}}
+
+    def _check_snapshot(self, record):
+        directory = Path(record["directory"])
+        if (directory.parent != self.root / "release-snapshots" or directory.is_symlink()
+                or directory.resolve() != directory or not directory.is_dir()):
+            raise RuntimeError("Invalid CAS rollback snapshot directory")
+        expected = {"nativelink", self.config, "service"}
+        if set(record["files"]) != expected or {p.name for p in directory.iterdir()} != expected:
+            raise RuntimeError("Incomplete or unexpected CAS rollback snapshot files")
+        for name, checksum in record["files"].items():
+            if digest(directory / name) != checksum or (directory / name).is_symlink():
+                raise RuntimeError(f"CAS rollback snapshot checksum mismatch: {name}")
+        return directory
+
+    def _install_files(self):
+        files = ((self.release / "hub/nativelink", self.root / "nativelink", 0o755),
+                 (self.role_files / self.config, self.root / self.config, 0o644),
+                 (self.role_files / "service", self.service, 0o644))
+        for source, destination, mode in files:
+            atomic(destination, source.read_bytes(), mode)
+            if digest(destination) != digest(source):
+                raise RuntimeError(f"Installed CAS checksum mismatch: {destination.name}")
+
+    def stop(self):
+        run("systemctl", "--user", "stop", CAS_SERVICE)
+
+    def start(self):
+        run("systemctl", "--user", "daemon-reload")
+        run("systemctl", "--user", "start", CAS_SERVICE)
+        if not self._service_active():
+            raise RuntimeError(f"{CAS_SERVICE} did not become active")
+
+    def _wait_healthy(self):
+        port = cas_port(self.role, (self.root / self.config).read_bytes())
+        cas_healthy(self.probe, f"http://127.0.0.1:{port}")
+
+    def _restore(self, snapshot):
+        directory = self._check_snapshot(snapshot)
+        self.stop()
+        for name, mode in (("nativelink", 0o755), (self.config, 0o644), ("service", 0o644)):
+            destination = self.installed_path(name)
+            atomic(destination, (directory / name).read_bytes(), mode)
+            if digest(destination) != digest(directory / name):
+                raise RuntimeError(f"Restored CAS checksum mismatch: {name}")
+        self.start()
+        self._wait_healthy()
+
+    def _verify_installed_matches_release(self, release_dir):
+        release_dir = Path(release_dir)
+        if release_dir.is_symlink() or not release_dir.is_dir():
+            raise RuntimeError(f"Invalid committed CAS release directory: {release_dir}")
+        manifest = verify(release_dir)
+        if self.state.get("version") != manifest["version"]:
+            raise RuntimeError(
+                f"Installed CAS version {self.state.get('version')!r} does not match "
+                f"committed release {manifest['version']!r}")
+        for source, destination in (
+                (release_dir / "hub/nativelink", self.root / "nativelink"),
+                (release_dir / "cas" / self.host["name"] / self.config, self.root / self.config),
+                (release_dir / "cas" / self.host["name"] / "service", self.service)):
+            if (not destination.is_file() or destination.is_symlink()
+                    or digest(destination) != digest(source)):
+                raise RuntimeError(
+                    f"Installed CAS file does not match committed release: {destination.name}")
+
+    def deploy(self):
+        manifest = self.preflight()
+        if self.state.get("pending"):
+            raise RuntimeError("Interrupted CAS transaction; roll it back before deploying")
+        files = self.role_files
+        installed = {name: self.installed_path(name) for name in (self.config, "service")}
+        if (self.state.get("version") == manifest["version"]
+                and (self.root / "nativelink").is_file()
+                and digest(self.root / "nativelink") == digest(self.release / "hub/nativelink")
+                and all(path.is_file() and digest(path) == digest(files / name)
+                        for name, path in installed.items())):
+            if not self._service_active():
+                self.start()
+            self._wait_healthy()
+            return
+        previous = self._snapshot()
+        old_state = copy.deepcopy(self.state)
+        self.state["pending"] = previous
+        self.state["pending_release"] = str(self.release)
+        save(self.state_path, self.state)
+        try:
+            self.stop()
+            self._install_files()
+            self.start()
+            self._wait_healthy()
+        except BaseException as error:
+            self._restore(previous)
+            self.state = copy.deepcopy(old_state)
+            self._record_owned(self.state, snapshot=previous, release=self.release)
+            save(self.state_path, self.state)
+            if isinstance(error, Exception):
+                raise RestoredAfterFailure(str(error)) from error
+            raise
+        self.state = {"version": manifest["version"], "release": str(self.release),
+                      "previous_release": old_state.get("release"),
+                      "previous": previous,
+                      "owned_snapshots": list(old_state.get("owned_snapshots", [])),
+                      "owned_releases": list(old_state.get("owned_releases", []))}
+        self._record_owned(self.state, snapshot=previous, release=self.release)
+        save(self.state_path, self.state)
+        try:
+            self.cleanup()
+        except Exception as error:
+            print(f"WARNING: post-deploy CAS cleanup failed on {self.host['name']} "
+                  f"(deployment succeeded): {error}", file=sys.stderr, flush=True)
+
+    def _record_owned(self, state, snapshot=None, release=None):
+        snapshots = list(state.get("owned_snapshots", []))
+        if snapshot and all(s["directory"] != snapshot["directory"] for s in snapshots):
+            snapshots.append(snapshot)
+        state["owned_snapshots"] = snapshots
+        releases = list(state.get("owned_releases", []))
+        if release and str(release) not in releases:
+            releases.append(str(release))
+        state["owned_releases"] = sorted(releases)
+
+    def rollback(self):
+        verify(self.release)
+        was_pending = bool(self.state.get("pending"))
+        record = self.state.get("pending") or self.state.get("previous")
+        if not record:
+            raise RuntimeError("No previous CAS installation recorded")
+        self._restore(record)
+        self.state.pop("pending", None)
+        self.state.pop("pending_release", None)
+        self.state["version"] = record["version"]
+        if was_pending:
+            self._record_owned(self.state, snapshot=record, release=self.release)
+        else:
+            self.state["release"] = self.state.get("previous_release")
+        save(self.state_path, self.state)
+
+    def recover_pending(self):
+        self._verify_release()
+        if self.state.get("pending"):
+            self.rollback()
+            return
+        committed = self.state.get("release")
+        if not self.state.get("version"):
+            # The controller can die after fencing this host but before the
+            # first snapshot exists. Prove the unchanged manual baseline is
+            # healthy rather than requiring a snapshot that was never taken.
+            if not self._service_active():
+                self.start()
+            self._wait_healthy()
+            print(f"recover_pending on {self.host['name']}: no CAS deployment was "
+                  "recorded; the manual baseline is active and healthy",
+                  file=sys.stderr, flush=True)
+            return
+        self._verify_installed_matches_release(committed or self.release)
+        if not self._service_active():
+            self.start()
+        self._wait_healthy()
+
+    def cleanup(self):
+        keep = (self.state.get("previous") or {}).get("directory")
+        for record in list(self.state.get("owned_snapshots", [])):
+            if record["directory"] == keep:
+                continue
+            directory = self._check_snapshot(record)
+            shutil.rmtree(directory)
+            self.state["owned_snapshots"] = [
+                s for s in self.state.get("owned_snapshots", [])
+                if s["directory"] != record["directory"]]
+            save(self.state_path, self.state)
+        keep_releases = {self.state.get("release"), self.state.get("previous_release")}
+        for name in sorted(set(self.state.get("owned_releases", []))):
+            if name in keep_releases:
+                continue
+            path = Path(name)
+            if path.parent != self.root / "releases" or path.is_symlink():
+                raise RuntimeError("Unsafe retired CAS release path")
+            if path.exists():
+                verify(path)
+                shutil.rmtree(path)
+            self.state["owned_releases"] = sorted(
+                r for r in set(self.state.get("owned_releases", [])) if r != name)
+            save(self.state_path, self.state)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("preflight", "deploy", "rollback", "recover_pending",
-                                           "grant_local_network", "check_developer_tools"))
+                                           "grant_local_network", "check_developer_tools",
+                                           "cas_preflight", "cas_deploy",
+                                           "cas_rollback", "cas_recover_pending"))
     parser.add_argument("release", type=Path)
     parser.add_argument("host")
     parser.add_argument("team")
     parser.add_argument("--admin", default="http://127.0.0.1:19781")
     parser.add_argument("--pending-release", type=Path, default=None)
     args = parser.parse_args()
-    host = next(h for h in inventory(args.release / "hosts.json")["hosts"] if h["name"] == args.host)
+    fleet = inventory(args.release / "hosts.json")
+    host = next(h for h in fleet["hosts"] if h["name"] == args.host)
+    is_cas = args.command.startswith("cas_")
+    command = args.command[len("cas_"):] if is_cas else args.command
+    role = None
+    if is_cas:
+        role = next((r for r in fleet.get("cas_servers", [])
+                     if r["host"] == args.host), None)
+        if role is None:
+            raise ValueError(f"No CAS server role declared for {args.host}")
     expected = "Darwin" if host["platform"].startswith("darwin") else "Linux"
     if (socket.gethostname().split(".")[0] != host["name"] or platform.system() != expected
             or Path.home() != Path(host["home"]) or os.getuid() == 0):
         raise RuntimeError("Wrong host, OS, login user or home directory")
     os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-    root = Path(host["home"]) / "nativelink"
+    root = Path(host["home"]) / (CAS_ROOT if is_cas else "nativelink")
+    if not root.is_dir():
+        raise RuntimeError(f"NativeLink install directory is missing: {root}")
     with (root / ".release.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         def interrupted(signum, _frame):
@@ -878,13 +1210,17 @@ def main():
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(sig, interrupted)
         pending_release = args.pending_release.resolve() if args.pending_release else None
-        install = Installation(args.release.resolve(), host, args.team, Scheduler(args.admin),
-                               pending_release=pending_release)
+        release = args.release.resolve()
+        if is_cas:
+            install = CasInstallation(release, host, role)
+        else:
+            install = Installation(release, host, args.team, Scheduler(args.admin),
+                                   pending_release=pending_release)
         try:
             if args.command == "check_developer_tools":
                 install.verify_developer_tools()
             else:
-                getattr(install, args.command)()
+                getattr(install, command)()
                 if args.command == "deploy":
                     # After the deploy has committed, so a missing grant
                     # reports loudly without rolling back a healthy worker.
@@ -894,8 +1230,8 @@ def main():
                   file=sys.stderr, flush=True)
             sys.exit(DEVELOPER_TOOLS_EXIT_CODE)
         except RestoredAfterFailure as error:
-            print(f"{args.command} failed and restored previous worker on {host['name']}: {error}",
-                  file=sys.stderr, flush=True)
+            print(f"{args.command} failed and restored previous installation on "
+                  f"{host['name']}: {error}", file=sys.stderr, flush=True)
             sys.exit(RESTORED_EXIT_CODE)
         print(f"{args.command} succeeded: {host['name']}", flush=True)
 
