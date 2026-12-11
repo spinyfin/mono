@@ -528,7 +528,12 @@ fn experiment_control_persists_each_pair_and_preserves_plain_flags() {
     let tmp = TempDir::new().unwrap();
     let store = make_store(&tmp);
     store.set("editorial_controls", true).unwrap();
-    for (state, expected) in [("off", (false, false)), ("split", (true, true)), ("all", (true, false))] {
+    for (state, expected) in [
+        ("off", (false, true)),
+        ("split", (true, true)),
+        ("all", (true, false)),
+        ("off", (false, false)),
+    ] {
         store.set_experiment_state("containing_project_slim", state).unwrap();
         let reloaded = FeatureFlagsStore::new(store.path().to_owned());
         reloaded.load().unwrap();
@@ -559,6 +564,11 @@ fn experiment_control_failed_persistence_changes_neither_flag() {
     std::fs::create_dir(store.path()).unwrap();
     assert!(store.set_experiment_state("containing_project_slim", "split").is_err());
     assert!(!store.is_enabled("containing_project_slim"));
-    assert!(!store.is_enabled("containing_project_slim_ab_split"));
-    assert!(store.set_experiment_state("editorial_controls", "all").is_err());
+    assert!(store.is_enabled("containing_project_slim_ab_split"));
+    for name in ["editorial_controls", "misspelled_experiment"] {
+        assert_eq!(
+            store.set_experiment_state(name, "all").unwrap_err().to_string(),
+            format!("{name} is not an experiment.")
+        );
+    }
 }

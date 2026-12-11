@@ -266,12 +266,35 @@ private struct AppFeatureFlagsSection: View {
 }
 
 enum FeatureFlagExperimentState {
+    enum Mode: String, CaseIterable {
+        case off, split, all
+
+        var label: String {
+            switch self {
+            case .off: return "Off"
+            case .split: return "A/B"
+            case .all: return "On"
+            }
+        }
+
+        var requestState: String { rawValue }
+    }
+
+    static func options(splits: Bool) -> [Mode] {
+        Mode.allCases.filter { splits || $0 != .split }
+    }
+
     static func selection(flag: FeatureFlag, flags: [FeatureFlag]) -> String {
         guard flag.enabled else { return "off" }
         return flags.first { $0.name == "\(flag.name)_ab_split" }?.enabled == true ? "split" : "all"
     }
 
-    static func status(_ entry: ExperimentListEntry) -> String {
+    static func status(_ entry: ExperimentListEntry, flags: [FeatureFlag] = []) -> String {
+        if entry.state == "off",
+           flags.contains(where: { $0.name == entry.key && $0.enabled }),
+           flags.contains(where: { $0.name == "token_experiments" && !$0.enabled }) {
+            return "waiting on token_experiments"
+        }
         switch entry.state {
         case "held": return "held by \(entry.heldBy ?? "another experiment")"
         case "waiting": return "waiting on \(entry.waitingOn.joined(separator: ", "))"
@@ -372,7 +395,7 @@ private struct FeatureFlagRow: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if let experiment {
-                    Text("Lane: \(experiment.lane ?? "independent") · \(FeatureFlagExperimentState.status(experiment))")
+                    Text("Lane: \(experiment.lane ?? "independent") · \(FeatureFlagExperimentState.status(experiment, flags: chatModel.featureFlags))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text("Closed experiments require a new version before restarting with a changed basis.")
@@ -387,12 +410,12 @@ private struct FeatureFlagRow: View {
             FlagCleanupButton(name: flag.name)
             if let experiment {
                 Picker("Experiment state", selection: Binding(
-                    get: { FeatureFlagExperimentState.selection(flag: flag, flags: chatModel.featureFlags) },
-                    set: { chatModel.setExperimentState(name: flag.name, state: $0) }
+                    get: { FeatureFlagExperimentState.Mode(rawValue: FeatureFlagExperimentState.selection(flag: flag, flags: chatModel.featureFlags)) ?? .off },
+                    set: { chatModel.setExperimentState(name: flag.name, state: $0.requestState) }
                 )) {
-                    Text("Off").tag("off")
-                    if experiment.splits { Text("A/B").tag("split") }
-                    Text("On").tag("all")
+                    ForEach(FeatureFlagExperimentState.options(splits: experiment.splits), id: \.self) { mode in
+                        Text(mode.label).tag(mode)
+                    }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()

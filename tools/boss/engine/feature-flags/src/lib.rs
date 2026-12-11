@@ -408,10 +408,16 @@ impl FeatureFlagsStore {
     /// prerequisite evaluation remains in `experiment_state`.
     pub fn set_experiment_state(&self, name: &str, state: &str) -> Result<()> {
         let spec = experiment_spec(name).ok_or_else(|| {
-            anyhow::anyhow!("Experiment {name} is not active. Closed experiments need a new version before restarting.")
+            if is_retired_experiment(name) {
+                anyhow::anyhow!(
+                    "Experiment {name} is not active. Closed experiments need a new version before restarting."
+                )
+            } else {
+                anyhow::anyhow!("{name} is not an experiment.")
+            }
         })?;
         let (enabled, split) = match state {
-            "off" => (false, false),
+            "off" => return self.set_values(&[(name, false)]),
             "split" if spec.splits => (true, true),
             "all" => (true, false),
             _ => anyhow::bail!("Choose Off, A/B, or On; A/B requires an experiment with a split flag."),
