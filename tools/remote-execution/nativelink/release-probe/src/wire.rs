@@ -153,3 +153,47 @@ pub struct Operation {
     #[prost(message, optional, tag = "5")]
     pub response: Option<prost_types::Any>,
 }
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct BatchReadBlobsRequest {
+    #[prost(string, tag = "1")]
+    pub instance_name: String,
+    #[prost(message, repeated, tag = "2")]
+    pub digests: Vec<Digest>,
+    #[prost(int32, tag = "4")]
+    pub digest_function: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ReadResponse {
+    #[prost(message, optional, tag = "1")]
+    pub digest: Option<Digest>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub data: Vec<u8>,
+    #[prost(message, optional, tag = "3")]
+    pub status: Option<Status>,
+    #[prost(int32, tag = "4")]
+    pub compressor: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct BatchReadBlobsResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub responses: Vec<ReadResponse>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct FindMissingBlobsRequest {
+    #[prost(string, tag = "1")]
+    pub instance_name: String,
+    #[prost(message, repeated, tag = "2")]
+    pub blob_digests: Vec<Digest>,
+    #[prost(int32, tag = "3")]
+    pub digest_function: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct FindMissingBlobsResponse {
+    #[prost(message, repeated, tag = "2")]
+    pub missing_blob_digests: Vec<Digest>,
+}

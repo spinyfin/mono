@@ -8,10 +8,17 @@ import re
 import log_service
 
 
+CAS_CONFIG = "cas.json5"
+CAS_SERVICE = "nativelink-cas.service"
+CAS_ROOT = "nativelink-cas"
+CAS_MEMORY_HIGH = "4G"
+CAS_MEMORY_MAX = "6G"
+
 # Linux worker.json5 is the shared template for every Linux host. Slot counts
 # come from hosts.json; the template's literals are not part of the contract.
 _LINUX_SLOT_TASKS = re.compile(r"max_inflight_tasks: \d+")
 _LINUX_SLOT_CPU = re.compile(r'cpu_count: \{ values: \["\d+"\] \}')
+_CAS_MEMORY = re.compile(r"[1-9][0-9]*[KMGT]")
 
 
 def _replace_linux_slots(text, slots):
@@ -56,7 +63,67 @@ def inventory(path):
             path = Path(host[key])
             if not path.is_absolute() or ".." in path.parts:
                 raise ValueError(f"Invalid {key}: {path}")
+    _validate_cas_servers(value, {h["name"]: h for h in value["hosts"]})
     return value
+
+
+def _memory_bytes(text):
+    units = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
+    return int(text[:-1]) * units[text[-1]]
+
+
+def _cas_role_field(role, field):
+    if field == "memory_high":
+        return role.get("memory_high", CAS_MEMORY_HIGH)
+    if field == "memory_max":
+        return role.get("memory_max", CAS_MEMORY_MAX)
+    return role.get(field)
+
+
+def _validate_cas_servers(value, hosts):
+    """CAS-only roles are separate processes, never extra workers.
+
+    Each role names an inventoried Linux host and owns one dedicated data
+    directory and listening port. Keeping the role out of `hosts` is what
+    keeps worker rollouts from restarting it.
+    """
+    roles = value.get("cas_servers", [])
+    if not isinstance(roles, list):
+        raise ValueError("cas_servers must be a list")
+    seen = set()
+    for role in roles:
+        allowed = {"host", "data", "port", "max_bytes", "memory_high", "memory_max"}
+        if not isinstance(role, dict) or set(role) - allowed:
+            raise ValueError(f"Unknown CAS server keys: {role}")
+        name = _cas_role_field(role, "host")
+        if name not in hosts:
+            raise ValueError(f"CAS server names unknown host: {name}")
+        if name in seen:
+            raise ValueError(f"Duplicate CAS server role for {name}")
+        seen.add(name)
+        host = hosts[name]
+        if host["platform"] != "linux-x86_64":
+            raise ValueError(f"CAS server role requires Linux: {name}")
+        data = Path(_cas_role_field(role, "data") or "")
+        ssd = Path("/mnt/ssd")
+        if not data.is_absolute() or ".." in data.parts or not (
+                data == ssd or ssd in data.parents):
+            raise ValueError(f"Invalid CAS data directory for {name}: {data}")
+        worker_data = Path(host["data"])
+        if data == worker_data or data in worker_data.parents or worker_data in data.parents:
+            raise ValueError(f"CAS data directory overlaps worker data for {name}")
+        cap = role.get("max_bytes")
+        if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
+            raise ValueError(f"Invalid CAS max_bytes for {name}")
+        port = _cas_role_field(role, "port")
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise ValueError(f"Invalid CAS listen port for {name}")
+        high = _cas_role_field(role, "memory_high")
+        maximum = _cas_role_field(role, "memory_max")
+        if not _CAS_MEMORY.fullmatch(str(high)) or not _CAS_MEMORY.fullmatch(str(maximum)):
+            raise ValueError(f"Invalid CAS memory limits for {name}")
+        if _memory_bytes(high) > _memory_bytes(maximum):
+            raise ValueError(f"CAS MemoryHigh exceeds MemoryMax for {name}")
 
 
 def macos_config_env_refs(text):
@@ -143,3 +210,48 @@ def capacity(host, config, service):
     if not slots or not cap or not data:
         raise ValueError("Cannot read existing Linux worker capacity")
     return int(slots[1]), int(cap[1]), data[1]
+
+
+def _replace_cas_token(text, token, value):
+    if token not in text:
+        raise ValueError(f"CAS template is missing {token}")
+    return text.replace(token, str(value))
+
+
+def render_cas_server(role, source):
+    """Render the CAS-only role from hosts.json; no worker/scheduler settings.
+
+    The binary for this role is the hub-patched artifact. It carries the zstd
+    at-rest store the hub uses, so a compressed blob keeps its frame from the
+    client through the hub's big-blob shard and back.
+    """
+    text = (source / "cas-server/cas.json5").read_text()
+    text = _replace_cas_token(text, "@@CAS_DATA@@", _cas_role_field(role, "data"))
+    text = _replace_cas_token(text, "max_bytes: 0", f"max_bytes: {role['max_bytes']}")
+    text = _replace_cas_token(text, "@@CAS_PORT@@", _cas_role_field(role, "port"))
+    service = (source / "cas-server" / CAS_SERVICE).read_text()
+    service = _replace_cas_token(service, "@@CAS_ROOT@@", CAS_ROOT)
+    service = _replace_cas_token(service, "@@CAS_MEMORY_HIGH@@",
+                                 _cas_role_field(role, "memory_high"))
+    service = _replace_cas_token(service, "@@CAS_MEMORY_MAX@@",
+                                 _cas_role_field(role, "memory_max"))
+    return {CAS_CONFIG: text.encode(), "service": service.encode()}
+
+
+def cas_capacity(role, config):
+    """Read (max_bytes, data) from an installed CAS-only config."""
+    text = re.sub(r"//[^\n]*", "", config.decode())
+    cap = re.search(r'max_bytes\s*:\s*(\d+)', text)
+    data = re.search(r'content_path\s*:\s*"([^"\n]+)/cas-zstd-content-v1"', text)
+    if not cap or not data:
+        raise ValueError(f"Cannot read CAS capacity for {_cas_role_field(role, 'host')}")
+    return int(cap[1]), data[1]
+
+
+def cas_port(role, config):
+    """Read the CAS listener port from an installed config."""
+    text = re.sub(r"//[^\n]*", "", config.decode())
+    port = re.search(r'socket_address\s*:\s*"[^"]*:(\d+)"', text)
+    if not port:
+        raise ValueError(f"Cannot read CAS listen port for {_cas_role_field(role, 'host')}")
+    return int(port[1])

@@ -8,6 +8,8 @@ filegroup(
         "nativelink/release/*.json",
     ]) + [
         "nativelink/action-env.sh",
+        "nativelink/cas-server/cas.json5",
+        "nativelink/cas-server/nativelink-cas.service",
         "nativelink/com.brianduff.nativelink.plist",
         "nativelink/headcrash-worker/worker.json5",
         "nativelink/hub.json5",
@@ -259,6 +261,8 @@ sh_test(
         "README.md",
         "dev-remote-workspace-status.sh",
         "nativelink/build-worker.sh",
+        "nativelink/cas-server/cas.json5",
+        "nativelink/cas-server/nativelink-cas.service",
         "nativelink/com.brianduff.nativelink.plist",
         "nativelink/headcrash-worker/host/buildkite-agent.service.d/50-coordinator.conf",
         "nativelink/headcrash-worker/host/grafana-server.service.d/50-coordinator.conf",

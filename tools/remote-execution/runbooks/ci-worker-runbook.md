@@ -51,7 +51,7 @@ hosts:
       class: beelink-ser,
       os: linux,
       status: onboarding,
-      notes: "4 TB; being set up as a Linux worker + Buildkite agents (no hub role)",
+      notes: "4 TB; Linux worker (24 slots) + Buildkite agents + CAS-only big-blob shard (3 TB), no scheduler",
     }
 ---
 
@@ -137,13 +137,13 @@ Common to every Mac:
 
 ### Linux hosts
 
-| Host             | Hardware                                                                                   | Role                                                  | Worker slots               | Store cap | Worker data                             | Hub address in worker config | Buildkite agents               |
-| ---------------- | ------------------------------------------------------------------------------------------ | ----------------------------------------------------- | -------------------------- | --------- | --------------------------------------- | ---------------------------- | ------------------------------ |
-| `headcrash`      | Beelink SER (Ryzen AI 9 HX 470, 24 threads, ~61 GiB usable with a 512 MB UMA frame buffer) | Hub (system unit) + Linux worker + Prometheus/Grafana | 16                         | 150 GB    | `/mnt/ssd/nativelink-linux-worker/v1.8` | `127.0.0.1`                  | `headcrash-1`, `headcrash-2`   |
-| `empiricist`     | Beelink SER (AMD), 57 GiB                                                                  | Linux worker + agents                                 | 20                         | 150 GB    | `~/nativelink/worker-v1.8`              | `rbe.local`                  | `empiricist-1`, `empiricist-2` |
-| `zoologist`      | Intel NUC11PAHi5, 14 GiB                                                                   | Linux worker + agent                                  | 3                          | 150 GB    | `~/nativelink/worker-v1.8`              | `rbe.local`                  | `zoologist-1`                  |
-| `diziet`         | Intel NUC11PAHi5                                                                           | Linux worker + agent                                  | 2                          | 150 GB    | `~/nativelink/worker-v1.8`              | `rbe.local`                  | `diziet-1`                     |
-| `ethicsgradient` | Beelink SER (AMD), 4 TB                                                                    | Being onboarded (2026-12-09): Linux worker + agents   | 24 (J14 36G/40G exception) | 150 GB    | to be chosen (F7)                       | `rbe.local`                  | to be set (I table)            |
+| Host             | Hardware                                                                                   | Role                                                       | Worker slots               | Store cap               | Worker data                                                                                     | Hub address in worker config | Buildkite agents               |
+| ---------------- | ------------------------------------------------------------------------------------------ | ---------------------------------------------------------- | -------------------------- | ----------------------- | ----------------------------------------------------------------------------------------------- | ---------------------------- | ------------------------------ |
+| `headcrash`      | Beelink SER (Ryzen AI 9 HX 470, 24 threads, ~61 GiB usable with a 512 MB UMA frame buffer) | Hub (system unit) + Linux worker + Prometheus/Grafana      | 16                         | 150 GB                  | `/mnt/ssd/nativelink-linux-worker/v1.8`                                                         | `127.0.0.1`                  | `headcrash-1`, `headcrash-2`   |
+| `empiricist`     | Beelink SER (AMD), 57 GiB                                                                  | Linux worker + agents                                      | 20                         | 150 GB                  | `~/nativelink/worker-v1.8`                                                                      | `rbe.local`                  | `empiricist-1`, `empiricist-2` |
+| `zoologist`      | Intel NUC11PAHi5, 14 GiB                                                                   | Linux worker + agent                                       | 3                          | 150 GB                  | `~/nativelink/worker-v1.8`                                                                      | `rbe.local`                  | `zoologist-1`                  |
+| `diziet`         | Intel NUC11PAHi5                                                                           | Linux worker + agent                                       | 2                          | 150 GB                  | `~/nativelink/worker-v1.8`                                                                      | `rbe.local`                  | `diziet-1`                     |
+| `ethicsgradient` | Beelink SER (AMD), 4 TB                                                                    | Linux worker + agents + CAS-only shard (hub depends on it) | 24 (J14 36G/40G exception) | 150 GB worker; 3 TB CAS | worker `/mnt/ssd/nativelink-linux-worker/v1.8`; CAS `/mnt/ssd/nativelink-cas/v1.8` (port 50051) | `rbe.local`                  | to be set (I table)            |
 
 Common to every Linux host:
 
@@ -2716,6 +2716,101 @@ Cause: macOS security-assesses the first execution of every new executable, and 
 Fix, on the named Mac (Screen Sharing): System Settings › Privacy & Security › Developer Tools › **+** › ⌘⇧G › `/Users/brianduff/nativelink/nativelink` › switch on, then restart the worker with `launchctl kickstart -k gui/$(id -u)/com.brianduff.nativelink`. Re-run the check from J5 item 1 step 6 to confirm; it does not need a new rollout.
 
 What the rollout check does: after each Mac's deploy has gone healthy, it runs a batch of 100 freshly written, uniquely signed executables as an action on that exact worker and compares the `syspolicyd` plus `XprotectService` CPU time. More than 10 ms of net daemon CPU per executable (best of three attempts) means assessments are still running. The deploy is not rolled back and the other hosts still roll out; the step then fails and annotates the build. A Mac whose measurement cannot be taken (no `ps` output, `syspolicyd` restarted mid-measurement, the batch action failed) fails the same way, with that reason in the log, rather than being skipped. If the annotation appears on the first release after a grant, the grant did not survive the binary replacement: re-grant and restart as above, and check that `codesign -dv ~/nativelink/nativelink` still shows `TeamIdentifier=6ZYE3S7J62` and identifier `com.brianduff.nativelink`.
+
+### N9. CAS-server role on ethicsgradient
+
+`ethicsgradient` also runs a CAS-only NativeLink for the hub's remote big-blob shard. It has no scheduler, worker API, action cache or execution service. Its declaration is the `cas_servers` entry in `tools/remote-execution/nativelink/release/hosts.json`, separate from the host's worker entry. The hub reaches it over the same 10GbE LAN as headcrash:
+
+| Field       | Value                          |
+| ----------- | ------------------------------ |
+| `host`      | `ethicsgradient`               |
+| `data`      | `/mnt/ssd/nativelink-cas/v1.8` |
+| `max_bytes` | 3,000,000,000,000 (3.0 TB)     |
+| `port`      | 50051                          |
+
+The role uses the hub-patched binary (`hub/nativelink` in the Linux release bundle), config `~/nativelink-cas/cas.json5`, and unit `~/.config/systemd/user/nativelink-cas.service`. The renderer sets the unit's `MemoryHigh` to 4G and `MemoryMax` to 6G. The worker stays `~/nativelink/nativelink` and `nativelink-worker.service`. Neither unit restarts the other: an ordinary N1 worker rollout never changes this role, and a CAS change uses the explicit `deploy-cas` command below.
+
+#### Disk budget and first-time setup
+
+Measured 2026-12-10: `/mnt/ssd` is a 4 TB Samsung 990 PRO with a 3.6 TB filesystem and 184 GB used — worker CAS/work 141 GB (capped at 150 GB), bazel 31 GB, Buildkite 14 GB. The 3.0 TB CAS cap leaves room for those existing consumers and their growth, the staging area (up to four 512 MiB compressed uploads plus temporary writes), and free-space headroom. Re-measure before setup and before any later cap increase; do not assume a compression ratio. Keep at least 5% free after all reservations.
+
+On the laptop, download `linux-x86_64.tar.gz` and its `.sha256` from an approved release build into `~/Downloads/nativelink-release`, then copy them to the host and unpack as `bduff`. The version below must be the selected release's directory name.
+
+```sh
+scp ~/Downloads/nativelink-release/linux-x86_64.tar.gz{,.sha256} ethicsgradient:nativelink-download/
+ssh ethicsgradient
+cd ~/nativelink-download
+sha256sum -c linux-x86_64.tar.gz.sha256
+version='<build>-<commit>'
+mkdir -p ~/nativelink-cas/releases
+python3 -B ~/mono-re/tools/remote-execution/nativelink/release/bundle.py unpack \
+  linux-x86_64.tar.gz "$(cut -d' ' -f1 linux-x86_64.tar.gz.sha256)" \
+  "$HOME/nativelink-cas/releases/$version"
+"$HOME/nativelink-cas/releases/$version/hub/nativelink" --version
+# Must report nativelink 1.8.6+compressed-restart.duration-buckets.zstd-at-rest.
+```
+
+Check the mount and budget, then create the dedicated namespaces. The content, temp and staging directories must be on the same filesystem so an upload commits by rename. They must be new and empty; never point them at the worker's raw CAS or copy another store into them.
+
+```sh
+findmnt /mnt/ssd
+df -B1 /mnt/ssd
+du -sxB1 /mnt/ssd/*
+mkdir -p /mnt/ssd/nativelink-cas/v1.8 ~/nativelink-cas
+release="$HOME/nativelink-cas/releases/<build>-<commit>"
+install -m 755 "$release/hub/nativelink" "$HOME/nativelink-cas/nativelink"
+install -m 644 "$release/cas/ethicsgradient/cas.json5" "$HOME/nativelink-cas/cas.json5"
+install -D -m 644 "$release/cas/ethicsgradient/service" \
+  "$HOME/.config/systemd/user/nativelink-cas.service"
+systemctl --user daemon-reload
+systemctl --user enable --now nativelink-cas.service
+systemctl --user status nativelink-cas.service
+```
+
+The first `deploy-cas` after this manual setup snapshots the installed baseline as the rollback target.
+
+#### Health
+
+Run the probe on the host. It writes a probe blob, reads it back and requires `FindMissingBlobs` to report it present. It does not use the scheduler or need the worker to be registered:
+
+```sh
+"$HOME/nativelink-cas/releases/<build>-<commit>/release-probe" cas http://127.0.0.1:50051
+curl -fsS http://127.0.0.1:50051/status
+journalctl --user --unit nativelink-cas.service --since '-15 min'
+```
+
+`cas_preflight` checks the rendered role against `hosts.json`, the data mount and the active unit without draining anything:
+
+```sh
+python3 -B "$HOME/nativelink-cas/releases/<build>-<commit>/runtime/install.py" \
+  cas_preflight "$HOME/nativelink-cas/releases/<build>-<commit>" ethicsgradient 6ZYE3S7J62
+```
+
+#### Changing the role and rollback
+
+A release changes the CAS role only through an explicit command from headcrash as `nativelink-publisher`; the worker rollout never restarts it. `deploy-cas` preflights all selected roles first, then snapshots, restarts and health-checks each one:
+
+```sh
+sudo -u nativelink-publisher -H python3 -B \
+  /absolute/mono/tools/remote-execution/nativelink/release/controller.py deploy-cas \
+  --artifacts /absolute/mono/nativelink-artifacts/<build>-<commit> \
+  --host ethicsgradient \
+  --identity /tmp/nl-creds/nativelink-key \
+  --known-hosts /tmp/nl-creds/nativelink-known-hosts --team 6ZYE3S7J62
+```
+
+To restore the recorded previous installation (the pending candidate if a rollout was interrupted, otherwise the last deployed snapshot), run `rollback-cas`. `--release` names the installed CAS release directory whose runtime performs the rollback, normally the current one:
+
+```sh
+sudo -u nativelink-publisher -H python3 -B \
+  /absolute/mono/tools/remote-execution/nativelink/release/controller.py rollback-cas \
+  --host ethicsgradient \
+  --release /home/bduff/nativelink-cas/releases/<build>-<commit> \
+  --identity /tmp/nl-creds/nativelink-key \
+  --known-hosts /tmp/nl-creds/nativelink-known-hosts --team 6ZYE3S7J62
+```
+
+A CAS restart interrupts shard reads and writes. Coordinate role changes with the hub, and never delete the CAS namespace as a rollback step. The hub's sharded big-blob configuration depends on this role: bring the role up and verify it before changing the hub, and keep the hub's local big-blob partition available until the shard has proven itself.
 
 ## O. Open remediation (current hosts)
 

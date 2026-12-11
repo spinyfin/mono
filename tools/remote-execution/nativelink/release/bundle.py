@@ -68,7 +68,7 @@ def unpack(archive, checksum, destination):
 
 
 def pack(repo, binaries, output, version, platform):
-    from config import inventory, render
+    from config import inventory, render, render_cas_server
 
     source = repo / "tools/remote-execution/nativelink"
     fleet = inventory(source / "release/hosts.json")
@@ -93,6 +93,15 @@ def pack(repo, binaries, output, version, platform):
         (root / "signer").mkdir()
         for name in ("sign-boss-app.sh", "sign-standalone-tool.sh"):
             shutil.copy2(repo / "tools/boss/installer" / name, root / "signer" / name)
+        for role in fleet.get("cas_servers", []):
+            host = next(h for h in fleet["hosts"] if h["name"] == role["host"])
+            if host["platform"] == platform:
+                # CAS roles use the hub-patched binary above; only the
+                # rendered config and unit live in the role's directory.
+                directory = root / "cas" / host["name"]
+                directory.mkdir(parents=True)
+                for name, data in render_cas_server(role, source).items():
+                    (directory / name).write_bytes(data)
         for host in fleet["hosts"]:
             if host["platform"] == platform:
                 directory = root / "hosts" / host["name"]

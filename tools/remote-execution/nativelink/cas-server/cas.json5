@@ -1,0 +1,55 @@
+// CAS-only NativeLink for a hub's remote big-blob shard.
+//
+// Rendered by release/config.py from the host's cas_servers entry in
+// release/hosts.json. It runs no scheduling or action processing: the hub
+// owns those. It serves only the CAS and ByteStream APIs that a remote
+// shard needs.
+//
+// The store layout mirrors hub.json5 exactly: the zstd compression store is
+// the immediate CAS/ByteStream store, so a compressed upload can be stored
+// as-is and a complete compressed read can be served byte-for-byte. The
+// backend is a dedicated, empty filesystem namespace; never point it at a
+// raw CAS directory or share it with another writer.
+{
+  stores: [
+    {
+      name: "CAS_MAIN_STORE",
+      compression: {
+        compression_algorithm: {
+          zstd: {
+            temp_path: "@@CAS_DATA@@/cas-zstd-stage-v1",
+            // Preserve uploaded frames; identity uploads encode once at level 3.
+            compression_level: 3,
+            // Required and positive: a store with 0 refuses to construct.
+            max_compressed_upload_size: "512MiB",
+            max_recompression_size: 0,
+          },
+        },
+        backend: {
+          filesystem: {
+            content_path: "@@CAS_DATA@@/cas-zstd-content-v1",
+            temp_path: "@@CAS_DATA@@/cas-zstd-tmp-v1",
+            eviction_policy: { max_bytes: 0 },
+          },
+        },
+      },
+    },
+  ],
+  servers: [
+    {
+      name: "cas",
+      // No authentication: anything that can reach this port can read and
+      // write the CAS. It is for the hub over the trusted CI LAN only.
+      listener: { http: { socket_address: "0.0.0.0:@@CAS_PORT@@" } },
+      services: {
+        cas: [{ cas_store: "CAS_MAIN_STORE" }],
+        bytestream: [{ cas_store: "CAS_MAIN_STORE" }],
+        capabilities: [{ remote_cache_compression: true }],
+        // /status on the CAS port. The release health check also writes,
+        // reads and locates a probe blob through the CAS API.
+        health: {},
+      },
+    },
+  ],
+  global: { max_open_files: 24576 },
+}

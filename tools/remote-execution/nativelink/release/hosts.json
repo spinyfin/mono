@@ -2,6 +2,14 @@
   "hub": "headcrash",
   "controller_user": "nativelink-publisher",
   "admin": "http://127.0.0.1:50071",
+  "cas_servers": [
+    {
+      "host": "ethicsgradient",
+      "data": "/mnt/ssd/nativelink-cas/v1.8",
+      "max_bytes": 3000000000000,
+      "port": 50051
+    }
+  ],
   "hosts": [
     {
       "name": "anaplian",

@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 
 from bundle import digest, unpack, verify
-from config import capacity, inventory
+from config import CAS_ROOT, capacity, inventory
 from health import Scheduler, registration_slots
 from developer_tools import FIX as DEVELOPER_TOOLS_FIX
 from install import DEVELOPER_TOOLS_EXIT_CODE, RESTORED_EXIT_CODE, save
@@ -69,8 +69,8 @@ class Transport:
             "python3", "-B", str(release / "runtime/install.py"), "grant_local_network",
             str(release), host["name"], team])])
 
-    def stage(self, host, archive, release, bootstrap):
-        root = Path(host["home"]) / "nativelink"
+    def stage(self, host, archive, release, bootstrap, root_name="nativelink"):
+        root = Path(host["home"]) / root_name
         destination = root / "releases" / release
         incoming = root / "release-incoming"
         self.command(host, ["mkdir", "-p", incoming])
@@ -79,6 +79,9 @@ class Transport:
         self.command(host, ["python3", "-B", incoming / "bundle.py", "unpack", incoming / "bundle.tar.gz",
                             digest(archive), destination])
         return destination
+
+    def stage_cas(self, host, archive, release, bootstrap):
+        return self.stage(host, archive, release, bootstrap, root_name=CAS_ROOT)
 
     def install(self, host, command, release, team, pending_release=None):
         args = ["python3", "-B", release / "runtime/install.py", command,
@@ -93,6 +96,20 @@ class Transport:
                     f"Deploy failed on {host['name']} and restored the previous worker") from error
             if command in ("deploy", "check_developer_tools") and error.returncode == DEVELOPER_TOOLS_EXIT_CODE:
                 raise DeveloperToolsFailed(host["name"]) from error
+            raise
+
+    def install_cas(self, host, command, release, team, pending_release=None):
+        """Run a CAS-role operation. It has no scheduler tunnel or worker API."""
+        args = ["python3", "-B", release / "runtime/install.py", f"cas_{command}",
+                release, host["name"], team]
+        if pending_release and pending_release != release:
+            args += ["--pending-release", pending_release]
+        try:
+            self.command(host, args)
+        except subprocess.CalledProcessError as error:
+            if command == "deploy" and error.returncode == RESTORED_EXIT_CODE:
+                raise DeployRestoredError(
+                    f"CAS deploy failed on {host['name']} and restored the previous role") from error
             raise
 
 
@@ -179,6 +196,84 @@ def annotate_developer_tools(hosts):
         print(f"Could not write the build annotation: {error}", flush=True)
 
 
+def cas_roles(fleet, name=None):
+    roles = fleet.get("cas_servers", [])
+    if name is not None:
+        roles = [r for r in roles if r["host"] == name]
+        if not roles:
+            raise ValueError(f"No CAS server role declared for {name}")
+    if not roles:
+        raise ValueError("No CAS server roles declared in hosts.json")
+    return roles
+
+
+def cas_rollout(fleet, roles, releases, transport, team, state_path):
+    """Deploy CAS roles explicitly; no scheduler registration is involved.
+
+    A normal worker `rollout` never calls this. Restarting a host's worker
+    therefore cannot restart its CAS role.
+    """
+    if state_path.exists():
+        raise RuntimeError(f"Interrupted CAS rollout recorded in {state_path}; roll back first")
+    hosts = {h["name"]: h for h in fleet["hosts"]}
+    for role in roles:
+        transport.install_cas(hosts[role["host"]], "preflight",
+                              releases[role["host"]], team)
+    for role in roles:
+        host = hosts[role["host"]]
+        release = releases[role["host"]]
+        save(state_path, {"host": host["name"], "release": str(release)})
+        print(f"--- Deploying CAS role {host['name']} from {release}", flush=True)
+        try:
+            transport.install_cas(host, "deploy", release, team)
+        except DeployRestoredError:
+            state_path.unlink(missing_ok=True)
+            raise
+        state_path.unlink()
+
+
+def rollback_cas(fleet, args, transport, state_path):
+    pending = json.loads(state_path.read_text()) if state_path.exists() else None
+    name = args.host or (pending or {}).get("host")
+    if not name:
+        raise ValueError("No pending CAS rollout recorded; pass --host and --release")
+    role = next((r for r in fleet.get("cas_servers", []) if r["host"] == name), None)
+    if not role:
+        raise ValueError(f"No CAS server role declared for {name}")
+    host = next(h for h in fleet["hosts"] if h["name"] == name)
+    if pending and pending["host"] != name:
+        raise RuntimeError("Recover the pending CAS role before touching another")
+    release = args.release or (pending or {}).get("release")
+    if not release:
+        raise ValueError("--release is required when no interrupted CAS rollout exists")
+    path = Path(release)
+    if path.parent != Path(host["home"]) / CAS_ROOT / "releases":
+        raise ValueError("CAS rollback must name an installed CAS release directory")
+    pending_release = Path(pending["release"]) if pending else None
+    transport.install_cas(host, "recover_pending" if pending else "rollback",
+                          path, args.team, pending_release=pending_release)
+    if pending:
+        state_path.unlink()
+
+
+def unpack_release_artifacts(fleet, artifacts, temp):
+    version = None
+    for platform in sorted({h["platform"] for h in fleet["hosts"]}):
+        archive = artifacts / f"{platform}.tar.gz"
+        checksum = archive.with_suffix(".gz.sha256").read_text().split()[0]
+        root = Path(temp) / platform
+        unpack(archive, checksum, root)
+        manifest = verify(root)
+        if manifest["version"] != artifacts.name:
+            raise RuntimeError("Artifact version differs from selected release directory")
+        if manifest["platform"] != platform or (version and version != manifest["version"]):
+            raise RuntimeError("Release platforms/versions do not match")
+        version = manifest["version"]
+        if inventory(root / "hosts.json") != fleet:
+            raise RuntimeError("Artifact inventory differs from controller checkout")
+    return version
+
+
 def controller_state_dir(fleet):
     if socket.gethostname().split(".")[0] != fleet["hub"]:
         raise RuntimeError(f"Run the controller on the NativeLink hub ({fleet['hub']})")
@@ -240,7 +335,7 @@ def check_developer_tools(fleet, args, transport):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("deploy", "rollback", "grant-local-network",
-                                           "check-developer-tools"))
+                                           "check-developer-tools", "deploy-cas", "rollback-cas"))
     parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--host")
     parser.add_argument("--release", help="Installed version directory for one-host rollback or recovery")
@@ -267,11 +362,14 @@ def main(argv=None):
         return
     state_dir = controller_state_dir(fleet)
     state_dir.mkdir(exist_ok=True)
-    state_path = state_dir / "pending.json"
+    cas_command = args.command in ("deploy-cas", "rollback-cas")
+    state_path = state_dir / ("cas-pending.json" if cas_command else "pending.json")
     with (state_dir / "fleet.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         transport = Transport(args.identity, args.known_hosts)
-        scheduler = Scheduler(fleet["admin"])
+        if args.command == "rollback-cas":
+            rollback_cas(fleet, args, transport, state_path)
+            return
         if args.command == "rollback":
             rollback_host(fleet, args, transport, state_path)
             return
@@ -281,26 +379,25 @@ def main(argv=None):
         if not args.artifacts:
             raise ValueError("--artifacts is required")
         if state_path.exists():
-            raise RuntimeError("Recover pending host before staging another release")
-        releases = {}
-        version = None
+            raise RuntimeError("Recover the pending installation before staging another release")
         with tempfile.TemporaryDirectory(dir=state_dir) as temp:
-            for platform in sorted({h["platform"] for h in fleet["hosts"]}):
-                archive = args.artifacts / f"{platform}.tar.gz"
-                checksum = archive.with_suffix(".gz.sha256").read_text().split()[0]
-                root = Path(temp) / platform
-                unpack(archive, checksum, root)
-                manifest = verify(root)
-                if manifest["version"] != args.artifacts.name:
-                    raise RuntimeError("Artifact version differs from selected release directory")
-                if manifest["platform"] != platform or (version and version != manifest["version"]):
-                    raise RuntimeError("Release platforms/versions do not match")
-                version = manifest["version"]
-                if inventory(root / "hosts.json") != fleet:
-                    raise RuntimeError("Artifact inventory differs from controller checkout")
+            version = unpack_release_artifacts(fleet, args.artifacts, temp)
+            if args.command == "deploy-cas":
+                roles = cas_roles(fleet, args.host)
+                hosts = {h["name"]: h for h in fleet["hosts"]}
+                releases = {}
+                for role in roles:
+                    host = hosts[role["host"]]
+                    archive = args.artifacts / f"{host['platform']}.tar.gz"
+                    releases[host["name"]] = transport.stage_cas(
+                        host, archive, version, Path(__file__).with_name("bundle.py"))
+                cas_rollout(fleet, roles, releases, transport, args.team, state_path)
+                return
+            scheduler = Scheduler(fleet["admin"])
             hosts = copy.deepcopy(fleet["hosts"])
             annotate_installed_slots(hosts, transport)
             fleet_ready(scheduler, hosts)
+            releases = {}
             for host in hosts:
                 archive = args.artifacts / f"{host['platform']}.tar.gz"
                 releases[host["name"]] = transport.stage(
