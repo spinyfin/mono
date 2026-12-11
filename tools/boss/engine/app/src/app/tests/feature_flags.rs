@@ -548,3 +548,34 @@ async fn flag_cleanup_app_local_value_is_required_and_used_only_for_the_watchdog
         }
     ));
 }
+
+#[tokio::test]
+async fn experiment_state_request_returns_the_complete_committed_pair() {
+    let (state, _dir) = test_server_state();
+    let sink = make_session_sink();
+    for (mode, expected) in [
+        ("off", (false, true)),
+        ("split", (true, true)),
+        ("all", (true, false)),
+        ("off", (false, false)),
+    ] {
+        crate::app::engine_meta::handle_set_experiment_state(
+            dispatch(&state, &sink, mode),
+            FrontendRequest::SetExperimentState {
+                name: "containing_project_slim".into(),
+                state: mode.into(),
+            },
+        )
+        .await;
+        let FrontendEvent::FeatureFlagsList { flags, .. } = next_event(&sink, mode).await else {
+            panic!("expected committed flags snapshot");
+        };
+        assert_eq!(
+            (
+                find(&flags, "containing_project_slim").enabled,
+                find(&flags, "containing_project_slim_ab_split").enabled
+            ),
+            expected
+        );
+    }
+}

@@ -416,6 +416,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::SetDriverTrafficSplit { .. } => {
             on_heap(|| engine_meta::handle_set_driver_traffic_split(ctx, r))
         }
+        r @ FrontendRequest::SetExperimentState { .. } => on_heap(|| engine_meta::handle_set_experiment_state(ctx, r)),
         r @ FrontendRequest::SetFeatureFlag { .. } => on_heap(|| engine_meta::handle_set_feature_flag(ctx, r)),
         r @ FrontendRequest::SetHostEnabled { .. } => on_heap(|| hosts::handle_set_host_enabled(ctx, r)),
         r @ FrontendRequest::SetLiveStatusEnabled { .. } => {

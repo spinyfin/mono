@@ -259,6 +259,7 @@ final class EngineReconnectIntegrationTests: XCTestCase {
                 "target": ["column": "doing"], "idempotency_token": UUID().uuidString,
                 "run_id": "missing", "expected_spawn_token": "missing",
             ]
+            if kind == "set_experiment_state" { payload["state"] = "off" }
             if kind == "add_host" { payload["id"] = "local" }
             if kind == "answer_operator_question" { payload["answer"] = ["kind": "yes_no", "value": false] }
             XCTAssertTrue(EngineClient.isRetainable(payload), kind)

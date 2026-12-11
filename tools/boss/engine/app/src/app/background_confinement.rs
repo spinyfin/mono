@@ -39,6 +39,7 @@ impl ServerState {
             request,
             R::FeatureFlagCleanup { .. }
                 | R::SetFeatureFlag { .. }
+                | R::SetExperimentState { .. }
                 | R::UnsetFeatureFlag { .. }
                 | R::SetDriverTrafficSplit { .. }
                 | R::SetCodexSolPercentage { .. }

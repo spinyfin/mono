@@ -537,6 +537,13 @@ macro_rules! remaining_requests {
                 split: DriverTrafficSplit,
             },
 
+            /// Set an experiment's existing flag pair atomically. Replies with
+            /// `FeatureFlagsList`, including effective lane/prerequisite status.
+            SetExperimentState {
+                name: String,
+                state: String,
+            },
+
             /// Toggle one feature flag on or off. The engine updates the
             /// in-memory map and rewrites the on-disk file atomically; the
             /// new value is visible to consumer-side `is_enabled` calls the

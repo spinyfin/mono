@@ -13,6 +13,7 @@ enum BossFeatureFlagsCapture {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let model = ChatViewModel(paths: BossEnginePaths.production())
         model.featureFlags = fixtureFlags
+        model.featureFlagExperiments = [ExperimentListEntry(key: "ci_fix_standard_tier", state: "split", lane: "worker_prompt")]
         let cleanupState = ProcessInfo.processInfo.arguments.first {
             $0.hasPrefix("--capture-flag-cleanup=")
         }.map { String($0.dropFirst("--capture-flag-cleanup=".count)) }
@@ -33,6 +34,18 @@ enum BossFeatureFlagsCapture {
                     productID: "boss"
                 )
             }
+        }
+        if let status = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--capture-experiment-status=") }) {
+            let waiting = status.hasSuffix("waiting")
+            model.featureFlags = model.featureFlags.map { flag in
+                guard flag.name == "ci_fix_standard_tier" || (waiting && flag.name == "token_experiments") else { return flag }
+                return FeatureFlag(name: flag.name, description: flag.description, category: flag.category,
+                                   defaultEnabled: flag.defaultEnabled, enabled: flag.name == "ci_fix_standard_tier", capabilityPresent: flag.capabilityPresent)
+            }
+            model.featureFlagExperiments = [ExperimentListEntry(
+                key: "ci_fix_standard_tier", state: waiting ? "off" : "held", lane: "worker_prompt",
+                heldBy: waiting ? nil : "blocking_waits"
+            )]
         }
         let query = FeatureFlagFilter.Query(text: "ci fix")
         let matched = FeatureFlagFilter.matching(model.featureFlags, query: query)

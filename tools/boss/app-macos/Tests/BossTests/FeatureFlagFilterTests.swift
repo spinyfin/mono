@@ -3,6 +3,71 @@ import XCTest
 
 final class FeatureFlagFilterTests: XCTestCase {
     @MainActor
+    func testExperimentPairIsOneItemEvenWhenOnlySplitMatches() {
+        let pair = BossFeatureFlagsCapture.fixtureFlags.filter { $0.name.hasPrefix("ci_fix_standard_tier") }
+        let experiments = [ExperimentListEntry(key: "ci_fix_standard_tier", state: "split")]
+        XCTAssertEqual(FeatureFlagFilter.items(pair, experiments: experiments,
+                                             query: .init(text: "ab_split")).map(\.name), ["ci_fix_standard_tier"])
+        XCTAssertEqual(FeatureFlagFilter.items(flags, experiments: [], query: .init()), flags)
+        let flag = FeatureFlag(name: "ci_fix_standard_tier", description: "", category: "experiments",
+                               defaultEnabled: false, enabled: true, capabilityPresent: nil)
+        XCTAssertEqual(FeatureFlagExperimentState.selection(flag: flag, flags: pair), "split")
+        let off = FeatureFlag(name: flag.name, description: flag.description, category: flag.category,
+                              defaultEnabled: false, enabled: false, capabilityPresent: nil)
+        XCTAssertEqual(FeatureFlagExperimentState.selection(flag: off, flags: pair), "off")
+        XCTAssertEqual(FeatureFlagExperimentState.selection(flag: flag, flags: [flag]), "all")
+    }
+
+    func testEffectiveExperimentStatusExplainsHeldAndWaiting() {
+        XCTAssertEqual(FeatureFlagExperimentState.status(.init(key: "example", state: "held", heldBy: "other")),
+                       "held by other")
+        XCTAssertEqual(FeatureFlagExperimentState.status(.init(key: "example", state: "waiting", waitingOn: ["token_experiments"])),
+                       "waiting on token_experiments")
+    }
+
+    func testExperimentOptionsMapToRequestsAndRespectSplitSupport() {
+        XCTAssertEqual(FeatureFlagExperimentState.options(splits: true).map(\.requestState), ["off", "split", "all"])
+        XCTAssertEqual(FeatureFlagExperimentState.options(splits: false).map(\.requestState), ["off", "all"])
+        XCTAssertEqual(FeatureFlagExperimentState.Mode.off.label, "Off")
+        XCTAssertEqual(FeatureFlagExperimentState.Mode.split.label, "A/B")
+        XCTAssertEqual(FeatureFlagExperimentState.Mode.all.label, "On")
+    }
+
+    private func setting(_ flag: FeatureFlag, enabled: Bool) -> FeatureFlag {
+        FeatureFlag(name: flag.name, description: flag.description, category: flag.category,
+                    defaultEnabled: flag.defaultEnabled, enabled: enabled, capabilityPresent: flag.capabilityPresent)
+    }
+
+    func testMasterSwitchExplainsEnabledExperimentReportedOff() {
+        var loaded = flags
+        loaded[1] = setting(loaded[1], enabled: true)
+        loaded[3] = setting(loaded[3], enabled: false)
+        let entry = ExperimentListEntry(key: "ci_fix_standard_tier", state: "off")
+        XCTAssertEqual(FeatureFlagExperimentState.status(entry, flags: loaded), "waiting on token_experiments")
+        loaded[1] = setting(loaded[1], enabled: false)
+        XCTAssertEqual(FeatureFlagExperimentState.status(entry, flags: loaded), "Off · no work receives treatment")
+        loaded[1] = setting(loaded[1], enabled: true)
+        loaded[3] = setting(loaded[3], enabled: true)
+        XCTAssertEqual(FeatureFlagExperimentState.status(entry, flags: loaded), "Off · no work receives treatment")
+    }
+
+    func testGroupedOverrideAndTextCanMatchDifferentMembers() {
+        var loaded = flags
+        loaded[1] = setting(loaded[1], enabled: true)
+        let experiments = [ExperimentListEntry(key: "ci_fix_standard_tier", state: "split", splits: true)]
+        XCTAssertEqual(FeatureFlagFilter.items(loaded, experiments: experiments,
+                                             query: .init(text: "ab_split", overriddenOnly: true)).map(\.name),
+                       ["ci_fix_standard_tier"])
+        loaded[1] = setting(loaded[1], enabled: false)
+        XCTAssertTrue(FeatureFlagFilter.items(loaded, experiments: experiments,
+                                             query: .init(text: "ab_split", overriddenOnly: true)).isEmpty)
+        loaded[2] = setting(loaded[2], enabled: false)
+        XCTAssertEqual(FeatureFlagFilter.items(loaded, experiments: experiments,
+                                             query: .init(text: "ci fix", overriddenOnly: true)).map(\.name),
+                       ["ci_fix_standard_tier"])
+    }
+
+    @MainActor
     func testCleanupRepliesAndErrorsBelongToTheirRequest() {
         let model = ChatViewModel(socketPath: "/tmp/boss-cleanup-replies-\(UUID().uuidString).sock")
         model.flagCleanupRequests["cleanup-request"] = "editorial_controls"

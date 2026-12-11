@@ -127,6 +127,27 @@ enum FeatureFlagFilter {
         flags.filter { matches($0, query: query) }
     }
 
+    /// Filter the pair as one item: a split-only match still reveals its experiment.
+    static func items(_ flags: [FeatureFlag], experiments: [ExperimentListEntry], query: Query) -> [FeatureFlag] {
+        return flags.filter { flag in
+            guard FlagCleanupPreview.experimentKey(forSplitFlag: flag.name, experiments: experiments) == nil else {
+                return false
+            }
+            guard experiments.contains(where: { $0.key == flag.name }) else {
+                return matches(flag, query: query)
+            }
+            let members = [flag] + flags.filter {
+                FlagCleanupPreview.experimentKey(forSplitFlag: $0.name, experiments: experiments) == flag.name
+            }
+            if query.overriddenOnly && !members.contains(where: { $0.enabled != $0.defaultEnabled }) {
+                return false
+            }
+            var textQuery = query
+            textQuery.overriddenOnly = false
+            return members.contains { matches($0, query: textQuery) }
+        }
+    }
+
     /// Header caption. Unfiltered keeps `"57 flags"`; a live filter
     /// becomes `"3 of 57 flags"`.
     static func countLabel(matched: Int, total: Int, filterActive: Bool) -> String {
