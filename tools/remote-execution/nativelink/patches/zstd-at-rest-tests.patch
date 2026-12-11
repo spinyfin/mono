@@ -2290,7 +2290,7 @@ new file mode 100644
 +    // Closing the first validator's input lets it unwind, remove its file, and
 +    // release admission. The already-waiting valid upload can then complete.
 +    stop.store(true, Ordering::Relaxed);
-+    tokio::time::timeout(Duration::from_secs(3), second_upload)
++    tokio::time::timeout(std::time::Duration::from_secs(3), second_upload)
 +        .await
 +        .expect("the second upload must acquire the slot after validator cleanup")?;
 +    while dir_entry_count(&temp) != 0 {
