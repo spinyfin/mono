@@ -3,9 +3,9 @@ use super::*;
 use std::collections::BTreeMap;
 
 pub use boss_engine_driver::DriverCredentialsUnavailable;
+pub use boss_engine_storage_values::attention_kinds::DRIVER_CREDENTIAL_ATTENTION_KIND;
 
 pub const DRIVER_CREDENTIAL_AVAILABILITY_FLAG: &str = "driver_credential_availability";
-pub const DRIVER_CREDENTIAL_ATTENTION_KIND: &str = "driver_credentials_unavailable";
 const KEY: &str = "driver_credential_failures";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
