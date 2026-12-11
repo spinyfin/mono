@@ -107,6 +107,7 @@ impl StubProbe {
 /// Sweep host that records `disarm_stopped_merge` and no-ops everything else.
 #[derive(Default)]
 pub struct NoopSweepHost {
+    pub size_eligible_family: Option<String>,
     pub disarms: AtomicUsize,
 }
 
@@ -179,7 +180,11 @@ impl PopulationRequests for NoopSweepHost {
     fn enqueue_from_merge(&self, _: &WorkDb, _: PopulationRequest) {}
 }
 
-impl crate::host::SweepHost for NoopSweepHost {}
+impl crate::host::SweepHost for NoopSweepHost {
+    fn post_merge_size_eligibility(&self, cycle_root_id: &str) -> bool {
+        self.size_eligible_family.as_deref() == Some(cycle_root_id)
+    }
+}
 
 impl LoopPasses for NoopSweepHost {
     fn start_passes(&self) -> Box<dyn SweepPasses> {

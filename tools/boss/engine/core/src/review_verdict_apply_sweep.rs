@@ -26,8 +26,8 @@ type CommentPoster = dyn Fn(&str, &str) -> Result<()> + Send + Sync;
 /// What the apply path needs from the feature flags, resolved above storage so the work database
 /// stays free of flag state.
 ///
-/// Today that is the `revision_gate_bar` experiment: how severe a finding in an always-on category
-/// must be to mint a revision, and the one PR comment that carries the findings below the bar.
+/// Resolves the pre-merge revision bar or the post-merge follow-up bar by batch phase.
+/// Only the pre-merge experiment posts a PR comment for findings below its bar.
 /// `Default` is no experiment: today's gate, and no comment.
 #[derive(Clone, Default)]
 pub struct ReviewVerdictExperiments {
@@ -51,9 +51,18 @@ impl ReviewVerdictExperiments {
         self
     }
 
-    fn revision_gate_bar(&self, cycle_root_id: &str) -> AlwaysOnCategoryBar {
+    fn severity_gate_bar(&self, cycle_root_id: &str, pre_merge: bool) -> AlwaysOnCategoryBar {
         self.feature_flags.as_ref().map_or(AlwaysOnCategoryBar::Any, |flags| {
-            boss_engine_completion::revision_gate_bar_for_family(flags, cycle_root_id)
+            if pre_merge {
+                boss_engine_completion::revision_gate_bar_for_family(flags, cycle_root_id)
+            } else {
+                let key = boss_feature_flags::POST_MERGE_FOLLOWUP_BAR_EXPERIMENT;
+                if flags.is_experiment_treated(key, crate::work::experiment_bucket(cycle_root_id, key)) {
+                    AlwaysOnCategoryBar::HighOrAbove
+                } else {
+                    AlwaysOnCategoryBar::Any
+                }
+            }
         })
     }
 
@@ -120,7 +129,7 @@ pub fn apply_review_verdict_proposal_with(
     } else {
         None
     };
-    let revision_gate_bar = experiments.revision_gate_bar(&inputs.cycle_root_id);
+    let severity_gate_bar = experiments.severity_gate_bar(&inputs.cycle_root_id, inputs.pre_merge);
     let applied = db.apply_observed_review_verdict_proposal_reporting_with_options(
         proposal_id,
         pr_checker,
@@ -129,7 +138,7 @@ pub fn apply_review_verdict_proposal_with(
             head_observation_generation,
             freshness,
             deletions,
-            revision_gate_bar,
+            severity_gate_bar,
         },
         experiments.keep_minor_review_fix(),
     )?;

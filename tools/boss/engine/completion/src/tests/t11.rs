@@ -861,7 +861,7 @@ async fn batch_verdict_applied_before_finalization_requests_reconcile_after_comp
             inputs,
             freshness: Some(crate::work::PreMergeTargetFreshness::Current),
             deletions: Some(vec![]),
-            revision_gate_bar: Default::default(),
+            severity_gate_bar: Default::default(),
         }
     };
     let applied = db

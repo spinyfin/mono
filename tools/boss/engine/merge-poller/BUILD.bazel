@@ -15,6 +15,7 @@ POLLER_DEPS = [
     "//tools/boss/engine/gh-invocation",
     "//tools/boss/engine/metrics",
     "//tools/boss/engine/observation-contracts",
+    "//tools/boss/engine/pr-review",
     "//tools/boss/engine/storage-values",
     "//tools/boss/engine/task-scope",
     "//tools/boss/engine/utils",

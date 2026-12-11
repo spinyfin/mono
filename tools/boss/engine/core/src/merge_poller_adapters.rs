@@ -584,6 +584,13 @@ impl PopulationRequests for CoreSweepHost {
 }
 
 impl boss_engine_merge_poller::SweepHost for CoreSweepHost {
+    fn post_merge_size_eligibility(&self, cycle_root_id: &str) -> bool {
+        let key = boss_feature_flags::POST_MERGE_SIZE_ELIGIBILITY_EXPERIMENT;
+        self.feature_flags
+            .as_ref()
+            .is_some_and(|flags| flags.is_experiment_treated(key, crate::work::experiment_bucket(cycle_root_id, key)))
+    }
+
     fn emit_merge_intent_audit(&self, work_db: &WorkDb) {
         if let Err(err) = work_db.emit_merge_intent_audit(crate::audit::record_merge_intent_event) {
             tracing::warn!(?err, "could not emit merge intent audit");
@@ -946,6 +953,31 @@ mod tests {
             verifier.requests.lock().unwrap().is_empty(),
             "production flag dispatch must not invoke the verifier when the flag is off"
         );
+    }
+
+    #[test]
+    fn post_merge_size_policy_uses_family_bucket_and_live_flags() {
+        use boss_engine_merge_poller::SweepHost;
+        let dir = tempfile::tempdir().unwrap();
+        let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
+        flags.load().unwrap();
+        let host = CoreSweepHost::with_remediation(None).with_feature_flags(flags.clone());
+        let key = boss_feature_flags::POST_MERGE_SIZE_ELIGIBILITY_EXPERIMENT;
+        for family in ["family-alpha", "family-beta", "family-gamma", "family-delta"] {
+            assert!(!host.post_merge_size_eligibility(family));
+        }
+        flags.set(key, true).unwrap();
+        for index in 0..100 {
+            let family = format!("family-{index}");
+            assert_eq!(
+                host.post_merge_size_eligibility(&family),
+                crate::work::experiment_bucket(&family, key) < 50
+            );
+        }
+        flags.set("post_merge_size_eligibility_ab_split", false).unwrap();
+        assert!(host.post_merge_size_eligibility("family-alpha"));
+        flags.set(boss_feature_flags::TOKEN_EXPERIMENTS_FLAG, false).unwrap();
+        assert!(!host.post_merge_size_eligibility("family-alpha"));
     }
 
     #[test]

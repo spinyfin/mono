@@ -241,7 +241,7 @@ fn verdict_apply_does_not_replace_a_head_the_poller_recorded_since() {
         inputs,
         freshness: Some(crate::work::PreMergeTargetFreshness::Current),
         deletions: Some(Vec::new()),
-        revision_gate_bar: Default::default(),
+        severity_gate_bar: Default::default(),
     };
     db.test_apply_observed_review_verdict_proposal_before_commit(&proposal, &checker_at(HEAD_B), observation, || {
         // The force-push restores a previously reviewed SHA after the live check.

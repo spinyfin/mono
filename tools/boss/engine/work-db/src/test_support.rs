@@ -154,7 +154,7 @@ pub fn apply_review_verdict_without_freshness(
             head_observation_generation: 0,
             freshness: None,
             deletions: Some(vec![]),
-            revision_gate_bar: Default::default(),
+            severity_gate_bar: Default::default(),
         },
     )
 }
