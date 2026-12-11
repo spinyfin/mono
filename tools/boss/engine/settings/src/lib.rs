@@ -501,7 +501,9 @@ impl SettingsStore {
     /// Return the explicitly persisted override for a registered string
     /// setting, or `None` when the setting is using its built-in default.
     pub fn get_string_override(&self, key: &str) -> Option<String> {
-        let _spec = STRING_REGISTRY.iter().find(|spec| spec.key == key)?;
+        if !Self::is_string_setting(key) {
+            return None;
+        }
         let guard = self.state.lock().expect("settings lock poisoned");
         guard.strings.get(key).cloned()
     }

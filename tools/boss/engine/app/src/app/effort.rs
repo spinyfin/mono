@@ -1,9 +1,9 @@
-//! `FrontendRequest` handlers — effort auditing and escalation recording.
+//! Effort auditing, escalation recording, and historical effort backfill.
 //!
-//! Split out of `app.rs`; each handler is dispatched from the
-//! `handle_frontend_connection` match. Pure structural move — no
-//! behavioural change. See [`super::Dispatch`] for the per-request
-//! context every handler receives.
+//! The `FrontendRequest` handlers are dispatched from
+//! `handle_frontend_connection`; see [`super::Dispatch`] for the per-request
+//! context they receive. This module also owns the one-time startup backfill
+//! that reconstructs historical execution effort from durable dispatch events.
 
 use super::*;
 
@@ -77,6 +77,40 @@ pub(super) async fn handle_record_effort_escalation(ctx: Dispatch, req: Frontend
     }
 }
 
+/// A successful spawn event is the only event that carries authoritative
+/// launch configuration. A later `pane_spawned` error does not describe a
+/// configuration the row could have been written from.
+fn is_successful_pane_spawn(event: &boss_dispatch_events::DispatchEvent) -> bool {
+    event.stage == boss_dispatch_events::Stage::PaneSpawned.as_str()
+        && event.outcome == boss_dispatch_events::Outcome::Ok.as_str()
+}
+
+fn spawn_config_object(
+    event: &boss_dispatch_events::DispatchEvent,
+) -> Option<&serde_json::Map<String, serde_json::Value>> {
+    if !is_successful_pane_spawn(event) {
+        return None;
+    }
+    event.details.get("spawn_config")?.as_object()
+}
+
+/// `record_execution_launch` preserves the first launch's driver/model,
+/// so only a spawn event with that exact pair is evidence for the
+/// row's persisted configuration. Missing model values match only missing
+/// model values; a different string never does.
+fn spawn_matches_execution(
+    event: &boss_dispatch_events::DispatchEvent,
+    execution_driver: &str,
+    execution_model: Option<&str>,
+) -> bool {
+    let Some(spawn) = spawn_config_object(event) else {
+        return false;
+    };
+    let driver = spawn.get("driver").and_then(|value| value.as_str());
+    let model = spawn.get("model").and_then(|value| value.as_str());
+    driver == Some(execution_driver) && model == execution_model
+}
+
 /// Extract exact `(effort_value, effort_source)` from a durable `pane_spawned`
 /// event's `details.spawn_config`. Never guesses `effort_value` from
 /// `effort_level`: returns `None` when exact spawn evidence is absent or
@@ -86,12 +120,7 @@ pub(crate) fn extract_spawn_effort_from_event(
     execution_kind: &str,
     registry: &boss_engine_driver::DriverRegistry,
 ) -> Option<(Option<String>, String)> {
-    if event.stage != boss_dispatch_events::Stage::PaneSpawned.as_str()
-        || event.outcome != boss_dispatch_events::Outcome::Ok.as_str()
-    {
-        return None;
-    }
-    let spawn = event.details.get("spawn_config")?.as_object()?;
+    let spawn = spawn_config_object(event)?;
     let explicit_source = spawn
         .get("effort_source")
         .and_then(|v| v.as_str())
@@ -103,7 +132,8 @@ pub(crate) fn extract_spawn_effort_from_event(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    // Case 1: event carries explicit `effort_source` (post-change events).
+    // Case 1: the event records effort_source directly (written by run.rs /
+    // progression_spawn.rs).
     if let Some(source) = explicit_source {
         let value = match (raw_effort_value, source) {
             (Some(v), _) => Some(v.to_owned()),
@@ -113,19 +143,21 @@ pub(crate) fn extract_spawn_effort_from_event(
         return Some((value, source.to_owned()));
     }
 
-    // Case 2: historical event with an exact recorded `effort_value`.
+    // Case 2: event without `effort_source` but with an exact recorded
+    // `effort_value`.
     if let Some(value) = raw_effort_value {
         let source = if execution_kind == "pr_review_guide" {
-            "review_guide_profile"
+            boss_engine_effort::EffortResolutionSource::ReviewGuideProfile.as_str()
         } else {
-            "dispatch_event"
+            boss_engine_effort::EffortResolutionSource::HistoricalDispatchEvent.as_str()
         };
         return Some((Some(value.to_owned()), source.to_owned()));
     }
 
-    // Case 3: historical event where `effort_value` was explicitly `null`.
-    // Only reconstruct when the key is present as null AND the registered
-    // driver/model unambiguously identifies `no_effort_knob` vs `driver_default`.
+    // Case 3: event without `effort_source` where `effort_value` was explicitly
+    // `null`. Only reconstruct when the key is present as null AND the
+    // registered driver/model unambiguously identifies `no_effort_knob` vs
+    // `driver_default`.
     if !matches!(spawn.get("effort_value"), Some(serde_json::Value::Null)) {
         return None;
     }
@@ -162,10 +194,11 @@ pub(crate) fn extract_spawn_effort_from_event(
     None
 }
 
-/// Idempotent startup backfill for `work_executions.(effort_value, effort_source)`
+/// One-time startup backfill for `work_executions.(effort_value, effort_source)`
 /// from durable `pane_spawned` events (`executions/<id>/dispatch.jsonl` first,
-/// then `dispatch-events/current.jsonl*` for any remaining candidates).
-/// Spawns the startup backfill as a background task and logs its outcome.
+/// then `dispatch-events/current.jsonl*` for candidates with no mirror event).
+/// A work-DB completion marker keeps rows without evidence from being
+/// rescanned on every engine start.
 pub(super) fn spawn_execution_effort_backfill(work_db: Arc<WorkDb>, dispatch_event_root: PathBuf) {
     boss_task_scope::spawn(async move {
         match boss_work_db::db_diagnostics::spawn_blocking(move || {
@@ -196,56 +229,96 @@ pub(super) fn spawn_execution_effort_backfill(work_db: Arc<WorkDb>, dispatch_eve
     });
 }
 
-/// Returns `(backfilled_count, remaining_unknown_count)`.
+/// Returns `(backfilled_count, remaining_unknown_count)`. On the first full
+/// pass, rows still lacking exact evidence stay NULL and a completion marker is
+/// recorded so later engine starts do not rescan the dispatch logs for them.
+/// Read errors leave the marker unset so the next startup retries those rows.
 pub(crate) fn backfill_execution_effort_from_dispatch_events(
     work_db: &WorkDb,
     dispatch_event_root: &Path,
 ) -> Result<(usize, usize)> {
+    if work_db.execution_effort_backfill_completed()? {
+        return Ok((0, 0));
+    }
     let candidates = work_db.list_executions_for_effort_backfill()?;
+    let candidate_count = candidates.len();
     if candidates.is_empty() {
+        work_db.mark_execution_effort_backfill_completed()?;
         return Ok((0, 0));
     }
     let registry = boss_engine_driver::DriverRegistry::default();
     let mut updated = 0usize;
-    let mut remaining: HashMap<String, String> = HashMap::new();
+    // Candidates with no matching successful pane_spawned in their per-execution
+    // mirror, keyed by execution id: (kind, driver, model).
+    let mut remaining: HashMap<String, (String, String, Option<String>)> = HashMap::new();
 
+    let mut read_errors = false;
     for candidate in candidates {
-        let matched = boss_dispatch_reader::read_execution(dispatch_event_root, &candidate.execution_id)
-            .ok()
-            .and_then(|read| {
-                read.events
-                    .iter()
-                    .find_map(|event| extract_spawn_effort_from_event(event, &candidate.kind, &registry))
-            });
-        if let Some((effort_value, effort_source)) = matched {
-            if work_db.backfill_execution_effort(&candidate.execution_id, effort_value.as_deref(), &effort_source)? {
+        let read = match boss_dispatch_reader::read_execution(dispatch_event_root, &candidate.execution_id) {
+            Ok(read) => read,
+            Err(err) => {
+                read_errors = true;
+                tracing::warn!(execution_id = %candidate.execution_id, ?err, "execution effort backfill: could not read mirror");
+                continue;
+            }
+        };
+        // The persisted tuple belongs to the first successful matching launch.
+        let first_spawn = read
+            .events
+            .iter()
+            .find(|event| spawn_matches_execution(event, &candidate.driver, candidate.model.as_deref()));
+        if let Some(event) = first_spawn {
+            if let Some((effort_value, effort_source)) =
+                extract_spawn_effort_from_event(event, &candidate.kind, &registry)
+                && work_db.backfill_execution_effort(
+                    &candidate.execution_id,
+                    effort_value.as_deref(),
+                    &effort_source,
+                )?
+            {
                 updated += 1;
             }
         } else {
-            remaining.insert(candidate.execution_id, candidate.kind);
+            remaining.insert(
+                candidate.execution_id,
+                (candidate.kind, candidate.driver, candidate.model),
+            );
         }
     }
 
-    if !remaining.is_empty()
-        && let Ok(current) = boss_dispatch_reader::read_current(dispatch_event_root)
-    {
+    if !remaining.is_empty() {
+        let current = match boss_dispatch_reader::read_current(dispatch_event_root) {
+            Ok(read) => read,
+            Err(err) => {
+                read_errors = true;
+                tracing::warn!(?err, "execution effort backfill: could not read flat stream");
+                boss_dispatch_reader::StreamRead::default()
+            }
+        };
+        // Rotated segments and the live stream are read oldest-first.
         for event in &current.events {
-            let Some(kind) = remaining.get(&event.execution_id) else {
+            let Some((kind, driver, model)) = remaining.get(&event.execution_id) else {
                 continue;
             };
-            if let Some((effort_value, effort_source)) = extract_spawn_effort_from_event(event, kind, &registry) {
-                if work_db.backfill_execution_effort(&event.execution_id, effort_value.as_deref(), &effort_source)? {
-                    updated += 1;
-                }
-                remaining.remove(&event.execution_id);
-                if remaining.is_empty() {
-                    break;
-                }
+            if !spawn_matches_execution(event, driver, model.as_deref()) {
+                continue;
+            }
+            if let Some((effort_value, effort_source)) = extract_spawn_effort_from_event(event, kind, &registry)
+                && work_db.backfill_execution_effort(&event.execution_id, effort_value.as_deref(), &effort_source)?
+            {
+                updated += 1;
+            }
+            remaining.remove(&event.execution_id);
+            if remaining.is_empty() {
+                break;
             }
         }
     }
 
-    Ok((updated, remaining.len()))
+    if !read_errors {
+        work_db.mark_execution_effort_backfill_completed()?;
+    }
+    Ok((updated, candidate_count.saturating_sub(updated)))
 }
 
 #[cfg(test)]
@@ -361,9 +434,111 @@ mod effort_backfill_tests {
         assert_eq!(read("exec_no_driver"), (None, None));
         drop(conn);
 
-        // Second pass is idempotent.
+        // The completion marker makes the next pass a no-op instead of rescanning
+        // every mirror and rotated segment for rows that have no evidence.
+        assert!(db.execution_effort_backfill_completed().unwrap());
         let (updated_again, remaining_again) = backfill_execution_effort_from_dispatch_events(&db, &root).unwrap();
         assert_eq!(updated_again, 0);
-        assert_eq!(remaining_again, 1);
+        assert_eq!(remaining_again, 0);
+    }
+
+    #[test]
+    fn backfill_preserves_first_launch_effort_across_later_launches() {
+        for mirror in [true, false] {
+            for later_model in ["sonnet", "opus"] {
+                let dir = tempfile::tempdir().unwrap();
+                let db = backfill_test_db(dir.path());
+                for model in ["sonnet", later_model] {
+                    db.record_execution_launch_config("exec_good", "claude", model, None)
+                        .unwrap();
+                }
+                assert_eq!(db.get_execution("exec_good").unwrap().model.as_deref(), Some("sonnet"));
+                let root = dir.path().join("state");
+                let events = [
+                    spawn("exec_good", "sonnet", "low"),
+                    spawn("exec_good", later_model, "xhigh"),
+                ];
+                if mirror {
+                    write_jsonl(&boss_dispatch_reader::execution_path(&root, "exec_good"), &events);
+                } else {
+                    write_jsonl(&root.join("dispatch-events/current.jsonl.1700000000"), &events[..1]);
+                    write_jsonl(&boss_dispatch_reader::current_path(&root), &events[1..]);
+                }
+                assert_eq!(
+                    backfill_execution_effort_from_dispatch_events(&db, &root).unwrap(),
+                    (1, 1)
+                );
+                assert_eq!(stored_effort(&db, "exec_good").as_deref(), Some("low"));
+            }
+        }
+    }
+
+    fn backfill_test_db(path: &Path) -> WorkDb {
+        let db = WorkDb::open(path.join("state.db")).unwrap();
+        db.connect()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO products (id, name, slug, status, created_at, updated_at)
+               VALUES ('p1', 'P', 'p', 'active', '1', '1');
+             INSERT INTO tasks (id, product_id, kind, name, status, created_at, updated_at)
+               VALUES ('t1', 'p1', 'chore', 'T', 'done', '1', '1');
+             INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at)
+               VALUES ('exec_good', 't1', 'chore_implementation', 'completed', 'u', '100'),
+                      ('exec_bad', 't1', 'chore_implementation', 'completed', 'u', '101');",
+            )
+            .unwrap();
+        db.record_execution_launch_config("exec_bad", "claude", "sonnet", None)
+            .unwrap();
+        db
+    }
+
+    fn stored_effort(db: &WorkDb, id: &str) -> Option<String> {
+        db.connect()
+            .unwrap()
+            .query_row("SELECT effort_value FROM work_executions WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    fn spawn(id: &str, model: &str, value: &str) -> DispatchEvent {
+        DispatchEvent::new(Stage::PaneSpawned, Outcome::Ok, id).with_details(serde_json::json!({
+            "spawn_config": {"driver": "claude", "model": model, "effort_value": value}
+        }))
+    }
+
+    #[test]
+    fn backfill_continues_after_read_errors_and_retries_before_marking_complete() {
+        for bad_mirror in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = backfill_test_db(dir.path());
+            db.record_execution_launch_config("exec_good", "claude", "sonnet", None)
+                .unwrap();
+            let root = dir.path().join("state");
+            write_jsonl(
+                &boss_dispatch_reader::execution_path(&root, "exec_good"),
+                &[spawn("exec_good", "sonnet", "low")],
+            );
+            let bad_path = if bad_mirror {
+                boss_dispatch_reader::execution_path(&root, "exec_bad")
+            } else {
+                root.join("dispatch-events/current.jsonl.1700000000")
+            };
+            std::fs::create_dir_all(bad_path.parent().unwrap()).unwrap();
+            std::fs::write(&bad_path, [0xff, b'\n']).unwrap();
+            assert_eq!(
+                backfill_execution_effort_from_dispatch_events(&db, &root).unwrap(),
+                (1, 1)
+            );
+            assert!(!db.execution_effort_backfill_completed().unwrap());
+            assert_eq!(stored_effort(&db, "exec_good").as_deref(), Some("low"));
+            write_jsonl(&bad_path, &[spawn("exec_bad", "sonnet", "high")]);
+            assert_eq!(
+                backfill_execution_effort_from_dispatch_events(&db, &root).unwrap(),
+                (1, 0)
+            );
+            assert!(db.execution_effort_backfill_completed().unwrap());
+            assert_eq!(stored_effort(&db, "exec_bad").as_deref(), Some("high"));
+        }
     }
 }

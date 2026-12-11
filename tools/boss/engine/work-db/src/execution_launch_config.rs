@@ -4,6 +4,10 @@ use super::*;
 
 pub(crate) const RUN_EXPERIMENT_MATCHES_MIGRATION_ID: &str = "20261203_0653_run_experiment_matches";
 pub(crate) const EXECUTION_AND_COORDINATOR_EFFORT_MIGRATION_ID: &str = "20261209_2358_execution_and_coordinator_effort";
+/// Metadata key recording that the one-time dispatch-event effort backfill
+/// completed. Its value is the effort migration id, so a future backfill with
+/// different evidence can use a new key rather than rescanning forever.
+const EXECUTION_EFFORT_BACKFILL_COMPLETION_KEY: &str = "execution_effort_backfill_completed_20261209_2358";
 
 pub(crate) fn migrate_run_experiment_matches(conn: &Connection) -> Result<()> {
     if !crate::schema_init::table_has_column(conn, "work_runs", "experiment_matches")? {
@@ -91,7 +95,9 @@ pub struct ExecutionLaunchRecord<'a> {
     pub effort_value: Option<&'a str>,
     /// Which resolution path produced [`Self::effort_value`] (e.g.
     /// `"effort_level"`, `"design_xhigh_override"`, `"review_profile"`,
-    /// `"driver_default"`, `"no_effort_knob"`).
+    /// `"driver_default"`, `"no_effort_knob"`, or `"dispatch_event"` when the
+    /// startup backfill recovered an exact value from a historical
+    /// `pane_spawned` event that had no source field).
     pub effort_source: Option<&'a str>,
     /// Canonical text of the experiment arm set this launch ran under
     /// (`boss_feature_flags::ExperimentArmSet::encode`): a JSON object from
@@ -404,6 +410,38 @@ impl WorkDb {
         conn.execute(
             "UPDATE work_runs SET experiment_matches = ?2 WHERE id = ?1",
             params![run_id, encoded],
+        )?;
+        Ok(())
+    }
+
+    /// True once the startup dispatch-event effort backfill has completed its
+    /// first full pass for this database. Rows without exact evidence
+    /// intentionally remain NULL; the marker stops every restart from opening
+    /// every per-execution mirror and reloading all rotated dispatch segments.
+    pub fn execution_effort_backfill_completed(&self) -> Result<bool> {
+        let conn = self.connect()?;
+        let value = conn
+            .query_row(
+                "SELECT value FROM metadata WHERE key = ?1",
+                [EXECUTION_EFFORT_BACKFILL_COMPLETION_KEY],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(value.as_deref() == Some(EXECUTION_AND_COORDINATOR_EFFORT_MIGRATION_ID))
+    }
+
+    /// Record that the dispatch-event effort backfill completed. The
+    /// idempotent upsert also covers a crash after rows were written but
+    /// before the marker was durable.
+    pub fn mark_execution_effort_backfill_completed(&self) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![
+                EXECUTION_EFFORT_BACKFILL_COMPLETION_KEY,
+                EXECUTION_AND_COORDINATOR_EFFORT_MIGRATION_ID
+            ],
         )?;
         Ok(())
     }
