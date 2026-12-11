@@ -141,10 +141,12 @@ enum BossWorkSearchCapture {
             if property("accessibilityRole", of: node) as? String == NSAccessibility.Role.button.rawValue {
                 return node
             }
-            let children = property("accessibilityChildren", of: node) as? [Any] ?? []
+            let children = (property("accessibilityChildren", of: node) as? [Any] ?? [])
+                + ((node as? NSView)?.subviews ?? [])
             return children.lazy.compactMap { button(in: $0) }.first
         }
         guard let control = item.view.flatMap({ button(in: $0) }) else {
+            fputs("Sidebar toolbar target: \(String(describing: item.target)); action: \(String(describing: item.action)); children: \(String(describing: item.view?.accessibilityChildren()))\n", stderr)
             preconditionFailure("Sidebar toolbar item must expose an accessible button")
         }
         let press = NSSelectorFromString("accessibilityPerformPress")

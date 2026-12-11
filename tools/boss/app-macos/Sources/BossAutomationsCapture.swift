@@ -56,6 +56,11 @@ enum BossAutomationsCapture {
         window = captureWindow
         DispatchQueue.main.asyncAfter(deadline: .now() + BossCaptureArgs.shared.captureAfter) {
             captureWindow.contentView?.layoutSubtreeIfNeeded()
+            do {
+                try BossWindowCapture.captureWindow(captureWindow, to: path)
+            } catch {
+                preconditionFailure("Initial Automations render failed: \(error)")
+            }
             let workFrames = splitColumnFrames(captureWindow.contentView!)
             precondition(!workFrames.isEmpty, "Mounted Work split must have measurable columns")
             let workHidden = model.isWorkSidebarHidden

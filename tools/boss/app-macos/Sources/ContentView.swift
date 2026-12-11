@@ -83,13 +83,13 @@ private struct WindowContentView: View, @MainActor Equatable {
                         sidebar
                     }
                 }
+                .toolbar(removing: .sidebarToggle)
             } detail: {
                 detail
             }
             .toolbar(removing: .sidebarToggle)
             .opacity(model.navigationMode == .work ? 1 : 0)
             .allowsHitTesting(model.navigationMode == .work)
-            .disabled(model.navigationMode != .work)
             .background {
                 Button("Find tasks") { workSearchFocused = true }
                     .keyboardShortcut("f", modifiers: .command)
