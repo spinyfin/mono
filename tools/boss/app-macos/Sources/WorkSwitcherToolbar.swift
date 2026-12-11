@@ -37,13 +37,22 @@ struct WorkSwitcherToolbar: View {
 enum WorkSwitcherSelection: Hashable {
     case product(String)
     case allProjects
+    case noProject
     case project(String)
+    case projectInfo
+    case projectNotifications
     case toggleParked
 
-    @MainActor func apply(to model: ChatViewModel) {
+    /// `openAttentions` opens the global notifications window, which only the
+    /// calling view can do (it owns the `openWindow` action).
+    @MainActor func apply(to model: ChatViewModel, openAttentions: () -> Void = {}) {
         switch self {
         case .product(let id): model.selectWorkProduct(id)
         case .allProjects: model.clearProjectFilters()
+        case .noProject: model.setFilterToChoresOnly(true)
+        case .projectInfo:
+            if let project = model.selectedProject { model.pendingWorkEditRequest = WorkEditRequest(item: .project(project)) }
+        case .projectNotifications: openAttentions()
         case .project(let id): model.toggleProjectFilter(id)
         case .toggleParked: model.setShowParked(!model.showParked)
         }
@@ -54,11 +63,25 @@ struct WorkSwitcherMenu: View {
     @ObservedObject var model: ChatViewModel
     var dismiss: () -> Void
     @State private var highlighted: WorkSwitcherSelection?
+    @Environment(\.openWindow) private var openWindow
 
-    private var choices: [WorkSwitcherSelection] {
+    private var hasProjectInfo: Bool { Self.showsProjectInfo(model) }
+    private var attentionCount: Int { model.navigatorProjectAttentionCount }
+
+    /// Project information needs exactly one selected project and a live connection.
+    static func showsProjectInfo(_ model: ChatViewModel) -> Bool {
+        model.isConnected && model.selectedProject != nil
+    }
+
+    private var choices: [WorkSwitcherSelection] { Self.choices(for: model) }
+
+    static func choices(for model: ChatViewModel) -> [WorkSwitcherSelection] {
         model.recentWorkProducts.map { .product($0.id) }
-            + (model.selectedProduct == nil ? [] : [.allProjects] + model.recentWorkProjects.map { .project($0.id) }
-                + model.moreWorkProjects.map { .project($0.id) } + [.toggleParked])
+            + (model.selectedProduct == nil ? [] : [.allProjects, .noProject] + model.recentWorkProjects.map { .project($0.id) }
+                + model.moreWorkProjects.map { .project($0.id) }
+                + (showsProjectInfo(model) ? [.projectInfo] : [])
+                + (model.navigatorProjectAttentionCount > 0 ? [.projectNotifications] : [])
+                + [.toggleParked])
     }
 
     var body: some View {
@@ -104,6 +127,7 @@ struct WorkSwitcherMenu: View {
                 Divider().padding(.vertical, 5)
                 heading("Recent projects")
                 row("All projects", choice: .allProjects, selected: !model.hasProjectFilters)
+                row("No project", choice: .noProject, selected: model.filterToChoresOnly)
                 ForEach(model.recentWorkProjects) { project in
                     row(project.name, choice: .project(project.id), selected: model.selectedProjectFilterIDs.contains(project.id))
                 }
@@ -114,6 +138,12 @@ struct WorkSwitcherMenu: View {
                     }
                 }
                 Divider().padding(.vertical, 5)
+                if hasProjectInfo {
+                    row("Project information", choice: .projectInfo, selected: false)
+                }
+                if attentionCount > 0 {
+                    row("Project notifications (\(attentionCount))", choice: .projectNotifications, selected: false)
+                }
                 row("Show parked", choice: .toggleParked, selected: model.showParked)
             }
         }
@@ -149,7 +179,7 @@ struct WorkSwitcherMenu: View {
     }
 
     private func activate(_ choice: WorkSwitcherSelection) {
-        choice.apply(to: model)
+        choice.apply(to: model) { openWindow(id: "attentions") }
         dismiss()
     }
 }

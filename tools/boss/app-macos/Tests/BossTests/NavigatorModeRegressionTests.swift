@@ -156,6 +156,70 @@ final class NavigatorModeRegressionTests: XCTestCase {
         XCTAssertFalse(model.navigatorIncludes(NavigatorTestFixture.task(project: "beta")))
     }
 
+    func testToolbarProductSwitchRetargetsTheNavigatorList() {
+        let first = NavigatorTestFixture.task("first-root")
+        let model = NavigatorTestFixture.model([first])
+        model.setWorkViewMode(.navigator)
+        let other = WorkProduct(id: "other", name: "other", slug: "other", description: "", repoRemoteURL: nil, status: "active", createdAt: "", updatedAt: "")
+        let second = NavigatorTestFixture.task("second-root", productID: other.id)
+        model.products = [NavigatorTestFixture.product, other]
+        model.applyWorkTree(product: other, projects: [], tasks: [second], chores: [], taskRuntimes: [],
+                            dependencies: [], ideas: [], attentionItems: [], attentionGroups: [], attentionMembers: [])
+        WorkSwitcherSelection.product(NavigatorTestFixture.product.id).apply(to: model)
+        XCTAssertEqual(model.navigatorTasks.map(\.id), ["first-root"])
+        let firstScope = model.navigatorScopeKey
+        WorkSwitcherSelection.product(other.id).apply(to: model)
+        XCTAssertEqual(model.navigatorTasks.map(\.id), ["second-root"])
+        XCTAssertNotEqual(model.navigatorScopeKey, firstScope)
+        XCTAssertEqual(model.navigatorVisibleRows.map(\.id), ["second-root"])
+    }
+
+    func testToolbarNoProjectChoiceScopesTheNavigatorToUnprojectedWork() {
+        let model = NavigatorTestFixture.model([NavigatorTestFixture.task("root", project: "alpha")])
+        model.setWorkViewMode(.navigator)
+        WorkSwitcherSelection.noProject.apply(to: model)
+        XCTAssertTrue(model.filterToChoresOnly)
+        XCTAssertTrue(model.navigatorScopeKey.hasSuffix("|unprojected"))
+        WorkSwitcherSelection.allProjects.apply(to: model)
+        XCTAssertFalse(model.filterToChoresOnly)
+    }
+
+    func testProjectInfoSelectionRequestsEditOnlyForExactlyOneSelectedProject() {
+        let model = NavigatorTestFixture.model([NavigatorTestFixture.task("root", project: "alpha")])
+        model.setWorkViewMode(.navigator)
+        model.pendingWorkEditRequest = nil
+        WorkSwitcherSelection.projectInfo.apply(to: model)
+        XCTAssertNil(model.pendingWorkEditRequest)
+        model.selectedProjectFilterIDs = ["alpha"]
+        XCTAssertNotNil(model.selectedProject)
+        WorkSwitcherSelection.projectInfo.apply(to: model)
+        XCTAssertNotNil(model.pendingWorkEditRequest)
+        model.pendingWorkEditRequest = nil
+        model.selectedProjectFilterIDs = ["alpha", "beta"]
+        WorkSwitcherSelection.projectInfo.apply(to: model)
+        XCTAssertNil(model.pendingWorkEditRequest)
+    }
+
+    func testProjectNotificationsSelectionInvokesTheOpenerOnly() {
+        let model = NavigatorTestFixture.model([NavigatorTestFixture.task("root")])
+        var opened = 0
+        WorkSwitcherSelection.projectNotifications.apply(to: model) { opened += 1 }
+        XCTAssertEqual(opened, 1)
+        WorkSwitcherSelection.allProjects.apply(to: model) { opened += 1 }
+        XCTAssertEqual(opened, 1)
+    }
+
+    func testSwitcherChoicesIncludeNoProjectAfterAllProjectsAndGateProjectRows() {
+        let model = NavigatorTestFixture.model([NavigatorTestFixture.task("root", project: "alpha")])
+        model.setWorkViewMode(.navigator)
+        let choices = WorkSwitcherMenu.choices(for: model)
+        let all = choices.firstIndex(of: .allProjects)
+        XCTAssertNotNil(all)
+        XCTAssertEqual(choices.firstIndex(of: .noProject), all.map { $0 + 1 })
+        XCTAssertFalse(choices.contains(.projectNotifications) && model.navigatorProjectAttentionCount == 0)
+        XCTAssertEqual(choices.contains(.projectInfo), WorkSwitcherMenu.showsProjectInfo(model))
+    }
+
     func testRootHistoryPrunesDeletedScopesAndSkipsUnchangedWrites() {
         let model = NavigatorTestFixture.model([])
         model.selectionHistory.rememberRoot("root", scope: "product|alpha")
