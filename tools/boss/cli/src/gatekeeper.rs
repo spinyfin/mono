@@ -26,7 +26,7 @@ pub(crate) enum GatekeeperCommand {
     /// `followup_proposals` gatekeeper event.
     Followup {
         #[command(subcommand)]
-        command: FollowupCommand,
+        command: Box<FollowupCommand>,
     },
 }
 
