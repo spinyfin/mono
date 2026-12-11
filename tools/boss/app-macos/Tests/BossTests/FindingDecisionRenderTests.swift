@@ -27,7 +27,7 @@ final class FindingDecisionRenderTests: XCTestCase {
         let recommendation = try XCTUnwrap(FindingDecisionExplanation(
             BossOperatorQuestionCapture.scopeExample, choices: BossOperatorQuestionCapture.scopeChoices
         ))
-        try withAccessibilityTree {
+        try AccessibilityTestHelpers.withAccessibilityTree {
             let host = hosted(
                 OperatorQuestionItemChoiceButtons(
                     itemID: "old-links",
@@ -38,9 +38,11 @@ final class FindingDecisionRenderTests: XCTestCase {
                 ),
                 size: CGSize(width: 460, height: 400)
             )
-            let recommended = try XCTUnwrap(findIdentifier("operator-question-item-old-links-choice-1", in: host))
+            let recommended = try XCTUnwrap(
+                AccessibilityTestHelpers.findIdentifier("operator-question-item-old-links-choice-1", in: host)
+            )
             XCTAssertFalse(
-                isSelected(recommended),
+                AccessibilityTestHelpers.isSelected(recommended),
                 "The recommended option must not be treated as the user's selected answer"
             )
         }
@@ -58,23 +60,23 @@ final class FindingDecisionRenderTests: XCTestCase {
     }
 
     func testPreparingNoteKeepsAnswerControls() throws {
-        withAccessibilityTree {
+        AccessibilityTestHelpers.withAccessibilityTree {
             var presentation = BossOperatorQuestionCapture.confirmationExampleQuestion(after: false)
             presentation.preparing = true
             let host = hosted(
                 WorkBoardCardOperatorQuestion(slice: .init(presentation: presentation)),
                 size: CGSize(width: 460, height: 900)
             )
-            XCTAssertNotNil(findIdentifier("operator-question-preparing", in: host))
+            XCTAssertNotNil(AccessibilityTestHelpers.findIdentifier("operator-question-preparing", in: host))
             XCTAssertNotNil(
-                findIdentifier("operator-question-choice-0", in: host),
+                AccessibilityTestHelpers.findIdentifier("operator-question-choice-0", in: host),
                 "Answer controls must stay visible while the explanation is preparing"
             )
         }
     }
 
     func testConfirmationCardShowsTheQuestionHeadline() throws {
-        withAccessibilityTree {
+        AccessibilityTestHelpers.withAccessibilityTree {
             let presentation = BossOperatorQuestionCapture.confirmationExampleQuestion(after: true)
             XCTAssertNotNil(FindingDecisionExplanation(presentation.explanation, choices: presentation.choices))
             let host = hosted(
@@ -82,14 +84,14 @@ final class FindingDecisionRenderTests: XCTestCase {
                 size: CGSize(width: 460, height: 1100)
             )
             XCTAssertNotNil(
-                findIdentifier("operator-question-text", in: host),
+                AccessibilityTestHelpers.findIdentifier("operator-question-text", in: host),
                 "The confirmation headline must stay visible on the card"
             )
         }
     }
 
     func testPerFindingQuestionIsTheCardHeadline() throws {
-        try withAccessibilityTree {
+        try AccessibilityTestHelpers.withAccessibilityTree {
             let host = hosted(
                 WorkBoardCardOperatorQuestion(
                     slice: .init(presentation: BossOperatorQuestionCapture.scopeExampleQuestion(after: true))
@@ -97,34 +99,34 @@ final class FindingDecisionRenderTests: XCTestCase {
                 size: CGSize(width: 460, height: 1100)
             )
             let itemQuestion = try XCTUnwrap(
-                findIdentifier("operator-question-item-label-old-links", in: host),
+                AccessibilityTestHelpers.findIdentifier("operator-question-item-label-old-links", in: host),
                 "The per-finding question must render on the card"
             )
             XCTAssertTrue(
-                isHeading(itemQuestion),
+                AccessibilityTestHelpers.isHeading(itemQuestion),
                 "The per-finding question must be the heading, not caption text under the card title"
             )
             XCTAssertNotNil(
-                findIdentifier("operator-question-text", in: host),
+                AccessibilityTestHelpers.findIdentifier("operator-question-text", in: host),
                 "The generic card prompt stays as supporting context"
             )
         }
-        try withAccessibilityTree {
+        try AccessibilityTestHelpers.withAccessibilityTree {
             let host = hosted(
                 WorkBoardCardOperatorQuestion(
                     slice: .init(presentation: BossOperatorQuestionCapture.scopeDispositionTwoFindingQuestion())
                 ),
                 size: CGSize(width: 460, height: 1400)
             )
-            let first = try XCTUnwrap(findIdentifier("operator-question-item-label-C2", in: host))
-            let second = try XCTUnwrap(findIdentifier("operator-question-item-label-C3", in: host))
-            XCTAssertTrue(isHeading(first), "Each finding's question must be a heading")
-            XCTAssertTrue(isHeading(second), "Each finding's question must be a heading")
+            let first = try XCTUnwrap(AccessibilityTestHelpers.findIdentifier("operator-question-item-label-C2", in: host))
+            let second = try XCTUnwrap(AccessibilityTestHelpers.findIdentifier("operator-question-item-label-C3", in: host))
+            XCTAssertTrue(AccessibilityTestHelpers.isHeading(first), "Each finding's question must be a heading")
+            XCTAssertTrue(AccessibilityTestHelpers.isHeading(second), "Each finding's question must be a heading")
         }
     }
 
     func testItemRowKeepsFileLinkWithStructuredExplanation() throws {
-        withAccessibilityTree {
+        AccessibilityTestHelpers.withAccessibilityTree {
             let item = OperatorChoiceItem(
                 id: "old-links",
                 label: "Clean up the old revision order?",
@@ -144,7 +146,7 @@ final class FindingDecisionRenderTests: XCTestCase {
                 size: CGSize(width: 460, height: 900)
             )
             XCTAssertNotNil(
-                findIdentifier("operator-question-item-file-old-links", in: host),
+                AccessibilityTestHelpers.findIdentifier("operator-question-item-file-old-links", in: host),
                 "The file link must remain visible when a structured explanation parses"
             )
         }
@@ -193,7 +195,7 @@ final class FindingDecisionRenderTests: XCTestCase {
         let withPreparing = try XCTUnwrap(OperatorQuestion.parse(payload))
         XCTAssertTrue(withPreparing.preparing)
 
-        withAccessibilityTree {
+        AccessibilityTestHelpers.withAccessibilityTree {
             let presentation = OperatorQuestionPresentation(
                 question: withoutPreparing, answerInFlight: false, errorMessage: nil
             )
@@ -202,7 +204,7 @@ final class FindingDecisionRenderTests: XCTestCase {
                 size: CGSize(width: 460, height: 600)
             )
             XCTAssertNil(
-                findIdentifier("operator-question-preparing", in: host),
+                AccessibilityTestHelpers.findIdentifier("operator-question-preparing", in: host),
                 "The preparing note must be absent by default when preparing is omitted"
             )
         }
@@ -271,15 +273,15 @@ final class FindingDecisionRenderTests: XCTestCase {
     }
 
     func testCardOffersDetailsAndKeepsAnswerControls() {
-        withAccessibilityTree {
+        AccessibilityTestHelpers.withAccessibilityTree {
             let host = hosted(
                 WorkBoardCardOperatorQuestion(
                     slice: .init(presentation: BossOperatorQuestionCapture.confirmationExampleQuestion(after: true))
                 ),
                 size: CGSize(width: 460, height: 600)
             )
-            XCTAssertNotNil(findIdentifier("operator-question-details", in: host))
-            XCTAssertNotNil(findIdentifier("operator-question-choice-0", in: host))
+            XCTAssertNotNil(AccessibilityTestHelpers.findIdentifier("operator-question-details", in: host))
+            XCTAssertNotNil(AccessibilityTestHelpers.findIdentifier("operator-question-choice-0", in: host))
         }
     }
 
@@ -318,15 +320,15 @@ final class FindingDecisionRenderTests: XCTestCase {
 
     func testFullViewShowsTheBodyAndTheSameAnswerButtons() throws {
         let presentation = BossOperatorQuestionCapture.confirmationExampleQuestion(after: true)
-        withAccessibilityTree {
+        AccessibilityTestHelpers.withAccessibilityTree {
             let host = hosted(
                 OperatorQuestionFullView(question: presentation, onClose: {}),
                 size: CGSize(width: 560, height: 1200)
             )
-            XCTAssertNotNil(findIdentifier("operator-question-close", in: host))
-            XCTAssertNotNil(findIdentifier("operator-question-choice-0", in: host),
+            XCTAssertNotNil(AccessibilityTestHelpers.findIdentifier("operator-question-close", in: host))
+            XCTAssertNotNil(AccessibilityTestHelpers.findIdentifier("operator-question-choice-0", in: host),
                             "answering must be possible from the full-question window")
-            XCTAssertNil(findIdentifier("operator-question-details", in: host))
+            XCTAssertNil(AccessibilityTestHelpers.findIdentifier("operator-question-details", in: host))
         }
         let summary = try render(WorkBoardCardOperatorQuestion(slice: .init(presentation: presentation)))
         let full = try render(OperatorQuestionFullView(question: presentation))
@@ -342,24 +344,6 @@ final class FindingDecisionRenderTests: XCTestCase {
         return try XCTUnwrap(image.representation(using: .png, properties: [:]))
     }
 
-    /// SwiftUI builds its virtual accessibility tree only while an AX client is active
-    /// (same pattern as `MergeCardInteractionTests`).
-    private func withAccessibilityTree(_ body: () throws -> Void) rethrows {
-        _ = NSApplication.shared.perform(
-            NSSelectorFromString("accessibilitySetValue:forAttribute:"),
-            with: NSNumber(value: true),
-            with: "AXEnhancedUserInterface"
-        )
-        defer {
-            _ = NSApplication.shared.perform(
-                NSSelectorFromString("accessibilitySetValue:forAttribute:"),
-                with: NSNumber(value: false),
-                with: "AXEnhancedUserInterface"
-            )
-        }
-        try body()
-    }
-
     private func hosted<V: View>(_ view: V, size: CGSize) -> NSHostingView<some View> {
         let host = NSHostingView(rootView: view.padding(12))
         host.frame = NSRect(origin: .zero, size: size)
@@ -368,60 +352,5 @@ final class FindingDecisionRenderTests: XCTestCase {
             host.cacheDisplay(in: host.bounds, to: bitmap)
         }
         return host
-    }
-
-    private func findIdentifier(_ identifier: String, in element: Any) -> NSObject? {
-        guard let node = element as? NSObject else { return nil }
-        if axIdentifier(of: node) == identifier { return node }
-        for child in accessibilityChildren(of: node) {
-            if let match = findIdentifier(identifier, in: child) { return match }
-        }
-        return nil
-    }
-
-    private func axIdentifier(of node: NSObject) -> String? {
-        if let accessible = node as? any NSAccessibilityProtocol {
-            if let value = accessible.accessibilityIdentifier(), !value.isEmpty { return value }
-        }
-        if let value = property("accessibilityIdentifier", of: node) as? String, !value.isEmpty {
-            return value
-        }
-        return nil
-    }
-
-    private func isHeading(_ node: NSObject) -> Bool {
-        let heading = "AXHeading"
-        if let accessible = node as? any NSAccessibilityProtocol,
-           accessible.accessibilityRole()?.rawValue == heading {
-            return true
-        }
-        if let role = property("accessibilityRole", of: node) as? String, role == heading {
-            return true
-        }
-        return false
-    }
-
-    private func isSelected(_ node: NSObject) -> Bool {
-        if let accessible = node as? any NSAccessibilityProtocol, accessible.isAccessibilitySelected() {
-            return true
-        }
-        let selector = NSSelectorFromString("isAccessibilitySelected")
-        guard node.responds(to: selector) else { return false }
-        typealias Getter = @convention(c) (AnyObject, Selector) -> Bool
-        let getter = unsafeBitCast(node.method(for: selector), to: Getter.self)
-        return getter(node, selector)
-    }
-
-    private func accessibilityChildren(of node: NSObject) -> [Any] {
-        if let accessible = node as? any NSAccessibilityProtocol {
-            return accessible.accessibilityChildren() ?? []
-        }
-        return property("accessibilityChildren", of: node) as? [Any] ?? []
-    }
-
-    private func property(_ name: String, of node: NSObject) -> Any? {
-        let selector = NSSelectorFromString(name)
-        guard node.responds(to: selector) else { return nil }
-        return node.perform(selector)?.takeUnretainedValue()
     }
 }

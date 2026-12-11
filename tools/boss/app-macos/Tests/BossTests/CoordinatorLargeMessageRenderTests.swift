@@ -41,13 +41,23 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
         settle(host)
         CoordinatorLargeMessageFixture.deliver(CoordinatorLargeMessageFixture.text, to: model)
         settle(host)
+        try expandMessage(in: host, text: CoordinatorLargeMessageFixture.text)
         for seq in UInt64(3)..<203 {
             model.apply(CoordinatorChatTopicEvent(generation: "fixture-gen-1", update: .item(
                 message(id: "later-\(seq)", seq: seq, text: "Later reply \(seq).\n\nIt is an ordinary short message."))))
         }
         settle(host)
         let scroll = try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
+        // Expanding pauses tail-follow, so explicitly visit the later replies.
+        let document = try XCTUnwrap(scroll.documentView)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, document.frame.height - scroll.contentView.bounds.height)))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        settle(host)
         XCTAssertGreaterThan(try visibleInk(in: host, scroll: scroll), 100, "Tail is blank")
+        // The older message must be expanded before walking its full extent.
+        // A collapsed preview plus these replies is shorter than 60,000 points;
+        // NSClipView.scroll(to:) can put the viewport beyond that document.
+        XCTAssertGreaterThan(try XCTUnwrap(scroll.documentView).frame.height, 60_720)
         // Walk up from the tail into the older message, then through it.
         for offset in [CGFloat(40_000), 20_000, 0, 30_000, 60_000, 0] {
             scroll.contentView.scroll(to: NSPoint(x: 0, y: offset))
@@ -92,6 +102,7 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
         // window mounts does not reproduce the disappearing lazy row.
         CoordinatorLargeMessageFixture.deliver(text, to: model)
         settle(host)
+        try expandMessage(in: host, text: text)
         XCTAssertFalse(window.isVisible)
         let scroll = try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
         let document = try XCTUnwrap(scroll.documentView)
@@ -114,6 +125,17 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
         }
     }
 
+    private func expandMessage(in host: NSView, text: String) throws {
+        guard CoordinatorChatLargeMessagePresentation(text: text).isCollapsible else { return }
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let toggle = try XCTUnwrap(AccessibilityTestHelpers.findButton(
+                labeled: CoordinatorChatLargeMessagePresentation(text: text).expandLabel, in: host))
+            XCTAssertTrue(AccessibilityTestHelpers.performPress(toggle))
+            settle(host)
+            XCTAssertNotNil(AccessibilityTestHelpers.findButton(labeled: "Collapse message", in: host))
+        }
+    }
+
     private func visibleInk(in host: NSView, scroll: NSScrollView) throws -> Int {
         // Capture through the window's frame view. Caching the nested scroll
         // view alone misses SwiftUI's drawing, even for a small message.
@@ -126,11 +148,24 @@ final class CoordinatorLargeMessageRenderTests: XCTestCase {
         return darkPixelCount(bitmap)
     }
 
-    private func settle(_ host: NSView) {
-        for _ in 0..<5 {
+    private func settle(_ host: NSView, file: StaticString = #filePath, line: UInt = #line) {
+        // Textual layout and queued tail-follow can both change the document.
+        // Pump the run loop until its extent and viewport stabilize together.
+        let deadline = Date().addingTimeInterval(5)
+        var previous: NSRect?
+        var stableTurns = 0
+        repeat {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
             host.layoutSubtreeIfNeeded()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
-        }
+            if let scroll = CoordinatorChatFollowFixture.findScroll(in: host),
+               let document = scroll.documentView {
+                let geometry = NSRect(origin: scroll.documentVisibleRect.origin, size: document.frame.size)
+                stableTurns = geometry == previous ? stableTurns + 1 : 0
+                previous = geometry
+            }
+        } while stableTurns < 3 && Date() < deadline
+        XCTAssertEqual(stableTurns, 3, "Transcript geometry did not settle: \(String(describing: previous))",
+                       file: file, line: line)
     }
 
     private func darkPixelCount(_ bitmap: NSBitmapImageRep) -> Int {

@@ -58,6 +58,24 @@ final class CoordinatorChatFollowTests: XCTestCase {
         XCTAssertTrue(follow.shouldFollowLayout)
     }
 
+    func testPauseFollowingUnpinsUntilExplicitPinOrScrollToBottom() {
+        let follow = CoordinatorChatFollowState()
+        follow.geometryChanged(geometry(600))
+        XCTAssertTrue(follow.shouldFollowLayout)
+
+        follow.pauseFollowing()
+        XCTAssertFalse(follow.isFollowing)
+        XCTAssertFalse(follow.shouldFollowLayout)
+
+        // Subsequent layout growth (such as expanding a collapsed message) stays unpinned.
+        follow.geometryChanged(geometry(600, height: 2400))
+        XCTAssertFalse(follow.isFollowing)
+        XCTAssertFalse(follow.shouldFollowLayout)
+
+        follow.pinToBottom()
+        XCTAssertTrue(follow.shouldFollowLayout)
+    }
+
     func testExplicitPinSupersedesAnActiveGesture() {
         let follow = CoordinatorChatFollowState()
         follow.geometryChanged(geometry(600))
