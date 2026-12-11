@@ -4,7 +4,7 @@ use crate::gatekeeper_guard::{ACTOR, GatekeeperBinding, check_autostart, refuse,
 use boss_protocol::{
     Attention, AttentionGroup, GatekeeperActionKind as Kind, GatekeeperDigest, GatekeeperDisposition as Disposition,
     GatekeeperEventDetail, GatekeeperFollowupAction, GatekeeperRefusal as Refusal, GatekeeperResolution,
-    GatekeeperTriggerKind, OperatorAnswerType, OperatorQuestion, OperatorQuestionStatus,
+    GatekeeperTriggerKind, OperatorAnswer, OperatorAnswerType, OperatorQuestion, OperatorQuestionStatus,
 };
 
 /// Result of one background-coordinator follow-up triage action (`accept`,
@@ -58,7 +58,76 @@ fn pending_question(
             "Only this event's pending question may be resolved.",
         ));
     }
+    let record = crate::finding_confirmation::refresh_scope_question_record(conn, record)?;
+    let question = OperatorQuestion {
+        text: record.question.text.clone(),
+        explanation: record.question.explanation.clone(),
+        answer_type: record.question.answer_type.clone(),
+    };
+    conn.execute(
+        "UPDATE operator_questions SET question_json = ?2 WHERE id = ?1",
+        params![id, serde_json::to_string(&question)?],
+    )?;
     Ok(record)
+}
+
+/// The coordinator's CLI sends one string. On a per-finding card read it as
+/// either one choice (or bulk label) for every finding, or
+/// `C1=<choice>;C2=<choice>`. Anything else is left for `check_answer` to
+/// refuse.
+fn per_finding_answer(answer_type: &OperatorAnswerType, answer: OperatorAnswer) -> OperatorAnswer {
+    let (
+        OperatorAnswerType::PerItemChoice {
+            items,
+            choices,
+            bulk_labels,
+            ..
+        },
+        OperatorAnswer::MultipleChoice { value },
+    ) = (answer_type, &answer)
+    else {
+        return answer;
+    };
+    let for_all = choices.iter().find(|choice| *choice == value).or_else(|| {
+        bulk_labels
+            .iter()
+            .position(|label| label == value)
+            .and_then(|i| choices.get(i))
+    });
+    let selected = match for_all {
+        Some(choice) => items.iter().map(|item| (item.id.clone(), choice.clone())).collect(),
+        None => value
+            .split(';')
+            .filter_map(|part| part.split_once('='))
+            .map(|(id, choice)| (id.trim().to_owned(), choice.trim().to_owned()))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+    };
+    if selected.is_empty() {
+        return answer;
+    }
+    OperatorAnswer::PerItemChoice { choices: selected }
+}
+
+/// Whether `answer` accepts a deferral that no scheduled follow-up tracks.
+fn drops_untracked_work(answer_type: &OperatorAnswerType, answer: &OperatorAnswer) -> bool {
+    let untracked = |status: &boss_protocol::ScopeDeferralStatus| {
+        status.records.is_empty() || !status.untracked_findings.is_empty()
+    };
+    match (answer_type, answer) {
+        (OperatorAnswerType::PerItemChoice { items, .. }, OperatorAnswer::PerItemChoice { choices }) => {
+            items.iter().any(|item| {
+                choices
+                    .get(&item.id)
+                    .is_some_and(|c| crate::finding_confirmation::is_scope_confirm_answer(c))
+                    && item.scope_deferral.as_deref().is_none_or(untracked)
+            })
+        }
+        (_, OperatorAnswer::MultipleChoice { value }) => {
+            crate::finding_confirmation::is_scope_confirm_answer(value)
+                && answer_type.scope_deferral().is_some_and(untracked)
+        }
+        _ => false,
+    }
 }
 
 fn publish_card(conn: &Connection, item: &str, text: &str, now: &str) -> Result<()> {
@@ -168,20 +237,20 @@ fn withdraw_unbound_question(conn: &Connection, event: &boss_protocol::Gatekeepe
             "A card with bound answers must retain its original decision.",
         ));
     }
-    if let Some(id) = event.proposal_id.as_deref() {
-        let payload: String =
-            conn.query_row("SELECT payload_json FROM worker_proposals WHERE id = ?1", [id], |row| {
-                row.get(0)
-            })?;
-        if !boss_protocol::run_done_answer_actions(&payload)
+    if let Some(id) = event.proposal_id.as_deref()
+        && let Some(payload) = conn
+            .query_row("SELECT payload_json FROM worker_proposals WHERE id = ?1", [id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+        && !boss_protocol::run_done_answer_actions(&payload)
             .map_err(anyhow::Error::msg)?
             .is_empty()
-        {
-            return Err(refuse(
-                Refusal::HumanOnly,
-                "Bound owner actions must retain their original card.",
-            ));
-        }
+    {
+        return Err(refuse(
+            Refusal::HumanOnly,
+            "Bound owner actions must retain their original card.",
+        ));
     }
     conn.execute(
         "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'gatekeeper_replaced'
@@ -645,14 +714,62 @@ impl WorkDb {
                 (disposition, raised_question_id, Kind::ResolveEvent, event.work_item_id.clone())
             } else {
                 match resolution {
-                GatekeeperResolution::Forward { text, explanation } => {
+                GatekeeperResolution::Forward { mut text, mut explanation } => {
                     let record = pending_question(tx, event)?;
-                    let question = OperatorQuestion { text, explanation, answer_type: record.question.answer_type.clone() };
-                    boss_protocol::validate_gatekeeper_card(&question).map_err(|e| refuse(Refusal::InvalidResolution, e))?;
-                    // Patch only these two keys. Original payload, option keys,
-                    // dispositions, proposal id and on-answer actions stay intact.
-                    tx.execute("UPDATE operator_questions SET question_json = json_set(question_json, '$.text', ?2, '$.explanation', ?3), status = 'open' WHERE id = ?1 AND status = 'pending_gatekeeper'",
-                        params![record.question.id, question.text, question.explanation])?;
+                    // A per-finding scope card is engine-owned: it goes to the
+                    // human as built, and the coordinator's reasoning stays in
+                    // the decision summary.
+                    let per_finding = crate::finding_confirmation::is_per_item_scope_decision(&record.question.answer_type);
+                    if per_finding {
+                        text.clone_from(&record.question.text);
+                        explanation.clone_from(&record.question.explanation);
+                    }
+                    let mut answer_type = record.question.answer_type.clone();
+                    let probe_q = OperatorQuestion {
+                        text: text.clone(),
+                        explanation: explanation.clone(),
+                        answer_type: answer_type.clone(),
+                    };
+                    if !per_finding {
+                        boss_protocol::validate_gatekeeper_card(&probe_q).map_err(|e| refuse(Refusal::InvalidResolution, e))?;
+                    }
+                    if crate::finding_confirmation::is_scope_confirmation_decision(&probe_q) {
+                        let resolved = crate::finding_confirmation::resolve_scope_decision_question(
+                            tx,
+                            &event.work_item_id,
+                            &event.execution_id,
+                            &probe_q,
+                        )?;
+                        if let Some(deferral) = resolved.answer_type.scope_deferral() {
+                            let user_facing = format!(
+                                "{text}\n{}",
+                                boss_protocol::explanation_user_facing_text(&explanation)
+                            );
+                            if deferral.records.is_empty()
+                                && crate::finding_confirmation::claims_deferral_tracked(&user_facing)
+                            {
+                                return Err(refuse(
+                                    Refusal::InvalidResolution,
+                                    "No engine-created follow-up work item exists for this deferred scope; state plainly that no follow-up is filed.",
+                                ));
+                            }
+                            if deferral.required_by_original_brief
+                                && !explanation.contains("The original brief required this.")
+                            {
+                                explanation = if let Some(rest) = explanation.strip_prefix("Context:\n") {
+                                    format!("Context:\nThe original brief required this. {rest}")
+                                } else {
+                                    format!("The original brief required this.\n\n{explanation}")
+                                };
+                            }
+                            answer_type = answer_type.with_scope_deferral(deferral.clone());
+                        }
+                    }
+                    let question = OperatorQuestion { text, explanation, answer_type };
+                    // Patch text, explanation, and refreshed answer_type while keeping
+                    // option keys, dispositions, proposal id, and on-answer actions intact.
+                    tx.execute("UPDATE operator_questions SET question_json = json_set(question_json, '$.text', ?2, '$.explanation', ?3, '$.answer_type', json(?4)), status = 'open' WHERE id = ?1 AND status = 'pending_gatekeeper'",
+                        params![record.question.id, question.text, question.explanation, serde_json::to_string(&question.answer_type)?])?;
                     publish_card(tx, &event.work_item_id, &question.text, &now)?;
                     (Disposition::Forwarded, Some(record.question.id), Kind::ForwardCard, event.work_item_id.clone())
                 }
@@ -713,18 +830,36 @@ impl WorkDb {
                 GatekeeperResolution::Answer { answer: Some(answer) } => {
                     let record = pending_question(tx, event)?;
                     let answer_type = &record.question.answer_type;
+                    let scope_card = crate::finding_confirmation::is_pure_scope_confirmation_decision(&OperatorQuestion {
+                        text: record.question.text.clone(),
+                        explanation: record.question.explanation.clone(),
+                        answer_type: answer_type.clone(),
+                    });
                     if answer_type.file_count_bypass().is_some() || record.complete_item_on_yes
-                        || matches!(answer_type, OperatorAnswerType::PerItemChoice { .. })
+                        || (matches!(answer_type, OperatorAnswerType::PerItemChoice { .. }) && !scope_card)
                         || matches!(answer_type, OperatorAnswerType::MultipleChoice { options, .. } if options.iter().any(|o| o.disposition != boss_protocol::ChoiceDisposition::Resume)) {
                         return Err(refuse(Refusal::HumanOnly, "Bypasses and owner dispositions require the human."));
                     }
-                    if let Some(proposal) = event.proposal_id.as_deref() {
-                        let payload: String = tx.query_row("SELECT payload_json FROM worker_proposals WHERE id = ?1", [proposal], |row| row.get(0))?;
-                        if !boss_protocol::run_done_answer_actions(&payload).map_err(anyhow::Error::msg)?.is_empty() {
-                            return Err(refuse(Refusal::HumanOnly, "Bound owner actions require the human."));
-                        }
+                    if let Some(proposal) = event.proposal_id.as_deref()
+                        && let Some(payload) = tx
+                            .query_row(
+                                "SELECT payload_json FROM worker_proposals WHERE id = ?1",
+                                [proposal],
+                                |row| row.get::<_, String>(0),
+                            )
+                            .optional()?
+                        && !boss_protocol::run_done_answer_actions(&payload).map_err(anyhow::Error::msg)?.is_empty()
+                    {
+                        return Err(refuse(Refusal::HumanOnly, "Bound owner actions require the human."));
                     }
+                    let answer = per_finding_answer(answer_type, answer);
                     answer_type.check_answer(&answer).map_err(|e| refuse(Refusal::InvalidResolution, e))?;
+                    if drops_untracked_work(answer_type, &answer) {
+                        return Err(refuse(
+                            Refusal::HumanOnly,
+                            "Dropping work with no follow-up requires the human (reject to fix in this PR, or forward to the human).",
+                        ));
+                    }
                     let task = query_task(tx, &event.work_item_id)?.context("asking item missing")?;
                     let existing_prereq_target = match (&answer, answer_type) {
                         (
@@ -766,7 +901,7 @@ impl WorkDb {
                         params![record.question.id, serde_json::to_string(&answer)?, ACTOR, now])?;
                     let answered_at = chrono::DateTime::from_timestamp(now.parse()?, 0).context("invalid answer time")?;
                     let ctx = crate::question_dedup::ItemAnswerContext::builder().pr_checker(self.pr_state_checker.as_ref())
-                        .chosen(&answer).answered_at(answered_at).now(&now).actor(ACTOR).provenance(&event.id)
+                        .chosen(&answer).answered_at(answered_at).now(&now).actor(ACTOR).provenance(&event.id).decision_note(summary)
                         .suppress_start(true).background_admission(true).is_canonical(true).build();
                     let effect = crate::question_dedup::apply_item_answer_in_tx(self, pending, tx,
                         crate::question_dedup::ItemAnswerTarget { task: &task, question: &record, proposal_id: event.proposal_id.as_deref().unwrap_or_default() }, &ctx)?;
@@ -1078,5 +1213,51 @@ fn resolve_ci_judgement_in_tx(
             Refusal::InvalidResolution,
             "This CI judgement event only accepts its matching single resolution action.",
         )),
+    }
+}
+
+impl WorkDb {
+    /// The question `execution_id` is waiting on, as the owner or the
+    /// coordinator should see it now.
+    pub fn execution_operator_question(&self, execution_id: &str) -> Result<Option<OperatorQuestion>> {
+        let conn = self.connect()?;
+        // Engine-owned or engine-resolved confirmation / mismatch questions live
+        // authoritatively on `operator_questions.question_json`.
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT question_json FROM operator_questions
+                 WHERE execution_id = ?1 AND status IN ('open', 'pending_gatekeeper')
+                   AND (conflict_resolution_id IS NOT NULL
+                        OR id IN (SELECT confirmation_question_id FROM pr_review_finding_dispositions
+                                  WHERE confirmation_question_id IS NOT NULL))
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+                [execution_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(json) = stored {
+            let question = serde_json::from_str(&json)?;
+            let execution = query_execution(&conn, execution_id)?.context("execution missing")?;
+            return Ok(Some(crate::finding_confirmation::resolve_scope_decision_question(
+                &conn,
+                &execution.work_item_id,
+                execution_id,
+                &question,
+            )?));
+        }
+        let payload: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM worker_proposals
+             WHERE execution_id = ?1 AND kind = 'run_done' AND state = 'applied'
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+                [execution_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        payload
+            .map(|json| serde_json::from_str::<boss_protocol::RunDoneProposalPayload>(&json).map(|p| p.question))
+            .transpose()
+            .map(Option::flatten)
+            .map_err(Into::into)
     }
 }

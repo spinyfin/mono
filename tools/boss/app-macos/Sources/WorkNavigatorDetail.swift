@@ -115,6 +115,16 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
                         .fixedSize()
                         .accessibilityIdentifier("navigator-task-id")
                 }
+                let deferredItems = model.deferredScopeAttentions(forWorkItemID: root.id)
+                if !deferredItems.isEmpty {
+                    DeferredScopeCardBadge(
+                        items: deferredItems,
+                        actionInFlightIDs: model.deferredScopeActionInFlightIDs,
+                        onAccept: { model.acceptDeferredScopeAttention(id: $0) },
+                        onCreateTask: { model.createTaskFromDeferredScopeAttention(attentionID: $0) },
+                        onOpenTask: { _ = model.prepareReveal($0) }
+                    )
+                }
             }
             if hasMetadata || value.showsStatusRow {
                 headerMetadataAndStatuses(

@@ -54,7 +54,6 @@ use rusqlite::{OptionalExtension, Transaction};
 
 use super::automations::query_automation;
 use super::*;
-use crate::deferred_scope::{marker_line as deferred_scope_marker_line, record_deferred_scope_in_tx};
 use crate::event_publish::PendingEvents;
 use boss_engine_storage_values::attention_kinds::{
     EFFORT_ESCALATION_MAX_NOTICE_ATTENTION_KIND, RUN_UNDECLARED_ATTENTION_KIND, WORKER_BLOCKED_ATTENTION_KIND,
@@ -243,7 +242,9 @@ pub(super) fn apply_in_transaction(
             ctx.flags.background_coordinator,
         )
         .map(ApplyDecision::Applied),
-        ProposalKind::DeferredScope => apply_deferred_scope(tx, execution_id, payload_json).map(ApplyDecision::Applied),
+        ProposalKind::DeferredScope => {
+            apply_deferred_scope(tx, execution_id, proposal_id, payload_json).map(ApplyDecision::Applied)
+        }
         ProposalKind::AutomationOutcome => apply_automation_outcome(tx, execution_id, payload_json, proposal_id),
         ProposalKind::PrCreated => {
             apply_pr_created(tx, execution_id, payload_json, ctx.flags.pr_created_proposals_seam)
@@ -256,7 +257,19 @@ pub(super) fn apply_in_transaction(
         ProposalKind::ReviewOutcomes => anyhow::bail!("review outcomes require verified submission"),
         ProposalKind::ReviewReport => apply_review_report(tx, execution_id, payload_json, proposal_id),
         ProposalKind::FindingDisposition => {
-            super::finding_dispositions::apply_finding_disposition(tx, execution_id, payload_json, proposal_id)
+            let mut decision =
+                super::finding_dispositions::apply_finding_disposition(tx, execution_id, payload_json, proposal_id)?;
+            // A scope disposition files its follow-up now, so the work is
+            // tracked whether or not anyone answers the decision.
+            if let ApplyDecision::Applied(outcome) = &mut decision {
+                let execution = query_execution(tx, execution_id)?.context("execution missing")?;
+                super::finding_confirmation::ensure_scope_followups_in_tx(
+                    tx,
+                    Some(&mut outcome.pending_events),
+                    &execution.work_item_id,
+                )?;
+            }
+            Ok(decision)
         }
         ProposalKind::RunDone => apply_run_done(tx, execution_id, payload_json, proposal_id, ctx),
         ProposalKind::Wait => apply_wait(tx, execution_id, payload_json, proposal_id).map(ApplyDecision::Applied),
@@ -1022,49 +1035,52 @@ fn apply_wait(tx: &Transaction<'_>, execution_id: &str, payload_json: &str, prop
     Ok(ApplyOutcome::default())
 }
 
-/// `deferred_scope` proposals auto-apply two effects: a `deferred_scope`-kind
-/// attention item (in-transaction, atomic with the proposal row) carrying
-/// the verbatim `[deferred-scope] summary="…" reason="…"` marker line —
-/// what [`crate::deferred_scope::detect_deferred_scope_items`] parses from
-/// `body_markdown` — plus a durable
+/// `deferred_scope` proposals auto-apply a gated follow-up work item
+/// (in-transaction, atomic with the proposal row) plus a durable
 /// `[deferred-scope] epoch …: summary="…" reason="…"` audit line appended to
 /// the work item's description (best-effort, after commit — see the module
-/// doc). Embedding the formatted marker line (rather than free prose) lets
-/// [`crate::workitems::WorkDb::create_task_from_deferred_scope_attention`]
-/// recover the summary/reason, keeps the macOS
-/// `DeferredScopeAttentionPresentation.parseMarker` badge readable, and
-/// enables content-keyed dedup (`body_markdown.contains(&marker_line)`)
-/// against already-recorded deferred-scope items.
+/// doc). A proposal naming a review `finding` that already has a follow-up
+/// applies to that one instead of filing a second.
 ///
-/// `payload.summary`/`payload.reason` cannot contain `"` or a newline —
+/// The payload's fields cannot contain `"` or a newline —
 /// `boss_engine_proposal_validation::validate_payload` rejects those for
-/// `deferred_scope` precisely because they would corrupt this quoted,
-/// single-line marker. The shared `marker_line` helper still sanitizes.
-fn apply_deferred_scope(tx: &Transaction<'_>, execution_id: &str, payload_json: &str) -> Result<ApplyOutcome> {
+/// `deferred_scope` because they would corrupt the quoted, single-line marker.
+fn apply_deferred_scope(
+    tx: &Transaction<'_>,
+    execution_id: &str,
+    proposal_id: &str,
+    payload_json: &str,
+) -> Result<ApplyOutcome> {
     let payload: DeferredScopeProposalPayload =
         serde_json::from_str(payload_json).context("deferred_scope proposal payload_json did not deserialize")?;
-    let marker_line = deferred_scope_marker_line(&payload.summary, &payload.reason);
-    let body = format!(
-        "Worker deferred part of this task's scope.\n\n\
-         - execution: `{execution_id}`\n\n\
-         Marker (verbatim):\n\n```\n{marker_line}\n```\n\n\
-         This is NOT yet tracked work — the worker has no ability to file a task itself. Decide \
-         whether to create a followup task for the deferred item, or consciously accept the \
-         deferral (e.g. it is genuinely out of scope for this task). Either way, resolving this \
-         item records that a human made that call, rather than the remainder silently vanishing.",
-    );
-    let epoch = boss_engine_utils::epoch_time::now_epoch_secs();
-    let recorded = record_deferred_scope_in_tx(
-        tx,
-        Some(execution_id),
-        "Worker deferred scope",
-        body,
+    let marker_line = match payload.finding.as_deref() {
+        Some(finding) => crate::deferred_scope::finding_marker_line(&payload.summary, &payload.reason, finding),
+        None => crate::deferred_scope::marker_line(&payload.summary, &payload.reason),
+    };
+    let mut pending_events = PendingEvents::new();
+    let followup_id = match crate::deferred_scope::finding_followup_id(tx, execution_id, &marker_line)? {
+        Some(existing) => existing,
+        None => {
+            crate::deferred_scope::create_followup_in_tx(
+                tx,
+                Some(&mut pending_events),
+                execution_id,
+                proposal_id,
+                &marker_line,
+            )?
+            .id
+        }
+    };
+
+    let item = crate::deferred_scope::DeferredScopeItem {
         marker_line,
-        epoch,
-    )?;
+        parse_warning: None,
+    };
+    let epoch = boss_engine_utils::epoch_time::now_epoch_secs();
     Ok(ApplyOutcome::builder()
-        .maybe_applied_ref(recorded.attention_id)
-        .post_commit_audit_line(recorded.audit_line)
+        .applied_ref(followup_id)
+        .post_commit_audit_line(crate::deferred_scope::render_audit_line(epoch, &item))
+        .pending_events(pending_events)
         .build())
 }
 
@@ -1494,7 +1510,14 @@ fn apply_run_done(
             return Ok(ApplyDecision::Rejected(reason));
         }
         match super::prerequisite_link::resolve_stored_question(tx, asking.as_ref(), &question)? {
-            super::prerequisite_link::ResolvedQuestion::Ready(question) => Some(question),
+            super::prerequisite_link::ResolvedQuestion::Ready(question) => {
+                Some(super::finding_confirmation::resolve_scope_decision_question(
+                    tx,
+                    &execution.work_item_id,
+                    execution_id,
+                    &question,
+                )?)
+            }
             super::prerequisite_link::ResolvedQuestion::Rejected(reason) => {
                 return Ok(ApplyDecision::Rejected(reason));
             }
@@ -1566,8 +1589,11 @@ fn apply_run_done(
             && !crate::prerequisite_edge_resolution::answer_existing_link(tx, execution_id, proposal_id, question)?
         {
             let is_confirmation = super::finding_confirmation::is_confirmation_decision(question);
-            // Non-worker engine gates (finding confirmation, over-limit split, conflict
-            // mismatch) bypass the background coordinator unchanged.
+            let bypass_gatekeeper =
+                is_confirmation && !super::finding_confirmation::is_pure_scope_confirmation_decision(question);
+            // Non-worker engine gates (rejected-finding confirmation, over-limit split,
+            // conflict mismatch) bypass the background coordinator; pure scope-disposition
+            // questions route through the background coordinator first.
             let canonical = if background_coordinator_enabled
                 && !is_confirmation
                 && let Some(task) = query_task(tx, &execution.work_item_id)?
@@ -1596,7 +1622,7 @@ fn apply_run_done(
                     canonical_question_id = %canonical_id,
                     "deduplicated operator question onto existing canonical question",
                 );
-            } else if background_coordinator_enabled && !is_confirmation {
+            } else if background_coordinator_enabled && !bypass_gatekeeper {
                 let ingress = crate::gatekeeper::ingress_operator_question_in_tx(
                     tx,
                     execution_id,
@@ -1609,6 +1635,17 @@ fn apply_run_done(
                         preserved_attentions,
                     },
                 )?;
+                if let crate::gatekeeper::GatekeeperIngressOutcome::Queued {
+                    operator_question_id: Some(ref question_id),
+                    ..
+                }
+                | crate::gatekeeper::GatekeeperIngressOutcome::Passthrough {
+                    operator_question_id: Some(ref question_id),
+                    ..
+                } = ingress
+                {
+                    super::finding_confirmation::link_question(tx, execution_id, question_id, question)?;
+                }
                 tracing::debug!(?ingress, execution_id, "gatekeeper ingress decision");
             } else {
                 let allow_dedup = !is_confirmation;

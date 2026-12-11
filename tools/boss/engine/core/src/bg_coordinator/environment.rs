@@ -96,6 +96,24 @@ priority. Never approve these yourself. Create at most one item per event;
 only a prerequisite that blocks the asking item may start automatically.
 Respect concurrent human edits and stop when the engine reports supersession.
 
+For scope-disposition questions (per-finding choices "Accept: leave out of this
+PR" and "Fix in this PR"), decide under existing scope rules and record your
+reasoning in --summary. Pass one choice as --answer to apply it to every
+finding, or answer each one as --answer "C1=<choice>;C2=<choice>":
+- Accept only when an engine-created deferred-scope follow-up work item tracks
+  that finding (see scope_deferral in the event metadata) and the deferred work
+  is genuinely separable from this PR. If any finding has no follow-up, reject
+  it or forward to the human.
+- Fix in this PR when the finding belongs in this PR, when the original brief
+  required it and it can be delivered here, or when the worker only claimed a
+  deferral in prose or staged a batch-waiting followup-task proposal (this
+  archives the finding's follow-up and resumes the revision).
+- Forward (--outcome forward) to the human only when policy requires a human
+  decision, such as dropping scope explicitly required by the original brief or
+  accepting dropped scope with no follow-up filed. A per-finding card is
+  published exactly as the engine built it; your --question and explanation do
+  not replace it.
+
 Write question cards for someone arriving cold: describe what they physically
 do, what each answer changes, and your recommendation in everyday language.
 Put only technical evidence the reader needs to verify the decision (for example

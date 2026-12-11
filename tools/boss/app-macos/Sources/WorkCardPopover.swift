@@ -133,6 +133,8 @@ struct WorkCardPopoverView: View {
                 }
             }
 
+            WorkDeferredScopeSection(model: model, workItemID: task.id)
+
             WorkDependenciesSection(model: model, taskID: task.id)
 
             executionsSection
@@ -690,15 +692,25 @@ struct WorkDependenciesSection: View {
 
     var body: some View {
         WorkPresentationContent(model: model, read: {
-            [model.dependencyPrereqsByTaskID[taskID] ?? [], model.dependencyDependents(for: taskID)]
+            [
+                model.dependencyPrereqsByTaskID[taskID] ?? [],
+                model.dependencyDependents(for: taskID),
+                model.deferredScopeOrigins(for: taskID),
+                model.deferredScopeFollowups(for: taskID),
+            ]
         }) { rows in
-            content(prereqs: rows[0], dependents: rows[1])
+            content(prereqs: rows[0], dependents: rows[1], deferredFrom: rows[2], deferredTo: rows[3])
         }
         .id(taskID)
     }
 
-    @ViewBuilder private func content(prereqs: [WorkDependencyRow], dependents: [WorkDependencyRow]) -> some View {
-        if prereqs.isEmpty && dependents.isEmpty {
+    @ViewBuilder private func content(
+        prereqs: [WorkDependencyRow],
+        dependents: [WorkDependencyRow],
+        deferredFrom: [WorkDependencyRow],
+        deferredTo: [WorkDependencyRow]
+    ) -> some View {
+        if prereqs.isEmpty && dependents.isEmpty && deferredFrom.isEmpty && deferredTo.isEmpty {
             EmptyView()
         } else {
             VStack(alignment: .leading, spacing: 10) {
@@ -712,6 +724,12 @@ struct WorkDependenciesSection: View {
                 }
                 if !dependents.isEmpty {
                     dependencyList(title: "Dependents", rows: dependents)
+                }
+                if !deferredFrom.isEmpty {
+                    dependencyList(title: "Deferred from", rows: deferredFrom)
+                }
+                if !deferredTo.isEmpty {
+                    dependencyList(title: "Deferred scope follow-ups", rows: deferredTo)
                 }
             }
             .accessibilityIdentifier("work-dependencies-section")

@@ -2163,6 +2163,7 @@ fn blocked_payload_roundtrips() {
 #[test]
 fn deferred_scope_payload_roundtrips() {
     let payload = DeferredScopeProposalPayload {
+        finding: Some("C1".into()),
         summary: "wiring for the third data source".into(),
         reason: "needs a new ingestion pipeline; out of scope for this task".into(),
     };

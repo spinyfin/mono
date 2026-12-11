@@ -769,6 +769,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::merge_intent_continuation::migrate_review_attempts,
         },
         Migration {
+            id: deferred_scope::MIGRATE_ATTENTIONS_ID.into(),
+            legacy_version: None,
+            apply: deferred_scope::migrate_open_attentions,
+        },
+        Migration {
             id: "20261117_0212_no_op_completion_ready".into(),
             legacy_version: None,
             apply: |conn| {
@@ -1719,6 +1724,111 @@ mod tests {
             )
             .unwrap();
         assert_eq!(applied, 1);
+        drop(dir);
+    }
+
+    #[test]
+    fn migrate_deferred_scope_attentions_converts_open_items_into_gated_followups_on_upgrade() {
+        let (dir, db) = crate::test_support::open_db();
+        let path = db.path().to_path_buf();
+        let product = crate::test_support::create_test_product(&db);
+        let origin = db
+            .create_chore(
+                boss_protocol::CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name("Origin PR")
+                    .description("Origin brief")
+                    .build(),
+            )
+            .unwrap();
+        let exec = db
+            .create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(&origin.id)
+                    .kind(boss_protocol::ExecutionKind::ChoreImplementation)
+                    .repo_remote_url(crate::test_support::TEST_REPO_REMOTE_URL)
+                    .build(),
+            )
+            .unwrap();
+        let attn = db
+            .create_attention_item(boss_protocol::CreateAttentionItemInput {
+                execution_id: Some(exec.id.clone()),
+                work_item_id: None,
+                kind: boss_engine_storage_values::attention_kinds::DEFERRED_SCOPE_ATTENTION_KIND.into(),
+                status: None,
+                title: "Worker deferred scope".into(),
+                body_markdown: "```\n[deferred-scope] summary=\"Remaining geometry\" reason=\"Split PR\"\n```".into(),
+                resolved_at: None,
+            })
+            .unwrap();
+        let bad_origin = db
+            .create_chore(
+                boss_protocol::CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name("Historical invalid repository override")
+                    .build(),
+            )
+            .unwrap();
+        let bad_exec = db
+            .create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(&bad_origin.id)
+                    .kind(boss_protocol::ExecutionKind::ChoreImplementation)
+                    .repo_remote_url(crate::test_support::TEST_REPO_REMOTE_URL)
+                    .build(),
+            )
+            .unwrap();
+        let bad_attention = db
+            .create_attention_item(boss_protocol::CreateAttentionItemInput {
+                execution_id: Some(bad_exec.id),
+                work_item_id: None,
+                kind: boss_engine_storage_values::attention_kinds::DEFERRED_SCOPE_ATTENTION_KIND.into(),
+                status: None,
+                title: "Unconvertible historical deferral".into(),
+                body_markdown: "[deferred-scope] summary=\"Historical scope\" reason=\"Split review\"".into(),
+                resolved_at: None,
+            })
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET repo_remote_url = 'https://github.com/other/repo' WHERE id = ?1",
+                [&bad_origin.id],
+            )
+            .unwrap();
+        {
+            let conn = db.connect().unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/spinyfin/mono/pull/999' WHERE id = ?1",
+                [&origin.id],
+            )
+            .unwrap();
+            conn.execute(
+                "DELETE FROM schema_migrations WHERE id = ?1",
+                [crate::deferred_scope::MIGRATE_ATTENTIONS_ID],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        let upgraded = crate::WorkDb::open(path).unwrap();
+        let still_open = upgraded.get_attention_item(&bad_attention.id).unwrap();
+        assert_eq!(still_open.status, "open");
+        assert!(still_open.converted_task_id.is_none());
+        let updated_attn = upgraded.get_attention_item(&attn.id).unwrap();
+        assert_eq!(updated_attn.status, "converted");
+        let followup_id = updated_attn.converted_task_id.expect("converted_task_id must be set");
+        let (boss_protocol::WorkItem::Task(followup) | boss_protocol::WorkItem::Chore(followup)) =
+            upgraded.get_work_item(&followup_id).unwrap()
+        else {
+            panic!("expected converted follow-up task");
+        };
+        assert!(followup.autostart, "migrated follow-up must autostart");
+        assert_eq!(followup.status, boss_protocol::TaskStatus::Blocked);
+        assert_eq!(followup.blocked_reason.as_deref(), Some("dependency"));
+        assert!(followup.name.contains("Remaining geometry"));
+        assert!(followup.description.contains("Split PR"));
+        assert!(followup.description.contains("pull/999"));
         drop(dir);
     }
 }

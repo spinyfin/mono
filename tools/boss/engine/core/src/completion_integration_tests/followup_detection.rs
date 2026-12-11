@@ -30,15 +30,19 @@ async fn deferred_scope_proposal_records_once_even_when_transcript_repeats_the_m
 
     handler.on_stop(&execution_id).await;
 
-    let items = db.list_attention_items(&execution_id).unwrap();
+    let followups: i64 = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE created_via LIKE 'deferred-scope:%'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
     assert_eq!(
-        items
-            .iter()
-            .filter(|i| i.kind == crate::deferred_scope::DEFERRED_SCOPE_ATTENTION_KIND)
-            .count(),
-        1,
-        "the proposal's synchronous apply already filed the attention item; a leftover \
-         transcript marker must not re-record it; got {items:?}",
+        followups, 1,
+        "the proposal's synchronous apply already created the follow-up; a leftover \
+         transcript marker must not create another",
     );
     match db.get_work_item(&chore_id).unwrap() {
         WorkItem::Chore(t) => assert_eq!(

@@ -1,14 +1,17 @@
-use super::tests::{dispose, high_deferred_scope, medium_findings, run_done, triggered};
+use super::tests::{decision, dispose, high_deferred_scope, medium_findings, run_done, run_done_with_key, triggered};
 use super::*;
 use crate::WorkItem;
 use crate::finding_dispositions::tests::fixture_for_review;
-use boss_pr_review::ReviewFindingResolution;
+use boss_pr_review::{
+    RegressionCheck, ReviewFinding, ReviewFindingCategory, ReviewFindingConfidence, ReviewFindingResolution,
+    ReviewResult,
+};
 use boss_protocol::{
     FindingDispositionProposalPayload, OperatorAnswer, OperatorAnswerType, OperatorChoiceOption, OperatorQuestion,
-    OperatorQuestionView, ProposalKind,
+    OperatorQuestionView, ProposalKind, RunDoneOutcome,
 };
 
-fn resume_execution(db: &WorkDb, task: &str) -> String {
+pub(super) fn resume_execution(db: &WorkDb, task: &str) -> String {
     let id = next_id("exec");
     let conn = db.connect().unwrap();
     conn.execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [task])
@@ -20,6 +23,42 @@ fn resume_execution(db: &WorkDb, task: &str) -> String {
     )
     .unwrap();
     id
+}
+
+/// Every follow-up the engine or a worker filed on the chain of `task`.
+pub(super) fn followups(db: &WorkDb, task: &str) -> Vec<Task> {
+    let conn = db.connect().unwrap();
+    let (root, _) = chain_task_ids(&conn, task).unwrap();
+    chain_followups(&conn, &root).unwrap()
+}
+
+/// Leave the recorded scope dispositions with nothing scheduled to do the work.
+pub(super) fn drop_scope_followups(db: &WorkDb) {
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'archived' WHERE created_via LIKE 'deferred-scope:%'",
+            [],
+        )
+        .unwrap();
+}
+
+pub(super) fn dispose_citing(db: &WorkDb, task: &str, execution: &str, finding_id: &str, cited: &str) {
+    let payload = serde_json::to_string(&FindingDispositionProposalPayload {
+        finding_id: finding_id.into(),
+        disposition: FindingDisposition::ScopeDisposition,
+        evidence: format!("Left to {cited}; see mono#3780 and src/lib.rs:42."),
+    })
+    .unwrap();
+    db.submit_worker_proposal(SubmitWorkerProposalInput {
+        execution_id: execution,
+        work_item_id: task,
+        kind: ProposalKind::FindingDisposition,
+        payload_json: &payload,
+        idempotency_key: &format!("dispose-{execution}-{finding_id}-citing"),
+    })
+    .unwrap()
+    .unwrap();
 }
 
 #[test]
@@ -309,7 +348,11 @@ fn mixed_decision_names_scope_and_rejections_and_renders_clean_details() {
     );
     assert_eq!(items[1].recommendation.as_deref(), Some("No recommendation."));
     assert_eq!(items[1].recommended_choice, None);
-    assert!(question.explanation.contains("records it as deferred scope"));
+    assert!(
+        question
+            .explanation
+            .contains("leaves it to a follow-up that starts once this PR merges")
+    );
     assert!(!question.explanation.contains("**Finding id:**"));
     assert!(!question.explanation.contains("Review summary"));
 }
@@ -451,13 +494,13 @@ fn one_bad_recovery_does_not_stop_cleanup_or_other_families() {
     )
     .unwrap();
     conn.execute("INSERT INTO tasks (id, product_id, kind, name, description, status, pr_url, created_at, updated_at)
-        SELECT 'good_root', product_id, 'chore', 'Good root', '', 'in_review', 'https://github.com/org/repo/pull/43', created_at, updated_at FROM tasks WHERE id = ?1", [&task]).unwrap();
+        SELECT 'task_good_root', product_id, 'chore', 'Good root', '', 'in_review', 'https://github.com/org/repo/pull/43', created_at, updated_at FROM tasks WHERE id = ?1", [&task]).unwrap();
     conn.execute("INSERT INTO tasks (id, product_id, kind, name, description, status, parent_task_id, created_at, updated_at)
-        SELECT 'good_revision', product_id, kind, 'Good revision', description, status, 'good_root', created_at, updated_at FROM tasks WHERE id = ?1", [&task]).unwrap();
+        SELECT 'task_good_revision', product_id, kind, 'Good revision', description, status, 'task_good_root', created_at, updated_at FROM tasks WHERE id = ?1", [&task]).unwrap();
     conn.execute("INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at, started_at)
-        SELECT 'good_execution', 'good_revision', kind, status, repo_remote_url, created_at, started_at FROM work_executions WHERE id = ?1", [&execution]).unwrap();
+        SELECT 'good_execution', 'task_good_revision', kind, status, repo_remote_url, created_at, started_at FROM work_executions WHERE id = ?1", [&execution]).unwrap();
     conn.execute("INSERT INTO pr_review_finding_dispositions (id, proposal_id, work_item_id, finding_id, severity, disposition, evidence, triggered_confirmation, created_at, updated_at)
-        SELECT 'good_disposition', 'good_proposal', 'good_revision', finding_id, severity, disposition, evidence, triggered_confirmation, created_at, updated_at FROM pr_review_finding_dispositions WHERE work_item_id = ?1", [&task]).unwrap();
+        SELECT 'good_disposition', 'good_proposal', 'task_good_revision', finding_id, severity, disposition, evidence, triggered_confirmation, created_at, updated_at FROM pr_review_finding_dispositions WHERE work_item_id = ?1", [&task]).unwrap();
     conn.execute_batch(
         "CREATE TRIGGER fail_one_recovery BEFORE UPDATE OF status ON tasks
         WHEN OLD.name = 'Bad recovery' AND NEW.status = 'blocked'
@@ -477,13 +520,13 @@ fn one_bad_recovery_does_not_stop_cleanup_or_other_families() {
         .unwrap();
     assert_eq!(db.reconcile_stale_attention_signals().unwrap().attentions_resolved, 1);
     assert!(db.list_operator_questions(&task).unwrap().is_empty());
-    assert_eq!(db.list_operator_questions("good_revision").unwrap().len(), 1);
+    assert_eq!(db.list_operator_questions("task_good_revision").unwrap().len(), 1);
     assert_eq!(
         query_task(&db.connect().unwrap(), &task).unwrap().unwrap().status,
         TaskStatus::InReview
     );
     db.reconcile_stale_attention_signals().unwrap();
-    assert_eq!(db.list_operator_questions("good_revision").unwrap().len(), 1);
+    assert_eq!(db.list_operator_questions("task_good_revision").unwrap().len(), 1);
 }
 
 #[test]
@@ -822,11 +865,10 @@ fn mixed_scope_and_rejection_answers_independently_and_records_deferral() {
     assert!(only_required.contains("f_2"), "{only_required}");
     assert!(!only_required.contains("f_1"), "{only_required}");
     assert!(accepted_section.contains("f_1"), "{accepted_section}");
-    let deferred = db
-        .list_open_deferred_scope_attentions_for_product(&task_row.product_id)
-        .unwrap();
+    let deferred = followups(&db, &task);
     assert_eq!(deferred.len(), 1, "only the accepted scope finding is deferred");
-    assert!(deferred[0].item.title.contains("f_1"));
+    assert!(deferred[0].name.contains("f_1"));
+    assert!(is_scheduled_followup(&deferred[0]));
 }
 
 #[test]
@@ -887,11 +929,7 @@ fn duplicate_scope_rows_coalesce_to_one_item_and_one_deferral() {
         rows.iter()
             .all(|row| row.owner_answer.as_deref() == Some(ANSWER_CONFIRMED))
     );
-    let task_row = query_task(&db.connect().unwrap(), &task).unwrap().unwrap();
-    let deferred = db
-        .list_open_deferred_scope_attentions_for_product(&task_row.product_id)
-        .unwrap();
-    assert_eq!(deferred.len(), 1, "one finding must produce one deferral");
+    assert_eq!(followups(&db, &task).len(), 1, "one finding must produce one follow-up");
 }
 
 #[test]
@@ -996,8 +1034,10 @@ fn mixed_all_accept_distinguishes_deferred_scope_from_confirmed_rejections() {
     let deferred = db
         .list_open_deferred_scope_attentions_for_product(&task_row.product_id)
         .unwrap();
-    assert_eq!(deferred.len(), 1, "only the accepted scope finding is deferred");
-    assert!(deferred[0].item.title.contains("f_1"));
+    assert!(
+        deferred.is_empty(),
+        "accepted scope is tracked as a follow-up task, not a deferred-scope attention"
+    );
 }
 
 #[test]
@@ -1104,5 +1144,1659 @@ fn every_confirmation_kind_names_the_work_in_plain_words() {
                 assert!(!text.contains(jargon), "{text}");
             }
         }
+    }
+}
+
+pub(super) fn scope_review_for_pr(pr_url: &str) -> boss_pr_review::ReviewResult {
+    boss_pr_review::ReviewResult {
+        pr_url: pr_url.into(),
+        head_sha: "cafebabe".into(),
+        summary: "Remaining content groups need tracking.".into(),
+        revision_warranted: true,
+        findings: vec![
+            boss_pr_review::ReviewFinding::builder()
+                .id("C1")
+                .sources(vec!["claude_reviewer".into()])
+                .severity(ReviewFindingSeverity::High)
+                .category(boss_pr_review::ReviewFindingCategory::DeferredScope)
+                .file("packages/contracts/src/math-middle-example.ts")
+                .title("Record a follow-up for remaining geometry, data, and probability groups")
+                .detail("Track the remaining 159 procedures in a durable follow-up.")
+                .confidence(boss_pr_review::ReviewFindingConfidence::High)
+                .required_resolution(ReviewFindingResolution::ScopeDisposition)
+                .resolution_rationale("Cite mono#3780 and src/lib.rs:42.")
+                .build(),
+        ],
+        regression_check: boss_pr_review::RegressionCheck {
+            performed: true,
+            suspected_deletions: vec![],
+        },
+    }
+}
+
+fn worker_claimed_scope_question() -> OperatorQuestion {
+    OperatorQuestion {
+        text: "Accept leaving finding C1 (high) out of this PR?".into(),
+        answer_type: OperatorAnswerType::multiple_choice(vec![
+            OperatorChoiceOption::resume(LEGACY_CONFIRM_SCOPE),
+            OperatorChoiceOption::resume(LEGACY_REJECT_SCOPE),
+        ]),
+        explanation: "Context:\n\
+                      A deferred-scope record has been filed to track all three remaining groups.\n\
+                      Recommendation:\n\
+                      Confirm because the remaining work is now explicitly tracked by a deferred-scope proposal."
+            .into(),
+    }
+}
+
+#[test]
+fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_and_unblocks_on_merge() {
+    let pr_url = "https://github.com/org/repo/pull/274";
+    let review = scope_review_for_pr(pr_url);
+    let (db, revision_id, execution_id, _) = fixture_for_review("recorded-deferral-confirm", &review);
+
+    let revision_task = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
+    let parent_id = revision_task.parent_task_id.clone().expect("revision has parent");
+    let product_id = revision_task.product_id.clone();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = ?2 WHERE id = ?1",
+            params![&parent_id, pr_url],
+        )
+        .unwrap();
+    }
+
+    // Revision worker files a real `deferred_scope` proposal: immediately creates
+    // an engine-owned follow-up work item (autostart on, gated on parent merging).
+    let deferral_payload = serde_json::to_string(&boss_protocol::DeferredScopeProposalPayload {
+        finding: None,
+        summary: "Remaining 159 geometry, data, and probability procedures".into(),
+        reason: "Keep PR focused on algebra and functions".into(),
+    })
+    .unwrap();
+    let submitted = db
+        .submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &execution_id,
+            work_item_id: &revision_id,
+            kind: boss_protocol::ProposalKind::DeferredScope,
+            payload_json: &deferral_payload,
+            idempotency_key: "defer-remaining-groups",
+        })
+        .unwrap()
+        .expect("deferred_scope proposal must apply");
+    let followup_id = submitted
+        .proposal
+        .applied_ref
+        .expect("deferred_scope proposal produces a follow-up work item id");
+
+    let followup = query_task(&db.connect().unwrap(), &followup_id).unwrap().unwrap();
+    assert!(followup.autostart, "follow-up must have autostart enabled");
+    assert!(!followup.deferred, "follow-up must not be parked as deferred");
+    assert_eq!(followup.status, TaskStatus::Blocked);
+    assert_eq!(followup.blocked_reason.as_deref(), Some("dependency"));
+    assert_eq!(followup.kind, TaskKind::Followup);
+    assert_eq!(followup.origin_pr_number, Some(274));
+    assert_eq!(
+        followup.name,
+        "Deferred: Remaining 159 geometry, data, and probability procedures"
+    );
+    assert!(
+        followup
+            .description
+            .contains("Keep PR focused on algebra and functions")
+    );
+    assert!(followup.description.contains(pr_url));
+
+    // Linked bidirectionally on both items' dependency details.
+    let parent_deps = db
+        .list_dependencies_detailed(boss_protocol::ListDependenciesInput {
+            work_item: parent_id.clone(),
+            direction: None,
+        })
+        .unwrap();
+    assert!(
+        parent_deps
+            .dependents
+            .iter()
+            .any(|e| e.id == followup_id && e.relation == crate::work_dependencies::RELATION_BLOCKS)
+    );
+    let followup_deps = db
+        .list_dependencies_detailed(boss_protocol::ListDependenciesInput {
+            work_item: followup_id.clone(),
+            direction: None,
+        })
+        .unwrap();
+    assert!(
+        followup_deps
+            .prerequisites
+            .iter()
+            .any(|e| e.id == parent_id && e.relation == crate::work_dependencies::RELATION_BLOCKS)
+    );
+
+    // Worker disposes C1 as `scope_disposition` and raises the confirmation question.
+    dispose_citing(&db, &revision_id, &execution_id, "C1", &followup_id);
+    let question = worker_claimed_scope_question();
+    run_done(
+        &db,
+        &revision_id,
+        &execution_id,
+        RunDoneOutcome::Blocked,
+        Some(question.clone()),
+    )
+    .unwrap();
+    restore_legacy_scope_question(&db, &execution_id, &question);
+    db.record_worker_awaiting_operator_answer(&execution_id, "awaiting scope confirmation", &question)
+        .unwrap();
+
+    // Decision card links the engine-created follow-up work item and states what Confirm gives up.
+    let stored = &db.list_operator_questions(&revision_id).unwrap()[0].question;
+    let deferral = stored
+        .answer_type
+        .scope_deferral()
+        .expect("scope decision must carry resolved scope_deferral");
+    assert_eq!(deferral.records.len(), 1);
+    assert_eq!(deferral.records[0].id, followup_id);
+    assert_eq!(deferral.records[0].work_item_id, followup_id);
+    assert!(deferral.gives_up.contains("Leaves out of this PR: C1 (high)"));
+    assert!(
+        deferral.confirm_effect.contains("gated on PR merge, autostart on")
+            && deferral.confirm_effect.contains("leaves it scheduled"),
+        "unexpected confirm_effect: {}",
+        deferral.confirm_effect
+    );
+    assert!(
+        deferral
+            .reject_effect
+            .as_deref()
+            .is_some_and(|r| r.contains("archives")),
+        "unexpected reject_effect: {:?}",
+        deferral.reject_effect
+    );
+
+    // Confirm leaves the gated follow-up as-is without creating duplicates.
+    let chores_before = db.get_work_tree(&product_id).unwrap().chores.len();
+    db.answer_operator_question(
+        &stored.id,
+        OperatorAnswer::MultipleChoice {
+            value: LEGACY_CONFIRM_SCOPE.into(),
+        },
+    )
+    .unwrap();
+    let chores_after = db.get_work_tree(&product_id).unwrap().chores.len();
+    assert_eq!(chores_before, chores_after);
+
+    let still_gated = query_task(&db.connect().unwrap(), &followup_id).unwrap().unwrap();
+    assert_eq!(still_gated.status, TaskStatus::Blocked);
+    assert!(still_gated.autostart);
+
+    // Once the originating PR merges (`done`), the follow-up unblocks to `todo` automatically.
+    db.update_work_item(
+        &parent_id,
+        boss_protocol::WorkItemPatch {
+            status: Some("done".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let unblocked = query_task(&db.connect().unwrap(), &followup_id).unwrap().unwrap();
+    assert_eq!(unblocked.status, TaskStatus::Todo);
+    assert!(unblocked.autostart);
+}
+
+#[test]
+fn disposition_question_with_only_claimed_deferral_shows_no_followup_filed_and_cannot_be_satisfied_by_prose() {
+    let pr_url = "https://github.com/org/repo/pull/274";
+    let review = scope_review_for_pr(pr_url);
+    let (db, revision_id, execution_id, _) = fixture_for_review("claimed-only-deferral", &review);
+
+    let revision_task = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
+    let parent_id = revision_task.parent_task_id.clone().unwrap();
+    let product_id = revision_task.product_id.clone();
+
+    // Create an unrelated task in the same product and cite it in prose + PR body:
+    // prose citations must NEVER satisfy deferred-scope tracking.
+    let unrelated = db
+        .create_chore(
+            boss_protocol::CreateChoreInput::builder()
+                .product_id(&product_id)
+                .name("Unrelated chore")
+                .description("Unrelated work")
+                .build(),
+        )
+        .unwrap();
+    db.set_execution_pr_body_before(
+        &execution_id,
+        &format!(
+            "## Summary\nDeferred remaining scope; tracked separately in {} (T{}).",
+            unrelated.id,
+            unrelated.short_id.unwrap()
+        ),
+    )
+    .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET description = description || '\n\n## Scope remaining\nGeometry and probability are deferred.' WHERE id = ?1",
+            [&parent_id],
+        )
+        .unwrap();
+    }
+
+    dispose(
+        &db,
+        &revision_id,
+        &execution_id,
+        "C1",
+        FindingDisposition::ScopeDisposition,
+    )
+    .unwrap();
+    drop_scope_followups(&db);
+    let mut question = worker_claimed_scope_question();
+    question
+        .explanation
+        .push_str(&format!("\nTracked in {}.", unrelated.id));
+    run_done(
+        &db,
+        &revision_id,
+        &execution_id,
+        RunDoneOutcome::Blocked,
+        Some(question.clone()),
+    )
+    .unwrap();
+    restore_legacy_scope_question(&db, &execution_id, &question);
+    db.record_worker_awaiting_operator_answer(&execution_id, "awaiting scope confirmation", &question)
+        .unwrap();
+
+    let stored = &db.list_operator_questions(&revision_id).unwrap()[0].question;
+    let deferral = stored
+        .answer_type
+        .scope_deferral()
+        .expect("scope decision must carry scope_deferral");
+    assert!(
+        deferral.records.is_empty(),
+        "worker prose citations must not satisfy deferred-scope tracking: {:?}",
+        deferral.records
+    );
+    assert!(deferral.claimed_tracking);
+    assert_eq!(
+        deferral.confirm_effect,
+        "Choosing \"Leave it out of this PR\" drops this work; nothing will be filed."
+    );
+    assert!(deferral.gives_up.contains("Leaves out of this PR: C1 (high)"));
+    assert!(
+        !stored
+            .explanation
+            .contains("A deferred-scope record has been filed to track all three remaining groups")
+            && !stored
+                .explanation
+                .contains("now explicitly tracked by a deferred-scope proposal"),
+        "card must not repeat the worker's unverified claim: {}",
+        stored.explanation
+    );
+    assert!(
+        stored
+            .explanation
+            .to_ascii_lowercase()
+            .contains("no follow-up is filed"),
+        "explanation must state plainly that no follow-up is filed: {}",
+        stored.explanation
+    );
+
+    let chores_before = db.get_work_tree(&product_id).unwrap().chores.len();
+    db.answer_operator_question(
+        &stored.id,
+        OperatorAnswer::MultipleChoice {
+            value: LEGACY_CONFIRM_SCOPE.into(),
+        },
+    )
+    .unwrap();
+    let chores_after = db.get_work_tree(&product_id).unwrap().chores.len();
+    assert_eq!(
+        chores_before, chores_after,
+        "Confirm must not silently invent a follow-up when none was recorded"
+    );
+}
+
+#[test]
+fn staged_followup_task_proposal_is_not_valid_deferred_scope_tracking() {
+    let pr_url = "https://github.com/org/repo/pull/274";
+    let review = scope_review_for_pr(pr_url);
+    let (db, revision_id, execution_id, _) = fixture_for_review("staged-followup-invalid", &review);
+
+    let followup_payload = serde_json::to_string(&boss_protocol::FollowupTaskProposalPayload {
+        proposed_name: "Add Middle MA geometry and probability worked examples".into(),
+        proposed_description: "Cover the remaining 159 Middle MA procedures.".into(),
+        proposed_effort: None,
+        proposed_work_kind: None,
+        rationale: "Split from PR #274.".into(),
+    })
+    .unwrap();
+    db.submit_worker_proposal(SubmitWorkerProposalInput {
+        execution_id: &execution_id,
+        work_item_id: &revision_id,
+        kind: boss_protocol::ProposalKind::FollowupTask,
+        payload_json: &followup_payload,
+        idempotency_key: "stage-followup",
+    })
+    .unwrap()
+    .unwrap()
+    .staged_followup
+    .expect("followup_task stages an attention member");
+
+    dispose(
+        &db,
+        &revision_id,
+        &execution_id,
+        "C1",
+        FindingDisposition::ScopeDisposition,
+    )
+    .unwrap();
+    drop_scope_followups(&db);
+    let question = worker_claimed_scope_question();
+    run_done(
+        &db,
+        &revision_id,
+        &execution_id,
+        RunDoneOutcome::Blocked,
+        Some(question.clone()),
+    )
+    .unwrap();
+    restore_legacy_scope_question(&db, &execution_id, &question);
+    db.record_worker_awaiting_operator_answer(&execution_id, "awaiting scope confirmation", &question)
+        .unwrap();
+
+    let stored = &db.list_operator_questions(&revision_id).unwrap()[0].question;
+    let deferral = stored.answer_type.scope_deferral().unwrap();
+    assert!(
+        deferral.records.is_empty(),
+        "batch-waiting followup-task proposals must not count as filed follow-ups"
+    );
+    assert!(deferral.claimed_tracking);
+    assert_eq!(
+        deferral.confirm_effect,
+        "Choosing \"Leave it out of this PR\" drops this work; nothing will be filed."
+    );
+    assert!(
+        stored.explanation.contains("waits for batch acceptance"),
+        "explanation must call out that followup-task proposals do not track deferred scope: {}",
+        stored.explanation
+    );
+}
+
+#[test]
+fn rejecting_scope_disposition_archives_followup_with_reason_and_resumes_revision() {
+    let pr_url = "https://github.com/org/repo/pull/274";
+    let review = scope_review_for_pr(pr_url);
+    let (db, revision_id, execution_id, _) = fixture_for_review("reject-scope-archives", &review);
+
+    let deferral_payload = serde_json::to_string(&boss_protocol::DeferredScopeProposalPayload {
+        finding: None,
+        summary: "Remaining geometry, data, and probability groups".into(),
+        reason: "Split review".into(),
+    })
+    .unwrap();
+    let followup_id = db
+        .submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &execution_id,
+            work_item_id: &revision_id,
+            kind: boss_protocol::ProposalKind::DeferredScope,
+            payload_json: &deferral_payload,
+            idempotency_key: "defer-reject",
+        })
+        .unwrap()
+        .unwrap()
+        .proposal
+        .applied_ref
+        .unwrap();
+
+    dispose_citing(&db, &revision_id, &execution_id, "C1", &followup_id);
+    assert_eq!(followups(&db, &revision_id).len(), 1, "the cited follow-up is reused");
+    let question = worker_claimed_scope_question();
+    run_done(
+        &db,
+        &revision_id,
+        &execution_id,
+        RunDoneOutcome::Blocked,
+        Some(question.clone()),
+    )
+    .unwrap();
+    restore_legacy_scope_question(&db, &execution_id, &question);
+    db.record_worker_awaiting_operator_answer(&execution_id, "awaiting scope confirmation", &question)
+        .unwrap();
+
+    let qid = db.list_operator_questions(&revision_id).unwrap()[0].question.id.clone();
+    db.answer_operator_question(
+        &qid,
+        OperatorAnswer::MultipleChoice {
+            value: LEGACY_REJECT_SCOPE.into(),
+        },
+    )
+    .unwrap();
+
+    let (boss_protocol::WorkItem::Chore(archived) | boss_protocol::WorkItem::Task(archived)) =
+        db.get_work_item(&followup_id).unwrap()
+    else {
+        panic!("expected follow-up work item");
+    };
+    assert_eq!(archived.status, TaskStatus::Archived);
+    assert!(
+        archived
+            .archived_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("Scope disposition rejected") && r.contains("fixed in the originating PR")),
+        "archived_reason must record why the follow-up was archived: {:?}",
+        archived.archived_reason
+    );
+
+    let rev = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
+    assert_eq!(rev.status, TaskStatus::Todo, "Reject must resume the revision");
+    assert!(rev.description.contains("Archived deferred-scope follow-up(s):"));
+}
+
+#[test]
+fn scope_disposition_routes_to_gatekeeper_and_flags_required_by_original_brief() {
+    assert_scope_gatekeeper_requires_human_without_followup(true);
+}
+
+#[test]
+fn scope_disposition_without_brief_requirement_still_requires_human_when_untracked() {
+    assert_scope_gatekeeper_requires_human_without_followup(false);
+}
+
+fn assert_scope_gatekeeper_requires_human_without_followup(brief_required: bool) {
+    let pr_url = "https://github.com/org/repo/pull/88";
+    let review = boss_pr_review::ReviewResult {
+        pr_url: pr_url.into(),
+        head_sha: "cafebabe".into(),
+        summary: "Missing stall timeout.".into(),
+        revision_warranted: true,
+        findings: vec![
+            boss_pr_review::ReviewFinding::builder()
+                .id("C1")
+                .sources(vec!["claude_reviewer".into()])
+                .severity(ReviewFindingSeverity::High)
+                .category(boss_pr_review::ReviewFindingCategory::DeferredScope)
+                .file("src/upload.rs")
+                .title("Skip byte-level stall timeout on release stream")
+                .detail("Upload stream lacks the byte-level stall timeout.")
+                .confidence(boss_pr_review::ReviewFindingConfidence::High)
+                .required_resolution(ReviewFindingResolution::ScopeDisposition)
+                .resolution_rationale("Cite mono#3780 and src/lib.rs:42.")
+                .build(),
+        ],
+        regression_check: boss_pr_review::RegressionCheck {
+            performed: true,
+            suspected_deletions: vec![],
+        },
+    };
+    let (db, revision_id, execution_id, _) = fixture_for_review("gatekeeper-brief-required", &review);
+    let rev_before = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
+    let parent_id = rev_before.parent_task_id.clone().unwrap();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET description = ?2 WHERE id = ?1",
+            params![
+                &parent_id,
+                if brief_required {
+                    "Implement release upload with a byte-level stall timeout so hung transfers abort."
+                } else {
+                    "General upload improvements."
+                }
+            ],
+        )
+        .unwrap();
+    }
+
+    dispose(
+        &db,
+        &revision_id,
+        &execution_id,
+        "C1",
+        FindingDisposition::ScopeDisposition,
+    )
+    .unwrap();
+    drop_scope_followups(&db);
+
+    let question = OperatorQuestion {
+        text: "Accept leaving finding C1 (high) out of this PR?".into(),
+        answer_type: OperatorAnswerType::multiple_choice(vec![
+            OperatorChoiceOption::resume(LEGACY_CONFIRM_SCOPE),
+            OperatorChoiceOption::resume(LEGACY_REJECT_SCOPE),
+        ]),
+        explanation: "Context:\nPropose skipping stall timeout.\nRecommendation:\nConfirm.".into(),
+    };
+    let done_payload = serde_json::to_string(&boss_protocol::RunDoneProposalPayload {
+        outcome: RunDoneOutcome::Blocked,
+        summary: "Asking to skip stall timeout.".into(),
+        question: Some(question.clone()),
+        queue_ci_evidence: None,
+        superseded_by: None,
+    })
+    .unwrap();
+    legacy_scope_gatekeeper_ingress(&db, &execution_id, &question, &done_payload);
+
+    let resolved_q = db.execution_operator_question(&execution_id).unwrap().unwrap();
+    let deferral = resolved_q.answer_type.scope_deferral().unwrap();
+    assert_eq!(deferral.required_by_original_brief, brief_required);
+    assert_eq!(
+        resolved_q.explanation.contains("The original brief required this."),
+        brief_required
+    );
+    assert_eq!(
+        deferral.confirm_effect,
+        "Choosing \"Confirm\" drops this work; nothing will be filed."
+    );
+
+    db.record_worker_awaiting_operator_answer(&execution_id, "awaiting gatekeeper", &resolved_q)
+        .unwrap();
+    let parked_rev = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
+    assert_eq!(parked_rev.status, TaskStatus::Blocked);
+    assert_eq!(
+        parked_rev.blocked_reason.as_deref(),
+        Some(boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER),
+        "scope-disposition question must route to gatekeeper rather than human Needs Attention"
+    );
+    let listed_questions = db.list_operator_questions(&revision_id).unwrap();
+    assert_eq!(listed_questions.len(), 1);
+    assert_eq!(
+        listed_questions[0].status,
+        boss_protocol::OperatorQuestionStatus::PendingGatekeeper,
+        "question stays pending_gatekeeper while background coordinator evaluates"
+    );
+
+    let gk_event = db
+        .get_active_gatekeeper_event_for_item(&revision_id)
+        .unwrap()
+        .expect("active gatekeeper event must exist");
+    db.mark_gatekeeper_event_evaluating(&gk_event.id, Some("spawn-tok-scope"))
+        .unwrap();
+    let binding = crate::gatekeeper_guard::GatekeeperBinding {
+        event_id: gk_event.id.clone(),
+        spawn_token: "spawn-tok-scope".into(),
+    };
+
+    // Gatekeeper cannot autonomously Confirm dropping work required by the original brief with no follow-up.
+    let refused = db
+        .resolve_gatekeeper_event(
+            &binding,
+            "Try confirming dropped brief work",
+            boss_protocol::GatekeeperResolution::Answer {
+                answer: Some(OperatorAnswer::MultipleChoice {
+                    value: CONFIRM_SCOPE.into(),
+                }),
+            },
+        )
+        .expect_err("dropping brief-required work with no follow-up must require human escalation");
+    let gk_err = refused
+        .downcast_ref::<crate::gatekeeper_guard::GatekeeperError>()
+        .expect("must be GatekeeperError");
+    assert_eq!(
+        gk_err.reason,
+        boss_protocol::GatekeeperRefusal::HumanOnly,
+        "{}",
+        gk_err.message
+    );
+
+    // Gatekeeper CAN autonomously Reject so the revision implements the required deliverable, recording its reasoning.
+    let detail = db
+        .resolve_gatekeeper_event(
+            &binding,
+            "Original brief explicitly required byte-level stall timeout; fix in this PR.",
+            boss_protocol::GatekeeperResolution::Answer {
+                answer: Some(OperatorAnswer::MultipleChoice {
+                    value: REJECT_SCOPE.into(),
+                }),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        detail.event.disposition,
+        Some(boss_protocol::GatekeeperDisposition::Answered)
+    );
+    assert_eq!(
+        detail.event.decision_summary.as_deref(),
+        Some("Original brief explicitly required byte-level stall timeout; fix in this PR.")
+    );
+    let disp_row = &db.list_finding_dispositions_for_work_item(&revision_id).unwrap()[0];
+    assert_eq!(disp_row.owner_answer.as_deref(), Some(ANSWER_OVERTURNED));
+    let resumed_rev = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
+    assert_eq!(resumed_rev.status, TaskStatus::Todo);
+}
+
+#[test]
+fn negated_disclosure_is_not_treated_as_tracking_claim_and_gatekeeper_forward_rejects_unverified_claim() {
+    assert!(!claims_deferral_tracked(
+        "No follow-up is filed; Confirm drops this work and nothing will be filed."
+    ));
+    assert!(!claims_deferral_tracked(
+        "Leaving finding C1 out of this PR without a follow-up task. Untracked remainder."
+    ));
+    assert!(claims_deferral_tracked(
+        "A deferred-scope record has been filed to track the remaining groups."
+    ));
+
+    let pr_url = "https://github.com/org/repo/pull/89";
+    let review = boss_pr_review::ReviewResult {
+        pr_url: pr_url.into(),
+        head_sha: "cafebabe".into(),
+        summary: "Missing stall timeout.".into(),
+        revision_warranted: true,
+        findings: vec![
+            boss_pr_review::ReviewFinding::builder()
+                .id("C1")
+                .sources(vec!["claude_reviewer".into()])
+                .severity(ReviewFindingSeverity::High)
+                .category(boss_pr_review::ReviewFindingCategory::DeferredScope)
+                .file("src/upload.rs")
+                .title("Skip byte-level stall timeout on release stream")
+                .detail("Upload stream lacks the byte-level stall timeout.")
+                .confidence(boss_pr_review::ReviewFindingConfidence::High)
+                .required_resolution(ReviewFindingResolution::ScopeDisposition)
+                .resolution_rationale("Cite mono#3780 and src/lib.rs:42.")
+                .build(),
+        ],
+        regression_check: boss_pr_review::RegressionCheck {
+            performed: true,
+            suspected_deletions: vec![],
+        },
+    };
+    let (db, revision_id, execution_id, _) = fixture_for_review("gatekeeper-forward-scope", &review);
+    let parent_id = query_task(&db.connect().unwrap(), &revision_id)
+        .unwrap()
+        .unwrap()
+        .parent_task_id
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET description = 'Implement release upload with a byte-level stall timeout.' WHERE id = ?1",
+            [&parent_id],
+        )
+        .unwrap();
+
+    dispose(
+        &db,
+        &revision_id,
+        &execution_id,
+        "C1",
+        FindingDisposition::ScopeDisposition,
+    )
+    .unwrap();
+    drop_scope_followups(&db);
+
+    let honest_question = OperatorQuestion {
+        text: "Accept leaving finding C1 (high) out of this PR?".into(),
+        answer_type: OperatorAnswerType::multiple_choice(vec![
+            OperatorChoiceOption::resume(LEGACY_CONFIRM_SCOPE),
+            OperatorChoiceOption::resume(LEGACY_REJECT_SCOPE),
+        ]),
+        explanation: "Context:\nNo follow-up is filed; Confirm drops this work.\nRecommendation:\nReject.".into(),
+    };
+    let done_payload = serde_json::to_string(&boss_protocol::RunDoneProposalPayload {
+        outcome: RunDoneOutcome::Blocked,
+        summary: "Asking whether to drop stall timeout.".into(),
+        question: Some(honest_question.clone()),
+        queue_ci_evidence: None,
+        superseded_by: None,
+    })
+    .unwrap();
+    legacy_scope_gatekeeper_ingress(&db, &execution_id, &honest_question, &done_payload);
+
+    let resolved_q = db.execution_operator_question(&execution_id).unwrap().unwrap();
+    assert!(
+        !resolved_q.answer_type.scope_deferral().unwrap().claimed_tracking,
+        "honest 'No follow-up is filed' disclosure must not set claimed_tracking"
+    );
+    db.record_worker_awaiting_operator_answer(&execution_id, "awaiting gatekeeper", &resolved_q)
+        .unwrap();
+
+    let gk_event = db.get_active_gatekeeper_event_for_item(&revision_id).unwrap().unwrap();
+    db.mark_gatekeeper_event_evaluating(&gk_event.id, Some("spawn-tok-fwd"))
+        .unwrap();
+    let binding = crate::gatekeeper_guard::GatekeeperBinding {
+        event_id: gk_event.id,
+        spawn_token: "spawn-tok-fwd".into(),
+    };
+
+    let bad_forward = format!(
+        "Context:\nA follow-up task has been filed separately for the stall timeout.\n\
+         {CONFIRM_SCOPE}:\nDrops it from this PR.\n\
+         {REJECT_SCOPE}:\nImplements it in this PR.\n\
+         Recommendation:\nReject."
+    );
+    let err = db
+        .resolve_gatekeeper_event(
+            &binding,
+            "Forward false claim",
+            boss_protocol::GatekeeperResolution::Forward {
+                text: "Accept leaving finding C1 (high) out of this PR?".into(),
+                explanation: bad_forward,
+            },
+        )
+        .expect_err("forwarding an unverified deferral claim with no follow-up must be refused");
+    assert!(err.to_string().contains("no follow-up is filed"), "{err}");
+
+    let clean_forward = format!(
+        "Context:\nNo follow-up is filed for the byte-level stall timeout.\n\
+         {CONFIRM_SCOPE}:\nLeave it out drops this work; nothing will be filed.\n\
+         {REJECT_SCOPE}:\nResumes the revision to implement the stall timeout in this PR.\n\
+         Recommendation:\nReject so the required timeout lands in this PR."
+    );
+    db.resolve_gatekeeper_event(
+        &binding,
+        "Escalate brief-required drop decision to human",
+        boss_protocol::GatekeeperResolution::Forward {
+            text: "Accept leaving finding C1 (high) out of this PR?".into(),
+            explanation: clean_forward,
+        },
+    )
+    .unwrap();
+
+    let forwarded = &db.list_operator_questions(&revision_id).unwrap()[0];
+    assert_eq!(forwarded.status, boss_protocol::OperatorQuestionStatus::Open);
+    assert!(
+        forwarded
+            .question
+            .explanation
+            .contains("The original brief required this."),
+        "forwarded explanation must retain original-brief requirement notice: {}",
+        forwarded.question.explanation
+    );
+    assert_eq!(
+        forwarded.question.answer_type.scope_deferral().unwrap().confirm_effect,
+        "Choosing \"Leave it out of this PR\" drops this work; nothing will be filed."
+    );
+}
+
+/// A follow-up whose marker names the finding it covers.
+fn file_finding_record(db: &WorkDb, execution: &str, provenance: &str, finding_id: &str) -> Task {
+    crate::deferred_scope::create_followup_in_tx(
+        &db.connect().unwrap(),
+        None,
+        execution,
+        provenance,
+        &crate::deferred_scope::finding_marker_line("remaining groups", "Split review", finding_id),
+    )
+    .unwrap()
+}
+
+pub(super) fn file_scope_record(db: &WorkDb, execution: &str, provenance: &str) -> Task {
+    crate::deferred_scope::create_followup_in_tx(
+        &db.connect().unwrap(),
+        None,
+        execution,
+        provenance,
+        "[deferred-scope] summary=\"Remaining geometry, data, and probability groups\" reason=\"Split review\"",
+    )
+    .unwrap()
+}
+
+#[test]
+fn per_finding_cards_refresh_tracking_and_archive_only_rejected_records() {
+    let mut review = scope_review_for_pr("https://github.com/org/repo/pull/274");
+    let mut second = review.findings[0].clone();
+    second.id = Some("C2".into());
+    second.title = "Document independent parser compatibility rules".into();
+    review.findings.push(second);
+    let (db, revision, execution, _) = fixture_for_review("per-finding-records", &review);
+    for id in ["C1", "C2"] {
+        dispose(&db, &revision, &execution, id, FindingDisposition::ScopeDisposition).unwrap();
+    }
+    let question = worker_claimed_scope_question();
+    run_done(
+        &db,
+        &revision,
+        &execution,
+        RunDoneOutcome::Blocked,
+        Some(question.clone()),
+    )
+    .unwrap();
+    db.record_worker_awaiting_operator_answer(&execution, "scope decision", &question)
+        .unwrap();
+    let read = || db.list_operator_questions(&revision).unwrap().remove(0);
+    let initial = read();
+    let OperatorAnswerType::PerItemChoice { items, .. } = &initial.question.answer_type else {
+        panic!("new scope cards must keep per-finding choices");
+    };
+    let filed: Vec<String> = items
+        .iter()
+        .map(|item| item.scope_deferral.as_ref().unwrap().records[0].id.clone())
+        .collect();
+    let (first, second) = (filed[0].clone(), filed[1].clone());
+    assert_ne!(first, second, "each finding gets its own follow-up");
+    let late = file_finding_record(&db, &execution, "late", "C1");
+    let refreshed = read();
+    let OperatorAnswerType::PerItemChoice { items, .. } = &refreshed.question.answer_type else {
+        unreachable!()
+    };
+    let records = &items[0].scope_deferral.as_ref().unwrap().records;
+    assert!(records.iter().any(|record| record.id == late.id), "{records:?}");
+    assert_eq!(items[1].scope_deferral.as_ref().unwrap().records.len(), 1);
+    let product = query_task(&db.connect().unwrap(), &revision)
+        .unwrap()
+        .unwrap()
+        .product_id;
+    let patch = db
+        .get_work_runtime_patch(&product, std::slice::from_ref(&revision))
+        .unwrap();
+    let projected = patch
+        .items
+        .iter()
+        .find_map(|entry| match &entry.item {
+            WorkItem::Task(task) | WorkItem::Chore(task) if task.id == revision => Some(task),
+            _ => None,
+        })
+        .unwrap();
+    let OperatorAnswerType::PerItemChoice { items, .. } = &projected.operator_question.as_ref().unwrap().answer_type
+    else {
+        unreachable!()
+    };
+    assert_eq!(items[0].scope_deferral.as_ref().unwrap().records[0].id, first);
+    db.answer_operator_question(
+        &initial.question.id,
+        OperatorAnswer::PerItemChoice {
+            choices: BTreeMap::from([("C1".into(), SCOPE_FIX.into()), ("C2".into(), SCOPE_ACCEPT.into())]),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        query_task(&db.connect().unwrap(), &first).unwrap().unwrap().status,
+        TaskStatus::Archived
+    );
+    assert_ne!(
+        query_task(&db.connect().unwrap(), &second).unwrap().unwrap().status,
+        TaskStatus::Archived
+    );
+}
+
+#[test]
+fn scope_card_refreshes_late_records_and_does_not_archive_earlier_deferrals() {
+    let review = scope_review_for_pr("https://github.com/org/repo/pull/274");
+    let (db, revision, execution, _) = fixture_for_review("scope-record-isolation", &review);
+    let earlier = file_scope_record(&db, &execution, "earlier");
+    // A deferral that names no finding is never borrowed, however similar its wording.
+    let current = resume_execution(&db, &revision);
+    dispose(&db, &revision, &current, "C1", FindingDisposition::ScopeDisposition).unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'archived' WHERE created_via LIKE 'deferred-scope:%' AND id != ?1",
+            [&earlier.id],
+        )
+        .unwrap();
+    let question = worker_claimed_scope_question();
+    run_done(
+        &db,
+        &revision,
+        &current,
+        RunDoneOutcome::Blocked,
+        Some(question.clone()),
+    )
+    .unwrap();
+    restore_legacy_scope_question(&db, &current, &question);
+    db.record_worker_awaiting_operator_answer(&current, "awaiting scope confirmation", &question)
+        .unwrap();
+    let read = || db.list_operator_questions(&revision).unwrap().remove(0);
+    assert!(read().question.answer_type.scope_deferral().unwrap().records.is_empty());
+    assert!(read().question.explanation.contains("No follow-up is filed"));
+    let late = file_finding_record(&db, &current, "late", "C1");
+    assert_eq!(
+        read().question.answer_type.scope_deferral().unwrap().records[0].id,
+        late.id
+    );
+    let (boss_protocol::WorkItem::Task(projected) | boss_protocol::WorkItem::Chore(projected)) =
+        db.get_work_item(&revision).unwrap()
+    else {
+        panic!("task expected")
+    };
+    assert_eq!(
+        projected
+            .operator_question
+            .unwrap()
+            .answer_type
+            .scope_deferral()
+            .unwrap()
+            .records[0]
+            .id,
+        late.id
+    );
+    let conn = db.connect().unwrap();
+    conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?1", [&late.id])
+        .unwrap();
+    drop(conn);
+    assert!(read().question.answer_type.scope_deferral().unwrap().records.is_empty());
+    // Simulate a pre-upgrade card with no verified metadata.
+    let qid = read().question.id;
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE operator_questions SET question_json = ?2 WHERE id = ?1",
+            params![qid, serde_json::to_string(&question).unwrap()],
+        )
+        .unwrap();
+    assert!(read().question.answer_type.scope_deferral().is_some());
+    db.answer_operator_question(
+        &read().question.id,
+        OperatorAnswer::MultipleChoice {
+            value: LEGACY_REJECT_SCOPE.into(),
+        },
+    )
+    .unwrap();
+    assert_ne!(
+        query_task(&db.connect().unwrap(), &earlier.id).unwrap().unwrap().status,
+        TaskStatus::Archived
+    );
+}
+
+#[test]
+fn legacy_and_actioned_attention_tasks_never_get_engine_lifecycle_promises() {
+    for choice in [LEGACY_CONFIRM_SCOPE, LEGACY_REJECT_SCOPE] {
+        let review = scope_review_for_pr("https://github.com/org/repo/pull/274");
+        let (db, revision, execution, _) = fixture_for_review("legacy-attention-lifecycle", &review);
+        let legacy = file_scope_record(&db, &execution, "legacy");
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET created_via = 'attention', autostart = 0 WHERE id = ?1",
+            [&legacy.id],
+        )
+        .unwrap();
+        drop(conn);
+        let other = crate::test_support::create_test_product_named(&db, "Other follow-up product");
+        let (attention, _) = db
+            .create_attention(
+                boss_protocol::CreateAttentionInput::builder()
+                    .kind("followup")
+                    .association_task_id(&revision)
+                    .source_kind("task_transcript")
+                    .source_task_id(&revision)
+                    .proposed_name("Remaining geometry, data, and probability groups")
+                    .proposed_description("Remaining procedures")
+                    .build(),
+            )
+            .unwrap();
+        let group = db.answer_attention(&attention.id, None, false, false).unwrap();
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            attention.id,
+            boss_protocol::FollowupMemberOverride {
+                product_id: Some(other.id),
+                ..Default::default()
+            },
+        );
+        let actioned = db
+            .action_attention_group(
+                &group.id,
+                false,
+                &overrides,
+                &crate::FakePrStateChecker::always(crate::PrOpenState::Open),
+            )
+            .unwrap();
+        let actioned_id = &actioned.produced_work_item_ids[0];
+        assert!(
+            !query_task(&db.connect().unwrap(), actioned_id)
+                .unwrap()
+                .unwrap()
+                .autostart
+        );
+        dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
+        drop_scope_followups(&db);
+        let question = worker_claimed_scope_question();
+        run_done(
+            &db,
+            &revision,
+            &execution,
+            RunDoneOutcome::Blocked,
+            Some(question.clone()),
+        )
+        .unwrap();
+        restore_legacy_scope_question(&db, &execution, &question);
+        db.record_worker_awaiting_operator_answer(&execution, "awaiting scope confirmation", &question)
+            .unwrap();
+        let record = db.list_operator_questions(&revision).unwrap().remove(0);
+        assert!(record.question.answer_type.scope_deferral().unwrap().records.is_empty());
+        assert!(!record.question.explanation.contains("leaves it scheduled"));
+        db.answer_operator_question(
+            &record.question.id,
+            OperatorAnswer::MultipleChoice { value: choice.into() },
+        )
+        .unwrap();
+        let unchanged = query_task(&db.connect().unwrap(), &legacy.id).unwrap().unwrap();
+        assert!(!unchanged.autostart);
+        assert_ne!(unchanged.status, TaskStatus::Archived);
+        let actioned_task = query_task(&db.connect().unwrap(), actioned_id).unwrap().unwrap();
+        assert!(!actioned_task.autostart);
+        assert_ne!(actioned_task.status, TaskStatus::Archived);
+    }
+}
+
+#[test]
+fn archived_origin_followup_does_not_autostart() {
+    let review = scope_review_for_pr("https://github.com/org/repo/pull/274");
+    let (db, revision, execution, _) = fixture_for_review("archived-origin-deferral", &review);
+    let conn = db.connect().unwrap();
+    let root = crate::chain_helpers::chain_root(&conn, &revision).unwrap();
+    conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?1", [root])
+        .unwrap();
+    drop(conn);
+    let followup = file_scope_record(&db, &execution, "archived");
+    assert!(!followup.autostart);
+}
+
+#[test]
+fn scattered_generic_words_do_not_make_a_finding_brief_required() {
+    let review = scope_review_for_pr("https://github.com/org/repo/pull/274");
+    let (db, revision, _, _) = fixture_for_review("generic-brief-words", &review);
+    let mut finding = parse_revision_findings(
+        &query_task(&db.connect().unwrap(), &revision)
+            .unwrap()
+            .unwrap()
+            .description,
+    )
+    .remove(0);
+    finding.title = "Missing error test timeout".into();
+    finding.detail.clear();
+    finding.resolution_rationale = None;
+    assert!(!finding_matches_origin_brief(
+        &finding,
+        "Report each error. Write a test for success. Set a timeout."
+    ));
+}
+
+// Historical whole-card questions must remain readable and answerable after upgrade.
+fn restore_legacy_scope_question(db: &WorkDb, execution: &str, question: &OperatorQuestion) {
+    db.connect().unwrap().execute(
+        "UPDATE operator_questions SET question_json = ?2 WHERE execution_id = ?1 AND status IN ('open', 'pending_gatekeeper')",
+        params![execution, serde_json::to_string(question).unwrap()],
+    ).unwrap();
+}
+
+fn legacy_scope_gatekeeper_ingress(db: &WorkDb, execution: &str, question: &OperatorQuestion, payload: &str) {
+    let conn = db.connect().unwrap();
+    let mut pending = PendingEvents::new();
+    let mut attentions = Vec::new();
+    crate::gatekeeper::ingress_operator_question_in_tx(
+        &conn,
+        execution,
+        "legacy-scope-proposal",
+        question,
+        payload,
+        None,
+        &mut crate::gatekeeper::GatekeeperTxSinks {
+            pending: &mut pending,
+            preserved_attentions: &mut attentions,
+        },
+    )
+    .unwrap();
+    let id: String = conn
+        .query_row(
+            "SELECT id FROM operator_questions WHERE execution_id = ?1",
+            [execution],
+            |row| row.get(0),
+        )
+        .unwrap();
+    link_question(&conn, execution, &id, question).unwrap();
+}
+
+#[test]
+fn scope_disposition_requires_owner_confirmation() {
+    for choice in [SCOPE_ACCEPT, SCOPE_FIX] {
+        let mut review = high_deferred_scope(true);
+        review.findings[0].severity = ReviewFindingSeverity::Medium;
+        let (db, revision_id, execution_id, _) = fixture_for_review("scope-owner", &review);
+        dispose(
+            &db,
+            &revision_id,
+            &execution_id,
+            "C1",
+            FindingDisposition::ScopeDisposition,
+        )
+        .unwrap();
+        assert_eq!(triggered(&db, &revision_id), vec![("C1".into(), true)]);
+        let refusal = run_done(&db, &revision_id, &execution_id, RunDoneOutcome::Delivered, None)
+            .expect_err("scope decisions cannot bypass the owner");
+        assert!(
+            refusal.contains(SCOPE_ACCEPT) && refusal.contains(SCOPE_FIX),
+            "{refusal}"
+        );
+
+        let wrong_question = run_done_with_key(
+            &db,
+            &revision_id,
+            &execution_id,
+            RunDoneOutcome::Blocked,
+            Some(decision()),
+            "scope-wrong-question",
+        )
+        .expect_err("scope confirmation must ask about scope, not claim the finding is wrong");
+        assert!(wrong_question.contains(SCOPE_ACCEPT), "{wrong_question}");
+
+        // Reproduce rows left by an older engine: review finished, scope
+        // recorded without a confirmation, no question or attention.
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE pr_review_finding_dispositions SET triggered_confirmation = 0",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            [&execution_id],
+        )
+        .unwrap();
+        conn.execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&revision_id])
+            .unwrap();
+        drop(conn);
+        db.reconcile_stale_attention_signals().unwrap();
+        db.reconcile_stale_attention_signals().unwrap();
+        for pending in db.prepare_finding_decisions().unwrap() {
+            // A failed prose call restores the evidence-bearing original.
+            assert!(db.finish_finding_decision(&pending, &pending.original).unwrap());
+        }
+        let questions = db.list_operator_questions(&revision_id).unwrap();
+        assert_eq!(questions.len(), 1, "reconciliation is idempotent");
+        let question = &questions[0].question;
+        assert_eq!(question.text, "Ship #42 without this work: Case left without a hunk?");
+        let OperatorAnswerType::PerItemChoice {
+            items,
+            choices,
+            bulk_labels,
+            subject,
+        } = &question.answer_type
+        else {
+            panic!("scope confirmation must be a structured PerItemChoice");
+        };
+        assert_eq!(choices, &[SCOPE_ACCEPT, SCOPE_FIX]);
+        assert_eq!(bulk_labels, &[SCOPE_BULK_ACCEPT_ALL, SCOPE_BULK_FIX_ALL]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "C1");
+        assert_eq!(items[0].severity.as_deref(), Some("medium"));
+        assert_eq!(items[0].label, review.findings[0].title);
+        assert!(items[0].summary.as_deref().is_some_and(|s| !s.is_empty()));
+        assert!(
+            items[0]
+                .evidence
+                .as_deref()
+                .is_some_and(|e| e.contains("src/lib.rs:42"))
+        );
+        assert_eq!(
+            items[0].source_url.as_deref(),
+            Some("https://github.com/org/repo/pull/42")
+        );
+        assert_eq!(items[0].source_label.as_deref(), Some("PR #42"));
+        assert_eq!(subject.as_ref().and_then(|s| s.pr_number), Some(42));
+        let task = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
+        let tree = db.get_work_tree(&task.product_id).unwrap();
+        let root = tree
+            .chores
+            .iter()
+            .find(|t| Some(&t.id) == task.parent_task_id.as_ref())
+            .unwrap();
+        assert_eq!(
+            root.navigator.as_ref().unwrap().root.as_ref().unwrap().section,
+            boss_protocol::NavigatorSection::NeedsAttention
+        );
+        assert_eq!(
+            root.navigator.as_ref().unwrap().root.as_ref().unwrap().reason_label,
+            question.text
+        );
+        assert_ne!(root.review_section, Some(boss_protocol::ReviewSection::AiReview));
+
+        db.answer_operator_question(
+            &question.id,
+            OperatorAnswer::PerItemChoice {
+                choices: BTreeMap::from([("C1".into(), choice.into())]),
+            },
+        )
+        .unwrap();
+        let row = &db.list_finding_dispositions_for_work_item(&revision_id).unwrap()[0];
+        assert_eq!(
+            row.owner_answer.as_deref(),
+            Some(if choice == SCOPE_ACCEPT {
+                ANSWER_CONFIRMED
+            } else {
+                ANSWER_OVERTURNED
+            })
+        );
+        let task = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
+        assert_eq!(
+            task.status,
+            if choice == SCOPE_ACCEPT {
+                TaskStatus::InReview
+            } else {
+                TaskStatus::Todo
+            },
+            "confirm restores a delivered revision; reject resumes the fix"
+        );
+        assert!(task.description.contains(choice));
+        let deferred = followups(&db, &revision_id);
+        assert_eq!(deferred.len(), 1);
+        if choice == SCOPE_ACCEPT {
+            assert!(
+                is_scheduled_followup(&deferred[0]),
+                "accepted scope stays scheduled: {deferred:?}"
+            );
+            assert!(task.description.contains(crate::deferred_scope::DEFERRED_SCOPE_MARKER));
+        } else {
+            assert_eq!(deferred[0].status, TaskStatus::Archived, "rejected scope is not redone");
+        }
+        assert!(
+            db.list_open_deferred_scope_attentions_for_product(&task.product_id)
+                .unwrap()
+                .is_empty()
+        );
+        let tree = db.get_work_tree(&task.product_id).unwrap();
+        let root = tree
+            .chores
+            .iter()
+            .find(|t| Some(&t.id) == task.parent_task_id.as_ref())
+            .unwrap();
+        assert_ne!(
+            root.navigator.as_ref().unwrap().root.as_ref().unwrap().section,
+            boss_protocol::NavigatorSection::NeedsAttention
+        );
+        db.reconcile_stale_attention_signals().unwrap();
+        assert_eq!(db.list_operator_questions(&revision_id).unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn two_finding_scope_decision_mixed_and_all_accept_answers() {
+    let two_scope_review = || {
+        ReviewResult {
+        pr_url: "https://github.com/spinyfin/mono/pull/4315".into(),
+        head_sha: "cafebabe".into(),
+        summary: "Two scope findings.".into(),
+        revision_warranted: true,
+        findings: vec![
+            ReviewFinding::builder()
+                .id("C2")
+                .sources(vec!["claude_reviewer".into()])
+                .severity(ReviewFindingSeverity::High)
+                .category(ReviewFindingCategory::DeferredScope)
+                .file("tools/boss/engine/core/src/coordinator.rs")
+                .title("Full-stack gaps (coordinator RPC routing, dispatcher/ACP turn, real-turn usage) described only in prose, no engine deferral")
+                .detail("Integration tests skip coordinator RPC routing and ACP turn execution. Add an integration test or record a scope deferral.")
+                .confidence(ReviewFindingConfidence::High)
+                .required_resolution(ReviewFindingResolution::ScopeDisposition)
+                .resolution_rationale("Cite src/coordinator.rs:42 and explain what remains deferred.")
+                .build(),
+            ReviewFinding::builder()
+                .id("C3")
+                .sources(vec!["codex_reviewer".into()])
+                .severity(ReviewFindingSeverity::High)
+                .category(ReviewFindingCategory::DeferredScope)
+                .file("tools/boss/docs/calibration.md")
+                .title("Production calibration snapshot not performed and not recorded as an engine deferral")
+                .detail("Production calibration snapshot requires live production database metrics. See https://github.com/spinyfin/mono/pull/4315#discussion_r987654.")
+                .confidence(ReviewFindingConfidence::High)
+                .required_resolution(ReviewFindingResolution::ScopeDisposition)
+                .resolution_rationale("Cite src/coordinator.rs:42 if production calibration cannot run here.")
+                .build(),
+        ],
+        regression_check: RegressionCheck {
+            performed: true,
+            suspected_deletions: vec![],
+        },
+    }
+    };
+
+    // Case 1: Mixed answer — reject C2 (fix in PR), accept C3 (leave out -> deferred scope).
+    {
+        let review = two_scope_review();
+        let (db, revision_id, execution_id, _) = fixture_for_review("mixed-per-finding", &review);
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_url = 'https://github.com/spinyfin/mono/pull/4315' WHERE pr_url IS NOT NULL",
+                [],
+            )
+            .unwrap();
+        for (finding_id, evidence) in [
+            (
+                "C2",
+                "Coordinator RPC routing harness is partial at src/coordinator.rs:42; left as prose in PR body.",
+            ),
+            (
+                "C3",
+                "Production calibration snapshot needs live production data unavailable in sandbox; src/coordinator.rs:42.",
+            ),
+        ] {
+            let payload = serde_json::to_string(&FindingDispositionProposalPayload {
+                finding_id: finding_id.into(),
+                disposition: FindingDisposition::ScopeDisposition,
+                evidence: evidence.into(),
+            })
+            .unwrap();
+            db.submit_worker_proposal(SubmitWorkerProposalInput {
+                execution_id: &execution_id,
+                work_item_id: &revision_id,
+                kind: ProposalKind::FindingDisposition,
+                payload_json: &payload,
+                idempotency_key: &format!("disp-{finding_id}"),
+            })
+            .unwrap()
+            .unwrap();
+        }
+
+        // Worker submits blocked with the refusal's multiple-choice labels; engine upgrades it
+        // to the canonical structured PerItemChoice question.
+        let worker_q = OperatorQuestion {
+            text: "Decide whether to leave 2 review findings out of this PR?".into(),
+            answer_type: OperatorAnswerType::multiple_choice(vec![
+                OperatorChoiceOption::resume(SCOPE_ACCEPT),
+                OperatorChoiceOption::resume(SCOPE_FIX),
+            ]),
+            explanation: "Context:\nScope dispositions owed.".into(),
+        };
+        run_done(
+            &db,
+            &revision_id,
+            &execution_id,
+            RunDoneOutcome::Blocked,
+            Some(worker_q.clone()),
+        )
+        .unwrap();
+        db.record_worker_awaiting_operator_answer(&execution_id, "needs owner", &worker_q)
+            .unwrap();
+
+        let stored = &db.list_operator_questions(&revision_id).unwrap()[0].question;
+        assert!(
+            !stored.text.contains("and 1 more"),
+            "must never hide findings behind 'and N more': {}",
+            stored.text
+        );
+        assert!(
+            !stored.explanation.contains("Confirm if the evidence justifies"),
+            "generic recommendation must be removed: {}",
+            stored.explanation
+        );
+        let OperatorAnswerType::PerItemChoice {
+            items,
+            choices,
+            bulk_labels,
+            subject,
+        } = &stored.answer_type
+        else {
+            panic!("expected canonical PerItemChoice, got {:?}", stored.answer_type);
+        };
+        assert_eq!(choices, &[SCOPE_ACCEPT, SCOPE_FIX]);
+        assert_eq!(bulk_labels, &[SCOPE_BULK_ACCEPT_ALL, SCOPE_BULK_FIX_ALL]);
+        assert_eq!(subject.as_ref().and_then(|s| s.pr_number), Some(4315));
+        assert_eq!(items.len(), 2);
+
+        // C2: high, automatable locally -> recommends Fix in this PR; links to the PR page.
+        assert_eq!(items[0].id, "C2");
+        assert_eq!(items[0].severity.as_deref(), Some("high"));
+        assert!(items[0].label.contains("Full-stack gaps"));
+        assert!(items[0].summary.as_deref().unwrap().contains("Integration tests skip"));
+        assert!(items[0].evidence.as_deref().unwrap().contains("src/coordinator.rs:42"));
+        assert_eq!(items[0].recommended_choice.as_deref(), Some(SCOPE_FIX));
+        assert!(items[0].recommendation.as_deref().unwrap().contains("Automatable"));
+        assert_eq!(
+            items[0].source_url.as_deref(),
+            Some("https://github.com/spinyfin/mono/pull/4315")
+        );
+        assert_eq!(items[0].source_label.as_deref(), Some("PR #4315"));
+
+        // C3: high, production calibration -> recommends Accept; links directly to review comment URL.
+        assert_eq!(items[1].id, "C3");
+        assert_eq!(items[1].severity.as_deref(), Some("high"));
+        assert!(items[1].label.contains("Production calibration snapshot"));
+        assert!(
+            items[1]
+                .summary
+                .as_deref()
+                .unwrap()
+                .contains("live production database")
+        );
+        assert!(items[1].evidence.as_deref().unwrap().contains("live production data"));
+        assert_eq!(items[1].recommended_choice.as_deref(), Some(SCOPE_ACCEPT));
+        assert!(
+            items[1]
+                .recommendation
+                .as_deref()
+                .unwrap()
+                .contains("requires production data")
+        );
+        assert_eq!(
+            items[1].source_url.as_deref(),
+            Some("https://github.com/spinyfin/mono/pull/4315#discussion_r987654")
+        );
+        assert_eq!(items[1].source_label.as_deref(), Some("Review comment"));
+
+        // Answer: fix C2 in PR, accept leaving C3 out.
+        db.answer_operator_question(
+            &stored.id,
+            OperatorAnswer::PerItemChoice {
+                choices: BTreeMap::from([("C2".into(), SCOPE_FIX.into()), ("C3".into(), SCOPE_ACCEPT.into())]),
+            },
+        )
+        .unwrap();
+
+        let rows = db.list_finding_dispositions_for_work_item(&revision_id).unwrap();
+        let c2 = rows.iter().find(|r| r.finding_id == "C2").unwrap();
+        let c3 = rows.iter().find(|r| r.finding_id == "C3").unwrap();
+        assert_eq!(c2.owner_answer.as_deref(), Some(ANSWER_OVERTURNED));
+        assert_eq!(c3.owner_answer.as_deref(), Some(ANSWER_CONFIRMED));
+
+        // Revision resumed into Todo with ONLY C2 under Required to fix, and C3 recorded as deferred scope.
+        let task = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
+        assert_eq!(task.status, TaskStatus::Todo);
+        let (_, required_section) = task
+            .description
+            .split_once("### Required to fix in this PR (in scope)")
+            .expect("required-to-fix section missing");
+        let (only_required, accepted_section) = required_section
+            .split_once("### Accepted as deferred scope")
+            .expect("accepted-deferred section missing");
+        assert!(
+            only_required.contains("C2"),
+            "rejected C2 must be in scope: {only_required}"
+        );
+        assert!(
+            !only_required.contains("C3"),
+            "accepted C3 must NOT be in fix scope: {only_required}"
+        );
+        assert!(accepted_section.contains("C3"), "{accepted_section}");
+        assert!(accepted_section.contains("live production data"), "{accepted_section}");
+
+        let deferred: Vec<Task> = followups(&db, &revision_id)
+            .into_iter()
+            .filter(is_scheduled_followup)
+            .collect();
+        assert_eq!(deferred.len(), 1, "only accepted C3 should stay scheduled");
+        assert!(deferred[0].name.contains("C3"));
+        assert!(deferred[0].description.contains("live production data"));
+    }
+
+    // Case 2: All-accept via bulk convenience label `"Accept all"` on a recovered in_review revision.
+    {
+        let review = two_scope_review();
+        let (db, revision_id, execution_id, _) = fixture_for_review("all-accept-bulk", &review);
+        for (finding_id, evidence) in [
+            ("C2", "Tracked separately at src/coordinator.rs:42."),
+            ("C3", "Production data unavailable at src/coordinator.rs:42."),
+        ] {
+            let payload = serde_json::to_string(&FindingDispositionProposalPayload {
+                finding_id: finding_id.into(),
+                disposition: FindingDisposition::ScopeDisposition,
+                evidence: evidence.into(),
+            })
+            .unwrap();
+            db.submit_worker_proposal(SubmitWorkerProposalInput {
+                execution_id: &execution_id,
+                work_item_id: &revision_id,
+                kind: ProposalKind::FindingDisposition,
+                payload_json: &payload,
+                idempotency_key: &format!("disp-{finding_id}"),
+            })
+            .unwrap()
+            .unwrap();
+        }
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            [&execution_id],
+        )
+        .unwrap();
+        conn.execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&revision_id])
+            .unwrap();
+        drop(conn);
+        db.reconcile_stale_attention_signals().unwrap();
+        let stored = &db.list_operator_questions(&revision_id).unwrap()[0].question;
+
+        // Existing single-choice bulk CLI path folds `"Accept all"` into per-item accept for both.
+        db.answer_operator_question(
+            &stored.id,
+            OperatorAnswer::MultipleChoice {
+                value: SCOPE_BULK_ACCEPT_ALL.into(),
+            },
+        )
+        .unwrap();
+
+        let rows = db.list_finding_dispositions_for_work_item(&revision_id).unwrap();
+        assert!(rows.iter().all(|r| r.owner_answer.as_deref() == Some(ANSWER_CONFIRMED)));
+        let task = query_task(&db.connect().unwrap(), &revision_id).unwrap().unwrap();
+        assert_eq!(task.status, TaskStatus::InReview);
+        let deferred = followups(&db, &revision_id);
+        assert_eq!(deferred.len(), 2, "both accepted findings get a follow-up");
+        assert!(deferred.iter().all(is_scheduled_followup));
+        assert!(deferred.iter().any(|task| task.name.contains("C2")));
+        assert!(deferred.iter().any(|task| task.name.contains("C3")));
+    }
+
+    // Case 3: Ambiguous finding with no basis gets explicit "No recommendation." and no recommended_choice.
+    {
+        let (rec, choice) = scope_finding_recommendation(
+            Some(
+                &ParsedRevisionFinding::builder()
+                    .id("C9")
+                    .severity(ReviewFindingSeverity::Medium)
+                    .sources(vec!["claude_reviewer".into()])
+                    .title("Rename helper module")
+                    .detail("Consider renaming the helper module for clarity.")
+                    .file("src/helper.rs")
+                    .build(),
+            ),
+            "src/helper.rs:10 keeps the existing module name.",
+        );
+        assert_eq!(rec, "No recommendation.");
+        assert_eq!(choice, None);
+    }
+
+    // A test-writing finding that merely mentions a production database is still automatable.
+    {
+        let (rec, choice) = scope_finding_recommendation(
+            Some(
+                &ParsedRevisionFinding::builder()
+                    .id("C10")
+                    .severity(ReviewFindingSeverity::Medium)
+                    .sources(vec!["claude_reviewer".into()])
+                    .title("Add a test for the importer")
+                    .detail("Add a test covering the importer against a production database dump fixture.")
+                    .file("src/importer.rs")
+                    .build(),
+            ),
+            "src/importer.rs:10 already has a fixture.",
+        );
+        assert_eq!(rec, "Automatable in this PR.");
+        assert_eq!(choice, Some(SCOPE_FIX));
+    }
+
+    // Reviewer production-data wording contradicted by worker evidence is not a verdict.
+    {
+        let (rec, choice) = scope_finding_recommendation(
+            Some(
+                &ParsedRevisionFinding::builder()
+                    .id("C11")
+                    .severity(ReviewFindingSeverity::High)
+                    .sources(vec!["claude_reviewer".into()])
+                    .title("Capture production calibration")
+                    .detail("Production calibration snapshot requires live production database metrics.")
+                    .file("docs/calibration.md")
+                    .build(),
+            ),
+            "Production data is not needed; a local fixture covers this at docs/calibration.md:3.",
+        );
+        assert_eq!(rec, "No recommendation.");
+        assert_eq!(choice, None);
+    }
+
+    // Worker evidence alone is an attributed note, never a recommended choice.
+    {
+        let (rec, choice) = scope_finding_recommendation(
+            Some(
+                &ParsedRevisionFinding::builder()
+                    .id("C12")
+                    .severity(ReviewFindingSeverity::Medium)
+                    .sources(vec!["claude_reviewer".into()])
+                    .title("Rename helper module")
+                    .detail("Consider renaming the helper module for clarity.")
+                    .file("src/helper.rs")
+                    .build(),
+            ),
+            "Needs live production data at src/helper.rs:10.",
+        );
+        assert_eq!(rec, "Worker states this needs production data.");
+        assert_eq!(choice, None);
+    }
+
+    // A non-test code fix that merely mentions production data gets no directional recommendation.
+    {
+        let (rec, choice) = scope_finding_recommendation(
+            Some(
+                &ParsedRevisionFinding::builder()
+                    .id("C13")
+                    .severity(ReviewFindingSeverity::Medium)
+                    .sources(vec!["codex_reviewer".into()])
+                    .title("Redact production data from logs")
+                    .detail("Ensure log lines strip sensitive fields before writing.")
+                    .file("src/logging.rs")
+                    .build(),
+            ),
+            "src/logging.rs:20 logs only structured keys.",
+        );
+        assert_eq!(rec, "No recommendation.");
+        assert_eq!(choice, None);
+    }
+
+    // A negated reviewer requirement does not recommend Accept.
+    {
+        let (rec, choice) = scope_finding_recommendation(
+            Some(
+                &ParsedRevisionFinding::builder()
+                    .id("C14")
+                    .severity(ReviewFindingSeverity::Medium)
+                    .sources(vec!["codex_reviewer".into()])
+                    .title("Redact production data from logs")
+                    .detail("This does not require production data; sanitize the formatter directly.")
+                    .file("src/logging.rs")
+                    .build(),
+            ),
+            "src/logging.rs:20 logs only structured keys.",
+        );
+        assert_eq!(rec, "No recommendation.");
+        assert_eq!(choice, None);
+    }
+
+    // Conflicting reviewer signals (integration test + live production/credentials) suppress direction.
+    {
+        let (rec, choice) = scope_finding_recommendation(
+            Some(
+                &ParsedRevisionFinding::builder()
+                    .id("C15")
+                    .severity(ReviewFindingSeverity::High)
+                    .sources(vec!["codex_reviewer".into()])
+                    .title("Run the integration test against the live production database; requires credentials")
+                    .detail("Verify schema compatibility against the live production database.")
+                    .file("tests/integration.rs")
+                    .build(),
+            ),
+            "Sandbox lacks production credentials at tests/integration.rs:10.",
+        );
+        assert_eq!(rec, "No recommendation.");
+        assert_eq!(choice, None);
     }
 }

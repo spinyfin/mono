@@ -215,48 +215,11 @@ impl WorkDb {
         let mut stmt = conn.prepare(&format!(
             "{OPERATOR_QUESTION_RECORD_SELECT} WHERE id = ?1 OR work_item_id = ?1 ORDER BY created_at, id"
         ))?;
-        collect_rows(stmt.query_map([id], map_question)?)
-    }
-
-    pub fn execution_operator_question(&self, execution_id: &str) -> Result<Option<OperatorQuestion>> {
-        let conn = self.connect()?;
-        let payload: Option<String> = conn
-            .query_row(
-                "SELECT payload_json FROM worker_proposals
-             WHERE execution_id = ?1 AND kind = 'run_done' AND state = 'applied'
-             ORDER BY created_at DESC, id DESC LIMIT 1",
-                [execution_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let declared = payload
-            .map(|json| {
-                serde_json::from_str::<boss_protocol::RunDoneProposalPayload>(&json).map(|payload| payload.question)
-            })
-            .transpose()
-            .map(Option::flatten)?;
-        if declared.is_some() {
-            return Ok(declared);
-        }
-        // A question the engine raised on the run's behalf (an
-        // architectural-mismatch stop or a review-finding confirmation
-        // decision) is stored with the run, not in what the worker declared.
-        let stored: Option<String> = conn
-            .query_row(
-                "SELECT question_json FROM operator_questions
-                 WHERE execution_id = ?1 AND status = 'open'
-                   AND (conflict_resolution_id IS NOT NULL
-                        OR id IN (SELECT confirmation_question_id FROM pr_review_finding_dispositions
-                                  WHERE confirmation_question_id IS NOT NULL))
-                 ORDER BY created_at DESC, id DESC LIMIT 1",
-                [execution_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        stored
-            .map(|json| serde_json::from_str(&json))
-            .transpose()
-            .map_err(Into::into)
+        let records = collect_rows(stmt.query_map([id], map_question)?)?;
+        records
+            .into_iter()
+            .map(|record| crate::finding_confirmation::refresh_scope_question_record(&conn, record))
+            .collect()
     }
 
     /// The selector is a question id or a canonical task id (RPC resolves short ids).
@@ -334,6 +297,7 @@ impl WorkDb {
                 }
             }
         };
+        let question = crate::finding_confirmation::refresh_scope_question_record(&tx, question)?;
         // An option named by its label ("Bypass limit") is the same answer as
         // the Yes/No it stands for, so a retry under either spelling is idempotent.
         let answer = question.question.answer_type.canonical_answer(answer);
@@ -371,6 +335,15 @@ impl WorkDb {
             .answer_type
             .check_answer(&answer)
             .map_err(|message| OperatorQuestionError::ValidationFailed { message })?;
+        let resolved_json = serde_json::to_string(&OperatorQuestion {
+            text: question.question.text.clone(),
+            answer_type: question.question.answer_type.clone(),
+            explanation: question.question.explanation.clone(),
+        })?;
+        tx.execute(
+            "UPDATE operator_questions SET question_json = ?2 WHERE id = ?1",
+            params![question.question.id, resolved_json],
+        )?;
         let now = now_string();
         let answered_at = chrono::DateTime::from_timestamp(now.parse::<i64>()?, 0)
             .context("answer timestamp is outside the supported range")?;

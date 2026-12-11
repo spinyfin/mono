@@ -150,7 +150,8 @@ pub fn validate_payload(kind: ProposalKind, payload: &Value) -> Result<Validated
         ProposalKind::DeferredScope => {
             let reason = reader.required_text("reason", MAX_SHORT_FIELD_CHARS);
             let summary = reader.required_text("summary", MAX_SHORT_FIELD_CHARS);
-            for (field, value) in [("summary", &summary), ("reason", &reason)] {
+            let finding = reader.optional_text("finding", MAX_SHORT_FIELD_CHARS);
+            for (field, value) in [("summary", &summary), ("reason", &reason), ("finding", &finding)] {
                 if let Some(text) = value
                     && let Some(problem) = quoted_marker_field_problem(text)
                 {
@@ -159,6 +160,7 @@ pub fn validate_payload(kind: ProposalKind, payload: &Value) -> Result<Validated
             }
             reader.finish()?;
             to_json(&DeferredScopeProposalPayload {
+                finding,
                 reason: reason.unwrap_or_default(),
                 summary: summary.unwrap_or_default(),
             })
@@ -1032,7 +1034,19 @@ impl<'a> PayloadReader<'a> {
                 pr_url,
             };
         } else {
-            if let boss_protocol::OperatorAnswerType::MultipleChoice { choices, options } = question.answer_type {
+            if let boss_protocol::OperatorAnswerType::MultipleChoice {
+                choices,
+                options,
+                scope_deferral,
+            } = question.answer_type
+            {
+                if scope_deferral.is_some() {
+                    self.error(
+                        "question.answer_type.scope_deferral",
+                        "`scope_deferral` is resolved by the engine and cannot be set by a worker",
+                    );
+                    return None;
+                }
                 let mut canonical_options = Vec::with_capacity(options.len());
                 for (idx, mut option) in options.into_iter().enumerate() {
                     option.label = option.label.trim().to_owned();

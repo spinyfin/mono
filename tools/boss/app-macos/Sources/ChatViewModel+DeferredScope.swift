@@ -6,6 +6,7 @@ extension ChatViewModel {
         if taskIndexByID == nil { rebuildTaskIndex() }
         if cachedDeferredWorkIndex == nil {
             NavigatorWorkCounters.shared.record(.deferredIndexBuild)
+            cachedDeferredScopeAttentions = nil
             cachedDeferredWorkIndex = DeferredWorkIndex(
                 tasks: taskIndexByID ?? [:], dependencies: dependenciesByProductID
             )
@@ -15,18 +16,65 @@ extension ChatViewModel {
 
     // MARK: Deferred scope (kanban review-lane affordance + first-class presentation)
 
-    /// Open `deferred_scope` attention items filed against `workItemID`,
-    /// sourced from the currently selected product's fetched set. Empty
-    /// (not an error) when the item isn't the selected product's, hasn't
-    /// been fetched yet, or genuinely has none open.
     func deferredScopeAttentions(forWorkItemID workItemID: String) -> [DeferredScopeAttention] {
-        guard let productID = currentSelectedProductID else { return [] }
+        let index = deferredWorkIndex
+        let root = index.rootByTaskID[workItemID] ?? workItemID
+        var results: [DeferredScopeAttention] = []
+        var seen = Set<String>()
+        for id in index.followupIDsByRootID[root] ?? [] {
+            guard let followup = task(withID: id),
+                  let originID = index.originByFollowupID[id] else { continue }
+            let item = WorkAttentionItem(
+                id: id, executionID: nil, workItemID: originID,
+                kind: "deferred_scope", status: "converted",
+                title: followup.shortID.map { "T\($0): \(followup.name)" } ?? followup.name,
+                bodyMarkdown: followup.description, createdAt: followup.createdAt,
+                resolvedAt: followup.updatedAt, convertedTaskID: id
+            )
+            results.append(DeferredScopeAttention(item: item, sourceWorkItemID: originID))
+            seen.insert(id)
+        }
         if cachedDeferredScopeAttentions == nil {
             cachedDeferredScopeAttentions = deferredScopeAttentionsByProductID.mapValues {
-                Dictionary(grouping: $0, by: \.sourceWorkItemID)
+                Dictionary(grouping: $0, by: { index.rootByTaskID[$0.sourceWorkItemID] ?? $0.sourceWorkItemID })
             }
         }
-        return cachedDeferredScopeAttentions?[productID]?[workItemID] ?? []
+        if let productID = task(withID: workItemID)?.productID ?? currentSelectedProductID {
+            for var entry in cachedDeferredScopeAttentions?[productID]?[root] ?? [] {
+                if let id = entry.item.convertedTaskID {
+                    guard seen.insert(id).inserted else { continue }
+                    if let followup = task(withID: id) {
+                        guard followup.deletedAt == nil, followup.status != "archived" else { continue }
+                        entry.item.title = followup.shortID.map { "T\($0): \(followup.name)" } ?? followup.name
+                    }
+                }
+                results.append(entry)
+            }
+        }
+        return results
+    }
+
+    func deferredScopeOrigins(for taskID: String) -> [WorkDependencyRow] {
+        guard let originID = deferredWorkIndex.originByFollowupID[taskID] else { return [] }
+        return [deferredScopeDependencyRow(forID: originID)]
+    }
+
+    func deferredScopeFollowups(for taskID: String) -> [WorkDependencyRow] {
+        let index = deferredWorkIndex
+        let root = index.rootByTaskID[taskID] ?? taskID
+        return (index.followupIDsByRootID[root] ?? []).map { deferredScopeDependencyRow(forID: $0) }
+    }
+
+    private func deferredScopeDependencyRow(forID id: String) -> WorkDependencyRow {
+        if let task = task(withID: id) {
+            return WorkDependencyRow(
+                id: task.id,
+                title: task.name,
+                status: task.status,
+                kind: task.isChore ? .chore : .task
+            )
+        }
+        return WorkDependencyRow(id: id, title: id, status: "unknown", kind: .unknown)
     }
 
     /// Accept an open `deferred_scope` attention item without filing a

@@ -59,6 +59,8 @@ struct OperatorQuestion: Hashable {
     /// The PR and work item the question is about, when the engine recorded
     /// them. The card renders links from this, never from title text.
     var subject: OperatorQuestionSubject? = nil
+    /// Engine-resolved deferral tracking for scope-disposition questions.
+    var scopeDeferral: ScopeDeferralStatus? = nil
     var provenance: OperatorQuestionProvenance? = nil
     /// True while the engine is still generating the plain-language explanation.
     /// The original wording stays visible and remains answerable.
@@ -153,7 +155,8 @@ struct OperatorQuestion: Hashable {
                         recommendation: Self.nonEmpty(item["recommendation"]),
                         recommendedChoice: recommended,
                         sourceURL: Self.nonEmpty(item["source_url"]),
-                        sourceLabel: Self.nonEmpty(item["source_label"])
+                        sourceLabel: Self.nonEmpty(item["source_label"]),
+                        scopeDeferral: ScopeDeferralStatus.parse(item["scope_deferral"])
                     )
                 )
             }
@@ -173,6 +176,7 @@ struct OperatorQuestion: Hashable {
             bulkLabels: bulkLabels,
             optionLabels: optionLabels,
             subject: OperatorQuestionSubject.parse(answerTypeDict["subject"]),
+            scopeDeferral: ScopeDeferralStatus.parse(answerTypeDict["scope_deferral"]),
             provenance: OperatorQuestionProvenance.parse(dict["provenance"]),
             preparing: (dict["preparing"] as? Bool) ?? false
         )
@@ -256,6 +260,7 @@ struct OperatorChoiceItem: Hashable {
     var sourceURL: String? = nil
     /// Display text for `sourceURL`.
     var sourceLabel: String? = nil
+    var scopeDeferral: ScopeDeferralStatus? = nil
 }
 
 /// What the engine calls the two answers of a two-path question
@@ -309,6 +314,65 @@ enum OperatorAnswer: Equatable {
     }
 }
 
+/// One engine-created follow-up work item linked on a scope-disposition card.
+struct ScopeDeferralRecord: Hashable {
+    let id: String
+    let workItemID: String
+    let summary: String
+    var displayID: String? = nil
+    var status: String? = nil
+    var prURL: String? = nil
+    var reason: String? = nil
+
+    var referenceLabel: String {
+        displayID ?? id
+    }
+}
+
+/// Engine-verified deferral tracking attached to a scope-disposition question.
+struct ScopeDeferralStatus: Hashable {
+    var claimedTracking: Bool = false
+    var requiredByOriginalBrief: Bool = false
+    var givesUp: String = ""
+    let confirmEffect: String
+    var rejectEffect: String? = nil
+    var archivedTaskIDs: [String] = []
+    var records: [ScopeDeferralRecord] = []
+
+    static func parse(_ value: Any?) -> ScopeDeferralStatus? {
+        guard let dict = value as? [String: Any],
+              let confirmEffect = (dict["confirm_effect"] as? String)?
+                  .trimmingCharacters(in: .whitespacesAndNewlines),
+              !confirmEffect.isEmpty
+        else { return nil }
+        let rawRecords = (dict["records"] as? [[String: Any]]) ?? []
+        let records = rawRecords.compactMap { entry -> ScopeDeferralRecord? in
+            guard let id = entry["id"] as? String, !id.isEmpty,
+                  let summary = entry["summary"] as? String, !summary.isEmpty
+            else { return nil }
+            let workItemID = (entry["work_item_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? id
+            return ScopeDeferralRecord(
+                id: id,
+                workItemID: workItemID,
+                summary: summary,
+                displayID: entry["display_id"] as? String,
+                status: entry["status"] as? String,
+                prURL: entry["pr_url"] as? String,
+                reason: entry["reason"] as? String
+            )
+        }
+        return ScopeDeferralStatus(
+            claimedTracking: (dict["claimed_tracking"] as? Bool) ?? false,
+            requiredByOriginalBrief: (dict["required_by_original_brief"] as? Bool) ?? false,
+            givesUp: (dict["gives_up"] as? String) ?? "",
+            confirmEffect: confirmEffect,
+            rejectEffect: (dict["reject_effect"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+            archivedTaskIDs: (dict["archived_task_ids"] as? [String]) ?? [],
+            records: records
+        )
+    }
+}
+
 /// What the card needs to render the inline question, precomputed for
 /// [[WorkCardSnapshot]] so the card stays a pure render of its snapshot.
 struct OperatorQuestionPresentation: Equatable {
@@ -340,6 +404,8 @@ struct OperatorQuestionPresentation: Equatable {
     var optionLabels: AnswerOptionLabels? = nil
     /// PR and work item this question is about, linked from the card header.
     var subject: OperatorQuestionSubject? = nil
+    /// Engine-resolved deferral tracking for scope-disposition questions.
+    var scopeDeferral: ScopeDeferralStatus? = nil
     var provenance: OperatorQuestionProvenance? = nil
     /// True while a finding-decision explanation is still being generated.
     var preparing: Bool = false
@@ -366,6 +432,7 @@ extension OperatorQuestionPresentation {
             bulkLabels: question.bulkLabels,
             optionLabels: question.optionLabels,
             subject: question.subject,
+            scopeDeferral: question.scopeDeferral,
             provenance: question.provenance,
             preparing: question.preparing
         )

@@ -177,6 +177,26 @@ pub fn compose_turn_prompt(
         boss_protocol::WorkItem::Task(task) | boss_protocol::WorkItem::Chore(task) => task,
         _ => anyhow::bail!("gatekeeper event must reference a task"),
     };
+    let mut origin_brief: Option<String> = None;
+    let mut cursor = item.parent_task_id.clone();
+    for _ in 0..16 {
+        let Some(parent_id) = cursor else { break };
+        match db.get_work_item(&parent_id) {
+            Ok(boss_protocol::WorkItem::Task(parent) | boss_protocol::WorkItem::Chore(parent)) => {
+                if parent.parent_task_id.is_none() {
+                    origin_brief = Some(parent.description);
+                    break;
+                }
+                cursor = parent.parent_task_id;
+            }
+            _ => break,
+        }
+    }
+    let scope_deferral = db
+        .execution_operator_question(&event.execution_id)
+        .ok()
+        .flatten()
+        .and_then(|q| scope_deferral_metadata(&q.answer_type));
     // Random per delivery, not derived from worker-controlled ids or text.
     let nonce = crate::engine_control::generate_token()[..32].to_owned();
     let mut out = format!("{HEADER}{}\n", event.id);
@@ -275,10 +295,12 @@ pub fn compose_turn_prompt(
         "execution_kind": execution.as_ref().map(|e| &e.kind),
         "status": execution.as_ref().map(|e| &e.status),
         "attempt_count": db.list_gatekeeper_events_for_item(&event.work_item_id)?.len(),
+        "scope_deferral": scope_deferral,
     });
     let evidence = fence_escape_serialized_json(
         serde_json::json!({
             "task_brief": item.description,
+            "origin_task_brief": origin_brief,
             "worker_payload": event.original_payload_json,
             "execution": execution,
         })
@@ -307,6 +329,19 @@ pub fn compose_turn_prompt(
 /// apply the same `<` → `&lt;` step after JSON-encoding the payload string.
 fn fence_escape_serialized_json(json: String) -> String {
     json.replace('<', "&lt;")
+}
+
+/// Tracking status for the event metadata: one status for a single-choice
+/// scope card, or one per finding id for a per-finding card.
+fn scope_deferral_metadata(answer_type: &boss_protocol::OperatorAnswerType) -> Option<serde_json::Value> {
+    if let boss_protocol::OperatorAnswerType::PerItemChoice { items, .. } = answer_type {
+        let statuses: serde_json::Map<_, _> = items
+            .iter()
+            .filter_map(|item| Some((item.id.clone(), serde_json::json!(item.scope_deferral.as_ref()?))))
+            .collect();
+        return (!statuses.is_empty()).then(|| statuses.into());
+    }
+    answer_type.scope_deferral().map(|status| serde_json::json!(status))
 }
 
 #[cfg(test)]

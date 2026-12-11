@@ -434,6 +434,11 @@ pub(crate) struct BlockedArgs {
 
 #[derive(Debug, Clone, Args)]
 pub(crate) struct DeferredScopeArgs {
+    /// Id of the review finding this deferral answers (for example `C1`), so
+    /// the follow-up is linked to that finding's scope disposition.
+    #[arg(long)]
+    finding: Option<String>,
+
     /// One-line description of the scope you did not deliver.
     #[arg(long)]
     summary: String,
@@ -1088,6 +1093,7 @@ fn payload_for(command: ProposeCommand) -> Result<(ProposalKind, serde_json::Val
         ProposeCommand::DeferredScope(args) => (
             ProposalKind::DeferredScope,
             serde_json::to_value(DeferredScopeProposalPayload {
+                finding: args.finding,
                 reason: args.reason,
                 summary: args.summary,
             })
@@ -1761,6 +1767,7 @@ fn flag_hint_for_field(kind: ProposalKind, field: &str) -> Option<&'static str> 
         (ProposalKind::EffortEscalation, "requested_level") => Some("--level"),
         (ProposalKind::EffortEscalation, "reason") => Some("--reason"),
         (ProposalKind::Blocked, "reason") => Some("--reason"),
+        (ProposalKind::DeferredScope, "finding") => Some("--finding"),
         (ProposalKind::DeferredScope, "summary") => Some("--summary"),
         (ProposalKind::DeferredScope, "reason") => Some("--reason"),
         (ProposalKind::FollowupTask, "proposed_name") => Some("--name"),

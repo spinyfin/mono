@@ -10,11 +10,13 @@
 //! scope against brief scope, so the remainder silently died until an
 //! operator happened to notice weeks later.
 //!
-//! Deferred scope is recorded through `boss propose deferred-scope` (applied
-//! by `proposal_apply::apply_deferred_scope`) and owner-accepted scope
-//! dispositions. Both call [`record_deferred_scope_in_tx`] to file a
-//! coordinator-visible attention item and format a durable `[deferred-scope]`
-//! audit line appended to the work item's description.
+//! Deferred scope is declared through `boss propose deferred-scope` (applied
+//! by `proposal_apply::apply_deferred_scope`) or recorded as a review finding's
+//! scope disposition. Each declaration is recorded as an engine-owned follow-up
+//! work item, gated on the originating PR merging (see `create_followup_in_tx`),
+//! so the deferred remainder is scheduled without anyone having to notice it.
+//! A `[deferred-scope]` audit line that defers a review finding names it with
+//! `finding="<id>"`.
 //!
 //! [`detect_deferred_scope_items`] parses those engine-written
 //! `[deferred-scope]` lines back out of stored text (such as work item
@@ -24,10 +26,10 @@
 //! the marker prefix — not a substring scan — so prose that merely mentions
 //! the format never trips it.
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use boss_engine_utils::quoted_field::extract_quoted;
-use boss_protocol::CreateAttentionItemInput;
-use rusqlite::Connection;
+use boss_protocol::{CREATED_VIA_DEFERRED_SCOPE_PREFIX, CreateChoreInput, Task, TaskKind, WorkAttentionItem};
+use rusqlite::{Connection, params};
 
 /// `[deferred-scope]` marker prefix.
 pub use boss_engine_storage_values::audit_text::DEFERRED_SCOPE_MARKER;
@@ -41,7 +43,7 @@ pub(crate) fn sanitize_marker_field(raw: &str) -> String {
 }
 
 /// `[deferred-scope] summary="…" reason="…"` line shared by proposal apply
-/// and owner-accepted scope-disposition recording.
+/// and scope-disposition follow-ups.
 pub(crate) fn marker_line(summary: &str, reason: &str) -> String {
     format!(
         "{DEFERRED_SCOPE_MARKER} summary=\"{}\" reason=\"{}\"",
@@ -50,47 +52,24 @@ pub(crate) fn marker_line(summary: &str, reason: &str) -> String {
     )
 }
 
-/// Attention id (when an execution was available) plus the audit line to
-/// append to the work item description.
-pub(crate) struct RecordedDeferredScope {
-    pub attention_id: Option<String>,
-    pub audit_line: String,
+/// [`marker_line`] for the deferral of one review finding. The `finding`
+/// field is what binds the follow-up to that finding.
+pub(crate) fn finding_marker_line(summary: &str, reason: &str, finding_id: &str) -> String {
+    format!(
+        "{} finding=\"{}\"",
+        marker_line(summary, reason),
+        sanitize_marker_field(finding_id)
+    )
 }
 
-/// File a `deferred_scope` attention item (when `execution_id` is present) and
-/// render the matching `[deferred-scope] epoch …` audit line. Shared by
-/// `proposal_apply::apply_deferred_scope` and owner-accepted scope
-/// dispositions so both paths emit one marker format.
-pub(crate) fn record_deferred_scope_in_tx(
-    tx: &Connection,
-    execution_id: Option<&str>,
-    title: &str,
-    body_markdown: String,
-    marker_line: String,
-    epoch: i64,
-) -> Result<RecordedDeferredScope> {
-    let attention_id = if let Some(execution_id) = execution_id {
-        let input = CreateAttentionItemInput::builder()
-            .execution_id(execution_id.to_owned())
-            .kind(DEFERRED_SCOPE_ATTENTION_KIND.to_owned())
-            .title(title.to_owned())
-            .body_markdown(body_markdown)
-            .build();
-        Some(crate::workitems::insert_attention_item_row(tx, &input)?.id)
-    } else {
-        None
-    };
-    Ok(RecordedDeferredScope {
-        attention_id,
-        audit_line: render_audit_line(
-            epoch,
-            &DeferredScopeItem {
-                marker_line,
-                parse_warning: None,
-            },
-        ),
-    })
+/// The review finding named by the first `[deferred-scope]` marker in `text`.
+pub(crate) fn marker_finding_id(text: &str) -> Option<String> {
+    let item = detect_deferred_scope_items(text).into_iter().next()?;
+    let rest = item.marker_line.strip_prefix(DEFERRED_SCOPE_MARKER)?;
+    extract_quoted(rest, "finding").map(str::to_owned)
 }
+
+pub(crate) const MIGRATE_ATTENTIONS_ID: &str = "20261207_0015_migrate_deferred_scope_attentions";
 
 /// One `[deferred-scope]` marker parsed from stored audit text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,7 +140,7 @@ pub fn summary_and_reason(marker_line: &str) -> (Option<String>, Option<String>)
 }
 
 /// Render the `[deferred-scope]` audit line appended to a work item's
-/// description by [`record_deferred_scope_in_tx`]. `epoch` is unix seconds.
+/// description when a deferral is applied. `epoch` is unix seconds.
 /// `item.marker_line`'s own `[deferred-scope]` prefix is stripped before
 /// formatting so the resulting line carries the tag exactly once (e.g.
 /// `[deferred-scope] epoch 1700000000: summary="…" reason="…"`), matching
@@ -174,6 +153,225 @@ pub fn render_audit_line(epoch: i64, item: &DeferredScopeItem) -> String {
         .unwrap_or(item.marker_line.as_str())
         .trim();
     format!("\n{DEFERRED_SCOPE_MARKER} epoch {epoch}: {fields}")
+}
+
+/// Immediately create an engine-owned follow-up work item in the same product
+/// for a declared deferred scope: autostart enabled, gated on the unfinished
+/// originating chain-root item via [`crate::work_dependencies::RELATION_BLOCKS`]
+/// so it starts automatically once the originating PR merges, and stamped with
+/// `deferred-scope:<origin_root_id>:<source_id>:<execution_id>:<provenance_id>` provenance.
+pub(crate) fn create_followup_in_tx(
+    conn: &Connection,
+    pending: Option<&mut crate::event_publish::PendingEvents>,
+    execution_id: &str,
+    provenance_id: &str,
+    marker_line: &str,
+) -> Result<Task> {
+    let execution =
+        crate::query_execution(conn, execution_id)?.with_context(|| format!("unknown execution: {execution_id}"))?;
+    let source_task = crate::query_task(conn, &execution.work_item_id)?
+        .with_context(|| format!("unknown source work item: {}", execution.work_item_id))?;
+    let root_id = crate::chain_helpers::chain_root(conn, &source_task.id)?;
+    let root_task = if root_id == source_task.id {
+        Some(source_task.clone())
+    } else {
+        crate::query_task(conn, &root_id)?
+    };
+    let origin_task = root_task.as_ref().unwrap_or(&source_task);
+
+    let (summary, reason) = summary_and_reason(marker_line);
+    let parse_warning_line = detect_deferred_scope_items(marker_line)
+        .into_iter()
+        .next()
+        .and_then(|parsed| parsed.parse_warning)
+        .map(|w| format!("**Parse warning:** {w}\n\n"))
+        .unwrap_or_default();
+    let summary_text = summary
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "(summary not parseable — see marker below)".to_owned());
+    let reason_text = reason
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "(reason not parseable — see marker below)".to_owned());
+
+    let trimmed_summary = summary_text.trim();
+    let name = if trimmed_summary.starts_with("Deferred: ") {
+        crate::workitems::truncate_chars(trimmed_summary, 110)
+    } else {
+        format!("Deferred: {}", crate::workitems::truncate_chars(trimmed_summary, 100))
+    };
+
+    let pr_url = source_task
+        .pr_url
+        .clone()
+        .or_else(|| root_task.as_ref().and_then(|t| t.pr_url.clone()));
+    let pr_number = pr_url
+        .as_deref()
+        .and_then(boss_github::pr_url::pr_number_from_url)
+        .map(|n| n as i64);
+    let pr_line = pr_url
+        .as_deref()
+        .map(|url| format!("**Originating PR:** {url}\n\n"))
+        .unwrap_or_default();
+    let origin_label = origin_task
+        .short_id
+        .map(|n| format!("T{n} ({})", origin_task.id))
+        .unwrap_or_else(|| origin_task.id.clone());
+    let via_revision = if source_task.id != origin_task.id {
+        format!(" via revision {}", source_task.id)
+    } else {
+        String::new()
+    };
+    let description = format!(
+        "Deferred scope from {origin_label}{via_revision} (\"{origin_name}\").\n\n\
+         {pr_line}\
+         {parse_warning_line}\
+         **Deferred:** {summary_text}\n\n\
+         **Reason:** {reason_text}\n\n\
+         ---\n\
+         Recorded by execution `{execution_id}` (`{provenance_id}`).\n\n\
+         Marker (verbatim):\n\n```\n{marker_line}\n```",
+        origin_name = origin_task.name,
+    );
+
+    let kind_override = pr_number.is_some().then_some(TaskKind::Followup);
+    let depends_on = crate::dep_helpers::unfinished_origin_dependency(conn, &source_task.id)?;
+    let created_via = format!(
+        "{CREATED_VIA_DEFERRED_SCOPE_PREFIX}{root_id}:{}:{execution_id}:{provenance_id}",
+        source_task.id
+    );
+    let repo_remote_url = origin_task
+        .repo_remote_url
+        .clone()
+        .or_else(|| source_task.repo_remote_url.clone());
+
+    let new_task = crate::insert_chore_in_tx(
+        conn,
+        CreateChoreInput::builder()
+            .product_id(origin_task.product_id.clone())
+            .name(name)
+            .maybe_description(Some(description))
+            .autostart(origin_task.status != boss_protocol::TaskStatus::Archived)
+            .deferred(false)
+            .created_via(created_via)
+            .force_duplicate(true)
+            .maybe_priority(Some(crate::critical_priority::inherited_priority(
+                &origin_task.priority,
+            )))
+            .maybe_repo_remote_url(repo_remote_url)
+            .maybe_kind_override(kind_override)
+            .maybe_origin_task_short_id(origin_task.short_id)
+            .maybe_origin_pr_number(pr_number)
+            .depends_on(depends_on)
+            .build(),
+    )?;
+
+    if let Some(pending) = pending {
+        crate::stage_task_board_change(pending, conn, &new_task.id)?;
+        if root_task.is_some() {
+            crate::stage_task_board_change(pending, conn, &root_id)?;
+        }
+    }
+
+    crate::query_task(conn, &new_task.id)?.with_context(|| format!("missing follow-up after insert: {}", new_task.id))
+}
+
+/// The live follow-up the execution's work item already has for the review
+/// finding `marker_line` names, if it names one.
+pub(crate) fn finding_followup_id(conn: &Connection, execution_id: &str, marker_line: &str) -> Result<Option<String>> {
+    let Some(finding_id) = marker_finding_id(marker_line) else {
+        return Ok(None);
+    };
+    let execution = crate::query_execution(conn, execution_id)?.context("execution missing")?;
+    let source_id = &execution.work_item_id;
+    let root_id = crate::chain_helpers::chain_root(conn, source_id)?;
+    let prefix = format!("{CREATED_VIA_DEFERRED_SCOPE_PREFIX}{root_id}:{source_id}:%");
+    let mut stmt = conn.prepare(
+        "SELECT id, description FROM tasks
+         WHERE deleted_at IS NULL AND status != 'archived' AND created_via LIKE ?1",
+    )?;
+    let followups = stmt
+        .query_map([prefix], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(followups
+        .into_iter()
+        .find(|(_, description)| marker_finding_id(description).as_deref() == Some(finding_id.as_str()))
+        .map(|(id, _)| id))
+}
+
+/// Convert an open `deferred_scope` row in `work_attention_items` into an
+/// engine-owned follow-up work item inside `conn`.
+pub(crate) fn convert_attention_in_tx(
+    conn: &Connection,
+    pending: Option<&mut crate::event_publish::PendingEvents>,
+    attention_id: &str,
+) -> Result<(WorkAttentionItem, Task)> {
+    let attention = crate::query_attention_item(conn, attention_id)?
+        .with_context(|| format!("unknown attention item: {attention_id}"))?;
+    if attention.kind != DEFERRED_SCOPE_ATTENTION_KIND {
+        bail!(
+            "attention item {attention_id} is not a deferred_scope item (kind = {})",
+            attention.kind
+        );
+    }
+    if attention.status != "open" {
+        bail!(
+            "attention item {attention_id} is not open (status = {})",
+            attention.status
+        );
+    }
+    let execution_id = attention
+        .execution_id
+        .as_deref()
+        .with_context(|| format!("deferred_scope attention item {attention_id} has no execution_id"))?;
+    let marker_line = detect_deferred_scope_items(&attention.body_markdown)
+        .into_iter()
+        .next()
+        .map(|parsed| parsed.marker_line)
+        .unwrap_or_else(|| attention.body_markdown.clone());
+
+    let new_task = create_followup_in_tx(conn, pending, execution_id, attention_id, &marker_line)?;
+
+    let now = crate::now_string();
+    conn.execute(
+        "UPDATE work_attention_items
+         SET status = 'converted', resolved_at = ?2, converted_task_id = ?3
+         WHERE id = ?1",
+        params![attention_id, now, new_task.id],
+    )?;
+    let updated = crate::query_attention_item(conn, attention_id)?
+        .with_context(|| format!("missing attention item after update: {attention_id}"))?;
+    Ok((updated, new_task))
+}
+
+/// Migrate all existing unresolved (`status = 'open'`) `deferred_scope`
+/// attention rows into engine-owned follow-up work items.
+pub(crate) fn migrate_open_attentions(conn: &Connection) -> Result<()> {
+    let ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT ai.id
+             FROM work_attention_items ai
+             JOIN work_executions we ON we.id = ai.execution_id
+             JOIN tasks t ON t.id = we.work_item_id
+             JOIN products p ON p.id = t.product_id
+             WHERE ai.kind = ?1
+               AND ai.status = 'open'
+               AND t.deleted_at IS NULL
+             ORDER BY ai.created_at ASC, ai.id ASC",
+        )?;
+        stmt.query_map([DEFERRED_SCOPE_ATTENTION_KIND], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for id in ids {
+        conn.execute_batch("SAVEPOINT migrate_deferred_scope_row")?;
+        match convert_attention_in_tx(conn, None, &id) {
+            Ok(_) => conn.execute_batch("RELEASE migrate_deferred_scope_row")?,
+            Err(error) => {
+                conn.execute_batch("ROLLBACK TO migrate_deferred_scope_row; RELEASE migrate_deferred_scope_row")?;
+                tracing::warn!(attention_id = %id, %error, "Leaving unconvertible deferred scope attention open");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

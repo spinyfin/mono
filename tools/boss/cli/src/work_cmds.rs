@@ -2567,6 +2567,7 @@ mod scope_choice_tests {
         OperatorAnswerType::MultipleChoice {
             choices: vec!["mode=fast".into(), "mode=safe".into()],
             options: Vec::new(),
+            scope_deferral: None,
         }
     }
 
