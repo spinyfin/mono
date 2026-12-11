@@ -145,7 +145,7 @@ struct DesignsView: View {
     private var sidebarHeader: some View {
         HStack(spacing: 8) {
             if chat.activeProducts.isEmpty {
-                Text("No products")
+                Text(chat.productListLoad.isLoaded ? "No products" : "Loading products…")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {
@@ -180,7 +180,13 @@ struct DesignsView: View {
 
     @ViewBuilder
     private var sidebarBody: some View {
-        if chat.activeProducts.isEmpty {
+        if chat.activeProducts.isEmpty, !chat.productListLoad.isLoaded {
+            DesignsStatusView(
+                icon: "arrow.clockwise",
+                title: "Loading…",
+                message: "Waiting for the engine’s product list."
+            )
+        } else if chat.activeProducts.isEmpty {
             DesignsStatusView(
                 icon: "shippingbox",
                 title: "No products",

@@ -1,7 +1,9 @@
 import Foundation
 
 extension EngineClient {
-    func sendListProducts() {
+    /// Returns the request id, so a failure reply can be matched to it.
+    @discardableResult
+    func sendListProducts() -> String? {
         sendLine(["type": "list_products"], queueIfDisconnected: true)
     }
 

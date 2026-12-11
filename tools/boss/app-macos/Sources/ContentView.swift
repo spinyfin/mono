@@ -741,7 +741,18 @@ private struct WindowContentView: View, @MainActor Equatable {
 
     private var workMainContent: some View {
         Group {
-            if model.activeProducts.isEmpty {
+            switch workMainPresentation(
+                load: model.productListLoad,
+                activeProductIDs: model.activeProducts.map(\.id),
+                selectedProductID: model.selectedProduct?.id
+            ) {
+            case .loadingProducts(let since):
+                ProductListLoadingView(isConnected: model.isConnected, since: since)
+            case .productsFailed(let message):
+                ProductListFailedView(message: message, isConnected: model.isConnected) {
+                    model.requestProductList()
+                }
+            case .noProducts:
                 VStack(alignment: .leading, spacing: 10) {
                     Text("No work items yet")
                         .font(.title2.weight(.semibold))
@@ -753,40 +764,11 @@ private struct WindowContentView: View, @MainActor Equatable {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 .padding(24)
-            } else if let product = model.selectedProduct {
-                VStack(spacing: 0) {
-                    if let query = model.activeWorkSearchQuery {
-                        WorkFilterBanner(query: query) {
-                            model.workSearchText = ""
-                        }
-                    }
-                    switch boardMainPresentation(isBoardLoaded: model.isBoardLoaded(product.id)) {
-                    case .loaded:
-                        BoardRefreshOverlay {
-                            ZStack {
-                                workBoard()
-                                    .opacity(model.navigator.mode == .kanban ? 1 : 0)
-                                    .allowsHitTesting(model.navigator.mode == .kanban)
-                                    .disabled(model.navigator.mode != .kanban)
-                                    .accessibilityHidden(model.navigator.mode != .kanban)
-                                if model.navigator.mode == .navigator {
-                                    #if canImport(GhosttyKit)
-                                    WorkNavigatorView(model: model, workspace: workersWorkspace).equatable()
-                                    #else
-                                    WorkNavigatorView(model: model).equatable()
-                                    #endif
-                                }
-                            }
-                        } banner: {
-                            WorkBoardLoadStatus(model: model, productID: product.id, loaded: true)
-                                .id(product.id)
-                        }
-                    case .loading:
-                        WorkBoardLoadStatus(model: model, productID: product.id, loaded: false)
-                            .id(product.id)
-                    }
+            case .board:
+                if let product = model.selectedProduct {
+                    selectedProductBoard(product)
                 }
-            } else {
+            case .selectProduct:
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Select a product")
                         .font(.title3.weight(.semibold))
@@ -795,6 +777,41 @@ private struct WindowContentView: View, @MainActor Equatable {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 .padding(24)
+            }
+        }
+    }
+
+    private func selectedProductBoard(_ product: WorkProduct) -> some View {
+        VStack(spacing: 0) {
+            if let query = model.activeWorkSearchQuery {
+                WorkFilterBanner(query: query) {
+                    model.workSearchText = ""
+                }
+            }
+            switch boardMainPresentation(isBoardLoaded: model.isBoardLoaded(product.id)) {
+            case .loaded:
+                BoardRefreshOverlay {
+                    ZStack {
+                        workBoard()
+                            .opacity(model.navigator.mode == .kanban ? 1 : 0)
+                            .allowsHitTesting(model.navigator.mode == .kanban)
+                            .disabled(model.navigator.mode != .kanban)
+                            .accessibilityHidden(model.navigator.mode != .kanban)
+                        if model.navigator.mode == .navigator {
+                            #if canImport(GhosttyKit)
+                            WorkNavigatorView(model: model, workspace: workersWorkspace).equatable()
+                            #else
+                            WorkNavigatorView(model: model).equatable()
+                            #endif
+                        }
+                    }
+                } banner: {
+                    WorkBoardLoadStatus(model: model, productID: product.id, loaded: true)
+                        .id(product.id)
+                }
+            case .loading:
+                WorkBoardLoadStatus(model: model, productID: product.id, loaded: false)
+                    .id(product.id)
             }
         }
     }
