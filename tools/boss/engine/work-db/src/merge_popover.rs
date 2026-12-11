@@ -9,6 +9,13 @@ use boss_protocol::{
 };
 use std::collections::HashMap;
 
+fn is_review_fix_review(card: &Task) -> bool {
+    card.merge_intent
+        .as_ref()
+        .and_then(|intent| intent.detail.as_deref())
+        .is_some_and(|detail| detail.starts_with(crate::merge_intent_continuation::REVIEW_FIX_REVIEW_PREFIX))
+}
+
 pub(crate) fn attach(
     conn: &rusqlite::Connection,
     tasks: &mut [Task],
@@ -33,15 +40,7 @@ pub(crate) fn attach(
             if status.repair_review.is_some()
                 && let Some(review) = card.merge_intent.as_ref().and_then(|i| reviews.get(&i.id))
             {
-                status = review_status_for_kind(
-                    review.clone(),
-                    card.merge_intent
-                        .as_ref()
-                        .and_then(|intent| intent.detail.as_deref())
-                        .is_some_and(|detail| {
-                            detail.starts_with(crate::merge_intent_continuation::REVIEW_FIX_REVIEW_PREFIX)
-                        }),
-                );
+                status = review_status_for_kind(review.clone(), is_review_fix_review(card));
             }
             status
         });
@@ -52,6 +51,9 @@ pub(crate) fn attach(
     });
     if !conflict_files.is_empty() {
         for card in tasks.iter_mut().chain(chores.iter_mut()) {
+            if is_review_fix_review(card) {
+                continue;
+            }
             let Some(status) = card.merge_popover_status.as_mut() else {
                 continue;
             };
@@ -62,7 +64,17 @@ pub(crate) fn attach(
                 && let Some(files) = conflict_files.get(card.id.as_str())
                 && !files.is_empty()
             {
-                let enriched = boss_protocol::MergeRepairReview::missing_detail_with_conflict_files(files);
+                let recovered_concern = review
+                    .primary_concern
+                    .as_deref()
+                    .filter(|concern| *concern != boss_protocol::MISSING_REVIEW_DETAIL_CONCERN);
+                let enriched = boss_protocol::MergeRepairReview::missing_detail_with_conflict_files_and_concern(
+                    files,
+                    recovered_concern,
+                );
+                if enriched.items.is_empty() {
+                    continue;
+                }
                 if review.summary == boss_protocol::MISSING_REVIEW_DETAIL_SUMMARY {
                     review = enriched;
                 } else {
@@ -177,7 +189,7 @@ fn load_conflict_files(
                 .as_ref()
                 .and_then(|s| s.repair_review.as_ref())
                 .is_some_and(|r| r.items.is_empty());
-            if !needs_enrichment {
+            if !needs_enrichment || is_review_fix_review(t) {
                 return None;
             }
             let intent = t.merge_intent.as_ref()?;
@@ -211,15 +223,8 @@ fn load_conflict_files(
            AND (
                (json_extract(wanted.value, '$.head') IS NOT NULL
                 AND cr.head_sha_after = json_extract(wanted.value, '$.head'))
-               OR (CAST(cr.created_at AS INTEGER) >= CAST(json_extract(wanted.value, '$.requested_at') AS INTEGER)
-                   AND NOT EXISTS (
-                       SELECT 1 FROM conflict_resolutions matched
-                       WHERE matched.work_item_id = cr.work_item_id AND matched.pr_url = cr.pr_url
-                         AND matched.head_sha_after = json_extract(wanted.value, '$.head')
-                         AND matched.conflict_diagnosis IS NOT NULL
-                         AND matched.event_source <> 'speculative_predicted'
-                         AND matched.status NOT IN ('pending', 'running', 'deferred', 'predicted', 'failed')
-                   ))
+               OR (json_extract(wanted.value, '$.head') IS NULL
+                   AND CAST(cr.created_at AS INTEGER) >= CAST(json_extract(wanted.value, '$.requested_at') AS INTEGER))
            )
          ORDER BY (cr.head_sha_after = json_extract(wanted.value, '$.head')) DESC,
                   CAST(cr.created_at AS INTEGER) DESC, cr.rowid DESC",
@@ -239,11 +244,7 @@ fn load_conflict_files(
         let mut files = Vec::new();
         for entry in diagnosis.files {
             let path = entry.path.trim();
-            if !path.is_empty()
-                && path.chars().count() <= 512
-                && !path.contains(['\n', '\r', '`'])
-                && !files.iter().any(|existing| existing == path)
-            {
+            if !files.iter().any(|existing| existing == path) {
                 files.push(path.to_owned());
             }
         }

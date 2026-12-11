@@ -115,6 +115,11 @@ const UNUSABLE_REVIEW_CONCERN: &str =
 pub const HOLD_REVIEW_ITEM_DESCRIPTION: &str =
     "Changed since approval; compare the conflict fix with the approved behavior";
 
+/// Repository paths that a repair review may name in a per-file difference.
+pub fn is_valid_review_file(path: &str) -> bool {
+    !path.is_empty() && path.chars().count() <= 512 && !path.contains(['\n', '\r', '`'])
+}
+
 impl MergeRepairReview {
     pub fn fallback(detail: impl Into<String>) -> Self {
         let raw = detail.into();
@@ -152,13 +157,33 @@ impl MergeRepairReview {
     }
 
     pub fn missing_detail_with_conflict_files(files: &[String]) -> Self {
-        let concern = "Automatic merge review paused before per-file review notes were recorded. These files had merge conflicts during the automatic repair.";
+        Self::missing_detail_with_conflict_files_and_concern(files, None)
+    }
+
+    /// Enrich a missing-detail review with conflicted files, preserving a
+    /// specific concern recovered from an older sectioned review when present.
+    pub fn missing_detail_with_conflict_files_and_concern(files: &[String], recovered_concern: Option<&str>) -> Self {
+        let conflict_note = "These files had merge conflicts during the automatic repair.";
+        let generic_concern =
+            format!("Automatic merge review paused before per-file review notes were recorded. {conflict_note}");
+        let specific_concern = recovered_concern
+            .map(str::trim)
+            .filter(|concern| !concern.is_empty() && *concern != MISSING_REVIEW_DETAIL_CONCERN);
+        let detail = match specific_concern {
+            Some(concern) => format!(
+                "{concern} {conflict_note} Compare the resolved files with the approved changes, then accept the fix and request the merge or request a revision."
+            ),
+            None => format!(
+                "{generic_concern} Compare the resolved files with the approved changes, then accept the fix and request the merge or request a revision."
+            ),
+        };
         Self {
             summary: "The automatic conflict repair needs your review before merging.".into(),
-            primary_concern: Some(concern.into()),
+            primary_concern: Some(specific_concern.unwrap_or(&generic_concern).to_owned()),
             items:
                 files
                     .iter()
+                    .filter(|file| is_valid_review_file(file))
                     .map(|file| MergeRepairReviewItem {
                         file: file.clone(),
                         description:
@@ -166,9 +191,7 @@ impl MergeRepairReview {
                                 .into(),
                     })
                     .collect(),
-            detail: format!(
-                "{concern} Compare the resolved files with the approved changes, then accept the fix and request the merge or request a revision."
-            ),
+            detail,
         }
     }
 
@@ -219,9 +242,7 @@ impl MergeRepairReview {
             self.primary_concern = extract_primary_concern_section(&self.detail);
         }
         self.items.retain_mut(|item| {
-            let valid_file =
-                !item.file.is_empty() && item.file.chars().count() <= 512 && !item.file.contains(['\n', '\r', '`']);
-            if !valid_file {
+            if !is_valid_review_file(&item.file) {
                 return false;
             }
             if item.validation_error().is_some() || contains_raw_model_marker(&item.description) {
@@ -289,7 +310,7 @@ impl MergeRepairReview {
 impl MergeRepairReviewItem {
     /// Field-specific feedback lets the reviewer fix a clause without losing evidence.
     pub fn validation_error(&self) -> Option<String> {
-        if self.file.is_empty() || self.file.chars().count() > 512 || self.file.contains(['\n', '\r', '`']) {
+        if !is_valid_review_file(&self.file) {
             return Some("Use a bare repository path of at most 512 characters for each difference.".into());
         }
         if !compact_review_text(&self.description, 140) {
@@ -750,31 +771,6 @@ impl MergeIntent {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn incomplete_sectioned_legacy_reviews_preserve_concern_without_reparsing() {
-        for suffix in [
-            "",
-            "\n\nFiles:\n- `invalid path`",
-            "\n\nDifferences:\n- `bad:path` — Changed behavior",
-        ] {
-            let raw = format!("Review required.\n\nPrimary concern:\nThe repair changed behavior.{suffix}");
-            let review = MergeRepairReview::from_persisted(&raw).unwrap();
-            assert_eq!(review.summary, MISSING_REVIEW_DETAIL_SUMMARY);
-            assert_eq!(review.primary_concern.as_deref(), Some("The repair changed behavior."));
-            assert!(review.items.is_empty());
-            assert_eq!(review.clone().normalized(), review);
-        }
-    }
-
-    #[test]
-    fn legacy_file_lists_accept_root_dotfiles_and_extensionless_paths() {
-        let review =
-            MergeRepairReview::from_persisted("Review required.\n\nFiles:\n- `.gitignore`\n- `LICENSE`").unwrap();
-        assert_eq!(
-            review.items.iter().map(|item| item.file.as_str()).collect::<Vec<_>>(),
-            vec![".gitignore", "LICENSE"]
-        );
-    }
     use super::*;
 
     #[test]
@@ -966,5 +962,57 @@ mod tests {
         assert_eq!(missing.summary, MISSING_REVIEW_DETAIL_SUMMARY);
         assert_eq!(missing.primary_concern.as_deref(), Some(MISSING_REVIEW_DETAIL_CONCERN));
         assert!(missing.items.is_empty());
+    }
+
+    #[test]
+    fn incomplete_sectioned_legacy_reviews_preserve_concern_without_reparsing() {
+        for suffix in [
+            "",
+            "\n\nFiles:\n- `invalid path`",
+            "\n\nDifferences:\n- `bad:path` — Changed behavior",
+        ] {
+            let raw = format!("Review required.\n\nPrimary concern:\nThe repair changed behavior.{suffix}");
+            let review = MergeRepairReview::from_persisted(&raw).unwrap();
+            assert_eq!(review.summary, MISSING_REVIEW_DETAIL_SUMMARY);
+            assert_eq!(review.primary_concern.as_deref(), Some("The repair changed behavior."));
+            assert!(review.items.is_empty());
+            assert_eq!(review.clone().normalized(), review);
+        }
+    }
+
+    #[test]
+    fn legacy_file_lists_accept_root_dotfiles_and_extensionless_paths() {
+        let review =
+            MergeRepairReview::from_persisted("Review required.\n\nFiles:\n- `.gitignore`\n- `LICENSE`").unwrap();
+        assert_eq!(
+            review.items.iter().map(|item| item.file.as_str()).collect::<Vec<_>>(),
+            vec![".gitignore", "LICENSE"]
+        );
+    }
+
+    #[test]
+    fn conflict_file_enrichment_uses_shared_path_validation() {
+        let review = MergeRepairReview::missing_detail_with_conflict_files(&[
+            "src/lib.rs".into(),
+            "bad`path".into(),
+            "line\nbreak".into(),
+            String::new(),
+        ]);
+        assert_eq!(
+            review.items.iter().map(|item| item.file.as_str()).collect::<Vec<_>>(),
+            vec!["src/lib.rs"]
+        );
+    }
+
+    #[test]
+    fn conflict_file_enrichment_preserves_a_recovered_concern() {
+        let review = MergeRepairReview::missing_detail_with_conflict_files_and_concern(
+            &["src/lib.rs".into()],
+            Some("The repair changed behavior."),
+        );
+        assert_eq!(review.primary_concern.as_deref(), Some("The repair changed behavior."));
+        assert!(review.detail.contains("The repair changed behavior."));
+        assert!(review.detail.contains("These files had merge conflicts"));
+        assert_eq!(review.items.len(), 1);
     }
 }
