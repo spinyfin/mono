@@ -2142,15 +2142,6 @@ fn print_workspace_entry_short(entry: &WorkspacePoolEntry) {
     );
 }
 
-#[allow(dead_code)]
-fn print_run_short(run: &WorkRun) {
-    let started = run.started_at.as_deref().unwrap_or("-");
-    println!(
-        "{}  agent={}  {}  {}  exec={}",
-        run.id, run.agent_id, run.status, started, run.execution_id
-    );
-}
-
 fn print_execution(json: bool, execution: &WorkExecution) {
     if json {
         println!(
