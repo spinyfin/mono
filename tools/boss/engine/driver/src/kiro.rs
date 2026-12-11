@@ -48,6 +48,7 @@ use crate::transcript_store::durable_transcript_containment_root;
 
 mod approval_watch;
 pub mod classify_error;
+mod composer_text;
 pub mod environment;
 pub mod home;
 pub mod integrity;
@@ -65,6 +66,10 @@ mod turn_end_recovery;
 
 #[cfg(test)]
 mod approval_watch_tests;
+#[cfg(test)]
+mod brief_admission_tests;
+#[cfg(test)]
+mod composer_text_tests;
 #[cfg(test)]
 mod integrity_tests;
 #[cfg(test)]
@@ -521,7 +526,14 @@ impl AgentDriver for KiroDriver {
         run_id: &str,
         kind: ExecutionWorkspaceKind,
     ) -> anyhow::Result<Option<DriverRuntimeState>> {
-        let (ws, prompt, run) = (workspace.to_path_buf(), prompt_text.to_owned(), run_id.to_owned());
+        // Kiro's composer rewrites some characters before Boss's prompt hook
+        // checks the brief against its admitted digest; send the rewritten
+        // form so the brief is admitted as written.
+        let (ws, prompt, run) = (
+            workspace.to_path_buf(),
+            composer_text::composer_stable(prompt_text),
+            run_id.to_owned(),
+        );
         let runtime = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let runtime = home::provision_kiro_home_with_kind(&ws, &prompt, &run, kind, false)?;
             pending_input::initialize(&runtime.control_dir, &prompt)?;
