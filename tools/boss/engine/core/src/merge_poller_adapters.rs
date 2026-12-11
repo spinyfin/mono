@@ -65,6 +65,10 @@ impl MergeServices {
         }
         let mut live = boss_engine_merge_intent_review::LiveRepairReview::new();
         if let Some(flags) = feature_flags.cloned() {
+            let main_flags = flags.clone();
+            live = live.with_main_aware_enabled(move || {
+                main_flags.is_enabled(boss_feature_flags::MERGE_INTENT_MAIN_AWARE_REVIEW_FLAG)
+            });
             live = live.with_lockfile_verification_enabled(move || {
                 flags.is_enabled(boss_feature_flags::MERGE_INTENT_LOCKFILE_VERIFICATION_FLAG)
             });
