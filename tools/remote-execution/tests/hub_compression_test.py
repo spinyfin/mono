@@ -22,7 +22,7 @@ def hub_config():
     text = (SOURCE / "hub.json5").read_text()
     values = {
         "NL_HUB_DATA": "/fixture/hub",
-        "NL_HUB_CAS_MAX_BYTES": "1000000000",
+        "NL_HUB_CAS_LARGE_MAX_BYTES": "3419977866444",
         "NL_HUB_CLIENT_LISTEN": "127.0.0.1:50051",
         "NL_HUB_WORKER_LISTEN": "127.0.0.1:50061",
         "NL_HUB_ADMIN_LISTEN": "127.0.0.1:50071",
@@ -34,25 +34,38 @@ def hub_config():
 
 
 class HubCompressionTests(unittest.TestCase):
-    def test_rendered_hub_has_direct_zstd_cas_and_fresh_namespace(self):
+    def test_rendered_hub_partitions_compressed_cas_with_bounded_budget(self):
         config = hub_config()
         stores = {store["name"]: store for store in config["stores"]}
         cas = stores["CAS_MAIN_STORE"]
-        self.assertEqual(set(cas), {"name", "compression"})
-        compression = cas["compression"]
-        zstd = compression["compression_algorithm"]["zstd"]
-        self.assertEqual(zstd["max_recompression_size"], 0)
-        self.assertEqual(zstd["compression_level"], 3)
-        # ZstdStore::new rejects 0 (the serde default), so the hub would not start.
-        self.assertEqual(zstd["max_compressed_upload_size"], "512MiB")
-        self.assertEqual(zstd["temp_path"], "/fixture/hub/cas-zstd-stage-v1")
-        fs = compression["backend"]["filesystem"]
-        self.assertEqual(fs["content_path"], "/fixture/hub/cas-zstd-content-v1")
-        self.assertEqual(fs["temp_path"], "/fixture/hub/cas-zstd-tmp-v1")
-        self.assertEqual(fs["eviction_policy"]["max_bytes"], "1000000000")
+        self.assertEqual(set(cas), {"name", "size_partitioning"})
+        partitions = cas["size_partitioning"]
+        self.assertEqual(partitions["size"], 1048576)
+        total = 0
+        for route, name, cap in (("lower_store", "small", 300000000000),
+                                 ("upper_store", "large", 3419977866444)):
+            compression = partitions[route]["compression"]
+            zstd = compression["compression_algorithm"]["zstd"]
+            self.assertEqual(zstd["max_recompression_size"], 0)
+            self.assertEqual(zstd["compression_level"], 3)
+            self.assertEqual(zstd["max_compressed_upload_size"], "512MiB")
+            self.assertEqual(zstd["temp_path"], f"/fixture/hub/cas-zstd-{name}-stage-v1")
+            fs = compression["backend"]["filesystem"]
+            self.assertEqual(fs["content_path"], f"/fixture/hub/cas-zstd-{name}-content-v1")
+            self.assertEqual(fs["temp_path"], f"/fixture/hub/cas-zstd-{name}-tmp-v1")
+            self.assertEqual(int(fs["eviction_policy"]["max_bytes"]), cap)
+            total += cap
         ac = stores["AC_MAIN_STORE"]["completeness_checking"]
         self.assertEqual(ac["backend"]["filesystem"]["content_path"], "/fixture/hub/ac-content")
         self.assertEqual(ac["cas_store"]["ref_store"]["name"], "CAS_MAIN_STORE")
+        ac_cap = ac["backend"]["filesystem"]["eviction_policy"]["max_bytes"]
+        self.assertEqual(ac_cap, 20000000000)
+        # The 15 GB AC growth comes out of the former CAS budget.
+        self.assertEqual(total + ac_cap, 3734977866444 + 5000000000)
+        fleet = json.loads((SOURCE / "release/hosts.json").read_text())
+        headcrash = next(host for host in fleet["hosts"] if host["name"] == "headcrash")
+        self.assertEqual(headcrash["store_cap"], 150000000000)
+        self.assertEqual(headcrash["data"], "/mnt/ssd/nativelink-linux-worker/v1.8")
         services = config["servers"][0]["services"]
         for name in ("cas", "bytestream", "execution"):
             self.assertEqual(services[name][0]["cas_store"], "CAS_MAIN_STORE")
@@ -118,7 +131,7 @@ class HubCompressionTests(unittest.TestCase):
             for _ in range(2):
                 result = prepare()
                 self.assertEqual(result.returncode, 0, result.stdout)
-            self.assertIn('version = "1.8.6+compressed-restart.duration-buckets.zstd-at-rest"',
+            self.assertIn('version = "1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning"',
                           (checkout / "BUILD.bazel").read_text())
             service = (checkout / "nativelink-service/src/bytestream_server.rs").read_text()
             self.assertIn("instance.store.wire_compression_store()", service)
@@ -127,6 +140,14 @@ class HubCompressionTests(unittest.TestCase):
             tests = (checkout / "nativelink-service/tests/bytestream_server_test.rs").read_text()
             self.assertIn("zstd_store_compressed_read_is_byte_for_byte", tests)
             self.assertIn("zstd_write_query_status_restarts_interrupted_upload_at_zero", tests)
+            partition = (checkout / "nativelink-store/src/size_partitioning_store.rs").read_text()
+            self.assertIn("impl WireCompressionStore for SizePartitioningStore", partition)
+            self.assertIn("digest.size_bytes() < self.partition_size", partition)
+            self.assertIn("self.wire_partition(digest)?", partition)
+            store_tests = (checkout / "nativelink-store/tests/zstd_store_test.rs").read_text()
+            self.assertIn("size_partitioning_preserves_compressed_frames_on_both_routes", store_tests)
+            self.assertIn("size_partitioning_requires_wire_capability_on_both_routes", store_tests)
+            self.assertIn("//nativelink-store:integration_tests/size_partitioning_store_test_test", text)
             unrelated = checkout / "unrelated-file"
             unrelated.write_text("unexpected")
             result = prepare()

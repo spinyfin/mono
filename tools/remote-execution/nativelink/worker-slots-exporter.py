@@ -114,7 +114,7 @@ def cache():
     for metric, help_, v in (
         ("nativelink_hub_cache_used_bytes", "Bytes in use on the volume that holds the hub's stores.", used),
         ("nativelink_hub_cache_filesystem_bytes", "Size of that volume.", s.f_blocks * s.f_frsize),
-        ("nativelink_hub_cache_cap_bytes", "CAS size at which the running hub evicts (NL_HUB_CAS_MAX_BYTES from the hub process environment).", hub_cas_cap()),
+        ("nativelink_hub_cache_cap_bytes", "Combined physical CAS caps (300 GB small plus the running hub large cap).", hub_cas_cap()),
         ("nativelink_hub_cache_files", "Files on that volume (inodes in use): roughly the number of cache entries.", s.f_files - s.f_ffree),
     ):
         out += [f"# HELP {metric} {help_}", f"# TYPE {metric} gauge", f"{metric} {v}"]
@@ -128,15 +128,15 @@ def cache():
 # metrics), and it logs evictions only at debug level. So these figures are
 # measured from the filesystem, using how its filesystem store works
 # (nativelink-store/src/filesystem_store.rs, v1.8.6):
-#   * a new CAS entry is written under cas-zstd-tmp-v1 and renamed into
-#     cas-zstd-content-v1/d2/<sha256>-<size>-<generation>;
-#   * evicting an entry (unref) renames it from cas-zstd-content-v1/d2 to
-#     cas-zstd-tmp-v1/d2/<altered hash>-<size>-<generation> and deletes it there
+#   * a new CAS entry is written under cas-zstd-{small,large}-tmp-v1 and renamed into
+#     cas-zstd-{small,large}-content-v1/d2/<sha256>-<size>-<generation>;
+#   * evicting an entry (unref) renames it from cas-zstd-{small,large}-content-v1/d2 to
+#     cas-zstd-{small,large}-tmp-v1/d2/<altered hash>-<size>-<generation> and deletes it there
 #     once nothing reads it. A replaced entry takes the same path, but in a
 #     content-addressed store that is rare, so every such rename counts as
 #     an eviction.
 # An inotify watch therefore sees every insert (IN_MOVED_TO into
-# cas-zstd-content-v1/d2) and every eviction (IN_MOVED_TO into cas-zstd-tmp-v1/d2), and the
+# cas-zstd-{small,large}-content-v1/d2) and every eviction (IN_MOVED_TO into cas-zstd-{small,large}-tmp-v1/d2), and the
 # logical digest size is in the file name. These traffic counters count
 # uncompressed bytes; they cannot be compared with physical compressed usage.
 #
@@ -148,11 +148,11 @@ def cache():
 # atime on disk overstates how long entries survive: an entry kept alive only
 # by existence checks keeps an old atime. The eviction stream gives the real
 # horizon: right when an entry is evicted it is the least recently used, so
-# its atime (stat'd in cas-zstd-tmp-v1 before the delete) marks the LRU frontier.
+# its atime (stat'd in cas-zstd-{small,large}-tmp-v1 before the delete) marks the LRU frontier.
 #   nativelink_hub_cas_oldest_entry_age_seconds =
 #       now - median(atime of the last 1000 evicted entries)
 # keeps rising while nothing is evicted, which is right: entries then live
-# longer. A walk of cas-zstd-content-v1/d2 every 15 min (thread at nice 19 and idle
+# longer. A walk of cas-zstd-{small,large}-content-v1/d2 every 15 min (thread at nice 19 and idle
 # I/O priority; 9-20 s wall, 4-12 s CPU for 1.4M files) gives the entry count,
 # the physical content bytes (fill = content bytes / cap) and the oldest atime
 # on disk. Only the entry count is advanced from counters between walks.
@@ -160,8 +160,8 @@ def cache():
 import collections, ctypes, select, struct, threading, time
 
 _DATA = os.environ.get("NL_HUB_DATA", "")
-_CONTENT = f"{_DATA}/cas-zstd-content-v1/d2"
-_TMP = f"{_DATA}/cas-zstd-tmp-v1/d2"
+_CONTENTS = tuple(f"{_DATA}/cas-zstd-{partition}-content-v1/d2" for partition in ("small", "large"))
+_TMPS = tuple(f"{_DATA}/cas-zstd-{partition}-tmp-v1/d2" for partition in ("small", "large"))
 _IN_MOVED_TO, _IN_Q_OVERFLOW, _IN_IGNORED = 0x80, 0x4000, 0x8000
 _lock = threading.Lock()
 _st = {"ins_n": 0, "ins_b": 0, "ev_n": 0, "ev_b": 0, "overflows": 0, "watch_up": 0,
@@ -186,13 +186,13 @@ def _watch_once():
     libc = ctypes.CDLL("libc.so.6", use_errno=True)
     while True:
         fd = libc.inotify_init1(os.O_CLOEXEC)
-        wc = libc.inotify_add_watch(fd, _CONTENT.encode(), _IN_MOVED_TO)
-        wt = libc.inotify_add_watch(fd, _TMP.encode(), _IN_MOVED_TO)
-        if fd < 0 or wc < 0 or wt < 0:
+        watches = {libc.inotify_add_watch(fd, path.encode(), _IN_MOVED_TO): (path, insert)
+                   for paths, insert in ((_CONTENTS, True), (_TMPS, False)) for path in paths}
+        if fd < 0 or -1 in watches:
             _st["watch_up"] = 0
             if fd >= 0: os.close(fd)
             time.sleep(30); continue
-        inodes = (os.stat(_CONTENT).st_ino, os.stat(_TMP).st_ino)
+        inodes = tuple(os.stat(path).st_ino for path in (*_CONTENTS, *_TMPS))
         _st["watch_up"] = 1
         rearm, next_check = False, time.time() + 30
         while not rearm:
@@ -207,12 +207,12 @@ def _watch_once():
                         with _lock: _st["overflows"] += 1
                     elif mask & _IN_IGNORED:
                         rearm = True
-                    elif wd == wc:
+                    elif wd in watches and watches[wd][1]:
                         with _lock: _st["ins_n"] += 1; _st["ins_b"] += _size(name)
-                    elif wd == wt:
+                    elif wd in watches:
                         now = time.time()
                         try:
-                            s = os.stat(f"{_TMP}/{name}")
+                            s = os.stat(f"{watches[wd][0]}/{name}")
                             _recent.append((now, s.st_atime, s.st_mtime))
                         except OSError:
                             pass
@@ -221,7 +221,7 @@ def _watch_once():
             if time.time() > next_check:  # hub restart may recreate the dirs
                 next_check = time.time() + 30
                 try:
-                    rearm = rearm or inodes != (os.stat(_CONTENT).st_ino, os.stat(_TMP).st_ino)
+                    rearm = rearm or inodes != tuple(os.stat(path).st_ino for path in (*_CONTENTS, *_TMPS))
                 except OSError:
                     rearm = True
         _st["watch_up"] = 0
@@ -240,14 +240,15 @@ def _scan_loop():
             base = (_st["ins_n"] - _st["ev_n"], _st["ins_b"] - _st["ev_b"])
         n = b = 0; oldest = None
         try:
-            with os.scandir(_CONTENT) as it:
-                for e in it:
-                    try:
-                        s = e.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    n += 1; b += s.st_size
-                    if oldest is None or s.st_atime < oldest: oldest = s.st_atime
+            for content in _CONTENTS:
+                with os.scandir(content) as it:
+                    for e in it:
+                        try:
+                            s = e.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        n += 1; b += s.st_size
+                        if oldest is None or s.st_atime < oldest: oldest = s.st_atime
             with _lock:
                 _st["scan"] = (time.time(), n, b, oldest or 0, time.time() - t0, time.thread_time() - c0, base)
         except OSError:
@@ -259,17 +260,18 @@ def _median(xs):
     return xs[len(xs) // 2] if xs else None
 
 def hub_cas_cap():
-    """NL_HUB_CAS_MAX_BYTES of the *running* hub: hub.env can be ahead of it until the hub restarts."""
+    """NL_HUB_CAS_LARGE_MAX_BYTES of the *running* hub: hub.env can be ahead of it until the hub restarts."""
     try:
         pid = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value",
                               "nativelink-macos-hub.service"], capture_output=True, text=True, timeout=5).stdout.strip()
         with open(f"/proc/{pid}/environ", "rb") as f:
             for kv in f.read().split(b"\0"):
-                if kv.startswith(b"NL_HUB_CAS_MAX_BYTES="):
-                    return int(kv.split(b"=", 1)[1])
+                if kv.startswith(b"NL_HUB_CAS_LARGE_MAX_BYTES="):
+                    return 300000000000 + int(kv.split(b"=", 1)[1])
     except Exception:
         pass
-    return int(os.environ.get("NL_HUB_CAS_MAX_BYTES", "0") or 0)
+    large = int(os.environ.get("NL_HUB_CAS_LARGE_MAX_BYTES", "0") or 0)
+    return 300000000000 + large if large else 0
 
 def eviction():
     now = time.time()
@@ -278,9 +280,9 @@ def eviction():
     rows = [
         ("nativelink_hub_cas_watch_up", "gauge", "1 if the inotify watch on the CAS directories is running.", st["watch_up"]),
         ("nativelink_hub_cas_inotify_overflows_total", "counter", "inotify queue overflows (events lost; counters undercount).", st["overflows"]),
-        ("nativelink_hub_cas_inserted_entries_total", "counter", "Entries written into the CAS (renames into cas-zstd-content-v1/d2) since the exporter started.", st["ins_n"]),
+        ("nativelink_hub_cas_inserted_entries_total", "counter", "Entries written into the CAS (renames into cas-zstd-{small,large}-content-v1/d2) since the exporter started.", st["ins_n"]),
         ("nativelink_hub_cas_inserted_bytes_total", "counter", "Logical bytes written into the CAS (digest size from the file name) since the exporter started.", st["ins_b"]),
-        ("nativelink_hub_cas_evicted_entries_total", "counter", "Entries evicted from the CAS (renames into cas-zstd-tmp-v1/d2) since the exporter started.", st["ev_n"]),
+        ("nativelink_hub_cas_evicted_entries_total", "counter", "Entries evicted from the CAS (renames into cas-zstd-{small,large}-tmp-v1/d2) since the exporter started.", st["ev_n"]),
         ("nativelink_hub_cas_evicted_bytes_total", "counter", "Logical bytes evicted from the CAS (digest size from the file name) since the exporter started.", st["ev_b"]),
     ]
     if st["last_evict"]:
@@ -299,9 +301,9 @@ def eviction():
         # Filenames contain logical digest sizes, not compressed file sizes.
         # Only the physical scan can measure disk usage; do not mix the two.
         rows += [
-            ("nativelink_hub_cas_entries", "gauge", "Entries in the CAS: last walk of cas-zstd-content-v1/d2 plus inserts minus evictions since.", n),
+            ("nativelink_hub_cas_entries", "gauge", "Entries in the CAS: last walk of cas-zstd-{small,large}-content-v1/d2 plus inserts minus evictions since.", n),
             ("nativelink_hub_cas_content_bytes", "gauge", "Physical bytes in the compressed CAS at the last walk (up to 15 minutes old).", b),
-            ("nativelink_hub_cas_oldest_atime_seconds", "gauge", "Oldest atime in cas-zstd-content-v1/d2 at the last walk (overstates retention; see exporter comments).", oldest),
+            ("nativelink_hub_cas_oldest_atime_seconds", "gauge", "Oldest atime in cas-zstd-{small,large}-content-v1/d2 at the last walk (overstates retention; see exporter comments).", oldest),
             ("nativelink_hub_cas_scan_timestamp_seconds", "gauge", "Unix time the last walk finished.", round(at)),
             ("nativelink_hub_cas_scan_duration_seconds", "gauge", "Wall time of the last walk.", round(dur, 2)),
             ("nativelink_hub_cas_scan_cpu_seconds", "gauge", "CPU time of the last walk.", round(cpu, 2)),
@@ -315,7 +317,7 @@ def eviction():
 # Hub-side /status health probe.
 #
 # NativeLink's /status handler runs FilesystemStore::check_health (a 2 s stat
-# on cas-zstd-content-v1) and returns 503 on timeout without logging the response code.
+# on cas-zstd-{small,large}-content-v1) and returns 503 on timeout without logging the response code.
 # Running this probe on a background thread keeps /metrics fast even when
 # /status stalls, and records both the result and its wall latency.
 # ---------------------------------------------------------------------------

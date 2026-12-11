@@ -74,6 +74,7 @@ sh_test(
     data = glob(["nativelink/patches/*.patch"]) + [
         "nativelink/build-worker.sh",
         "nativelink/hub.json5",
+        "nativelink/release/hosts.json",
         "tests/hub_compression_test.py",
         "@nativelink_hub_source//file",
     ],
@@ -274,6 +275,7 @@ sh_test(
         "nativelink/patches/duration-histogram-buckets.patch",
         "nativelink/patches/local-network-probe.patch",
         "nativelink/patches/macos-clonefile-executables.patch",
+        "nativelink/patches/size-partitioning-wire.patch",
         "nativelink/patches/stale-entry-recovery.patch",
         "nativelink/patches/zstd-at-rest-config.patch",
         "nativelink/patches/zstd-at-rest-store.patch",

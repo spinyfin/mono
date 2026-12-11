@@ -113,8 +113,8 @@ import io
 
 # The compressed CAS has physical sizes unrelated to its digest filenames.
 # Logical traffic must not inflate the disk-usage snapshot between scans.
-assert mod._CONTENT.endswith("/cas-zstd-content-v1/d2")
-assert mod._TMP.endswith("/cas-zstd-tmp-v1/d2")
+assert [p.rsplit("/", 2)[1] for p in mod._CONTENTS] == ["cas-zstd-small-content-v1", "cas-zstd-large-content-v1"]
+assert [p.rsplit("/", 2)[1] for p in mod._TMPS] == ["cas-zstd-small-tmp-v1", "cas-zstd-large-tmp-v1"]
 with patch.dict(mod._st, {"ins_n": 5, "ev_n": 2, "ins_b": 9000, "ev_b": 3000,
                           "scan": (100, 10, 1234, 50, 1, 1, (0, 0))}):
     lines = mod.eviction()
@@ -122,6 +122,25 @@ with patch.dict(mod._st, {"ins_n": 5, "ev_n": 2, "ins_b": 9000, "ev_b": 3000,
     assert "nativelink_hub_cas_content_bytes 1234" in lines
     assert "nativelink_hub_cas_inserted_bytes_total 9000" in lines
     assert "nativelink_hub_cas_evicted_bytes_total 3000" in lines
+
+# Scan both physical namespaces, and sum configured caps from the live process.
+import tempfile
+from pathlib import Path
+with tempfile.TemporaryDirectory() as tmp:
+    contents = (str(Path(tmp) / "small"), str(Path(tmp) / "large"))
+    for directory, payload in zip(contents, (b"abc", b"defgh")):
+        Path(directory).mkdir()
+        (Path(directory) / "blob").write_bytes(payload)
+    with patch.object(mod, "_CONTENTS", contents), patch.object(mod.os, "setpriority"), \
+         patch.object(mod.ctypes, "CDLL"), patch.object(mod.time, "sleep", side_effect=InterruptedError):
+        try:
+            mod._scan_loop()
+        except InterruptedError:
+            pass
+    assert mod._st["scan"][1:3] == (2, 8), mod._st["scan"]
+with patch.object(mod.subprocess, "run", return_value=SimpleNamespace(stdout="123")), \
+     patch("builtins.open", return_value=io.BytesIO(b"NL_HUB_CAS_LARGE_MAX_BYTES=3419977866444\0")):
+    assert mod.hub_cas_cap() == 3719977866444
 
 def entry(cursor, message):
     return json.dumps({"__CURSOR": cursor, "MESSAGE": message})
