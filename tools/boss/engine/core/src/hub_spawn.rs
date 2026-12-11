@@ -454,7 +454,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn treated_agy_spawn_records_prompt_directive() {
+    async fn retired_terse_arm_never_applies_to_remote_agy_spawn() {
         use crate::feature_flags::{ExperimentArm, ExperimentArmSet, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT};
         let workspace = tempfile::tempdir().unwrap();
         let (db, execution, mut item) = chore_fixture(workspace.path());
@@ -504,18 +504,12 @@ mod tests {
         let directive = crate::driver::TERSE_WORKER_OUTPUT_DIRECTIVE;
         assert_eq!(records[0].transport, "spoke");
         assert_eq!(records[0].instruction_payloads.as_deref(), Some(&[][..]));
+        assert_eq!(records[0].experiment_directives.as_deref(), Some(&[][..]));
         assert_eq!(
-            records[0].experiment_directives.as_deref(),
-            Some(
-                &[boss_protocol::LaunchExperimentDirective {
-                    experiment: TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT.into(),
-                    version: Some("v2".into()),
-                    directive: directive.into(),
-                    channel: "prompt".into(),
-                }][..]
-            )
+            records[0].applications.get(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT),
+            Some(&crate::work::TreatmentApplication::not_applied("retired_dropped"))
         );
-        assert!(String::from_utf8(spawn.prompt_utf8).unwrap().contains(directive));
+        assert!(!String::from_utf8(spawn.prompt_utf8).unwrap().contains(directive));
     }
 
     #[tokio::test]

@@ -89,9 +89,9 @@ fn a_family_whose_lane_is_held_by_another_experiment_is_not_treated() {
     state.feature_flags.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
     state
         .feature_flags
-        .set(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, true)
+        .set(boss_feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT, true)
         .unwrap();
-    let held = TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT;
+    let held = boss_feature_flags::CI_FIX_DETAILED_BRIEF_EXPERIMENT;
     for n in 0..50 {
         let family = format!("task_family_{n}");
         assert!(!publisher.experiment_treated(held, &family), "{family}");
@@ -163,6 +163,19 @@ async fn execution_rpcs_live_states_and_launch_prompt_handler_serve_recorded_exp
         TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT.into(),
         TreatmentApplication::applied(Some("instructions")),
     );
+    // Historical payloads must remain readable after retirement, including
+    // completed launches whose recorded application was true.
+    let directive = boss_engine_runtime::driver::TERSE_WORKER_OUTPUT_DIRECTIVE;
+    let payloads = [boss_protocol::LaunchInstructionPayload {
+        channel: "--append-system-prompt".into(),
+        payload: directive.into(),
+    }];
+    let directives = [boss_protocol::LaunchExperimentDirective {
+        experiment: TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT.into(),
+        version: Some("v2".into()),
+        directive: directive.into(),
+        channel: "--append-system-prompt".into(),
+    }];
     let launch_id = db
         .record_launch_evidence(
             &LaunchEvidenceInput::builder()
@@ -173,6 +186,9 @@ async fn execution_rpcs_live_states_and_launch_prompt_handler_serve_recorded_exp
                 .arms(arms_json)
                 .applications(&applications)
                 .transport("local")
+                .instruction_payload(directive)
+                .instruction_payloads(&payloads)
+                .experiment_directives(&directives)
                 .build(),
         )
         .unwrap();
@@ -305,7 +321,15 @@ async fn execution_rpcs_live_states_and_launch_prompt_handler_serve_recorded_exp
     drop(write_half);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), conn).await;
 
-    // 4. GetExecutionLaunchPrompt: Recorded for known execution, WorkError for unknown.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            [&execution.id],
+        )
+        .unwrap();
+    // 4. Completed historical launches keep their exact payload and attribution.
+
     let prompt_resp = rpc_round_trip(
         state.clone(),
         None,
@@ -331,6 +355,15 @@ async fn execution_rpcs_live_states_and_launch_prompt_handler_serve_recorded_exp
         true
     );
 
+    assert_eq!(prompt_resp["payload"]["launch"]["instruction_payload"], directive);
+    assert_eq!(
+        prompt_resp["payload"]["launch"]["instruction_payloads"],
+        serde_json::to_value(&payloads).unwrap()
+    );
+    assert_eq!(
+        prompt_resp["payload"]["launch"]["experiment_directives"],
+        serde_json::to_value(&directives).unwrap()
+    );
     let missing_resp = rpc_round_trip(
         state.clone(),
         None,

@@ -23,7 +23,7 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
              matching poll yield. Shorter commands stay in the foreground. Which PR families are treated is \
              decided by `blocking_waits_ab_split`, and every launch records its family's arm in the execution's \
              launch record. Has no effect while `token_experiments` is off, and is held back while another \
-             experiment in the `worker_prompt` lane (for example `terse_worker_output_instructions`) is splitting. DEFAULT OFF: ships \
+             experiment in the `worker_prompt` lane (for example `ci_fix_detailed_brief`) is splitting. DEFAULT OFF: ships \
              inert. Kill switch: set false and the next launch gets today's brief, rules and launch line; a worker \
              already running keeps the ones it started with.",
     category: EXPERIMENT_FLAG_CATEGORY,

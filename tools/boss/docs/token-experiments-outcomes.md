@@ -22,30 +22,30 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 
 ## Summary
 
-| Experiment                         | Status (latest dated decision)   | Decision                                                   | One-line outcome                                                                                                                |
-| ---------------------------------- | -------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `worker_autocompact`               | Retired (permanent)              | Adopted and made permanent, 2026-12-01                     | About −40% tokens per merged family at the decision (−30% now), quality neutral to better.                                      |
-| `batched_search`                   | retired                          | Failed, 2026-12-01; dropped from the registry              | Tokens per merged family +11% (+3.0M); the rule barely changed behaviour and the excess was Codex polling outliers.             |
-| `delta_rereview`                   | Retired (permanent)              | Adopted and made permanent, 2026-12-06                     | Review runs/family −1.19; review-stage median tokens/family about −345K; first-try CI pass −4.8 pp remains under monitoring.    |
-| `codex_review_sol`                 | Retired (permanent)              | Adopted and made permanent, 2026-12-06                     | Revisions/family −0.44; review-fix revision median tokens about −2.6M; merge rate flat; effectively a non-Claude-driver result. |
-| `supervisor_standard_tier`         | Retired                          | Adopted permanently, 2026-12-08                            | About −9% tokens per merged family (−3.8M); quality neutral. Findings per PR rose slightly without more revisions.              |
-| `claude_lean_environment`          | Retired (restarted)              | Closed 2026-12-03; no outcome decision                     | Driver mix and arm imbalance; replaced by a fresh Claude-only window.                                                           |
-| `claude_lean_environment_v2`       | Running (split)                  | None                                                       | Claude-only enrollment; measured activity from about 2026-12-08 CST; no verdict.                                                |
-| `ci_fix_standard_tier`             | Retired (restarted)              | Closed 2026-12-08; replaced by `ci_fix_standard_tier_v2`   | Zero qualifying no-evidence runs recorded after match tracking landed; replaced by a v2 targeting Standard CI-fix revisions.    |
-| `ci_fix_standard_tier_v2`          | `off`                            | None                                                       | Lowers effort by one level (floored at `small`) for Standard CI-fix revisions; ships inert.                                     |
-| `ci_fix_detailed_brief`            | `off`                            | None                                                       | Ships inert; no family has recorded an arm.                                                                                     |
-| `investigation_routing`            | Running (split)                  | None                                                       | Separate large-effort reduction remains experimental; measured activity from about 2026-12-08 CST; no verdict.                  |
-| `post_merge_review_slim`           | Retired (permanent)              | Adopted and made permanent, 2026-12-03                     | Tokens per review about −32% mean / −33% median; quality monitored after adoption.                                              |
-| `post_merge_review_sonnet`         | Running (split)                  | None                                                       | Sonnet post-merge members; measured activity from about 2026-12-10 CST; no verdict.                                             |
-| `review_guide_when_ready`          | Retired (permanent)              | Adopted and made permanent, 2026-12-03                     | Review-guide stage tokens per merged family about −43% mean / −29% median.                                                      |
-| `blocking_waits`                   | `off` (paused)                   | Paused, no outcome called, 2026-12-03                      | Sparse Claude traffic; median execution duration is not reported.                                                               |
-| `revision_gate_bar`                | Adopted (all families)           | Success, 2026-12-10                                        | Review-finding revision tokens/merged family −1.93M; fewer revision runs; guardrail not tripped.                                |
-| `min_review_changed_lines`         | Running (split)                  | None                                                       | Can split in `pre_merge_review` now that `revision_gate_bar` treats every family.                                               |
-| `terse_worker_output`              | retired                          | Replaced by `terse_worker_output_instructions`, 2026-12-02 | Prompt placement was weak in a controlled Codex test: narration −50%, not −100%. Recorded arms still read.                      |
-| `terse_worker_output_instructions` | off: called a failure 2026-12-05 | Failure (neutral; cannot move cost)                        | Narration is ~3-5% of output; output ~0.5% of tokens / ~20% of cost; ceiling ~1% of cost                                        |
-| `ci_as_build`                      | Adopted (all eligible families)  | Success, approved 2026-12-09                               | Estimated cost/merged family −$1.87; median time to ready −11m 49s; driver mix and arm balance caveats below.                   |
-| `ci_watch_guard`                   | Running (split)                  | None                                                       | Claude CI-watch guard; measured activity from about 2026-12-08 CST; no verdict.                                                 |
-| Others                             | Open PR or proposed              | None                                                       | See [Not yet registered](#not-yet-registered).                                                                                  |
+| Experiment                         | Status (latest dated decision)  | Decision                                                   | One-line outcome                                                                                                                |
+| ---------------------------------- | ------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `worker_autocompact`               | Retired (permanent)             | Adopted and made permanent, 2026-12-01                     | About −40% tokens per merged family at the decision (−30% now), quality neutral to better.                                      |
+| `batched_search`                   | retired                         | Failed, 2026-12-01; dropped from the registry              | Tokens per merged family +11% (+3.0M); the rule barely changed behaviour and the excess was Codex polling outliers.             |
+| `delta_rereview`                   | Retired (permanent)             | Adopted and made permanent, 2026-12-06                     | Review runs/family −1.19; review-stage median tokens/family about −345K; first-try CI pass −4.8 pp remains under monitoring.    |
+| `codex_review_sol`                 | Retired (permanent)             | Adopted and made permanent, 2026-12-06                     | Revisions/family −0.44; review-fix revision median tokens about −2.6M; merge rate flat; effectively a non-Claude-driver result. |
+| `supervisor_standard_tier`         | Retired                         | Adopted permanently, 2026-12-08                            | About −9% tokens per merged family (−3.8M); quality neutral. Findings per PR rose slightly without more revisions.              |
+| `claude_lean_environment`          | Retired (restarted)             | Closed 2026-12-03; no outcome decision                     | Driver mix and arm imbalance; replaced by a fresh Claude-only window.                                                           |
+| `claude_lean_environment_v2`       | Running (split)                 | None                                                       | Claude-only enrollment; measured activity from about 2026-12-08 CST; no verdict.                                                |
+| `ci_fix_standard_tier`             | Retired (restarted)             | Closed 2026-12-08; replaced by `ci_fix_standard_tier_v2`   | Zero qualifying no-evidence runs recorded after match tracking landed; replaced by a v2 targeting Standard CI-fix revisions.    |
+| `ci_fix_standard_tier_v2`          | `off`                           | None                                                       | Lowers effort by one level (floored at `small`) for Standard CI-fix revisions; ships inert.                                     |
+| `ci_fix_detailed_brief`            | `off`                           | None                                                       | Ships inert; no family has recorded an arm.                                                                                     |
+| `investigation_routing`            | Running (split)                 | None                                                       | Separate large-effort reduction remains experimental; measured activity from about 2026-12-08 CST; no verdict.                  |
+| `post_merge_review_slim`           | Retired (permanent)             | Adopted and made permanent, 2026-12-03                     | Tokens per review about −32% mean / −33% median; quality monitored after adoption.                                              |
+| `post_merge_review_sonnet`         | Running (split)                 | None                                                       | Sonnet post-merge members; measured activity from about 2026-12-10 CST; no verdict.                                             |
+| `review_guide_when_ready`          | Retired (permanent)             | Adopted and made permanent, 2026-12-03                     | Review-guide stage tokens per merged family about −43% mean / −29% median.                                                      |
+| `blocking_waits`                   | `off` (paused)                  | Paused, no outcome called, 2026-12-03                      | Sparse Claude traffic; median execution duration is not reported.                                                               |
+| `revision_gate_bar`                | Adopted (all families)          | Success, 2026-12-10                                        | Review-finding revision tokens/merged family −1.93M; fewer revision runs; guardrail not tripped.                                |
+| `min_review_changed_lines`         | Running (split)                 | None                                                       | Can split in `pre_merge_review` now that `revision_gate_bar` treats every family.                                               |
+| `terse_worker_output`              | retired                         | Replaced by `terse_worker_output_instructions`, 2026-12-02 | Prompt placement was weak in a controlled Codex test: narration −50%, not −100%. Recorded arms still read.                      |
+| `terse_worker_output_instructions` | Retired                         | Failure, 2026-12-05                                        | Narration is ~3-5% of output; output ~0.5% of tokens / ~20% of cost; ceiling ~1% of cost                                        |
+| `ci_as_build`                      | Adopted (all eligible families) | Success, approved 2026-12-09                               | Estimated cost/merged family −$1.87; median time to ready −11m 49s; driver mix and arm balance caveats below.                   |
+| `ci_watch_guard`                   | Running (split)                 | None                                                       | Claude CI-watch guard; measured activity from about 2026-12-08 CST; no verdict.                                                 |
+| Others                             | Open PR or proposed             | None                                                       | See [Not yet registered](#not-yet-registered).                                                                                  |
 
 ## Registered experiments
 
@@ -375,11 +375,13 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 - **Decision:** move the directive to each driver's instruction channel under a new key.
 
-### `terse_worker_output_instructions`
+<a id="terse_worker_output_instructions"></a>
 
-- **Lane:** `worker_prompt`.
-- **What it is:** the same terse-output rule, delivered through the driver's developer/system instruction channel (Claude `--append-system-prompt`, Codex `developer_instructions`, Grok `--rules`; Agy has none and keeps the prompt top), appended to the driver's existing instructions. See [`token-experiments.md`](token-experiments.md#terse_worker_output_instructions).
-- **Status:** off; turned off by the repo owner 2026-12-05 (~23:30 CST); this frees the `worker_prompt` lane (next: `ci_as_build`).
+### `terse_worker_output_instructions` (retired: failure)
+
+- **Historical lane:** `worker_prompt`; no longer holds a lane.
+- **What it was:** the same terse-output rule, delivered through the driver's developer/system instruction channel (Claude `--append-system-prompt`, Codex `developer_instructions`, Grok `--rules`; Agy has none and keeps the prompt top), appended to the driver's existing instructions. See [`token-experiments.md`](token-experiments.md#terse_worker_output_instructions).
+- **Status:** retired after the failure decision on 2026-12-05 (~23:30 CST). Enrollment and both flags are removed; stale persisted flags are ignored. New launches deliver no directive and stop old arms, while completed launches keep their historical attribution. The cost report still reads historical arms and includes the recorded failure numbers below.
 
 **Outcome** (window since 2026-12-04 11:02 CST, read 2026-12-05 ~23:00 CST; treatment 39 / control 56 families, binomial p=0.10; per-driver groups below the 15-family comparison gate):
 
@@ -444,7 +446,7 @@ Reweighting to a common driver mix puts the gap at about −0.2h to +0.6h. These
 
 ### `ci_as_checkleft`
 
-- **Lane:** `worker_prompt` (registered after `blocking_waits`, `terse_worker_output_instructions`, and `ci_fix_detailed_brief`, so it is held while any of them is splitting). The default CI build workflow does not hold the lane.
+- **Lane:** `worker_prompt` (registered after `blocking_waits` and `ci_fix_detailed_brief`, so it is held while any of them is splitting). The default CI build workflow does not hold the lane.
 - **What it is:** in local repositories with Buildkite CI and `CHECKS.yaml`/`CHECKS.toml`, treated Standard workers skip the pre-push `checkleft run` gate (cube push gate, PreToolUse push guard, and rules/prompt requirements) and wait on CI in the same run, treating CI's checkleft findings like local lint output until green. See [`token-experiments.md`](token-experiments.md#ci_as_checkleft).
 - **Status:** registered, `off` (ships inert). The owner switches `ci_as_checkleft` on to start a split.
 - **Outcome so far:** none.
