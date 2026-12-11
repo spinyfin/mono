@@ -690,6 +690,7 @@ mod auto_stop_notice_tests;
 mod stuck_report_progress_tests;
 mod stuck_report_tests;
 
+mod ci_coordinator_judgement_tests;
 mod conflict_mismatch_tests;
 mod gatekeeper_backlog_pacing_tests;
 mod gatekeeper_routing_tests;
