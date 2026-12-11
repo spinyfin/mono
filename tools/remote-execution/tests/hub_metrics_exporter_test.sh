@@ -111,6 +111,18 @@ from unittest.mock import patch
 from types import SimpleNamespace
 import io
 
+# The compressed CAS has physical sizes unrelated to its digest filenames.
+# Logical traffic must not inflate the disk-usage snapshot between scans.
+assert mod._CONTENT.endswith("/cas-zstd-content-v1/d2")
+assert mod._TMP.endswith("/cas-zstd-tmp-v1/d2")
+with patch.dict(mod._st, {"ins_n": 5, "ev_n": 2, "ins_b": 9000, "ev_b": 3000,
+                          "scan": (100, 10, 1234, 50, 1, 1, (0, 0))}):
+    lines = mod.eviction()
+    assert "nativelink_hub_cas_entries 13" in lines
+    assert "nativelink_hub_cas_content_bytes 1234" in lines
+    assert "nativelink_hub_cas_inserted_bytes_total 9000" in lines
+    assert "nativelink_hub_cas_evicted_bytes_total 3000" in lines
+
 def entry(cursor, message):
     return json.dumps({"__CURSOR": cursor, "MESSAGE": message})
 

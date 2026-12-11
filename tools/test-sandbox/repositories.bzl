@@ -88,6 +88,7 @@ _RUNTIME_TOOLS = [
     "cp",
     "cut",
     "date",
+    "diff",
     "dirname",
     "echo",
     "env",
@@ -129,6 +130,7 @@ _RUNTIME_TOOLS = [
 
 _REQUIRED_RUNTIME_TOOLS = [
     "bash",
+    "diff",
     "env",
     "git",
     "git-receive-pack",

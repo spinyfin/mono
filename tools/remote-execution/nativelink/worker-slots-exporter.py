@@ -128,18 +128,17 @@ def cache():
 # metrics), and it logs evictions only at debug level. So these figures are
 # measured from the filesystem, using how its filesystem store works
 # (nativelink-store/src/filesystem_store.rs, v1.8.6):
-#   * a new CAS entry is written under cas-tmp and renamed into
-#     cas-content/d2/<sha256>-<size>-<generation>;
-#   * evicting an entry (unref) renames it from cas-content/d2 to
-#     cas-tmp/d2/<altered hash>-<size>-<generation> and deletes it there
+#   * a new CAS entry is written under cas-zstd-tmp-v1 and renamed into
+#     cas-zstd-content-v1/d2/<sha256>-<size>-<generation>;
+#   * evicting an entry (unref) renames it from cas-zstd-content-v1/d2 to
+#     cas-zstd-tmp-v1/d2/<altered hash>-<size>-<generation> and deletes it there
 #     once nothing reads it. A replaced entry takes the same path, but in a
 #     content-addressed store that is rare, so every such rename counts as
 #     an eviction.
 # An inotify watch therefore sees every insert (IN_MOVED_TO into
-# cas-content/d2) and every eviction (IN_MOVED_TO into cas-tmp/d2), and the
-# size is in the file name, so the counters are measured, not derived; no
-# directory walk is needed. Cross-check:
-#   increase(evicted_bytes) ~= increase(inserted_bytes) - delta(content bytes).
+# cas-zstd-content-v1/d2) and every eviction (IN_MOVED_TO into cas-zstd-tmp-v1/d2), and the
+# logical digest size is in the file name. These traffic counters count
+# uncompressed bytes; they cannot be compared with physical compressed usage.
 #
 # Retention: the store's LRU is seeded at hub start from each file's atime
 # (the store never sets atime itself; ext4 relatime updates it on a read at
@@ -149,20 +148,20 @@ def cache():
 # atime on disk overstates how long entries survive: an entry kept alive only
 # by existence checks keeps an old atime. The eviction stream gives the real
 # horizon: right when an entry is evicted it is the least recently used, so
-# its atime (stat'd in cas-tmp before the delete) marks the LRU frontier.
+# its atime (stat'd in cas-zstd-tmp-v1 before the delete) marks the LRU frontier.
 #   nativelink_hub_cas_oldest_entry_age_seconds =
 #       now - median(atime of the last 1000 evicted entries)
 # keeps rising while nothing is evicted, which is right: entries then live
-# longer. A walk of cas-content/d2 every 15 min (thread at nice 19 and idle
+# longer. A walk of cas-zstd-content-v1/d2 every 15 min (thread at nice 19 and idle
 # I/O priority; 9-20 s wall, 4-12 s CPU for 1.4M files) gives the entry count,
-# the content bytes (kept current between walks from the counters; fill =
-# content bytes / cap) and the oldest atime on disk.
+# the physical content bytes (fill = content bytes / cap) and the oldest atime
+# on disk. Only the entry count is advanced from counters between walks.
 # ---------------------------------------------------------------------------
 import collections, ctypes, select, struct, threading, time
 
 _DATA = os.environ.get("NL_HUB_DATA", "")
-_CONTENT = f"{_DATA}/cas-content/d2"
-_TMP = f"{_DATA}/cas-tmp/d2"
+_CONTENT = f"{_DATA}/cas-zstd-content-v1/d2"
+_TMP = f"{_DATA}/cas-zstd-tmp-v1/d2"
 _IN_MOVED_TO, _IN_Q_OVERFLOW, _IN_IGNORED = 0x80, 0x4000, 0x8000
 _lock = threading.Lock()
 _st = {"ins_n": 0, "ins_b": 0, "ev_n": 0, "ev_b": 0, "overflows": 0, "watch_up": 0,
@@ -279,10 +278,10 @@ def eviction():
     rows = [
         ("nativelink_hub_cas_watch_up", "gauge", "1 if the inotify watch on the CAS directories is running.", st["watch_up"]),
         ("nativelink_hub_cas_inotify_overflows_total", "counter", "inotify queue overflows (events lost; counters undercount).", st["overflows"]),
-        ("nativelink_hub_cas_inserted_entries_total", "counter", "Entries written into the CAS (renames into cas-content/d2) since the exporter started.", st["ins_n"]),
-        ("nativelink_hub_cas_inserted_bytes_total", "counter", "Bytes written into the CAS (size from the file name) since the exporter started.", st["ins_b"]),
-        ("nativelink_hub_cas_evicted_entries_total", "counter", "Entries evicted from the CAS (renames into cas-tmp/d2) since the exporter started.", st["ev_n"]),
-        ("nativelink_hub_cas_evicted_bytes_total", "counter", "Bytes evicted from the CAS (size from the file name) since the exporter started.", st["ev_b"]),
+        ("nativelink_hub_cas_inserted_entries_total", "counter", "Entries written into the CAS (renames into cas-zstd-content-v1/d2) since the exporter started.", st["ins_n"]),
+        ("nativelink_hub_cas_inserted_bytes_total", "counter", "Logical bytes written into the CAS (digest size from the file name) since the exporter started.", st["ins_b"]),
+        ("nativelink_hub_cas_evicted_entries_total", "counter", "Entries evicted from the CAS (renames into cas-zstd-tmp-v1/d2) since the exporter started.", st["ev_n"]),
+        ("nativelink_hub_cas_evicted_bytes_total", "counter", "Logical bytes evicted from the CAS (digest size from the file name) since the exporter started.", st["ev_b"]),
     ]
     if st["last_evict"]:
         rows.append(("nativelink_hub_cas_last_eviction_timestamp_seconds", "gauge", "Unix time of the last eviction seen.", st["last_evict"]))
@@ -297,11 +296,12 @@ def eviction():
         at, n, b, oldest, dur, cpu, base = st["scan"]
         # Walk result moved forward by the inserts and evictions seen since.
         n += (st["ins_n"] - st["ev_n"]) - base[0]
-        b += (st["ins_b"] - st["ev_b"]) - base[1]
+        # Filenames contain logical digest sizes, not compressed file sizes.
+        # Only the physical scan can measure disk usage; do not mix the two.
         rows += [
-            ("nativelink_hub_cas_entries", "gauge", "Entries in the CAS: last walk of cas-content/d2 plus inserts minus evictions since.", n),
-            ("nativelink_hub_cas_content_bytes", "gauge", "Bytes in the CAS (sum of entry sizes): last walk plus inserted minus evicted bytes since.", b),
-            ("nativelink_hub_cas_oldest_atime_seconds", "gauge", "Oldest atime in cas-content/d2 at the last walk (overstates retention; see exporter comments).", oldest),
+            ("nativelink_hub_cas_entries", "gauge", "Entries in the CAS: last walk of cas-zstd-content-v1/d2 plus inserts minus evictions since.", n),
+            ("nativelink_hub_cas_content_bytes", "gauge", "Physical bytes in the compressed CAS at the last walk (up to 15 minutes old).", b),
+            ("nativelink_hub_cas_oldest_atime_seconds", "gauge", "Oldest atime in cas-zstd-content-v1/d2 at the last walk (overstates retention; see exporter comments).", oldest),
             ("nativelink_hub_cas_scan_timestamp_seconds", "gauge", "Unix time the last walk finished.", round(at)),
             ("nativelink_hub_cas_scan_duration_seconds", "gauge", "Wall time of the last walk.", round(dur, 2)),
             ("nativelink_hub_cas_scan_cpu_seconds", "gauge", "CPU time of the last walk.", round(cpu, 2)),
@@ -315,7 +315,7 @@ def eviction():
 # Hub-side /status health probe.
 #
 # NativeLink's /status handler runs FilesystemStore::check_health (a 2 s stat
-# on cas-content) and returns 503 on timeout without logging the response code.
+# on cas-zstd-content-v1) and returns 503 on timeout without logging the response code.
 # Running this probe on a background thread keeps /metrics fast even when
 # /status stalls, and records both the result and its wall latency.
 # ---------------------------------------------------------------------------

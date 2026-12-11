@@ -11,7 +11,7 @@
 #     again, and every action that needs the blob fails until the worker
 #     restarts.
 #
-# The hub stages no inputs, so it needs neither. It needs two other patches:
+# The hub stages no inputs, so it needs neither. It needs these other patches:
 #
 #   - With --remote_cache_compression a compressed upload that is cut off is
 #     resumed by the client at the offset QueryWriteStatus reports. The hub
@@ -20,6 +20,7 @@
 #
 #   - Duration histograms need boundaries between one and five minutes so
 #     queue and action duration quantiles resolve the tail.
+#   - Zstd at-rest CAS storage serves compressed downloads without re-encoding.
 #
 # So a binary is the pinned upstream release with the patches in patches/ that
 # apply to its role and platform, built from source on a host of that platform,
@@ -63,6 +64,10 @@ PATCHES=(
   "local-network-probe.patch local-network Darwin worker"
   "compressed-upload-restart.patch compressed-restart Linux hub"
   "duration-histogram-buckets.patch duration-buckets Linux hub"
+  "zstd-at-rest-config.patch zstd-at-rest Linux hub"
+  "zstd-at-rest-store.patch - Linux hub"
+  "zstd-at-rest-tests.patch - Linux hub"
+  "zstd-at-rest-wire.patch - Linux hub"
 )
 
 die() {
@@ -92,11 +97,19 @@ platform="$(uname -s)"
 patches=()
 markers=()
 for entry in "${PATCHES[@]}"; do
-  read -r patch_file patch_marker patch_platforms patch_role <<< "$entry"
+  # Parameter expansion also works in Bash 3.2 sandboxes where here-strings
+  # attempt to create a temporary file outside the private test directory.
+  patch_file="${entry%% *}"
+  entry="${entry#* }"
+  patch_marker="${entry%% *}"
+  entry="${entry#* }"
+  patch_platforms="${entry%% *}"
+  patch_role="${entry#* }"
   [[ -f "$script_dir/patches/$patch_file" ]] || die "$patch_file is not in $script_dir/patches"
   if [[ ",${patch_platforms}," == *",${platform},"* && "$patch_role" == "$role" ]]; then
     patches+=("$script_dir/patches/$patch_file")
-    markers+=("$patch_marker")
+    # A patch series has one version marker, on its first part.
+    [[ "$patch_marker" == - ]] || markers+=("$patch_marker")
   fi
 done
 [[ ${#patches[@]} -gt 0 ]] || die "no patch applies to a ${role} on ${platform}; workers are built on macOS and Linux, the hub on Linux"
@@ -120,6 +133,13 @@ case "${role}-${platform}" in
   hub-Linux)
     patch_tests=(
       //nativelink-service:integration_tests/bytestream_server_test_test
+      //nativelink-service:integration_tests/cas_server_test_test
+      //nativelink-config:integration_tests/json5_test_test
+      //nativelink-config:unit_test
+      //nativelink-store:integration_tests/zstd_store_test_test
+      //nativelink-store:integration_tests/compression_store_test_test
+      //nativelink-store:unit_test
+      //nativelink-util:integration_tests/store_trait_test_test
       //nativelink-util:integration_tests/metrics_test_test
     )
     ;;
@@ -230,20 +250,19 @@ PY
 # patch like the others so that the checkout check below covers it, written
 # here because the version depends on which patches the platform takes.
 stamp_version() {
-  git -C "$1" apply <<EOF
-diff --git a/BUILD.bazel b/BUILD.bazel
---- a/BUILD.bazel
-+++ b/BUILD.bazel
-@@ -44,6 +44,8 @@ rust_binary(
-     srcs = [
-         "src/bin/nativelink.rs",
-     ],
-+    # Stamped by build-worker.sh: the release and the patches applied to it.
-+    version = "${reported_version}",
-     deps = [
-         ":nativelink_lib",
-         "//nativelink-config",
-EOF
+  printf '%s\n' \
+    'diff --git a/BUILD.bazel b/BUILD.bazel' \
+    '--- a/BUILD.bazel' \
+    '+++ b/BUILD.bazel' \
+    '@@ -44,6 +44,8 @@ rust_binary(' \
+    '     srcs = [' \
+    '         "src/bin/nativelink.rs",' \
+    '     ],' \
+    '+    # Stamped by build-worker.sh: the release and the patches applied to it.' \
+    "+    version = \"${reported_version}\"," \
+    '     deps = [' \
+    '         ":nativelink_lib",' \
+    '         "//nativelink-config",' | git -C "$1" apply
   if [[ "$platform" == "Darwin" ]]; then
     python3 -B "$script_dir/release/macos_metadata.py" embed-build "$1/BUILD.bazel" \
       --plist "$script_dir/macos-worker-info.plist"
@@ -258,11 +277,11 @@ applied_diff() {
 
 expected_diff() {
   local scratch
-  scratch="$(mktemp -d)"
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/nativelink-diff.XXXXXX")"
   git -C "$src" worktree add --quiet --detach "$scratch/tree" "$NATIVELINK_COMMIT"
   local patch
   for patch in "${patches[@]}"; do
-    git -C "$scratch/tree" apply "$patch"
+    git -C "$scratch/tree" apply --intent-to-add "$patch"
   done
   stamp_version "$scratch/tree"
   git -C "$scratch/tree" diff --no-color --no-ext-diff "$NATIVELINK_COMMIT" --
@@ -278,7 +297,7 @@ if [[ ! -e "$src" ]]; then
   git -C "$src" checkout --quiet --detach FETCH_HEAD
   for patch in "${patches[@]}"; do
     echo "--- [build-worker] applying $(basename "$patch")"
-    git -C "$src" apply "$patch"
+    git -C "$src" apply --intent-to-add "$patch"
   done
   stamp_version "$src"
 fi
@@ -288,11 +307,19 @@ head="$(git -C "$src" rev-parse HEAD)"
 [[ "$head" == "$NATIVELINK_COMMIT" ]] ||
   die "$src is at $head, not the pinned ${NATIVELINK_COMMIT}; use a fresh --src"
 restore_leftover_developer_id
-[[ -z "$(git -C "$src" status --porcelain --untracked-files=all | grep -v '^ M ' || true)" ]] ||
+[[ -z "$(git -C "$src" status --porcelain --untracked-files=all | grep -v -E '^ [MA] ' || true)" ]] ||
   die "$src has untracked, staged or deleted files; use a fresh --src"
-if ! diff <(expected_diff) <(applied_diff) > /dev/null; then
+# Materialize both sides so a failed producer fails the recipe as well. Process
+# substitution hides that exit status and needs /dev/fd access in sandboxes.
+verify_dir="$(mktemp -d "${TMPDIR:-/tmp}/nativelink-verify.XXXXXX")"
+trap 'rm -rf "$verify_dir"' EXIT
+expected_diff > "$verify_dir/expected"
+applied_diff > "$verify_dir/applied"
+if ! diff "$verify_dir/expected" "$verify_dir/applied" > /dev/null; then
   die "$src does not differ from the pinned commit by exactly the ${role}'s ${platform} patches in $script_dir/patches and the version ${reported_version}; use a fresh --src"
 fi
+rm -rf "$verify_dir"
+trap - EXIT
 echo "--- [build-worker] $src is v${NATIVELINK_VERSION} plus ${#patches[@]} patch(es)"
 
 if [[ "$prepare_only" == 1 ]]; then

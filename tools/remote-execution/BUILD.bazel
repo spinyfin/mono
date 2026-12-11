@@ -10,8 +10,10 @@ filegroup(
         "nativelink/action-env.sh",
         "nativelink/com.brianduff.nativelink.plist",
         "nativelink/headcrash-worker/worker.json5",
+        "nativelink/hub.json5",
         "nativelink/macos-worker-info.plist",
         "nativelink/worker-macos.json5",
+        "nativelink/worker-slots-exporter.py",
     ],
 )
 
@@ -61,6 +63,19 @@ sh_test(
         "//.buildkite/steps:nativelink-release.sh",
         "//tools/boss/installer:sign-boss-app.sh",
         "//tools/boss/installer:sign-standalone-tool.sh",
+    ],
+)
+
+sh_test(
+    name = "hub_compression_test",
+    size = "medium",
+    srcs = ["tests/hub_compression_test.sh"],
+    args = ["$(location @nativelink_hub_source//file)"],
+    data = glob(["nativelink/patches/*.patch"]) + [
+        "nativelink/build-worker.sh",
+        "nativelink/hub.json5",
+        "tests/hub_compression_test.py",
+        "@nativelink_hub_source//file",
     ],
 )
 
@@ -260,6 +275,10 @@ sh_test(
         "nativelink/patches/local-network-probe.patch",
         "nativelink/patches/macos-clonefile-executables.patch",
         "nativelink/patches/stale-entry-recovery.patch",
+        "nativelink/patches/zstd-at-rest-config.patch",
+        "nativelink/patches/zstd-at-rest-store.patch",
+        "nativelink/patches/zstd-at-rest-tests.patch",
+        "nativelink/patches/zstd-at-rest-wire.patch",
         "nativelink/worker-macos.json5",
         "nativelink/worker-slots-exporter.py",
         "remote-status.sh",

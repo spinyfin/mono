@@ -149,12 +149,26 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         binaries.mkdir(exist_ok=True)
         for name in ("nativelink", "release-probe", "LICENSE"):
             (binaries / name).write_text(content)
+        (binaries / "hub").mkdir(exist_ok=True)
+        (binaries / "hub/nativelink").write_text("hub-" + content)
         output = self.root / f"artifacts-{version}"
         bundle.pack(REPO, binaries, output, version, platform)
         archive = output / f"{platform}.tar.gz"
         release = destination or (self.root / f"release-{version}")
         bundle.unpack(archive, bundle.digest(archive), release)
         return archive, release
+
+    def test_linux_bundle_keeps_hub_artifact_separate_from_worker(self):
+        _, release = self.package(platform="linux-x86_64")
+        manifest = bundle.verify(release)
+        self.assertEqual((release / "nativelink").read_text(), "candidate")
+        self.assertEqual((release / "hub/nativelink").read_text(), "hub-candidate")
+        self.assertEqual((release / "hub/hub.json5").read_bytes(),
+                         (SOURCE / "hub.json5").read_bytes())
+        self.assertIn("hub/worker-slots-exporter.py", manifest["files"])
+        (release / "hub/nativelink").write_text("tampered")
+        with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
+            bundle.verify(release)
 
     def staged_release(self, host, version, content):
         release = Path(host["home"]) / "nativelink/releases" / version

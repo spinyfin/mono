@@ -1,0 +1,1973 @@
+NativeLink zstd at-rest CAS: wire.
+
+Applies to NativeLink v1.8.6 (37f3b206a8e6d55613abae2b18a0665fff24e096).
+Apply after compressed-upload-restart.patch and duration-histogram-buckets.patch.
+Upstream: https://github.com/TraceMachina/nativelink/pull/2641
+Commit: 0fc7ba343250d103dcba3a4458eb0b3c0c67ff7a
+Upstream merge base: df7de0dca26a025064740283a8d8dc3718d7e89d
+See zstd-at-rest.md for backport changes and the ordered patch series.
+
+diff --git a/nativelink-service/src/bytestream_server.rs b/nativelink-service/src/bytestream_server.rs
+--- a/nativelink-service/src/bytestream_server.rs
++++ b/nativelink-service/src/bytestream_server.rs
+@@ -59,7 +59,7 @@
+ use tonic::{Request, Response, Status, Streaming};
+ use tracing::{Instrument, Level, debug, error, error_span, info, instrument, trace, warn};
+ 
+-use crate::wire_compression::RemoteCacheCompressionInstances;
++use crate::wire_compression::{RemoteCacheCompressionInstances, wire_compressor_capability};
+ 
+ /// If this value changes update the documentation in the config definition.
+ const DEFAULT_PERSIST_STREAM_ON_DISCONNECT_TIMEOUT: Duration = Duration::from_mins(1);
+@@ -72,6 +72,9 @@
+ /// store; the bound only keeps a stuck store from collecting one task per
+ /// abandoned upload with no end.
+ const BACKGROUND_COMMIT_TIMEOUT: Duration = Duration::from_mins(15);
++
++/// If this value changes update the documentation in the config definition.
++const DEFAULT_COMPRESSED_UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_mins(1);
+ 
+ /// Metrics for `ByteStream` server operations.
+ /// Tracks upload/download activity, throughput, and latency.
+@@ -287,6 +290,10 @@
+     active_uploads: Arc<Mutex<HashMap<UuidKey, BytesWrittenAndIdleStream>>>,
+     /// How long to keep idle streams before timing them out.
+     idle_stream_timeout: Duration,
++    /// How long to wait for the next `WriteRequest` of a compressed upload.
++    /// Distinct from `idle_stream_timeout`, which governs how long a
++    /// disconnected upload stays resumable.
++    compressed_upload_idle_timeout: Duration,
+     metrics: Arc<ByteStreamMetrics>,
+     /// Handle to the global sweeper task. Kept alive for the lifetime of the instance.
+     _sweeper_handle: Arc<JoinHandleDropGuard<()>>,
+@@ -303,6 +310,10 @@
+             .field("max_bytes_per_stream", &self.max_bytes_per_stream)
+             .field("active_uploads", &self.active_uploads)
+             .field("idle_stream_timeout", &self.idle_stream_timeout)
++            .field(
++                "compressed_upload_idle_timeout",
++                &self.compressed_upload_idle_timeout,
++            )
+             .field("metrics", &self.metrics)
+             .field(
+                 "remote_cache_compression_enabled",
+@@ -372,6 +383,34 @@
+     }
+ }
+ 
++/// Returns the first client-attributable error among `results`: a bad request or
++/// an expired deadline. Those are root causes worth reporting verbatim, whereas
++/// the other halves of a joined pipeline typically fail with a consequential
++/// "channel disconnected" error that would mask them.
++fn first_client_attributable_error<'a>(
++    results: impl IntoIterator<Item = Option<&'a Error>>,
++) -> Option<Error> {
++    results
++        .into_iter()
++        .flatten()
++        .find(|err| {
++            matches!(
++                err.code,
++                Code::InvalidArgument | Code::DeadlineExceeded | Code::ResourceExhausted
++            )
++        })
++        .cloned()
++}
++
++/// Folds `err` into an accumulated upload error, keeping the earlier error's
++/// messages first.
++fn merge_upload_error(accumulated: Option<Error>, err: Error) -> Error {
++    match accumulated {
++        Some(existing) => existing.merge(err),
++        None => err,
++    }
++}
++
+ /// Pump compressed `ByteStream` upload chunks into the decoder.
+ ///
+ /// Compressed uploads intentionally do not support the identity upload resume
+@@ -380,9 +419,25 @@
+     mut stream: WriteRequestStreamWrapper<impl Stream<Item = Result<WriteRequest, Status>> + Unpin>,
+     mut tx: DropCloserWriteHalf,
+     bytes_received: &Arc<AtomicU64>,
++    idle_timeout: Duration,
+ ) -> Result<(), Error> {
+     loop {
+-        match stream.next().await {
++        // Bounds the wait for the *next* `WriteRequest` only, so continuous
++        // progress never trips it. A client that trickles bytes to hold a store
++        // slot open is bounded separately, by the store's own total staging
++        // deadline. Dropping `tx` on return disconnects the compressed channel,
++        // unwinding the store-side task through the caller's `join`.
++        let next = match tokio::time::timeout(idle_timeout, stream.next()).await {
++            Ok(next) => next,
++            Err(_elapsed) => {
++                return Err(make_err!(
++                    Code::DeadlineExceeded,
++                    "Compressed upload idle timeout ({}s) elapsed waiting for the next WriteRequest",
++                    idle_timeout.as_secs()
++                ));
++            }
++        };
++        match next {
+             Some(Ok(write_request)) => {
+                 if write_request.write_offset < 0 {
+                     return Err(make_input_err!(
+@@ -630,6 +685,11 @@
+         } else {
+             config.max_bytes_per_stream
+         };
++        let compressed_upload_idle_timeout = if config.compressed_upload_idle_timeout_s == 0 {
++            DEFAULT_COMPRESSED_UPLOAD_IDLE_TIMEOUT
++        } else {
++            Duration::from_secs(config.compressed_upload_idle_timeout_s as u64)
++        };
+ 
+         let active_uploads: Arc<Mutex<HashMap<UuidKey, BytesWrittenAndIdleStream>>> =
+             Arc::new(Mutex::new(HashMap::new()));
+@@ -691,6 +751,7 @@
+             max_bytes_per_stream,
+             active_uploads,
+             idle_stream_timeout,
++            compressed_upload_idle_timeout,
+             metrics,
+             _sweeper_handle: Arc::new(sweeper_handle),
+             remote_cache_compression_enabled,
+@@ -1244,6 +1305,69 @@
+         let (bytes_received, _guard) = instance.track_compressed_upload(uuid_key);
+ 
+         let (compressed_tx, compressed_rx) = make_buf_channel_pair();
++
++        // Fast path: when the immediate instance store can accept the negotiated
++        // wire representation directly, hand it the client's COMPRESSED stream to
++        // validate/stage/commit byte-for-byte, skipping the decode + re-encode
++        // round trip. The client stream still runs through
++        // `process_compressed_client_stream` so `bytes_received` (and therefore
++        // QueryWriteStatus and `committed_size`) still tracks compressed
++        // wire-byte progress.
++        let maybe_wire_store = wire_compressor_capability(wire_compressor)
++            .and_then(|capability| Some((instance.store.wire_compression_store()?, capability)));
++        if let Some((wire_store, capability)) = maybe_wire_store {
++            let update_fut =
++                wire_store.update_compressed(digest, digest_function, capability, compressed_rx);
++            let client_stream_fut = process_compressed_client_stream(
++                stream,
++                compressed_tx,
++                &bytes_received,
++                instance.compressed_upload_idle_timeout,
++            );
++            tokio::pin!(client_stream_fut);
++            tokio::pin!(update_fut);
++            let (client_stream_result, update_result) = tokio::select! {
++                // Preserve a client-side error when both sides are already
++                // ready, but do not keep pumping an unbounded client stream
++                // after the store has failed or timed out. Dropping the pump
++                // closes `compressed_tx`, allowing a detached blocking
++                // validator to exit while retaining admission until it does.
++                biased;
++                client_stream_result = &mut client_stream_fut => {
++                    let update_result = update_fut.await;
++                    (client_stream_result, update_result)
++                }
++                update_result = &mut update_fut => match update_result {
++                    Err(err) => return Err(err),
++                    ok @ Ok(_) => {
++                        let client_stream_result = client_stream_fut.await;
++                        (client_stream_result, ok)
++                    }
++                },
++            };
++
++            if let Some(err) = first_client_attributable_error([
++                client_stream_result.as_ref().err(),
++                update_result.as_ref().err(),
++            ]) {
++                return Err(err);
++            }
++            let mut upload_error = update_result.err();
++            if let Err(err) = client_stream_result {
++                upload_error = Some(merge_upload_error(upload_error, err));
++            }
++            if let Some(err) = upload_error {
++                return Err(err);
++            }
++
++            // `committed_size` stays the compressed wire byte count tracked by
++            // the atomic, which should agree with the capability's returned wire
++            // byte count.
++            let committed_size = i64::try_from(bytes_received.load(Ordering::Acquire))
++                .err_tip(|| "Compressed upload size was not convertible to i64")?;
++            return Ok(Response::new(WriteResponse { committed_size }));
++        }
++
+         let (decompressed_tx, decompressed_rx) = make_buf_channel_pair();
+         let store = instance.store.clone();
+         let store_update_context = make_ctx_for_hash_func(digest_function)?;
+@@ -1269,33 +1393,27 @@
+             digest_function,
+             decompressed_tx,
+         );
+-        let client_stream_fut =
+-            process_compressed_client_stream(stream, compressed_tx, &bytes_received);
++        let client_stream_fut = process_compressed_client_stream(
++            stream,
++            compressed_tx,
++            &bytes_received,
++            instance.compressed_upload_idle_timeout,
++        );
+         let (client_stream_result, decode_result, store_update_result) =
+             tokio::join!(client_stream_fut, decode_fut, store_update_fut);
+ 
+-        if let Err(err) = &client_stream_result
+-            && err.code == Code::InvalidArgument
+-        {
+-            return Err(err.clone());
+-        }
+-        if let Err(err) = &decode_result
+-            && err.code == Code::InvalidArgument
+-        {
+-            return Err(err.clone());
++        if let Some(err) = first_client_attributable_error([
++            client_stream_result.as_ref().err(),
++            decode_result.as_ref().err(),
++        ]) {
++            return Err(err);
+         }
+         let mut upload_error = store_update_result.err();
+         if let Err(err) = decode_result {
+-            upload_error = Some(match upload_error {
+-                Some(existing) => existing.merge(err),
+-                None => err,
+-            });
++            upload_error = Some(merge_upload_error(upload_error, err));
+         }
+         if let Err(err) = client_stream_result {
+-            upload_error = Some(match upload_error {
+-                Some(existing) => existing.merge(err),
+-                None => err,
+-            });
++            upload_error = Some(merge_upload_error(upload_error, err));
+         }
+         if let Some(err) = upload_error {
+             return Err(err);
+@@ -1354,6 +1472,8 @@
+             }
+         }
+ 
++        type BoxedResultFuture = Pin<Box<dyn Future<Output = Result<(), Error>> + Send>>;
++
+         if read_request.read_limit != 0 {
+             return Err(make_input_err!(
+                 "read_limit must be 0 when reading compressed blobs"
+@@ -1367,31 +1487,63 @@
+         let read_offset = u64::try_from(read_request.read_offset)
+             .err_tip(|| "Could not convert read_offset to u64")?;
+ 
+-        let (raw_tx, raw_rx) = make_buf_channel_pair();
+-        let (compressed_tx, compressed_rx) = make_buf_channel_pair();
+-
+-        let store = instance.store.clone();
+-        let get_part_fut = Box::pin(async move {
+-            store
+-                .get_part(digest, raw_tx, read_offset, None)
+-                .await
+-                .err_tip(|| "Failed to read blob for wire compression")
+-        });
+-        // The encode runs as a plain async future: it must not occupy a
+-        // blocking-pool thread for the stream's lifetime, because it only
+-        // progresses at the client's drain rate. Dropping the returned
+-        // stream drops this future, which tears the encode down exactly
+-        // like the previous task-abort-on-drop did.
+-        let encode_fut = Box::pin(crate::wire_compression::stream_encode_compressed_download(
+-            raw_rx,
+-            wire_compressor,
+-            crate::wire_compression::ZSTD_COMPRESSION_LEVEL,
+-            compressed_tx,
+-        ));
++        // Fast path: at offset 0, when the immediate instance store already holds
++        // the negotiated wire representation, pipe its stored stream
++        // byte-for-byte into the same chunking pipeline, skipping the raw
++        // `get_part` + re-encode. REAPI defines `read_offset` against the
++        // *uncompressed* blob, so a resume at offset > 0 (and any instance
++        // without the capability) keeps the raw read + re-encode path.
++        let maybe_wire_store = if read_offset == 0 {
++            wire_compressor_capability(wire_compressor)
++                .and_then(|capability| Some((instance.store.wire_compression_store()?, capability)))
++        } else {
++            None
++        };
++
++        let (rx, get_part_fut, encode_fut): (
++            DropCloserReadHalf,
++            BoxedResultFuture,
++            BoxedResultFuture,
++        ) = if let Some((wire_store, capability)) = maybe_wire_store {
++            let (zstd_tx, zstd_rx) = make_buf_channel_pair();
++            let get_part_fut: BoxedResultFuture = Box::pin(async move {
++                wire_store
++                    .get_compressed(digest, capability, zstd_tx)
++                    .await
++                    .err_tip(|| "Failed to read stored compressed stream for passthrough")
++            });
++            // No re-encode on the fast path; a ready Ok keeps the existing
++            // error-merge machinery in `ReaderState::finish` a no-op here.
++            let encode_fut: BoxedResultFuture = Box::pin(async { Ok(()) });
++            (zstd_rx, get_part_fut, encode_fut)
++        } else {
++            let (raw_tx, raw_rx) = make_buf_channel_pair();
++            let (compressed_tx, compressed_rx) = make_buf_channel_pair();
++            let store = instance.store.clone();
++            let get_part_fut: BoxedResultFuture = Box::pin(async move {
++                store
++                    .get_part(digest, raw_tx, read_offset, None)
++                    .await
++                    .err_tip(|| "Failed to read blob for wire compression")
++            });
++            // The encode runs as a plain async future: it must not occupy a
++            // blocking-pool thread for the stream's lifetime, because it only
++            // progresses at the client's drain rate. Dropping the returned
++            // stream drops this future, which tears the encode down exactly
++            // like the previous task-abort-on-drop did.
++            let encode_fut: BoxedResultFuture =
++                Box::pin(crate::wire_compression::stream_encode_compressed_download(
++                    raw_rx,
++                    wire_compressor,
++                    crate::wire_compression::ZSTD_COMPRESSION_LEVEL,
++                    compressed_tx,
++                ));
++            (compressed_rx, get_part_fut, encode_fut)
++        };
+ 
+         let state = Some(ReaderState {
+             max_bytes_per_stream: instance.max_bytes_per_stream,
+-            rx: compressed_rx,
++            rx,
+             maybe_get_part_result: None,
+             maybe_encode_result: None,
+             get_part_fut,
+diff --git a/nativelink-service/src/cas_server.rs b/nativelink-service/src/cas_server.rs
+--- a/nativelink-service/src/cas_server.rs
++++ b/nativelink-service/src/cas_server.rs
+@@ -13,6 +13,7 @@
+ // limitations under the License.
+ 
+ use core::convert::Into;
++use core::future::Future;
+ use core::pin::{Pin, pin};
+ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use core::time::Duration;
+@@ -43,16 +44,18 @@
+ use nativelink_store::store_manager::StoreManager;
+ use nativelink_util::buf_channel::make_buf_channel_pair;
+ use nativelink_util::common::DigestInfo;
+-use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc, make_ctx_for_hash_func};
++use nativelink_util::digest_hasher::{
++    DigestHasher, DigestHasherFunc, digest_hasher_func_from_context, make_ctx_for_hash_func,
++};
+ use nativelink_util::spawn_blocking;
+-use nativelink_util::store_trait::{Store, StoreLike, UploadSizeInfo};
++use nativelink_util::store_trait::{Store, StoreLike, UploadSizeInfo, WireCompressor};
+ use opentelemetry::context::FutureExt;
+ use prost::Message;
+ use tokio_util::io::StreamReader;
+ use tonic::{Request, Response, Status};
+ use tracing::{Instrument, Level, debug, error_span, instrument, warn};
+ 
+-use crate::wire_compression::RemoteCacheCompressionInstances;
++use crate::wire_compression::{RemoteCacheCompressionInstances, wire_compressor_capability};
+ 
+ /// Metrics for the experimental `SplitBlob`/`SpliceBlob` chunking RPCs.
+ /// The split hit rate (`split_hits` / `split_requests_total`) indicates how
+@@ -182,6 +185,25 @@
+ 
+ /// Per-blob deadline applied inside `BatchReadBlobs` / `BatchUpdateBlobs`.
+ const BATCH_PER_BLOB_TIMEOUT: Duration = Duration::from_secs(30);
++
++/// Runs one BatchReadBlobs/BatchUpdateBlobs store operation under its individual
++/// deadline, preserving the RPC-specific timeout and store-error context.
++async fn run_batch_blob_with_timeout<T>(
++    rpc_name: &str,
++    digest: DigestInfo,
++    store_error_context: &'static str,
++    operation: impl Future<Output = Result<T, Error>>,
++) -> Result<T, Error> {
++    match tokio::time::timeout(BATCH_PER_BLOB_TIMEOUT, operation).await {
++        Ok(result) => result.err_tip(|| store_error_context),
++        Err(_elapsed) => Err(make_err!(
++            Code::DeadlineExceeded,
++            "{rpc_name} per-blob timeout ({} s) elapsed for digest {}",
++            BATCH_PER_BLOB_TIMEOUT.as_secs(),
++            digest,
++        )),
++    }
++}
+ 
+ /// Maximum size of a single chunk accepted in a `SpliceBlob` request.
+ /// Deliberately looser than the largest chunk the server ever advertises
+@@ -341,6 +363,17 @@
+         let remote_cache_compression_enabled = self
+             .remote_cache_compression_instances
+             .enabled_for(instance_name);
++        // The digest hasher is set on the ambient context by the
++        // `batch_update_blobs` wrapper (via `make_ctx_for_hash_func`); resolve
++        // it once for the whole request so the wire-compression fast path can
++        // validate the staged blob against the client's declared digest function.
++        let digest_function = digest_hasher_func_from_context();
++        // Detect an immediate wire-compression capability at the instance
++        // boundary so a client-supplied zstd blob can be passed through
++        // byte-for-byte (validate + stage + commit) instead of decompressed then
++        // recompressed. Resolved once and cloned into each per-blob future.
++        let maybe_wire_store = store.wire_compression_store();
++        let maybe_wire_store = &maybe_wire_store;
+         let update_futures: FuturesUnordered<_> = request
+             .requests
+             .into_iter()
+@@ -351,31 +384,55 @@
+                         .clone()
+                         .ok_or_else(|| make_input_err!("Digest not found in request"))?;
+                     let digest_info = DigestInfo::try_from(digest.clone())?;
+-                    let size_bytes = usize::try_from(digest_info.size_bytes())
+-                        .err_tip(|| "Digest size_bytes was not convertible to usize")?;
+-
+-                    let store_data = crate::wire_compression::decompress_batch_update(
+-                        request.data,
+-                        request.compressor,
+-                        size_bytes,
+-                        remote_cache_compression_enabled,
+-                    )
+-                    .await?;
++
++                    let request_capability = compressor::Value::try_from(request.compressor)
++                        .ok()
++                        .and_then(wire_compressor_capability);
+                     // Apply a per-blob deadline so one slow upload does not
+                     // make the whole batch hit the client's overall deadline.
+-                    let result = match tokio::time::timeout(
+-                        BATCH_PER_BLOB_TIMEOUT,
+-                        store_ref.update_oneshot(digest_info, store_data),
+-                    )
+-                    .await
++                    // The fast path is only taken when remote cache
++                    // compression is enabled for this instance; otherwise a
++                    // zstd-compressed blob falls through to
++                    // `decompress_batch_update` below, which rejects it the
++                    // same way it would without a wire-compression capability.
++                    let result = if remote_cache_compression_enabled
++                        && let (Some(wire_store), Some(capability)) =
++                            (maybe_wire_store.clone(), request_capability)
+                     {
+-                        Ok(r) => r.err_tip(|| "Error writing to store"),
+-                        Err(_elapsed) => Err(make_err!(
+-                            Code::DeadlineExceeded,
+-                            "BatchUpdateBlobs per-blob timeout ({} s) elapsed for digest {}",
+-                            BATCH_PER_BLOB_TIMEOUT.as_secs(),
++                        // Fast path: hand the compressed bytes straight to the
++                        // wire-capable store, which validates them against the
++                        // digest and stores them verbatim. A malformed stream
++                        // surfaces here as this blob's `InvalidArgument`, isolated
++                        // from siblings.
++                        run_batch_blob_with_timeout(
++                            "BatchUpdateBlobs",
+                             digest_info,
+-                        )),
++                            "Error writing to store",
++                            wire_store.update_compressed_oneshot(
++                                digest_info,
++                                digest_function,
++                                capability,
++                                request.data,
++                            ),
++                        )
++                        .await
++                    } else {
++                        let size_bytes = usize::try_from(digest_info.size_bytes())
++                            .err_tip(|| "Digest size_bytes was not convertible to usize")?;
++                        let store_data = crate::wire_compression::decompress_batch_update(
++                            request.data,
++                            request.compressor,
++                            size_bytes,
++                            remote_cache_compression_enabled,
++                        )
++                        .await?;
++                        run_batch_blob_with_timeout(
++                            "BatchUpdateBlobs",
++                            digest_info,
++                            "Error writing to store",
++                            store_ref.update_oneshot(digest_info, store_data),
++                        )
++                        .await
+                     };
+                     Ok::<_, Error>(batch_update_blobs_response::Response {
+                         digest: Some(digest),
+@@ -419,6 +476,13 @@
+                 compressor::Value::try_from(*compressor_i32)
+                     .is_ok_and(|compressor| compressor == compressor::Value::Zstd)
+             });
++        // Detect an immediate wire-compression capability at the instance
++        // boundary so stored zstd bytes can be returned byte-for-byte (when the
++        // client accepts zstd and compression actually helped) with no
++        // decompress-then-recompress round trip. Resolved once and cloned into
++        // each per-blob future.
++        let maybe_wire_store = store.wire_compression_store();
++        let maybe_wire_store = &maybe_wire_store;
+         let read_futures: FuturesUnordered<_> = request
+             .digests
+             .into_iter()
+@@ -428,48 +492,68 @@
+                     // TODO(palfrey) There is a security risk here of someone taking all the memory on the instance.
+                     // Apply a per-blob deadline so one slow read does not
+                     // make the whole batch hit the client's overall deadline.
+-                    let result = match tokio::time::timeout(
+-                        BATCH_PER_BLOB_TIMEOUT,
+-                        store_ref.get_part_unchunked(digest_copy, 0, None),
+-                    )
+-                    .await
+-                    {
+-                        Ok(r) => r.err_tip(|| "Error reading from store"),
+-                        Err(_elapsed) => Err(make_err!(
+-                            Code::DeadlineExceeded,
+-                            "BatchReadBlobs per-blob timeout ({} s) elapsed for digest {}",
+-                            BATCH_PER_BLOB_TIMEOUT.as_secs(),
+-                            digest_copy,
+-                        )),
+-                    };
+-                    let (status, data, response_compressor) = match result {
+-                        Ok(raw_data) => {
+-                            let (output_data, chosen_compressor) = if client_accepts_zstd {
+-                                let data_for_compression = raw_data.clone();
+-                                match spawn_blocking!("cas_encode_compressed_download", move || {
+-                                    crate::wire_compression::compress_for_batch_read(
+-                                        data_for_compression,
+-                                    )
+-                                })
+-                                .await
+-                                {
+-                                    Ok(compressed_result) => compressed_result,
+-                                    Err(e) => {
+-                                        warn!("Wire compression task failed for digest {:?}, falling back to identity: {}", digest, e);
+-                                        (raw_data, compressor::Value::Identity)
++                    let outcome: Result<(Bytes, compressor::Value), Error> =
++                        if let Some(wire_store) = maybe_wire_store.clone() {
++                            // Fast path: the wire-capable store chooses between its
++                            // stored zstd bytes (when the client accepts zstd and they
++                            // are smaller than the raw size) and the decoded raw bytes,
++                            // avoiding a decompress-then-recompress round trip.
++                            let acceptable_compressors =
++                                client_accepts_zstd.then_some(WireCompressor::Zstd);
++                            run_batch_blob_with_timeout(
++                                "BatchReadBlobs",
++                                digest_copy,
++                                "Error reading from store",
++                                wire_store
++                                    .get_for_batch(digest_copy, acceptable_compressors.as_slice()),
++                            )
++                            .await
++                            .map(|(data, maybe_compressor)| {
++                                let chosen = match maybe_compressor {
++                                    Some(WireCompressor::Zstd) => compressor::Value::Zstd,
++                                    None => compressor::Value::Identity,
++                                };
++                                (data, chosen)
++                            })
++                        } else {
++                            let raw = run_batch_blob_with_timeout(
++                                "BatchReadBlobs",
++                                digest_copy,
++                                "Error reading from store",
++                                store_ref.get_part_unchunked(digest_copy, 0, None),
++                            )
++                            .await;
++                            match raw {
++                                Ok(raw_data) if client_accepts_zstd => {
++                                    let data_for_compression = raw_data.clone();
++                                    match spawn_blocking!("cas_encode_compressed_download", move || {
++                                        crate::wire_compression::compress_for_batch_read(
++                                            data_for_compression,
++                                        )
++                                    })
++                                    .await
++                                    {
++                                        Ok(compressed_result) => Ok(compressed_result),
++                                        Err(e) => {
++                                            warn!("Wire compression task failed for digest {:?}, falling back to identity: {}", digest, e);
++                                            Ok((raw_data, compressor::Value::Identity))
++                                        }
+                                     }
+                                 }
+-                            } else {
+-                                (raw_data, compressor::Value::Identity)
+-                            };
+-
+-                            (GrpcStatus::default(), output_data, chosen_compressor)
++                                Ok(raw_data) => Ok((raw_data, compressor::Value::Identity)),
++                                Err(e) => Err(e),
++                            }
++                        };
++                    let (status, data, response_compressor) = match outcome {
++                        Ok((data, chosen_compressor)) => {
++                            (GrpcStatus::default(), data, chosen_compressor)
+                         }
+                         Err(mut e) => {
+                             if e.code == Code::NotFound {
+-                                // Trim the error code. Not Found is quite common and we don't want to send a large
+-                                // error (debug) message for something that is common. We resize to just the last
+-                                // message as it will be the most relevant.
++                                // Trim the message chain. Not Found is quite common and
++                                // we don't want to send a large error (debug) message
++                                // for something that is common. We resize to just the
++                                // last message as it will be the most relevant.
+                                 e.messages.resize_with(1, String::new);
+                             }
+                             (e.into(), Bytes::new(), compressor::Value::Identity)
+diff --git a/nativelink-service/src/wire_compression.rs b/nativelink-service/src/wire_compression.rs
+--- a/nativelink-service/src/wire_compression.rs
++++ b/nativelink-service/src/wire_compression.rs
+@@ -16,7 +16,14 @@
+ //!
+ //! This module handles compression/decompression of blob data on the gRPC wire
+ //! between client and server, per the REAPI compressed-blobs specification.
+-//! This is orthogonal to at-rest compression (`CompressionStore` with LZ4).
++//!
++//! Wire compression is independent of at-rest compression, but not always
++//! disjoint from it: a store whose physical representation already matches the
++//! negotiated wire representation can serve and accept those bytes directly.
++//! Such a store advertises itself through
++//! [`WireCompressionStore`](nativelink_util::store_trait::WireCompressionStore),
++//! and the `ByteStream`/CAS services use that capability to skip the codecs
++//! here. See [`wire_compressor_capability`].
+ 
+ use std::collections::HashSet;
+ 
+@@ -29,7 +36,7 @@
+ // existing service callers keep their import paths.
+ pub use nativelink_util::wire_compression::{
+     ZSTD_COMPRESSION_LEVEL, compress, decompress, stream_decode_compressed_upload,
+-    stream_encode_compressed_download,
++    stream_encode_compressed_download, wire_compressor_capability,
+ };
+ use tracing::warn;
+ 
+diff --git a/nativelink-service/tests/bytestream_server_test.rs b/nativelink-service/tests/bytestream_server_test.rs
+--- a/nativelink-service/tests/bytestream_server_test.rs
++++ b/nativelink-service/tests/bytestream_server_test.rs
+@@ -26,7 +26,9 @@
+ use hyper_util::server::conn::auto;
+ use hyper_util::service::TowerToHyperService;
+ use nativelink_config::cas_server::{ByteStreamConfig, HttpListener, WithInstanceName};
+-use nativelink_config::stores::{MemorySpec, StoreSpec, VerifySpec};
++use nativelink_config::stores::{
++    CompressionAlgorithm, CompressionSpec, MemorySpec, StoreSpec, VerifySpec, ZstdConfig,
++};
+ use nativelink_error::{Code, Error, ResultExt, make_err};
+ use nativelink_macro::nativelink_test;
+ use nativelink_metric::MetricsComponent;
+@@ -41,11 +43,12 @@
+ use nativelink_store::store_manager::StoreManager;
+ use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
+ use nativelink_util::channel_body_for_tests::ChannelBody;
+-use nativelink_util::common::{DigestInfo, encode_stream_proto};
++use nativelink_util::common::{DigestInfo, encode_stream_proto, make_temp_path};
+ use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
+ use nativelink_util::health_utils::HealthStatusIndicator;
+ use nativelink_util::store_trait::{
+-    RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
++    RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo, WireCompressionStore,
++    WireCompressor,
+ };
+ use nativelink_util::task::JoinHandleDropGuard;
+ use nativelink_util::{background_spawn, default_health_status_indicator, spawn};
+@@ -137,6 +140,39 @@
+     Ok(store_manager)
+ }
+ 
++/// Builds a [`StoreManager`] whose `main_cas` store is a pure-passthrough
++/// zstd compression over an in-memory backend, so the `ByteStream` zstd fast
++/// paths are exercised end-to-end.
++async fn make_zstd_store_manager() -> Result<Arc<StoreManager>, Error> {
++    let store_manager = Arc::new(StoreManager::new());
++    let temp_path = make_temp_path("bytestream-zstd-store");
++    std::fs::create_dir_all(&temp_path)
++        .map_err(|e| make_err!(Code::Internal, "Failed to create zstd temp dir: {e}"))?;
++    let spec = StoreSpec::Compression(Box::new(CompressionSpec {
++        backend: StoreSpec::Memory(MemorySpec::default()),
++        compression_algorithm: CompressionAlgorithm::Zstd(ZstdConfig {
++            temp_path,
++            max_compressed_upload_size: 512 * 1024 * 1024,
++            ..ZstdConfig::default()
++        }),
++    }));
++    store_manager.add_store(
++        "main_cas",
++        store_factory(&spec, &store_manager, None).await?,
++    )?;
++    Ok(store_manager)
++}
++
++/// Gets the configured store's immediate wire-compression capability for
++/// direct fast-path setup without coupling this service test to a store type.
++fn wire_compression_store_of(store_manager: &StoreManager) -> Arc<dyn WireCompressionStore> {
++    store_manager
++        .get_store("main_cas")
++        .expect("main_cas store missing")
++        .wire_compression_store()
++        .expect("main_cas store was not wire-compression capable")
++}
++
+ fn make_bytestream_server(
+     store_manager: &StoreManager,
+     config: Option<Vec<WithInstanceName<ByteStreamConfig>>>,
+@@ -155,6 +191,7 @@
+             config: ByteStreamConfig {
+                 cas_store: "main_cas".to_string(),
+                 persist_stream_on_disconnect_timeout_s: 0,
++                compressed_upload_idle_timeout_s: 0,
+                 max_bytes_per_stream: 1024,
+                 ..Default::default()
+             },
+@@ -1179,12 +1216,23 @@
+ #[nativelink_test]
+ pub async fn zstd_write_query_status_restarts_interrupted_upload_at_zero()
+ -> Result<(), Box<dyn core::error::Error>> {
++    check_compressed_upload_restart(make_store_manager().await?).await
++}
++
++#[nativelink_test]
++async fn zstd_store_query_status_restarts_interrupted_upload_at_zero()
++-> Result<(), Box<dyn core::error::Error>> {
++    check_compressed_upload_restart(make_zstd_store_manager().await?).await
++}
++
++async fn check_compressed_upload_restart(
++    store_manager: Arc<StoreManager>,
++) -> Result<(), Box<dyn core::error::Error>> {
+     let raw_data = "compressed query progress ".repeat(128);
+     let compressed_data = zstd::bulk::compress(raw_data.as_bytes(), 3)?;
+     let first_chunk_len = compressed_data.len() / 2;
+     assert!(first_chunk_len > 0);
+ 
+-    let store_manager = make_store_manager().await?;
+     let bs_server = Arc::new(
+         make_bytestream_server_with_remote_cache_compression(store_manager.as_ref(), None, true)
+             .expect("Failed to make server"),
+@@ -1200,14 +1248,13 @@
+         &hash,
+         raw_data.len(),
+     );
+-    stalled_tx
+-        .send(Frame::data(encode_stream_proto(&WriteRequest {
+-            resource_name: resource_name.clone(),
+-            write_offset: 0,
+-            finish_write: false,
+-            data: Bytes::copy_from_slice(&compressed_data[..first_chunk_len]),
+-        })?))
+-        .await?;
++    let partial = Frame::data(encode_stream_proto(&WriteRequest {
++        resource_name: resource_name.clone(),
++        write_offset: 0,
++        finish_write: false,
++        data: Bytes::copy_from_slice(&compressed_data[..first_chunk_len]),
++    })?);
++    stalled_tx.send(partial).await?;
+ 
+     // However much of that half the server has decoded, the only offset a new
+     // Write can resume a compressed upload at is 0.
+@@ -1231,13 +1278,13 @@
+     // The client retries from the offset it was given, while the first stream
+     // is still open, and the retry completes.
+     let (tx, join_handle) = make_stream_and_writer_spawn(bs_server.clone(), None);
+-    tx.send(Frame::data(encode_stream_proto(&WriteRequest {
++    let complete = Frame::data(encode_stream_proto(&WriteRequest {
+         resource_name,
+         write_offset: 0,
+         finish_write: true,
+         data: compressed_data.clone().into(),
+-    })?))
+-    .await?;
++    })?);
++    tx.send(complete).await?;
+     let server_result = join_handle
+         .await
+         .expect("Failed to join")
+@@ -2649,3 +2696,607 @@
+     drop(tx);
+     Ok(())
+ }
++
++// ---------------------------------------------------------------------------
++// ZstdStore instance fast path (byte-for-byte passthrough)
++// ---------------------------------------------------------------------------
++
++/// A compressed read at offset 0 from a `ZstdStore` instance must return the
++/// exact stored zstd bytes, byte-for-byte, with no re-encode.
++#[nativelink_test]
++pub async fn zstd_store_compressed_read_is_byte_for_byte() -> Result<(), Box<dyn core::error::Error>>
++{
++    let raw_data = Bytes::from("byte-for-byte zstd passthrough ".repeat(256));
++    let hash = sha256_hex(raw_data.as_ref());
++    // A known zstd stream. With compression_level=None + max_recompression_size=0
++    // the store is a pure passthrough, so these exact bytes are what is stored.
++    // Two frames distinguish passthrough from a single-frame re-encode, even
++    // when the service encoder uses the same level as this test.
++    let mid = raw_data.len() / 2;
++    let mut frames = zstd::bulk::compress(&raw_data[..mid], 3)?;
++    frames.extend(zstd::bulk::compress(&raw_data[mid..], 3)?);
++    let compressed = Bytes::from(frames);
++    assert_ne!(
++        compressed.as_ref(),
++        raw_data.as_ref(),
++        "test data must actually compress"
++    );
++
++    let store_manager = make_zstd_store_manager().await?;
++    let bs_server = Arc::new(
++        make_bytestream_server_with_remote_cache_compression(store_manager.as_ref(), None, true)
++            .expect("Failed to make server"),
++    );
++    let wire_store = wire_compression_store_of(store_manager.as_ref());
++
++    let digest = DigestInfo::try_new(&hash, raw_data.len())?;
++    wire_store
++        .update_compressed_oneshot(
++            digest,
++            DigestHasherFunc::Sha256,
++            WireCompressor::Zstd,
++            compressed.clone(),
++        )
++        .await?;
++
++    let read_data = read_all_bytes(
++        bs_server.as_ref(),
++        ReadRequest {
++            resource_name: format!(
++                "{}/compressed-blobs/zstd/{}/{}",
++                INSTANCE_NAME,
++                hash,
++                raw_data.len()
++            ),
++            read_offset: 0,
++            read_limit: 0,
++        },
++    )
++    .await?;
++
++    assert_eq!(
++        read_data.as_slice(),
++        compressed.as_ref(),
++        "offset-0 compressed read from a ZstdStore must be byte-for-byte identical to what was stored"
++    );
++    let decoded = zstd::stream::decode_all(read_data.as_slice())?;
++    assert_eq!(
++        decoded.as_slice(),
++        raw_data.as_ref(),
++        "returned zstd stream must decode to the original blob"
++    );
++
++    Ok(())
++}
++
++/// A compressed upload to a `ZstdStore` instance stores the client's zstd bytes
++/// byte-for-byte, reports the compressed wire byte count as `committed_size`, and
++/// a re-upload of an already-present blob still completes.
++#[nativelink_test]
++pub async fn zstd_store_compressed_write_round_trip() -> Result<(), Box<dyn core::error::Error>> {
++    let raw_data = "zstd store compressed write round trip ".repeat(256);
++    let hash = sha256_hex(raw_data.as_bytes());
++    let compressed = zstd::bulk::compress(raw_data.as_bytes(), 3)?;
++    assert!(compressed.len() < raw_data.len(), "test data must compress");
++
++    let store_manager = make_zstd_store_manager().await?;
++    let bs_server = Arc::new(
++        make_bytestream_server_with_remote_cache_compression(store_manager.as_ref(), None, true)
++            .expect("Failed to make server"),
++    );
++
++    // Upload the compressed blob.
++    let (tx, join_handle) = make_stream_and_writer_spawn(bs_server.clone(), None);
++    tx.send(Frame::data(encode_stream_proto(&WriteRequest {
++        resource_name: make_compressed_resource_name(
++            "4dcec57e-1389-4ab5-b188-4a59f22ceb60",
++            &hash,
++            raw_data.len(),
++        ),
++        write_offset: 0,
++        finish_write: true,
++        data: compressed.clone().into(),
++    })?))
++    .await?;
++    let server_result = join_handle
++        .await
++        .expect("Failed to join")
++        .expect("Failed write");
++    assert_eq!(
++        server_result.into_inner().committed_size,
++        i64::try_from(compressed.len()).unwrap(),
++        "compressed write to a ZstdStore must report the compressed wire byte count"
++    );
++
++    // A subsequent compressed read returns the exact stored zstd bytes.
++    let read_data = read_all_bytes(
++        bs_server.as_ref(),
++        ReadRequest {
++            resource_name: format!(
++                "{}/compressed-blobs/zstd/{}/{}",
++                INSTANCE_NAME,
++                hash,
++                raw_data.len()
++            ),
++            read_offset: 0,
++            read_limit: 0,
++        },
++    )
++    .await?;
++    assert_eq!(
++        read_data.as_slice(),
++        compressed.as_slice(),
++        "read-back must be byte-for-byte identical to the uploaded zstd stream"
++    );
++    assert_eq!(
++        zstd::bulk::decompress(&read_data, raw_data.len())?.as_slice(),
++        raw_data.as_bytes()
++    );
++
++    // Re-upload an already-present blob; it must still complete (REAPI allows
++    // -1 or the byte count for an already-present blob).
++    let (tx2, join2) = make_stream_and_writer_spawn(bs_server.clone(), None);
++    tx2.send(Frame::data(encode_stream_proto(&WriteRequest {
++        resource_name: make_compressed_resource_name(
++            "4dcec57e-1389-4ab5-b188-4a59f22ceb61",
++            &hash,
++            raw_data.len(),
++        ),
++        write_offset: 0,
++        finish_write: true,
++        data: compressed.clone().into(),
++    })?))
++    .await?;
++    let committed_size = join2
++        .await
++        .expect("Failed to join")
++        .expect("Failed re-upload write")
++        .into_inner()
++        .committed_size;
++    assert!(
++        committed_size == -1 || committed_size == i64::try_from(compressed.len()).unwrap(),
++        "re-upload committed_size must be -1 or the compressed byte count {}; got {committed_size}",
++        compressed.len()
++    );
++
++    Ok(())
++}
++
++/// A compressed read at offset > 0 from a `ZstdStore` instance takes the
++/// fallback path (`StoreDriver::get_part` decompresses, service re-encodes) and
++/// returns a valid zstd stream decoding to the uncompressed suffix.
++#[nativelink_test]
++pub async fn zstd_store_compressed_read_offset_uses_fallback()
++-> Result<(), Box<dyn core::error::Error>> {
++    let raw_data = Bytes::from(
++        (0usize..4096)
++            .map(|i| u8::try_from((i * 31 + i / 7) % 251).expect("modulo 251 fits in u8"))
++            .collect::<Vec<_>>(),
++    );
++    let hash = sha256_hex(raw_data.as_ref());
++    let compressed = Bytes::from(zstd::bulk::compress(raw_data.as_ref(), 3)?);
++
++    let store_manager = make_zstd_store_manager().await?;
++    let bs_server = Arc::new(
++        make_bytestream_server_with_remote_cache_compression(store_manager.as_ref(), None, true)
++            .expect("Failed to make server"),
++    );
++    let wire_store = wire_compression_store_of(store_manager.as_ref());
++
++    let digest = DigestInfo::try_new(&hash, raw_data.len())?;
++    wire_store
++        .update_compressed_oneshot(
++            digest,
++            DigestHasherFunc::Sha256,
++            WireCompressor::Zstd,
++            compressed,
++        )
++        .await?;
++
++    let read_offset = 100usize;
++    let ranged_data = read_all_bytes(
++        bs_server.as_ref(),
++        ReadRequest {
++            resource_name: format!(
++                "{}/compressed-blobs/zstd/{}/{}",
++                INSTANCE_NAME,
++                hash,
++                raw_data.len()
++            ),
++            read_offset: i64::try_from(read_offset).unwrap(),
++            read_limit: 0,
++        },
++    )
++    .await?;
++
++    let decoded = zstd::bulk::decompress(&ranged_data, raw_data.len() - read_offset)?;
++    assert_eq!(
++        decoded.as_slice(),
++        &raw_data.as_ref()[read_offset..],
++        "offset > 0 compressed read must decode to the uncompressed suffix"
++    );
++
++    Ok(())
++}
++
++/// An identity (non-compressed) write + read round trip through a `ZstdStore`
++/// instance returns the correct raw bytes via the `StoreDriver` path.
++#[nativelink_test]
++pub async fn zstd_store_identity_write_and_read_round_trip()
++-> Result<(), Box<dyn core::error::Error>> {
++    let raw_data = Bytes::from("identity round trip through a zstd store ".repeat(64));
++    let hash = sha256_hex(raw_data.as_ref());
++
++    let store_manager = make_zstd_store_manager().await?;
++    let bs_server = Arc::new(
++        make_bytestream_server(store_manager.as_ref(), None).expect("Failed to make server"),
++    );
++
++    let (tx, join_handle) = make_stream_and_writer_spawn(bs_server.clone(), None);
++    tx.send(Frame::data(encode_stream_proto(&WriteRequest {
++        resource_name: format!(
++            "{}/uploads/{}/blobs/{}/{}",
++            INSTANCE_NAME,
++            "4dcec57e-1389-4ab5-b188-4a59f22ceb62",
++            hash,
++            raw_data.len()
++        ),
++        write_offset: 0,
++        finish_write: true,
++        data: raw_data.clone(),
++    })?))
++    .await?;
++    let server_result = join_handle
++        .await
++        .expect("Failed to join")
++        .expect("Failed write");
++    assert_eq!(
++        server_result.into_inner().committed_size,
++        i64::try_from(raw_data.len()).unwrap()
++    );
++
++    let read_data = read_all_bytes(
++        bs_server.as_ref(),
++        ReadRequest {
++            resource_name: format!("{}/blobs/{}/{}", INSTANCE_NAME, hash, raw_data.len()),
++            read_offset: 0,
++            read_limit: i64::try_from(raw_data.len()).unwrap(),
++        },
++    )
++    .await?;
++    assert_eq!(
++        read_data.as_slice(),
++        raw_data.as_ref(),
++        "identity round trip through a ZstdStore must return the raw bytes"
++    );
++
++    Ok(())
++}
++
++/// A compressed read with a non-zero `read_limit` against a `ZstdStore` instance
++/// must be rejected with `INVALID_ARGUMENT` (regression: the guard runs before the
++/// fast path).
++#[nativelink_test]
++pub async fn zstd_store_compressed_read_rejects_nonzero_read_limit()
++-> Result<(), Box<dyn core::error::Error>> {
++    let raw_data = Bytes::from("read_limit rejection over a zstd store ".repeat(64));
++    let hash = sha256_hex(raw_data.as_ref());
++    let compressed = Bytes::from(zstd::bulk::compress(raw_data.as_ref(), 3)?);
++
++    let store_manager = make_zstd_store_manager().await?;
++    let bs_server =
++        make_bytestream_server_with_remote_cache_compression(store_manager.as_ref(), None, true)
++            .expect("Failed to make server");
++    let wire_store = wire_compression_store_of(store_manager.as_ref());
++
++    let digest = DigestInfo::try_new(&hash, raw_data.len())?;
++    wire_store
++        .update_compressed_oneshot(
++            digest,
++            DigestHasherFunc::Sha256,
++            WireCompressor::Zstd,
++            compressed,
++        )
++        .await?;
++
++    let Err(status) = bs_server
++        .read(Request::new(ReadRequest {
++            resource_name: format!(
++                "{}/compressed-blobs/zstd/{}/{}",
++                INSTANCE_NAME,
++                hash,
++                raw_data.len()
++            ),
++            read_offset: 0,
++            read_limit: 1,
++        }))
++        .await
++    else {
++        panic!("compressed read with read_limit should fail");
++    };
++
++    assert_eq!(status.code(), Code::InvalidArgument);
++    assert!(
++        status.message().contains("read_limit must be 0"),
++        "unexpected error: {}",
++        status.message()
++    );
++
++    Ok(())
++}
++
++/// Builds a [`StoreManager`] whose `main_cas` store is a pure-passthrough
++/// `ZstdStore` over memory with a configurable staged-upload bound.
++async fn make_zstd_store_manager_with_staging(
++    max_concurrent_staged_uploads: usize,
++    stage_timeout_s: u64,
++) -> Result<Arc<StoreManager>, Error> {
++    let store_manager = Arc::new(StoreManager::new());
++    let temp_path = make_temp_path("bytestream-zstd-idle");
++    std::fs::create_dir_all(&temp_path)
++        .map_err(|e| make_err!(Code::Internal, "Failed to create zstd temp dir: {e}"))?;
++    let spec = StoreSpec::Compression(Box::new(CompressionSpec {
++        backend: StoreSpec::Memory(MemorySpec::default()),
++        compression_algorithm: CompressionAlgorithm::Zstd(ZstdConfig {
++            temp_path,
++            max_compressed_upload_size: 512 * 1024 * 1024,
++            max_concurrent_staged_uploads,
++            stage_timeout_s,
++            ..ZstdConfig::default()
++        }),
++    }));
++    store_manager.add_store(
++        "main_cas",
++        store_factory(&spec, &store_manager, None).await?,
++    )?;
++    Ok(store_manager)
++}
++
++/// A compressed `ByteStream` client that acquires the single staging slot and then
++/// stalls (never sends `finish_write`, never disconnects) is timed out with
++/// `DeadlineExceeded`, its staging permit is released, and a subsequent valid
++/// upload behind the `max_concurrent_staged_uploads = 1` bound completes.
++///
++/// Uses a short real-time (1s) idle timeout rather than a paused clock: the
++/// stalled upload parks a `spawn_blocking` recv thread inside the store, and
++/// tokio's `start_paused` auto-advance will not fire the idle timer while a
++/// blocking task is outstanding — so a paused clock would deadlock here.
++#[nativelink_test]
++async fn zstd_compressed_upload_idle_timeout_frees_staging_slot()
++-> Result<(), Box<dyn core::error::Error>> {
++    let store_manager = make_zstd_store_manager_with_staging(1, 0).await?;
++    // Short idle timeout; under start_paused the virtual clock advances past it.
++    let config = vec![WithInstanceName {
++        instance_name: INSTANCE_NAME.to_string(),
++        config: ByteStreamConfig {
++            cas_store: "main_cas".to_string(),
++            persist_stream_on_disconnect_timeout_s: 1,
++            // The knob under test: how long to wait for the next WriteRequest
++            // of a compressed upload.
++            compressed_upload_idle_timeout_s: 1,
++            recover_unknown_uuid_resumes: true,
++            max_bytes_per_stream: 1024,
++        },
++    }];
++    let bs_server = Arc::new(make_bytestream_server_with_remote_cache_compression(
++        store_manager.as_ref(),
++        Some(config),
++        true,
++    )?);
++
++    let raw = "idle timeout regression payload ".repeat(64);
++    let compressed = zstd::bulk::compress(raw.as_bytes(), 3)?;
++    let hash = sha256_hex(raw.as_bytes());
++
++    // --- Upload A: send a partial chunk, then stall (keep tx alive). ---
++    let resource_a =
++        make_compressed_resource_name("aaaaaaaa-1111-2222-3333-444444444444", &hash, raw.len());
++    let (tx_a, join_a) = make_stream_and_writer_spawn(bs_server.clone(), None);
++    tx_a.send(Frame::data(encode_stream_proto(&WriteRequest {
++        resource_name: resource_a,
++        write_offset: 0,
++        finish_write: false,
++        data: Bytes::copy_from_slice(&compressed[..compressed.len() / 2]),
++    })?))
++    .await?;
++
++    // Do not send more and do not drop tx_a: the server is left waiting for the
++    // next WriteRequest. The idle timeout must fire (DeadlineExceeded), not an
++    // InvalidArgument "stream ended without finish_write".
++    let status_a = join_a
++        .await
++        .expect("join A")
++        .expect_err("stalled upload A must fail");
++    assert_eq!(
++        status_a.code(),
++        Code::DeadlineExceeded,
++        "an idle-stalled compressed upload must time out with DeadlineExceeded, got: {status_a:?}"
++    );
++    drop(tx_a);
++
++    // --- Upload B: a full valid upload must complete (slot was released). ---
++    let resource_b =
++        make_compressed_resource_name("bbbbbbbb-1111-2222-3333-444444444444", &hash, raw.len());
++    let (tx_b, join_b) = make_stream_and_writer_spawn(bs_server.clone(), None);
++    tx_b.send(Frame::data(encode_stream_proto(&WriteRequest {
++        resource_name: resource_b,
++        write_offset: 0,
++        finish_write: true,
++        data: compressed.clone().into(),
++    })?))
++    .await?;
++    join_b
++        .await
++        .expect("join B")
++        .expect("valid upload B behind the freed slot must succeed");
++
++    let store = store_manager.get_store("main_cas").unwrap();
++    let digest = DigestInfo::try_new(&hash, raw.len())?;
++    assert_eq!(
++        store.get_part_unchunked(digest, 0, None).await?.as_ref(),
++        raw.as_bytes(),
++        "the recovered upload must store the decompressed bytes"
++    );
++    Ok(())
++}
++
++/// A client that keeps making progress is NOT idle-timed-out even when the whole
++/// upload takes longer than the idle timeout: the deadline is per-WriteRequest
++/// and resets on every chunk. Real-time test with sub-timeout inter-chunk gaps
++/// whose sum exceeds the timeout.
++#[nativelink_test]
++async fn zstd_compressed_upload_making_progress_is_not_idle_timed_out()
++-> Result<(), Box<dyn core::error::Error>> {
++    let store_manager = make_zstd_store_manager_with_staging(1, 0).await?;
++    let config = vec![WithInstanceName {
++        instance_name: INSTANCE_NAME.to_string(),
++        config: ByteStreamConfig {
++            cas_store: "main_cas".to_string(),
++            persist_stream_on_disconnect_timeout_s: 1,
++            // The knob under test: how long to wait for the next WriteRequest
++            // of a compressed upload.
++            compressed_upload_idle_timeout_s: 1,
++            recover_unknown_uuid_resumes: true,
++            max_bytes_per_stream: 1024,
++        },
++    }];
++    let bs_server = Arc::new(make_bytestream_server_with_remote_cache_compression(
++        store_manager.as_ref(),
++        Some(config),
++        true,
++    )?);
++
++    let raw = "progress keeps the stream alive ".repeat(256);
++    let compressed = zstd::bulk::compress(raw.as_bytes(), 3)?;
++    let hash = sha256_hex(raw.as_bytes());
++    let resource_name =
++        make_compressed_resource_name("cccccccc-1111-2222-3333-444444444444", &hash, raw.len());
++    let (tx, join_handle) = make_stream_and_writer_spawn(bs_server.clone(), None);
++
++    // Five chunks, ~300ms apart: each inter-chunk gap is well under the 1s idle
++    // timeout, but their sum (~1.2s) exceeds it. A per-message deadline that
++    // resets on progress lets this succeed; a whole-upload deadline would not.
++    let chunk_count = 5usize;
++    let chunk_len = compressed.len().div_ceil(chunk_count);
++    let mut offset = 0usize;
++    while offset < compressed.len() {
++        let end = (offset + chunk_len).min(compressed.len());
++        tx.send(Frame::data(encode_stream_proto(&WriteRequest {
++            resource_name: resource_name.clone(),
++            write_offset: i64::try_from(offset).unwrap(),
++            finish_write: end == compressed.len(),
++            data: Bytes::copy_from_slice(&compressed[offset..end]),
++        })?))
++        .await?;
++        offset = end;
++        if offset < compressed.len() {
++            tokio::time::sleep(core::time::Duration::from_millis(300)).await;
++        }
++    }
++
++    join_handle
++        .await
++        .expect("join")
++        .expect("a continuously-progressing upload must not be idle-timed-out");
++
++    let store = store_manager.get_store("main_cas").unwrap();
++    let digest = DigestInfo::try_new(&hash, raw.len())?;
++    assert_eq!(
++        store.get_part_unchunked(digest, 0, None).await?.as_ref(),
++        raw.as_bytes(),
++        "the progressive upload must store the decompressed bytes"
++    );
++    Ok(())
++}
++
++/// A total `ZstdStore` staging deadline must terminate the `ByteStream` RPC even
++/// while the client stays connected and continues sending within the service's
++/// per-message idle deadline. Terminating the pump closes the store channel so
++/// its detached validator can release the staging slot.
++#[nativelink_test]
++async fn zstd_stage_timeout_stops_a_progressing_client_and_frees_the_slot()
++-> Result<(), Box<dyn core::error::Error>> {
++    let store_manager = make_zstd_store_manager_with_staging(1, 1).await?;
++    let config = vec![WithInstanceName {
++        instance_name: INSTANCE_NAME.to_string(),
++        config: ByteStreamConfig {
++            cas_store: "main_cas".to_string(),
++            persist_stream_on_disconnect_timeout_s: 1,
++            compressed_upload_idle_timeout_s: 5,
++            recover_unknown_uuid_resumes: true,
++            max_bytes_per_stream: 1024,
++        },
++    }];
++    let bs_server = Arc::new(make_bytestream_server_with_remote_cache_compression(
++        store_manager.as_ref(),
++        Some(config),
++        true,
++    )?);
++
++    // A long valid frame ensures the byte-at-a-time prefix remains incomplete
++    // until the store's total staging deadline fires.
++    let mut state = 0x9E37_79B9_u32;
++    let raw = (0..256 * 1024)
++        .map(|_| {
++            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++            (state >> 24) as u8
++        })
++        .collect::<Vec<_>>();
++    let compressed = zstd::bulk::compress(&raw, 3)?;
++    assert!(compressed.len() > 100);
++    let hash = sha256_hex(&raw);
++
++    let resource_a =
++        make_compressed_resource_name("dddddddd-1111-2222-3333-444444444444", &hash, raw.len());
++    let (tx_a, join_a) = make_stream_and_writer_spawn(bs_server.clone(), None);
++    let trickle = Bytes::from(compressed.clone());
++    let sender = spawn!("bytestream_zstd_stage_timeout_trickle", async move {
++        let mut offset = 0usize;
++        while offset < trickle.len() {
++            if tx_a
++                .send(Frame::data(
++                    encode_stream_proto(&WriteRequest {
++                        resource_name: resource_a.clone(),
++                        write_offset: i64::try_from(offset).unwrap(),
++                        finish_write: false,
++                        data: trickle.slice(offset..=offset),
++                    })
++                    .unwrap(),
++                ))
++                .await
++                .is_err()
++            {
++                return;
++            }
++            offset += 1;
++            tokio::time::sleep(core::time::Duration::from_millis(100)).await;
++        }
++    });
++
++    let status_a = tokio::time::timeout(core::time::Duration::from_secs(3), join_a)
++        .await
++        .expect("the store timeout must stop the client pump before the idle timeout")
++        .expect("join A")
++        .expect_err("the progressively trickling upload must hit the total staging deadline");
++    assert_eq!(status_a.code(), Code::DeadlineExceeded, "got: {status_a:?}");
++    drop(sender);
++
++    // The failed RPC dropped the pump, so the blocking validator can finish
++    // cleanup and a valid upload behind the single staging slot can proceed.
++    let resource_b =
++        make_compressed_resource_name("eeeeeeee-1111-2222-3333-444444444444", &hash, raw.len());
++    let (tx_b, join_b) = make_stream_and_writer_spawn(bs_server, None);
++    tx_b.send(Frame::data(encode_stream_proto(&WriteRequest {
++        resource_name: resource_b,
++        write_offset: 0,
++        finish_write: true,
++        data: compressed.into(),
++    })?))
++    .await?;
++    tokio::time::timeout(core::time::Duration::from_secs(3), join_b)
++        .await
++        .expect("the valid upload must acquire the slot after cleanup")
++        .expect("join B")
++        .expect("valid upload B must succeed");
++    Ok(())
++}
+diff --git a/nativelink-service/tests/cas_server_test.rs b/nativelink-service/tests/cas_server_test.rs
+--- a/nativelink-service/tests/cas_server_test.rs
++++ b/nativelink-service/tests/cas_server_test.rs
+@@ -21,7 +21,7 @@
+ use bytes::Bytes;
+ use futures::StreamExt;
+ use nativelink_config::cas_server::WithInstanceName;
+-use nativelink_config::stores::{MemorySpec, StoreSpec};
++use nativelink_config::stores::{MemorySpec, StoreSpec, ZstdConfig};
+ use nativelink_error::Error;
+ use nativelink_macro::nativelink_test;
+ use nativelink_metric::MetricsComponent;
+@@ -38,9 +38,11 @@
+ use nativelink_service::wire_compression::RemoteCacheCompressionInstances;
+ use nativelink_store::ac_utils::serialize_and_upload_message;
+ use nativelink_store::default_store_factory::store_factory;
++use nativelink_store::memory_store::MemoryStore;
+ use nativelink_store::store_manager::StoreManager;
++use nativelink_store::zstd_store::ZstdStore;
+ use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
+-use nativelink_util::common::DigestInfo;
++use nativelink_util::common::{DigestInfo, make_temp_path};
+ use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
+ use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
+ use nativelink_util::store_trait::{
+@@ -1064,6 +1066,387 @@
+     Ok(())
+ }
+ 
++/// A passthrough zstd configuration over an in-memory backend with no
++/// recompression.
++fn zstd_instance_spec(temp_path: String) -> ZstdConfig {
++    ZstdConfig {
++        temp_path,
++        max_compressed_upload_size: 512 * 1024 * 1024,
++        ..ZstdConfig::default()
++    }
++}
++
++/// Builds a zstd-compressing `CasServer` over memory with wire compression
++/// enabled, returning the concrete store so tests can seed it directly.
++fn make_zstd_instance_cas_server() -> Result<(CasServer, Arc<ZstdStore>), Error> {
++    let temp_path = make_temp_path("cas_server_zstd_instance");
++    std::fs::create_dir_all(&temp_path).expect("create temp dir");
++    let inner = Store::new(MemoryStore::new(&MemorySpec::default()));
++    let zstd_store = ZstdStore::new(&zstd_instance_spec(temp_path), inner)?;
++    let store_manager = Arc::new(StoreManager::new());
++    store_manager.add_store("main_cas", Store::new(zstd_store.clone()))?;
++    let cas_server = make_cas_server_with_zstd(&store_manager)?;
++    Ok((cas_server, zstd_store))
++}
++
++fn sha256_digest(data: &[u8]) -> (DigestInfo, Digest) {
++    let mut hasher = DigestHasherFunc::Sha256.hasher();
++    DigestHasher::update(&mut hasher, data);
++    let digest_info = hasher.finalize_digest();
++    let digest = Digest::from(&digest_info);
++    (digest_info, digest)
++}
++
++/// High-entropy (incompressible) bytes generated by a deterministic xorshift.
++fn incompressible_bytes(len: usize) -> Vec<u8> {
++    let mut state: u64 = 0x2545_F491_4F6C_DD1D;
++    (0..len)
++        .map(|_| {
++            state ^= state << 13;
++            state ^= state >> 7;
++            state ^= state << 17;
++            state.to_le_bytes()[0]
++        })
++        .collect()
++}
++
++#[nativelink_test]
++async fn batch_read_zstd_instance_passthrough_and_identity()
++-> Result<(), Box<dyn core::error::Error>> {
++    let (cas_server, zstd_store) = make_zstd_instance_cas_server()?;
++
++    // Compressible blob: seed the store with the client's zstd bytes verbatim
++    // (level 19, which the passthrough store keeps as-is).
++    let raw: Vec<u8> = "hello world ".repeat(100).into_bytes();
++    let (raw_di, raw_digest) = sha256_digest(&raw);
++    let stored_zstd = zstd::bulk::compress(&raw, 19)?;
++    zstd_store
++        .update_zstd_oneshot(
++            raw_di,
++            DigestHasherFunc::Sha256,
++            Bytes::from(stored_zstd.clone()),
++        )
++        .await?;
++
++    // Incompressible blob: store it via the identity path so the physical zstd
++    // bytes are larger than the raw size.
++    let incompressible = incompressible_bytes(8192);
++    let (inc_di, inc_digest) = sha256_digest(&incompressible);
++    Store::new(zstd_store.clone())
++        .update_oneshot(inc_di, Bytes::from(incompressible.clone()))
++        .await?;
++
++    let response = cas_server
++        .batch_read_blobs(Request::new(BatchReadBlobsRequest {
++            instance_name: INSTANCE_NAME.to_string(),
++            digests: vec![raw_digest.clone(), inc_digest.clone()],
++            acceptable_compressors: vec![compressor::Value::Zstd.into()],
++            digest_function: digest_function::Value::Sha256.into(),
++        }))
++        .await?
++        .into_inner();
++
++    assert_eq!(response.responses.len(), 2);
++    let compressible = response
++        .responses
++        .iter()
++        .find(|r| r.digest.as_ref() == Some(&raw_digest))
++        .expect("compressible response present");
++    assert_eq!(compressible.compressor, compressor::Value::Zstd as i32);
++    // Byte-for-byte passthrough of the stored zstd stream, no recompression.
++    assert_eq!(compressible.data.as_ref(), stored_zstd.as_slice());
++    assert_eq!(
++        zstd::bulk::decompress(&compressible.data, raw.len())?,
++        raw,
++        "stored zstd must decode to the original bytes"
++    );
++
++    let incompressible_resp = response
++        .responses
++        .iter()
++        .find(|r| r.digest.as_ref() == Some(&inc_digest))
++        .expect("incompressible response present");
++    assert_eq!(
++        incompressible_resp.compressor,
++        compressor::Value::Identity as i32,
++        "incompressible blob must not regress to a larger zstd response"
++    );
++    assert_eq!(incompressible_resp.data.as_ref(), incompressible.as_slice());
++    Ok(())
++}
++
++#[nativelink_test]
++async fn batch_read_zstd_instance_error_isolation() -> Result<(), Box<dyn core::error::Error>> {
++    let (cas_server, zstd_store) = make_zstd_instance_cas_server()?;
++
++    let raw: Vec<u8> = "compress me ".repeat(64).into_bytes();
++    let (raw_di, present_digest) = sha256_digest(&raw);
++    let stored_zstd = zstd::bulk::compress(&raw, 3)?;
++    zstd_store
++        .update_zstd_oneshot(raw_di, DigestHasherFunc::Sha256, Bytes::from(stored_zstd))
++        .await?;
++
++    let absent_digest = Digest {
++        hash: HASH3.to_string(),
++        size_bytes: 5,
++    };
++
++    let response = cas_server
++        .batch_read_blobs(Request::new(BatchReadBlobsRequest {
++            instance_name: INSTANCE_NAME.to_string(),
++            digests: vec![present_digest.clone(), absent_digest.clone()],
++            acceptable_compressors: vec![compressor::Value::Zstd.into()],
++            digest_function: digest_function::Value::Sha256.into(),
++        }))
++        .await?
++        .into_inner();
++
++    assert_eq!(response.responses.len(), 2);
++    let present = response
++        .responses
++        .iter()
++        .find(|r| r.digest.as_ref() == Some(&present_digest))
++        .expect("present response");
++    assert_eq!(present.status.as_ref().map(|s| s.code), Some(0));
++    assert_eq!(present.compressor, compressor::Value::Zstd as i32);
++
++    let absent = response
++        .responses
++        .iter()
++        .find(|r| r.digest.as_ref() == Some(&absent_digest))
++        .expect("absent response");
++    let status = absent.status.as_ref().expect("status set");
++    assert_eq!(status.code, Code::NotFound as i32);
++    assert_eq!(
++        status.message,
++        format!(
++            "Key {:?} not found",
++            StoreKey::from(DigestInfo::try_from(absent_digest)?)
++        ),
++        "NotFound message should be trimmed to a single message"
++    );
++    assert!(absent.data.is_empty());
++    Ok(())
++}
++
++#[nativelink_test]
++async fn batch_update_zstd_instance_roundtrip_and_corrupt_isolation()
++-> Result<(), Box<dyn core::error::Error>> {
++    let (cas_server, _zstd_store) = make_zstd_instance_cas_server()?;
++
++    // Valid zstd entry.
++    let good_raw: Vec<u8> = "round trip ".repeat(80).into_bytes();
++    let (_good_di, good_digest) = sha256_digest(&good_raw);
++    let good_compressed = zstd::bulk::compress(&good_raw, 3)?;
++
++    // Corrupt entry: valid zstd of some bytes but with a digest whose hash does
++    // not match the content (decodes to the wrong hash).
++    let bad_raw = b"totally different content".to_vec();
++    let bad_compressed = zstd::bulk::compress(&bad_raw, 3)?;
++    let bad_digest = Digest {
++        hash: HASH1.to_string(),
++        size_bytes: i64::try_from(bad_raw.len()).unwrap(),
++    };
++
++    let response = cas_server
++        .batch_update_blobs(Request::new(BatchUpdateBlobsRequest {
++            instance_name: INSTANCE_NAME.to_string(),
++            requests: vec![
++                batch_update_blobs_request::Request {
++                    digest: Some(good_digest.clone()),
++                    data: good_compressed.into(),
++                    compressor: compressor::Value::Zstd.into(),
++                },
++                batch_update_blobs_request::Request {
++                    digest: Some(bad_digest.clone()),
++                    data: bad_compressed.into(),
++                    compressor: compressor::Value::Zstd.into(),
++                },
++            ],
++            digest_function: digest_function::Value::Sha256.into(),
++        }))
++        .await?
++        .into_inner();
++
++    assert_eq!(response.responses.len(), 2);
++    let good = response
++        .responses
++        .iter()
++        .find(|r| r.digest.as_ref() == Some(&good_digest))
++        .expect("good response");
++    assert_eq!(
++        good.status.as_ref().map(|s| s.code),
++        Some(0),
++        "valid zstd entry should succeed: {:?}",
++        good.status
++    );
++    let bad = response
++        .responses
++        .iter()
++        .find(|r| r.digest.as_ref() == Some(&bad_digest))
++        .expect("bad response");
++    assert_eq!(
++        bad.status.as_ref().map(|s| s.code),
++        Some(Code::InvalidArgument as i32),
++        "corrupt entry should be InvalidArgument, got {:?}",
++        bad.status
++    );
++
++    // The valid entry round-trips byte-for-byte on read.
++    let read = cas_server
++        .batch_read_blobs(Request::new(BatchReadBlobsRequest {
++            instance_name: INSTANCE_NAME.to_string(),
++            digests: vec![good_digest.clone()],
++            acceptable_compressors: vec![compressor::Value::Identity.into()],
++            digest_function: digest_function::Value::Sha256.into(),
++        }))
++        .await?
++        .into_inner();
++    assert_eq!(read.responses.len(), 1);
++    assert_eq!(read.responses[0].data.as_ref(), good_raw.as_slice());
++    Ok(())
++}
++
++#[nativelink_test]
++async fn batch_update_zstd_instance_identity_entry_roundtrips()
++-> Result<(), Box<dyn core::error::Error>> {
++    let (cas_server, _zstd_store) = make_zstd_instance_cas_server()?;
++
++    let raw: Vec<u8> = "identity entry ".repeat(50).into_bytes();
++    let (_di, digest) = sha256_digest(&raw);
++
++    let response = cas_server
++        .batch_update_blobs(Request::new(BatchUpdateBlobsRequest {
++            instance_name: INSTANCE_NAME.to_string(),
++            requests: vec![batch_update_blobs_request::Request {
++                digest: Some(digest.clone()),
++                data: raw.clone().into(),
++                compressor: compressor::Value::Identity.into(),
++            }],
++            digest_function: digest_function::Value::Sha256.into(),
++        }))
++        .await?
++        .into_inner();
++    assert_eq!(response.responses.len(), 1);
++    assert_eq!(
++        response.responses[0].status.as_ref().map(|s| s.code),
++        Some(0)
++    );
++
++    let read = cas_server
++        .batch_read_blobs(Request::new(BatchReadBlobsRequest {
++            instance_name: INSTANCE_NAME.to_string(),
++            digests: vec![digest.clone()],
++            acceptable_compressors: vec![compressor::Value::Identity.into()],
++            digest_function: digest_function::Value::Sha256.into(),
++        }))
++        .await?
++        .into_inner();
++    assert_eq!(read.responses.len(), 1);
++    assert_eq!(read.responses[0].data.as_ref(), raw.as_slice());
++    Ok(())
++}
++
++/// Builds the same zstd-compressing server with wire compression disabled.
++fn make_zstd_instance_cas_server_compression_disabled() -> Result<(CasServer, Arc<ZstdStore>), Error>
++{
++    let temp_path = make_temp_path("cas_server_zstd_instance_disabled");
++    std::fs::create_dir_all(&temp_path).expect("create temp dir");
++    let inner = Store::new(MemoryStore::new(&MemorySpec::default()));
++    let zstd_store = ZstdStore::new(&zstd_instance_spec(temp_path), inner)?;
++    let store_manager = Arc::new(StoreManager::new());
++    store_manager.add_store("main_cas", Store::new(zstd_store.clone()))?;
++    let cas_server = make_cas_server(&store_manager)?;
++    Ok((cas_server, zstd_store))
++}
++
++#[nativelink_test]
++async fn batch_update_zstd_instance_rejected_when_remote_cache_compression_disabled()
++-> Result<(), Box<dyn core::error::Error>> {
++    // The wire-compression capability must not bypass the instance-level gate.
++    let (cas_server, _zstd_store) = make_zstd_instance_cas_server_compression_disabled()?;
++
++    let raw_data = b"zstd disabled batch update to zstd-backed instance";
++    let compressed_data = zstd::bulk::compress(raw_data, 3)?;
++    let digest = Digest {
++        hash: HASH1.to_string(),
++        size_bytes: i64::try_from(raw_data.len()).unwrap(),
++    };
++
++    let Err(status) = cas_server
++        .batch_update_blobs(Request::new(BatchUpdateBlobsRequest {
++            instance_name: INSTANCE_NAME.to_string(),
++            requests: vec![batch_update_blobs_request::Request {
++                digest: Some(digest),
++                data: compressed_data.into(),
++                compressor: compressor::Value::Zstd.into(),
++            }],
++            digest_function: digest_function::Value::Sha256.into(),
++        }))
++        .await
++    else {
++        panic!(
++            "zstd BatchUpdateBlobs to a ZstdStore-backed instance should fail when remote cache compression is disabled"
++        );
++    };
++
++    assert_eq!(status.code(), Code::InvalidArgument);
++    assert!(
++        status
++            .message()
++            .contains("Remote cache compression is not supported"),
++        "unexpected error: {}",
++        status.message()
++    );
++
++    Ok(())
++}
++
++#[nativelink_test]
++async fn batch_update_zstd_instance_identity_stores_when_remote_cache_compression_disabled()
++-> Result<(), Box<dyn core::error::Error>> {
++    // Identity entries must be unaffected by the gate: they still store and
++    // round-trip through the same ZstdStore-backed, compression-disabled
++    // instance.
++    let (cas_server, _zstd_store) = make_zstd_instance_cas_server_compression_disabled()?;
++
++    let raw: Vec<u8> = "identity entry to disabled zstd instance "
++        .repeat(20)
++        .into_bytes();
++    let (_di, digest) = sha256_digest(&raw);
++
++    let response = cas_server
++        .batch_update_blobs(Request::new(BatchUpdateBlobsRequest {
++            instance_name: INSTANCE_NAME.to_string(),
++            requests: vec![batch_update_blobs_request::Request {
++                digest: Some(digest.clone()),
++                data: raw.clone().into(),
++                compressor: compressor::Value::Identity.into(),
++            }],
++            digest_function: digest_function::Value::Sha256.into(),
++        }))
++        .await?
++        .into_inner();
++    assert_eq!(response.responses.len(), 1);
++    assert_eq!(
++        response.responses[0].status.as_ref().map(|s| s.code),
++        Some(0)
++    );
++
++    let read = cas_server
++        .batch_read_blobs(Request::new(BatchReadBlobsRequest {
++            instance_name: INSTANCE_NAME.to_string(),
++            digests: vec![digest.clone()],
++            acceptable_compressors: vec![compressor::Value::Identity.into()],
++            digest_function: digest_function::Value::Sha256.into(),
++        }))
++        .await?
++        .into_inner();
++    assert_eq!(read.responses.len(), 1);
++    assert_eq!(read.responses[0].data.as_ref(), raw.as_slice());
++    Ok(())
++}
++
+ const CHUNK1_VALUE: &str = "hello ";
+ const CHUNK2_VALUE: &str = "world";
+ 
+@@ -1779,3 +2162,161 @@
+     assert_eq!(split_response.chunk_digests, vec![other_digest]);
+     Ok(())
+ }
++
++/// Inner store that stalls indefinitely for one specific digest while serving
++/// every other digest from an inner `MemoryStore`. Used to prove a batch's
++/// per-blob timeout isolates a stalled sibling from a healthy one.
++#[derive(MetricsComponent)]
++struct SelectiveStallStore {
++    stall_digest: DigestInfo,
++    delay: Duration,
++    #[metric(group = "inner")]
++    inner: Store,
++}
++
++impl SelectiveStallStore {
++    fn stalls(&self, key: &StoreKey<'_>) -> bool {
++        matches!(key, StoreKey::Digest(d)
++            if d.packed_hash() == self.stall_digest.packed_hash()
++                && d.size_bytes() == self.stall_digest.size_bytes())
++    }
++}
++
++#[async_trait]
++impl StoreDriver for SelectiveStallStore {
++    async fn post_init(self: Arc<Self>) -> Result<(), Error> {
++        Ok(())
++    }
++
++    async fn has_with_results(
++        self: Pin<&Self>,
++        keys: &[StoreKey<'_>],
++        results: &mut [Option<u64>],
++    ) -> Result<(), Error> {
++        self.inner.has_with_results(keys, results).await
++    }
++
++    async fn update(
++        self: Pin<&Self>,
++        key: StoreKey<'_>,
++        reader: DropCloserReadHalf,
++        size_info: UploadSizeInfo,
++    ) -> Result<u64, Error> {
++        if self.stalls(&key) {
++            tokio::time::sleep(self.delay).await;
++            return Ok(0);
++        }
++        self.inner
++            .as_store_driver_pin()
++            .update(key, reader, size_info)
++            .await
++    }
++
++    async fn get_part(
++        self: Pin<&Self>,
++        key: StoreKey<'_>,
++        writer: &mut DropCloserWriteHalf,
++        offset: u64,
++        length: Option<u64>,
++    ) -> Result<(), Error> {
++        if self.stalls(&key) {
++            tokio::time::sleep(self.delay).await;
++            return Ok(());
++        }
++        self.inner
++            .as_store_driver_pin()
++            .get_part(key, writer, offset, length)
++            .await
++    }
++
++    fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {
++        self
++    }
++
++    fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
++        self
++    }
++
++    fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
++        self
++    }
++
++    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
++        Ok(())
++    }
++}
++
++default_health_status_indicator!(SelectiveStallStore);
++
++/// A batch update whose siblings are one healthy blob and one blob that stalls
++/// past `BATCH_PER_BLOB_TIMEOUT` isolates the two: the healthy blob commits
++/// (`Ok`), the stalled one fails with its own `DeadlineExceeded` status, and
++/// neither outcome affects the other.
++#[nativelink_test(start_paused = true)]
++async fn batch_update_per_blob_timeout_isolates_siblings() -> Result<(), Box<dyn core::error::Error>>
++{
++    let good_data = b"healthy sibling blob".to_vec();
++    let (good_di, good_digest) = sha256_digest(&good_data);
++    let stall_data = b"stalling sibling blob".to_vec();
++    let (stall_di, stall_digest) = sha256_digest(&stall_data);
++
++    let inner = Store::new(MemoryStore::new(&MemorySpec::default()));
++    let store = Store::new(Arc::new(SelectiveStallStore {
++        stall_digest: stall_di,
++        delay: Duration::from_mins(2), // Longer than BATCH_PER_BLOB_TIMEOUT (30s).
++        inner: inner.clone(),
++    }));
++    let store_manager = Arc::new(StoreManager::new());
++    store_manager.add_store("main_cas", store)?;
++    let cas_server = make_cas_server(&store_manager)?;
++
++    let response = cas_server
++        .batch_update_blobs(Request::new(BatchUpdateBlobsRequest {
++            instance_name: INSTANCE_NAME.to_string(),
++            requests: vec![
++                batch_update_blobs_request::Request {
++                    digest: Some(good_digest.clone()),
++                    data: good_data.clone().into(),
++                    compressor: compressor::Value::Identity.into(),
++                },
++                batch_update_blobs_request::Request {
++                    digest: Some(stall_digest.clone()),
++                    data: stall_data.into(),
++                    compressor: compressor::Value::Identity.into(),
++                },
++            ],
++            digest_function: digest_function::Value::Sha256.into(),
++        }))
++        .await
++        .unwrap()
++        .into_inner();
++
++    assert_eq!(response.responses.len(), 2);
++    let good = response
++        .responses
++        .iter()
++        .find(|r| r.digest.as_ref() == Some(&good_digest))
++        .expect("healthy sibling response present");
++    assert_eq!(
++        good.status.as_ref().map(|s| s.code),
++        Some(Code::Ok as i32),
++        "healthy sibling must commit despite the stalled one: {:?}",
++        good.status
++    );
++    let stalled = response
++        .responses
++        .iter()
++        .find(|r| r.digest.as_ref() == Some(&stall_digest))
++        .expect("stalled sibling response present");
++    assert_eq!(
++        stalled.status.as_ref().map(|s| s.code),
++        Some(Code::DeadlineExceeded as i32),
++        "stalled sibling must surface its own DeadlineExceeded: {:?}",
++        stalled.status
++    );
++
++    // The healthy blob actually committed; the stalled one did not.
++    assert_eq!(inner.has(good_di).await?, Some(good_data.len() as u64));
++    assert_eq!(inner.has(stall_di).await?, None);
++    Ok(())
++}
