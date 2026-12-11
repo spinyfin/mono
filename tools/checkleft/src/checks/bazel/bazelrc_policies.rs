@@ -7,12 +7,15 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use crate::check::{Check, ConfiguredCheck, count_applicable};
+use crate::checks::config_normalize::normalize_optional_string;
 use crate::input::{ChangeKind, ChangeSet, SourceTree};
 use crate::output::{CheckResult, Finding, Location, Severity};
 
 use super::rc_parser::{
     BazelrcEntry, BazelrcEntryKind, ParsedBazelrcClosure, is_bazelrc_root_candidate, parse_bazelrc_closure,
 };
+
+const CONFIG_CONTEXT: &str = "bazelrc-policies check config";
 
 #[derive(Debug, Default)]
 pub(crate) struct BazelrcPoliciesCheck;
@@ -278,7 +281,7 @@ fn parse_config(config: &toml::Value) -> Result<CompiledBazelrcPoliciesConfig> {
     }
 
     let default_severity = Severity::parse_with_default(parsed.severity.as_deref(), Severity::Error);
-    let default_remediation = normalize_optional_string(parsed.remediation, "remediation")?;
+    let default_remediation = normalize_optional_string(parsed.remediation, "remediation", CONFIG_CONTEXT)?;
 
     let mut rules = Vec::with_capacity(parsed.rules.len());
     for (index, rule) in parsed.rules.into_iter().enumerate() {
@@ -294,10 +297,14 @@ fn parse_config(config: &toml::Value) -> Result<CompiledBazelrcPoliciesConfig> {
             } => CompiledRule::RequiredFlag(CompiledRequiredFlagRule {
                 commands: normalize_commands(commands, &format!("{field_prefix}.commands"))?,
                 flag: normalize_flag_name(flag, &format!("{field_prefix}.flag"))?,
-                value: normalize_optional_string(value, &format!("{field_prefix}.value"))?,
-                message: normalize_optional_string(message, &format!("{field_prefix}.message"))?,
-                remediation: normalize_optional_string(remediation, &format!("{field_prefix}.remediation"))?
-                    .or_else(|| default_remediation.clone()),
+                value: normalize_optional_string(value, &format!("{field_prefix}.value"), CONFIG_CONTEXT)?,
+                message: normalize_optional_string(message, &format!("{field_prefix}.message"), CONFIG_CONTEXT)?,
+                remediation: normalize_optional_string(
+                    remediation,
+                    &format!("{field_prefix}.remediation"),
+                    CONFIG_CONTEXT,
+                )?
+                .or_else(|| default_remediation.clone()),
                 severity: Severity::parse_with_default(severity.as_deref(), default_severity),
             }),
             BazelrcPolicyRuleConfig::ForbiddenFlag {
@@ -309,26 +316,19 @@ fn parse_config(config: &toml::Value) -> Result<CompiledBazelrcPoliciesConfig> {
             } => CompiledRule::ForbiddenFlag(CompiledForbiddenFlagRule {
                 commands: normalize_commands(commands, &format!("{field_prefix}.commands"))?,
                 flag: normalize_flag_name(flag, &format!("{field_prefix}.flag"))?,
-                message: normalize_optional_string(message, &format!("{field_prefix}.message"))?,
-                remediation: normalize_optional_string(remediation, &format!("{field_prefix}.remediation"))?
-                    .or_else(|| default_remediation.clone()),
+                message: normalize_optional_string(message, &format!("{field_prefix}.message"), CONFIG_CONTEXT)?,
+                remediation: normalize_optional_string(
+                    remediation,
+                    &format!("{field_prefix}.remediation"),
+                    CONFIG_CONTEXT,
+                )?
+                .or_else(|| default_remediation.clone()),
                 severity: Severity::parse_with_default(severity.as_deref(), default_severity),
             }),
         });
     }
 
     Ok(CompiledBazelrcPoliciesConfig { rules })
-}
-
-fn normalize_optional_string(value: Option<String>, field_name: &str) -> Result<Option<String>> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        bail!("bazelrc-policies check config `{field_name}` must not be empty when present");
-    }
-    Ok(Some(trimmed.to_owned()))
 }
 
 fn normalize_commands(commands: Vec<String>, field_name: &str) -> Result<Vec<String>> {
