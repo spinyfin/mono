@@ -1,22 +1,25 @@
-grpc-wire: preserve compressed CAS transfers through transparent stores.
+grpc-wire: negotiate and relay compressed ByteStream transfers to remote CAS.
 Applies to NativeLink v1.8.6 (37f3b206a8e6d55613abae2b18a0665fff24e096).
-Apply after size-partitioning-wire.patch. See shard-grpc-wire.md.
+Apply after shard-wire.patch. See shard-grpc-wire.md.
 
 diff --git a/nativelink-config/src/stores.rs b/nativelink-config/src/stores.rs
 --- a/nativelink-config/src/stores.rs
 +++ b/nativelink-config/src/stores.rs
-@@ -1914,14 +1914,16 @@
+@@ -1914,14 +1914,19 @@
      /// Maximum time (seconds) allowed for a single RPC request (e.g. a
      /// `ByteStream.Write` call) before it is cancelled.
      ///
 -    /// A value of 0 (the default) disables the per-RPC timeout. Dead
 -    /// connections are still detected by the HTTP/2 and TCP keepalive
 -    /// mechanisms configured on each endpoint.
-+    /// Also bounds reads (through stream EOF), capability discovery and
++    /// Also bounds read setup (connection, headers and first chunk), each subsequent
++    /// read message wait, capability discovery and
 +    /// metadata RPCs such as `FindMissingBlobs`, including connection waits.
 +    /// Each retry gets a new deadline; the configured retry count remains finite.
 +    /// A value of 0 (the default) disables the `ByteStream` write timeout only; reads and
-+    /// metadata calls use a 60-second deadline when this field is zero.
++    /// metadata calls use a 60-second timeout when this field is zero.
++    /// Progressing reads have no total duration limit; consumer backpressure
++    /// between messages does not count toward the read idle timeout.
      ///
      /// For large uploads (multi-GB), either leave this at 0 or set it
      /// large enough to accommodate the full transfer time.
@@ -128,7 +131,7 @@ diff --git a/nativelink-store/src/grpc_store.rs b/nativelink-store/src/grpc_stor
                          .map_or_else(RetryResult::Retry, RetryResult::Ok),
                      input,
                  ))
-@@ -783,25 +809,41 @@
+@@ -783,25 +809,42 @@
          &self,
          request: ReadRequest,
      ) -> Result<impl Stream<Item = Result<ReadResponse, Status>> + use<>, Error> {
@@ -168,12 +171,13 @@ diff --git a/nativelink-store/src/grpc_store.rs b/nativelink-store/src/grpc_stor
 +        })
 +        .await
 +        .map_err(|_| make_err!(Code::DeadlineExceeded, "GrpcStore read deadline exceeded"))??;
-+        // A gRPC response header does not complete a streaming read. Keep the
-+        // same deadline through EOF; never renew it for each chunk.
++        // Bound remote stalls without limiting total transfer time or time
++        // spent waiting on a downstream consumer between messages.
++        let idle_timeout = self.read_timeout();
 +        let response = first_response.as_ref().map(|_| response);
 +        let stream = Box::pin(unfold(response, move |response| async move {
 +            let mut response = response?;
-+            match tokio::time::timeout_at(deadline, response.message()).await {
++            match tokio::time::timeout(idle_timeout, response.message()).await {
 +                Ok(Ok(Some(message))) => Some((Ok(message), Some(response))),
 +                Ok(Ok(None)) => None,
 +                Ok(Err(status)) => Some((Err(status), None)),
@@ -189,7 +193,87 @@ diff --git a/nativelink-store/src/grpc_store.rs b/nativelink-store/src/grpc_stor
      }
  
      pub async fn read<R>(
-@@ -1619,8 +1661,14 @@
+@@ -1262,32 +1305,10 @@
+             bytes_received: i64,
+         }
+ 
+-        let mut buf = Uuid::encode_buffer();
+-        let uuid = Uuid::new_v4().hyphenated().encode_lower(&mut buf);
+-        let resource_name = if self.use_legacy_resource_names {
+-            format!(
+-                "{}/uploads/{}/compressed-blobs/zstd/{}/{}",
+-                self.instance_name,
+-                uuid,
+-                digest.packed_hash(),
+-                digest.size_bytes(),
+-            )
+-        } else {
+-            let digest_function = Context::current()
+-                .get::<DigestHasherFunc>()
+-                .map_or_else(default_digest_hasher_func, |v| *v)
+-                .proto_digest_func()
+-                .as_str_name()
+-                .to_ascii_lowercase();
+-            format!(
+-                "{}/uploads/{}/compressed-blobs/zstd/{}/{}/{}",
+-                self.instance_name,
+-                uuid,
+-                digest_function,
+-                digest.packed_hash(),
+-                digest.size_bytes(),
+-            )
+-        };
++        let digest_function = Context::current()
++            .get::<DigestHasherFunc>()
++            .map_or_else(default_digest_hasher_func, |value| *value);
++        let resource_name = self.compressed_resource(digest, digest_function, true);
+ 
+         let (compressed_tx, compressed_rx) = make_buf_channel_pair();
+         let mut reader = reader;
+@@ -1430,28 +1451,10 @@
+             Pump,
+         }
+ 
+-        let resource_name = if self.use_legacy_resource_names {
+-            format!(
+-                "{}/compressed-blobs/zstd/{}/{}",
+-                self.instance_name,
+-                digest.packed_hash(),
+-                digest.size_bytes(),
+-            )
+-        } else {
+-            let digest_function = Context::current()
+-                .get::<DigestHasherFunc>()
+-                .map_or_else(default_digest_hasher_func, |v| *v)
+-                .proto_digest_func()
+-                .as_str_name()
+-                .to_ascii_lowercase();
+-            format!(
+-                "{}/compressed-blobs/zstd/{}/{}/{}",
+-                self.instance_name,
+-                digest_function,
+-                digest.packed_hash(),
+-                digest.size_bytes(),
+-            )
+-        };
++        let digest_function = Context::current()
++            .get::<DigestHasherFunc>()
++            .map_or_else(default_digest_hasher_func, |value| *value);
++        let resource_name = self.compressed_resource(digest, digest_function, false);
+ 
+         let mut stream = match self
+             .read_internal(ReadRequest {
+@@ -1472,9 +1475,6 @@
+             Err(err) => return Err(err.append("in GrpcStore::get_part_compressed()")),
+         };
+ 
+-        let digest_function = Context::current()
+-            .get::<DigestHasherFunc>()
+-            .map_or_else(default_digest_hasher_func, |v| *v);
+         let (mut compressed_tx, compressed_rx) = make_buf_channel_pair();
+         let (decoded_tx, mut decoded_rx) = make_buf_channel_pair();
+         let decode_fut = stream_decode_compressed_upload(
+@@ -1619,8 +1619,14 @@
  
  #[async_trait]
  impl StoreDriver for GrpcStore {
@@ -205,7 +289,7 @@ diff --git a/nativelink-store/src/grpc_store.rs b/nativelink-store/src/grpc_stor
      }
  
      // NOTE: This function can only be safely used on CAS stores. AC stores may return a size that
-@@ -1767,6 +1815,7 @@
+@@ -1767,6 +1773,7 @@
          // `into_digest()` hashes the key itself, so the remote's mandatory
          // uncompressed-digest verification would reject the upload.
          if self.remote_cache_compression_enabled
@@ -213,7 +297,7 @@ diff --git a/nativelink-store/src/grpc_store.rs b/nativelink-store/src/grpc_stor
              && is_digest_key
              && digest.size_bytes() >= WIRE_COMPRESSION_MIN_SIZE_BYTES
          {
-@@ -1981,6 +2030,7 @@
+@@ -1981,6 +1988,7 @@
  
          let mut length = length;
          if self.remote_cache_compression_enabled
@@ -225,7 +309,7 @@ diff --git a/nativelink-store/src/grpc_store_wire.rs b/nativelink-store/src/grpc
 new file mode 100644
 --- /dev/null
 +++ b/nativelink-store/src/grpc_store_wire.rs
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,269 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +//
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
@@ -294,12 +378,12 @@ new file mode 100644
 +                    .err_tip(|| "Negotiating GrpcStore compression")
 +            })
 +            .await
-+            .map_err(|_| {
-+                make_err!(
++            .unwrap_or_else(|_| {
++                Err(make_err!(
 +                    Code::DeadlineExceeded,
 +                    "GrpcStore capability deadline exceeded"
-+                )
-+            })?;
++                ))
++            });
 +            let supported = match response {
 +                Ok(response) => response
 +                    .into_inner()
@@ -309,6 +393,20 @@ new file mode 100644
 +                            .contains(&i32::from(compressor::Value::Zstd))
 +                    }),
 +                Err(err) if err.code == Code::Unimplemented => false,
++                Err(err)
++                    if matches!(
++                        err.code,
++                        Code::Unavailable
++                            | Code::DeadlineExceeded
++                            | Code::Unauthenticated
++                            | Code::PermissionDenied
++                    ) =>
++                {
++                    tracing::warn!(?err, "Remote CAS compression capability not established; using identity transfers");
++                    self.remote_compression_unavailable
++                        .store(true, Ordering::Release);
++                    return Ok(());
++                }
 +                Err(err) => return Err(err),
 +            };
 +            if !supported {
@@ -322,7 +420,7 @@ new file mode 100644
 +        Ok(())
 +    }
 +
-+    fn compressed_resource(
++    pub(super) fn compressed_resource(
 +        &self,
 +        digest: DigestInfo,
 +        digest_function: DigestHasherFunc,
@@ -485,7 +583,7 @@ diff --git a/nativelink-store/tests/grpc_wire_test.rs b/nativelink-store/tests/g
 new file mode 100644
 --- /dev/null
 +++ b/nativelink-store/tests/grpc_wire_test.rs
-@@ -0,0 +1,505 @@
+@@ -0,0 +1,630 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +//
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
@@ -539,6 +637,7 @@ new file mode 100644
 +    reads: Arc<Mutex<Vec<String>>>,
 +    stall: usize,
 +    early_complete: bool,
++    require_auth: bool,
 +}
 +
 +impl Remote {
@@ -555,7 +654,20 @@ new file mode 100644
 +            reads: Arc::default(),
 +            stall: 0,
 +            early_complete: false,
++            require_auth: false,
 +        }
++    }
++
++    fn authorize<T>(&self, request: &Request<T>) -> Result<(), Status> {
++        if self.require_auth
++            && request
++                .metadata()
++                .get("authorization")
++                .is_none_or(|value| value != "Bearer client")
++        {
++            return Err(Status::unauthenticated("client token required"));
++        }
++        Ok(())
 +    }
 +
 +    fn digest(&self) -> DigestInfo {
@@ -585,8 +697,9 @@ new file mode 100644
 +impl Capabilities for Remote {
 +    async fn get_capabilities(
 +        &self,
-+        _: Request<GetCapabilitiesRequest>,
++        request: Request<GetCapabilitiesRequest>,
 +    ) -> Result<Response<ServerCapabilities>, Status> {
++        self.authorize(&request)?;
 +        let Some(advertised) = self.advertised else {
 +            return Err(Status::unimplemented("no capabilities service"));
 +        };
@@ -607,6 +720,7 @@ new file mode 100644
 +        &self,
 +        request: Request<ReadRequest>,
 +    ) -> Result<Response<Self::ReadStream>, Status> {
++        self.authorize(&request)?;
 +        let request = request.into_inner();
 +        self.reads.lock().await.push(request.resource_name.clone());
 +        let compressed = request.resource_name.contains("/compressed-blobs/zstd/");
@@ -633,6 +747,20 @@ new file mode 100644
 +                }),
 +                Err(Status::unavailable("interrupted frame")),
 +            ])),
++            5 => Box::pin(stream::unfold((data, 0), |(data, offset)| async move {
++                if offset == data.len() {
++                    return None;
++                }
++                // Each wait is below rpc_timeout_s, but the transfer exceeds it.
++                tokio::time::sleep(Duration::from_millis(400)).await;
++                let end = (offset + data.len().div_ceil(4)).min(data.len());
++                Some((
++                    Ok(ReadResponse {
++                        data: data.slice(offset..end),
++                    }),
++                    (data, end),
++                ))
++            })),
 +            _ => Box::pin(stream::iter([Ok(ReadResponse { data })])),
 +        };
 +        Ok(Response::new(stream))
@@ -642,6 +770,7 @@ new file mode 100644
 +        &self,
 +        request: Request<Streaming<WriteRequest>>,
 +    ) -> Result<Response<WriteResponse>, Status> {
++        self.authorize(&request)?;
 +        if self.early_complete {
 +            return Ok(Response::new(WriteResponse { committed_size: -1 }));
 +        }
@@ -685,6 +814,67 @@ new file mode 100644
 +    ) -> Result<Response<QueryWriteStatusResponse>, Status> {
 +        Err(Status::unimplemented("no resumable compressed uploads"))
 +    }
++}
++
++#[nativelink_test]
++async fn grpc_unreachable_remote_initializes_without_wire_compression() -> Result<(), Error> {
++    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++    let endpoint = format!("http://{}", listener.local_addr().unwrap());
++    drop(listener);
++    let store = GrpcStore::new(&spec(&endpoint))?;
++    store.clone().post_init().await?;
++    assert!(store.wire_compression_store().is_none());
++    Ok(())
++}
++
++#[nativelink_test]
++async fn grpc_forwards_client_credentials_after_unauthenticated_discovery() -> Result<(), Error> {
++    use std::collections::HashMap;
++
++    use nativelink_util::telemetry::ClientHeaders;
++    use opentelemetry::Context;
++
++    let mut remote = Remote::new(Some(true));
++    remote.require_auth = true;
++    let (endpoint, task) = remote.start().await;
++    let mut config = spec(&endpoint);
++    config.forward_headers.push("authorization".into());
++    let store = GrpcStore::new(&config)?;
++    store.clone().post_init().await?;
++    assert!(store.clone().wire_compression_store().is_none());
++    let guard = Context::map_current(|cx| {
++        cx.with_value(ClientHeaders(Arc::new(HashMap::from([(
++            "authorization".to_string(),
++            "Bearer client".to_string(),
++        )]))))
++    })
++    .attach();
++    store
++        .update_oneshot(remote.digest(), remote.raw.clone())
++        .await?;
++    assert_eq!(
++        store.get_part_unchunked(remote.digest(), 0, None).await?,
++        remote.raw
++    );
++    assert!(
++        remote
++            .reads
++            .lock()
++            .await
++            .iter()
++            .all(|name| name.contains("/blobs/"))
++    );
++    assert!(
++        remote
++            .writes
++            .lock()
++            .await
++            .iter()
++            .all(|request| request.resource_name.contains("/blobs/"))
++    );
++    drop(guard);
++    drop(task);
++    Ok(())
 +}
 +
 +#[nativelink_test]
@@ -899,6 +1089,39 @@ new file mode 100644
 +        }
 +        drop(task);
 +    }
++    let mut remote = Remote::new(Some(true));
++    remote.stall = 5;
++    let (endpoint, task) = remote.start().await;
++    let store = GrpcStore::new(&spec(&endpoint))?;
++    store.clone().post_init().await?;
++    let wire = store.clone().wire_compression_store().unwrap();
++    let start = tokio::time::Instant::now();
++    assert_eq!(
++        wire.get_for_batch(remote.digest(), &[WireCompressor::Zstd])
++            .await?
++            .0,
++        remote.frames
++    );
++    assert!(start.elapsed() > Duration::from_secs(1));
++    let mut stream = store
++        .read(ReadRequest {
++            resource_name: format!(
++                "remote/blobs/{}/{}",
++                remote.digest().packed_hash(),
++                remote.raw.len()
++            ),
++            read_offset: 0,
++            read_limit: 0,
++        })
++        .await?;
++    let mut received = BytesMut::new();
++    while let Some(response) = stream.next().await {
++        received.extend_from_slice(&response?.data);
++        // The consumer may also pause longer than the remote idle bound.
++        tokio::time::sleep(Duration::from_millis(1100)).await;
++    }
++    assert_eq!(received.freeze(), remote.raw);
++    drop(task);
 +    Ok(())
 +}
 +
