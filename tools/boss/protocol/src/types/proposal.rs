@@ -2503,9 +2503,21 @@ pub struct OperatorQuestionRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenOperatorQuestionSummary {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub execution_id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum OperatorQuestionError {
     NotFound,
+    Ambiguous {
+        work_item_id: String,
+        questions: Vec<OpenOperatorQuestionSummary>,
+    },
     Conflict {
         state: String,
         answer: Option<OperatorAnswer>,
@@ -2519,6 +2531,28 @@ impl std::fmt::Display for OperatorQuestionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotFound => write!(f, "no operator question found for that id"),
+            Self::Ambiguous {
+                work_item_id,
+                questions,
+            } => {
+                write!(
+                    f,
+                    "work item {work_item_id} has {} open operator questions; pass a specific question id: ",
+                    questions.len()
+                )?;
+                let listed = questions
+                    .iter()
+                    .map(|q| {
+                        if q.execution_id.is_empty() {
+                            format!("{} ({:?})", q.id, q.text)
+                        } else {
+                            format!("{} [{}] ({:?})", q.id, q.execution_id, q.text)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(f, "{listed}")
+            }
             Self::Conflict { state, answer } => {
                 write!(f, "the question can no longer be answered (state: {state}")?;
                 match answer {
@@ -2546,6 +2580,10 @@ impl std::error::Error for OperatorQuestionError {}
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "proposal_tests.rs"]
+mod lookup_tests;
 
 #[cfg(test)]
 mod explanation_tests {

@@ -581,3 +581,312 @@ async fn handoff_show_and_task_show_surface_background_activity_and_notes() -> R
     );
     Ok(())
 }
+
+fn run_boss_with_product_env(socket: &str, boss_product: Option<&str>, args: &[&str]) -> Result<Value> {
+    let mut cmd = std::process::Command::new(common::boss_binary());
+    cmd.args(["--json", "--no-input", "--no-autostart", "--socket-path", socket])
+        .args(args);
+    match boss_product {
+        Some(product) => {
+            cmd.env("BOSS_PRODUCT", product);
+        }
+        None => {
+            cmd.env_remove("BOSS_PRODUCT");
+        }
+    }
+    let output = cmd.output()?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "boss {} failed (status={:?}):\nstdout: {}\nstderr: {}",
+            args.join(" "),
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        ));
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn run_boss_expect_failure_with_product_env(
+    socket: &str,
+    boss_product: Option<&str>,
+    args: &[&str],
+) -> Result<(Option<i32>, String)> {
+    let mut cmd = std::process::Command::new(common::boss_binary());
+    cmd.args(["--json", "--no-input", "--no-autostart", "--socket-path", socket])
+        .args(args);
+    match boss_product {
+        Some(product) => {
+            cmd.env("BOSS_PRODUCT", product);
+        }
+        None => {
+            cmd.env_remove("BOSS_PRODUCT");
+        }
+    }
+    let output = cmd.output()?;
+    if output.status.success() {
+        return Err(anyhow!(
+            "boss {} unexpectedly succeeded: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stdout),
+        ));
+    }
+    Ok((output.status.code(), String::from_utf8(output.stderr)?))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_answer_resolves_short_id_with_boss_product_and_finds_earlier_execution_question() -> Result<()> {
+    let engine = TestEngine::spawn().await?;
+    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
+    let mono = create_product(&mut client, "mono").await?;
+    let isse = create_product(&mut client, "isse").await?;
+    let mono_chore = create_chore(&mut client, &mono.id, "Unrelated mono chore").await?;
+    let isse_chore = create_chore(&mut client, &isse.id, "Reconcile upstream state").await?;
+    assert_eq!(mono_chore.short_id, Some(1));
+    assert_eq!(isse_chore.short_id, Some(1));
+
+    let db = engine.db()?;
+    let earlier_exec = db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(&isse_chore.id)
+            .kind(ExecutionKind::ChoreImplementation)
+            .status(ExecutionStatus::Running)
+            .build(),
+    )?;
+    let question = boss_protocol::OperatorQuestion {
+        text: "How should we proceed after the conflict?".into(),
+        answer_type: boss_protocol::OperatorAnswerType::multiple_choice(vec![
+            boss_protocol::OperatorChoiceOption::resume("Retry now"),
+            boss_protocol::OperatorChoiceOption::park("Park until ready"),
+        ]),
+        explanation:
+            "Context:\nUpstream diverged.\nRetry now:\nRe-run reconciliation.\nPark until ready:\nHold item.\nRecommendation:\nPark until ready."
+                .into(),
+    };
+    let payload = serde_json::to_string(&boss_protocol::RunDoneProposalPayload {
+        outcome: boss_protocol::RunDoneOutcome::Blocked,
+        summary: "Blocked on choice".into(),
+        question: Some(question.clone()),
+        queue_ci_evidence: None,
+        superseded_by: None,
+    })?;
+    db.submit_worker_proposal_with_liveness(
+        boss_engine::work::SubmitWorkerProposalInput {
+            execution_id: &earlier_exec.id,
+            work_item_id: &isse_chore.id,
+            kind: boss_protocol::ProposalKind::RunDone,
+            payload_json: &payload,
+            idempotency_key: "isse-earlier-exec-q",
+        },
+        &|_| false,
+    )?
+    .map_err(|err| anyhow!("{err:?}"))?;
+    db.record_worker_awaiting_operator_answer(&earlier_exec.id, "Blocked on choice", &question)?;
+
+    // Seed a newer failed execution on the same item so `current_execution_id`
+    // points at `later_exec` while the open question belongs to `earlier_exec`.
+    let later_exec = db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(&isse_chore.id)
+            .kind(ExecutionKind::ChoreImplementation)
+            .status(ExecutionStatus::Failed)
+            .build(),
+    )?;
+
+    let shown = run_boss_with_product_env(engine.socket_str(), Some("isse"), &["task", "show", "T1"])?;
+    assert_eq!(shown["status"], "blocked", "{shown}");
+    assert_eq!(shown["blocked_reason"], "awaiting_operator_answer", "{shown}");
+    assert_eq!(shown["current_execution_id"], later_exec.id, "{shown}");
+    assert_eq!(shown["operator_questions"][0]["status"], "open", "{shown}");
+    assert_eq!(
+        shown["operator_questions"][0]["execution_id"], earlier_exec.id,
+        "{shown}"
+    );
+
+    // Without BOSS_PRODUCT or --product, an unscoped short id shared by two
+    // products reports ambiguity rather than claiming no question exists.
+    let (code, unscoped_err) = run_boss_expect_failure_with_product_env(
+        engine.socket_str(),
+        None,
+        &["task", "answer", "--choice", "Park until ready", "T1"],
+    )?;
+    assert_eq!(code, Some(6));
+    assert!(
+        unscoped_err.contains("ambiguous"),
+        "expected cross-product ambiguity error, got: {unscoped_err}"
+    );
+    assert!(
+        !unscoped_err.contains("no operator question found"),
+        "must not mask short-id ambiguity as NotFound: {unscoped_err}"
+    );
+
+    // With BOSS_PRODUCT=isse, `boss task answer --choice ...` with a short id
+    // resolves `isse`'s item, finds `earlier_exec`'s open question, and applies
+    // the `park` choice.
+    let answered = run_boss_with_product_env(
+        engine.socket_str(),
+        Some("isse"),
+        &["task", "answer", "--choice", "Park until ready", "T1"],
+    )?;
+    assert_eq!(answered["id"], isse_chore.id, "{answered}");
+    assert!(answered["parked_at"].is_string(), "{answered}");
+
+    // `--product isse` on `task answer` and `task dismiss-question` also resolves
+    // short ids when BOSS_PRODUCT is unset.
+    let isse_second = create_chore(&mut client, &isse.id, "Second isse chore").await?;
+    let _mono_second = create_chore(&mut client, &mono.id, "Second mono chore").await?;
+    assert_eq!(isse_second.short_id, Some(2));
+    let exec_2 = db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(&isse_second.id)
+            .kind(ExecutionKind::ChoreImplementation)
+            .status(ExecutionStatus::Running)
+            .build(),
+    )?;
+    let yn_q = boss_protocol::OperatorQuestion {
+        text: "Proceed with cleanup?".into(),
+        answer_type: boss_protocol::OperatorAnswerType::YesNo,
+        explanation: "Context:\nCleanup.\nYes:\nProceed.\nNo:\nSkip.\nRecommendation:\nYes.".into(),
+    };
+    let yn_payload = serde_json::to_string(&boss_protocol::RunDoneProposalPayload {
+        outcome: boss_protocol::RunDoneOutcome::Blocked,
+        summary: "Cleanup decision".into(),
+        question: Some(yn_q.clone()),
+        queue_ci_evidence: None,
+        superseded_by: None,
+    })?;
+    db.submit_worker_proposal_with_liveness(
+        boss_engine::work::SubmitWorkerProposalInput {
+            execution_id: &exec_2.id,
+            work_item_id: &isse_second.id,
+            kind: boss_protocol::ProposalKind::RunDone,
+            payload_json: &yn_payload,
+            idempotency_key: "isse-flag-q",
+        },
+        &|_| false,
+    )?
+    .map_err(|err| anyhow!("{err:?}"))?;
+    db.record_worker_awaiting_operator_answer(&exec_2.id, "Cleanup decision", &yn_q)?;
+
+    let dismissed = run_boss_with_product_env(
+        engine.socket_str(),
+        None,
+        &[
+            "task",
+            "dismiss-question",
+            "--product",
+            "isse",
+            "T2",
+            "--note",
+            "Handled manually",
+        ],
+    )?;
+    assert_eq!(dismissed["id"], isse_second.id, "{dismissed}");
+    assert_eq!(dismissed["blocked_reason"], "question_dismissed", "{dismissed}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_answer_lists_multiple_open_questions_and_errors_when_none_exists() -> Result<()> {
+    let engine = TestEngine::spawn().await?;
+    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
+    let product = create_product(&mut client, "MultiQuestion").await?;
+    let empty_chore = create_chore(&mut client, &product.id, "No question chore").await?;
+    let multi_chore = create_chore(&mut client, &product.id, "Two open questions chore").await?;
+
+    // 1. No open question -> exit 6 with "no operator question found for that id".
+    let (missing_code, missing_err) = run_boss_expect_failure_with_product_env(
+        engine.socket_str(),
+        None,
+        &["task", "answer", &empty_chore.id, "--yes"],
+    )?;
+    assert_eq!(missing_code, Some(6));
+    assert!(
+        missing_err.contains("no operator question found for that id"),
+        "{missing_err}"
+    );
+
+    // 2. Multiple open questions (a direct open card plus an open deduplication
+    //    link to another item's canonical question, matching production schema
+    //    constraints) -> answering by work-item id fails with exit 6 listing
+    //    every open question id, and answering by `oq_...` succeeds.
+    let canonical_chore = create_chore(&mut client, &product.id, "Canonical question chore").await?;
+    let db = engine.db()?;
+    let exec_canon = db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(&canonical_chore.id)
+            .kind(ExecutionKind::ChoreImplementation)
+            .status(ExecutionStatus::Failed)
+            .build(),
+    )?;
+    let exec_1 = db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(&multi_chore.id)
+            .kind(ExecutionKind::ChoreImplementation)
+            .status(ExecutionStatus::Failed)
+            .build(),
+    )?;
+    let exec_2 = db.create_execution(
+        CreateExecutionInput::builder()
+            .work_item_id(&multi_chore.id)
+            .kind(ExecutionKind::ChoreImplementation)
+            .status(ExecutionStatus::Failed)
+            .build(),
+    )?;
+    let q_direct = boss_protocol::OperatorQuestion {
+        text: "First open question?".into(),
+        answer_type: boss_protocol::OperatorAnswerType::YesNo,
+        explanation: "Context:\nOne.\nYes:\nYes.\nNo:\nNo.\nRecommendation:\nYes.".into(),
+    };
+    let q_shared = boss_protocol::OperatorQuestion {
+        text: "Second open question?".into(),
+        answer_type: boss_protocol::OperatorAnswerType::YesNo,
+        explanation: "Context:\nTwo.\nYes:\nYes.\nNo:\nNo.\nRecommendation:\nYes.".into(),
+    };
+    {
+        let conn = db.connect()?;
+        let q_direct_json = serde_json::to_string(&q_direct)?;
+        let q_shared_json = serde_json::to_string(&q_shared)?;
+        conn.execute(
+            "INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at)
+             VALUES ('oq_cli_1', ?1, ?2, 'prop_c1', ?3, 'open', '1000'),
+                    ('oq_cli_2', ?4, ?5, 'prop_c2', ?6, 'open', '1001')",
+            (
+                &multi_chore.id,
+                &exec_1.id,
+                &q_direct_json,
+                &canonical_chore.id,
+                &exec_canon.id,
+                &q_shared_json,
+            ),
+        )?;
+        conn.execute(
+            "INSERT INTO operator_question_links
+             (id, canonical_question_id, work_item_id, execution_id, proposal_id, question_json, status, created_at)
+             VALUES ('oql_cli_1', 'oq_cli_2', ?1, ?2, 'prop_c3', ?3, 'open', '1002')",
+            (&multi_chore.id, &exec_2.id, &q_shared_json),
+        )?;
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', autostart = 0 WHERE id IN (?1, ?2)",
+            (&multi_chore.id, &canonical_chore.id),
+        )?;
+    }
+
+    let (ambig_code, ambig_err) = run_boss_expect_failure_with_product_env(
+        engine.socket_str(),
+        None,
+        &["task", "answer", &multi_chore.id, "--yes"],
+    )?;
+    assert_eq!(ambig_code, Some(6));
+    assert!(ambig_err.contains("2 open operator questions"), "{ambig_err}");
+    assert!(ambig_err.contains("oq_cli_1"), "{ambig_err}");
+    assert!(ambig_err.contains("oq_cli_2"), "{ambig_err}");
+
+    let first_resolved = run_boss_with_product_env(engine.socket_str(), None, &["task", "answer", "oq_cli_1", "--no"])?;
+    assert_eq!(first_resolved["id"], multi_chore.id);
+
+    let second_resolved =
+        run_boss_with_product_env(engine.socket_str(), None, &["task", "answer", &multi_chore.id, "--yes"])?;
+    assert_eq!(second_resolved["id"], canonical_chore.id);
+    Ok(())
+}

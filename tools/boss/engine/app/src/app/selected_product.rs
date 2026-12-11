@@ -32,6 +32,11 @@
 use super::*;
 use boss_protocol::SelectedProductState;
 
+/// Marker embedded in the selected-product short-id miss error so callers that
+/// fall back on generic `WORK_ITEM_ID_NOT_FOUND_MARKER` errors can distinguish
+/// a selected-product miss from an unrecognised id.
+pub(super) const SELECTED_PRODUCT_NOT_FOUND_MARKER: &str = "(selected in the app)";
+
 /// One report of the app's product chooser, tagged with the session that
 /// sent it so a report cannot outlive its app.
 #[derive(Debug, Clone)]
@@ -96,8 +101,9 @@ fn resolve_with_selection(
                 format!("; did you mean {}?", suggestions.join(" or "))
             };
             anyhow::bail!(
-                "could not resolve id {id}: {} in product {name} (selected in the app){hint}",
-                boss_protocol::WORK_ITEM_ID_NOT_FOUND_MARKER
+                "could not resolve id {id}: {} in product {name} {}{hint}",
+                boss_protocol::WORK_ITEM_ID_NOT_FOUND_MARKER,
+                SELECTED_PRODUCT_NOT_FOUND_MARKER
             )
         }
         Err(err) => Err(err),

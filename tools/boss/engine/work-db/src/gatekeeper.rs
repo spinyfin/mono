@@ -585,11 +585,17 @@ pub(crate) fn restore_and_promote_queued_questions_in_tx(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    if let Some((oq_id, event_id)) = next_ready
-        && promote_pending_question_to_open_in_tx(conn, event_id.as_deref(), &task.id, &oq_id, now)?
-    {
-        stage_task_board_change(pending, conn, &task.id)?;
-        return Ok(true);
+    if let Some((oq_id, event_id)) = next_ready {
+        if promote_pending_question_to_open_in_tx(conn, event_id.as_deref(), &task.id, &oq_id, now)? {
+            stage_task_board_change(pending, conn, &task.id)?;
+            return Ok(true);
+        }
+        conn.execute(
+            "UPDATE operator_questions
+             SET status = 'withdrawn', withdrawn_reason = 'task_not_parkable'
+             WHERE id = ?1 AND status = 'pending_gatekeeper'",
+            [&oq_id],
+        )?;
     }
     let has_active_eval: bool = conn.query_row(
         "SELECT EXISTS(
@@ -626,13 +632,19 @@ pub(crate) fn restore_and_promote_queued_questions_in_tx(
 /// Promote a `pending_gatekeeper` question to `'open'` and park/flip the
 /// holding task to `blocked: awaiting_operator_answer`. Returns `true` when
 /// the row transitioned to `'open'`.
-fn promote_pending_question_to_open_in_tx(
+pub(crate) fn promote_pending_question_to_open_in_tx(
     conn: &Connection,
     event_id: Option<&str>,
     work_item_id: &str,
     oq_id: &str,
     now: &str,
 ) -> Result<bool> {
+    let can_park = query_task(conn, work_item_id)?.is_some_and(|task| {
+        task.deleted_at.is_none() && crate::question_lookup::task_accepts_open_question_resolution(&task)
+    });
+    if !can_park {
+        return Ok(false);
+    }
     let promoted_q = conn.execute(
         "UPDATE operator_questions
          SET status = 'open',
@@ -657,10 +669,7 @@ fn promote_pending_question_to_open_in_tx(
         )
         .optional()?
         .flatten();
-    crate::task_status_audit::execute(
-        conn,
-        "gatekeeper_passthrough",
-        boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+    let sql = format!(
         "UPDATE tasks
          SET status = 'blocked',
              blocked_reason = 'awaiting_operator_answer',
@@ -671,8 +680,16 @@ fn promote_pending_question_to_open_in_tx(
          WHERE id = ?1
            AND deleted_at IS NULL
            AND (status IN ('active', 'todo')
-                OR (status = 'blocked' AND blocked_reason IN (?4, 'awaiting_operator_answer')))",
-        params![work_item_id, question_text, now, BLOCKED_REASON_AWAITING_GATEKEEPER,],
+                OR (status = 'blocked'
+                    AND blocked_reason IN {}))",
+        crate::question_lookup::PARKABLE_QUESTION_BLOCKED_REASONS_SQL
+    );
+    crate::task_status_audit::execute(
+        conn,
+        "gatekeeper_passthrough",
+        boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+        &sql,
+        params![work_item_id, question_text, now],
     )?;
     Ok(true)
 }

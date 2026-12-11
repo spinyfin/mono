@@ -731,6 +731,10 @@ const NOT_UPKEEP: &[(&str, &str)] = &[
         "the same fail-open timeout safety net with a selectable deadline basis (enqueue or pickup); mints no execution or upkeep",
     ),
     (
+        "promote_pending_question_to_open_in_tx",
+        "single-row transactional helper promoting an already-selected pending_gatekeeper question to open (not a candidate listing); mints no execution or upkeep",
+    ),
+    (
         "list_short_id_candidates",
         "read-only short-id lookup for chat/UI reveal disambiguation (must include parked rows so they stay revealable); mints no execution or upkeep",
     ),

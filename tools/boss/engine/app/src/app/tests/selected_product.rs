@@ -1100,3 +1100,85 @@ async fn focused_products_and_the_products_of_focused_projects_are_active() {
         Some([focused.id, via_project.id].into_iter().collect()),
     );
 }
+
+#[tokio::test]
+async fn operator_question_rpc_surfaces_ambiguous_short_id_and_resolves_product_scoped_selector() {
+    let (server_state, _dir) = test_server_state();
+    let db = &server_state.work_db;
+    let first = boss_engine_runtime::test_support::create_test_product_named(db, "mono");
+    let second = boss_engine_runtime::test_support::create_test_product_named(db, "isse");
+    let first_chore = boss_engine_runtime::test_support::create_test_chore(db, &first.id, "Mono item");
+    let second_chore = boss_engine_runtime::test_support::create_test_chore(db, &second.id, "Isse item");
+    assert_eq!(first_chore.short_id, Some(1));
+    assert_eq!(second_chore.short_id, Some(1));
+
+    let exec = boss_engine_runtime::test_support::create_ready_chore_execution(db, &second_chore.id);
+    db.start_execution_run(&exec.id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws-1")
+        .unwrap();
+    let question = boss_protocol::OperatorQuestion {
+        text: "Proceed with reconciliation?".into(),
+        answer_type: boss_protocol::OperatorAnswerType::YesNo,
+        explanation: "Context:\nConflict.\nYes:\nProceed.\nNo:\nStop.\nRecommendation:\nYes.".into(),
+    };
+    let payload = serde_json::to_string(&boss_protocol::RunDoneProposalPayload {
+        outcome: boss_protocol::RunDoneOutcome::Blocked,
+        summary: "Waiting on decision".into(),
+        question: Some(question.clone()),
+        queue_ci_evidence: None,
+        superseded_by: None,
+    })
+    .unwrap();
+    db.submit_worker_proposal(boss_engine_runtime::work::SubmitWorkerProposalInput {
+        execution_id: &exec.id,
+        work_item_id: &second_chore.id,
+        kind: boss_protocol::ProposalKind::RunDone,
+        payload_json: &payload,
+        idempotency_key: "rpc-ambiguous-short-id",
+    })
+    .unwrap()
+    .unwrap();
+    db.record_worker_awaiting_operator_answer(&exec.id, "blocked", &question)
+        .unwrap()
+        .unwrap();
+
+    // 1. An unscoped short id shared by two products must report short-id ambiguity
+    //    rather than masking the resolver failure as `OperatorQuestionError::NotFound`.
+    let sink = make_session_sink();
+    crate::app::work_items::handle_operator_question(
+        dispatch_for(&server_state, &sink, "session-cli", None),
+        FrontendRequest::AnswerOperatorQuestion {
+            id: "T1".into(),
+            answer: boss_protocol::OperatorAnswer::YesNo { value: true },
+            suppress_start: false,
+        },
+    )
+    .await;
+    match sole_response(&sink).await {
+        FrontendEvent::WorkError { message } => {
+            assert!(message.contains("ambiguous"), "expected ambiguity error, got {message}");
+            assert!(
+                message.contains("product=mono") && message.contains("product=isse"),
+                "{message}"
+            );
+        }
+        other => panic!("expected WorkError for ambiguous bare short id, got {other:?}"),
+    }
+
+    // 2. Product-scoped `<slug>/<n>` resolves to `second_chore` and answers its question.
+    let sink = make_session_sink();
+    crate::app::work_items::handle_operator_question(
+        dispatch_for(&server_state, &sink, "session-cli", None),
+        FrontendRequest::AnswerOperatorQuestion {
+            id: "isse/1".into(),
+            answer: boss_protocol::OperatorAnswer::YesNo { value: true },
+            suppress_start: false,
+        },
+    )
+    .await;
+    match sole_response(&sink).await {
+        FrontendEvent::WorkItemUpdated { item } => {
+            assert_eq!(work_item_id(&item), second_chore.id);
+        }
+        other => panic!("expected WorkItemUpdated for isse/1, got {other:?}"),
+    }
+}

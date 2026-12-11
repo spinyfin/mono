@@ -184,10 +184,21 @@ fn finish_dependency_gate(
             "The prerequisite no longer blocks the asking item.",
         ));
     }
-    crate::task_status_audit::execute(tx, "gatekeeper_dependency", ACTOR,
+    let changed = crate::task_status_audit::execute(tx, "gatekeeper_dependency", ACTOR,
         "UPDATE tasks SET blocked_reason = 'dependency', blocked_detail = NULL, autostart = 1,
          updated_at = ?2, last_status_actor = ?3 WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'awaiting_gatekeeper'",
         params![event.work_item_id, now, ACTOR])?;
+    if changed > 0 {
+        // `gatekeeper_mutation_context` suppresses `operator_questions_task_override`,
+        // so withdraw any open card/link only when this transition actually
+        // flipped the item out of `awaiting_gatekeeper`.
+        tx.execute(
+            "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'reason_edited'
+             WHERE work_item_id = ?1 AND status = 'open'",
+            [&event.work_item_id],
+        )?;
+        crate::question_dedup::withdraw_links(tx, &event.work_item_id, "reason_edited")?;
+    }
     if let Some(task) = query_task(tx, &event.work_item_id)? {
         ensure_gated_continuation(tx, pending, event, &task, now)?;
     }
@@ -791,7 +802,12 @@ impl WorkDb {
                             return Err(refuse(Refusal::InvalidResolution, "Complete-on-yes requires an unrun prerequisite chore and a yes/no card."));
                         }
                     }
-                    let existing: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status IN ('open', 'pending_gatekeeper'))", [&id], |row| row.get(0))?;
+                    let existing: bool = tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status IN ('open', 'pending_gatekeeper'))
+                             OR EXISTS (SELECT 1 FROM operator_question_links WHERE work_item_id = ?1 AND status = 'open')",
+                        [&id],
+                        |row| row.get(0),
+                    )?;
                     if existing { return Err(refuse(Refusal::HumanOnly, "The item already has a decision card.")); }
                     let question_id = next_id("oq");
                     tx.execute("INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at, gatekeeper_event_id, complete_item_on_yes)
@@ -990,6 +1006,14 @@ impl WorkDb {
             "UPDATE tasks SET status = 'todo', blocked_reason = NULL, blocked_detail = NULL, autostart = 1, last_status_actor = ?2, updated_at = ?3 WHERE id = ?1 AND blocked_reason = 'awaiting_gatekeeper'",
             params![event.work_item_id, ACTOR, now],
         )?;
+        if resumed > 0 {
+            tx.execute(
+                "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'status_edited'
+                 WHERE work_item_id = ?1 AND status = 'open'",
+                [&event.work_item_id],
+            )?;
+            crate::question_dedup::withdraw_links(tx, &event.work_item_id, "status_edited")?;
+        }
         let Some(task) = query_task(tx, &event.work_item_id)? else {
             return Ok(());
         };

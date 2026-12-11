@@ -56,13 +56,14 @@ fn park_task_for_worker_failure_basis_with_reason(
     let Some(task) = query_task(tx, work_item_id)?.filter(|task| task.deleted_at.is_none()) else {
         return Ok(());
     };
+    let has_open_question = crate::question_lookup::item_has_open_operator_question(tx, work_item_id)?;
     let linked_detail = if question.is_some() && blocked_reason_override.is_none() {
         crate::question_dedup::linked_blocked_detail_for_item(tx, work_item_id)?
     } else {
         None
     };
     let trimmed = diagnostic.trim();
-    let target_blocked_reason = blocked_reason_override.unwrap_or(if question.is_some() {
+    let target_blocked_reason = blocked_reason_override.unwrap_or(if has_open_question {
         "awaiting_operator_answer"
     } else {
         "worker_failed"
@@ -71,8 +72,8 @@ fn park_task_for_worker_failure_basis_with_reason(
         TaskStatus::Active | TaskStatus::Todo => {
             let detail_text = match (linked_detail.as_deref(), question) {
                 (Some(detail), _) => detail,
-                (None, Some(q)) => q.text.as_str(),
-                (None, None) => trimmed,
+                (None, Some(q)) if has_open_question => q.text.as_str(),
+                _ => trimmed,
             };
             crate::task_status_audit::execute(
                 tx,
@@ -95,12 +96,45 @@ fn park_task_for_worker_failure_basis_with_reason(
         }
         TaskStatus::Blocked
             if task.blocked_reason.is_some()
-                && (!trimmed.is_empty() || task.blocked_reason.as_deref() == Some("worker_failed")) =>
+                && (!trimmed.is_empty()
+                    || has_open_question
+                    || matches!(
+                        task.blocked_reason.as_deref(),
+                        Some("worker_failed" | "awaiting_operator_answer")
+                    )) =>
         {
             let folded = match task.blocked_detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(existing) if trimmed.is_empty() => existing.to_owned(),
                 Some(existing) => format!("{existing}\n\n{trimmed}"),
                 None => trimmed.to_owned(),
+            };
+            let reconciled_blocked_reason = if has_open_question
+                && matches!(
+                    task.blocked_reason.as_deref(),
+                    Some("worker_failed" | boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER | "question_dismissed")
+                ) {
+                Some("awaiting_operator_answer")
+            } else if !has_open_question && task.blocked_reason.as_deref() == Some("awaiting_operator_answer") {
+                Some(
+                    if crate::question_lookup::item_has_pending_gatekeeper_hold(tx, work_item_id)? {
+                        boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER
+                    } else {
+                        "worker_failed"
+                    },
+                )
+            } else {
+                task.blocked_reason.as_deref()
+            };
+            let detail_to_write = if reconciled_blocked_reason == Some("awaiting_operator_answer")
+                && task.blocked_reason.as_deref() != Some("awaiting_operator_answer")
+            {
+                match (linked_detail.as_deref(), question) {
+                    (Some(detail), _) => detail.to_owned(),
+                    (None, Some(q)) => q.text.clone(),
+                    (None, None) => folded,
+                }
+            } else {
+                folded
             };
             crate::task_status_audit::execute(
                 tx,
@@ -113,12 +147,12 @@ fn park_task_for_worker_failure_basis_with_reason(
                  WHERE id = ?1 AND deleted_at IS NULL AND status = 'blocked' AND blocked_reason IS NOT NULL",
                 params![
                     work_item_id,
-                    folded,
+                    detail_to_write,
                     now,
-                    task.blocked_reason.as_deref(),
-                    question.is_none()
+                    reconciled_blocked_reason,
+                    !has_open_question
                         && basis.waives_progression_grace()
-                        && task.blocked_reason.as_deref() == Some("worker_failed"),
+                        && reconciled_blocked_reason == Some("worker_failed"),
                 ],
             )?;
         }
