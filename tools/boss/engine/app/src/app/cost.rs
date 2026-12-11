@@ -475,7 +475,7 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
                 f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0
             }
         });
-    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let observed_at = boss_engine_utils::epoch_time::now_epoch_secs();
     let quota_calibration = super::quota_calibration::load_stored(&work_db);
     let kiro = super::quota_calibration::kiro_allowance(&server_state, &work_db);
     let mut outcomes = boss_engine_runtime::cost_report::outcomes::build_experiment_outcomes_with_options(
@@ -485,7 +485,8 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             guardrail: focus.and_then(|s| s.guardrail),
             qualification_source: focus.map(|s| s.qualification_source),
             expected_treatment_share,
-            observed_at_epoch_s: Some(now),
+            observed_at_epoch_s: Some(observed_at),
+
             experiment: experiment.as_deref(),
             primary_stage: focus.map(|s| s.primary_stage),
             run_predicate_label: run_predicate.map(|p| p.label()),
@@ -497,6 +498,40 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             quota_calibration: quota_calibration.as_ref(),
             kiro: Some(&kiro),
         },
+    );
+    let duration_query = boss_usage_report::UsageRowsQuery::builder()
+        .maybe_experiment(experiment.clone())
+        .since_epoch_s(since_epoch_s.unwrap_or(0))
+        .until_epoch_s(until_epoch_s.unwrap_or(i64::MAX))
+        .generated_at_epoch_s(observed_at)
+        .capture_start_epoch_s(boss_engine_runtime::cost_report::TOKEN_CAPTURE_START_EPOCH_S)
+        .retention_max_age_secs(boss_work_db::DEFAULT_RETENTION_MAX_AGE_SECS)
+        .build();
+    let duration_records =
+        match work_db.usage_duration_records_for_window(duration_query.since_epoch_s, duration_query.until_epoch_s) {
+            Ok(records) => records,
+            Err(err) => return send_work_error(&sink, &request_id, &err),
+        };
+    let execution_ids: Vec<_> = duration_records
+        .duration_executions
+        .iter()
+        .map(|e| e.execution_id.clone())
+        .collect();
+    let guardrail_events = match work_db.execution_guardrail_counts(&execution_ids, observed_at) {
+        Ok(events) => events,
+        Err(err) => return send_work_error(&sink, &request_id, &err),
+    };
+    let guardrails_since = match work_db.execution_guardrails_since() {
+        Ok(since) => since,
+        Err(err) => return send_work_error(&sink, &request_id, &err),
+    };
+    outcomes.execution_durations = Some(
+        boss_engine_runtime::cost_report::duration_outcomes::build_experiment_execution_outcomes(
+            &duration_query,
+            &duration_records,
+            guardrails_since,
+            &guardrail_events,
+        ),
     );
     if expected_treatment_share.is_some_and(|p| p == 0.0 || p == 1.0) {
         outcomes

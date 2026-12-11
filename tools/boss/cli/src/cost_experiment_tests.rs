@@ -1,5 +1,104 @@
 use super::*;
 
+#[test]
+fn experiment_duration_table_labels_actual_drivers_coverage_and_old_instrumentation() {
+    use boss_protocol::*;
+    let mut report = experiment_report(Some("blocking_waits"), true);
+    let wall = DurationStatistic::builder()
+        .metric(DurationMetric::RawWall)
+        .coverage(
+            DurationCoverage::builder()
+                .eligible(3)
+                .measured(1)
+                .missing(2)
+                .censored(1)
+                .build(),
+        )
+        .median_ms(60_000.0)
+        .p90_ms(60_000.0)
+        .mean_ms(60_000.0)
+        .build();
+    let active = DurationStatistic::builder()
+        .metric(DurationMetric::CompleteActive)
+        .coverage(DurationCoverage::builder().eligible(3).missing(3).censored(1).build())
+        .build();
+    let ongoing = DurationStatistic::builder()
+        .metric(DurationMetric::CensoredAge)
+        .coverage(DurationCoverage::builder().eligible(1).measured(1).censored(1).build())
+        .median_ms(120_000.0)
+        .build();
+    let groups = ["claude", "codex"]
+        .into_iter()
+        .map(|driver| ExperimentExecutionGroup {
+            duration: ExecutionDurationGroup::builder()
+                .driver(driver)
+                .driver_source(DriverSource::LaunchTuple)
+                .pipeline_stage("filed_work")
+                .execution_kind("task_implementation")
+                .experiment_arm("treatment")
+                .wall(wall.clone())
+                .complete_active(active.clone())
+                .build(),
+            guardrails: ExecutionGuardrailStats {
+                uninstrumented_executions: 4,
+                ..Default::default()
+            },
+            measured_families: vec![MeasuredDurationFamilies {
+                metric: DurationMetric::RawWall,
+                families: 1,
+            }],
+        })
+        .collect();
+    report.outcomes.execution_durations = Some(
+        ExperimentExecutionOutcomes::builder()
+            .basis("execution_first_start/actual_execution_driver")
+            .version(1)
+            .comparisons(vec![])
+            .groups(groups)
+            .min_measured_families(15)
+            .max_unmeasured_share(0.05)
+            .report(
+                ExecutionDurationReport::builder()
+                    .as_of_epoch_s(1000)
+                    .complete_active(active)
+                    .wall(wall)
+                    .censored_age(ongoing)
+                    .sample_unit(DurationSampleUnit::Execution)
+                    .window_basis(DurationWindowBasis::ExecutionFirstStart)
+                    .build(),
+            )
+            .build(),
+    );
+    let json = serde_json::to_value(&report).unwrap();
+    let decoded: ExperimentOutcomesReport = serde_json::from_value(json.clone()).unwrap();
+    let lines = experiment_outcome_lines(&decoded, &resolve_display_tz(true)).join("\n");
+    for expected in [
+        "actual_execution_driver",
+        "first launch driver",
+        "claude | filed_work",
+        "codex | filed_work",
+        "raw wall (includes sleep)",
+        "1 measured / 3 eligible",
+        "2 missing",
+        "1 censored",
+        "Guardrail instrumentation since: unknown",
+        "4 started before/without instrumentation",
+        "Measured families",
+    ] {
+        assert!(lines.contains(expected), "missing {expected}: {lines}");
+    }
+    // Old engines omit this section: absence must not manufacture zero durations.
+    let mut old = json;
+    old["outcomes"].as_object_mut().unwrap().remove("execution_durations");
+    let old: ExperimentOutcomesReport = serde_json::from_value(old).unwrap();
+    assert!(old.outcomes.execution_durations.is_none());
+    assert!(
+        !experiment_outcome_lines(&old, &resolve_display_tz(true))
+            .join("\n")
+            .contains("Execution cohort:")
+    );
+}
+
 fn measurement(runs_total: u32, runs_measured: u32, total_tokens: i64) -> CostMeasurement {
     CostMeasurement::builder()
         .agent_active_ms(0)
