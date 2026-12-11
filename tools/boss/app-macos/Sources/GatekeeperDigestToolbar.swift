@@ -203,7 +203,7 @@ struct GatekeeperDigestPopover: View {
                             }
                             GatekeeperPopoverRow(
                                 detail: detail,
-                                workItemLabel: model.gatekeeperWorkItemLabel(workItemID: detail.event.workItemID),
+                                workItemLabel: model.gatekeeperSubjectLabel(for: detail.event),
                                 now: currentDate,
                                 onReveal: {
                                     onRevealWorkItem(detail.event.workItemID, detail.event.productID)

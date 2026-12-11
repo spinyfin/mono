@@ -2357,6 +2357,50 @@ fn session_end_requeues_evaluating_event_and_digest_counts_attempts() {
 }
 
 #[test]
+fn digest_resolves_done_and_cross_product_subjects_from_current_database_rows() {
+    let (_dir, db) = open_db();
+    let selected = create_test_product(&db);
+    let other = crate::test_support::create_test_product_named(&db, "Other product");
+    for (product, status) in [(&selected, "done"), (&other, "blocked")] {
+        let chore = create_test_chore(&db, product.id.clone(), "Original subject");
+        let execution = start_chore_execution(&db, &chore.id);
+        db.enqueue_gatekeeper_live_signal(&execution, GatekeeperTriggerKind::LiveBlocked, "needs help")
+            .unwrap();
+        let event = db.get_active_gatekeeper_event_for_item(&chore.id).unwrap().unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = ?1, name = 'Renamed subject' WHERE id = ?2",
+                params![status, chore.id],
+            )
+            .unwrap();
+
+        let digest = db.gatekeeper_digest(None, 20).unwrap();
+        let detail = digest.events.iter().find(|detail| detail.event.id == event.id).unwrap();
+        let subject = detail.event.subject.as_ref().unwrap();
+        assert_eq!(subject.product_slug, product.slug);
+        assert_eq!(Some(subject.short_id), chore.short_id);
+        assert_eq!(subject.name, "Renamed subject");
+        assert_eq!(detail.event.work_item_id, chore.id);
+        assert_eq!(detail.event.product_id, product.id);
+        let expanded = db.gatekeeper_event_detail(&event.id).unwrap();
+        assert_eq!(expanded.event.subject, detail.event.subject);
+        let wire = serde_json::to_value(detail).unwrap();
+        assert_eq!(wire["event"]["subject"]["product_slug"], product.slug);
+        assert_eq!(wire["event"]["subject"]["short_id"], subject.short_id);
+        assert_eq!(wire["event"]["subject"]["name"], "Renamed subject");
+    }
+    // A legacy row without a short ID must not make the entire feed unreadable.
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET short_id = NULL", [])
+        .unwrap();
+    let digest = db.gatekeeper_digest(None, 20).unwrap();
+    assert!(!digest.events.is_empty());
+    assert!(digest.events.iter().all(|detail| detail.event.subject.is_none()));
+}
+
+#[test]
 fn session_end_requeues_every_evaluating_event_claimed_by_the_dead_session() {
     let (_dir, db) = open_db();
     let first = seed_evaluating_live_event(&db, "tok-dead");

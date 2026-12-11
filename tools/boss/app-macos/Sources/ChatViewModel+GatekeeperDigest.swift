@@ -244,6 +244,11 @@ extension ChatViewModel {
         gatekeeperWindowRequestID != nil || gatekeeperDigestPendingRequestID != nil || !gatekeeperEventPendingByRequestID.isEmpty
     }
 
+    /// Prefer the engine identity so history and other products do not depend on loaded rows.
+    func gatekeeperSubjectLabel(for event: GatekeeperEvent) -> String {
+        event.subject?.label ?? gatekeeperWorkItemLabel(workItemID: event.workItemID)
+    }
+
     /// Display label for a work item referenced in a digest row or action
     /// target, joining against loaded tasks/chores when available.
     func gatekeeperWorkItemLabel(workItemID: String) -> String {
