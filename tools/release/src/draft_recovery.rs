@@ -279,7 +279,7 @@ pub(crate) fn handle_head_draft<R: CommandRunner>(
                 Severity::Warning,
                 tag,
                 &format!(
-                    "Release `{tag}` exhausted its scheduled resume attempts ({attempts_used} of {}). This run cuts a fresh release before abandoning the draft and its tag.",
+                    "Release `{tag}` exhausted its scheduled resume attempts ({attempts_used} of {}). Unless the commit needs no release, this run cuts a fresh release before abandoning the draft and its tag.",
                     recovery.scheduled_resume_attempts,
                 ),
             );
@@ -1113,6 +1113,13 @@ source = "github-generated"
             self
         }
 
+        /// The first read of this draft sees the list snapshot; later reads see
+        /// `notes`.
+        fn claimed_after_first_read(mut self, counter: u64, notes: String) -> Self {
+            self.github = self.github.claimed_after_first_read(counter, notes);
+            self
+        }
+
         fn claimed_meanwhile(self, counter: u64) -> Self {
             self.claimed_meanwhile_as(counter, claimed(0, 0))
         }
@@ -1494,9 +1501,9 @@ source = "github-generated"
 
     #[test]
     fn a_scheduled_run_replaces_a_draft_whose_attempts_are_used_up() {
-        let forge = FakeForge::new().published(4, HEAD).draft(5, HEAD, &claimed(120, 3));
+        let forge = FakeForge::new().published(4, "c4").draft(5, HEAD, &claimed(120, 3));
 
-        let outcome = prepare(&forge, &config(""), scheduled()).expect("fresh release despite already published HEAD");
+        let outcome = prepare(&forge, &config(""), scheduled()).expect("fresh release");
 
         assert_eq!(
             outcome,
@@ -1519,6 +1526,42 @@ source = "github-generated"
             created < deleted,
             "reserve the next version before deleting the exhausted draft"
         );
+    }
+
+    #[test]
+    fn an_exhausted_draft_is_not_replaced_when_the_commit_is_already_released() {
+        let forge = FakeForge::new().published(4, HEAD).draft(5, HEAD, &claimed(120, 3));
+
+        let outcome = prepare(&forge, &config(""), scheduled()).expect("skipped");
+
+        assert_eq!(outcome, PrepareOutcome::Skipped);
+        assert!(!forge.ran("gh release create"), "no duplicate release is cut");
+        assert!(forge.github.release_by_id(5).expect("draft kept").draft);
+        assert!(!forge.ran("gh api -X DELETE"));
+    }
+
+    #[test]
+    fn an_exhausted_draft_is_kept_when_a_run_claims_it_after_the_replacement_is_created() {
+        for attempts in [3, 0] {
+            let forge = FakeForge::new()
+                .published(4, "c4")
+                .draft(5, HEAD, &claimed(120, attempts))
+                .claimed_after_first_read(5, claimed(0, attempts));
+            let config = config(&format!("scheduled_resume_attempts = {attempts}"));
+
+            let outcome = prepare(&forge, &config, scheduled()).expect("replacement");
+
+            assert_eq!(
+                outcome,
+                PrepareOutcome::Created {
+                    tag: "demo-v1.0.6".to_owned()
+                },
+                "attempts = {attempts}"
+            );
+            assert!(forge.github.release_by_id(5).expect("draft kept").draft, "{attempts}");
+            assert!(!forge.ran("gh api -X DELETE"), "{attempts}");
+            assert!(!forge.ran("git push origin :refs/tags/demo-v1.0.5"), "{attempts}");
+        }
     }
 
     #[test]

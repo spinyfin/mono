@@ -48,6 +48,10 @@ pub(crate) struct FakeGitHub {
     /// Releases, by id, whose notes differ when read by id from what the
     /// release list reported.
     claimed_meanwhile: Vec<(u64, String)>,
+    /// Releases, by id, whose notes change after the first read by id, as when
+    /// another run claims a draft partway through this one.
+    claimed_after_first_read: Vec<(u64, String)>,
+    reads_by_id: RefCell<Vec<u64>>,
     /// Command lines, by their start, that fail, and how many times more.
     failing: RefCell<Vec<(String, usize)>>,
     download_failures: Cell<usize>,
@@ -73,6 +77,8 @@ impl FakeGitHub {
             next_asset_id: Cell::new(1000),
             published_meanwhile: Vec::new(),
             claimed_meanwhile: Vec::new(),
+            claimed_after_first_read: Vec::new(),
+            reads_by_id: RefCell::new(Vec::new()),
             failing: RefCell::new(Vec::new()),
             download_failures: Cell::new(0),
             calls: RefCell::new(Vec::new()),
@@ -131,6 +137,11 @@ impl FakeGitHub {
 
     pub(crate) fn claimed_meanwhile(mut self, id: u64, notes: String) -> Self {
         self.claimed_meanwhile.push((id, notes));
+        self
+    }
+
+    pub(crate) fn claimed_after_first_read(mut self, id: u64, notes: String) -> Self {
+        self.claimed_after_first_read.push((id, notes));
         self
     }
 
@@ -262,6 +273,17 @@ impl FakeGitHub {
             release.draft = false;
         }
         if let Some((_, notes)) = self.claimed_meanwhile.iter().find(|(release, _)| *release == id) {
+            release.body = notes.clone();
+        }
+        let earlier_reads = {
+            let mut reads = self.reads_by_id.borrow_mut();
+            let earlier = reads.iter().filter(|read| **read == id).count();
+            reads.push(id);
+            earlier
+        };
+        if earlier_reads > 0
+            && let Some((_, notes)) = self.claimed_after_first_read.iter().find(|(release, _)| *release == id)
+        {
             release.body = notes.clone();
         }
         Some(self.release_json(&release))

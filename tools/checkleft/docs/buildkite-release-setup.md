@@ -166,10 +166,13 @@ every product released with `bin/release`:
   before publishing, exactly as for a new release.
 - **The attempts are limited.** Scheduled runs resume one draft at most
   `scheduled_resume_attempts` times (default 3). The count is stored on the
-  draft. After that, scheduled prepare runs fail with an error annotation that
-  says the release is stranded and how to retry or abandon it. They do not
-  retry, so a release that cannot be published is not rebuilt on every cron
-  tick forever.
+  draft. After that, the next scheduled prepare run whose claim has lapsed
+  replaces the draft: it cuts a fresh release for the same commit (a new
+  counter) and deletes the exhausted draft and its tag only after the new tag
+  exists. A draft another run claimed meanwhile is left alone, and the normal
+  skip rules still apply (an already-released commit gets no new release). So
+  a release that cannot be published is not rebuilt on every cron tick
+  forever, and nobody has to clear it by hand.
 - **A draft that may still be building is left alone.** The build steps are not
   serialized with `prepare`, so a second run's `prepare` can start while the
   first run is still compiling. For `in_flight_minutes` (default 60) after a
@@ -217,7 +220,8 @@ an asset was replaced in the meantime.
 - Re-run the whole pipeline manually on the same commit. A manual prepare run
   always re-adopts that commit's draft, whatever its claim says, and does not
   use up a scheduled attempt. Setting `RELEASE_RESUME_DRAFT=1` on a scheduled
-  build does the same.
+  build does the same, which is how to keep resuming a draft whose scheduled
+  attempts are used up instead of letting it be replaced.
 - To repair an asset outside Buildkite, build it from the tagged checkout and
   invoke the shared tool directly, for example:
 

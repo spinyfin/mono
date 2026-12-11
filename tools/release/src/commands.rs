@@ -175,16 +175,17 @@ pub fn prepare(
         } else {
             Vec::new()
         };
-    if !replace_head_draft
-        && let SkipDecision::Skip(reason) = should_skip(crate::SkipInput {
-            trigger,
-            head_sha: &head_sha,
-            last_published: state.last.published.as_ref(),
-            last_published_sha: last_published_sha.as_deref(),
-            change_paths: &config.change_paths,
-            changed_paths: &changed_paths,
-        })
-    {
+    if let SkipDecision::Skip(reason) = should_skip(crate::SkipInput {
+        trigger,
+        head_sha: &head_sha,
+        last_published: state.last.published.as_ref(),
+        last_published_sha: last_published_sha.as_deref(),
+        change_paths: &config.change_paths,
+        changed_paths: &changed_paths,
+    }) {
+        if replace_head_draft {
+            eprintln!("the exhausted draft for this commit is left in place: a replacement would not be released");
+        }
         eprintln!("{}", crate::skip_log_line(&reason));
         return Ok(PrepareOutcome::Skipped);
     }
