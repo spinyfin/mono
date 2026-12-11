@@ -165,6 +165,7 @@ pub use boss_metrics::{register_counter, register_gauge};
 pub mod host_load;
 pub mod host_timing;
 pub mod legacy_store_cleanup;
+pub mod orphan_reaper;
 pub mod orphan_sweep;
 pub mod planner;
 pub mod pool_claim_sweep;

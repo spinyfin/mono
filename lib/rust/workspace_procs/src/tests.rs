@@ -349,3 +349,73 @@ fn staged_scope_discovers_original_bazel_identity_without_owning_cwd_at_original
     assert!(table.is_alive(50));
     assert!(table.is_alive(60));
 }
+
+#[test]
+fn scratchpad_occupants_are_owned_only_for_the_swept_workspace() {
+    let scratch = claude_scratchpad_roots(std::path::Path::new(WS)).remove(0);
+    let neighbour = claude_scratchpad_roots(std::path::Path::new("/ws/mono-agent-0010")).remove(0);
+    let inside = scratch.join("session-a/scratchpad/study");
+    let table = StaticProcessTable::new(
+        vec![
+            // A private tmux server and the `nohup` job it hosts, both
+            // re-parented, neither with a working directory in the workspace.
+            fake_process(40, 1, "tmux", inside.to_str()),
+            fake_process(41, 40, "python3", inside.to_str()),
+            fake_process(42, 1, "python3", scratch.to_str()),
+            fake_process(50, 1, "python3", neighbour.join("session-b").to_str()),
+            fake_process(51, 1, "python3", scratch.parent().unwrap().to_str()),
+        ],
+        900,
+    );
+    let workspace_only = scan(&table, &Scope::for_workspace(WS)).unwrap();
+    assert!(workspace_only.is_clean(), "{workspace_only:?}");
+
+    let scope = Scope::for_workspace(WS).with_claude_scratchpads();
+    assert_eq!(
+        scope.clone().with_claude_scratchpads(),
+        scope,
+        "adding twice changes nothing"
+    );
+    let seen = scan(&table, &scope).unwrap();
+    assert_eq!(pids(&seen.owned), vec![40, 41, 42]);
+    assert_eq!(
+        seen.owned[0].ownership,
+        Ownership::WorkingDirectory {
+            inside: scratch.clone()
+        }
+    );
+    let report = reap(&table, &scope, Duration::from_millis(10)).unwrap();
+    assert_eq!(report.killed_pids(), vec![40, 41, 42]);
+    assert!(report.is_clean());
+    assert!(table.is_alive(50), "another workspace's scratch tree is not in scope");
+    assert!(
+        table.is_alive(51),
+        "the user's whole Claude temp directory is not in scope"
+    );
+}
+
+#[test]
+fn sibling_helpers_are_protected_but_pane_roots_and_orphans_are_owned() {
+    let table = StaticProcessTable::new(
+        vec![
+            ws_process(900, 901, "cube"),
+            ws_process(901, 1, "engine"),
+            ws_process(902, 901, "jj"),
+            ws_process(100, 901, "pane"),
+            ws_process(101, 100, "tool"),
+            ws_process(400, 1, "orphan"),
+        ],
+        900,
+    );
+    let scope = Scope::for_workspace(WS).with_root(&table.snapshot(100).unwrap());
+    let report = reap(&table, &scope, Duration::ZERO).unwrap();
+    assert_eq!(report.killed_pids(), vec![100, 101, 400]);
+    assert!(table.is_alive(902), "the caller's sibling helper survives");
+    assert!(report.is_clean());
+}
+
+#[test]
+fn reparented_sweeper_does_not_protect_other_orphans() {
+    let table = StaticProcessTable::new(vec![ws_process(900, 1, "cube"), ws_process(400, 1, "orphan")], 900);
+    assert_eq!(pids(&scan(&table, &Scope::for_workspace(WS)).unwrap().owned), vec![400]);
+}

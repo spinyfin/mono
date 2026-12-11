@@ -127,6 +127,60 @@ pub const COORDINATOR_MODEL_ENV: &str = "BOSS_COORDINATOR_MODEL";
 /// When unset or blank, preflight resolves the bundled `claude-agent-acp`.
 pub const COORDINATOR_ACP_ADAPTER_CMD_ENV: &str = "BOSS_COORDINATOR_ACP_ADAPTER_CMD";
 
+/// Environment override for the orphan-process reaper mode (`off`, `log-only`,
+/// or `enforce`). When unset, live feature flags (`orphan_process_reaper` and
+/// `orphan_process_reaper_enforce`) decide the mode (`log-only` by default).
+pub const ORPHAN_PROCESS_REAPER_MODE_ENV: &str = "BOSS_ORPHAN_PROCESS_REAPER_MODE";
+
+/// Environment override for the workspace Claude scratch-tree sweeper mode
+/// (`off`, `log-only`, or `enforce`). When unset, live feature flags
+/// (`orphan_scratch_tree_sweep` and `orphan_scratch_tree_sweep_enforce`) decide
+/// the mode (`log-only` by default).
+pub const ORPHAN_SCRATCH_TREE_SWEEP_MODE_ENV: &str = "BOSS_ORPHAN_SCRATCH_TREE_SWEEP_MODE";
+
+/// Operating mode for the orphan-process reaper and scratch-tree sweeper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReaperMode {
+    /// Disabled: neither scans nor logs.
+    Off,
+    /// Dry-run audit (the default when enabled): records every candidate
+    /// process or scratch-tree path with attribution and reason, acting on none.
+    #[default]
+    LogOnly,
+    /// Active cleanup: signals verified orphan processes or deletes unoccupied
+    /// scratch trees of unleased/removed workspaces.
+    Enforce,
+}
+
+impl ReaperMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::LogOnly => "log_only",
+            Self::Enforce => "enforce",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "false" | "disabled" => Some(Self::Off),
+            "log-only" | "log_only" | "logonly" | "dry-run" | "dry_run" => Some(Self::LogOnly),
+            "enforce" | "enforced" => Some(Self::Enforce),
+            _ => None,
+        }
+    }
+
+    pub fn from_flags(enabled: bool, enforce: bool) -> Self {
+        if !enabled {
+            Self::Off
+        } else if enforce {
+            Self::Enforce
+        } else {
+            Self::LogOnly
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CubeConfig {
     pub command: String,
@@ -292,6 +346,17 @@ pub struct WorkConfig {
     /// before startup binds a socket.
     #[builder(default)]
     pub hub: crate::hub::HubConfig,
+    /// Optional environment override for the orphan-process reaper mode
+    /// ([`ORPHAN_PROCESS_REAPER_MODE_ENV`]). `None` defers to live feature
+    /// flags (`orphan_process_reaper` / `orphan_process_reaper_enforce`), which
+    /// default to [`ReaperMode::LogOnly`].
+    pub orphan_process_reaper_mode: Option<ReaperMode>,
+    /// Optional environment override for the workspace scratch-tree sweeper
+    /// mode ([`ORPHAN_SCRATCH_TREE_SWEEP_MODE_ENV`]). `None` defers to live
+    /// feature flags (`orphan_scratch_tree_sweep` /
+    /// `orphan_scratch_tree_sweep_enforce`), which default to
+    /// [`ReaperMode::LogOnly`].
+    pub orphan_scratch_tree_sweep_mode: Option<ReaperMode>,
 }
 
 impl WorkConfig {
@@ -356,6 +421,8 @@ impl WorkConfig {
             }
             _ => None,
         };
+        let orphan_process_reaper_mode = lookup_reaper_mode(&lookup, ORPHAN_PROCESS_REAPER_MODE_ENV)?;
+        let orphan_scratch_tree_sweep_mode = lookup_reaper_mode(&lookup, ORPHAN_SCRATCH_TREE_SWEEP_MODE_ENV)?;
         Ok(WorkConfig::builder()
             .cwd(cwd)
             .db_path(db_path)
@@ -377,6 +444,8 @@ impl WorkConfig {
             .maybe_coordinator_model_env_override(coordinator_model_env_override)
             .maybe_coordinator_acp_adapter_cmd(coordinator_acp_adapter_cmd)
             .hub(crate::hub::HubConfig::load_from(&lookup)?)
+            .maybe_orphan_process_reaper_mode(orphan_process_reaper_mode)
+            .maybe_orphan_scratch_tree_sweep_mode(orphan_scratch_tree_sweep_mode)
             .build())
     }
 
@@ -511,6 +580,19 @@ fn lookup_bool(lookup: impl Fn(&str) -> Option<OsString>, name: &str) -> Result<
             }
         }
     }
+}
+
+fn lookup_reaper_mode(lookup: impl Fn(&str) -> Option<OsString>, name: &str) -> Result<Option<ReaperMode>> {
+    let Some(val) = lookup(name) else {
+        return Ok(None);
+    };
+    let raw = val.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    ReaperMode::parse(&raw)
+        .map(Some)
+        .ok_or_else(|| anyhow!("could not parse {name}: {raw} (expected off, log-only, or enforce)"))
 }
 
 /// The `ANTHROPIC_API_KEY` the engine was launched with. Read independently of
@@ -1314,5 +1396,39 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains(super::COORDINATOR_ACP_ADAPTER_CMD_ENV));
+    }
+
+    #[test]
+    fn reaper_modes_parse_separate_controls_and_reject_unknown_values() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let db_path = tempdir.path().join("state.db");
+        let default_cfg = WorkConfig::load_from(|k| match k {
+            "BOSS_DB_PATH" => Some(OsString::from(&db_path)),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(default_cfg.orphan_process_reaper_mode, None);
+        assert_eq!(default_cfg.orphan_scratch_tree_sweep_mode, None);
+        assert_eq!(super::ReaperMode::from_flags(true, false), super::ReaperMode::LogOnly);
+        assert_eq!(super::ReaperMode::from_flags(true, true), super::ReaperMode::Enforce);
+        assert_eq!(super::ReaperMode::from_flags(false, true), super::ReaperMode::Off);
+
+        let split = WorkConfig::load_from(|k| match k {
+            "BOSS_DB_PATH" => Some(OsString::from(&db_path)),
+            super::ORPHAN_PROCESS_REAPER_MODE_ENV => Some(OsString::from("enforce")),
+            super::ORPHAN_SCRATCH_TREE_SWEEP_MODE_ENV => Some(OsString::from("log-only")),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(split.orphan_process_reaper_mode, Some(super::ReaperMode::Enforce));
+        assert_eq!(split.orphan_scratch_tree_sweep_mode, Some(super::ReaperMode::LogOnly));
+
+        let err = WorkConfig::load_from(|k| match k {
+            "BOSS_DB_PATH" => Some(OsString::from(&db_path)),
+            super::ORPHAN_PROCESS_REAPER_MODE_ENV => Some(OsString::from("yolo")),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains(super::ORPHAN_PROCESS_REAPER_MODE_ENV));
     }
 }
