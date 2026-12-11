@@ -1052,8 +1052,9 @@ mod tests {
             fs::write(ws.join(".ci.bazelrc"), "build:ci --curses=no\n").unwrap();
         }
 
-        let host_lines = collect_effective_bazelrc_lines(&ws_a, &[], Some(&host_home));
-        let scoped_lines = collect_effective_bazelrc_lines(&ws_b, &[], Some(&scoped_home));
+        let no_system_rc = vec!["--nosystem_rc".to_string()];
+        let host_lines = collect_effective_bazelrc_lines(&ws_a, &no_system_rc, Some(&host_home));
+        let scoped_lines = collect_effective_bazelrc_lines(&ws_b, &no_system_rc, Some(&scoped_home));
         assert_eq!(host_lines, scoped_lines);
         assert_eq!(
             host_lines,
@@ -1287,7 +1288,8 @@ mod tests {
         )
         .unwrap();
 
-        let lines = collect_effective_bazelrc_lines(root, &[], None);
+        let no_system_rc = vec!["--nosystem_rc".to_string()];
+        let lines = collect_effective_bazelrc_lines(root, &no_system_rc, None);
         assert_eq!(
             lines,
             vec!["build --define=a=12", "build --define=msg=hi # not comment"]

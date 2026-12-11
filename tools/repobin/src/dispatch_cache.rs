@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -51,7 +51,7 @@ struct ManifestEntry {
 
 #[derive(Debug)]
 pub struct BuildLock {
-    _file: File,
+    _file: crate::cache::LockedFile,
 }
 
 /// Identity of one build single-flight: the workspace-level `env_key` plus the

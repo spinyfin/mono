@@ -75,7 +75,7 @@ pub(crate) fn lock_exclusive_file(
     dir: &Path,
     file_name: &str,
     contention_label: Option<&str>,
-) -> Result<File, RepobinError> {
+) -> Result<LockedFile, RepobinError> {
     lock_exclusive_file_with_notice(dir, file_name, |lock_path| {
         if let Some(label) = contention_label {
             let mut stderr = io::stderr().lock();
@@ -85,11 +85,26 @@ pub(crate) fn lock_exclusive_file(
     })
 }
 
-fn lock_exclusive_file_with_notice<F>(dir: &Path, file_name: &str, on_contended: F) -> Result<File, RepobinError>
+fn lock_exclusive_file_with_notice<F>(dir: &Path, file_name: &str, on_contended: F) -> Result<LockedFile, RepobinError>
 where
     F: FnOnce(&Path),
 {
     lock_exclusive_file_until(dir, file_name, on_contended, None)
+}
+
+/// An exclusively flocked file that unlocks explicitly on drop.
+///
+/// `flock` is tied to the open file description, so a descriptor duplicated
+/// into a forked child (between fork and exec) would otherwise keep the lock
+/// held after the owner drops it. Unlocking explicitly releases the lock for
+/// every duplicate immediately.
+#[derive(Debug)]
+pub struct LockedFile(File);
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.0);
+    }
 }
 
 pub(crate) fn lock_exclusive_file_until(
@@ -97,7 +112,7 @@ pub(crate) fn lock_exclusive_file_until(
     file_name: &str,
     on_contended: impl FnOnce(&Path),
     deadline: Option<std::time::Instant>,
-) -> Result<File, RepobinError> {
+) -> Result<LockedFile, RepobinError> {
     fs::create_dir_all(dir).map_err(|source| RepobinError::CreateCacheDir {
         path: dir.to_path_buf(),
         source,
@@ -114,7 +129,7 @@ pub(crate) fn lock_exclusive_file_until(
             source,
         })?;
     match FileExt::try_lock_exclusive(&lock_file) {
-        Ok(true) => Ok(lock_file),
+        Ok(true) => Ok(LockedFile(lock_file)),
         Ok(false) => {
             on_contended(&lock_path);
             if let Some(deadline) = deadline {
@@ -143,7 +158,7 @@ pub(crate) fn lock_exclusive_file_until(
                     source,
                 })?;
             }
-            Ok(lock_file)
+            Ok(LockedFile(lock_file))
         }
         Err(source) => Err(RepobinError::AcquireCacheLock {
             path: lock_path,
@@ -155,7 +170,7 @@ pub(crate) fn lock_exclusive_file_until(
 #[derive(Debug)]
 pub struct RepoCacheLock {
     cache: RepoCache,
-    _lock: File,
+    _lock: LockedFile,
 }
 
 #[derive(Debug, Clone)]
@@ -646,9 +661,24 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         drop(holder);
         assert!(
-            super::lock_exclusive_file_until(dir.path(), "bounded.lock", |_| {}, Some(std::time::Instant::now()))
+            super::lock_exclusive_file_until(dir.path(), "bounded.lock", |_| {}, Some(std::time::Instant::now()),)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn dropping_guard_releases_lock_despite_duplicate_descriptor() {
+        // Models a forked child that inherits the lock's open file description
+        // and keeps it until exec: the guard's explicit unlock must release the
+        // flock even though a duplicate descriptor is still alive.
+        let dir = TempDir::new().unwrap();
+        let holder = super::lock_exclusive_file(dir.path(), "dup.lock", None).unwrap();
+        let inherited = holder.0.try_clone().unwrap();
+        drop(holder);
+        let reacquired =
+            super::lock_exclusive_file_until(dir.path(), "dup.lock", |_| {}, Some(std::time::Instant::now()));
+        assert!(reacquired.is_ok(), "lock must be released on guard drop");
+        drop(inherited);
     }
 
     #[test]
