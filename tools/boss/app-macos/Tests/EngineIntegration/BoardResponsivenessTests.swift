@@ -358,6 +358,19 @@ final class BoardEventBudgetTests: XCTestCase {
         assertBumps("workSearchText") { model.workSearchText = "needle" }
         assertBumps("selectedWorkProductID") { model.selectedWorkProductID = "other" }
         assertBumps("selectedProjectFilterIDs") { model.selectedProjectFilterIDs = ["p1"] }
+        XCTAssertTrue(model.products.isEmpty)
+        assertBumps("product list loading") {
+            model.productListLoad = .loading(requestID: "initial", since: Date())
+        }
+        assertBumps("product list failed while empty") {
+            model.productListLoad = .failed(message: "database is locked")
+        }
+        assertBumps("product list retry while empty") {
+            model.productListLoad = .loading(requestID: "retry", since: Date())
+        }
+        assertBumps("product list loaded empty") { model.productListLoad = .loaded }
+        XCTAssertTrue(model.products.isEmpty)
+        assertSilent("unchanged product list state") { model.productListLoad = .loaded }
         assertBumps("products") { model.products = [product] }
         let project = WorkProject(id: "proj-1", productID: product.id, name: "P1", slug: "p1", description: "",
             goal: "", status: "active", priority: "medium", createdAt: "100", updatedAt: "100")

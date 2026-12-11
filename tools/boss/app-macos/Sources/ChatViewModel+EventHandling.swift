@@ -179,7 +179,7 @@ extension ChatViewModel {
                 commentBridge.handleCommentInvalidation(topic: topic)
             }
             if topic == "work.products" {
-                engine.sendListProducts()
+                requestProductList()
             }
             if (reason?.hasPrefix("gatekeeper") == true)
                 || (invalidationClass == .structural && (isGatekeeperDigestWindowVisible || gatekeeperDigest.events.contains { $0.event.state.isActive })) {
@@ -202,6 +202,7 @@ extension ChatViewModel {
         case .workRuntimePatch(let productId, let cards, let absent, let isComplete, let requestID, let revision):
             handleWorkRuntimePatch(productID: productId, cards: cards, absent: absent, isComplete: isComplete, requestID: requestID, revision: revision)
         case .productsList(let products):
+            noteProductListReceived()
             selectionHistory.pruneProducts(validIDs: Set(products.filter { $0.status != "archived" }.map(\.id)))
             self.products = products.sorted(by: { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending })
             let activeIDs = Set(activeProducts.map(\.id))
@@ -312,6 +313,7 @@ extension ChatViewModel {
                 flagCleanupErrors[name] = message
                 return
             }
+            if settleProductListError(message: message, requestId: requestId) { return }
             if settleGrantCiFixWorkError(message: message, requestId: requestId) { return }
             if settleStartAIReviewWorkError(message: message, requestId: requestId) { return }
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
@@ -469,6 +471,7 @@ extension ChatViewModel {
             if affected.isEmpty { handle(.error(message: message)); return }
             for id in affected { bounceBackAdmissionCheck(taskID: id, message: message) }
         case .error(let message, let requestId):
+            if settleProductListError(message: message, requestId: requestId) { return }
             if settleGrantCiFixWorkError(message: message, requestId: requestId) { return }
             if let requestId { reviewTerminalVM.fail(message, requestID: requestId) }
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }

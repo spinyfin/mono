@@ -268,6 +268,7 @@ final class WindowPresentationUpdates: ObservableObject {
         observe("selectedWorkProductID", model.$selectedWorkProductID.removeDuplicates())
         observe("selectedProjectFilterIDs", model.$selectedProjectFilterIDs.removeDuplicates())
         observe("products", model.$products.removeDuplicates())
+        observe("productListLoad", model.$productListLoad.removeDuplicates())
         observe("projectsByProductID", model.$projectsByProductID.removeDuplicates())
         // Progress belongs to the loading indicator; only first arrival
         // changes the window's loading-versus-board structure.

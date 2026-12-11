@@ -30,7 +30,7 @@ extension ChatViewModel {
         // Subscribe currently acknowledges topics only (engine app/subscriptions.rs).
         // Publishers emit changes, not snapshots on subscribe, so all of these
         // reads are required on reconnect too, including after an engine restart.
-        engine.sendListProducts()
+        requestProductList()
         engine.sendListWorkerLiveStates()
         // Pull the engine's configuration health on every (re)connect
         // so the top-of-window banner reflects the *current* engine,
@@ -62,6 +62,30 @@ extension ChatViewModel {
         } else {
             refreshVisibleAutomations()
         }
+    }
+
+    /// Sends `list_products` and records it as the outstanding first load
+    /// until a product list arrives.
+    func requestProductList() {
+        let requestID = engine.sendListProducts()
+        productListLoad = productListLoad.requested(requestID: requestID)
+    }
+
+    func noteProductListReceived() {
+        guard !productListLoad.isLoaded else { return }
+        productListLoad = .loaded
+        // Pairs with `engine-connected`: the gap between the two is how long
+        // the engine took to answer its first request after accepting the
+        // connection.
+        UpdateLifecycle.recordStartup("products-received")
+    }
+
+    /// Consumes a failure reply to the outstanding first product load so
+    /// the board area shows the failure instead of an empty product list.
+    func settleProductListError(message: String, requestId: String?) -> Bool {
+        guard let failed = productListLoad.failing(requestID: requestId, message: message) else { return false }
+        productListLoad = failed
+        return true
     }
 
     /// Leave the initiating sheet or gesture intact when the retry queue is full.

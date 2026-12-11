@@ -165,7 +165,7 @@ extension ChatViewModel {
         resyncRefetchGate.noteFire(at: refetchClock.now())
         refreshRemediationState()
         if activityIsVisible { refreshEngineAttempts() }
-        engine.sendListProducts()
+        requestProductList()
         engine.sendListWorkerLiveStates()
         engine.sendGetEngineHealth()
         engine.sendGitHubAuthStatus()
