@@ -3015,3 +3015,7 @@ impl std::error::Error for OperatorQuestionError {}
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "proposal_tests.rs"]
+mod lookup_tests;

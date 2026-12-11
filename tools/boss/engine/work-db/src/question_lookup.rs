@@ -5,8 +5,7 @@ use std::collections::HashSet;
 use super::*;
 use crate::mappers::{OPERATOR_QUESTION_RECORD_SELECT, map_question};
 use boss_protocol::{
-    OpenOperatorQuestionSummary, OperatorAnswer, OperatorQuestion, OperatorQuestionError, OperatorQuestionRecord,
-    OperatorQuestionStatus,
+    OpenOperatorQuestionSummary, OperatorAnswer, OperatorQuestion, OperatorQuestionError, OperatorQuestionRecord, OperatorQuestionStatus,
 };
 
 /// Whether `work_item_id` currently has an open question (either directly in
