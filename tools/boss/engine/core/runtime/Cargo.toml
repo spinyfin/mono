@@ -86,6 +86,7 @@ boss-review-guide = { path = "../../review-guide" }
 boss-engine-recovery = { path = "../../recovery" }
 boss-protocol = { path = "../../../protocol" }
 boss-protocol-spoke = { path = "../../../protocol-spoke" }
+boss-engine-settings = { path = "../../settings" }
 boss-ssh-transport = { path = "../../ssh-transport" }
 boss-timer-wheel = { path = "../../timer-wheel" }
 boss-engine-day-rotated-log = { path = "../../day-rotated-log" }

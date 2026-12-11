@@ -43,6 +43,7 @@ def source_files(root):
         ("engine/core/src", ".rs"),
         ("engine/app/src", ".rs"),
         ("engine/execution-runner/src", ".rs"),
+        ("engine/settings/src", ".rs"),
         ("protocol/src", ".rs"),
         ("engine/driver/src", ".rs"),
         ("bossctl/src", ".rs"),
@@ -74,7 +75,7 @@ def violations(sources):
             # Registry references through the constant are checked below too.
             line_text = content[content.rfind("\n", 0, match.start()) + 1:
                                 content.find("\n", match.end())].strip()
-            if identifier == "workers.tmux_hosting" and path == "engine/core/src/settings.rs":
+            if identifier == "workers.tmux_hosting" and path == "engine/settings/src/lib.rs":
                 if (line_text.startswith("///")
                         or line_text == 'const TMUX_HOSTING_SETTING: &str = "workers.tmux_hosting";'
                         or line_text == 'const TMUX_HOSTING_REMOVED_MESSAGE: &str = "remove `workers.tmux_hosting`; local workers are always tmux-hosted";'
@@ -86,7 +87,7 @@ def violations(sources):
         if path.startswith(("engine/core/src/", "engine/app/src/", "engine/execution-runner/src/")) and OPTIONAL_HOST.search(content):
             errors.append(f"{path}: an optional TmuxWorkerHost permits a local spawn without identity")
 
-    settings = sources["engine/core/src/settings.rs"]
+    settings = sources["engine/settings/src/lib.rs"]
     registry = re.search(r"pub const REGISTRY\s*:[^=]*=\s*&\[(.*?)^\];", settings, re.M | re.S)
     if not registry or re.search(r"workers\.tmux_hosting|\bTMUX_HOSTING_SETTING\b", registry[1]):
         errors.append("settings REGISTRY must not expose the removed tmux hosting key")
@@ -125,7 +126,7 @@ def verify_guard(sources):
     sources = {path: sources[path] for path in (
         spawn_path,
         host_path,
-        "engine/core/src/settings.rs",
+        "engine/settings/src/lib.rs",
         "engine/app/src/app/tmux_teardown.rs",
         "engine/core/src/worker_registry.rs",
         "protocol/src/engine_app.rs",
@@ -139,7 +140,7 @@ def verify_guard(sources):
         ("engine/core/src/worker_registry.rs", "tmux_hosted: bool"),
         ("protocol/src/engine_app.rs", "pub enum EngineToAppRequest {\n    SpawnWorkerPane,\n}"),
     ]
-    settings_path = "engine/core/src/settings.rs"
+    settings_path = "engine/settings/src/lib.rs"
     for key in ('"workers.tmux_hosting"', "TMUX_HOSTING_SETTING"):
         entry = f'\n    SettingSpec {{ key: {key}, description: "regression", default_enabled: false }},'
         mutations.append((settings_path, sources[settings_path].replace(
