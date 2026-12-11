@@ -6,7 +6,7 @@ A living register of every token-reduction experiment: what it is, where it stan
 - **How they are built, assigned and read:** [the experiments design](designs/token-consumption-reduction-experiments.md), section 9 for the list and section 10 for the enable order.
 - **How to start, split, stop and read one:** [the experiments reference](token-experiments.md), which has a full table per experiment.
 
-**As of:** 2026-12-09 evening CST for the repo owner's adoption of `ci_as_build`, from the all-time readout taken at about 18:45 CST. Other sections retain their dated decisions and readouts; figures without a newer date remain the 2026-12-01 20:25 CT all-time readout.
+**As of:** 2026-12-10, about 23:45 CST, for the repo owner's adoption of `revision_gate_bar` and the running split statuses below. Other sections retain their dated decisions and readouts; figures without a newer date remain the 2026-12-01 20:25 CT all-time readout.
 
 **Decision approach (2026-12-03).** Cost decisions may use run-level tokens in the experiment's own stage, with family-level quality metrics monitored after adoption. Consistent large stage-specific savings with low quality risk can support adoption without waiting for quality sample thresholds.
 
@@ -30,20 +30,21 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | `codex_review_sol`                 | Retired (permanent)              | Adopted and made permanent, 2026-12-06                     | Revisions/family −0.44; review-fix revision median tokens about −2.6M; merge rate flat; effectively a non-Claude-driver result. |
 | `supervisor_standard_tier`         | Retired                          | Adopted permanently, 2026-12-08                            | About −9% tokens per merged family (−3.8M); quality neutral. Findings per PR rose slightly without more revisions.              |
 | `claude_lean_environment`          | Retired (restarted)              | Closed 2026-12-03; no outcome decision                     | Driver mix and arm imbalance; replaced by a fresh Claude-only window.                                                           |
-| `claude_lean_environment_v2`       | `off`                            | None                                                       | Same treatment, Claude-only enrollment; ships inert.                                                                            |
+| `claude_lean_environment_v2`       | Running (split)                  | None                                                       | Claude-only enrollment; measured activity from about 2026-12-08 CST; no verdict.                                                |
 | `ci_fix_standard_tier`             | Retired (restarted)              | Closed 2026-12-08; replaced by `ci_fix_standard_tier_v2`   | Zero qualifying no-evidence runs recorded after match tracking landed; replaced by a v2 targeting Standard CI-fix revisions.    |
 | `ci_fix_standard_tier_v2`          | `off`                            | None                                                       | Lowers effort by one level (floored at `small`) for Standard CI-fix revisions; ships inert.                                     |
 | `ci_fix_detailed_brief`            | `off`                            | None                                                       | Ships inert; no family has recorded an arm.                                                                                     |
-| `investigation_routing`            | `off`                            | None                                                       | Never enabled; no family has recorded an arm.                                                                                   |
+| `investigation_routing`            | Running (split)                  | None                                                       | Separate large-effort reduction remains experimental; measured activity from about 2026-12-08 CST; no verdict.                  |
 | `post_merge_review_slim`           | Retired (permanent)              | Adopted and made permanent, 2026-12-03                     | Tokens per review about −32% mean / −33% median; quality monitored after adoption.                                              |
-| `post_merge_review_sonnet`         | `off`                            | None                                                       | Runs Claude post-merge review members on Sonnet instead of Opus at `medium` effort; ships inert.                                |
+| `post_merge_review_sonnet`         | Running (split)                  | None                                                       | Sonnet post-merge members; measured activity from about 2026-12-10 CST; no verdict.                                             |
 | `review_guide_when_ready`          | Retired (permanent)              | Adopted and made permanent, 2026-12-03                     | Review-guide stage tokens per merged family about −43% mean / −29% median.                                                      |
 | `blocking_waits`                   | `off` (paused)                   | Paused, no outcome called, 2026-12-03                      | Sparse Claude traffic; median execution duration is not reported.                                                               |
-| `revision_gate_bar`                | Not in the running build         | None                                                       | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                        |
-| `min_review_changed_lines`         | Not in the running build         | None                                                       | Merged on `main` 2026-12-01; not yet registered in the installed engine.                                                        |
+| `revision_gate_bar`                | Adopted (all families)           | Success, 2026-12-10                                        | Review-finding revision tokens/merged family −1.93M; fewer revision runs; guardrail not tripped.                                |
+| `min_review_changed_lines`         | Running (split)                  | None                                                       | Can split in `pre_merge_review` now that `revision_gate_bar` treats every family.                                               |
 | `terse_worker_output`              | retired                          | Replaced by `terse_worker_output_instructions`, 2026-12-02 | Prompt placement was weak in a controlled Codex test: narration −50%, not −100%. Recorded arms still read.                      |
 | `terse_worker_output_instructions` | off: called a failure 2026-12-05 | Failure (neutral; cannot move cost)                        | Narration is ~3-5% of output; output ~0.5% of tokens / ~20% of cost; ceiling ~1% of cost                                        |
 | `ci_as_build`                      | Adopted (all eligible families)  | Success, approved 2026-12-09                               | Estimated cost/merged family −$1.87; median time to ready −11m 49s; driver mix and arm balance caveats below.                   |
+| `ci_watch_guard`                   | Running (split)                  | None                                                       | Claude CI-watch guard; measured activity from about 2026-12-08 CST; no verdict.                                                 |
 | Others                             | Open PR or proposed              | None                                                       | See [Not yet registered](#not-yet-registered).                                                                                  |
 
 ## Registered experiments
@@ -248,7 +249,7 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 - **Lane:** none.
 - **What it is:** the same lean-environment treatment as the original window, with Claude-only enrollment: only families first launched on Claude draw treatment or control. The fresh key keeps the original window's families out of this comparison.
-- **Status:** `off`; ships inert. The repo owner can enable `claude_lean_environment_v2` in Feature Flags with `token_experiments` on; `claude_lean_environment_v2_ab_split` defaults on for a half-and-half split.
+- **Status:** running (split) as of 2026-12-10 CST. CLI health shows measured activity from about 2026-12-08 CST; this approximates the start, not the exact flag-switch time. Both `claude_lean_environment_v2` and `claude_lean_environment_v2_ab_split` are on.
 - **Outcome so far:** none. Read the new window with `boss cost experiment claude_lean_environment_v2`; see [`token-experiments.md`](token-experiments.md#claude_lean_environment) for treatment details and per-run readout commands.
 - **Decision:** none.
 
@@ -280,7 +281,7 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 - **Lane:** none.
 - **What it is:** on Claude, a `large` design or investigation run launches at `high` instead of `xhigh` on the same model, and a `small` or `medium` one launches on Opus instead of Fable. From R9; see design section 9 and [`token-experiments.md`](token-experiments.md#investigation_routing).
-- **Status:** `off`. Merged inert in mono#3954 on 2026-11-30 (late evening CT). No family has recorded either arm, so it has never been switched on. Status reason unknown.
+- **Status:** running (split) as of 2026-12-10 CST. CLI health shows measured activity from about 2026-12-08 CST; the exact flag-switch time is not recorded here. The separate experimental `large` effort reduction is still splitting; no verdict on that experiment.
 - **Outcome so far:** none.
 - **Decision (2026-12-09):** adopt Opus unconditionally for `trivial`, `small` and `medium` Claude runs with investigation reasoning, across every arm. Keep historical arm records and the separate experimental `large` effort reduction. `large`, `max` and unset effort keep Fable by default.
 
@@ -311,7 +312,7 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 - **Lane:** `post_merge_review` (free since `post_merge_review_slim` retired).
 - **What it is:** Claude post-merge review members run on Sonnet instead of Opus, keeping `medium` effort, embedded diff, and every other setting unchanged; supervisors, pre-merge reviews, and non-Claude members are unaffected. Approved by the repo owner on 2026-12-09; see [`token-experiments.md`](token-experiments.md#post_merge_review_sonnet).
-- **Status:** `off`; ships inert. The repo owner can enable `post_merge_review_sonnet` in Feature Flags or with `bossctl flags set post_merge_review_sonnet on` (with `token_experiments` on); `post_merge_review_sonnet_ab_split` defaults on for a half-and-half split.
+- **Status:** running (split) as of 2026-12-10 CST. CLI health shows measured post-merge review activity from about 2026-12-10 CST; this is an approximate activity start, not the exact flag-switch time. Both `post_merge_review_sonnet` and `post_merge_review_sonnet_ab_split` are on.
 - **Outcome so far:** none. Read with `boss cost experiment post_merge_review_sonnet`. Stop early after 40 reviews per arm if confirmed post-merge findings per merged PR fall below 0.67× control or rejected/false findings exceed 1.5× control.
 - **Decision:** none.
 
@@ -322,19 +323,38 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 - **Status:** `off` (paused).
 - **Decision:** **Paused, no outcome called**, 2026-12-03 (about 14:00 CST), by the repo owner. The experiment was starved of Claude traffic while Claude was ramped down in the driver split. Its stop-early metric, median execution duration, is not computed by any report today.
 
-### `revision_gate_bar`
+<a id="revision_gate_bar"></a>
 
-- **Lane:** `pre_merge_review`.
+### `revision_gate_bar` (success: adopted 2026-12-10)
+
+- **Lane:** `pre_merge_review` (no longer held; treating every family).
 - **What it is:** a pre-merge finding in one of the four always-on categories mints a revision only at medium severity or above; lower findings are posted as one PR comment instead. From R2 step 3; see [`token-experiments.md`](token-experiments.md#revision_gate_bar).
-- **Status:** merged on `main` in mono#3991 on 2026-12-01 (evening CT), but not registered in the running build (boss 1.0.1184 does not list it). `delta_rereview` is retired and no longer holds `pre_merge_review`; `revision_gate_bar` is now first in the lane ahead of `min_review_changed_lines`, and only one of them runs at a time.
-- **Outcome so far:** none.
-- **Decision:** none.
+- **Status:** adopted for every family on 2026-12-10, about 23:45 CST. `revision_gate_bar` stays on and `revision_gate_bar_ab_split` is off, so the treatment is the default for every PR. It no longer holds `pre_merge_review`, allowing `min_review_changed_lines` to split there.
+- **Outcome at the decision:** `boss cost experiment revision_gate_bar`, all-time, taken 2026-12-10 CST. Estimated costs are API list price, not billing. Deltas are treatment minus control.
+
+| Metric                                                     | Treatment | Control | Delta                                                  |
+| ---------------------------------------------------------- | --------- | ------- | ------------------------------------------------------ |
+| Families / merged                                          | 75 / 52   | 73 / 59 | SRM p = 1.0; past the 40-family-per-arm guardrail gate |
+| Review-finding revision tokens per merged family (primary) | —         | —       | −1.93M (median −1.6M)                                  |
+| Revision-fix runs per family                               | —         | —       | −0.22                                                  |
+| Mean tokens per remaining revision-fix run                 | —         | —       | +3.2M                                                  |
+| Tokens per merged family                                   | —         | —       | −6.2M (median −0.39M)                                  |
+| Post-merge findings per review                             | —         | —       | −0.31                                                  |
+| Confirmed follow-ups per merged PR                         | —         | —       | −0.03                                                  |
+| Median time to merge                                       | —         | —       | −4h 42m                                                |
+| Revisions per merged PR                                    | —         | —       | −0.40                                                  |
+| First-CI pass rate                                         | —         | —       | −1.8 pp                                                |
+| Merge rate                                                 | —         | —       | −11.5 pp (confounded by still-open families)           |
+
+- **Guardrails:** the stop rule (post-merge findings in the four always-on categories exceeding 1.5× control after 40 families per arm) was not tripped. Post-merge findings and confirmed follow-ups decreased. Merge rate counts still-open families, so its −11.5 pp delta is confounded and is not a concluded regression.
+- **Measurement caveat:** the CLI withheld the whole-family cost delta because 8% of treatment merged families were unpriced; the token savings do not establish a dollar saving.
+- **Decision:** **Success; adopted for every family**, called by the repo owner on 2026-12-10 at about 23:45 CST. Fewer revision-fix runs and lower primary-stage tokens per merged family supported adoption despite higher tokens per remaining run. The experiment flag remains on; only the split is off.
 
 ### `min_review_changed_lines`
 
 - **Lane:** `pre_merge_review`.
 - **What it is:** a revision push changing fewer than 10 lines since the last reviewed commit is not re-reviewed. A PR's first review is never skipped. From R2 step 2; see [`token-experiments.md`](token-experiments.md#min_review_changed_lines).
-- **Status:** merged on `main` in mono#3991 on 2026-12-01 (evening CT), not registered in the running build. Same lane hold as `revision_gate_bar`, and registered after it.
+- **Status:** running (split) as of 2026-12-10 CST. `revision_gate_bar` now treats every family and no longer holds `pre_merge_review`, so `min_review_changed_lines` can split in that lane.
 - **Outcome so far:** none.
 - **Decision:** none.
 
@@ -430,6 +450,14 @@ Reweighting to a common driver mix puts the gap at about −0.2h to +0.6h. These
 - **Outcome so far:** none.
 - **Decision:** none. Compare median time to ready (first poll that saw the PR ready for review) and tokens per merged family per arm, within one driver only.
 
+### `ci_watch_guard`
+
+- **Lane:** none; Claude-only.
+- **What it is:** the tool guard refuses CI watch commands for Claude workers, except eligible workers whose default CI build workflow requires waiting on CI. See [`token-experiments.md`](token-experiments.md#ci_watch_guard).
+- **Status:** running (split) as of 2026-12-10 CST. CLI health shows measured activity from about 2026-12-08 CST; the exact flag-switch time is not recorded here.
+- **Outcome so far:** no verdict. Read with `boss cost experiment ci_watch_guard`.
+- **Decision:** none.
+
 ## Not yet registered
 
 ### Open pull requests
@@ -438,7 +466,6 @@ Reweighting to a common driver mix puts the gap at about −0.2h to +0.6h. These
 | ------------------- | ------------ | -------------------------------------------------------------------------------- | ------------ |
 | `slim_worker_brief` | R3 steps 2–3 | Each worker rule stated once; kind-specific text only for the kinds that use it. | mono#3949    |
 | `ranged_reads`      | R7 step 1    | The tool guard refuses whole-file reads of files over 350 lines.                 | mono#4018    |
-| `ci_watch_guard`    | R4 step 2    | The tool guard refuses CI watch commands for Claude workers.                     | mono#4018    |
 
 ### Designed, not started
 
