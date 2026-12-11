@@ -54,5 +54,6 @@ exports_files(
     visibility = [
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
+        "//tools/checkleft:__pkg__",
     ],
 )
