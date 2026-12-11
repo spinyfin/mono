@@ -71,6 +71,20 @@ pub(crate) fn marker_finding_id(text: &str) -> Option<String> {
 
 pub(crate) const MIGRATE_ATTENTIONS_ID: &str = "20261207_0015_migrate_deferred_scope_attentions";
 
+/// How a deferred-scope follow-up starts its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FollowupStart {
+    /// A live declaration (proposal, Stop marker, attention conversion, or
+    /// scope disposition): autostart once the origin chain is done, gated
+    /// while it is unfinished.
+    Live,
+    /// A data migration: held for owner review in Backlog with autostart off
+    /// and the existing deferred/awaiting-approval hold on. A migration can
+    /// convert many historical rows in one startup, so it must never create
+    /// dispatchable work en masse.
+    Migration,
+}
+
 /// One `[deferred-scope]` marker parsed from stored audit text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeferredScopeItem {
@@ -167,6 +181,28 @@ pub(crate) fn create_followup_in_tx(
     provenance_id: &str,
     marker_line: &str,
 ) -> Result<Task> {
+    create_followup_in_tx_with_start(
+        conn,
+        pending,
+        execution_id,
+        provenance_id,
+        marker_line,
+        FollowupStart::Live,
+    )
+}
+
+/// Create a follow-up with an explicit [`FollowupStart`]. Data migrations pass
+/// [`FollowupStart::Migration`] so every item they create is held for owner
+/// review; live callers keep [`FollowupStart::Live`] and its origin-gated
+/// autostart behaviour.
+fn create_followup_in_tx_with_start(
+    conn: &Connection,
+    pending: Option<&mut crate::event_publish::PendingEvents>,
+    execution_id: &str,
+    provenance_id: &str,
+    marker_line: &str,
+    start: FollowupStart,
+) -> Result<Task> {
     let execution =
         crate::query_execution(conn, execution_id)?.with_context(|| format!("unknown execution: {execution_id}"))?;
     let source_task = crate::query_task(conn, &execution.work_item_id)?
@@ -243,6 +279,10 @@ pub(crate) fn create_followup_in_tx(
         .repo_remote_url
         .clone()
         .or_else(|| source_task.repo_remote_url.clone());
+    let (autostart, deferred) = match start {
+        FollowupStart::Live => (origin_task.status != boss_protocol::TaskStatus::Archived, false),
+        FollowupStart::Migration => (false, true),
+    };
 
     let new_task = crate::insert_chore_in_tx(
         conn,
@@ -250,8 +290,8 @@ pub(crate) fn create_followup_in_tx(
             .product_id(origin_task.product_id.clone())
             .name(name)
             .maybe_description(Some(description))
-            .autostart(origin_task.status != boss_protocol::TaskStatus::Archived)
-            .deferred(false)
+            .autostart(autostart)
+            .deferred(deferred)
             .created_via(created_via)
             .force_duplicate(true)
             .maybe_priority(Some(crate::critical_priority::inherited_priority(
@@ -305,6 +345,19 @@ pub(crate) fn convert_attention_in_tx(
     pending: Option<&mut crate::event_publish::PendingEvents>,
     attention_id: &str,
 ) -> Result<(WorkAttentionItem, Task)> {
+    convert_attention_in_tx_with_start(conn, pending, attention_id, FollowupStart::Live)
+}
+
+/// Convert an open `deferred_scope` row with an explicit [`FollowupStart`].
+/// The live UI/CLI conversion path keeps [`FollowupStart::Live`]; the data
+/// migration uses [`FollowupStart::Migration`] so historical rows land held
+/// for owner review instead of becoming dispatchable together.
+fn convert_attention_in_tx_with_start(
+    conn: &Connection,
+    pending: Option<&mut crate::event_publish::PendingEvents>,
+    attention_id: &str,
+    start: FollowupStart,
+) -> Result<(WorkAttentionItem, Task)> {
     let attention = crate::query_attention_item(conn, attention_id)?
         .with_context(|| format!("unknown attention item: {attention_id}"))?;
     if attention.kind != DEFERRED_SCOPE_ATTENTION_KIND {
@@ -329,7 +382,7 @@ pub(crate) fn convert_attention_in_tx(
         .map(|parsed| parsed.marker_line)
         .unwrap_or_else(|| attention.body_markdown.clone());
 
-    let new_task = create_followup_in_tx(conn, pending, execution_id, attention_id, &marker_line)?;
+    let new_task = create_followup_in_tx_with_start(conn, pending, execution_id, attention_id, &marker_line, start)?;
 
     let now = crate::now_string();
     conn.execute(
@@ -345,6 +398,11 @@ pub(crate) fn convert_attention_in_tx(
 
 /// Migrate all existing unresolved (`status = 'open'`) `deferred_scope`
 /// attention rows into engine-owned follow-up work items.
+///
+/// This is a data migration, not a live declaration: it can convert years of
+/// history in one startup, so every item is created held for owner review
+/// ([`FollowupStart::Migration`] — Backlog, autostart off, deferred), never
+/// dispatchable by the migration or the reconcile pass that follows it.
 pub(crate) fn migrate_open_attentions(conn: &Connection) -> Result<()> {
     let ids: Vec<String> = {
         let mut stmt = conn.prepare(
@@ -363,7 +421,7 @@ pub(crate) fn migrate_open_attentions(conn: &Connection) -> Result<()> {
     };
     for id in ids {
         conn.execute_batch("SAVEPOINT migrate_deferred_scope_row")?;
-        match convert_attention_in_tx(conn, None, &id) {
+        match convert_attention_in_tx_with_start(conn, None, &id, FollowupStart::Migration) {
             Ok(_) => conn.execute_batch("RELEASE migrate_deferred_scope_row")?,
             Err(error) => {
                 conn.execute_batch("ROLLBACK TO migrate_deferred_scope_row; RELEASE migrate_deferred_scope_row")?;

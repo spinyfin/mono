@@ -1760,17 +1760,44 @@ mod tests {
                     .build(),
             )
             .unwrap();
-        let attn = db
-            .create_attention_item(boss_protocol::CreateAttentionItemInput {
-                execution_id: Some(exec.id.clone()),
+        let file_attention = |db: &crate::WorkDb, execution_id: &str, summary: &str| {
+            db.create_attention_item(boss_protocol::CreateAttentionItemInput {
+                execution_id: Some(execution_id.to_owned()),
                 work_item_id: None,
                 kind: boss_engine_storage_values::attention_kinds::DEFERRED_SCOPE_ATTENTION_KIND.into(),
                 status: None,
                 title: "Worker deferred scope".into(),
-                body_markdown: "```\n[deferred-scope] summary=\"Remaining geometry\" reason=\"Split PR\"\n```".into(),
+                body_markdown: format!("[deferred-scope] summary=\"{summary}\" reason=\"Split PR\""),
                 resolved_at: None,
             })
+            .unwrap()
+        };
+        // Three historical rows on an unfinished origin, plus one whose
+        // origin already merged — the common incident shape, where most
+        // migrated items had no chain left to gate them.
+        let open_attentions = [
+            file_attention(&db, &exec.id, "Remaining geometry"),
+            file_attention(&db, &exec.id, "Second historical gap"),
+            file_attention(&db, &exec.id, "Third historical gap"),
+        ];
+        let merged_origin = db
+            .create_chore(
+                boss_protocol::CreateChoreInput::builder()
+                    .product_id(&product.id)
+                    .name("Already merged origin")
+                    .build(),
+            )
             .unwrap();
+        let merged_exec = db
+            .create_execution(
+                boss_protocol::CreateExecutionInput::builder()
+                    .work_item_id(&merged_origin.id)
+                    .kind(boss_protocol::ExecutionKind::ChoreImplementation)
+                    .repo_remote_url(crate::test_support::TEST_REPO_REMOTE_URL)
+                    .build(),
+            )
+            .unwrap();
+        let merged_attention = file_attention(&db, &merged_exec.id, "Post-merge historical gap");
         let bad_origin = db
             .create_chore(
                 boss_protocol::CreateChoreInput::builder()
@@ -1813,6 +1840,8 @@ mod tests {
                 [&origin.id],
             )
             .unwrap();
+            conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&merged_origin.id])
+                .unwrap();
             conn.execute(
                 "DELETE FROM schema_migrations WHERE id = ?1",
                 [crate::deferred_scope::MIGRATE_ATTENTIONS_ID],
@@ -1825,20 +1854,104 @@ mod tests {
         let still_open = upgraded.get_attention_item(&bad_attention.id).unwrap();
         assert_eq!(still_open.status, "open");
         assert!(still_open.converted_task_id.is_none());
-        let updated_attn = upgraded.get_attention_item(&attn.id).unwrap();
-        assert_eq!(updated_attn.status, "converted");
-        let followup_id = updated_attn.converted_task_id.expect("converted_task_id must be set");
-        let (boss_protocol::WorkItem::Task(followup) | boss_protocol::WorkItem::Chore(followup)) =
-            upgraded.get_work_item(&followup_id).unwrap()
-        else {
-            panic!("expected converted follow-up task");
-        };
-        assert!(followup.autostart, "migrated follow-up must autostart");
-        assert_eq!(followup.status, boss_protocol::TaskStatus::Blocked);
-        assert_eq!(followup.blocked_reason.as_deref(), Some("dependency"));
-        assert!(followup.name.contains("Remaining geometry"));
-        assert!(followup.description.contains("Split PR"));
-        assert!(followup.description.contains("pull/999"));
+
+        // Every migratable historical row converts to a held item: autostart
+        // off and the deferred/awaiting-approval hold on, with zero executions
+        // created up front — including the row whose origin already merged.
+        let mut migrated = Vec::new();
+        for attention in open_attentions.iter().chain([&merged_attention]) {
+            let updated = upgraded.get_attention_item(&attention.id).unwrap();
+            assert_eq!(updated.status, "converted");
+            let followup_id = updated.converted_task_id.expect("converted_task_id must be set");
+            let (boss_protocol::WorkItem::Task(followup) | boss_protocol::WorkItem::Chore(followup)) =
+                upgraded.get_work_item(&followup_id).unwrap()
+            else {
+                panic!("expected converted follow-up task");
+            };
+            assert!(
+                !followup.autostart,
+                "migrated follow-up must start held with autostart off"
+            );
+            assert!(
+                followup.deferred,
+                "migrated follow-up must use the deferred Backlog hold"
+            );
+            assert!(
+                upgraded.list_executions(Some(&followup.id)).unwrap().is_empty(),
+                "the migration must not create an execution for {}",
+                followup.id
+            );
+            migrated.push(followup);
+        }
+        assert_eq!(migrated.len(), 4);
+        // The unfinished origin still gates its converted rows.
+        assert_eq!(migrated[0].status, boss_protocol::TaskStatus::Blocked);
+        assert_eq!(migrated[0].blocked_reason.as_deref(), Some("dependency"));
+        assert!(migrated[0].name.contains("Remaining geometry"));
+        assert!(migrated[0].description.contains("Split PR"));
+        assert!(migrated[0].description.contains("pull/999"));
+        // A merged origin leaves its row in Backlog (`todo`), still held.
+        assert_eq!(migrated[3].status, boss_protocol::TaskStatus::Todo);
+        assert!(migrated[3].name.contains("Post-merge historical gap"));
+
+        // The ordinary product reconcile that follows startup must not mint an
+        // execution for any held migrated row either.
+        upgraded.reconcile_product_executions(&product.id).unwrap();
+        for followup in &migrated {
+            assert!(
+                upgraded.list_executions(Some(&followup.id)).unwrap().is_empty(),
+                "migrated follow-up {} must stay held through the post-migration reconcile",
+                followup.id
+            );
+        }
+
+        // A live declaration made after the upgrade keeps the origin-gated
+        // autostart behaviour, even after the migration converted history.
+        let live_attention = file_attention(&upgraded, &exec.id, "Live post-upgrade gap");
+        let (_, live_followup) = upgraded
+            .create_task_from_deferred_scope_attention(&live_attention.id)
+            .unwrap();
+        assert!(live_followup.autostart, "live follow-up must autostart");
+        assert!(
+            !live_followup.deferred,
+            "live follow-up must not use the migration hold"
+        );
+        assert_eq!(live_followup.status, boss_protocol::TaskStatus::Blocked);
+        upgraded.reconcile_product_executions(&product.id).unwrap();
+        assert_eq!(
+            upgraded
+                .latest_execution_for_work_item(&live_followup.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            boss_protocol::ExecutionStatus::WaitingDependency,
+            "live follow-up must wait on its unfinished origin"
+        );
+
+        // Once the origin merges, only the live follow-up becomes ready; the
+        // migrated ones remain held for owner review.
+        upgraded
+            .update_work_item(
+                &origin.id,
+                boss_protocol::WorkItemPatch::builder().status("done").build(),
+            )
+            .unwrap();
+        upgraded.reconcile_product_executions(&product.id).unwrap();
+        assert_eq!(
+            upgraded
+                .latest_execution_for_work_item(&live_followup.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            boss_protocol::ExecutionStatus::Ready
+        );
+        for followup in &migrated {
+            assert!(
+                upgraded.list_executions(Some(&followup.id)).unwrap().is_empty(),
+                "migrated follow-up {} must stay held after its origin merges",
+                followup.id
+            );
+        }
         drop(dir);
     }
 }
