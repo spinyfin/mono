@@ -1028,6 +1028,7 @@ pub use merge_conflict_merging::human_reason as human_conflict_stop_reason;
 mod merge_intent;
 mod merge_intent_audit;
 mod merge_intent_continuation;
+pub mod merge_intent_decision;
 mod operator_answer_outcome;
 mod operator_disposition;
 pub mod parking;

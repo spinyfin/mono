@@ -650,14 +650,35 @@ fn stale_ended_intent_covered_by_newer_clean_review_falls_through_to_current_sta
 #[test]
 fn persisted_review_payload_is_bound_to_the_reviewed_head() {
     let db = crate::WorkDb::open_in_memory().unwrap();
-    let mut task = card();
-    intent(&mut task, "needs_review", Some("Review before merging: raw model text"));
-    task.merge_intent.as_mut().unwrap().decided_head_sha = Some("repaired".into());
+    let product = db
+        .create_product(
+            boss_protocol::CreateProductInput::builder()
+                .name("Product")
+                .repo_remote_url("https://github.com/example/repo.git")
+                .build(),
+        )
+        .unwrap();
+    let mut task = db
+        .create_chore(
+            boss_protocol::CreateChoreInput::builder()
+                .product_id(product.id)
+                .name("Change")
+                .description("")
+                .build(),
+        )
+        .unwrap();
+    task.status = TaskStatus::InReview;
+    task.pr_url = Some("https://github.com/example/repo/pull/42".into());
+    intent(&mut task, "active", Some("Review before merging: raw model text"));
+    let task_intent = task.merge_intent.as_mut().unwrap();
+    task_intent.work_item_id = task.id.clone();
+    task_intent.reason = Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION.into());
+    task_intent.decided_head_sha = Some("repaired".into());
     let conn = db.connect().unwrap();
     conn.execute(
         "INSERT INTO merge_intents(id, work_item_id, pr_url, status, decided_head_sha, created_at)
-        VALUES ('request', 'card', 'https://github.com/example/repo/pull/42', 'active', 'repaired', '1')",
-        [],
+        VALUES ('request', ?1, 'https://github.com/example/repo/pull/42', 'active', 'repaired', '1')",
+        [&task.id],
     )
     .unwrap();
     drop(conn);
@@ -673,17 +694,32 @@ fn persisted_review_payload_is_bound_to_the_reviewed_head() {
             .collect(),
         detail: "é".repeat(4000),
     };
-    db.end_merge_intent_after_structured_review("request", "repaired", &review)
+    db.hold_merge_intent_after_structured_review("request", "repaired", &review)
         .unwrap();
-    let stored: String = db
+    let (status, reason, stored): (String, Option<String>, String) = db
         .connect()
         .unwrap()
-        .query_row("SELECT detail FROM merge_intents WHERE id = ?1", ["request"], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT status, reason, detail FROM merge_intents WHERE id = ?1",
+            ["request"],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
         .unwrap();
+    assert_eq!(status, boss_protocol::MERGE_INTENT_ACTIVE);
+    assert_eq!(reason.as_deref(), Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION));
     assert_eq!(stored, format!("Review before merging: {}", review.summary));
     assert!(!stored.contains(&"é".repeat(400)));
+    let decision_chores: i64 = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM tasks
+             WHERE created_via LIKE ?1 AND status = 'blocked'",
+            [format!("merge_intent:decision:{}:%", task.id)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(decision_chores, 1);
     let mut tasks = vec![task];
     attach(&db.connect().unwrap(), &mut tasks, &mut [], &HashMap::new());
     let payload = serde_json::to_value(tasks[0].merge_popover_status.as_ref().unwrap()).unwrap();

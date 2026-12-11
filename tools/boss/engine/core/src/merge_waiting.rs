@@ -8,8 +8,9 @@ use boss_observation_contracts::{
     OpenPrCiStatus, OpenPrMergeability, PrLifecycleProbe, PrLifecycleState, PrReviewState,
 };
 use boss_protocol::{
-    MERGE_INTENT_DETAIL_WAITING_CI_BUDGET_EXHAUSTED, MERGE_INTENT_NEEDS_REVIEW,
-    MERGE_INTENT_REASON_CI_FAILURE_EXHAUSTED, MERGE_INTENT_REASON_NO_DECISION,
+    MERGE_INTENT_DETAIL_WAITING_CI_BUDGET_EXHAUSTED, MERGE_INTENT_INVALIDATED, MERGE_INTENT_NEEDS_REVIEW,
+    MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION, MERGE_INTENT_REASON_CHANGES_REQUESTED,
+    MERGE_INTENT_REASON_CI_FAILURE_EXHAUSTED, MERGE_INTENT_REASON_CI_FIX_DECLINED, MERGE_INTENT_REASON_REMERGE_REFUSED,
 };
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -101,12 +102,17 @@ async fn resume(
     let PrLifecycleState::Open(open) = &probe.state else {
         return Ok(ResumeOutcome::Unchanged);
     };
-    let pause_with_reason = |reason: &'static str, detail: String| -> Result<ResumeOutcome> {
+    let pause = |reason: &'static str, detail: String| -> Result<ResumeOutcome> {
         forget_streaks(&intent.id);
+        let status = if reason == MERGE_INTENT_REASON_CHANGES_REQUESTED {
+            MERGE_INTENT_INVALIDATED
+        } else {
+            MERGE_INTENT_NEEDS_REVIEW
+        };
         let changed = db.end_merge_intent(
             &intent.id,
             &MergeIntentEnd {
-                status: MERGE_INTENT_NEEDS_REVIEW,
+                status,
                 reason,
                 detail: Some(detail),
                 decided_head_sha: probe.head_ref_oid.clone(),
@@ -118,21 +124,27 @@ async fn resume(
             ResumeOutcome::Unchanged
         })
     };
-    let pause =
-        |detail: String| -> Result<ResumeOutcome> { pause_with_reason(MERGE_INTENT_REASON_NO_DECISION, detail) };
     if matches!(probe.review, PrReviewState::ChangesRequested { .. }) {
-        return pause("Merge paused: address the requested review changes, then merge again.".into());
+        return pause(
+            MERGE_INTENT_REASON_CHANGES_REQUESTED,
+            "Merge paused: address the requested review changes, then merge again.".into(),
+        );
     }
     if open.mergeability == OpenPrMergeability::Conflict || matches!(open.ci, OpenPrCiStatus::Failing { .. }) {
         if let Some((reason, detail)) =
             repair_unavailable(db, candidate, probe, matches!(open.ci, OpenPrCiStatus::Failing { .. }))?
         {
-            return pause_with_reason(reason, detail);
+            return pause(reason, detail);
         }
         forget_streaks(&intent.id);
         let held = db.hold_merge_intent_for_repair(&intent.id)?;
         if open.mergeability == OpenPrMergeability::Conflict {
-            return match hand_conflict_to_resolution(db, candidate, probe.base_ref_name.as_deref())? {
+            return match hand_conflict_to_resolution(
+                db,
+                candidate,
+                probe.base_ref_name.as_deref(),
+                probe.head_ref_oid.as_deref(),
+            )? {
                 ResumeOutcome::Unchanged if held => Ok(ResumeOutcome::Progressed),
                 outcome => Ok(outcome),
             };
@@ -171,7 +183,10 @@ async fn resume(
                 ResumeOutcome::Unchanged
             });
         }
-        return pause("Merge paused: the PR changed. Review the new commits, then merge again.".into());
+        return pause(
+            MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
+            "Merge paused: the PR changed. Review the new commits, then merge again.".into(),
+        );
     }
     if open.mergeability != OpenPrMergeability::Clean || open.ci != OpenPrCiStatus::Clean {
         return Ok(ResumeOutcome::Unchanged);
@@ -179,13 +194,22 @@ async fn resume(
     // Definite refusals pause now with a plain-language reason.
     let state = probe.raw_merge_state_status.to_ascii_uppercase();
     if state == "BEHIND" {
-        return pause(format!("Merge paused: {}", MergeFailure::BehindBase));
+        return pause(
+            MERGE_INTENT_REASON_REMERGE_REFUSED,
+            format!("Merge paused: {}", MergeFailure::BehindBase),
+        );
     }
     if state == "DRAFT" {
-        return pause(format!("Merge paused: {}", MergeFailure::Draft));
+        return pause(
+            MERGE_INTENT_REASON_REMERGE_REFUSED,
+            format!("Merge paused: {}", MergeFailure::Draft),
+        );
     }
     if probe.review == PrReviewState::Required {
-        return pause(format!("Merge paused: {}", MergeFailure::ReviewRequired));
+        return pause(
+            MERGE_INTENT_REASON_REMERGE_REFUSED,
+            format!("Merge paused: {}", MergeFailure::ReviewRequired),
+        );
     }
     // mergeStateStatus can stay BLOCKED/UNKNOWN briefly after required checks
     // turn green. Wait a bounded number of sweeps, then ask GitHub anyway so
@@ -249,9 +273,10 @@ async fn resume(
         }
         // The poller saw checks pass and a ready merge state, but GitHub's
         // merge command still reported pending required checks.
-        Err(err) if err.is::<WaitingForChecks>() => {
-            pause("Merge paused: GitHub still reports pending checks after they passed. Check the PR on GitHub, then merge again.".into())
-        }
+        Err(err) if err.is::<WaitingForChecks>() => pause(
+            MERGE_INTENT_REASON_REMERGE_REFUSED,
+            "Merge paused: GitHub still reports pending checks after they passed. Check the PR on GitHub, then merge again.".into(),
+        ),
         // GitHub refused with an unclassified error and a fresh probe still
         // read `mergeable == UNKNOWN`: keep the request standing across a
         // bounded number of unsettled sweeps so a subsequent `CONFLICTING`
@@ -264,7 +289,10 @@ async fn resume(
                 s.unsettled
             });
             if unsettled > UNSETTLED_SWEEP_LIMIT {
-                return pause("Merge paused: GitHub has not finished checking mergeability.".into());
+                return pause(
+                    MERGE_INTENT_REASON_REMERGE_REFUSED,
+                    "Merge paused: GitHub has not finished checking mergeability.".into(),
+                );
             }
             tracing::info!(
                 work_item_id = %candidate.work_item_id,
@@ -283,12 +311,17 @@ async fn resume(
         {
             let is_ci_failure = matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::FailedChecks));
             if let Some((reason, detail)) = repair_unavailable(db, candidate, probe, is_ci_failure)? {
-                return pause_with_reason(reason, detail);
+                return pause(reason, detail);
             }
             forget_streaks(&intent.id);
             let held = db.hold_merge_intent_for_repair(&intent.id)?;
             if matches!(err.downcast_ref::<MergeFailure>(), Some(MergeFailure::Conflict)) {
-                match hand_conflict_to_resolution(db, candidate, probe.base_ref_name.as_deref())? {
+                match hand_conflict_to_resolution(
+                    db,
+                    candidate,
+                    probe.base_ref_name.as_deref(),
+                    probe.head_ref_oid.as_deref(),
+                )? {
                     ResumeOutcome::Unchanged if held => Ok(ResumeOutcome::Progressed),
                     outcome => Ok(outcome),
                 }
@@ -317,7 +350,12 @@ async fn resume(
                 )
             ) =>
         {
-            pause(format!("Merge paused: {err}"))
+            let reason = match err.downcast_ref::<MergeFailure>() {
+                Some(MergeFailure::ChangesRequested) => MERGE_INTENT_REASON_CHANGES_REQUESTED,
+                Some(MergeFailure::HeadChanged) => MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
+                _ => MERGE_INTENT_REASON_REMERGE_REFUSED,
+            };
+            pause(reason, format!("Merge paused: {err}"))
         }
         // Probe and required-check failures can be transient, so preserve approval
         // through the same bounded retry window as merge-command transport errors.
@@ -328,6 +366,7 @@ async fn resume(
             });
             if refusals >= UNCLASSIFIED_REFUSAL_LIMIT {
                 return pause(
+                    MERGE_INTENT_REASON_REMERGE_REFUSED,
                     "Merge paused: GitHub kept refusing this merge. Check the PR on GitHub, then merge again.".into(),
                 );
             }
@@ -345,7 +384,7 @@ fn repair_unavailable(
 ) -> Result<Option<(&'static str, String)>> {
     if crate::ci_watch::auto_pr_maintenance_disabled(db, candidate, &probe.labels) {
         return Ok(Some((
-            MERGE_INTENT_REASON_NO_DECISION,
+            MERGE_INTENT_REASON_CI_FIX_DECLINED,
             "Merge paused: automatic PR repairs are disabled. Fix the PR, then merge again.".into(),
         )));
     }
@@ -356,7 +395,7 @@ fn repair_unavailable(
         )?
     {
         return Ok(Some((
-            MERGE_INTENT_REASON_NO_DECISION,
+            MERGE_INTENT_REASON_CI_FIX_DECLINED,
             "Merge paused: automatic CI repairs were stopped for this commit. Fix the PR, then merge again.".into(),
         )));
     }
@@ -380,6 +419,7 @@ fn hand_conflict_to_resolution(
     db: &WorkDb,
     candidate: &PendingMergeCheck,
     base_branch: Option<&str>,
+    head_sha: Option<&str>,
 ) -> Result<ResumeOutcome> {
     if db.merge_conflict_resolution_requested(&candidate.work_item_id, &candidate.pr_url)? {
         return Ok(ResumeOutcome::Unchanged);
@@ -391,6 +431,7 @@ fn hand_conflict_to_resolution(
         &crate::merge_conflict_handoff::ConflictEvidence {
             confirmed: true,
             base_branch,
+            head_sha,
         },
     );
     if handoff.is_none() {

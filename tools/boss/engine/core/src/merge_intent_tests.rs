@@ -28,9 +28,9 @@ use boss_execution_contracts::NoopExecutionPublisher;
 use boss_protocol::{
     CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_MERGE_CONFLICT_PREFIX, ExecutionKind, MERGE_BLOCKING_KIND_CONFLICT,
     MERGE_BLOCKING_KIND_MERGE_BLOCKED, MERGE_INTENT_ACTIVE, MERGE_INTENT_INVALIDATED, MERGE_INTENT_NEEDS_REVIEW,
-    MERGE_INTENT_REASON_NO_DECISION, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
-    MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, ProposalKind, ProposalState, QueueCiEvidence, QueueCiRun,
-    RunDoneOutcome, RunDoneProposalPayload, WorkExecution,
+    MERGE_INTENT_REASON_AWAITING_OWNER_DECISION, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
+    MERGE_INTENT_REASON_OWNER_DECLINED, MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, OperatorAnswer, ProposalKind,
+    ProposalState, QueueCiEvidence, QueueCiRun, RunDoneOutcome, RunDoneProposalPayload, WorkExecution,
 };
 use boss_work_db::test_support::TraceLog;
 use std::sync::Mutex;
@@ -140,6 +140,13 @@ fn returned(outcome: Outcome) -> MergeIntentEnd {
     }
 }
 
+fn asked_owner(outcome: Outcome) -> (Option<String>, String) {
+    match outcome {
+        Outcome::AskOwner { head, detail } => (head, detail),
+        other => panic!("expected an owner confirmation decision, got {other:?}"),
+    }
+}
+
 fn remerged(outcome: Outcome) -> (String, RemergeBasis) {
     match outcome {
         Outcome::Remerge { head, basis } => (head, basis),
@@ -169,27 +176,28 @@ fn an_owed_fix_is_waited_for_whatever_the_heads_say() {
 }
 
 #[test]
-fn an_owed_fix_that_is_never_started_returns_to_review() {
+fn an_owed_fix_that_is_never_started_asks_owner_rather_than_dropping_silently() {
     let stale = MergeIntentRemediation {
         fix_owed: true,
         fix_owed_age_secs: Some(FIX_OWED_GIVE_UP_AFTER_SECS),
         ..Default::default()
     };
-    let end = returned(decide(&intent(Some(APPROVED)), Some(APPROVED), direct(stale)));
-    assert_eq!(end.status, MERGE_INTENT_NEEDS_REVIEW);
-    assert_eq!(end.reason, MERGE_INTENT_REASON_NO_DECISION);
-    assert!(end.detail.unwrap().contains("no CI fix was started"));
+    let (head, detail) = asked_owner(decide(&intent(Some(APPROVED)), Some(APPROVED), direct(stale)));
+    assert_eq!(head.as_deref(), Some(APPROVED));
+    assert!(detail.contains("no CI fix was started"));
     let earlier_attempt = MergeIntentRemediation {
         fix_owed: true,
         fix_owed_age_secs: Some(FIX_OWED_GIVE_UP_AFTER_SECS),
         ci_fixes: 1,
         conflict_resolutions: 0,
     };
-    let end = returned(decide(&intent(Some(APPROVED)), Some(APPROVED), direct(earlier_attempt)));
+    let (head, detail) = asked_owner(decide(&intent(Some(APPROVED)), Some(APPROVED), direct(earlier_attempt)));
     assert_eq!(
-        end.status, MERGE_INTENT_NEEDS_REVIEW,
+        head.as_deref(),
+        Some(APPROVED),
         "an earlier attempt does not satisfy the obligation"
     );
+    assert!(detail.contains("no CI fix was started"));
 }
 
 #[test]
@@ -233,7 +241,7 @@ fn a_request_is_merged_again_only_so_many_times() {
 }
 
 #[test]
-fn a_product_the_engine_cannot_merge_for_returns_to_review_as_before() {
+fn a_product_the_engine_cannot_merge_for_returns_to_review() {
     for remediation in [fixes(0, 0), fixes(1, 0)] {
         let end = returned(decide(&intent(Some(APPROVED)), Some(APPROVED), trunk(remediation)));
         assert_eq!(end.status, MERGE_INTENT_LAPSED);
@@ -254,11 +262,17 @@ fn an_accounted_repair_is_compared_even_when_the_engine_cannot_merge() {
 }
 
 #[test]
-fn a_head_that_cannot_be_compared_is_never_treated_as_unchanged() {
-    for (approved, current) in [(None, Some(FIXED)), (Some(APPROVED), None), (None, None)] {
-        let end = returned(decide(&intent(approved), current, direct(fixes(1, 0))));
-        assert_eq!(end.status, MERGE_INTENT_NEEDS_REVIEW);
-        assert_eq!(end.reason, MERGE_INTENT_REASON_NO_DECISION);
+fn a_head_that_cannot_be_compared_waits_for_observation_or_asks_owner() {
+    let (head, detail) = asked_owner(decide(&intent(None), Some(FIXED), direct(fixes(1, 0))));
+    assert_eq!(head.as_deref(), Some(FIXED));
+    assert!(detail.contains("could not be confirmed unchanged"));
+
+    for approved in [Some(APPROVED), None] {
+        assert_eq!(
+            decide(&intent(approved), None, direct(fixes(1, 0))),
+            Outcome::Wait,
+            "transiently missing current_head must keep the intent waiting"
+        );
     }
 }
 
@@ -362,6 +376,18 @@ impl Fixture {
             &EquivalentReview,
         )
         .await;
+    }
+
+    fn open_decision_chores(&self) -> Vec<Task> {
+        let tree = self.db.get_work_tree(&self.candidate.product_id).unwrap();
+        tree.chores
+            .into_iter()
+            .filter(|c| {
+                crate::work::merge_intent_decision::is_merge_intent_decision_item(c)
+                    && c.status == crate::work::TaskStatus::Blocked
+                    && c.blocked_reason.as_deref() == Some("awaiting_operator_answer")
+            })
+            .collect()
     }
 
     /// A merge request for `head` that GitHub accepted a moment ago, so
@@ -613,7 +639,7 @@ async fn a_needs_review_card_stays_ready_with_an_informational_label() {
         &intent.id,
         &MergeIntentEnd {
             status: MERGE_INTENT_NEEDS_REVIEW,
-            reason: MERGE_INTENT_REASON_NO_DECISION,
+            reason: MERGE_INTENT_REASON_OWNER_DECLINED,
             detail: Some("Review the change, then merge again.".to_owned()),
             decided_head_sha: Some(APPROVED.to_owned()),
         },
@@ -1062,11 +1088,31 @@ async fn a_stale_owed_fix_with_no_attempt_ends_in_review() {
         )
         .unwrap();
     f.settle().await;
-    assert!(f.standing().is_none());
-    let shown = f.on_card().unwrap();
-    assert_eq!(shown.status, MERGE_INTENT_NEEDS_REVIEW);
-    assert_eq!(shown.reason.as_deref(), Some(MERGE_INTENT_REASON_NO_DECISION));
-    assert!(shown.detail.unwrap().contains("no CI fix was started"));
+    let standing = f.standing().expect("intent stays held awaiting owner decision");
+    assert_eq!(
+        standing.reason.as_deref(),
+        Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+    );
+    assert!(standing.detail.as_deref().unwrap().contains("no CI fix was started"));
+    let open = f.open_decision_chores();
+    assert_eq!(open.len(), 1);
+    let decision_id = open[0].id.clone();
+
+    // Repeated settle passes without an answer must preserve the active intent
+    // and open question without ending or remerging.
+    for _ in 0..2 {
+        f.settle().await;
+        let still_standing = f.standing().expect("unanswered hold must survive later settles");
+        assert_eq!(still_standing.id, standing.id);
+        assert_eq!(
+            still_standing.reason.as_deref(),
+            Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+        );
+        let still_open = f.open_decision_chores();
+        assert_eq!(still_open.len(), 1);
+        assert_eq!(still_open[0].id, decision_id);
+        assert!(f.github.merges().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -1164,8 +1210,116 @@ async fn a_stale_owed_fix_ends_even_after_an_earlier_ci_attempt_finished() {
     assert_eq!(remediation.ci_fixes, 1, "the earlier attempt postdates the request");
     assert!(remediation.fix_owed, "no attempt was minted for the dequeue");
     f.settle().await;
-    assert!(f.standing().is_none());
-    assert_eq!(f.on_card().unwrap().status, MERGE_INTENT_NEEDS_REVIEW);
+    let standing = f.standing().expect("intent stays held awaiting owner decision");
+    assert_eq!(
+        standing.reason.as_deref(),
+        Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+    );
+    let open = f.open_decision_chores();
+    assert_eq!(open.len(), 1);
+    let decision_id = open[0].id.clone();
+
+    // Repeated settle passes without an answer must keep the hold and open question.
+    for _ in 0..2 {
+        f.settle().await;
+        let still_standing = f.standing().expect("unanswered hold must survive later settles");
+        assert_eq!(still_standing.id, standing.id);
+        assert_eq!(
+            still_standing.reason.as_deref(),
+            Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+        );
+        let still_open = f.open_decision_chores();
+        assert_eq!(still_open.len(), 1);
+        assert_eq!(still_open[0].id, decision_id);
+        assert!(f.github.merges().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_stale_owed_fix_hold_survives_repeated_settles_with_prior_same_head_repair() {
+    let f = fixture(APPROVED);
+    let id = &f.candidate.work_item_id;
+    f.db.record_merge_intent(id, PR, Some(APPROVED)).unwrap();
+    // An earlier successful CI repair on the same head (`APPROVED`) accounts for
+    // `APPROVED`, before a later failed-checks dequeue leaves an unfulfilled owed fix.
+    let earlier =
+        f.db.insert_ci_remediation(
+            CiRemediationInsertInput::builder()
+                .product_id(&f.candidate.product_id)
+                .work_item_id(id)
+                .pr_url(PR)
+                .pr_number(42)
+                .head_branch("feature")
+                .head_sha_at_trigger(APPROVED)
+                .attempt_kind("fix")
+                .consumes_budget(1)
+                .failed_checks("[]")
+                .failure_kind("pr_branch_ci")
+                .build(),
+        )
+        .unwrap()
+        .unwrap();
+    f.db.mark_ci_remediation_succeeded(&earlier.id, Some(APPROVED)).unwrap();
+    f.db.note_merge_intent_left_queue_at_head(
+        id,
+        PR,
+        "failed_checks",
+        boss_engine_utils::epoch_time::now_epoch_secs() - 800,
+        None,
+    )
+    .unwrap();
+    let conn = f.db.connect().unwrap();
+    conn.execute(
+        "UPDATE merge_intents
+         SET created_at = CAST(CAST(strftime('%s','now') AS INTEGER) - 2000 AS TEXT),
+             fix_owed_since = CAST(CAST(strftime('%s','now') AS INTEGER) - 700 AS TEXT),
+             last_dequeue_at = CAST(strftime('%s','now') AS INTEGER) - 1800
+         WHERE work_item_id = ?1 AND status = 'active'",
+        [id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE ci_remediations
+         SET created_at = CAST(CAST(strftime('%s','now') AS INTEGER) - 1500 AS TEXT),
+             finished_at = CAST(CAST(strftime('%s','now') AS INTEGER) - 1400 AS TEXT)
+         WHERE id = ?1",
+        [&earlier.id],
+    )
+    .unwrap();
+    drop(conn);
+
+    let standing = f.standing().unwrap();
+    assert!(
+        f.db.merge_intent_repaired_head(&standing, APPROVED).unwrap(),
+        "prior same-head successful repair must account for APPROVED"
+    );
+
+    f.settle().await;
+    let held = f.standing().expect("intent stays held awaiting owner decision");
+    assert_eq!(held.id, standing.id);
+    assert_eq!(
+        held.reason.as_deref(),
+        Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+    );
+    let open = f.open_decision_chores();
+    assert_eq!(open.len(), 1);
+    let decision_id = open[0].id.clone();
+    assert!(f.github.merges().is_empty());
+
+    // Without an answer, later settle passes must NOT remerge or retire the question.
+    for _ in 0..2 {
+        f.settle().await;
+        let still_held = f.standing().expect("hold must not end or remerge without answer");
+        assert_eq!(still_held.id, standing.id);
+        assert_eq!(
+            still_held.reason.as_deref(),
+            Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+        );
+        let still_open = f.open_decision_chores();
+        assert_eq!(still_open.len(), 1);
+        assert_eq!(still_open[0].id, decision_id);
+        assert!(f.github.merges().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -1725,12 +1879,17 @@ async fn skipped_ai_review_defers_to_the_semantic_review_decision() {
     assert!(f.github.merges().is_empty());
     let shown = f.on_card().unwrap();
     assert_eq!(shown.id, requested.id);
-    assert_eq!(shown.status, MERGE_INTENT_NEEDS_REVIEW);
+    assert_eq!(shown.status, MERGE_INTENT_ACTIVE);
+    assert_eq!(
+        shown.reason.as_deref(),
+        Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+    );
     assert_eq!(shown.decided_head_sha.as_deref(), Some(FIXED));
     assert_eq!(
         shown.detail.as_deref(),
-        Some("Review before merging: The conflict fix needs your review before merging.")
+        Some("Review before merging: src/feature.rs: changes enrollment")
     );
+    assert_eq!(f.open_decision_chores().len(), 1);
     let (class, detail): (Option<String>, String) =
         f.db.connect()
             .unwrap()
@@ -1740,11 +1899,8 @@ async fn skipped_ai_review_defers_to_the_semantic_review_decision() {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-    assert_eq!(class, None);
-    assert_eq!(
-        serde_json::from_str::<boss_protocol::MergeRepairReview>(&detail).unwrap(),
-        boss_protocol::MergeRepairReview::fallback("src/feature.rs: changes enrollment")
-    );
+    assert_eq!(class.as_deref(), Some("awaiting_decision"));
+    assert_eq!(detail, "src/feature.rs: changes enrollment");
     settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
     assert_eq!(review.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
@@ -2069,25 +2225,15 @@ async fn a_conflict_fix_that_changes_authored_lines_needs_review_naming_files() 
     settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
     assert!(f.github.merges().is_empty());
     let shown = f.on_card().unwrap();
-    assert_eq!(shown.status, MERGE_INTENT_NEEDS_REVIEW);
+    assert_eq!(shown.status, MERGE_INTENT_ACTIVE);
     assert_eq!(
-        shown.detail.as_deref(),
-        Some("Review before merging: The conflict fix needs your review before merging.")
+        shown.reason.as_deref(),
+        Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
     );
-    let stored: String =
-        f.db.connect()
-            .unwrap()
-            .query_row(
-                "SELECT detail FROM merge_intent_review_attempts WHERE intent_id = ?1 AND head_sha = ?2",
-                rusqlite::params![shown.id, FIXED],
-                |row| row.get(0),
-            )
-            .unwrap();
-    let detail = serde_json::from_str::<boss_protocol::MergeRepairReview>(&stored)
-        .unwrap()
-        .detail;
+    let detail = shown.detail.unwrap();
     assert!(detail.contains("src/feature.rs"), "{detail}");
     assert!(detail.contains("Enrolls every driver"), "{detail}");
+    assert_eq!(f.open_decision_chores().len(), 1);
 }
 
 /// A request withdrawn while GitHub is being called must not leave a
@@ -2183,12 +2329,17 @@ async fn repair_review_failure_backs_off_and_ends_after_three_attempts() {
         }
     }
     assert!(f.github.merges().is_empty());
-    assert!(f.standing().is_none());
-    let shown = f.on_card().unwrap();
-    assert_eq!(shown.status, MERGE_INTENT_NEEDS_REVIEW);
-    let detail = shown.detail.unwrap();
+    let held = f
+        .standing()
+        .expect("intent stays held awaiting owner decision instead of ending silently");
+    assert_eq!(
+        held.reason.as_deref(),
+        Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+    );
+    let detail = held.detail.unwrap();
     assert!(detail.contains("failed three times"));
     assert!(detail.contains("failed to fetch the approved head"));
+    assert_eq!(f.open_decision_chores().len(), 1);
     assert!(settle(&f.db, &f.candidate, &f.github, &review).await.unwrap().is_none());
     assert!(f.github.merges().is_empty());
     assert_eq!(review.0.load(std::sync::atomic::Ordering::SeqCst), 3);
@@ -2201,7 +2352,7 @@ async fn repair_review_failure_backs_off_and_ends_after_three_attempts() {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-    assert_eq!(row, (3, "transient".into()));
+    assert_eq!(row, (3, "awaiting_decision".into()));
 }
 
 #[tokio::test]
@@ -2379,51 +2530,58 @@ async fn semantic_review_ends_definitive_failures_and_remembers_exact_head_appro
             }
             Decision::StructuredNeedsReview(finding) => {
                 assert!(f.github.merges().is_empty());
-                assert!(f.standing().is_none());
-                let shown = f.on_card().unwrap();
+                let held = f
+                    .standing()
+                    .expect("structured repair review hold must keep the intent and ask the owner");
                 assert_eq!(
-                    shown.detail.as_deref(),
+                    held.reason.as_deref(),
+                    Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+                );
+                assert_eq!(
+                    held.detail.as_deref(),
                     Some(format!("Review before merging: {}", finding.summary).as_str())
                 );
-                let stored: String =
+                assert_eq!(
+                    f.open_decision_chores().len(),
+                    1,
+                    "a plain-language owner decision chore must be raised for structured review"
+                );
+                let (error_class, stored): (Option<String>, String) =
                     f.db.connect()
                         .unwrap()
                         .query_row(
-                            "SELECT detail FROM merge_intent_review_attempts WHERE intent_id = ?1 AND head_sha = ?2",
-                            rusqlite::params![shown.id, FIXED],
-                            |row| row.get(0),
+                            "SELECT error_class, detail FROM merge_intent_review_attempts WHERE intent_id = ?1 AND head_sha = ?2",
+                            rusqlite::params![held.id, FIXED],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
                         )
                         .unwrap();
+                assert_eq!(error_class, None);
                 assert_eq!(
                     serde_json::from_str::<boss_protocol::MergeRepairReview>(&stored).unwrap(),
                     finding
                 );
+                // Re-running settle on the same head is idempotent (no duplicate model call or chore).
                 settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
+                assert_eq!(f.open_decision_chores().len(), 1);
             }
             Decision::NeedsReview(detail) => {
                 assert!(f.github.merges().is_empty());
-                assert!(f.standing().is_none());
-                let shown = f.on_card().unwrap();
+                let held = f
+                    .standing()
+                    .expect("repair review hold must keep the intent and ask the owner");
                 assert_eq!(
-                    shown.detail.as_deref(),
-                    Some("Review before merging: The conflict fix needs your review before merging.")
+                    held.reason.as_deref(),
+                    Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
                 );
-                let stored: String =
-                    f.db.connect()
-                        .unwrap()
-                        .query_row(
-                            "SELECT detail FROM merge_intent_review_attempts WHERE intent_id = ?1 AND head_sha = ?2",
-                            rusqlite::params![shown.id, FIXED],
-                            |row| row.get(0),
-                        )
-                        .unwrap();
+                assert!(held.detail.unwrap().contains(&detail));
                 assert_eq!(
-                    serde_json::from_str::<boss_protocol::MergeRepairReview>(&stored)
-                        .unwrap()
-                        .detail,
-                    detail
+                    f.open_decision_chores().len(),
+                    1,
+                    "a plain-language owner decision chore must be raised"
                 );
+                // Re-running settle on the same head is idempotent (no duplicate model call or chore).
                 settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
+                assert_eq!(f.open_decision_chores().len(), 1);
             }
         }
         assert_eq!(review.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -2431,22 +2589,23 @@ async fn semantic_review_ends_definitive_failures_and_remembers_exact_head_appro
 }
 
 #[tokio::test]
-async fn definitive_repair_review_rolls_back_if_ending_the_request_fails() {
+async fn definitive_repair_review_rolls_back_if_holding_the_request_fails() {
     let f = fixture(APPROVED);
     let request = f.request_accepted(APPROVED);
     f.db.claim_merge_repair_review(&request.id, FIXED).unwrap();
     f.db.connect()
         .unwrap()
         .execute_batch(
-            "CREATE TRIGGER fail_review_end BEFORE UPDATE ON merge_intents
-         WHEN NEW.status = 'needs_review' BEGIN SELECT RAISE(ABORT, 'end failed'); END;",
+            "CREATE TRIGGER fail_review_hold BEFORE UPDATE ON merge_intents
+         WHEN NEW.reason = 'awaiting_owner_decision' BEGIN SELECT RAISE(ABORT, 'hold failed'); END;",
         )
         .unwrap();
     let err =
-        f.db.end_merge_intent_after_review(&request.id, FIXED, "src/feature.rs: behavior changed")
+        f.db.hold_merge_intent_after_review(&request.id, FIXED, "src/feature.rs: behavior changed")
             .unwrap_err();
-    assert!(err.to_string().contains("end failed"));
+    assert!(err.to_string().contains("hold failed"));
     assert_eq!(f.standing().unwrap().detail, request.detail);
+    assert!(f.open_decision_chores().is_empty());
     let detail: Option<String> =
         f.db.connect()
             .unwrap()
@@ -2456,10 +2615,167 @@ async fn definitive_repair_review_rolls_back_if_ending_the_request_fails() {
                 |row| row.get(0),
             )
             .unwrap();
-    assert_eq!(
-        detail, None,
-        "the review decision must roll back with the failed ending"
-    );
+    assert_eq!(detail, None, "the review decision must roll back with the failed hold");
+}
+
+#[tokio::test]
+async fn repair_review_hold_raises_owner_decision_and_clears_or_continues_across_later_heads_and_answers() {
+    use boss_engine_merge_intent_review::Decision;
+
+    struct PerHeadReview {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl boss_engine_merge_intent_review::RepairReview for PerHeadReview {
+        async fn assess(
+            &self,
+            _: &str,
+            approved: &str,
+            repaired: &str,
+        ) -> Result<Decision, boss_engine_merge_intent_review::TransientFailure> {
+            assert_eq!(approved, APPROVED);
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if repaired == FIXED {
+                Ok(Decision::NeedsReview("removed two assertions from test suite".into()))
+            } else {
+                Ok(Decision::Equivalent("restored test suite assertions".into()))
+            }
+        }
+    }
+
+    // 1. Sequence A (mono#4027 head progression): repair 1 (`FIXED`) weakens tests ->
+    //    raises owner decision chore & shows `merge_blocked` on `FIXED` (never `no_decision`);
+    //    later repair 2 (`RESOLVED`) restores tests -> retires stale `FIXED` decision chore,
+    //    clears `merge_blocked`, re-evaluates `APPROVED -> RESOLVED`, and merges automatically!
+    {
+        let f = fixture(APPROVED);
+        let requested = f.request_accepted(APPROVED);
+        f.attempt_ended();
+        let repair_1 = conflict_attempt(&f, APPROVED, "main");
+        f.db.mark_conflict_resolution_succeeded(&repair_1, Some(FIXED)).unwrap();
+        f.probe(FIXED, "success");
+
+        let review = PerHeadReview {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
+        assert!(f.github.merges().is_empty());
+
+        let held = f.standing().expect("intent kept standing while awaiting owner call");
+        assert_eq!(held.id, requested.id);
+        assert_eq!(
+            held.reason.as_deref(),
+            Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+        );
+        assert_eq!(
+            f.task().merge_blocking_state.as_ref().map(|b| b.kind.as_str()),
+            Some(MERGE_BLOCKING_KIND_MERGE_BLOCKED)
+        );
+        let chores = f.open_decision_chores();
+        assert_eq!(chores.len(), 1);
+        assert_eq!(f.task().status, crate::work::TaskStatus::InReview);
+
+        // Repair 2 pushes `RESOLVED` (restoring the tests).
+        let repair_2 = ci_attempt(&f, FIXED);
+        f.db.mark_ci_remediation_succeeded(&repair_2, Some(RESOLVED)).unwrap();
+        f.probe(RESOLVED, "success");
+
+        assert!(
+            f.open_decision_chores().is_empty(),
+            "moving to a newer head must automatically withdraw the stale head's decision chore"
+        );
+        assert_eq!(
+            f.task().merge_blocking_state,
+            None,
+            "the older head's review-before-merging block must not survive onto RESOLVED"
+        );
+
+        settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
+        assert_eq!(review.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            f.github.merges(),
+            [RESOLVED],
+            "re-evaluating APPROVED -> RESOLVED must merge once equivalence is restored"
+        );
+    }
+
+    // 2. Sequence B: owner answers "Merge this pull request" on the held head ->
+    //    merges `FIXED` on the next settle without calling RepairReview again.
+    {
+        let f = fixture(APPROVED);
+        f.request_accepted(APPROVED);
+        f.attempt_ended();
+        let repair = conflict_attempt(&f, APPROVED, "main");
+        f.db.mark_conflict_resolution_succeeded(&repair, Some(FIXED)).unwrap();
+        f.probe(FIXED, "success");
+        let review = PerHeadReview {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
+        let decision = &f.open_decision_chores()[0];
+        let outcome =
+            f.db.answer_operator_question(
+                &decision.id,
+                OperatorAnswer::MultipleChoice {
+                    value: crate::work::merge_intent_decision::CHOICE_MERGE_PR.to_owned(),
+                },
+            )
+            .unwrap();
+        assert!(outcome.touched_work_item_ids.contains(&f.candidate.work_item_id));
+        assert!(f.open_decision_chores().is_empty());
+
+        settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
+        assert_eq!(review.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(f.github.merges(), [FIXED]);
+    }
+
+    // 3. Sequence C: owner answers "Leave in review without merging" ->
+    //    ends with `owner_declined` (never `no_decision`), and a later head move
+    //    clears `merge_blocked`.
+    {
+        let f = fixture(APPROVED);
+        f.request_accepted(APPROVED);
+        f.attempt_ended();
+        let repair = conflict_attempt(&f, APPROVED, "main");
+        f.db.mark_conflict_resolution_succeeded(&repair, Some(FIXED)).unwrap();
+        f.probe(FIXED, "success");
+        let review = PerHeadReview {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
+        let decision = &f.open_decision_chores()[0];
+        f.db.answer_operator_question(
+            &decision.id,
+            OperatorAnswer::MultipleChoice {
+                value: crate::work::merge_intent_decision::CHOICE_LEAVE_IN_REVIEW.to_owned(),
+            },
+        )
+        .unwrap();
+        assert!(f.standing().is_none());
+        let archived_by: Option<String> =
+            f.db.connect()
+                .unwrap()
+                .query_row("SELECT archived_by FROM tasks WHERE id = ?1", [&decision.id], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+        assert_ne!(
+            archived_by.as_deref(),
+            Some("merge_intent_decision_retired"),
+            "declined decision chore must keep operator-answer archive attribution, not engine retirement"
+        );
+        let ended = f.on_card().unwrap();
+        assert_eq!(ended.status, MERGE_INTENT_NEEDS_REVIEW);
+        assert_eq!(ended.reason.as_deref(), Some(MERGE_INTENT_REASON_OWNER_DECLINED));
+        assert_eq!(
+            f.task().merge_blocking_state.as_ref().map(|b| b.kind.as_str()),
+            Some(MERGE_BLOCKING_KIND_MERGE_BLOCKED)
+        );
+
+        // Advancing to RESOLVED clears `merge_blocked` on the new head.
+        f.probe(RESOLVED, "success");
+        assert_eq!(f.task().merge_blocking_state, None);
+    }
 }
 
 #[tokio::test]

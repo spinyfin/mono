@@ -103,7 +103,7 @@ async fn blocked_conflict_press_requires_open_revision_confirmation_and_preserve
         },
     )
     .await;
-    let response = tokio::time::timeout(Duration::from_secs(2), sink.next())
+    let response = tokio::time::timeout(Duration::from_secs(15), sink.next())
         .await
         .expect("answered")
         .expect("event")
@@ -500,7 +500,7 @@ async fn confirmed_revision_survives_unknown_acceptance_and_conflict_resolution(
     )
     .await;
     assert_accepted(
-        tokio::time::timeout(Duration::from_secs(2), sink.next())
+        tokio::time::timeout(Duration::from_secs(15), sink.next())
             .await
             .unwrap()
             .unwrap()

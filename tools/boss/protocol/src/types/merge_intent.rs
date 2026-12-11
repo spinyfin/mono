@@ -47,9 +47,17 @@ pub const MERGE_INTENT_REASON_NON_REMEDIATION_REVISION: &str = "non_remediation_
 pub const MERGE_INTENT_REASON_PARKED: &str = "parked";
 pub const MERGE_INTENT_REASON_BLOCKED: &str = "blocked";
 pub const MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE: &str = "removed_from_merge_queue";
-/// No safe automatic merge decision is available: fixes changed the PR,
-/// a required CI fix was declined or never started, or a head is unknown.
-/// The detail distinguishes these cases so a person can decide what to do.
+/// Active-intent hold reason while an owner decision chore is open for `decided_head_sha`.
+pub const MERGE_INTENT_REASON_AWAITING_OWNER_DECISION: &str = "awaiting_owner_decision";
+/// The repo owner declined or dismissed a merge-review decision and left the PR in review.
+pub const MERGE_INTENT_REASON_OWNER_DECLINED: &str = "owner_declined";
+/// Conflict resolution was stopped manually while a standing merge request was active.
+pub const MERGE_INTENT_REASON_RESOLUTION_STOPPED: &str = "resolution_stopped";
+/// A merge-queue failed-checks departure will not run an automatic CI fix
+/// (maintenance disabled, budget spent, suppressed, or episode already handled).
+pub const MERGE_INTENT_REASON_CI_FIX_DECLINED: &str = "ci_fix_declined";
+/// Legacy ending code retained only for decoding historical rows; new endings
+/// either raise an owner question or record a specific reason above.
 pub const MERGE_INTENT_REASON_NO_DECISION: &str = "no_decision";
 /// Automatic CI repairs exhausted their attempt budget and required checks fail.
 pub const MERGE_INTENT_REASON_CI_FAILURE_EXHAUSTED: &str = "ci_failure_exhausted";

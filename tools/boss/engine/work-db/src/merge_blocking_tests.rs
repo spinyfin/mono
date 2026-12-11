@@ -689,15 +689,12 @@ fn github_merge_queue_ci_eviction_and_ended_intent_surface() {
     assert!(!item.ready_for_review);
     assert_eq!(item.review_section, Some(ReviewSection::Blocked));
 
-    db.connect()
-        .unwrap()
-        .execute("UPDATE tasks SET pr_head_sha = 'bbbbbbb' WHERE id = ?1", [&chore_id])
-        .unwrap();
+    mark_head_reviewed_clean_at(&db, &chore_id, "bbbbbbb");
     db.end_merge_intent(
         &intent.id,
         &crate::MergeIntentEnd {
             status: MERGE_INTENT_NEEDS_REVIEW,
-            reason: boss_protocol::MERGE_INTENT_REASON_NO_DECISION,
+            reason: boss_protocol::MERGE_INTENT_REASON_CI_FIX_DECLINED,
             detail: Some("Review the change, then merge again.".to_owned()),
             decided_head_sha: Some("bbbbbbb".to_owned()),
         },
@@ -713,6 +710,108 @@ fn github_merge_queue_ci_eviction_and_ended_intent_surface() {
         "needs_review is informational, not a Ready demotion"
     );
     assert_eq!(item.review_section, Some(ReviewSection::Ready));
+
+    // Once the PR advances to a later commit (`a73b10d5` != `bbbbbbb`), the
+    // review-before-merging block raised for `bbbbbbb` must not survive to
+    // gate the new head or mask a fresh conflict on it.
+    db.update_task_pr_poll_state(
+        &chore_id,
+        crate::PrPollStateInput {
+            caller: "merge_blocking_head_move_test",
+            ci_required_state: "success",
+            review_required_state: "approved",
+            pr_mergeable_state: "mergeable",
+            pr_head_sha: Some("a73b10d5"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let moved_clean = get_chore(&db, &product_id, &chore_id);
+    assert_eq!(
+        moved_clean.merge_blocking_state, None,
+        "head-scoped needs_review block from bbbbbbb must clear once head moves to a73b10d5"
+    );
+
+    db.update_task_pr_poll_state(
+        &chore_id,
+        crate::PrPollStateInput {
+            caller: "merge_blocking_head_move_conflict_test",
+            ci_required_state: "success",
+            review_required_state: "approved",
+            pr_mergeable_state: "conflicting",
+            pr_head_sha: Some("a73b10d5"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let moved_conflict = get_chore(&db, &product_id, &chore_id);
+    assert_eq!(
+        moved_conflict.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
+        Some("conflict"),
+        "conflicting new head must surface conflict rather than stale merge_blocked"
+    );
+}
+
+#[test]
+fn legacy_needs_review_with_null_decided_head_scopes_by_approved_head() {
+    let db = test_db();
+    let (product_id, chore_id) = seed_review_chore(&db, "gh-mq-legacy");
+    let intent = db.record_merge_intent(&chore_id, PR, Some("aaaaaaa")).unwrap();
+    db.end_merge_intent(
+        &intent.id,
+        &crate::MergeIntentEnd {
+            status: MERGE_INTENT_NEEDS_REVIEW,
+            reason: boss_protocol::MERGE_INTENT_REASON_CI_FIX_DECLINED,
+            detail: Some("Review the change, then merge again.".to_owned()),
+            decided_head_sha: None,
+        },
+    )
+    .unwrap();
+    // Ensure decided_head_sha is NULL (legacy engine row).
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intents SET decided_head_sha = NULL WHERE id = ?1",
+            [&intent.id],
+        )
+        .unwrap();
+
+    db.update_task_pr_poll_state(
+        &chore_id,
+        crate::PrPollStateInput {
+            caller: "legacy_same_head",
+            ci_required_state: "success",
+            review_required_state: "approved",
+            pr_mergeable_state: "mergeable",
+            pr_head_sha: Some("aaaaaaa"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let same_head = get_chore(&db, &product_id, &chore_id);
+    assert_eq!(
+        same_head.merge_blocking_state.as_ref().map(|s| s.kind.as_str()),
+        Some(MERGE_BLOCKING_KIND_MERGE_BLOCKED),
+        "legacy NULL decided_head_sha row must still block on approved_head_sha"
+    );
+
+    db.update_task_pr_poll_state(
+        &chore_id,
+        crate::PrPollStateInput {
+            caller: "legacy_moved_head",
+            ci_required_state: "success",
+            review_required_state: "approved",
+            pr_mergeable_state: "mergeable",
+            pr_head_sha: Some("ccccccc"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let moved_head = get_chore(&db, &product_id, &chore_id);
+    assert_eq!(
+        moved_head.merge_blocking_state, None,
+        "legacy NULL decided_head_sha row must clear once PR head moves past approved_head_sha"
+    );
 }
 
 fn base_task() -> Task {
