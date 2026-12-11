@@ -80,6 +80,7 @@ mod bg_coordinator;
 mod blocking_dialog;
 mod board_progress;
 mod broadcasts;
+mod broker_publisher;
 mod ci_jobs;
 mod ci_remediation;
 mod clear_predecessor;
@@ -100,6 +101,7 @@ mod decision_notifications;
 mod decisions;
 mod dependencies;
 mod design_docs;
+mod dispatch;
 mod dispatch_focus;
 mod doing_sections;
 mod driver_availability;
@@ -109,6 +111,7 @@ mod events_accept;
 mod executions;
 mod external_tracker;
 pub(super) mod finding_decision;
+mod frontend_connection;
 mod frontend_event_kind;
 pub(crate) mod frontend_metrics;
 mod gatekeeper;
@@ -123,6 +126,8 @@ pub mod isolation;
 mod launch_environment;
 mod live_status;
 mod metrics;
+#[cfg(test)]
+mod mod_order_test;
 mod native_boundary;
 mod pane_delivery;
 mod pane_ops;
@@ -145,6 +150,8 @@ mod project_postmortem_ops;
 mod projects;
 pub(crate) mod proposals;
 mod queued_dispatch;
+mod read_admission;
+mod read_freshness;
 pub(crate) mod readoption;
 mod republish_coalescer;
 mod review;
@@ -155,6 +162,9 @@ mod review_start;
 mod run_writes;
 mod selected_product;
 mod server;
+mod session_end;
+mod session_queue;
+mod session_write;
 mod sessions;
 mod shutdown;
 mod spoke_installation;
@@ -176,6 +186,7 @@ mod trust;
 mod unpark;
 mod viewer_reconcile;
 mod work_items;
+mod work_tree_loads;
 mod worker_events;
 
 // Re-export public items from server module for external callers.
@@ -2269,15 +2280,6 @@ impl boss_engine_runtime::external_tracker::reconcile::WorkInvalidationPublisher
     }
 }
 
-mod broker_publisher;
-mod dispatch;
-mod frontend_connection;
-mod read_admission;
-mod read_freshness;
-mod session_end;
-mod session_queue;
-mod session_write;
-mod work_tree_loads;
 use broker_publisher::BrokerExecutionPublisher;
 #[cfg(test)]
 use frontend_connection::handle_frontend_connection;
