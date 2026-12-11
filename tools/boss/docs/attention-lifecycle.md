@@ -11,7 +11,7 @@ Both are engine-owned state. The app renders them and does not interpret them: i
 
 **A signal comes down when, and only when, there is positive evidence that the condition it describes is over.** Not on a timer, not on a lane change, not because an operator got tired of looking at it.
 
-Every attention kind declares which shape of evidence applies to it, in `tools/boss/engine/storage-values/src/attention_lifecycle.rs`. The six shapes are:
+Every attention kind declares which shape of evidence applies to it, in `tools/boss/engine/storage-values/src/attention_kinds.rs`. The six shapes are:
 
 | `ClearedBy`                    | Evidence                                                                                                                                                    | Applied by             |
 | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
@@ -97,7 +97,7 @@ It is read from the database on every pass (`WorkDb::progression_launch_backoff`
 
 ## Adding a new attention kind
 
-Declare the kind as a row of `declare_attention_kinds!` in `storage-values/src/attention_kinds.rs`, never as a standalone `pub const`, and add its `ATTENTION_LIFECYCLES` entry at the same time. `ClearedBy::HumanDecision` is a perfectly good answer — an _undeclared_ kind is not. The macro generates `ALL_ATTENTION_KINDS`, and `declared_and_registered_attention_kinds_are_the_same_set` fails if that set and the registry differ. A kind declared outside the macro is not covered by that test (Rust cannot enumerate sibling constants without a source scan, which is intentionally not done); the backstop is the `tracing::warn!` from `warn_if_lifecycle_undeclared`, emitted when an unregistered kind is filed.
+Declare the kind as one row of `declare_attention_kinds!` in `storage-values/src/attention_kinds.rs`, including its constant name, storage string, `ClearedBy` rule and rationale. Insert the row alphabetically by storage string; the order test names the first out-of-order pair, and the uniqueness test catches repeated strings. The macro generates the constants, `ALL_ATTENTION_KINDS` and `ATTENTION_LIFECYCLES` together, so adding a kind needs no separate registration. `ClearedBy::HumanDecision` is a perfectly good answer — an _undeclared_ kind is not. A standalone constant outside the macro cannot be detected without scanning source text, which is intentionally not done; the runtime `warn_if_lifecycle_undeclared` guard remains the backstop when an unregistered kind is filed.
 
 This is the actual defect being guarded against. Raising a signal always went through shared, well-tested plumbing; lowering one was left to each producer to remember. So kinds added later simply never got a resolution path, and could be raised but never lowered — which is how a work item ends up in the Merging lane with a bound PR, four completed revisions, and seven still-`open` attentions describing failures a later successful pass had already superseded.
 
