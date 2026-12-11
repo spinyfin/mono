@@ -22,7 +22,7 @@ struct BoardLoadingView: View {
             } else {
                 ProgressView()
                     .controlSize(.large)
-                Text(isConnected ? "Loading board…" : "Waiting for the engine…")
+                Text(isConnected ? "Loading board…" : "Connecting…")
                     .font(.title3.weight(.semibold))
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     Text(Self.detailText(elapsed: since.map { context.date.timeIntervalSince($0) }, progress: progress))

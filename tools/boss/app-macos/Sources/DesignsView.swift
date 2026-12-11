@@ -193,7 +193,7 @@ struct DesignsView: View {
             DesignsStatusView(
                 icon: "arrow.clockwise",
                 title: "Loading…",
-                message: "Waiting for the engine’s product list."
+                message: "Loading your products…"
             )
         case .noProducts:
             DesignsStatusView(

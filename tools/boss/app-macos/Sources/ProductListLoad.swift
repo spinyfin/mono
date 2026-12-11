@@ -86,7 +86,7 @@ struct ProductListLoadingView: View {
         VStack(spacing: 12) {
             ProgressView()
                 .controlSize(.large)
-            Text(isConnected ? "Loading products…" : "Waiting for the engine…")
+            Text(isConnected ? "Loading products…" : "Connecting…")
                 .font(.title3.weight(.semibold))
             if let since {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
