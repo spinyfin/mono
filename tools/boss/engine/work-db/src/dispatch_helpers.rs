@@ -1352,6 +1352,16 @@ pub(crate) fn conflict_attempt_preempting_ci_reopen(
     .map_err(Into::into)
 }
 
+/// The ways to explicitly start a revision parked on
+/// [`BLOCKED_REASON_SPAWNING_ATTEMPT_RETIRED`]. Both the revision's own
+/// explanation and its parent card's merge status name the resume action
+/// with this text, so the two never disagree.
+///
+/// Answering a question is not among them: parking the row on this reason
+/// withdraws any question still open on it (`operator_questions_task_override`),
+/// so there is never a question left to answer.
+pub(crate) const RETIRED_ATTEMPT_START_PATHS: &str = "drag the card to Doing or run `bossctl work start`";
+
 /// The `blocked_detail` the revision reconciler writes when it settles an
 /// engine-spawned revision to [`BLOCKED_REASON_SPAWNING_ATTEMPT_RETIRED`]:
 /// what ended, and exactly how to resume it. `conflict_in_progress` adds
@@ -1363,9 +1373,8 @@ pub(crate) fn spawning_attempt_retired_blocked_detail(
 ) -> String {
     let mut detail = format!(
         "The engine's {} attempt that spawned this revision ended ({}) before a fix landed, so the \
-         engine will not dispatch it on its own. Start it explicitly — drag the card to Doing, run \
-         `bossctl work start`, or answer its open question with Yes — to re-open the attempt and \
-         retry on the same branch.",
+         engine will not dispatch it on its own. Start it explicitly — {RETIRED_ATTEMPT_START_PATHS} — \
+         to re-open the attempt and retry on the same branch.",
         attempt.kind_label(),
         attempt.outcome_label(),
     );
