@@ -490,6 +490,10 @@ final class CoordinatorChatFollowTests: XCTestCase {
             ))
         ) })
         let host = NSHostingView(rootView: CoordinatorChatPanel(model: model))
+        // Match HostedCoordinatorChatPanel: the parent supplies the size.
+        // Intrinsic/min/max probes otherwise remeasure every mounted table
+        // during streaming and resize, delaying queued layout/follow updates.
+        host.sizingOptions = []
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 700),
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.contentView = host
@@ -499,6 +503,7 @@ final class CoordinatorChatFollowTests: XCTestCase {
         for width: CGFloat in [560, 420, 640, 520] {
             window.setContentSize(NSSize(width: width, height: 700))
             settleRenderedTranscript(host)
+            XCTAssertEqual(host.frame.size, NSSize(width: width, height: 700))
             assertAtBottom(scroll)
             if selectBeforeStreaming {
                 XCTAssertNoThrow(try BossMarkdownLayoutCapture.selectText(in: window), "Visible table at width \(width)")
@@ -534,12 +539,14 @@ final class CoordinatorChatFollowTests: XCTestCase {
         }
     }
 
-    private func settleRenderedTranscript(_ host: NSView) {
+    private func settleRenderedTranscript(_ host: NSView, file: StaticString = #filePath, line: UInt = #line) {
         // Resizing a long lazy transcript takes several layout and queued
         // follow passes. Wait for stable geometry before checking the edge.
-        let deadline = Date().addingTimeInterval(5)
+        let started = Date()
+        let deadline = started.addingTimeInterval(5)
         var previous: NSRect?
         var stableTurns = 0
+        var samples: [String] = []
         settle(host, legacyScrollers: true)
         repeat {
             settle(host, legacyScrollers: true, delay: 0.02)
@@ -549,8 +556,11 @@ final class CoordinatorChatFollowTests: XCTestCase {
                                   size: scroll?.documentView?.frame.size ?? .zero)
             stableTurns = geometry == previous ? stableTurns + 1 : 0
             previous = geometry
+            samples.append("\(Date().timeIntervalSince(started))s: \(geometry), host=\(host.frame), stable=\(stableTurns)")
         } while stableTurns < 3 && Date() < deadline
-        XCTAssertEqual(stableTurns, 3, "Rendered transcript layout did not settle")
+        XCTAssertEqual(stableTurns, 3,
+                       "Rendered transcript layout did not settle. Samples: \(samples.joined(separator: "; "))",
+                       file: file, line: line)
     }
 
     private func checkHostedPanel(scrollUp: Bool) throws {
