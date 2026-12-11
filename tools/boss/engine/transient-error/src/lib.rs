@@ -342,6 +342,10 @@ fn content_has_tool_block(value: &Value) -> bool {
 /// `{message:{text}}` / top-level `{content}` shapes.
 fn entry_text(line: &Value) -> String {
     let message = line.get("message").unwrap_or(line);
+    // Native Kiro errors normalize to a system row with a string message.
+    if let Some(text) = message.as_str() {
+        return text.to_owned();
+    }
     if let Some(blocks) = message.get("content").and_then(Value::as_array) {
         let mut parts = Vec::new();
         for block in blocks {

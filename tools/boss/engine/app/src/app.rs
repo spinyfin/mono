@@ -2281,6 +2281,19 @@ impl boss_engine_runtime::transient_recovery::WorkerNudger for ServerState {
             .map_err(|e| e.to_string())
     }
 
+    async fn capture_worker(&self, run_id: &str) -> Result<String, String> {
+        let session = self
+            .worker_registry
+            .pane_for_run(run_id)
+            .and_then(|pane| pane.tmux_session_name)
+            .ok_or_else(|| "no local worker pane".to_owned())?;
+        self.tmux_for_pane_delivery(run_id)
+            .map_err(|error| error.to_string())?
+            .capture_pane(&session)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     async fn broadcast_live_states(&self) {
         ServerState::broadcast_live_worker_states(self).await;
     }

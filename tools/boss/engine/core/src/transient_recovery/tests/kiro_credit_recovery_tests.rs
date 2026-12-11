@@ -1,0 +1,255 @@
+use super::*;
+use crate::driver::kiro::credit_rate_limit::MESSAGE;
+
+struct KiroNudger {
+    pane: String,
+    fail: bool,
+    nudged: tokio::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl WorkerNudger for KiroNudger {
+    async fn capture_worker(&self, _: &str) -> Result<String, String> {
+        Ok(self.pane.clone())
+    }
+    async fn nudge_worker(&self, id: &str, _: String) -> Result<(), String> {
+        self.nudged.lock().await.push(id.to_owned());
+        if self.fail {
+            Err("delivery rejected".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn refusal_pane() -> String {
+    format!(
+        "• {MESSAGE} (Request ID: example-request)\n▸ Credits: turn 16.92 • session 16.92 | Time: 55m 45s\n> ask a question or describe a task"
+    )
+}
+
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
+struct Fixture {
+    _dir: TempDir,
+    db: Arc<WorkDb>,
+    live: LiveWorkerStateRegistry,
+    coordinator: Arc<ExecutionCoordinator>,
+    exec: String,
+    transcript: String,
+    reaper: RecordingReaper,
+    clock: i64,
+}
+
+impl Fixture {
+    async fn new(rows: &[&str]) -> Self {
+        let (dir, db) = open_db();
+        let product = create_product(&db);
+        db.update_work_item(
+            &product,
+            crate::work::WorkItemPatch {
+                default_driver: Some("kiro".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let work = create_active_chore(&db, &product, "credit rate recovery");
+        let transcript = write_transcript(&dir, "kiro.jsonl", rows);
+        let db = Arc::new(db);
+        let exec = create_running_execution(&db, &work, &transcript, 2);
+        let live = LiveWorkerStateRegistry::new();
+        let coordinator = make_coordinator(db.clone(), 2);
+        let worker = coordinator.worker_pool().claim_worker(&exec, None).await.unwrap();
+        let slot = boss_execution_contracts::slot_id_from_worker_id(&worker).unwrap();
+        register_idle_slot(&live, slot, &exec, &work);
+        Self {
+            _dir: dir,
+            db,
+            live,
+            coordinator,
+            exec,
+            transcript,
+            reaper: RecordingReaper::new(),
+            clock: now(),
+        }
+    }
+
+    async fn pass(&self, nudger: &dyn WorkerNudger, seconds: i64) -> TransientRecoveryOutcome {
+        let sink = RecordingDispatchEventSink::new();
+        let cx = RecoveryContext {
+            work_db: &self.db,
+            live_states: &self.live,
+            coordinator: self.coordinator.clone(),
+            dispatch_events: &sink,
+            policy: &RecoveryPolicy::default(),
+            nudger,
+            reaper: &self.reaper,
+            cube_client: &RecordingCube::default(),
+            host_adapters: &StubHosts(None),
+        };
+        // A fresh in-memory set each time also exercises engine-restart recovery.
+        run_one_pass(&cx, &mut HashSet::new(), self.clock + seconds).await
+    }
+
+    fn nudger(&self, fail: bool) -> KiroNudger {
+        KiroNudger {
+            pane: refusal_pane(),
+            fail,
+            nudged: Default::default(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn pane_refusal_holds_dispatch_then_resumes_the_same_worker() {
+    let f = Fixture::new(&[]).await;
+    let nudger = f.nudger(false);
+    assert_eq!(f.pass(&nudger, 0).await.nudged, 0);
+    let held = f.db.list_driver_exhaustion().unwrap();
+    assert_eq!(held["kiro"].until_epoch_s, f.clock + 300);
+    assert!(held["kiro"].provider_message.contains("example-request"));
+    let availability = f.db.driver_availability().unwrap();
+    assert!(
+        availability
+            .blocked
+            .iter()
+            .any(|b| b.driver == "kiro" && b.provider_message.contains(MESSAGE))
+    );
+    assert!(
+        availability
+            .exclusions
+            .iter()
+            .any(|line| line.starts_with("kiro excluded:"))
+    );
+    assert_eq!(f.pass(&nudger, 299).await.nudged, 0);
+    assert_eq!(
+        f.db.list_driver_exhaustion().unwrap()["kiro"].until_epoch_s,
+        f.clock + 300
+    );
+    assert_eq!(f.pass(&nudger, 300).await.nudged, 1);
+    assert!(f.reaper.reaped_ids().await.is_empty());
+    assert_claim_held(&f.coordinator, &f.exec).await;
+    assert_eq!(f.db.get_execution(&f.exec).unwrap().status, ExecutionStatus::Running);
+    // Native turn_start proves the same session admitted a new turn. Stale
+    // terminal text must neither re-arm the wait nor kill the resumed worker.
+    std::fs::write(
+        &f.transcript,
+        r#"{"id":"next-turn","payload":{"type":"turn_start","turnId":"next"}}"#,
+    )
+    .unwrap();
+    assert_eq!(f.pass(&nudger, 360).await.resumed, 0);
+    assert_eq!(f.pass(&nudger, 900).await.nudged, 0);
+    assert_eq!(*nudger.nudged.lock().await, vec![f.exec.clone()]);
+    assert!(f.reaper.reaped_ids().await.is_empty());
+}
+
+#[tokio::test]
+async fn failed_resume_uses_provider_requeue_without_retry_budget_charge() {
+    let f = Fixture::new(&[]).await;
+    let nudger = f.nudger(true);
+    f.pass(&nudger, 0).await;
+    assert_eq!(f.pass(&nudger, 300).await.resumed, 1);
+    assert_eq!(f.reaper.reaped_ids().await, vec![f.exec.clone()]);
+    let execution = f.db.get_execution(&f.exec).unwrap();
+    assert_eq!(execution.status, ExecutionStatus::Orphaned);
+    assert_eq!(execution.transient_failure_count, 2);
+    assert_eq!(
+        f.db.list_driver_exhaustion().unwrap()["kiro"].until_epoch_s,
+        f.clock + 600
+    );
+}
+
+#[tokio::test]
+async fn accepted_delivery_without_native_progress_is_requeued() {
+    let f = Fixture::new(&[]).await;
+    let nudger = f.nudger(false);
+    f.pass(&nudger, 0).await;
+    assert_eq!(f.pass(&nudger, 300).await.nudged, 1);
+    assert_eq!(f.pass(&nudger, 359).await.resumed, 0);
+    assert_eq!(f.pass(&nudger, 360).await.resumed, 1);
+    assert_eq!(*nudger.nudged.lock().await, vec![f.exec.clone()]);
+}
+
+#[tokio::test]
+async fn ordinary_idle_does_not_hold_or_resume() {
+    let f = Fixture::new(&[NORMAL_LINE]).await;
+    let nudger = KiroNudger {
+        pane: "> ask a question or describe a task".into(),
+        fail: false,
+        nudged: Default::default(),
+    };
+    let result = f.pass(&nudger, 0).await;
+    assert_eq!(result.nudged, 0);
+    assert_eq!(result.resumed, 0);
+    assert!(f.db.list_driver_exhaustion().unwrap().is_empty());
+    assert!(f.reaper.reaped_ids().await.is_empty());
+}
+
+#[tokio::test]
+async fn native_error_is_preferred_and_needs_no_pane_text() {
+    let row = serde_json::json!({"id": "error-1", "payload": {"type": "error", "message": MESSAGE}}).to_string();
+    let f = Fixture::new(&[&row]).await;
+    let nudger = KiroNudger {
+        pane: String::new(),
+        fail: false,
+        nudged: Default::default(),
+    };
+    f.pass(&nudger, 0).await;
+    assert_eq!(f.db.list_driver_exhaustion().unwrap()["kiro"].provider_message, MESSAGE);
+    assert_eq!(f.pass(&nudger, 300).await.nudged, 1);
+}
+
+#[tokio::test]
+async fn pane_refusal_is_detected_when_native_stop_was_missing() {
+    let f = Fixture::new(&[]).await;
+    let state = f.live.snapshot().into_iter().find(|s| s.run_id == f.exec).unwrap();
+    f.live.apply_event(
+        state.slot_id,
+        &WorkerEvent::UserPromptSubmit {
+            session_id: "s".into(),
+            prompt: "work".into(),
+        },
+    );
+    f.pass(&f.nudger(false), 0).await;
+    assert!(f.db.list_driver_exhaustion().unwrap().contains_key("kiro"));
+}
+
+#[tokio::test]
+async fn native_progress_does_not_rediscover_the_same_error_from_pane_history() {
+    let evidence = format!("{MESSAGE} (Request ID: example-request)");
+    let row = serde_json::json!({"id": "error-1", "payload": {"type": "error", "message": evidence}}).to_string();
+    let f = Fixture::new(&[&row]).await;
+    let nudger = f.nudger(false);
+    f.pass(&nudger, 0).await;
+    f.pass(&nudger, 300).await;
+    std::fs::write(
+        &f.transcript,
+        format!("{row}\n{{\"id\":\"resumed\",\"payload\":{{\"type\":\"turn_start\",\"turnId\":\"next\"}}}}\n"),
+    )
+    .unwrap();
+    assert_eq!(f.pass(&nudger, 360).await.nudged, 0);
+    assert_eq!(f.pass(&nudger, 900).await.resumed, 0);
+    assert_eq!(nudger.nudged.lock().await.len(), 1);
+    assert_eq!(
+        f.db.list_driver_exhaustion().unwrap()["kiro"].until_epoch_s,
+        f.clock + 300
+    );
+}
+
+#[tokio::test]
+async fn a_new_native_refusal_with_the_same_message_starts_a_new_backoff() {
+    let row = serde_json::json!({"id": "error-1", "payload": {"type": "error", "message": MESSAGE}}).to_string();
+    let f = Fixture::new(&[&row]).await;
+    let nudger = f.nudger(false);
+    f.pass(&nudger, 0).await;
+    f.pass(&nudger, 300).await;
+    let next = serde_json::json!({"id": "error-2", "payload": {"type": "error", "message": MESSAGE}}).to_string();
+    std::fs::write(&f.transcript, next).unwrap();
+    assert_eq!(f.pass(&nudger, 360).await.resumed, 0);
+    assert_eq!(
+        f.db.list_driver_exhaustion().unwrap()["kiro"].until_epoch_s,
+        f.clock + 660
+    );
+    assert_eq!(f.pass(&nudger, 659).await.nudged, 0);
+    assert_eq!(f.pass(&nudger, 660).await.nudged, 1);
+}
