@@ -447,14 +447,14 @@ pub(super) fn all() -> Vec<Migration> {
             apply: critical_requests::migrate,
         },
         Migration {
-            id: crate::work_dependencies::cycle::MIGRATION_ID.into(),
-            legacy_version: None,
-            apply: crate::work_dependencies::cycle::migrate,
-        },
-        Migration {
             id: crate::deferred_scope_triage::MIGRATION_ID.into(),
             legacy_version: None,
             apply: crate::deferred_scope_triage::migrate,
+        },
+        Migration {
+            id: crate::work_dependencies::cycle::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::work_dependencies::cycle::migrate,
         },
         Migration {
             id: "20261113_0633_dispatch_failure_history".into(),
