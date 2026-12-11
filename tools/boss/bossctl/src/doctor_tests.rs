@@ -1387,3 +1387,174 @@ fn diagnose_human_report_orders_state_timeline_findings_and_recovery() {
     assert_eq!(output[footer..].lines().count(), 1, "{output}");
     let _ = std::fs::remove_dir_all(root);
 }
+
+// ---------------------------------------------------------------------------
+// resolve_diagnose_scope: how a `bossctl doctor diagnose <id>` argument is
+// classified as an execution or a work item, and which executions it covers.
+// ---------------------------------------------------------------------------
+
+fn write_jsonl_events(path: &std::path::Path, events: &[DispatchEvent]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let body: String = events
+        .iter()
+        .map(|e| format!("{}\n", serde_json::to_string(e).unwrap()))
+        .collect();
+    std::fs::write(path, body).unwrap();
+}
+
+fn dispatch_event(ts: u128, execution_id: &str, work_item_id: Option<&str>) -> DispatchEvent {
+    DispatchEvent::builder()
+        .ts_epoch_ms(ts)
+        .stage("request_recorded")
+        .outcome("ok")
+        .execution_id(execution_id)
+        .maybe_work_item_id(work_item_id)
+        .build()
+}
+
+#[test]
+fn resolve_scope_exec_prefix_is_execution_with_db_work_item() {
+    let root = tempfile::tempdir().unwrap();
+    let resolution = WorkItemResolution {
+        as_execution: true,
+        work_item_id: Some("task_owner".into()),
+        execution_ids: vec![],
+    };
+    let scope = resolve_diagnose_scope(root.path(), "exec_abc", Some(resolution)).unwrap();
+    assert_eq!(scope.input_id, "exec_abc");
+    assert_eq!(scope.resolved_as, ResolvedAs::Execution);
+    assert_eq!(scope.execution_ids, vec!["exec_abc".to_owned()]);
+    assert_eq!(scope.work_item_id.as_deref(), Some("task_owner"));
+}
+
+#[test]
+fn resolve_scope_exec_prefix_without_db_has_no_work_item() {
+    let root = tempfile::tempdir().unwrap();
+    let scope = resolve_diagnose_scope(root.path(), "exec_abc", None).unwrap();
+    assert_eq!(scope.resolved_as, ResolvedAs::Execution);
+    assert_eq!(scope.execution_ids, vec!["exec_abc".to_owned()]);
+    assert_eq!(scope.work_item_id, None);
+}
+
+#[test]
+fn resolve_scope_exec_prefix_wins_over_db_work_item_resolution() {
+    let root = tempfile::tempdir().unwrap();
+    // The db claims the id is a work item with other executions; the exec_
+    // prefix must still pin it to a single-execution scope.
+    let resolution = WorkItemResolution {
+        as_execution: false,
+        work_item_id: Some("task_from_db".into()),
+        execution_ids: vec!["exec_other_1".into(), "exec_other_2".into()],
+    };
+    let scope = resolve_diagnose_scope(root.path(), "exec_abc", Some(resolution)).unwrap();
+    assert_eq!(scope.resolved_as, ResolvedAs::Execution);
+    assert_eq!(scope.execution_ids, vec!["exec_abc".to_owned()]);
+    assert_eq!(scope.work_item_id.as_deref(), Some("task_from_db"));
+}
+
+#[test]
+fn resolve_scope_unprefixed_id_with_mirror_is_execution() {
+    let root = tempfile::tempdir().unwrap();
+    let id = "legacy_run_42";
+    write_jsonl_events(
+        &dispatch_reader::execution_path(root.path(), id),
+        &[dispatch_event(100, id, None)],
+    );
+    // A work item in current.jsonl with the same id must not override the mirror.
+    write_jsonl_events(
+        &dispatch_reader::current_path(root.path()),
+        &[dispatch_event(100, "exec_x", Some(id))],
+    );
+    let scope = resolve_diagnose_scope(root.path(), id, None).unwrap();
+    assert_eq!(scope.resolved_as, ResolvedAs::Execution);
+    assert_eq!(scope.execution_ids, vec![id.to_owned()]);
+    assert_eq!(scope.work_item_id, None);
+}
+
+#[test]
+fn resolve_scope_db_as_execution_carries_work_item() {
+    let root = tempfile::tempdir().unwrap();
+    let resolution = WorkItemResolution {
+        as_execution: true,
+        work_item_id: Some("task_parent".into()),
+        execution_ids: vec![],
+    };
+    let scope = resolve_diagnose_scope(root.path(), "run_no_prefix", Some(resolution)).unwrap();
+    assert_eq!(scope.resolved_as, ResolvedAs::Execution);
+    assert_eq!(scope.execution_ids, vec!["run_no_prefix".to_owned()]);
+    assert_eq!(scope.work_item_id.as_deref(), Some("task_parent"));
+}
+
+#[test]
+fn resolve_scope_db_work_item_uses_db_execution_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let id = "task_db";
+    // current.jsonl names a different execution; the db answer must win.
+    write_jsonl_events(
+        &dispatch_reader::current_path(root.path()),
+        &[dispatch_event(100, "exec_from_stream", Some(id))],
+    );
+    let resolution = WorkItemResolution {
+        as_execution: false,
+        work_item_id: Some("ignored_db_work_item".into()),
+        execution_ids: vec!["exec_db_1".into(), "exec_db_2".into()],
+    };
+    let scope = resolve_diagnose_scope(root.path(), id, Some(resolution)).unwrap();
+    assert_eq!(scope.resolved_as, ResolvedAs::WorkItem);
+    assert_eq!(
+        scope.execution_ids,
+        vec!["exec_db_1".to_owned(), "exec_db_2".to_owned()]
+    );
+    assert_eq!(scope.work_item_id.as_deref(), Some(id));
+}
+
+#[test]
+fn resolve_scope_falls_back_to_current_stream_work_item_events() {
+    let root = tempfile::tempdir().unwrap();
+    let id = "task_stream";
+    write_jsonl_events(
+        &dispatch_reader::current_path(root.path()),
+        &[
+            dispatch_event(100, "exec_zeta", Some(id)),
+            dispatch_event(110, "exec_alpha", Some(id)),
+            // Duplicate events for the same execution collapse to one id.
+            dispatch_event(120, "exec_zeta", Some(id)),
+            // Events for other work items or with no work item are filtered out.
+            dispatch_event(130, "exec_unrelated", Some("task_other")),
+            dispatch_event(140, "exec_untagged", None),
+        ],
+    );
+    // A db miss (no work item, not an execution) must not stop the stream scan.
+    let db_miss = WorkItemResolution::default();
+    let scope = resolve_diagnose_scope(root.path(), id, Some(db_miss)).unwrap();
+    assert_eq!(scope.resolved_as, ResolvedAs::WorkItem);
+    assert_eq!(
+        scope.execution_ids,
+        vec!["exec_alpha".to_owned(), "exec_zeta".to_owned()]
+    );
+    assert_eq!(scope.work_item_id.as_deref(), Some(id));
+}
+
+#[test]
+fn resolve_scope_without_any_signal_falls_back_to_execution() {
+    let root = tempfile::tempdir().unwrap();
+    // No mirror, no db hit, and no current.jsonl at all.
+    let scope = resolve_diagnose_scope(root.path(), "mystery_id", None).unwrap();
+    assert_eq!(scope.input_id, "mystery_id");
+    assert_eq!(scope.resolved_as, ResolvedAs::Execution);
+    assert_eq!(scope.execution_ids, vec!["mystery_id".to_owned()]);
+    assert_eq!(scope.work_item_id, None);
+}
+
+#[test]
+fn resolve_scope_unreadable_current_stream_falls_back_to_execution() {
+    let root = tempfile::tempdir().unwrap();
+    // A directory where current.jsonl should be makes the stream unreadable;
+    // id resolution must swallow that rather than fail.
+    std::fs::create_dir_all(dispatch_reader::current_path(root.path())).unwrap();
+    assert!(dispatch_reader::read_current(root.path()).is_err());
+    let scope = resolve_diagnose_scope(root.path(), "mystery_id", None).unwrap();
+    assert_eq!(scope.resolved_as, ResolvedAs::Execution);
+    assert_eq!(scope.execution_ids, vec!["mystery_id".to_owned()]);
+    assert_eq!(scope.work_item_id, None);
+}
