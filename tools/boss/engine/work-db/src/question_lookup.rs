@@ -589,6 +589,15 @@ impl WorkDb {
             }
             .into());
         }
+        let resolved_json = serde_json::to_string(&boss_protocol::OperatorQuestion {
+            text: question.question.text.clone(),
+            answer_type: question.question.answer_type.clone(),
+            explanation: question.question.explanation.clone(),
+        })?;
+        tx.execute(
+            "UPDATE operator_questions SET question_json = ?2 WHERE id = ?1",
+            params![question.question.id, resolved_json],
+        )?;
         let now = now_string();
         let answered_at = chrono::DateTime::from_timestamp(now.parse::<i64>()?, 0)
             .context("answer timestamp is outside the supported range")?;
