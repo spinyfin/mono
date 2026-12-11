@@ -193,4 +193,125 @@ extension ChatViewModel {
         badge.grantError = message
         ciFailureBadges[prURL] = badge
     }
+
+    func startAIReview(target: WorkCardStatus.StartAIReviewTarget) {
+        guard aiReviewStartInFlightByTaskID[target.workItemID] == nil else { return }
+        aiReviewStartErrorByTaskID.removeValue(forKey: target.workItemID)
+        if let requestID = engine.sendTriggerPrReview(prNumber: target.prNumber, repo: target.repo) {
+            aiReviewStartInFlightByTaskID[target.workItemID] = requestID
+        } else {
+            aiReviewStartErrorByTaskID[target.workItemID] =
+                "Could not send the start-review request. Reconnect to Boss and try again."
+        }
+    }
+
+    func settlePrReviewTriggered(workItemId: String, requestId: String?) {
+        var matchedTaskIDs: Set<String> = []
+        if let requestId {
+            for (taskID, pendingID) in aiReviewStartInFlightByTaskID where pendingID == requestId {
+                matchedTaskIDs.insert(taskID)
+                aiReviewStartInFlightByTaskID.removeValue(forKey: taskID)
+            }
+        }
+        if !workItemId.isEmpty {
+            matchedTaskIDs.insert(workItemId)
+            aiReviewStartInFlightByTaskID.removeValue(forKey: workItemId)
+        }
+        for taskID in matchedTaskIDs {
+            aiReviewStartErrorByTaskID.removeValue(forKey: taskID)
+            aiReviewStartQueuedTaskIDs.insert(taskID)
+            aiReviewStartAdmittedTaskIDs.remove(taskID)
+            aiReviewStartQueuedAt[taskID] = Date()
+        }
+    }
+
+    func settleStartAIReviewWorkError(message: String, requestId: String?) -> Bool {
+        guard let requestId,
+              let taskID = aiReviewStartInFlightByTaskID.first(where: { $0.value == requestId })?.key
+        else { return false }
+        aiReviewStartInFlightByTaskID.removeValue(forKey: taskID)
+        aiReviewStartErrorByTaskID[taskID] = Self.formatStartAIReviewError(message)
+        return true
+    }
+
+    func failPendingStartAIReviewRequests(message: String) {
+        guard !aiReviewStartInFlightByTaskID.isEmpty else { return }
+        let pendingIDs = Array(aiReviewStartInFlightByTaskID.keys)
+        aiReviewStartInFlightByTaskID.removeAll()
+        for taskID in pendingIDs {
+            aiReviewStartErrorByTaskID[taskID] = message
+        }
+    }
+
+    /// Reconciles the optimistic "queued" marker with an authoritative task
+    /// snapshot. An observed active or completed review marks the start as
+    /// admitted; once admitted, the marker retires as soon as the review is
+    /// no longer active (stopped, superseded, failed, or finished). A marker
+    /// never seen admitted is bounded by `Self.queuedStartAIReviewTTL`, so a
+    /// review that was admitted and stopped between snapshots cannot hide
+    /// the Start review action indefinitely.
+    func clearQueuedStartAIReviewIfUpdated(_ updatedTask: WorkTask, now: Date = Date()) {
+        guard aiReviewStartQueuedTaskIDs.contains(updatedTask.id) else { return }
+        let activeStates: Set<String> = ["reviewing", "review_queued"]
+        let doneStates: Set<String> = ["reviewed_all_clear", "reviewed_clean_pending", "reviewed_with_findings"]
+        let state = updatedTask.aiReviewState ?? ""
+        let isActive = updatedTask.aiReviewing || activeStates.contains(state)
+        if isActive {
+            aiReviewStartAdmittedTaskIDs.insert(updatedTask.id)
+            return
+        }
+        if doneStates.contains(state) || aiReviewStartAdmittedTaskIDs.contains(updatedTask.id) {
+            retireQueuedStartAIReview(taskID: updatedTask.id)
+            return
+        }
+        if let queuedAt = aiReviewStartQueuedAt[updatedTask.id],
+           now.timeIntervalSince(queuedAt) > Self.queuedStartAIReviewTTL {
+            retireQueuedStartAIReview(taskID: updatedTask.id)
+        }
+    }
+
+    func clearAllQueuedStartAIReviews() {
+        aiReviewStartQueuedTaskIDs.removeAll()
+        aiReviewStartAdmittedTaskIDs.removeAll()
+        aiReviewStartQueuedAt.removeAll()
+    }
+
+    private func retireQueuedStartAIReview(taskID: String) {
+        aiReviewStartQueuedTaskIDs.remove(taskID)
+        aiReviewStartAdmittedTaskIDs.remove(taskID)
+        aiReviewStartQueuedAt.removeValue(forKey: taskID)
+    }
+
+    static func formatStartAIReviewError(_ rawMessage: String) -> String {
+        let lower = rawMessage.lowercased()
+        if lower.contains("pr is closed") {
+            return "Could not start review: this pull request is closed. Reopen the pull request if you still want it reviewed."
+        }
+        if lower.contains("pr is merged") {
+            return "Could not start review: this pull request is already merged. No further review is needed."
+        }
+        if lower.contains("parked") {
+            return "Could not start review: this card is parked. Unpark it and try again."
+        }
+        if lower.contains("pr metadata unavailable") {
+            return "Could not start review: pull request details could not be loaded from GitHub. Check your connection and try again."
+        }
+        if lower.contains("no work item bound") {
+            return "Could not start review: no work item is bound to this pull request. Refresh the board and try again."
+        }
+        if lower.contains("ambiguous across") {
+            return "Could not start review: multiple repositories matched this pull request number. Open the pull request on GitHub or start the review from bossctl."
+        }
+        var cleaned = rawMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = "cannot start review batch: "
+        if cleaned.lowercased().hasPrefix(prefix) {
+            cleaned = String(cleaned.dropFirst(prefix.count))
+        }
+        if !cleaned.isEmpty && !".!?".contains(cleaned.last!) {
+            cleaned += "."
+        }
+        return cleaned.isEmpty
+            ? "Could not start review. Try again, or open the pull request on GitHub."
+            : "Could not start review: \(cleaned) Try again, or open the pull request on GitHub."
+    }
 }

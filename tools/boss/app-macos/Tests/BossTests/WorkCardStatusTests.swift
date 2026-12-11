@@ -2489,4 +2489,115 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertFalse(failed.grantCiFixPending)
         XCTAssertEqual(failed.grantCiFixError, "already queued or running")
     }
+
+    func testStartReviewButtonAppearsOnlyWhenExplicitReviewStartIsNeeded() {
+        var cycleLimit = task()
+        cycleLimit.aiReviewState = "review_not_required"
+        cycleLimit.aiReviewBadge = .init(
+            label: "AI review: cycle limit reached",
+            systemImage: "exclamationmark.circle",
+            tooltip: "Automatic review stopped at the cycle limit. This head is not cleared by AI review. Start a review explicitly to review this head; no automatic review is queued.\nLast reviewed 1a2b3c4 on 2026-12-09 18:00 UTC: 2 findings.",
+            skipGateOutcome: "skipped_cycle_cap"
+        )
+        let cycleStatus = status(cycleLimit, .aiReview, context: .init(column: .review))
+        XCTAssertEqual(cycleStatus.startAIReviewTarget, .init(workItemID: cycleLimit.id, prNumber: 42, repo: "example/repo"))
+        XCTAssertEqual(cycleStatus.tone, .pending, "unreviewed head at the cycle limit uses the warning tone")
+        XCTAssertTrue(cycleStatus.detail.contains("Automatic review stopped at the cycle limit. The current head has not been reviewed. Start a review to review it."))
+        XCTAssertTrue(cycleStatus.detail.contains("Last reviewed 1a2b3c4"))
+        XCTAssertFalse(cycleStatus.detail.contains("not cleared by AI review"))
+        XCTAssertFalse(cycleStatus.detail.contains("no automatic review is queued"))
+
+        var notReviewedCycleLimit = cycleLimit
+        notReviewedCycleLimit.aiReviewState = "not_reviewed"
+        let notReviewedStatus = status(notReviewedCycleLimit, .aiReview, context: .init(column: .review))
+        XCTAssertNotNil(notReviewedStatus.startAIReviewTarget)
+        XCTAssertEqual(notReviewedStatus.tone, .pending)
+
+        var queued = cycleLimit
+        queued.aiReviewState = "review_queued"
+        XCTAssertNil(status(queued, .aiReview, context: .init(column: .review)).startAIReviewTarget)
+        XCTAssertNotEqual(status(queued, .aiReview, context: .init(column: .review)).tone, .pending)
+
+        var reviewing = cycleLimit
+        reviewing.aiReviewing = true
+        XCTAssertNil(status(reviewing, .aiReview, context: .init(column: .review)).startAIReviewTarget)
+        XCTAssertNotEqual(status(reviewing, .aiReview, context: .init(column: .review)).tone, .pending)
+
+        var clean = task()
+        clean.aiReviewState = "reviewed_all_clear"
+        XCTAssertNil(status(clean, .aiReview, context: .init(column: .review)).startAIReviewTarget)
+        XCTAssertEqual(status(clean, .aiReview, context: .init(column: .review)).tone, .good)
+
+        var closed = cycleLimit
+        closed.status = "cancelled"
+        XCTAssertNil(status(closed, .aiReview, context: .init(column: .review)).startAIReviewTarget)
+        XCTAssertNotEqual(status(closed, .aiReview, context: .init(column: .review)).tone, .pending)
+
+        let optimisticQueued = status(
+            cycleLimit, .aiReview,
+            context: .init(column: .review, aiReviewStartQueued: true)
+        )
+        XCTAssertNil(optimisticQueued.startAIReviewTarget)
+        XCTAssertEqual(optimisticQueued.summary, "AI review: queued")
+        XCTAssertEqual(optimisticQueued.tone, .progress)
+    }
+
+    func testStartAIReviewViewModelPreventsDoubleFireAndFormatsErrors() throws {
+        let model = ChatViewModel(socketPath: "/tmp/boss-start-review-\(UUID().uuidString).sock")
+        model.engine.simulateConnectedForTesting = true
+        var sent: [[String: Any]] = []
+        model.engine.outboundRecorder = { sent.append($0) }
+
+        let target = WorkCardStatus.StartAIReviewTarget(workItemID: "task_cycle", prNumber: 4483, repo: "spinyfin/mono")
+        model.startAIReview(target: target)
+        model.startAIReview(target: target) // double-fire while in flight is ignored
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(sent[0]["type"] as? String, "trigger_pr_review")
+        XCTAssertEqual(sent[0]["pr_number"] as? Int, 4483)
+        XCTAssertEqual(sent[0]["repo"] as? String, "spinyfin/mono")
+        let requestID = try XCTUnwrap(model.aiReviewStartInFlightByTaskID["task_cycle"])
+
+        model.applyEventForTest(.workError(
+            message: "cannot start review batch: PR is CLOSED",
+            requestId: requestID
+        ))
+        XCTAssertNil(model.aiReviewStartInFlightByTaskID["task_cycle"])
+        XCTAssertNil(model.workErrorMessage, "start-review errors stay inline in the AI review popover")
+        XCTAssertEqual(
+            model.aiReviewStartErrorByTaskID["task_cycle"],
+            "Could not start review: this pull request is closed. Reopen the pull request if you still want it reviewed."
+        )
+
+        model.startAIReview(target: target)
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertNil(model.aiReviewStartErrorByTaskID["task_cycle"])
+        let retryRequestID = try XCTUnwrap(model.aiReviewStartInFlightByTaskID["task_cycle"])
+        model.applyEventForTest(.prReviewTriggered(
+            workItemId: "task_cycle",
+            prUrl: "https://github.com/spinyfin/mono/pull/4483",
+            alreadyActive: false,
+            requestId: retryRequestID
+        ))
+        XCTAssertNil(model.aiReviewStartInFlightByTaskID["task_cycle"])
+        XCTAssertTrue(model.aiReviewStartQueuedTaskIDs.contains("task_cycle"))
+
+        // Admitted (observed active), then stopped at the cycle limit: the
+        // optimistic marker retires so Start review reappears.
+        var snapshot = task(id: "task_cycle")
+        snapshot.aiReviewState = "review_queued"
+        model.clearQueuedStartAIReviewIfUpdated(snapshot)
+        XCTAssertTrue(model.aiReviewStartQueuedTaskIDs.contains("task_cycle"))
+        snapshot.aiReviewState = "review_not_required"
+        model.clearQueuedStartAIReviewIfUpdated(snapshot)
+        XCTAssertFalse(model.aiReviewStartQueuedTaskIDs.contains("task_cycle"))
+
+        // Never observed active: bounded by the TTL.
+        model.aiReviewStartQueuedTaskIDs.insert("task_cycle")
+        model.aiReviewStartQueuedAt["task_cycle"] = Date()
+        model.clearQueuedStartAIReviewIfUpdated(snapshot)
+        XCTAssertTrue(model.aiReviewStartQueuedTaskIDs.contains("task_cycle"))
+        model.clearQueuedStartAIReviewIfUpdated(
+            snapshot, now: Date().addingTimeInterval(ChatViewModel.queuedStartAIReviewTTL + 1))
+        XCTAssertFalse(model.aiReviewStartQueuedTaskIDs.contains("task_cycle"))
+    }
 }

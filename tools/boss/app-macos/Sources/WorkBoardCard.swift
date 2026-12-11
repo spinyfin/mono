@@ -173,6 +173,9 @@ struct WorkBoardCardItem: View {
                     }
                 },
                 onGrantCiFixAttempt: popover.onGrantCiFixAttempt,
+                onStartAIReview: { target in
+                    model.startAIReview(target: target)
+                },
                 onOpenTerminal: onOpenTerminal,
                 onPresentMergeConfirmation: { model.presentInitialMergeConfirmation(for: task.id) },
                 onMergeWhenReady: onMergeWhenReady,
@@ -474,6 +477,7 @@ struct WorkBoardCardView: View, @MainActor Equatable {
     var onRevisionBadgeTap: (() -> Void)? = nil
     /// Grant one extra CI-fix attempt from the exhausted CI popover.
     var onGrantCiFixAttempt: ((String) -> Void)? = nil
+    var onStartAIReview: ((WorkCardStatus.StartAIReviewTarget) -> Void)? = nil
     /// Invoked when the user taps the terminal icon. `nil` hides the
     /// button (also gated by `snapshot.showsTerminalButton`).
     var onOpenTerminal: (() -> Void)? = nil
@@ -591,7 +595,8 @@ struct WorkBoardCardView: View, @MainActor Equatable {
                 onRevealFindings: onRevealAIReviewFindings,
                 onRevealRevision: onRevisionBadgeTap,
                 onRevisionHover: onRevisionBadgeHover,
-                onGrantCiFixAttempt: onGrantCiFixAttempt
+                onGrantCiFixAttempt: onGrantCiFixAttempt,
+                onStartAIReview: onStartAIReview
             )
             .equatable()
             if !footerSlice.isEmpty || footerActions.hasActions {

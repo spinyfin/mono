@@ -1087,6 +1087,16 @@ final class EngineClient: @unchecked Sendable {
                 break
             }
             emit(.workItemDeleted(id: id))
+        case "pr_review_triggered":
+            let workItemId = payload["work_item_id"] as? String ?? ""
+            let prUrl = payload["pr_url"] as? String ?? ""
+            let alreadyActive = payload["already_active"] as? Bool ?? false
+            emit(.prReviewTriggered(
+                workItemId: workItemId,
+                prUrl: prUrl,
+                alreadyActive: alreadyActive,
+                requestId: envelopeRequestId
+            ))
         case "work_error":
             let message = payload["message"] as? String ?? "unknown work error"
             // A refused "Add revision…" belongs to the parent card it was filed

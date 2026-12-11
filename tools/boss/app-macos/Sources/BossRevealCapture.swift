@@ -143,6 +143,10 @@ enum BossRevealCapture {
             BossBadgeWidthCapture.startAutomationProvenance(path: path)
             return
         }
+        if state == "ai-review-cycle-limit-popover" {
+            BossCardStatusCapture.startAIReviewCycleLimitPopover(path: path)
+            return
+        }
         if state == "badge-width" {
             BossBadgeWidthCapture.start(path: path)
             return

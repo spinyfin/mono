@@ -51,6 +51,7 @@ extension ChatViewModel {
         if attentionItemsByWorkItemID[product.id] != attentionItems { attentionItemsByWorkItemID[product.id] = attentionItems }
         applyAttentionGroupsList(productID: product.id, groups: attentionGroups, members: attentionMembers)
         seedReviewTaskIDs(tasks: tasks, chores: chores, productID: product.id)
+        for task in tasks + chores { clearQueuedStartAIReviewIfUpdated(task) }
         // After tasksByProjectID reflects real engine state, clear optimistic
         // overrides for cards whose true column now matches the target.
         // Done before the @Published assignments take effect in the view so
@@ -202,6 +203,7 @@ extension ChatViewModel {
                 )
             }
             maybeFireReviewNotification(for: updatedTask)
+            clearQueuedStartAIReviewIfUpdated(updatedTask)
             // Unrelated updates do not settle an answer to the same open question.
             if updatedTask.operatorQuestion == nil ||
                 updatedTask.operatorQuestion?.id != task(withID: updatedTask.id)?.operatorQuestion?.id {

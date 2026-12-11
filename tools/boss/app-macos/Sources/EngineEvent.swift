@@ -89,6 +89,7 @@ enum EngineEvent {
     case workItemUpdated(item: WorkItemPayload, revision: UInt64? = nil)
     case projectTasksReordered(projectId: String, taskIds: [String], requestId: String? = nil)
     case workItemDeleted(id: String)
+    case prReviewTriggered(workItemId: String, prUrl: String, alreadyActive: Bool, requestId: String?)
     case boardReadFailed(requestId: String?)
     case workError(message: String, requestId: String?)
     /// The engine refused or reverted a board gesture. `code` is the

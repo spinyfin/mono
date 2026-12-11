@@ -98,6 +98,13 @@ struct WorkCardSnapshotContext: Equatable {
     var operatorAnswerInFlight: Bool = false
     /// Why the last answer attempt was refused, if it was.
     var operatorAnswerError: String? = nil
+    /// Explicit `trigger_pr_review` request is in flight for this card.
+    var aiReviewStartInFlight: Bool = false
+    /// Plain-language error from the last `trigger_pr_review` attempt.
+    var aiReviewStartError: String? = nil
+    /// Engine admitted an explicit review start (`pr_review_triggered`),
+    /// awaiting the board update to `review_queued` / `reviewing`.
+    var aiReviewStartQueued: Bool = false
     /// True when the caller will supply an `onOpenTerminal` closure.
     var showsTerminalButton: Bool = false
     var terminalTooltip: String = "Open terminal on PR branch"

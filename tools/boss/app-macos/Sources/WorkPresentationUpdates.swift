@@ -81,6 +81,9 @@ final class WorkPresentationUpdates {
         observe(model.$deferredScopeActionInFlightIDs)
         observeKeyed(model.$operatorAnswerInFlightByTaskID) { $0.operatorAnswerInFlightByTaskID }
         observeKeyed(model.$operatorAnswerErrorByTaskID) { $0.operatorAnswerErrorByTaskID }
+        observeKeyed(model.$aiReviewStartInFlightByTaskID) { $0.aiReviewStartInFlightByTaskID }
+        observeKeyed(model.$aiReviewStartErrorByTaskID) { $0.aiReviewStartErrorByTaskID }
+        observeKeyedSet(model.$aiReviewStartQueuedTaskIDs) { $0.aiReviewStartQueuedTaskIDs }
         observe(model.$recentlyClearedCIPRs)
         observe(model.$recentlyClearedConflictPRs)
         observe(model.$ciFailureBadges)
