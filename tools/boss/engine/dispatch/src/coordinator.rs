@@ -12,6 +12,7 @@ use boss_protocol::{
 };
 use tokio::sync::{Mutex, Semaphore};
 
+use boss_engine_effort::SpawnConfig;
 use boss_engine_storage_values::Host;
 use boss_engine_storage_values::attention_kinds::{
     EXECUTION_BOOKMARK_CREATE_FAILED_ATTENTION_KIND as CREATE_FAILED,
@@ -30,8 +31,8 @@ use crate::dispatch_events::{
 use crate::dispatch_inflight::InflightDispatches;
 use crate::metrics::Registry;
 use crate::work::{
-    CreateAttentionItemInput, DispatchClaimOutcome, DispatchClass, FinishExecutionRunInput, PreStartFailureOutcome,
-    ReviewBatchDispatchFailure, WorkDb, WorkExecution, WorkItem, WorkRun,
+    CreateAttentionItemInput, DispatchClaimOutcome, DispatchClass, ExecutionLaunchRecord, FinishExecutionRunInput,
+    PreStartFailureOutcome, ReviewBatchDispatchFailure, WorkDb, WorkExecution, WorkItem, WorkRun,
 };
 use boss_execution_contracts::{
     HostAdapter, HostAdapterProvider, LeaseOutcomeUncertain, LocalHostAdapterProvider, LocalSpawnFailure, RunOutcome,
@@ -942,6 +943,52 @@ pub use dispatch_admission::{PauseBypassOutcome, pause_bypass_decision};
 pub use launch::{BoardLaunchOutcome, ForcedDispatchRefusal};
 pub use run::PANE_SPAWN_FAILED_ATTENTION_KIND;
 pub use scheduler::ANSWER_AGENT_READY_AGE_ATTENTION_KIND;
+
+/// Build the durable `pane_spawned.details.spawn_config` payload shared by
+/// every coordinator launch path. Keeping one construction site prevents the
+/// dispatch diagnostics and effort backfill parsers from drifting apart.
+fn spawn_config_event_json(spawn: &SpawnConfig) -> serde_json::Value {
+    serde_json::json!({
+        "effort_level": spawn.effort_level.map(|level| level.as_str()),
+        "effort_value": spawn.persisted_effort_value(),
+        "effort_source": spawn.effort_source.as_str(),
+        // The capability signal is what actually picked the model for any
+        // classified row, so the dispatch stream has to carry it to answer
+        // *why* this model — without it, an Opus spawn on a `small` row
+        // looks like a bug. `null` means the row was unclassified and the
+        // legacy kind-floor / effort-table path chose instead.
+        "reasoning": spawn.reasoning.map(|mode| mode.as_str()),
+        "model": spawn.model,
+        "model_source": spawn.model_source.as_str(),
+        "driver": spawn.driver,
+        "driver_source": spawn.driver_source.as_str(),
+        "prompt_addendum_applied": spawn.prompt_addendum.is_some(),
+        // Which arm of each running experiment this launch's family was in;
+        // `{}` when none was running and null when the runner does not run
+        // experiments.
+        "experiment_arms": spawn
+            .experiment_arms
+            .as_deref()
+            .and_then(|arms| serde_json::from_str::<serde_json::Value>(arms).ok()),
+        // Where a treated launch's terse-output directive was delivered
+        // (`instructions` or `prompt`); null when the launch had no directive.
+        "worker_output_channel": spawn.worker_output_channel,
+    })
+}
+
+/// Build the durable launch record for a resolved spawn configuration. Every
+/// coordinator launch path writes the same driver/model/effort tuple.
+fn execution_launch_record<'a>(execution_id: &'a str, spawn: &'a SpawnConfig) -> ExecutionLaunchRecord<'a> {
+    ExecutionLaunchRecord::builder()
+        .execution_id(execution_id)
+        .driver(&spawn.driver)
+        .model(&spawn.model)
+        .maybe_effort_level(spawn.effort_level)
+        .maybe_effort_value(spawn.persisted_effort_value())
+        .effort_source(spawn.effort_source.as_str())
+        .maybe_experiment_arms(spawn.experiment_arms.as_deref())
+        .build()
+}
 
 /// Copy a [`crate::cube_commands::CubeCliError`]'s structured exit code +
 /// stderr into a dispatch-event `details` object when the failure was a

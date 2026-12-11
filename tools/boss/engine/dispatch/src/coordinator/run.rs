@@ -443,17 +443,10 @@ impl ExecutionCoordinator {
                     run
                 };
                 if let Some(spawn) = spawn_config_for_event.as_ref() {
-                    if let Err(err) = self.work_db.record_execution_launch(
-                        &crate::work::ExecutionLaunchRecord::builder()
-                            .execution_id(&execution.id)
-                            .driver(&spawn.driver)
-                            .model(&spawn.model)
-                            .maybe_effort_level(spawn.effort_level)
-                            .maybe_effort_value(spawn.persisted_effort_value())
-                            .effort_source(spawn.effort_source.as_str())
-                            .maybe_experiment_arms(spawn.experiment_arms.as_deref())
-                            .build(),
-                    ) {
+                    if let Err(err) = self
+                        .work_db
+                        .record_execution_launch(&execution_launch_record(&execution.id, spawn))
+                    {
                         tracing::error!(
                             ?err,
                             execution_id = %execution.id,
@@ -502,34 +495,7 @@ impl ExecutionCoordinator {
                     "page": slot_id_from_worker_id(&worker_id).and_then(worker_page_label),
                 });
                 if let Some(spawn) = spawn_config_for_event {
-                    details["spawn_config"] = serde_json::json!({
-                        "effort_level": spawn.effort_level.map(|level| level.as_str()),
-                        "effort_value": spawn.persisted_effort_value(),
-                        "effort_source": spawn.effort_source.as_str(),
-                        // The capability signal is what actually picked the
-                        // model for any classified row, so the dispatch stream
-                        // has to carry it to answer *why* this model — without
-                        // it, an Opus spawn on a `small` row looks like a bug.
-                        // `null` here means the row was unclassified and the
-                        // legacy kind-floor / effort-table path chose instead.
-                        "reasoning": spawn.reasoning.map(|mode| mode.as_str()),
-                        "model": spawn.model,
-                        "model_source": spawn.model_source.as_str(),
-                        "driver": spawn.driver,
-                        "driver_source": spawn.driver_source.as_str(),
-                        "prompt_addendum_applied": spawn.prompt_addendum.is_some(),
-                        // Which arm of each running experiment this launch's
-                        // family was in; `{}` when none was running and null
-                        // when the runner does not run experiments.
-                        "experiment_arms": spawn
-                            .experiment_arms
-                            .as_deref()
-                            .and_then(|arms| serde_json::from_str::<serde_json::Value>(arms).ok()),
-                        // Where a treated launch's terse-output directive was
-                        // delivered (`instructions` or `prompt`); null when the
-                        // launch carried no directive.
-                        "worker_output_channel": spawn.worker_output_channel,
-                    });
+                    details["spawn_config"] = spawn_config_event_json(&spawn);
                 }
                 self.dispatch_events
                     .emit(

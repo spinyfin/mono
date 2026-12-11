@@ -1056,7 +1056,7 @@ pub use execution_guardrails::{
     WaitExpiryTransition, WaitSettleOutcome, stale_reap_cleanup_failed_event_key, stale_reap_event_key,
     wait_expired_event_key,
 };
-pub use execution_launch_config::{ExecutionLaunchRecord, StoredExperimentArms};
+pub use execution_launch_config::{ExecutionEffortBackfillCandidate, ExecutionLaunchRecord, StoredExperimentArms};
 pub use execution_retention::{
     DEFAULT_RETENTION_KEEP_PER_WORK_ITEM, DEFAULT_RETENTION_MAX_AGE_SECS, ExecutionPruneOutcome,
     ExecutionRetentionPolicy,
