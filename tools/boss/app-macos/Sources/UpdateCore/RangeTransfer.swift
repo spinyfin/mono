@@ -37,6 +37,7 @@ enum RangeTransfer {
         etag: String?,
         lastModified: String?,
         stallTimeout: TimeInterval,
+        minimumBytesPerSecond: Double?, log: UpdateLog?,
         onValidators: @escaping @Sendable (_ etag: String?, _ lastModified: String?) -> Void,
         onBytes: @escaping @Sendable (_ totalBytesOnDisk: Int) -> Void
     ) async -> RangeAttemptReport {
@@ -55,6 +56,7 @@ enum RangeTransfer {
         let delegate = RangeAttemptDelegate(
             partFile: partFile, offset: offset, expectedSize: expectedSize,
             etag: etag, lastModified: lastModified, stallTimeout: stallTimeout,
+            minimumBytesPerSecond: minimumBytesPerSecond, log: log,
             onValidators: onValidators, onBytes: onBytes)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = stallTimeout
@@ -82,6 +84,11 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
     private let onValidators: @Sendable (String?, String?) -> Void
     private let onBytes: @Sendable (Int) -> Void
     private let stallTimeout: TimeInterval
+    private let minimumBytesPerSecond: Double?
+    private let log: UpdateLog?
+    private var slowRate: Int?
+    private var writeSeconds: TimeInterval = 0
+    private var progressSeconds: TimeInterval = 0
 
     private let lock = NSLock()
     private var handle: FileHandle?
@@ -98,6 +105,7 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
     init(
         partFile: URL, offset: Int, expectedSize: Int, etag: String?, lastModified: String?,
         stallTimeout: TimeInterval,
+        minimumBytesPerSecond: Double?, log: UpdateLog?,
         onValidators: @escaping @Sendable (String?, String?) -> Void,
         onBytes: @escaping @Sendable (Int) -> Void
     ) {
@@ -109,6 +117,8 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
         self.onValidators = onValidators
         self.onBytes = onBytes
         self.stallTimeout = stallTimeout
+        self.minimumBytesPerSecond = minimumBytesPerSecond
+        self.log = log
     }
 
     func start(
@@ -175,11 +185,17 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
             return
         }
         do {
+            let writeStart = ProcessInfo.processInfo.systemUptime
             try handle.write(contentsOf: data)
+            writeSeconds += ProcessInfo.processInfo.systemUptime - writeStart
             received += data.count
             let total = base + received
             lock.unlock()
+            let progressStart = ProcessInfo.processInfo.systemUptime
             onBytes(total)
+            lock.lock()
+            progressSeconds += ProcessInfo.processInfo.systemUptime - progressStart
+            lock.unlock()
         } catch {
             decidedEnd = .failed(AssetDownloadError.storage(error.localizedDescription))
             lock.unlock()
@@ -204,12 +220,41 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
         pending?.resume(returning: report)
     }
 
+    // Metrics arrive after cancellation, when the negotiated protocol is available.
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        lock.lock()
+        let rate = slowRate
+        let writes = writeSeconds
+        let progress = progressSeconds
+        lock.unlock()
+        guard let rate else { return }
+        for (index, transaction) in metrics.transactionMetrics.enumerated() {
+            func duration(_ start: Date?, _ end: Date?) -> String {
+                guard let start, let end else { return "unavailable" }
+                return String(end.timeIntervalSince(start))
+            }
+            log?.record(stage: "download", event: "slow-connection", level: "warning", attempt: nil,
+                        detail: ["bytesPerSecond": String(rate),
+                                 "protocol": transaction.networkProtocolName ?? "unavailable",
+                                 "reusedConnection": String(transaction.isReusedConnection),
+                                 "transaction": String(index), "redirects": String(metrics.redirectCount),
+                                 "host": transaction.request.url?.host ?? "unavailable",
+                                 "connectSeconds": duration(transaction.connectStartDate, transaction.connectEndDate),
+                                 "tlsSeconds": duration(transaction.secureConnectionStartDate,
+                                                        transaction.secureConnectionEndDate),
+                                 "responseWaitSeconds": duration(transaction.requestEndDate,
+                                                                 transaction.responseStartDate),
+                                 "writeSeconds": String(writes), "progressSeconds": String(progress)])
+        }
+    }
+
     // MARK: Helpers
 
     /// URLSession's request timeout resets whenever bytes arrive. A connection
     /// trickling below 64 KiB/s therefore needs a separate, monotonic measurement
     /// window (30 seconds in production) to trigger a Range retry on a new session.
     private func startWatchdog(task: URLSessionDataTask) {
+        guard minimumBytesPerSecond != nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
         timer.schedule(deadline: .now() + stallTimeout, repeating: stallTimeout)
         timer.setEventHandler { [weak self, weak task] in
@@ -231,10 +276,11 @@ private final class RangeAttemptDelegate: NSObject, URLSessionDataDelegate, @unc
         let elapsed = now - windowStarted
         let rate = Double(received - windowBytes) / max(elapsed, 0.001)
         let complete = expectedSize > 0 && base + received >= expectedSize
-        let stalled = rate < 64 * 1024 && !complete
+        let stalled = rate < (minimumBytesPerSecond ?? 0) && !complete
         if stalled {
             // Preserve this cause: URLSession reports .cancelled after we cancel,
             // but the retry loop must distinguish recovery from user cancellation.
+            slowRate = Int(rate)
             decidedEnd = .failed(AssetDownloadError.slowConnection(bytesPerSecond: Int(rate)))
         }
         windowStarted = now

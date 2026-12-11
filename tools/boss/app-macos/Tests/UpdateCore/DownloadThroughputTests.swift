@@ -92,7 +92,7 @@ final class DownloadThroughputTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: result.fileURL), payload)
         XCTAssertEqual(server.requests.count, 1)
         XCTAssertFalse(result.wasResumed)
-        XCTAssertLessThan(elapsed, 20, "loopback download must exceed 5 MiB/s, with ample CI headroom")
+        XCTAssertGreaterThan(100 / elapsed, 25, "loopback receive/write/progress path must exceed 25 MiB/s")
         print("Healthy download: 100 MiB in \(elapsed) s (\(100 / elapsed) MiB/s)")
     }
 
@@ -102,41 +102,46 @@ final class DownloadThroughputTests: XCTestCase {
             .init(body: payload, chunkDelayMicroseconds: 40_000)
         }
         defer { server.stop() }
-        let downloader = AssetDownloader.resumable(partialDirectory: directory, stallTimeout: 1)
+        let downloader = AssetDownloader.resumable(
+            partialDirectory: directory, stallTimeout: 1, minimumBytesPerSecond: 1024)
         let result = try await downloader.download(
             .init(url: server.url(), version: "1.0.28", expectedSize: payload.count), { _ in })
         XCTAssertEqual(try Data(contentsOf: result.fileURL), payload)
         XCTAssertEqual(server.requests.count, 1, "healthy progress must reset the measurement window")
     }
 
-    func testPersistentlySlowConnectionsRespectRetryBudgetAndKeepPartial() async throws {
-        let payload = Data(repeating: 0x5a, count: 512 * 1024)
+    func testPersistentlySlowRangeConnectionCompletes() async throws {
+        try await assertSlowConnectionCompletes(ignoringRange: false)
+    }
+
+    func testPersistentlySlowServerIgnoringRangeCompletes() async throws {
+        try await assertSlowConnectionCompletes(ignoringRange: true)
+    }
+
+    private func assertSlowConnectionCompletes(ignoringRange: Bool) async throws {
+        let payload = ResumableDownloadTests.makePayload(128 * 1024, seed: 31)
         let server = try RangeTestServer { request, _ in
-            let start = request.rangeStart ?? 0
+            let start = ignoringRange ? 0 : request.rangeStart ?? 0
             return .init(
                 status: start > 0 ? 206 : 200,
                 headers: ["Content-Range": "bytes \(start)-\(payload.count - 1)/\(payload.count)"],
                 body: Data(payload.dropFirst(start)), chunkDelayMicroseconds: 200_000)
         }
         defer { server.stop() }
+        let log = UpdateLog(directory: directory.appendingPathComponent("log"))
         let downloader = AssetDownloader.resumable(
-            partialDirectory: directory, policy: .init(maxTotalRetries: 1),
-            stallTimeout: 1, sleep: { _ in })
-        do {
-            _ = try await downloader.download(
-                .init(url: server.url(), version: "1.0.28", expectedSize: payload.count), { _ in })
-            XCTFail("persistently slow connections must exhaust the bounded retry budget")
-        } catch let error as AssetDownloadError {
-            guard case .retriesExhausted(let retries, _, let lastError) = error else {
-                return XCTFail("unexpected error: \(error)")
-            }
-            XCTAssertEqual(retries, 1)
-            XCTAssertTrue(lastError.contains("connection slowed"))
-        }
-        XCTAssertEqual(server.requests.count, 2)
-        let saved = try Data(contentsOf: directory.appendingPathComponent("1.0.28.part"))
-        XCTAssertGreaterThan(saved.count, 0)
-        XCTAssertLessThan(saved.count, payload.count)
-        XCTAssertEqual(saved, payload.prefix(saved.count))
+            partialDirectory: directory, policy: .init(maxTotalRetries: 0),
+            stallTimeout: 1, log: log, sleep: { _ in })
+        let result = try await downloader.download(
+            .init(url: server.url(), version: "1.0.28", expectedSize: payload.count), { _ in })
+        XCTAssertEqual(try Data(contentsOf: result.fileURL), payload)
+        XCTAssertEqual(server.requests.count, 2, "only one slow recovery, independent of the network retry budget")
+        XCTAssertGreaterThan(try XCTUnwrap(server.requests.last?.rangeStart), 0)
+        XCTAssertEqual(result.wasResumed, !ignoringRange)
+        let diagnostic = try XCTUnwrap(log.allRecords().first { $0.event == "slow-connection" })
+        XCTAssertLessThan(try XCTUnwrap(Int(diagnostic.detail["bytesPerSecond"] ?? "")), 64 * 1024)
+        XCTAssertEqual(diagnostic.detail["protocol"], "http/1.1")
+        XCTAssertNotNil(diagnostic.detail["writeSeconds"])
+        XCTAssertNotNil(diagnostic.detail["progressSeconds"])
     }
 }

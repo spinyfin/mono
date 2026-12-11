@@ -351,10 +351,12 @@ struct ResumableTransfer: Sendable {
     let store: PartialDownloadStore
     let policy: DownloadRetryPolicy
     /// Inactivity timeout and throughput measurement window for one request. A
-    /// silent or sustained trickling connection fails and resumes on a new session.
+    /// silent connection fails; a slow connection gets one fresh-session recovery.
     let stallTimeout: TimeInterval
     /// Waits between retries. Injectable so tests don't sleep.
     let sleep: @Sendable (TimeInterval) async throws -> Void
+    var minimumBytesPerSecond: Double = 64 * 1024
+    var log: UpdateLog? = nil
 
     func run(
         _ request: AssetDownloadRequest,
@@ -366,6 +368,7 @@ struct ResumableTransfer: Sendable {
         var consecutiveFailures = 0
         var totalRetries = 0
         var restarts = 0
+        var slowRecoveries = 0
 
         while true {
             try Task.checkCancellation()
@@ -382,6 +385,7 @@ struct ResumableTransfer: Sendable {
                 url: request.url, partFile: current.file,
                 offset: partial, expectedSize: request.expectedSize,
                 etag: current.etag, lastModified: current.lastModified, stallTimeout: stallTimeout,
+                minimumBytesPerSecond: slowRecoveries == 0 ? minimumBytesPerSecond : nil, log: log,
                 onValidators: { etag, lastModified in
                     store.recordValidators(etag: etag, lastModified: lastModified, for: request)
                 },
@@ -433,6 +437,17 @@ struct ResumableTransfer: Sendable {
                 throw failure
             }
 
+            // A fresh connection that is also slow must be allowed to finish,
+            // including when a server ignores Range and starts the file over.
+            // This recovery does not spend the budget for network failures.
+            if case AssetDownloadError.slowConnection = failure {
+                slowRecoveries += 1
+                onProgress(.retrying(fraction: Self.fraction(store.current(for: request).offset,
+                                                           of: request.expectedSize),
+                                     attempt: 1, maxAttempts: 1))
+                try await sleep(policy.delay(forRetry: 1))
+                continue
+            }
             if report.bytesReceived > 0 { consecutiveFailures = 0 }
             consecutiveFailures += 1
             totalRetries += 1

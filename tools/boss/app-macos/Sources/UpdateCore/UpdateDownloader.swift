@@ -157,13 +157,16 @@ struct AssetDownloader: Sendable {
         partialDirectory: URL,
         policy: DownloadRetryPolicy = .standard,
         stallTimeout: TimeInterval = 30,
+        minimumBytesPerSecond: Double = 64 * 1024,
+        log: UpdateLog? = nil,
         sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
             try await Task.sleep(for: .seconds(seconds))
         }
     ) -> AssetDownloader {
         let transfer = ResumableTransfer(
             store: PartialDownloadStore(directory: partialDirectory),
-            policy: policy, stallTimeout: stallTimeout, sleep: sleep)
+            policy: policy, stallTimeout: stallTimeout, sleep: sleep,
+            minimumBytesPerSecond: minimumBytesPerSecond, log: log)
         return AssetDownloader { request, onProgress in
             try await transfer.run(request, onProgress: onProgress)
         }
@@ -372,7 +375,8 @@ actor UpdateDownloader {
             updatesDirectory: updates,
             currentVersion: currentVersion,
             runningTeamID: runningTeamID,
-            assetDownloader: .resumable(partialDirectory: partialDirectory(in: updates)),
+            assetDownloader: .resumable(
+                partialDirectory: partialDirectory(in: updates), log: UpdateLog.live(updatesDirectory: updates)),
             bundleOps: .live,
             log: UpdateLog.live(updatesDirectory: updates)
         )
