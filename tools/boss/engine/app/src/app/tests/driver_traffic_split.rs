@@ -476,7 +476,6 @@ fn quota_issue_without_a_reported_reset_says_it_will_be_checked_again() {
                 .reset_reported(false)
                 .build(),
         ])
-        .auth_failures(Vec::new())
         .build();
     let issues = super::super::driver_availability::quota_health_issues(&availability, now);
     assert_eq!(issues.len(), 1);

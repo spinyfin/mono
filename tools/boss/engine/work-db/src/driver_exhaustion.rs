@@ -692,7 +692,12 @@ pub(crate) fn available_drivers<'a>(
                     .iter()
                     .any(|driver| credentials.contains_key(super::driver_credentials::credential_owner(driver))),
             )
-            .auth_failures(drivers.iter().filter_map(|driver| matching_auth_failure(&auth_failures, driver)).collect())
+            .auth_failures(
+                drivers
+                    .iter()
+                    .filter_map(|driver| matching_auth_failure(&auth_failures, driver))
+                    .collect(),
+            )
             .maybe_admission(admission_hold(drivers, &refusals))
             .until_epoch_s(until_epoch_s)
             .build()
@@ -753,7 +758,12 @@ pub(crate) fn available_drivers_for_review_pool<'a>(
                     .iter()
                     .any(|driver| credentials.contains_key(super::driver_credentials::credential_owner(driver))),
             )
-            .auth_failures(drivers.iter().filter_map(|driver| matching_auth_failure(&auth_failures, driver)).collect())
+            .auth_failures(
+                drivers
+                    .iter()
+                    .filter_map(|driver| matching_auth_failure(&auth_failures, driver))
+                    .collect(),
+            )
             .maybe_admission(admission_hold(drivers, &refusals))
             .until_epoch_s(until_epoch_s)
             .build()
