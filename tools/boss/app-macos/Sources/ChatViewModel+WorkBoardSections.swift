@@ -54,16 +54,7 @@ extension ChatViewModel {
     /// nil for empty input so the section is hidden.
     static func needsAttentionSection(items: [WorkTask]) -> WorkBoardSection? {
         guard !items.isEmpty else { return nil }
-        let sorted = items.sorted { lhs, rhs in
-            let lhsAsked = lhs.operatorQuestion.flatMap { AutomationTime.parse($0.askedAt) }
-            let rhsAsked = rhs.operatorQuestion.flatMap { AutomationTime.parse($0.askedAt) }
-            switch (lhsAsked, rhsAsked) {
-            case let (l?, r?) where l != r: return l < r
-            case (.some, .none): return true
-            case (.none, .some): return false
-            default: return lhs.id < rhs.id
-            }
-        }
+        let sorted = items.sorted(by: needsAttentionSort)
         return WorkBoardSection(
             id: "doing-needs-attention",
             title: "Needs Attention",
@@ -259,6 +250,10 @@ extension ChatViewModel {
         if column == .doing {
             return Self.doingSections(items: items, membership: doingSectionsByID, dispatch: queuedDispatchByID)
         }
+        return projectSections(items: items, column: column)
+    }
+
+    func projectSections(items: [WorkTask], column: WorkBoardColumnKey) -> [WorkBoardSection] {
         guard workBoardGrouping == .project else {
             return [WorkBoardSection(id: column.rawValue, title: column.title, items: items)]
         }

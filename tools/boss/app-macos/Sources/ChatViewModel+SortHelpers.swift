@@ -12,10 +12,14 @@ func taskSort(_ lhs: WorkTask, _ rhs: WorkTask) -> Bool {
     case let (left?, right?) where left != right:
         return left < right
     default:
-        if lhs.createdAt == rhs.createdAt {
-            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        if lhs.createdAt != rhs.createdAt {
+            return lhs.createdAt < rhs.createdAt
         }
-        return lhs.createdAt < rhs.createdAt
+        let nameOrder = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+        if nameOrder != .orderedSame {
+            return nameOrder == .orderedAscending
+        }
+        return lhs.id < rhs.id
     }
 }
 
@@ -45,4 +49,57 @@ func boardTaskSort(_ lhs: WorkTask, _ rhs: WorkTask) -> Bool {
         }
     }
     return taskSort(lhs, rhs)
+}
+
+/// Shared ordering for Needs Attention (Doing ▸ Needs Attention and
+/// Navigator ▸ Needs attention): oldest question first (`askedAt` ascending;
+/// missing or unparseable timestamps last, ties by id).
+func needsAttentionDateSort(lhsAsked: Date?, lhsID: String, rhsAsked: Date?, rhsID: String) -> Bool {
+    switch (lhsAsked, rhsAsked) {
+    case let (l?, r?) where l != r: return l < r
+    case (.some, .none): return true
+    case (.none, .some): return false
+    default: return lhsID < rhsID
+    }
+}
+
+func needsAttentionSort(_ lhs: WorkTask, _ rhs: WorkTask) -> Bool {
+    needsAttentionDateSort(
+        lhsAsked: lhs.operatorQuestion.flatMap { AutomationTime.parse($0.askedAt) },
+        lhsID: lhs.id,
+        rhsAsked: rhs.operatorQuestion.flatMap { AutomationTime.parse($0.askedAt) },
+        rhsID: rhs.id
+    )
+}
+
+/// Shared ordering for completed Done buckets and Navigator ▸ Landed: newest
+/// completion/update timestamp first, ties by id.
+func doneDateSort(lhsDate: Date, lhsID: String, rhsDate: Date, rhsID: String) -> Bool {
+    lhsDate == rhsDate ? lhsID < rhsID : lhsDate > rhsDate
+}
+
+extension ChatViewModel {
+    /// Use the board's section builders as well as its within-section order.
+    /// Sort before search filtering so matching rows retain their lane order.
+    func sortNavigatorSectionRows(_ rows: [NavigatorRow], for section: NavigatorSection) -> [NavigatorRow] {
+        let items = rows.map(\.task)
+        let ordered: [WorkTask]
+        switch section {
+        case .ready:
+            ordered = items.sorted(by: reviewBoardSort)
+        case .working:
+            ordered = Self.doingSections(
+                items: items.sorted(by: boardTaskSort),
+                membership: doingSectionsByID, dispatch: queuedDispatchByID
+            ).flatMap(\.items)
+        case .backlog:
+            ordered = projectSections(items: items.sorted(by: boardTaskSort), column: .backlog).flatMap(\.items)
+        case .needsAttention:
+            ordered = items.sorted(by: needsAttentionSort)
+        case .landed:
+            ordered = Self.doneSections(items: items).flatMap(\.items)
+        }
+        let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+        return ordered.compactMap { byID[$0.id] }
+    }
 }

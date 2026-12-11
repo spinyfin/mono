@@ -1033,7 +1033,7 @@ final class WorkDoneSectionCache {
     private(set) var classificationCount = 0
     private(set) var sortCount = 0
 
-    static func parseDate(_ stamp: String) -> Date? {
+    nonisolated static func parseDate(_ stamp: String) -> Date? {
         let trimmed = stamp.trimmingCharacters(in: .whitespacesAndNewlines)
         let parsed = AutomationTime.parse(trimmed) ?? AutomationTime.parse(
             trimmed.replacingOccurrences(of: " ", with: "T") + "Z"
@@ -1083,8 +1083,10 @@ final class WorkDoneSectionCache {
                 mergingBanner = section?.queueBannerText
             } else {
                 sortedIDs[bucket] = ids.sorted {
-                    let lhs = dates[$0]?.date ?? .distantPast, rhs = dates[$1]?.date ?? .distantPast
-                    return lhs == rhs ? $0 < $1 : lhs > rhs
+                    doneDateSort(
+                        lhsDate: dates[$0]?.date ?? .distantPast, lhsID: $0,
+                        rhsDate: dates[$1]?.date ?? .distantPast, rhsID: $1
+                    )
                 }
             }
         }

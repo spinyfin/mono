@@ -494,11 +494,13 @@ extension ChatViewModel {
             if doingSectionsByID != doingSections {
                 cachedBoardLayout = nil
                 cachedSectionsByColumn[.doing] = nil
+                cachedNavigatorSnapshot = nil
                 doingSectionsByID = doingSections
             }
             if queuedDispatchByID != queuedDispatch {
                 cachedBoardLayout = nil
                 cachedSectionsByColumn[.doing] = nil
+                cachedNavigatorSnapshot = nil
                 queuedDispatchByID = queuedDispatch
             }
         case .featureFlagsList(let flags, let experiments):
