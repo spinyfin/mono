@@ -1317,6 +1317,8 @@ pub(crate) struct UninstallArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum EngineCommand {
+    /// Process discovery plus, when the engine is serving, the most recent
+    /// post-bind startup ledger (`post_bind_startup` in `--json`).
     Status,
     Start,
     Stop,

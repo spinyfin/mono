@@ -165,6 +165,7 @@ mod review_start;
 mod run_writes;
 mod selected_product;
 mod server;
+mod server_post_bind;
 mod session_end;
 mod session_queue;
 mod session_write;
@@ -779,9 +780,13 @@ struct ServerState {
     #[builder(default)]
     outstanding_approval_prompts: StdMutex<HashMap<String, approval_prompt::RunApprovalWatch>>,
     /// What the startup pass that retries pre-start-failed review guides
-    /// did. Set once, before the engine serves requests; empty until then.
+    /// did. Set once the background recovery task finishes; empty until then.
     #[builder(default)]
     review_guide_reenqueue: Arc<std::sync::RwLock<Option<boss_work_db::ReviewGuideReenqueueReport>>>,
+    /// Completed post-bind startup ledger (frontend socket bind through
+    /// accept-loop start). Empty until that phase finishes in this process.
+    #[builder(default)]
+    post_bind_startup: Arc<std::sync::RwLock<Option<boss_protocol::StartupTimingLedger>>>,
     /// Coordinator session lifecycle, chat, handoff, and usage state.
     #[builder(default)]
     coordinator: CoordinatorState,

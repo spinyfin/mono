@@ -228,6 +228,18 @@ pub(super) async fn handle_get_engine_version(ctx: Dispatch, req: FrontendReques
     }
 }
 
+impl ServerState {
+    pub(super) fn store_post_bind_startup(&self, ledger: boss_protocol::StartupTimingLedger) {
+        if let Ok(mut slot) = self.post_bind_startup.write() {
+            *slot = Some(ledger);
+        }
+    }
+
+    pub(super) fn post_bind_startup_ledger(&self) -> Option<boss_protocol::StartupTimingLedger> {
+        self.post_bind_startup.read().ok().and_then(|guard| guard.clone())
+    }
+}
+
 pub(super) async fn handle_get_engine_health(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         server_state,

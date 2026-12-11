@@ -789,3 +789,40 @@ async fn engine_health_notices_are_product_level_never_project_questions_and_exp
         "all notices must resolve once healthy: {after_tmux_healthy:?}"
     );
 }
+
+#[tokio::test]
+async fn health_report_includes_stored_post_bind_startup_ledger() {
+    let (state, _dir) = test_server_state();
+    assert!(
+        build_engine_health_report(&state).post_bind_startup.is_none(),
+        "an engine that has not finished post-bind must omit the ledger"
+    );
+
+    let ledger = boss_protocol::StartupTimingLedger {
+        phase: "post_bind".into(),
+        total_ms: 42,
+        steps: vec![
+            boss_protocol::StartupTimingStep {
+                name: "events_socket".into(),
+                step_ms: 10,
+                since_phase_start_ms: 10,
+            },
+            boss_protocol::StartupTimingStep {
+                name: "accept_loop_start".into(),
+                step_ms: 32,
+                since_phase_start_ms: 42,
+            },
+        ],
+    };
+    state.store_post_bind_startup(ledger.clone());
+    let report = build_engine_health_report(&state);
+    assert_eq!(report.post_bind_startup.as_ref(), Some(&ledger));
+
+    let wire = serde_json::to_value(FrontendEvent::EngineHealthResult { report }).unwrap();
+    assert_eq!(wire["report"]["post_bind_startup"]["phase"], "post_bind");
+    assert_eq!(wire["report"]["post_bind_startup"]["total_ms"], 42);
+    assert_eq!(
+        wire["report"]["post_bind_startup"]["steps"][1]["name"],
+        "accept_loop_start"
+    );
+}

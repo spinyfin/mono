@@ -22,6 +22,17 @@ async fn resolve_optional_work_item_filter(
     }
 }
 
+/// Ask a running engine for the post-bind startup ledger. Missing when the
+/// engine is bound but not yet serving, or when this process predates the
+/// field — `engine status` still reports pid/socket in that case.
+async fn fetch_post_bind_startup(socket_path: &str) -> Option<boss_protocol::StartupTimingLedger> {
+    let mut client = BossClient::connect_socket(socket_path).await.ok()?;
+    match client.send_request(&FrontendRequest::GetEngineHealth).await {
+        Ok(FrontendEvent::EngineHealthResult { report }) => report.post_bind_startup,
+        _ => None,
+    }
+}
+
 pub(crate) async fn run_engine_command(command: EngineCommand, ctx: &RunContext) -> Result<(), CliError> {
     match command {
         EngineCommand::Status => {
@@ -30,33 +41,50 @@ pub(crate) async fn run_engine_command(command: EngineCommand, ctx: &RunContext)
             let socket_path = discovered
                 .as_ref()
                 .map(|engine| engine.socket_path.as_str())
-                .unwrap_or(&ctx.discovery.socket_path);
+                .unwrap_or(&ctx.discovery.socket_path)
+                .to_owned();
             let pid_file_path = discovered
                 .as_ref()
                 .map(|engine| engine.pid_file_path.as_str())
-                .unwrap_or(&ctx.discovery.pid_file_path);
+                .unwrap_or(&ctx.discovery.pid_file_path)
+                .to_owned();
             let pid = discovered.as_ref().and_then(|engine| engine.pid);
-            print_entity(
-                ctx,
-                &serde_json::json!({
-                    "running": running,
-                    "pid": pid,
-                    "socket_path": socket_path,
-                    "pid_file_path": pid_file_path,
-                }),
-                || {
-                    if running {
-                        println!("Boss engine is running.");
-                    } else {
-                        println!("Boss engine is stopped.");
+            let post_bind_startup = if running {
+                fetch_post_bind_startup(&socket_path).await
+            } else {
+                None
+            };
+            let mut json = serde_json::json!({
+                "running": running,
+                "pid": pid,
+                "socket_path": socket_path,
+                "pid_file_path": pid_file_path,
+            });
+            if let Some(ledger) = &post_bind_startup {
+                json["post_bind_startup"] = serde_json::to_value(ledger).map_err(CliError::internal)?;
+            }
+            print_entity(ctx, &json, || {
+                if running {
+                    println!("Boss engine is running.");
+                } else {
+                    println!("Boss engine is stopped.");
+                }
+                println!("Socket: {socket_path}");
+                println!("PID file: {pid_file_path}");
+                if let Some(pid) = pid {
+                    println!("PID: {pid}");
+                }
+                if let Some(ledger) = &post_bind_startup {
+                    println!(
+                        "Post-bind startup: {} ms ({} steps)",
+                        ledger.total_ms,
+                        ledger.steps.len()
+                    );
+                    for step in &ledger.steps {
+                        println!("  {}: {} ms", step.name, step.step_ms);
                     }
-                    println!("Socket: {socket_path}");
-                    println!("PID file: {pid_file_path}");
-                    if let Some(pid) = pid {
-                        println!("PID: {pid}");
-                    }
-                },
-            )
+                }
+            })
         }
         EngineCommand::Start => {
             ensure_engine_running(&ctx.discovery)

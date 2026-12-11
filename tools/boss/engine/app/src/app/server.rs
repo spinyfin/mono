@@ -1129,38 +1129,10 @@ async fn serve_scoped(
 
     post_bind.mark("boss_event_install");
 
-    // Heal existing worker settings files so a worker whose baked hook
-    // path went stale (e.g. after a `bazel clean`) picks up the stable
-    // boss-event path on the next engine restart. The settings files
-    // live under the system temp dir, outside every workspace — see
-    // `worker_setup` module docs.
-    if let Some(stable_boss_event_path) = stable_boss_event_path_opt {
-        let worker_settings_dir = boss_engine_runtime::worker_setup::worker_settings_dir();
-        tracing::info!(
-            dir = %worker_settings_dir.display(),
-            new_path = %stable_boss_event_path.display(),
-            "healing boss-event path in worker settings files",
-        );
-        boss_engine_runtime::worker_setup::heal_worker_settings_json(&worker_settings_dir, &stable_boss_event_path);
-    }
-
+    let worker_settings_heal_handle = super::server_post_bind::spawn_worker_settings_heal(stable_boss_event_path_opt);
     post_bind.mark("worker_settings_heal");
 
-    // Reap cube workspace leases orphaned by a prior engine instance's
-    // conflict-ladder rung-1 attempt (see the 2026-07-18 incident:
-    // `boss_engine_runtime::ladder_lease_reap`'s module doc comment has the full story).
-    // Independent of the in-flight-execution reconcile below — rung-1
-    // leases carry no `work_executions` row — so this runs unconditionally
-    // and first. Best-effort; never blocks startup.
-    let ladder_leases_reaped =
-        boss_engine_runtime::ladder_lease_reap::reap_orphaned_rung1_leases(server_state.cube_client.as_ref()).await;
-    if ladder_leases_reaped > 0 {
-        tracing::warn!(
-            count = ladder_leases_reaped,
-            "engine startup: reaped conflict-ladder rung-1 leases orphaned by a prior engine instance",
-        );
-    }
-
+    super::server_post_bind::spawn_ladder_lease_reap(&server_state);
     post_bind.mark("ladder_lease_reap");
 
     // Adopt tmux-hosted workers that survived the restart before the
@@ -1339,43 +1311,8 @@ async fn serve_scoped(
     }
     post_bind.mark("review_guide_attempt_reconcile");
 
-    // Publish guides that were submitted while their attempt was wrongly
-    // closed by an earlier engine (stored as `rejected` proposals). The
-    // pass validates each body with `git`, so it runs off the runtime
-    // workers.
-    {
-        let state = server_state.clone();
-        match tokio::task::spawn_blocking(move || {
-            boss_engine_runtime::review_guide_validation::recover_orphaned_submissions(&state.work_db)
-        })
-        .await
-        {
-            Ok(Ok(report)) if !report.is_empty() => tracing::info!(
-                published = report.published.len(),
-                skipped = report.skipped.len(),
-                published_ids = ?report.published,
-                skipped_ids = ?report.skipped,
-                "engine startup: recovered review-guide submissions that had been refused for a wrongly closed attempt",
-            ),
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => tracing::warn!(?err, "engine startup: review-guide submission recovery failed"),
-            Err(err) => tracing::warn!(?err, "engine startup: review-guide submission recovery task failed"),
-        }
-    }
+    super::server_post_bind::spawn_review_guide_startup_recovery(server_state.clone());
     post_bind.mark("review_guide_submission_recovery");
-
-    // The pass probes each candidate PR with a blocking `gh pr view`, so run
-    // it off the async runtime workers.
-    {
-        let state = server_state.clone();
-        if let Err(err) = tokio::task::spawn_blocking(move || {
-            state.reenqueue_pre_start_failed_review_guides(&boss_work_db::GhPrStateChecker)
-        })
-        .await
-        {
-            tracing::warn!(?err, "engine startup: review-guide re-enqueue task failed");
-        }
-    }
     post_bind.mark("review_guide_reenqueue");
 
     let in_flight = match server_state.work_db.list_in_flight_executions() {
@@ -2835,12 +2772,7 @@ async fn serve_scoped(
 
     post_bind.mark("remaining_loops_spawned");
 
-    let coordinator = server_state.execution_coordinator.clone();
-    // Adoption and the boot-only reconcile have finished. Lift the recovery
-    // gate independently of the capability-discovery hold; drain is permitted
-    // only once both are clear.
-    coordinator.set_startup_recovery_pending(false);
-    coordinator.kick();
+    super::server_post_bind::lift_recovery_gate_after_heal(&server_state, worker_settings_heal_handle);
 
     // Orphan watcher: poll the watched parent pid every second.  When it's
     // gone (the bazel test runner that spawned us exited), fire a notify so
@@ -2871,7 +2803,7 @@ async fn serve_scoped(
     );
     boss_engine_runtime::audit::record_accept_loop_started("frontend", &socket_path);
     post_bind.mark("accept_loop_start");
-    post_bind.finish();
+    server_state.store_post_bind_startup(post_bind.finish());
 
     let shutdown_trigger_for_loop = server_state.shutdown_trigger.clone();
     let orphan_trigger_for_loop = orphan_trigger.clone();

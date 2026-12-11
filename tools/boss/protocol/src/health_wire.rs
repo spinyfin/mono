@@ -71,6 +71,33 @@ pub struct EngineHealthReport {
     #[serde(default)]
     #[builder(default)]
     pub conditions_enabled: bool,
+    /// Most recent startup's post-bind step ledger: named steps with
+    /// durations, plus total time from frontend-socket bind to accept-loop
+    /// start. `None` until that phase finishes in this process. Surfaced on
+    /// `boss engine status --json` so a launch gap can be attributed
+    /// without log access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_bind_startup: Option<StartupTimingLedger>,
+}
+
+/// One named step in a startup-phase ledger. `step_ms` is this step's own
+/// duration; `since_phase_start_ms` is the running total from the phase's
+/// begin.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StartupTimingStep {
+    pub name: String,
+    pub step_ms: u64,
+    pub since_phase_start_ms: u64,
+}
+
+/// Completed ledger for one startup phase. The engine records `post_bind`
+/// (frontend socket bound → accept loop start) so a connected-but-silent
+/// launch gap can be attributed from the CLI.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StartupTimingLedger {
+    pub phase: String,
+    pub steps: Vec<StartupTimingStep>,
+    pub total_ms: u64,
 }
 
 /// Kind of a live operational condition reported by the engine.

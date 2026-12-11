@@ -372,6 +372,7 @@ fn engine_health_result_event_round_trips_healthy() {
             spawn_failure_streaks: Vec::new(),
             conditions: Vec::new(),
             conditions_enabled: false,
+            post_bind_startup: None,
         },
     };
     let json = serde_json::to_string(&original).unwrap();
@@ -414,6 +415,7 @@ fn engine_health_result_event_round_trips_with_issue() {
             spawn_failure_streaks: Vec::new(),
             conditions: Vec::new(),
             conditions_enabled: false,
+            post_bind_startup: None,
         },
     };
     let json = serde_json::to_string(&original).unwrap();
@@ -455,6 +457,7 @@ fn engine_health_result_event_round_trips_spawn_failure_streaks() {
             review_guide_reenqueue: None,
             engine_version: "1.0.4-dev-abc123".into(),
             engine_git_sha: "abc123".into(),
+            post_bind_startup: None,
         },
     };
     let json = serde_json::to_string(&original).unwrap();
@@ -474,4 +477,41 @@ fn engine_health_report_without_streak_field_still_deserializes() {
     // (as "no active streaks") rather than failing the whole health read.
     let report: EngineHealthReport = serde_json::from_str(r#"{"anthropic_api_key_present":true,"issues":[]}"#).unwrap();
     assert!(report.spawn_failure_streaks.is_empty());
+}
+
+#[test]
+fn engine_health_report_without_post_bind_startup_still_deserializes() {
+    let report: EngineHealthReport = serde_json::from_str(r#"{"anthropic_api_key_present":true,"issues":[]}"#).unwrap();
+    assert!(report.post_bind_startup.is_none());
+}
+
+#[test]
+fn engine_health_report_post_bind_startup_round_trips() {
+    let ledger = crate::StartupTimingLedger {
+        phase: "post_bind".into(),
+        total_ms: 85,
+        steps: vec![crate::StartupTimingStep {
+            name: "events_socket".into(),
+            step_ms: 12,
+            since_phase_start_ms: 12,
+        }],
+    };
+    let original = EngineHealthReport {
+        engine_version: "1.0.4-dev-abc123".into(),
+        engine_git_sha: "abc123".into(),
+        anthropic_api_key_present: true,
+        dispatch_paused: false,
+        automation_paused: false,
+        review_guide_reenqueue: None,
+        issues: Vec::new(),
+        spawn_failure_streaks: Vec::new(),
+        conditions: Vec::new(),
+        conditions_enabled: false,
+        post_bind_startup: Some(ledger.clone()),
+    };
+    let json = serde_json::to_string(&original).unwrap();
+    assert!(json.contains("\"post_bind_startup\""), "{json}");
+    assert!(json.contains("\"events_socket\""), "{json}");
+    let parsed: EngineHealthReport = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed.post_bind_startup, Some(ledger));
 }
