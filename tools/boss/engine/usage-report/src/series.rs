@@ -591,6 +591,8 @@ impl<'a> ExecFact<'a> {
             execution_kind: Some(self.exec.execution_kind.as_str()),
             execution_status: Some(self.exec.execution_status.as_str()),
             execution_effort: self.exec.execution_effort.as_deref(),
+            execution_effort_value: self.exec.execution_effort_value.as_deref(),
+            execution_effort_source: self.exec.execution_effort_source.as_deref(),
             execution_model: self.exec.execution_model.as_deref(),
             driver: self.exec.driver.slug(),
             driver_source: self.exec.driver.source(),
@@ -642,6 +644,8 @@ impl<'a> CompletedTaskFact<'a> {
                 execution_kind: None,
                 execution_status: None,
                 execution_effort: None,
+                execution_effort_value: None,
+                execution_effort_source: None,
                 execution_model: None,
                 driver: None,
                 driver_source: DriverSource::Unknown,
@@ -1129,11 +1133,16 @@ fn build_coverage(
 }
 
 /// Dimensions whose value was only recorded from some point in time (the
-/// launch-tuple driver, model and effort columns). All others either always
-/// existed or are legitimately absent for some facts.
+/// launch-tuple driver, model and effort columns, plus the resolved driver
+/// effort and its provenance). All others either always existed or are
+/// legitimately absent for some facts.
 fn dimension_has_recording_era(dimension: UsageDimension) -> bool {
     matches!(
         dimension,
-        UsageDimension::Driver | UsageDimension::Model | UsageDimension::Effort
+        UsageDimension::Driver
+            | UsageDimension::Model
+            | UsageDimension::Effort
+            | UsageDimension::EffortValue
+            | UsageDimension::EffortSource
     )
 }

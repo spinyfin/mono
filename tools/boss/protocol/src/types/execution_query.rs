@@ -12,10 +12,12 @@ pub enum ExecutionQueryDimension {
     Driver,
     Reasoning,
     Effort,
+    EffortValue,
+    EffortSource,
 }
 
 impl ExecutionQueryDimension {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Status,
         Self::DispatchWaitReason,
         Self::ProgressionDisposition,
@@ -23,6 +25,8 @@ impl ExecutionQueryDimension {
         Self::Driver,
         Self::Reasoning,
         Self::Effort,
+        Self::EffortValue,
+        Self::EffortSource,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -34,6 +38,8 @@ impl ExecutionQueryDimension {
             Self::Driver => "driver",
             Self::Reasoning => "reasoning",
             Self::Effort => "effort",
+            Self::EffortValue => "effort_value",
+            Self::EffortSource => "effort_source",
         }
     }
 }
@@ -77,6 +83,13 @@ pub struct ExecutionQuery {
     /// Recorded execution effort, frozen at launch, never inferred from current policy.
     #[builder(default)]
     pub effort: Vec<String>,
+    /// Resolved driver-level reasoning effort; `"none"` means the driver has no
+    /// effort knob and `"(unset)"` matches unknown historical rows.
+    #[builder(default)]
+    pub effort_value: Vec<String>,
+    /// Provenance of [`Self::effort_value`].
+    #[builder(default)]
+    pub effort_source: Vec<String>,
     pub since_epoch_s: Option<i64>,
     /// Product slug or canonical product id.
     pub product: Option<String>,
@@ -105,6 +118,13 @@ pub struct ExecutionQueryRow {
     pub model: Option<String>,
     pub reasoning: Option<String>,
     pub effort: Option<String>,
+    /// Resolved driver-level reasoning effort, or `"none"` when the driver has
+    /// no effort knob. `None` means unknown.
+    #[serde(default)]
+    pub effort_value: Option<String>,
+    /// Provenance of [`Self::effort_value`].
+    #[serde(default)]
+    pub effort_source: Option<String>,
     pub last_error: Option<String>,
 }
 

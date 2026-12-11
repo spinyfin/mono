@@ -234,7 +234,9 @@ pub struct CostBucket {
     /// a model slug, `"standard"` (reasoning), `"medium"` (effort level),
     /// or `"(none)"` when the underlying column was NULL. Reasoning and
     /// effort labels reflect the work item's current setting because their
-    /// historical per-run values are not recorded.
+    /// historical per-run values are not recorded. Driver-effort buckets use
+    /// `"none"` for a driver without a knob and `"unknown"` for a historical
+    /// row whose launch value was not recorded.
     pub label: String,
     pub measurement: CostMeasurement,
 }
@@ -289,7 +291,7 @@ pub struct TaskCostReport {
 /// Output shape for `boss cost window` — cost recorded in
 /// `[since_epoch_s, until_epoch_s)`, broken down by the dimensions
 /// that proved decision-relevant in practice: execution kind, model,
-/// reasoning mode, and effort level.
+/// reasoning mode, effort level, and resolved driver effort.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct WindowCostReport {
@@ -297,6 +299,16 @@ pub struct WindowCostReport {
     #[builder(default)]
     pub by_driver: Vec<CostBucket>,
     pub by_effort_level: Vec<CostBucket>,
+    /// Spend by effort provenance (`effort_level`, `review_profile`,
+    /// `driver_default`, `no_effort_knob`, `unknown`, ...).
+    #[serde(default)]
+    #[builder(default)]
+    pub by_effort_source: Vec<CostBucket>,
+    /// Spend by resolved driver-level reasoning effort (`low`, `high`,
+    /// `xhigh`, `none`, `unknown`, ...).
+    #[serde(default)]
+    #[builder(default)]
+    pub by_effort_value: Vec<CostBucket>,
     pub by_kind: Vec<CostBucket>,
     pub by_model: Vec<CostBucket>,
     pub by_reasoning: Vec<CostBucket>,
@@ -340,6 +352,12 @@ pub struct CostTopRow {
     pub total_tokens: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_level: Option<String>,
+    /// Resolved driver-level reasoning effort actually used for this run, or
+    /// `"none"` when the driver has no effort knob. `None` means unknown.
+    #[serde(default)]
+    pub effort_source: Option<String>,
+    #[serde(default)]
+    pub effort_value: Option<String>,
     /// Driver slug the run's execution launched under (or resolved to when the
     /// launch tuple was empty); `None` when it was never recorded and could not
     /// be resolved.
@@ -413,6 +431,10 @@ pub struct CostCreditTopRow {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_level: Option<String>,
+    #[serde(default)]
+    pub effort_source: Option<String>,
+    #[serde(default)]
+    pub effort_value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_epoch_s: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

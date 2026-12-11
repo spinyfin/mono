@@ -10,7 +10,7 @@ pub(crate) enum ExecutionCommand {
 
 #[derive(Debug, Args)]
 #[command(
-    after_help = "Filters combine with AND; repeated or comma-separated values combine with OR.\nUse '(unset)' for missing values. Driver is recorded when allocated, including runs that fail before the first turn. Model and effort are recorded at launch; reasoning is the current task setting.\nExamples:\n  boss execution list --created-via progression_sweep --status queued,ready,waiting_dependency,claimed,running --group-by status,dispatch_wait_reason\n  boss execution list --since 3d --group-by reasoning,model --json"
+    after_help = "Filters combine with AND; repeated or comma-separated values combine with OR.\nUse '(unset)' for missing values. Driver is recorded when allocated, including runs that fail before the first turn. Model and effort are recorded at launch; effort_value is the resolved driver-level reasoning effort ('none' means no effort knob, '(unset)' means unknown); reasoning is the current task setting.\nExamples:\n  boss execution list --created-via progression_sweep --status queued,ready,waiting_dependency,claimed,running --group-by status,dispatch_wait_reason\n  boss execution list --since 3d --group-by reasoning,model --json\n  boss execution list --since 7d --effort-value high,xhigh,max --group-by effort_value,effort_source"
 )]
 pub(crate) struct ExecutionListArgs {
     #[arg(long, value_delimiter = ',')]
@@ -28,6 +28,12 @@ pub(crate) struct ExecutionListArgs {
     reasoning: Vec<String>,
     #[arg(long, value_delimiter = ',')]
     effort: Vec<String>,
+    /// Resolved driver-level reasoning effort (for example high, xhigh, max, none).
+    #[arg(long, value_delimiter = ',')]
+    effort_value: Vec<String>,
+    /// Provenance of the resolved driver effort (for example effort_level, review_profile).
+    #[arg(long, value_delimiter = ',')]
+    effort_source: Vec<String>,
     /// Inclusive creation-time bound: RFC3339 or duration ago (24h, 3d).
     #[arg(long)]
     since: Option<String>,
@@ -37,7 +43,7 @@ pub(crate) struct ExecutionListArgs {
     /// Case-sensitive literal substring of execution or run error text.
     #[arg(long)]
     error_match: Option<String>,
-    /// status, dispatch_wait_reason, progression_disposition, model, driver, reasoning, effort.
+    /// status, dispatch_wait_reason, progression_disposition, model, driver, reasoning, effort, effort_value, effort_source.
     #[arg(long, value_delimiter = ',')]
     group_by: Vec<ExecutionQueryDimension>,
 }
@@ -57,6 +63,8 @@ impl ExecutionListArgs {
             .model(self.model)
             .reasoning(self.reasoning)
             .effort(self.effort)
+            .effort_value(self.effort_value)
+            .effort_source(self.effort_source)
             .maybe_since_epoch_s(since)
             .maybe_product(self.product)
             .maybe_error_match(self.error_match)
@@ -93,6 +101,8 @@ fn table(result: &ExecutionQueryResult) -> Table {
             "Model",
             "Reasoning",
             "Effort",
+            "Effort value",
+            "Effort source",
             "Last error",
         ]);
         for row in &result.rows {
@@ -110,6 +120,8 @@ fn table(result: &ExecutionQueryResult) -> Table {
                 value(&row.model),
                 value(&row.reasoning),
                 value(&row.effort),
+                value(&row.effort_value),
+                value(&row.effort_source),
                 value(&row.last_error),
             ]);
         }

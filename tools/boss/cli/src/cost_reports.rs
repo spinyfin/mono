@@ -274,6 +274,18 @@ pub(super) fn print_window_cost_report(report: &WindowCostReport, tz: &DisplayTz
             "these labels reflect each work item's current setting, not necessarily the setting in force when a run executed.",
         ),
     );
+    print_cost_buckets(
+        "BY DRIVER EFFORT",
+        &report.by_effort_value,
+        Some(
+            "the resolved effort the driver was launched with; `none` means the driver has no effort knob and `unknown` means the launch value was not recorded.",
+        ),
+    );
+    print_cost_buckets(
+        "BY DRIVER EFFORT SOURCE",
+        &report.by_effort_source,
+        Some("which launch-time resolution path selected the driver effort."),
+    );
 }
 
 #[cfg(test)]

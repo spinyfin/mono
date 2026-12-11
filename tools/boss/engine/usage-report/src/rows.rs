@@ -18,7 +18,7 @@ use boss_protocol::{
     COORDINATOR_USAGE_KIND, CallStats, CostBucket, CostMeasurement, ExecutionUsageNode, ModelUsage, RunCoverage,
     RunUsageRow, SpendClass, TaskUsageNode, TokenUsageRowsReport, ToolCallStats, UsageCaveatCount, UsageCoverage,
     UsageDimension, UsageDimensionValue, UsageDimensionValues, UsageFilter, UsageGroup, UsageGroupKey, UsageNote,
-    coordinator_session_label_for, is_coordinator_usage_kind,
+    coordinator_session_label_for, is_coordinator_usage_kind, reported_effort_value,
 };
 
 use crate::classify::{
@@ -695,6 +695,11 @@ fn execution_nodes(runs: &[&RunFacts<'_>]) -> Vec<ExecutionUsageNode> {
                 )
                 .maybe_driver(first.driver.map(str::to_owned))
                 .maybe_effort_launched(rec.execution_effort.clone())
+                .maybe_effort_value(reported_effort_value(
+                    rec.execution_effort_value.as_deref(),
+                    rec.execution_effort_source.as_deref(),
+                ))
+                .maybe_effort_source(rec.execution_effort_source.clone())
                 .maybe_finished_at_epoch_s(rec.execution_finished_at_epoch_s)
                 .maybe_host_id(rec.execution_host_id.clone())
                 .maybe_model_launched(rec.execution_model.clone())
@@ -752,6 +757,11 @@ fn run_row(facts: &RunFacts<'_>) -> RunUsageRow {
         }))
         .maybe_inbound_turns(rec.inbound_turns)
         .maybe_model_observed(rec.run_model.clone())
+        .maybe_effort_value(reported_effort_value(
+            rec.execution_effort_value.as_deref(),
+            rec.execution_effort_source.as_deref(),
+        ))
+        .maybe_effort_source(rec.execution_effort_source.clone())
         .maybe_rounds(rec.rounds)
         .maybe_started_at_epoch_s(rec.run_started_at_epoch_s)
         .maybe_total_tokens(known_total(rec, facts.coverage))

@@ -138,6 +138,11 @@ pub enum UsageDimension {
     Model,
     /// The execution's launched effort, falling back to the task's current setting.
     Effort,
+    /// The execution's resolved driver-level reasoning effort at launch. `none`
+    /// is an explicit no-knob state; unknown is the `(none)` sentinel.
+    EffortValue,
+    /// Where the execution's driver-level reasoning effort came from.
+    EffortSource,
     /// The task's *current* reasoning setting; the launch tuple does not record it.
     Reasoning,
     TaskStatus,
@@ -150,7 +155,7 @@ pub enum UsageDimension {
 }
 
 impl UsageDimension {
-    pub const ALL: [UsageDimension; 16] = [
+    pub const ALL: [UsageDimension; 18] = [
         Self::Product,
         Self::Project,
         Self::TaskKind,
@@ -159,6 +164,8 @@ impl UsageDimension {
         Self::Driver,
         Self::Model,
         Self::Effort,
+        Self::EffortValue,
+        Self::EffortSource,
         Self::Reasoning,
         Self::TaskStatus,
         Self::ExecutionStatus,
@@ -179,6 +186,8 @@ impl UsageDimension {
             Self::Driver => "driver",
             Self::Model => "model",
             Self::Effort => "effort",
+            Self::EffortValue => "effort_value",
+            Self::EffortSource => "effort_source",
             Self::Reasoning => "reasoning",
             Self::TaskStatus => "task_status",
             Self::ExecutionStatus => "execution_status",
@@ -734,6 +743,13 @@ pub struct RunUsageRow {
     pub inbound_turns: Option<i64>,
     /// `work_runs.model` verbatim, `<synthetic>` included.
     pub model_observed: Option<String>,
+    /// Resolved driver-level reasoning effort for this run (`"none"` when the
+    /// driver has no effort knob); `None` means unknown.
+    #[serde(default)]
+    pub effort_value: Option<String>,
+    /// Provenance of [`Self::effort_value`].
+    #[serde(default)]
+    pub effort_source: Option<String>,
     pub rounds: Option<i64>,
     pub started_at_epoch_s: Option<i64>,
     /// The sum of the token classes the provider reported, so a client never
@@ -795,6 +811,13 @@ pub struct ExecutionUsageNode {
     pub runs: Vec<RunUsageRow>,
     pub driver: Option<String>,
     pub effort_launched: Option<String>,
+    /// Resolved driver-level reasoning effort at launch, or `"none"` for a
+    /// driver without an effort knob. `None` means unknown.
+    #[serde(default)]
+    pub effort_value: Option<String>,
+    /// Provenance of [`Self::effort_value`].
+    #[serde(default)]
+    pub effort_source: Option<String>,
     pub finished_at_epoch_s: Option<i64>,
     pub host_id: Option<String>,
     pub model_launched: Option<String>,

@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use boss_protocol::{
     ActiveSleepOverlap, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK,
-    DRIVER_SLUG_KIRO, DriverSource, ExecutionKind, InputConvention, MIXED_MODEL_SENTINEL, RunActiveTiming, RunCoverage,
-    RunToolCalls, SpendClass, TokenClasses, UsageCaveat, UsageDimension, coordinator_usage_kind_label,
-    is_coordinator_usage_kind,
+    DRIVER_SLUG_KIRO, DriverSource, EFFORT_SOURCE_NO_KNOB, ExecutionKind, InputConvention, MIXED_MODEL_SENTINEL,
+    REPORTED_EFFORT_NONE, RunActiveTiming, RunCoverage, RunToolCalls, SpendClass, TokenClasses, UsageCaveat,
+    UsageDimension, coordinator_usage_kind_label, is_coordinator_usage_kind,
 };
 
 use crate::end_reason::{EndReason, EndReasonInput, classify_end_reason};
@@ -908,6 +908,8 @@ pub(crate) struct DimensionSource<'a> {
     pub execution_kind: Option<&'a str>,
     pub execution_status: Option<&'a str>,
     pub execution_effort: Option<&'a str>,
+    pub execution_effort_value: Option<&'a str>,
+    pub execution_effort_source: Option<&'a str>,
     pub execution_model: Option<&'a str>,
     pub driver: Option<&'a str>,
     pub driver_source: DriverSource,
@@ -927,6 +929,8 @@ impl<'a> DimensionSource<'a> {
             execution_kind: Some(facts.rec.execution_kind.as_str()),
             execution_status: Some(facts.rec.execution_status.as_str()),
             execution_effort: facts.rec.execution_effort.as_deref(),
+            execution_effort_value: facts.rec.execution_effort_value.as_deref(),
+            execution_effort_source: facts.rec.execution_effort_source.as_deref(),
             execution_model: facts.rec.execution_model.as_deref(),
             driver: facts.driver,
             driver_source: facts.rec.driver.source(),
@@ -982,6 +986,14 @@ pub(crate) fn dimension_value_of<'a>(src: &DimensionSource<'a>, dimension: Usage
             .execution_effort
             .or(src.task.and_then(|task| task.effort_level.as_deref()))
             .map_or_else(|| none("(none)"), same),
+        UsageDimension::EffortValue => match src.execution_effort_value {
+            Some(value) => same(value),
+            None if src.execution_effort_source == Some(EFFORT_SOURCE_NO_KNOB) => {
+                (REPORTED_EFFORT_NONE, REPORTED_EFFORT_NONE)
+            }
+            None => none("unknown"),
+        },
+        UsageDimension::EffortSource => src.execution_effort_source.map_or_else(|| none("unknown"), same),
         UsageDimension::Reasoning => src
             .task
             .and_then(|task| task.reasoning.as_deref())
@@ -1015,6 +1027,10 @@ pub(crate) fn has_recorded_dimension(src: &DimensionSource<'_>, dimension: Usage
         UsageDimension::Driver => src.driver_source == DriverSource::LaunchTuple,
         UsageDimension::Model => src.run_model.is_some() || src.execution_model.is_some(),
         UsageDimension::Effort => src.execution_effort.is_some(),
+        UsageDimension::EffortValue => {
+            src.execution_effort_value.is_some() || src.execution_effort_source == Some(EFFORT_SOURCE_NO_KNOB)
+        }
+        UsageDimension::EffortSource => src.execution_effort_source.is_some(),
         _ => dimension_value_of(src, dimension).0 != NONE_VALUE,
     }
 }

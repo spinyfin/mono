@@ -130,9 +130,83 @@ async fn cost_window_reports_measured_and_unmeasured_counts_per_driver() -> Resu
             "{driver} unmeasured: {window_json}"
         );
     }
+    for (value, count) in [("high", 2), ("xhigh", 2), ("medium", 2), ("none", 2)] {
+        let bucket = dimension_bucket(window_json, "by_effort_value", value);
+        assert_eq!(bucket["measurement"]["runs_total"], count, "{value}: {window_json}");
+    }
+    for (source, count) in [("effort_level", 6), ("no_effort_knob", 2)] {
+        let bucket = dimension_bucket(window_json, "by_effort_source", source);
+        assert_eq!(bucket["measurement"]["runs_total"], count, "{source}: {window_json}");
+    }
+
+    let top_envelope = run_boss(engine.socket_str(), &["cost", "top", "--since", "1d"])?;
+    let top_json = &top_envelope["report"];
+    for (driver, value, source) in [
+        (DRIVER_SLUG_CLAUDE, "high", "effort_level"),
+        (DRIVER_SLUG_CODEX, "xhigh", "effort_level"),
+        (DRIVER_SLUG_GROK, "medium", "effort_level"),
+        (DRIVER_SLUG_AGY, "none", "no_effort_knob"),
+    ] {
+        let row = top_json["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["driver"] == driver)
+            .unwrap_or_else(|| panic!("missing {driver} top row: {top_json}"));
+        assert_eq!(row["effort_value"], value, "{driver}: {row}");
+        assert_eq!(row["effort_source"], source, "{driver}: {row}");
+    }
+    let top_human = run_boss_human(engine.socket_str(), &["cost", "top", "--since", "1d"])?;
+    assert!(
+        top_human.contains("EFFORT VALUE") && top_human.contains("EFFORT SOURCE"),
+        "{top_human}"
+    );
+    assert!(
+        top_human.contains("none") && top_human.contains("no_effort_knob"),
+        "{top_human}"
+    );
+
+    let rows_envelope = run_boss(
+        engine.socket_str(),
+        &["cost", "rows", "--since", "1d", "--depth", "run"],
+    )?;
+    let rows_json = &rows_envelope["report"];
+    let mut effort_values = Vec::new();
+    collect_field_values(rows_json, "effort_value", &mut effort_values);
+    for value in ["high", "xhigh", "medium", "none"] {
+        assert!(effort_values.contains(&value), "missing {value} in {rows_json}");
+    }
+    let grouped_rows = run_boss(
+        engine.socket_str(),
+        &["cost", "rows", "--since", "1d", "--group-by", "effort_value"],
+    )?;
+    for value in ["high", "xhigh", "medium", "none"] {
+        assert!(
+            grouped_rows["report"]["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|group| group["key"][0]["value"] == value),
+            "missing {value} group: {grouped_rows}"
+        );
+    }
+    let rows_human = run_boss_human(
+        engine.socket_str(),
+        &["cost", "rows", "--since", "1d", "--depth", "run"],
+    )?;
+    assert!(
+        rows_human.contains("EFFORT VALUE") && rows_human.contains("EFFORT SOURCE"),
+        "{rows_human}"
+    );
+    assert!(
+        rows_human.contains("none") && rows_human.contains("no_effort_knob"),
+        "{rows_human}"
+    );
 
     let human = run_boss_human(engine.socket_str(), &["cost", "window", "--since", "1d"])?;
     assert!(human.contains("BY DRIVER"), "{human}");
+    assert!(human.contains("BY DRIVER EFFORT"), "{human}");
+    assert!(human.contains("BY DRIVER EFFORT SOURCE"), "{human}");
     assert!(human.contains("MEASURED"), "{human}");
     assert!(human.contains("UNMEASURED"), "{human}");
     for driver in [DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DRIVER_SLUG_AGY] {
@@ -142,12 +216,35 @@ async fn cost_window_reports_measured_and_unmeasured_counts_per_driver() -> Resu
 }
 
 fn driver_bucket<'a>(report: &'a Value, driver: &str) -> &'a Value {
-    report["by_driver"]
+    dimension_bucket(report, "by_driver", driver)
+}
+
+fn dimension_bucket<'a>(report: &'a Value, dimension: &str, label: &str) -> &'a Value {
+    report[dimension]
         .as_array()
-        .expect("by_driver array")
+        .unwrap_or_else(|| panic!("{dimension} array"))
         .iter()
-        .find(|bucket| bucket["label"] == driver)
-        .unwrap_or_else(|| panic!("missing driver bucket {driver}: {report}"))
+        .find(|bucket| bucket["label"] == label)
+        .unwrap_or_else(|| panic!("missing {dimension} bucket {label}: {report}"))
+}
+
+fn collect_field_values<'a>(value: &'a Value, field: &str, out: &mut Vec<&'a str>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(value) = map.get(field).and_then(Value::as_str) {
+                out.push(value);
+            }
+            for child in map.values() {
+                collect_field_values(child, field, out);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                collect_field_values(child, field, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 struct Seed {
@@ -186,12 +283,26 @@ async fn seed_run(
             .status(ExecutionStatus::Ready)
             .build(),
     )?;
+    let (effort_value, effort_source) = if seed.driver == DRIVER_SLUG_AGY {
+        (None, "no_effort_knob")
+    } else {
+        (
+            Some(match seed.driver {
+                DRIVER_SLUG_CLAUDE => "high",
+                DRIVER_SLUG_CODEX => "xhigh",
+                _ => "medium",
+            }),
+            "effort_level",
+        )
+    };
     db.record_execution_launch(
         &ExecutionLaunchRecord::builder()
             .execution_id(&exec.id)
             .driver(seed.driver)
             .model(seed.model)
             .effort_level(EffortLevel::Small)
+            .maybe_effort_value(effort_value)
+            .effort_source(effort_source)
             .build(),
     )?;
     db.start_execution_run(

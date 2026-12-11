@@ -93,6 +93,14 @@ pub struct CostRunRecord {
     pub execution_model: Option<String>,
     pub reasoning: Option<String>,
     pub effort_level: Option<String>,
+    /// Driver-level reasoning effort at launch (`low`/`medium`/`high`/`xhigh`/`max`
+    /// or the driver's equivalent), or `"none"` when the driver has no effort
+    /// knob. `None` means the launch value was not recorded.
+    pub effort_value: Option<String>,
+    /// Provenance of [`Self::effort_value`] (for example `effort_level`,
+    /// `design_xhigh_override`, `review_profile`, `driver_default`, or
+    /// `no_effort_knob`). `None` means the launch provenance was not recorded.
+    pub effort_source: Option<String>,
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
     pub cache_creation_tokens: Option<i64>,
