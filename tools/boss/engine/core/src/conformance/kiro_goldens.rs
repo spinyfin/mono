@@ -18,7 +18,10 @@ use serde_json::json;
 
 use crate::conformance::{kiro_cli_binary, require_kiro_cli};
 use crate::driver::kiro::pane_command::build_kiro_pane_command;
-use crate::driver::kiro::profile::{parse_and_validate_agent_profile_with_permission, render_mediated_agent_profile};
+use crate::driver::kiro::profile::{
+    SHELL_PRE_TOOL_USE_HOOK_NAME, parse_and_validate_agent_profile_with_permission, render_mediated_agent_profile,
+    shell_pre_tool_use_command, shell_pre_tool_use_matcher,
+};
 use crate::driver::kiro::{
     ADMITTED_KAS_VERSION, ADMITTED_KIRO_CLI_VERSION, AGENT_PROFILE_NAME, DENIED_LEAF_KIRO_CAPABILITIES,
     KIRO_ERGO_MODEL, KIRO_PERMISSION_HOOK_TIMEOUT_SECS, KIRO_UNANSWERED_APPROVAL_DEADLINE_SECS,
@@ -287,12 +290,13 @@ fn mediated_profile_requires_boss_shell_guard_and_file_permission_requests() {
         "mediated profile must arm boss-PermissionRequest"
     );
     let shell_guard = profile.hooks.iter().find(|hook| hook.trigger == "PreToolUse").unwrap();
-    assert_eq!(shell_guard.matcher.as_deref(), Some("^execute_bash$"));
-    assert_eq!(shell_guard.timeout, 0);
+    assert_eq!(shell_guard.name, SHELL_PRE_TOOL_USE_HOOK_NAME);
     assert_eq!(
-        shell_guard.action.command,
-        format!("{perm} --pre-tool-use-deny-only || exit 2")
+        shell_guard.matcher.as_deref(),
+        Some(shell_pre_tool_use_matcher().as_str())
     );
+    assert_eq!(shell_guard.timeout, 0);
+    assert_eq!(shell_guard.action.command, shell_pre_tool_use_command(perm));
     parse_and_validate_agent_profile_with_permission(&serde_json::to_string(&profile).unwrap(), Some(hook), Some(perm))
         .unwrap();
     let mut unguarded = profile.clone();

@@ -65,7 +65,13 @@ async fn installed_shell_guard_allows_quoted_search_and_denies_policy_and_adapte
     assert!(allowed.stdout.is_empty());
     let denied = invoke(command, &fx.workspace, "sudo -n true");
     assert_eq!(denied.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&denied.stderr).contains("DENY"));
+    let denied_stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(denied_stderr.contains("DENY"));
+    assert_eq!(
+        denied_stderr.matches("DENY:").count(),
+        1,
+        "a policy denial must not also emit a fail-closed infrastructure line: {denied_stderr}"
+    );
 
     // Native allow is never valid without the exact mandatory, non-expiring
     // shell hook. The adapter itself bounds the complete authorization chain.

@@ -1748,7 +1748,7 @@ pub fn verify_runtime_state(state: &crate::DriverRuntimeState) -> anyhow::Result
 /// Standalone Python verifier written to `<control_dir>/kiro-integrity-check.py`
 /// and invoked by `initial_prompt.py` for `--phase pre-handshake` and `--phase post-handshake`.
 /// Exit 0 = verified; exit 75 (`EX_TEMPFAIL`) = still initializing; exit 1 = fatal mismatch.
-pub const KIRO_INTEGRITY_CHECK_PY: &str = r#"#!/usr/bin/env python3
+pub const KIRO_INTEGRITY_CHECK_PY_TEMPLATE: &str = r#"#!/usr/bin/env python3
 """Standalone pre-brief configuration-integrity verifier for same-major Kiro/KAS versions at or above the qualified floors."""
 
 from __future__ import annotations
@@ -1800,6 +1800,7 @@ EXCLUDED_TOOLS = [
 LIFECYCLE_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd")
 MEDIATED_HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd", "PostToolUse")
 PERMISSION_HOOK_TIMEOUT_SECS = 30
+# KIRO_SHELL_GUARD_CONSTANTS_FRAGMENT
 ALLOWED_SERVICE_PREFIXES = (
     "krn:::setting/validation",
     "krn:::setting/cloudMemory",
@@ -1888,14 +1889,14 @@ def verify_digests_and_profile(manifest: dict) -> None:
         auth_policy = json.loads(Path(manifest["digests"]["auth_policy"]["path"]).read_text())
         expected_perm_cmd = auth_policy.get("permission_command")
         if isinstance(expected_perm_cmd, str) and expected_perm_cmd:
-            expected_deny_only_cmd = f"{expected_perm_cmd} --pre-tool-use-deny-only || exit 2"
+            expected_deny_only_cmd = f"{expected_perm_cmd}{SHELL_PRE_TOOL_USE_COMMAND_SUFFIX}"
     rules = profile.get("permissions", {}).get("rules", [])
     hooks = profile.get("hooks", [])
     for hook in hooks:
         if "timeout" in hook.get("action", {}):
             raise IntegrityError(f"hook {hook.get('name')!r} places timeout inside action")
         if not isinstance(hook.get("timeout"), int) or hook["timeout"] < 0 or (hook["timeout"] == 0 and hook.get("trigger") != "PreToolUse"):
-            raise IntegrityError(f"hook {hook.get('name')!r} missing positive top-level timeout")
+            raise IntegrityError(f"hook {hook.get('name')!r} invalid top-level timeout")
         if hook.get("trigger") == "PreToolUse":
             cmd = hook.get("action", {}).get("command", "")
             if expected_deny_only_cmd is None or cmd != expected_deny_only_cmd:
@@ -1966,8 +1967,8 @@ def verify_digests_and_profile(manifest: dict) -> None:
             raise IntegrityError("shell allow requires exactly one Boss PreToolUse guard")
         sh = shell_hooks[0]
         if (
-            sh.get("name") != "boss-PreToolUse-shell"
-            or sh.get("matcher") != "^execute_bash$"
+            sh.get("name") != SHELL_PRE_TOOL_USE_HOOK_NAME
+            or sh.get("matcher") != SHELL_PRE_TOOL_USE_MATCHER
             or sh.get("timeout") != 0
             or sh.get("action", {}).get("type") != "command"
             or sh.get("action", {}).get("command") != expected_deny_only_cmd
@@ -2538,3 +2539,14 @@ def main() -> int:
 if __name__ == "__main__":
     sys.exit(main())
 "#;
+
+/// Render the standalone verifier with the same shell-guard identity used by
+/// the Rust renderer and validator.
+pub fn render_integrity_check_script() -> String {
+    let rendered = KIRO_INTEGRITY_CHECK_PY_TEMPLATE.replace(
+        "# KIRO_SHELL_GUARD_CONSTANTS_FRAGMENT",
+        &super::profile::render_shell_guard_constants_py(),
+    );
+    debug_assert!(!rendered.contains("KIRO_SHELL_GUARD_CONSTANTS_FRAGMENT"));
+    rendered
+}

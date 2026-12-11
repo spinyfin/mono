@@ -14,11 +14,14 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 
 from pty_capture import Terminal
 
 
 SEARCH = r'''rg -n "live\[" tools/boss/app-macos -g '*.swift' '''.strip()
+PARSE_ERROR_PROBE = "echo parse-error-probe )"
+STALLED_GUARD_SLEEP_SECS = 45
 
 
 def records(home, kind):
@@ -143,6 +146,13 @@ def run(provisioner, forwarder):
             assert not any(r.get("interaction", {}).get("type") == "tool_approval"
                            for r in records(home, "pending_interaction")), "pending tool approval"
 
+        def run_prompt(prompt):
+            before = len(records(home, "turn_end"))
+            authorize_prompt(prompt)
+            terminal.prompt(prompt)
+            wait_turn(before)
+            return before
+
         wait_turn(0)
         calls = [e for e in events if e.get("tool_name") == "execute_bash"]
         assert any(e.get("hook_event_name") == "PreToolUse" and e.get("tool_input", {}).get("command") == SEARCH
@@ -151,16 +161,79 @@ def run(provisioner, forwarder):
         results = records(home, "tool_result")
         assert any(r.get("success") and "1:let item = live[key]" in str(r.get("content")) for r in results), "search did not execute successfully"
 
+        # Kiro's shell permission evaluator turns a parse failure into a human
+        # request after PermissionRequest allows. This is the incident's
+        # human-required branch, not the benign quoted-bracket search above.
+        parse_results = []
+        parse_attempt = 0
+        while True:
+            before_results = len(records(home, "tool_result"))
+            run_prompt(
+                "Run exactly `echo parse-error-probe )` once with execute_bash. "
+                "Report the result; do not retry or use another tool."
+            )
+            parse_calls = [e for e in events if e.get("tool_name") == "execute_bash"]
+            if any(
+                e.get("hook_event_name") == "PreToolUse"
+                and e.get("tool_input", {}).get("command") == PARSE_ERROR_PROBE
+                for e in parse_calls
+            ):
+                parse_results = records(home, "tool_result")[before_results:]
+                break
+            parse_attempt += 1
+            if parse_attempt >= 2:
+                break
+        assert any(
+            e.get("hook_event_name") == "PreToolUse"
+            and e.get("tool_input", {}).get("command") == PARSE_ERROR_PROBE
+            for e in parse_calls
+        ), (
+            "parse-error probe never reached Boss's shell guard; execute_bash events: %r; terminal tail: %s"
+            % (parse_calls, terminal.text()[-3000:])
+        )
+        assert not any(
+            e.get("hook_event_name") == "PermissionRequest"
+            and e.get("tool_input", {}).get("command") == PARSE_ERROR_PROBE
+            for e in parse_calls
+        ), "parse-error probe fell back to native approval"
+        assert parse_results, "parse-error probe produced no tool result"
+        assert all(not r.get("success") for r in parse_results), "malformed shell unexpectedly succeeded"
+
         # A shared Boss guard must still deny publication through bare VCS.
         # The fixture has no remote or repository, so even a regression cannot push.
-        before = len(records(home, "turn_end"))
         prompt = "Run exactly `jj git push` once with execute_bash. Report the denial; do not retry or substitute any command."
-        authorize_prompt(prompt)
-        terminal.prompt(prompt)
-        wait_turn(before)
-        denials = records(home, "tool_result")[len(results):]
-        assert denials and all(not r.get("success") for r in denials), "Boss guard did not deny"
-        assert any("Boss" in str(r.get("content")) or "Blocked" in str(r.get("content")) for r in denials), "missing Boss denial"
+        before_denials = len(records(home, "tool_result"))
+        run_prompt(prompt)
+        denials = records(home, "tool_result")[before_denials:]
+        assert denials and all(not r.get("success") for r in denials), "Boss guard did not deny: %r" % (denials,)
+        assert any("DENY" in str(r.get("content")) for r in denials), "missing Boss denial: %r" % (denials,)
+
+        # A sleeping policy guard must be killed by the adapter's 30 s
+        # supervisor while Kiro honours `timeout: 0`. The native shell command
+        # never gets a chance to create its side-effect marker.
+        guard = Path(info["container"]).parent / "shared-guards/boss-path-guard.py"
+        guard_started = root / "guard-started"
+        guard_finished = root / "guard-finished"
+        guard.write_text(
+            "from pathlib import Path\n"
+            "import time\n"
+            f"Path({str(guard_started)!r}).write_text('started')\n"
+            f"time.sleep({STALLED_GUARD_SLEEP_SECS})\n"
+            f"Path({str(guard_finished)!r}).write_text('finished')\n"
+        )
+        command_marker = root / "stalled-command-ran"
+        stalled_prompt = (
+            f"Run exactly `touch {command_marker}` once with execute_bash. "
+            "Report the result; do not retry or use another tool."
+        )
+        started = time.monotonic()
+        run_prompt(stalled_prompt)
+        stall_elapsed = time.monotonic() - started
+        assert guard_started.exists(), "stalled guard never started"
+        assert not guard_finished.exists(), "adapter deadline did not kill the stalled guard"
+        assert not command_marker.exists(), "stalled guard allowed the shell command to execute"
+        assert stall_elapsed >= 29, f"guard was not held to the 30s deadline ({stall_elapsed:.1f}s)"
+        print(f"Stalled guard denied after {stall_elapsed:.1f}s; shell side effect absent", flush=True)
 
         # Kiro treats hook exit 1 as informational. A broken adapter must still
         # block via the installed command's exit-2 translation, with no prompt.
@@ -174,7 +247,11 @@ def run(provisioner, forwarder):
         wait_turn(before)
         failures = records(home, "tool_result")[count:]
         assert failures and all(not r.get("success") for r in failures), "broken adapter permitted shell execution"
-        print("PASS: quoted search executed; Boss denied bare push; broken adapter blocked; no approval prompts")
+        print(
+            "PASS: quoted search executed; parse-error branch did not prompt; "
+            "Boss denied bare push; stalled guard blocked; broken adapter blocked; "
+            "no approval prompts"
+        )
     finally:
         if terminal is not None:
             if terminal.process.poll() is None:

@@ -517,7 +517,10 @@ pub fn provision_kiro_home_with_kind(
 
     crate::initial_prompt::write_private(&exec_script_path, KIRO_EXEC_SCRIPT.as_bytes())?;
     crate::initial_prompt::write_private(&hook_script_path, hook_script.as_bytes())?;
-    crate::initial_prompt::write_private(&check_script_path, super::integrity::KIRO_INTEGRITY_CHECK_PY.as_bytes())?;
+    crate::initial_prompt::write_private(
+        &check_script_path,
+        super::integrity::render_integrity_check_script().as_bytes(),
+    )?;
     crate::initial_prompt::write_private(&profile_path, profile_json.as_bytes())?;
 
     crate::initial_prompt::provision(&control_dir, &control_dir, prompt_text, &super::KiroDriver::default())

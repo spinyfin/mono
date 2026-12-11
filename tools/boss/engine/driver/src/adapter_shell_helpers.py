@@ -692,22 +692,26 @@ def guard_applies(matcher, canonical_name):
 
 
 def run_bounded(argv, new_session=True, **kwargs):
-    data = kwargs.pop("input")
+    data = kwargs.pop("input", None)
     timeout = kwargs.pop("timeout")
+    inherit_stdin = kwargs.pop("inherit_stdin", False)
     kwargs.pop("capture_output", None)
     # When running under a Rust startup probe (`new_session=False`), keep
     # descendants in the probe's process group so its outer deadline kills a
     # hung forwarder or guard cleanly.
     child = subprocess.Popen(
         argv,
-        stdin=subprocess.PIPE,
+        stdin=None if inherit_stdin else subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=new_session,
         **kwargs,
     )
     try:
-        stdout, stderr = child.communicate(data, timeout=timeout)
+        if inherit_stdin:
+            stdout, stderr = child.communicate(timeout=timeout)
+        else:
+            stdout, stderr = child.communicate(data, timeout=timeout)
     except subprocess.TimeoutExpired:
         os.killpg(child.pid if new_session else os.getpgrp(), signal.SIGKILL)
         child.communicate()

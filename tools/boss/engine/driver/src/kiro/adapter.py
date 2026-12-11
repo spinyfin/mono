@@ -1095,11 +1095,17 @@ def main():
             result = run_bounded(
                 [sys.executable, "-I", __file__, *sys.argv[1:], "--guard-child"],
                 new_session=not PROBE_MODE,
-                input=sys.stdin.read(), text=True, timeout=30,
+                inherit_stdin=True,
+                text=True,
+                timeout=30,
             )
         except Exception as exc:
             fail_closed("Boss shell authorization failed (%s)" % type(exc).__name__)
         sys.stderr.write(result.stderr)
+        if result.returncode == 2 and not result.stdout.strip():
+            # The guard child already emitted a complete policy denial. Do
+            # not append an infrastructure-failure-flavoured second line.
+            sys.exit(2)
         if result.returncode != 0 or result.stdout.strip():
             fail_closed("Boss shell authorization did not complete successfully")
         sys.exit(0)

@@ -45,10 +45,33 @@ pub const KIRO_LIFECYCLE_HOOK_TIMEOUT_SECS: u64 = 15;
 /// 12 s socket connect-retry budget).
 pub const KIRO_PERMISSION_HOOK_TIMEOUT_SECS: u64 = 30;
 
+/// Mandatory deny-only shell guard hook name. Both the Rust and rendered
+/// Python integrity validators require this exact name.
+pub const SHELL_PRE_TOOL_USE_HOOK_NAME: &str = "boss-PreToolUse-shell";
+
+/// Argument that makes the permission adapter deny-only on `PreToolUse`.
+pub const SHELL_PRE_TOOL_USE_DENY_ONLY_ARG: &str = "--pre-tool-use-deny-only";
+
+/// Shell suffix that converts every ordinary hook failure into Kiro's blocking
+/// exit code. Kiro treats other non-zero hook exits as informational.
+pub const SHELL_PRE_TOOL_USE_EXIT_SUFFIX: &str = "|| exit 2";
+
+/// Python assignments shared with the standalone integrity verifier.
+pub fn render_shell_guard_constants_py() -> String {
+    let matcher = shell_pre_tool_use_matcher();
+    let command_suffix = format!(" {SHELL_PRE_TOOL_USE_DENY_ONLY_ARG} {SHELL_PRE_TOOL_USE_EXIT_SUFFIX}");
+    format!(
+        "SHELL_PRE_TOOL_USE_HOOK_NAME = {SHELL_PRE_TOOL_USE_HOOK_NAME:?}\n\
+         SHELL_PRE_TOOL_USE_MATCHER = {matcher:?}\n\
+         SHELL_PRE_TOOL_USE_COMMAND_SUFFIX = {command_suffix:?}\n"
+    )
+}
+
 /// The adapter owns the deadline and exits 2 on failure. Kiro treats its own
-/// hook timeout as informational, so it must not time out the shell guard.
+/// hook timeout as informational, so the hook object uses `timeout: 0` and
+/// this suffix translates ordinary failures into Kiro's blocking exit code.
 pub fn shell_pre_tool_use_command(permission_command: &str) -> String {
-    format!("{permission_command} --pre-tool-use-deny-only || exit 2")
+    format!("{permission_command} {SHELL_PRE_TOOL_USE_DENY_ONLY_ARG} {SHELL_PRE_TOOL_USE_EXIT_SUFFIX}")
 }
 
 /// Fixed unanswered-approval deadline (seconds) after which an unresolved
@@ -118,6 +141,21 @@ pub const QUALIFIED_KIRO_TOOL_SPECS: [(&str, &str, &str); 9] = [
     ("delete_file", "fs_write", "Write"),
     ("execute_bash", "shell", "Bash"),
 ];
+
+/// Native shell tool, looked up from [`QUALIFIED_KIRO_TOOL_SPECS`] so the
+/// mandatory guard matcher cannot drift from the qualified shell tool.
+pub fn shell_tool_name() -> &'static str {
+    QUALIFIED_KIRO_TOOL_SPECS
+        .iter()
+        .find(|(_, capability, _)| *capability == "shell")
+        .map(|(tool, _, _)| *tool)
+        .expect("QUALIFIED_KIRO_TOOL_SPECS must include the shell tool")
+}
+
+/// Exact PreToolUse matcher for the native shell tool.
+pub fn shell_pre_tool_use_matcher() -> String {
+    format!("^{}$", shell_tool_name())
+}
 
 /// Exact 9 tools qualified across `fs_read` (4), `fs_write` (4), and `shell` (1).
 pub const QUALIFIED_KIRO_TOOLS: [&str; 9] = [
@@ -361,9 +399,9 @@ pub fn render_mediated_agent_profile(
         },
     });
     hooks.push(KiroHookEntry {
-        name: "boss-PreToolUse-shell".to_owned(),
+        name: SHELL_PRE_TOOL_USE_HOOK_NAME.to_owned(),
         trigger: "PreToolUse".to_owned(),
-        matcher: Some("^execute_bash$".to_owned()),
+        matcher: Some(shell_pre_tool_use_matcher()),
         timeout: 0,
         action: KiroHookAction {
             action_type: "command".to_owned(),
@@ -599,7 +637,7 @@ pub fn validate_agent_profile_with_permission(
 
     if profile.hooks.len() != 7 {
         bail!(
-            "kiro mediated agent profile must define lifecycle, PostToolUse, and PermissionRequest hooks (got {} hooks)",
+            "kiro mediated agent profile must define lifecycle, PostToolUse, PermissionRequest, and {SHELL_PRE_TOOL_USE_HOOK_NAME} hooks (got {} hooks)",
             profile.hooks.len()
         );
     }
@@ -612,6 +650,7 @@ pub fn validate_agent_profile_with_permission(
 
     let mut saw_permission_request = false;
     let mut saw_shell_guard = false;
+    let shell_matcher = shell_pre_tool_use_matcher();
     for hook in &profile.hooks[5..] {
         if hook.timeout == 0 && hook.trigger != "PreToolUse" {
             bail!("kiro agent profile hook {:?} must set a positive timeout", hook.name);
@@ -660,11 +699,13 @@ pub fn validate_agent_profile_with_permission(
                     );
                 }
                 if saw_shell_guard
-                    || hook.name != "boss-PreToolUse-shell"
-                    || hook.matcher.as_deref() != Some("^execute_bash$")
+                    || hook.name != SHELL_PRE_TOOL_USE_HOOK_NAME
+                    || hook.matcher.as_deref() != Some(shell_matcher.as_str())
                     || hook.timeout != 0
                 {
-                    bail!("kiro mediated shell requires exactly one bounded Boss PreToolUse guard");
+                    bail!(
+                        "kiro mediated shell requires exactly one {SHELL_PRE_TOOL_USE_HOOK_NAME} guard with matcher {shell_matcher} and timeout 0"
+                    );
                 }
                 saw_shell_guard = true;
             }
