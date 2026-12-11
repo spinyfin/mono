@@ -623,8 +623,6 @@ mod tests {
     #[test]
     fn every_attention_kind_constant_in_the_crate_is_registered() {
         let declared = [
-            PR_REVIEW_HELD_REVISION_UNPLACEABLE_ATTENTION_KIND,
-            REVIEW_OUTCOMES_NOT_SUBMITTED_ATTENTION_KIND,
             ABANDONED_EXECUTION_BOOKMARK_ATTENTION_KIND,
             ANSWER_AGENT_STRANDED_ATTENTION_KIND,
             PROBE_UNDELIVERED_ATTENTION_KIND,
@@ -726,8 +724,6 @@ mod tests {
             ENGINE_HEALTH_COORDINATOR_RESTART_ATTENTION_KIND,
             ENGINE_HEALTH_COORDINATOR_RESTART_CHURN_ATTENTION_KIND,
             ENGINE_HEALTH_TMUX_ATTENTION_KIND,
-            PR_REVIEW_HELD_REVISION_UNPLACEABLE_ATTENTION_KIND,
-            REVIEW_OUTCOMES_NOT_SUBMITTED_ATTENTION_KIND,
         ];
         for kind in declared {
             assert!(lifecycle_for(kind).is_some(), "attention kind {kind} has no lifecycle");
