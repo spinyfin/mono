@@ -32,14 +32,12 @@ struct NavigatorDetailRegistry {
 struct WorkNavigatorDetail: View, @MainActor Equatable {
     let model: ChatViewModel
     let registry: NavigatorDetailRegistry
-    @StateObject private var state: WorkPresentationValue<NavigatorDetailValue>
+    @StateObject private var state: NavigatorDetailState
 
     init(model: ChatViewModel, registry: NavigatorDetailRegistry = NavigatorDetailRegistry()) {
         self.model = model
         self.registry = registry
-        _state = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) {
-            NavigatorDetailValue(model: model)
-        })
+        _state = StateObject(wrappedValue: NavigatorDetailState(model: model))
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -51,7 +49,7 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
         let value = state.value
         if let root = value.root {
             VStack(alignment: .leading, spacing: 8) {
-                header(for: root)
+                header(for: value, root: root)
                 if let notice = value.notice {
                     HStack(spacing: 8) {
                         Text(notice).font(.caption).foregroundStyle(.secondary)
@@ -76,24 +74,23 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
         }
     }
 
+    /// Header revision rows open that revision's activity.
+    static func selectRevision(_ revision: WorkCardRevisionRollup, root: WorkTask, model: ChatViewModel) {
+        model.selectNavigatorRoot(root.id, askID: revision.id)
+        model.navigator.tab = .activity
+    }
+
     @ViewBuilder
-    private func header(for root: WorkTask) -> some View {
-        let project = state.value.projectName.flatMap { $0.isEmpty ? nil : $0 }
-        let prURL = root.prURL.flatMap(URL.init(string:))
+    private func header(for value: NavigatorDetailValue, root: WorkTask) -> some View {
+        let project = value.projectName.flatMap { $0.isEmpty ? nil : $0 }
+        let prURL = root.prURL.flatMap { $0.isEmpty ? nil : $0 }
         let mergeText = root.navigator?.root?.mergeEvidence.map { evidence in
             evidence.mergedAt.map { "Merged: \($0)" } ?? "Merge observed: \(evidence.observedAt)"
         }
-        let healthText: String? = root.navigator?.root.flatMap { projection in
-            let facts = NavigatorRowPresentation(
-                row: NavigatorRow(task: root, projection: projection, matchingAskID: nil),
-                project: nil,
-                width: 520
-            ).healthFacts
-            return facts.isEmpty ? nil : facts.joined(separator: " · ")
-        }
-        let hasMetadata = project != nil || prURL != nil || mergeText != nil || healthText != nil
+        let chips = WorkCardChipPresence(task: root)
+        let hasMetadata = project != nil || prURL != nil || mergeText != nil || chips.hasAny
 
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(root.name)
                     .font(.title3.weight(.semibold))
@@ -119,25 +116,85 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
                         .accessibilityIdentifier("navigator-task-id")
                 }
             }
-            if hasMetadata {
-                headerMetadataRow(
+            if hasMetadata || value.showsStatusRow {
+                headerMetadataAndStatuses(
+                    value: value,
+                    root: root,
                     project: project,
                     prURL: prURL,
                     mergeText: mergeText,
-                    healthText: healthText
+                    chips: chips,
+                    hasMetadata: hasMetadata
                 )
+            }
+            if value.showsRevisions {
+                WorkCardRevisionsList(
+                    revisions: value.revisions,
+                    showsTopDivider: false,
+                    rowSpacing: 4,
+                    collapsedLimit: WorkCardRevisionsList.defaultHeaderCollapsedLimit,
+                    onSelectRevision: { Self.selectRevision($0, root: root, model: model) }
+                )
+                .equatable()
+                .id(root.id)
+                .padding(.top, 2)
+                .accessibilityIdentifier("navigator-header-revisions")
             }
         }
     }
 
     @ViewBuilder
-    private func headerMetadataRow(
+    private func headerMetadataAndStatuses(
+        value: NavigatorDetailValue,
+        root: WorkTask,
         project: String?,
-        prURL: URL?,
+        prURL: String?,
         mergeText: String?,
-        healthText: String?
+        chips: WorkCardChipPresence,
+        hasMetadata: Bool
     ) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 8) {
+                if hasMetadata {
+                    headerMetadataCluster(
+                        project: project,
+                        prURL: prURL,
+                        mergeText: mergeText,
+                        chips: chips
+                    )
+                }
+                if value.showsStatusRow {
+                    if hasMetadata { metadataSeparator }
+                    headerStatusRow(value: value, root: root, trailingSpacer: false)
+                        .fixedSize()
+                }
+                Spacer(minLength: 0)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                if hasMetadata {
+                    headerMetadataCluster(
+                        project: project,
+                        prURL: prURL,
+                        mergeText: mergeText,
+                        chips: chips
+                    )
+                }
+                if value.showsStatusRow {
+                    headerStatusRow(value: value, root: root, trailingSpacer: true)
+                }
+            }
+        }
+        .accessibilityIdentifier("navigator-header-metadata")
+    }
+
+    @ViewBuilder
+    private func headerMetadataCluster(
+        project: String?,
+        prURL: String?,
+        mergeText: String?,
+        chips: WorkCardChipPresence
+    ) -> some View {
+        HStack(alignment: .center, spacing: 6) {
             if let project {
                 Text(project)
                     .foregroundStyle(.secondary)
@@ -146,7 +203,7 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
             }
             if let prURL {
                 if project != nil { metadataSeparator }
-                Link("Open pull request", destination: prURL)
+                PRURLLink(urlString: prURL, font: .caption, ambiguousRepoNames: nil)
                     .fixedSize()
             }
             if let mergeText {
@@ -154,17 +211,36 @@ struct WorkNavigatorDetail: View, @MainActor Equatable {
                 Text(mergeText)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .fixedSize()
             }
-            if let healthText {
-                if project != nil || prURL != nil || mergeText != nil { metadataSeparator }
-                Text(healthText)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
+            WorkCardChips.content(
+                critical: chips.showsCriticalPriority,
+                high: chips.showsHighPriority,
+                effortLevel: chips.effortLevel,
+                reasoning: chips.showsReasoning,
+                deferred: chips.showsDeferred,
+                humanDriven: chips.showsHumanDriven
+            )
+            .fixedSize()
         }
         .font(.caption)
-        .accessibilityIdentifier("navigator-header-metadata")
+    }
+
+    private func headerStatusRow(
+        value: NavigatorDetailValue,
+        root: WorkTask,
+        trailingSpacer: Bool
+    ) -> some View {
+        WorkBoardCardStatusRow.forNavigator(
+            statuses: value.statuses,
+            task: root,
+            model: model,
+            style: .regular,
+            trailingSpacer: trailingSpacer,
+            isRequestingMerge: value.isRequestingMerge
+        )
+        .equatable()
+        .accessibilityIdentifier("navigator-header-status-row")
     }
 
     private var metadataSeparator: some View {

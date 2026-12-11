@@ -69,6 +69,7 @@ extension ChatViewModel {
     /// are still changing the PR. Run-id and terminated filtering happen in
     /// `WorkCardAttachedWorkers.merge`.
     func attachedRevisionLiveStates(forParentTaskID parentID: String) -> [WorkerLiveState] {
+        guard !liveWorkerStates.byRunID.isEmpty else { return [] }
         let folded = inReviewRevisions(forParentTaskID: parentID)
         let active = activeRevisions(forParentID: parentID)
         var seen = Set<String>()
@@ -417,6 +418,98 @@ extension ChatViewModel {
         }
     }
 
+    /// Shared attached-worker resolution for both Kanban cards and Navigator
+    /// status surfaces so worker/reviewer/revision icons always agree.
+    func attachedWorkersForStatus(
+        for task: WorkTask,
+        column: WorkBoardColumnKey
+    ) -> (live: WorkerLiveState?, attached: [WorkerLiveState], check: LiveWorkerStateStore.CheckState?) {
+        guard !liveWorkerStates.byRunID.isEmpty else { return (nil, [], nil) }
+        let live = (column == .doing || column == .review) ? workerLiveState(forTaskID: task.id) : nil
+        let reviewers = (column == .doing || column == .review)
+            ? WorkBoardSectionItemsView.reviewWorkers(for: task, index: presentationUpdates.reviewersByPR)
+            : []
+        let revisionWorkers = (column == .doing || column == .review)
+            ? attachedRevisionLiveStates(forParentTaskID: task.id)
+            : []
+        let attached = WorkCardAttachedWorkers.merge(
+            liveState: live, reviewers: reviewers, revisionWorkers: revisionWorkers
+        )
+        return (live, attached, workCardWorkerCheck(liveState: live, attachedWorkers: attached))
+    }
+
+    /// Status-relevant card inputs shared by `workCardSnapshot` and
+    /// `workCardStatuses`, so the kanban card and Navigator surfaces cannot
+    /// drift apart.
+    struct WorkCardStatusInputs {
+        let runtime: WorkTaskRuntime?
+        let inReviewRevisions: [WorkCardRevisionRollup]
+        let showsConflictClearedBadge: Bool
+        let showsCIAutoFixedBadge: Bool
+        let ciFailureBadge: CiFailureBadge?
+        let ciRepairStatus: String?
+    }
+
+    func workCardStatusInputs(for task: WorkTask, column: WorkBoardColumnKey) -> WorkCardStatusInputs {
+        let runtime = (column == .doing || column == .review || task.status == "blocked")
+            ? taskRuntime(for: task.id) : nil
+        // Engine-folded revisions render inline wherever their parent's card lands,
+        // including review-phase blocks that have no standalone card.
+        let revisions = (inReviewRevisions(forParentTaskID: task.id) + doneRevisions(forParentTaskID: task.id))
+            .sorted { ($0.revisionSeq ?? 0) < ($1.revisionSeq ?? 0) }
+            .map(WorkCardRevisionRollup.init(revision:))
+        let targetPR = task.prURL ?? task.revisionParentPrUrl
+        return WorkCardStatusInputs(
+            runtime: runtime,
+            inReviewRevisions: revisions,
+            showsConflictClearedBadge: showsConflictClearedBadge(forPR: task.prURL),
+            showsCIAutoFixedBadge: showsCIAutoFixedBadge(forPR: task.prURL),
+            ciFailureBadge: ciFailureBadge(forPR: task.prURL),
+            ciRepairStatus: targetPR.flatMap { pr in ciRemediations.first { $0.prURL == pr }?.status }
+        )
+    }
+
+    /// Worker check state for the card's attention target.
+    func workCardWorkerCheck(
+        liveState: WorkerLiveState?, attachedWorkers: [WorkerLiveState]
+    ) -> LiveWorkerStateStore.CheckState? {
+        (attachedWorkers.first(where: \.needsAttention) ?? attachedWorkers.first ?? liveState)
+            .flatMap { liveWorkerStates.checksByRunID[$0.runId] }
+    }
+
+    /// Build the five kanban card status entries for `task` using the same
+    /// inputs `workCardSnapshot` feeds into `WorkCardStatus.build`.
+    func workCardStatuses(
+        for task: WorkTask,
+        column: WorkBoardColumnKey? = nil,
+        liveState: WorkerLiveState? = nil,
+        attachedWorkers: [WorkerLiveState]? = nil,
+        workerCheck: LiveWorkerStateStore.CheckState? = nil
+    ) -> [WorkCardStatus] {
+        let effectiveColumn = column ?? task.boardColumn
+        let resolvedWorkers: (live: WorkerLiveState?, attached: [WorkerLiveState], check: LiveWorkerStateStore.CheckState?)
+        if let attachedWorkers {
+            let check = workerCheck ?? workCardWorkerCheck(liveState: liveState, attachedWorkers: attachedWorkers)
+            resolvedWorkers = (liveState, attachedWorkers, check)
+        } else {
+            resolvedWorkers = attachedWorkersForStatus(for: task, column: effectiveColumn)
+        }
+        let inputs = workCardStatusInputs(for: task, column: effectiveColumn)
+        let context = WorkCardSnapshotContext(
+            column: effectiveColumn,
+            runtime: inputs.runtime,
+            liveState: resolvedWorkers.live,
+            attachedWorkers: resolvedWorkers.attached,
+            workerCheck: resolvedWorkers.check,
+            showsConflictClearedBadge: inputs.showsConflictClearedBadge,
+            showsCIAutoFixedBadge: inputs.showsCIAutoFixedBadge,
+            ciFailureBadge: inputs.ciFailureBadge,
+            ciRepairStatus: inputs.ciRepairStatus,
+            inReviewRevisions: inputs.inReviewRevisions
+        )
+        return WorkCardStatus.build(task: task, context: context)
+    }
+
     // MARK: - Work card snapshot (observation-detach / design entry 6)
 
     /// Build the equatable [[WorkCardSnapshot]] for a board card.
@@ -445,8 +538,8 @@ extension ChatViewModel {
         now: Date = Date()
     ) -> WorkCardSnapshot {
         UIUpdateCounters.shared.recordCardSnapshotBuild()
-        let runtime = (column == .doing || column == .review || task.status == "blocked")
-            ? taskRuntime(for: task.id) : nil
+        let statusInputs = workCardStatusInputs(for: task, column: column)
+        let runtime = statusInputs.runtime
         let liveStatus = WorkCardLiveStatus.resolve(
             task: task,
             column: column,
@@ -478,14 +571,6 @@ extension ChatViewModel {
         // other kind — and a design whose project has no pointer —
         // falls through to the per-task `docLinkState`.
         let docPresentation = workItemDocPresentation(for: task)
-
-        // Engine-folded revisions render inline wherever their parent's card lands,
-        // including review-phase blocks that have no standalone card.
-        let inReviewRevisions: [WorkCardRevisionRollup] = (
-            inReviewRevisions(forParentTaskID: task.id) + doneRevisions(forParentTaskID: task.id)
-        )
-        .sorted { ($0.revisionSeq ?? 0) < ($1.revisionSeq ?? 0) }
-        .map(WorkCardRevisionRollup.init(revision:))
 
         let parentShortID: Int? = task.kind == "revision"
             ? task.parentTaskId.flatMap { workTask(withID: $0)?.shortID }
@@ -522,10 +607,7 @@ extension ChatViewModel {
                 runtime: runtime,
                 liveState: liveState,
                 attachedWorkers: attachedWorkers,
-                workerCheck: (attachedWorkers.first(where: \.needsAttention)
-                    ?? attachedWorkers.first
-                    ?? liveState)
-                    .flatMap { liveWorkerStates.checksByRunID[$0.runId] },
+                workerCheck: workCardWorkerCheck(liveState: liveState, attachedWorkers: attachedWorkers),
                 now: now,
                 dispatchWaitBlocker: WorkCardLiveStatus.isQueued(task: task, runtime: runtime)
                     && WorkCardLiveStatus.isPendingExecution(runtime)
@@ -538,15 +620,15 @@ extension ChatViewModel {
                 isAutoBlocked: isAutoBlocked,
                 gatingPrereqs: cachedGating,
                 repoChip: repoChip(for: task),
-                showsConflictClearedBadge: showsConflictClearedBadge(forPR: task.prURL),
-                showsCIAutoFixedBadge: showsCIAutoFixedBadge(forPR: task.prURL),
-                ciFailureBadge: ciFailureBadge(forPR: task.prURL),
-                ciRepairStatus: ciRemediations.first { $0.prURL == (task.prURL ?? task.revisionParentPrUrl) }?.status,
+                showsConflictClearedBadge: statusInputs.showsConflictClearedBadge,
+                showsCIAutoFixedBadge: statusInputs.showsCIAutoFixedBadge,
+                ciFailureBadge: statusInputs.ciFailureBadge,
+                ciRepairStatus: statusInputs.ciRepairStatus,
                 isFrontierHighlighted: isFrontierHighlighted,
                 designDocPresentation: docPresentation,
                 externalRefLink: ExternalRefLinkPresentation.forTask(task),
                 ambiguousRepoNames: ambiguousVisibleRepoNames,
-                inReviewRevisions: inReviewRevisions,
+                inReviewRevisions: statusInputs.inReviewRevisions,
                 parentShortID: parentShortID,
                 deferredScopeItems: deferredScopeItems,
                 deferredScopeActionInFlightIDs: deferredScopeActionInFlightIDs,

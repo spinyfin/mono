@@ -67,16 +67,10 @@ final class WorkCardRenderState: ObservableObject {
             && model.recentlyClearedConflictPRs.isEmpty {
             return
         }
-        let live = (column == .doing || column == .review) ? model.workerLiveState(forTaskID: id) : nil
-        let reviewers = (column == .doing || column == .review)
-            ? WorkBoardSectionItemsView.reviewWorkers(for: task, index: model.presentationUpdates.reviewersByPR) : []
-        let revisionWorkers = (column == .doing || column == .review)
-            ? model.attachedRevisionLiveStates(forParentTaskID: id)
-            : []
-        let attached = WorkCardAttachedWorkers.merge(
-            liveState: live, reviewers: reviewers, revisionWorkers: revisionWorkers)
-        let checkTarget = attached.first(where: \.needsAttention) ?? attached.first ?? live
-        let check = checkTarget.flatMap { model.liveWorkerStates.checksByRunID[$0.runId] }
+        let resolved = model.attachedWorkersForStatus(for: task, column: column)
+        let live = resolved.live
+        let attached = resolved.attached
+        let check = resolved.check
         if mode == .liveOnly && live == lastLiveState && attached == lastAttached && check == lastWorkerCheck { return }
         lastWorkerCheck = check
         lastLiveState = live

@@ -84,25 +84,31 @@ struct EngineRevisionBadge: View {
     }
 }
 
-/// One rollup line in a Review-lane parent card for an in-review revision.
-/// Shows `⟳ R<n>  <description truncated>  ↗` linking to the parent PR.
-/// Consumes [[WorkCardRevisionRollup]] so the card body never needs a
-/// full `WorkTask` for nested rollups.
-
+/// One rollup line in a Review-lane parent card or Navigator detail header for
+/// a revision. Shows `⟳ R<n>  <description truncated>  ↗`, either selecting the
+/// revision in-app (when `onSelect` is supplied) or linking to the parent PR.
+/// Consumes [[WorkCardRevisionRollup]] so callers never need a full `WorkTask`.
 struct RevisionRollupLine: View {
     let revision: WorkCardRevisionRollup
+    var onSelect: (() -> Void)? = nil
 
-    var body: some View {
+    private var helpText: String {
+        "Revision \(revision.revisionSeq.map { "R\($0)" } ?? ""): \(revision.name)"
+    }
+
+    private var rowContent: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             if let seq = revision.revisionSeq {
                 Text("⟳ " + ShortIDLabel.revision(seq))
                     .font(.system(.caption2, design: .monospaced).weight(.semibold))
                     .foregroundStyle(Color.accentColor)
+                    .fixedSize()
             }
             if let reason = revision.blockedReason {
                 Text("Blocked: \(WorkBlockedBadge.label(forReason: reason))")
                     .font(.caption2)
                     .foregroundStyle(.orange)
+                    .fixedSize()
             }
             Text(revision.name)
                 .font(.caption2)
@@ -110,15 +116,35 @@ struct RevisionRollupLine: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
             Spacer(minLength: 0)
-            if let prURL = revision.revisionParentPrUrl,
-               let url = URL(string: prURL) {
+            if onSelect != nil {
+                Image(systemName: "arrow.up.right")
+                    .font(.caption2)
+                    .foregroundStyle(Color.accentColor)
+            } else if let prURL = revision.revisionParentPrUrl,
+                      let url = URL(string: prURL) {
                 Link(destination: url) {
                     Image(systemName: "arrow.up.right")
                         .font(.caption2)
                         .foregroundStyle(Color.accentColor)
                 }
                 .buttonStyle(.plain)
-                .help("Revision \(revision.revisionSeq.map { "R\($0)" } ?? ""): \(revision.name)")
+                .help(helpText)
+            }
+        }
+    }
+
+    var body: some View {
+        Group {
+            if let onSelect {
+                Button(action: onSelect) {
+                    rowContent
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .pointerStyle(.link)
+                .help(helpText)
+            } else {
+                rowContent
             }
         }
         .accessibilityElement(children: .combine)
@@ -126,6 +152,74 @@ struct RevisionRollupLine: View {
             let seqLabel = revision.revisionSeq.map { "Revision \($0)" } ?? "Revision"
             return "\(seqLabel): \(revision.name)"
         }())
+    }
+}
+
+/// Shared revision-list component used by both Kanban card footers and the
+/// Navigator detail header. Optional `collapsedLimit` caps the initial row
+/// count with a "Show all" / "Show fewer" control so detail headers stay compact.
+struct WorkCardRevisionsList: View, @MainActor Equatable {
+    static let defaultHeaderCollapsedLimit = 3
+
+    let revisions: [WorkCardRevisionRollup]
+    var showsTopDivider: Bool = false
+    var rowSpacing: CGFloat = 8
+    var collapsedLimit: Int? = nil
+    var onSelectRevision: ((WorkCardRevisionRollup) -> Void)? = nil
+    @State private var isExpanded = false
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.revisions == rhs.revisions
+            && lhs.showsTopDivider == rhs.showsTopDivider
+            && lhs.rowSpacing == rhs.rowSpacing
+            && lhs.collapsedLimit == rhs.collapsedLimit
+    }
+
+    static func visibleRevisions(
+        from revisions: [WorkCardRevisionRollup],
+        collapsedLimit: Int?,
+        isExpanded: Bool
+    ) -> [WorkCardRevisionRollup] {
+        guard !isExpanded, let limit = collapsedLimit, limit > 0, revisions.count > limit else {
+            return revisions
+        }
+        return Array(revisions.prefix(limit))
+    }
+
+    private var canCollapse: Bool {
+        guard let limit = collapsedLimit, limit > 0 else { return false }
+        return revisions.count > limit
+    }
+
+    var body: some View {
+        if !revisions.isEmpty {
+            let visible = Self.visibleRevisions(
+                from: revisions,
+                collapsedLimit: collapsedLimit,
+                isExpanded: isExpanded
+            )
+            VStack(alignment: .leading, spacing: rowSpacing) {
+                if showsTopDivider {
+                    Divider().padding(.vertical, 2)
+                }
+                ForEach(visible) { revision in
+                    RevisionRollupLine(
+                        revision: revision,
+                        onSelect: onSelectRevision.map { action in { action(revision) } }
+                    )
+                }
+                if canCollapse {
+                    Button(isExpanded ? "Show fewer" : "Show all (\(revisions.count))") {
+                        isExpanded.toggle()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
+                    .accessibilityIdentifier("revisions-toggle-all")
+                }
+            }
+            .accessibilityIdentifier("work-card-revisions-list")
+        }
     }
 }
 

@@ -1,5 +1,9 @@
 import SwiftUI
 
+enum NavigatorFocus: Hashable {
+    case row(String), section(NavigatorSection), detail
+}
+
 struct WorkNavigatorView: View, @MainActor Equatable {
     let model: ChatViewModel
     var workspace: WorkersWorkspaceModel? = nil
@@ -9,10 +13,7 @@ struct WorkNavigatorView: View, @MainActor Equatable {
     // diffs the navigator rows; removing it makes row comparisons on a select
     // exceed the `chromeComparison` budget enforced in NavigatorPerformanceTests.
     @Environment(\.openWindow) private var openWindow
-    @FocusState private var focus: Focus?
-    private enum Focus: Hashable {
-        case row(String), section(NavigatorSection), detail
-    }
+    @FocusState private var focus: NavigatorFocus?
 
     init(model: ChatViewModel, workspace: WorkersWorkspaceModel? = nil, registry: NavigatorDetailRegistry? = nil) {
         self.model = model
@@ -98,21 +99,21 @@ struct WorkNavigatorView: View, @MainActor Equatable {
                                     ForEach(section.rows) { row in
                                         let rowID = row.id
                                         let askID = row.matchingAskID
-                                        Button {
-                                            model.selectWorkCard(rowID)
-                                            model.selectNavigatorRoot(rowID, askID: askID)
-                                            focus = .row(rowID)
-                                        } label: {
-                                            WorkNavigatorObservedRow(row: row,
-                                                project: value.projectNames[row.id],
-                                                width: geometry.size.width,
-                                                isSelected: value.selectedRootID == row.id,
-                                                model: model)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .focusable()
-                                        .focused($focus, equals: .row(rowID))
-                                        .onKeyPress(.return) { focus = .detail; return .handled }
+                                        // Keep tap, keyboard and focus modifiers inside
+                                        // WorkNavigatorObservedRow so nested red status icon
+                                        // buttons keep their own click/popover targets without
+                                        // extra outer NavigatorRow comparisons during list updates.
+                                        WorkNavigatorObservedRow(row: row,
+                                            project: value.projectNames[row.id],
+                                            width: geometry.size.width,
+                                            isSelected: value.selectedRootID == row.id,
+                                            model: model,
+                                            focus: $focus) {
+                                                model.selectWorkCard(rowID)
+                                                model.selectNavigatorRoot(rowID, askID: askID)
+                                                focus = .row(rowID)
+                                            }
+                                        .equatable()
                                         .id(rowID)
                                     }
                                 }

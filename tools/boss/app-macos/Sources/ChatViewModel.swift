@@ -514,7 +514,9 @@ final class ChatViewModel: ObservableObject {
     @Published var editorialEvaluationState: EditorialEvaluationState = .idle
     @Published var workSearchText: String = "" {
         didSet {
-            notePublishedWorkInputChanged()
+            if !suppressWorkCacheInvalidation {
+                invalidateWorkCache(.boardLayout)
+            }
             if oldValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != workSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 doneHistoryContextChanged()
             }
