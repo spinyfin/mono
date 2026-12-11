@@ -3,6 +3,7 @@
 import copy
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -217,6 +218,39 @@ class DashboardsTest(unittest.TestCase):
             # Fleet panels group by (instance, platform); the hub panels by (instance) alone.
             self.assertRegex(expr, r"by \(instance(, platform)?\)")
             self.assertNotIn("without", expr)
+
+    def test_cas_traffic_queries_separate_aggregate_and_partitions(self):
+        metric = r"nativelink_hub_cas_(?:inserted|evicted)_(?:bytes|entries)_total"
+        aggregate_metrics = set()
+        partition_metrics = set()
+        for name in DASHBOARDS:
+            for panel in self.bundle[name]["panels"]:
+                for target in panel.get("targets", []):
+                    expr = target.get("expr", "")
+                    for match in re.finditer(metric, expr):
+                        with self.subTest(dashboard=name, panel=panel["title"], expr=expr):
+                            selector = re.match(r'\{partition=(?:""|~"\.\+")\}', expr[match.end():])
+                            self.assertIsNotNone(selector, "CAS counters must exclude either partitions or aggregate")
+                            if selector.group() == '{partition=""}':
+                                aggregate_metrics.add(match.group())
+                            else:
+                                partition_metrics.add(match.group())
+                                self.assertIn("sum by (partition)", expr)
+                                self.assertIn("{{partition}}", target["legendFormat"])
+        self.assertTrue(aggregate_metrics)
+        self.assertEqual(aggregate_metrics, partition_metrics)
+
+    def test_cas_retention_exposes_partitions(self):
+        panels = self.bundle["nativelink-overview.json"]["panels"]
+        retention = next(p for p in panels if p.get("id") == 138)
+        for target in retention["targets"][:2]:
+            metric = re.search(r"nativelink_hub_cas_\w+", target["expr"]).group()
+            self.assertTrue(any(
+                metric + '{partition=~".+"}' in t["expr"]
+                and "max by (partition)" in t["expr"]
+                and "{{partition}}" in t["legendFormat"]
+                for t in retention["targets"]
+            ), metric)
 
     def test_bad_panels(self):
         mutations = {

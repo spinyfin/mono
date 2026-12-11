@@ -1793,12 +1793,12 @@
       },
       "targets": [
         {
-          "expr": "sum(increase(nativelink_hub_cas_evicted_bytes_total[1h]))",
+          "expr": "sum(increase(nativelink_hub_cas_evicted_bytes_total{partition=\"\"}[1h]))",
           "legendFormat": "bytes",
           "refId": "A"
         },
         {
-          "expr": "sum(increase(nativelink_hub_cas_evicted_entries_total[1h]))",
+          "expr": "sum(increase(nativelink_hub_cas_evicted_entries_total{partition=\"\"}[1h]))",
           "legendFormat": "entries",
           "refId": "B"
         }
@@ -1837,14 +1837,24 @@
       },
       "targets": [
         {
-          "expr": "sum(rate(nativelink_hub_cas_evicted_bytes_total[5m])) * 3600",
+          "expr": "sum(rate(nativelink_hub_cas_evicted_bytes_total{partition=\"\"}[5m])) * 3600",
           "legendFormat": "evicted",
           "refId": "A"
         },
         {
-          "expr": "sum(rate(nativelink_hub_cas_inserted_bytes_total[5m])) * 3600",
+          "expr": "sum(rate(nativelink_hub_cas_inserted_bytes_total{partition=\"\"}[5m])) * 3600",
           "legendFormat": "written",
           "refId": "B"
+        },
+        {
+          "expr": "sum by (partition) (rate(nativelink_hub_cas_evicted_bytes_total{partition=~\".+\"}[5m])) * 3600",
+          "legendFormat": "{{partition}} evicted",
+          "refId": "C"
+        },
+        {
+          "expr": "sum by (partition) (rate(nativelink_hub_cas_inserted_bytes_total{partition=~\".+\"}[5m])) * 3600",
+          "legendFormat": "{{partition}} written",
+          "refId": "D"
         }
       ],
       "title": "Evicted (bytes/h)",
@@ -1881,14 +1891,24 @@
       },
       "targets": [
         {
-          "expr": "sum(rate(nativelink_hub_cas_evicted_entries_total[5m])) * 3600",
+          "expr": "sum(rate(nativelink_hub_cas_evicted_entries_total{partition=\"\"}[5m])) * 3600",
           "legendFormat": "evicted",
           "refId": "A"
         },
         {
-          "expr": "sum(rate(nativelink_hub_cas_inserted_entries_total[5m])) * 3600",
+          "expr": "sum(rate(nativelink_hub_cas_inserted_entries_total{partition=\"\"}[5m])) * 3600",
           "legendFormat": "written",
           "refId": "B"
+        },
+        {
+          "expr": "sum by (partition) (rate(nativelink_hub_cas_evicted_entries_total{partition=~\".+\"}[5m])) * 3600",
+          "legendFormat": "{{partition}} evicted",
+          "refId": "C"
+        },
+        {
+          "expr": "sum by (partition) (rate(nativelink_hub_cas_inserted_entries_total{partition=~\".+\"}[5m])) * 3600",
+          "legendFormat": "{{partition}} written",
+          "refId": "D"
         }
       ],
       "title": "Evicted entries/h",
@@ -1925,9 +1945,14 @@
       },
       "targets": [
         {
-          "expr": "sum(rate(nativelink_hub_cas_inserted_bytes_total[5m]))",
+          "expr": "sum(rate(nativelink_hub_cas_inserted_bytes_total{partition=\"\"}[5m]))",
           "legendFormat": "written",
           "refId": "A"
+        },
+        {
+          "expr": "sum by (partition) (rate(nativelink_hub_cas_inserted_bytes_total{partition=~\".+\"}[5m]))",
+          "legendFormat": "{{partition}} written",
+          "refId": "B"
         }
       ],
       "title": "CAS write rate",
@@ -1977,6 +2002,16 @@
           "expr": "time() - min(nativelink_hub_cas_oldest_atime_seconds)",
           "legendFormat": "oldest atime on disk",
           "refId": "C"
+        },
+        {
+          "expr": "max by (partition) (nativelink_hub_cas_oldest_entry_age_seconds{partition=~\".+\"})",
+          "legendFormat": "{{partition}} oldest cached entry (LRU frontier)",
+          "refId": "D"
+        },
+        {
+          "expr": "max by (partition) (nativelink_hub_cas_evicted_lifetime_seconds{partition=~\".+\"})",
+          "legendFormat": "{{partition}} write-to-eviction lifetime (median)",
+          "refId": "E"
         }
       ],
       "title": "Cache retention over time",
