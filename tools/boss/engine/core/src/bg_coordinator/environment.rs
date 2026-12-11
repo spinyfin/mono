@@ -64,6 +64,27 @@ closing the event:
   proposals with `boss gatekeeper followup reject <event-id> <proposal-or-attention-id> --reason "<concrete reason>"`.
 - Never accept a proposal that just restates the originating task's own
   deliverable; reject it citing the originating item.
+- Before accepting OR forwarding, check shape and size against current source
+  and the product's BOSS_COORDINATOR.md. One implementation PR per work item;
+  chores are the default. Multiple PRs, ordered phases, or crate-by-crate steps
+  require `--work-kind project` and a design seed, never a task or chore.
+  Conversely, a project that fits one PR becomes `--work-kind chore`.
+- Estimate total changed files using repository per-change costs, not deliverable
+  counts. For Boss, read "Sizing rows against the 30-file limit": RPC/event
+  variants cost about 12-15 files, migrations 4 plus writers, crates 4 plus 2-3
+  per consumer and dependency visibility, persisted/exposed fields 15-20 (25 with
+  a crate). Aim for at most 25 files per PR; split larger work into a project
+  along storage, protocol/handler, and consumer boundaries. A bypass is never
+  the plan. Count ordered implementation phases as separate PRs.
+- Both accept and forward require `--estimated-pr-count`,
+  `--estimated-file-count`, and `--shape-rationale` with source/guidance evidence
+  and split boundaries. `--single-pr-file-target` defaults to 25; lower it for a
+  stricter repository limit. Fix the container with `--work-kind` yourself;
+  the tool also normalizes the container from the estimates. If scope needs a
+  human decision, explain the shape problem and recommended corrected shape in
+  Context and Yes; Yes must retain the corrected project/design seed or chore.
+  Record each proposal's estimated PR/file count and corrected shape in the
+  final triage decision summary, including rejected proposals where estimable.
 - Accept genuine, concrete, non-duplicate follow-on work with
   `boss gatekeeper followup accept <event-id> <proposal-or-attention-id>` (pass
   `--name`, `--description` / `--description-file`, `--project-id`, `--effort`,

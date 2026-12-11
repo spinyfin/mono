@@ -2166,3 +2166,23 @@ async fn settings_change_retires_stale_session_before_claiming_queued_event_afte
     stop.send(true).unwrap();
     task.await.unwrap();
 }
+
+#[test]
+fn followup_prompt_requires_source_sizing_before_accept_or_forward() {
+    let prompt = environment::SYSTEM_PROMPT;
+    for instruction in [
+        "Before accepting OR forwarding, check shape and size against current source",
+        "product's BOSS_COORDINATOR.md",
+        "Estimate total changed files using repository per-change costs, not deliverable",
+        "Count ordered implementation phases as separate PRs",
+        "require `--work-kind project` and a design seed",
+        "Both accept and forward require `--estimated-pr-count`",
+        "`--estimated-file-count`, and `--shape-rationale` with source/guidance evidence",
+        "`--single-pr-file-target` defaults to 25; lower it",
+    ] {
+        assert!(
+            prompt.contains(instruction),
+            "Missing follow-up sizing guidance: {instruction}"
+        );
+    }
+}

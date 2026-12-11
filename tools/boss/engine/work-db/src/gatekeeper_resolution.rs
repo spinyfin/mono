@@ -437,7 +437,11 @@ impl WorkDb {
             let now = now_string();
 
             match action {
-                GatekeeperFollowupAction::Accept { overrides, reason } => {
+                GatekeeperFollowupAction::Accept { mut overrides, reason, shape } => {
+                    let normalized = crate::followup_shape::normalize(&member, &origin, &mut overrides, &shape)
+                        .map_err(|err| refuse(Refusal::InvalidResolution, err.to_string()))?;
+                    let shape_summary = normalized.summary;
+                    let reason = Some(format!("{}; {shape_summary}", reason.as_deref().unwrap_or("accepted")));
                     if overrides
                         .product_id
                         .as_deref()
@@ -481,7 +485,7 @@ impl WorkDb {
                     let updated_members = crate::attentions::load_group_members_in_tx(tx, &group.id)?;
                     stage_task_board_change(pending, tx, &created.id)?;
                     let summary = format!(
-                        "Accepted follow-up {:?} as {} (autostart off)",
+                        "Accepted follow-up {:?} as {} (autostart off); {shape_summary}",
                         created.name,
                         created.short_label()
                     );
@@ -493,6 +497,7 @@ impl WorkDb {
                         "created_task_id": created.id,
                         "decision_reason": decision_reason,
                         "overrides": overrides,
+                        "shape": shape,
                     });
                     let created_id = created.id.clone();
                     Ok((
@@ -548,7 +553,19 @@ impl WorkDb {
                         detail,
                     ))
                 }
-                GatekeeperFollowupAction::Forward { question, overrides } => {
+                GatekeeperFollowupAction::Forward { mut question, mut overrides, shape } => {
+                    let normalized = crate::followup_shape::normalize(&member, &origin, &mut overrides, &shape)
+                        .map_err(|err| refuse(Refusal::InvalidResolution, err.to_string()))?;
+                    let shape_summary = normalized.summary;
+                    let shape_note = if normalized.work_kind == "project" {
+                        format!("This work needs a project with a design seed and ordered PRs (estimated {} PRs and {} changed files; target {} files per PR). Yes keeps the project and its design seed in the backlog; No declines them.",
+                            normalized.pr_count,
+                            shape.estimated_file_count, shape.single_pr_file_target)
+                    } else {
+                        format!("This work fits one PR (estimated {} changed files); the recommended container is a {}.",
+                            shape.estimated_file_count, normalized.work_kind)
+                    };
+                    question.explanation = question.explanation.replacen("Context:", &format!("Context:\n{shape_note}"), 1);
                     if overrides
                         .product_id
                         .as_deref()
@@ -616,7 +633,7 @@ impl WorkDb {
                     let updated_members = crate::attentions::load_group_members_in_tx(tx, &group.id)?;
                     stage_task_board_change(pending, tx, &card_task.id)?;
                     let summary = format!(
-                        "Forwarded follow-up {:?} as human decision card ({question_id})",
+                        "Forwarded follow-up {:?} as human decision card ({question_id}); {shape_summary}",
                         card_task.name
                     );
                     let detail = serde_json::json!({
@@ -627,6 +644,8 @@ impl WorkDb {
                         "question_id": question_id,
                         "card_task_id": card_task.id,
                         "question": question,
+                        "overrides": overrides,
+                        "shape": shape,
                     });
                     let card_task_id = card_task.id.clone();
                     Ok((

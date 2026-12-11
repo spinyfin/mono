@@ -925,6 +925,7 @@ mod followup_triage_tests {
             binding,
             id,
             GatekeeperFollowupAction::Accept {
+                shape: crate::tests::small_followup_shape(),
                 overrides: Default::default(),
                 reason: None,
             },
@@ -1111,6 +1112,7 @@ mod followup_triage_tests {
                     &binding,
                     &proposal.id,
                     GatekeeperFollowupAction::Forward {
+                        shape: crate::tests::small_followup_shape(),
                         question: Box::new(sample_question("Approve this follow-up?")),
                         overrides: Default::default(),
                     },
@@ -1185,6 +1187,7 @@ mod followup_triage_tests {
                 &binding,
                 &proposal.id,
                 GatekeeperFollowupAction::Forward {
+                    shape: crate::tests::small_followup_shape(),
                     question: Box::new(question),
                     overrides: Default::default(),
                 },
@@ -1255,6 +1258,7 @@ mod followup_triage_tests {
                 &binding,
                 &forwarded.id,
                 GatekeeperFollowupAction::Forward {
+                    shape: crate::tests::small_followup_shape(),
                     question: Box::new(sample_question("Approve the follow-up?")),
                     overrides: Default::default(),
                 },

@@ -1306,7 +1306,8 @@ fn find_duplicate_followup_target_in_tx(
     let row: Option<(String, Option<i64>)> = conn
         .query_row(
             "SELECT id, short_id
-             FROM tasks
+             FROM (SELECT id, short_id, product_id, name, deleted_at, status, created_at FROM tasks
+                   UNION ALL SELECT id, short_id, product_id, name, NULL AS deleted_at, status, created_at FROM projects)
              WHERE product_id = ?1
                AND LOWER(TRIM(name)) = LOWER(TRIM(?2))
                AND deleted_at IS NULL
@@ -1453,10 +1454,27 @@ pub(crate) fn create_followup_task_for_member_in_tx(
         FollowupAcceptMode::Human | FollowupAcceptMode::BackgroundCoordinatorForwardCard
     );
 
-    // Honor an explicit chore kind from the proposal or override.
+    // Preserve inherited project placement when no kind was specified.
     let as_chore = work_kind == Some("chore") || project_id.is_none();
 
-    let created = if as_chore {
+    let created = if work_kind == Some("project") {
+        crate::followup_shape::create_project_seed(
+            conn,
+            CreateChoreInput::builder()
+                .product_id(product_id.clone())
+                .name(name.as_str())
+                .maybe_description(description)
+                .maybe_effort_level(effort)
+                .autostart(autostart)
+                .depends_on(depends_on)
+                .created_via(created_via)
+                .maybe_origin_task_short_id(origin_task_short_id)
+                .maybe_origin_pr_number(origin_pr_number)
+                .build(),
+            actor,
+            provenance,
+        )?
+    } else if as_chore {
         insert_chore_in_tx_as_actor_with_provenance(
             conn,
             CreateChoreInput::builder()

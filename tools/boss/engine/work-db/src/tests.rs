@@ -699,3 +699,14 @@ mod retired_attempt_decision_tests;
 mod stuck_snapshot_tests;
 
 mod upkeep_producer_tests;
+
+fn small_followup_shape() -> boss_protocol::FollowupShapeAssessment {
+    boss_protocol::FollowupShapeAssessment {
+        estimated_pr_count: 1,
+        estimated_file_count: 4,
+        single_pr_file_target: 25,
+        rationale: "One implementation and its tests, within repository sizing guidance".into(),
+    }
+}
+
+mod followup_shape_tests;

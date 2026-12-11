@@ -845,6 +845,7 @@ mod finding_decision_reconcile;
 mod finding_disposition_report;
 mod finding_dispositions;
 mod finding_identity;
+mod followup_shape;
 pub mod gatekeeper;
 pub mod gatekeeper_guard;
 mod gatekeeper_mutations;

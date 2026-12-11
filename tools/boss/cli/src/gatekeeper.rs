@@ -26,7 +26,7 @@ pub(crate) enum GatekeeperCommand {
     /// `followup_proposals` gatekeeper event.
     Followup {
         #[command(subcommand)]
-        command: FollowupCommand,
+        command: Box<FollowupCommand>,
     },
 }
 
@@ -44,7 +44,36 @@ pub(crate) enum FollowupCommand {
 }
 
 #[derive(Debug, Args)]
+pub(crate) struct FollowupShapeArgs {
+    /// Estimated implementation PRs; count ordered phases and crate-by-crate steps.
+    #[arg(long)]
+    estimated_pr_count: u32,
+    /// Total changed files before splitting, estimated from source and repo guidance.
+    #[arg(long)]
+    estimated_file_count: u32,
+    /// Per-PR target below the repo file limit (Boss: 25 against a limit of 30).
+    #[arg(long, default_value_t = boss_protocol::FOLLOWUP_SINGLE_PR_FILE_TARGET)]
+    single_pr_file_target: u32,
+    /// Evidence for the estimates and split boundaries, citing repository guidance.
+    #[arg(long)]
+    shape_rationale: String,
+}
+
+impl From<FollowupShapeArgs> for boss_protocol::FollowupShapeAssessment {
+    fn from(args: FollowupShapeArgs) -> Self {
+        Self {
+            estimated_pr_count: args.estimated_pr_count,
+            estimated_file_count: args.estimated_file_count,
+            single_pr_file_target: args.single_pr_file_target,
+            rationale: args.shape_rationale,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
 pub(crate) struct FollowupAcceptArgs {
+    #[command(flatten)]
+    shape: FollowupShapeArgs,
     event: String,
     /// Attention member id (`atn_…`) or source proposal id (`prp_…`).
     proposal: String,
@@ -75,6 +104,8 @@ pub(crate) struct FollowupRejectArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct FollowupForwardArgs {
+    #[command(flatten)]
+    shape: FollowupShapeArgs,
     event: String,
     /// Attention member id (`atn_…`) or source proposal id (`prp_…`).
     proposal: String,
@@ -307,6 +338,7 @@ impl FollowupCommand {
                     event_id: args.event,
                     member_id: args.proposal,
                     action: GatekeeperFollowupAction::Accept {
+                        shape: args.shape.into(),
                         overrides: FollowupMemberOverride {
                             name: args.name,
                             description,
@@ -350,6 +382,7 @@ impl FollowupCommand {
                     event_id: args.event,
                     member_id: args.proposal,
                     action: GatekeeperFollowupAction::Forward {
+                        shape: args.shape.into(),
                         question: Box::new(question),
                         overrides: FollowupMemberOverride {
                             name: args.name,
@@ -637,6 +670,12 @@ mod tests {
             "small",
             "--reason",
             "Verified against current source",
+            "--estimated-pr-count",
+            "1",
+            "--estimated-file-count",
+            "4",
+            "--shape-rationale",
+            "Parser and its tests",
         ]) else {
             panic!("expected followup accept");
         };
@@ -644,8 +683,15 @@ mod tests {
             FrontendRequest::TriageFollowupProposal {
                 event_id,
                 member_id,
-                action: GatekeeperFollowupAction::Accept { overrides, reason },
+                action:
+                    GatekeeperFollowupAction::Accept {
+                        overrides,
+                        reason,
+                        shape,
+                    },
             } => {
+                assert_eq!(shape.estimated_pr_count, 1);
+                assert_eq!(shape.estimated_file_count, 4);
                 assert_eq!(event_id, "gk_batch");
                 assert_eq!(member_id, "prp_1");
                 assert_eq!(overrides.name.as_deref(), Some("Edited title"));
@@ -694,6 +740,12 @@ mod tests {
             "forward",
             "gk_batch",
             "prp_3",
+            "--estimated-pr-count",
+            "1",
+            "--estimated-file-count",
+            "4",
+            "--shape-rationale",
+            "Retention and its tests",
             "--question",
             "Approve changing the retention policy follow-up?",
             "--explanation-file",

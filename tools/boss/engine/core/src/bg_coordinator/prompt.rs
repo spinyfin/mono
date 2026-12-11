@@ -309,7 +309,10 @@ pub fn compose_turn_prompt(
 
     let instruction = if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::FollowupProposals {
         "Triage every pending worker follow-up proposal in this batch using `boss gatekeeper followup accept|reject|forward`, \
-         verifying each proposal against current source and existing work items first, then close the event with \
+         verifying each proposal against current source and existing work items first. Before accept or forward, \
+         assess PR and changed-file counts using product guidance, reshape multi-PR or oversized work as a project \
+         and single-PR projects as chores, and supply the required shape assessment flags. Include each shape check \
+         in the decision summary, then close the event with \
          `boss gatekeeper resolve <event-id> --outcome answer --summary \"...\"`."
     } else {
         "Evaluate this event and resolve it through boss gatekeeper resolve."
