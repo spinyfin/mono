@@ -1618,6 +1618,7 @@ async fn pane_spawned_event_carries_spawn_config_details() {
             effort_level: Some(crate::work::EffortLevel::Trivial),
             reasoning: Some(crate::work::ReasoningMode::Standard),
             effort_value: Some("low"),
+            effort_source: crate::effort::EffortResolutionSource::EffortLevel,
             model: "sonnet".to_owned(),
             model_source: crate::effort::ModelResolutionSource::Reasoning,
             driver: crate::effort::ENGINE_DEFAULT_DRIVER.to_owned(),

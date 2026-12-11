@@ -16,13 +16,14 @@ const CONTROL: &str = r#"{"alpha":"control"}"#;
 const STOPPED: &str = r#"{"alpha":"stopped"}"#;
 
 fn launch(db: &WorkDb, execution: &WorkExecution, driver: &str, arms: &str) {
-    db.record_execution_launch(&ExecutionLaunchRecord {
-        execution_id: &execution.id,
-        driver,
-        model: "model",
-        effort_level: None,
-        experiment_arms: Some(arms),
-    })
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&execution.id)
+            .driver(driver)
+            .model("model")
+            .experiment_arms(arms)
+            .build(),
+    )
     .unwrap();
 }
 

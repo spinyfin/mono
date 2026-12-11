@@ -160,13 +160,15 @@ mod tests {
 
     /// Record `arms` as `execution`'s first launch, the way the dispatch site does.
     fn launch_on(db: &WorkDb, execution: &WorkExecution, driver: &str, arms: &ExperimentArmSet) {
-        db.record_execution_launch(&ExecutionLaunchRecord {
-            execution_id: &execution.id,
-            driver,
-            model: "opus",
-            effort_level: None,
-            experiment_arms: Some(&arms.encode()),
-        })
+        let encoded = arms.encode();
+        db.record_execution_launch(
+            &ExecutionLaunchRecord::builder()
+                .execution_id(&execution.id)
+                .driver(driver)
+                .model("opus")
+                .experiment_arms(&encoded)
+                .build(),
+        )
         .unwrap();
     }
 

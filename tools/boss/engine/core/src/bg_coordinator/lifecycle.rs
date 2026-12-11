@@ -43,10 +43,24 @@ impl Host {
     }
 
     pub fn desired_effort(&self) -> String {
-        self.settings
+        self.desired_effort_with_source().0
+    }
+
+    pub fn desired_effort_with_source(&self) -> (String, &'static str) {
+        if let Some(overridden) = self
+            .settings
             .as_ref()
-            .and_then(|store| store.get_string(BG_COORDINATOR_EFFORT_SETTING))
-            .unwrap_or_else(|| self.effort.clone())
+            .and_then(|store| store.get_string_override(BG_COORDINATOR_EFFORT_SETTING))
+        {
+            (overridden, "coordinator_setting")
+        } else {
+            let effort = self
+                .settings
+                .as_ref()
+                .and_then(|store| store.get_string(BG_COORDINATOR_EFFORT_SETTING))
+                .unwrap_or_else(|| self.effort.clone());
+            (effort, "coordinator_default")
+        }
     }
 
     pub fn session_matches_desired_config(&self, record: &BgCoordinatorRecord) -> bool {
@@ -150,7 +164,7 @@ impl Host {
 
     pub async fn launch(&self) -> Result<Session> {
         let model = self.desired_model();
-        let effort = self.desired_effort();
+        let (effort, effort_source) = self.desired_effort_with_source();
         let settings = environment::provision(&self.paths, &effort)?;
         let preflight = chat_backend::run_preflight(Some(&self.chat)).await?;
         chat_backend::ensure_private_socket_dir(&self.paths.host_socket)?;
@@ -160,6 +174,7 @@ impl Host {
             .generation_id(generation.id())
             .model(&model)
             .effort(&effort)
+            .effort_source(effort_source)
             .started_at(boss_engine_utils::epoch_time::now_epoch_secs())
             .build();
         // Persist intent before tmux creation so an interrupted setup can be

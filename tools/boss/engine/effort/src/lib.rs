@@ -235,6 +235,47 @@ impl ModelResolutionSource {
     }
 }
 
+/// Provenance for the resolved driver-level effort value on a [`SpawnConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffortResolutionSource {
+    /// Mapped from the work item's `effort_level` through the driver's menu.
+    EffortLevel,
+    /// Explicit design `xhigh` reasoning-effort override on the work item.
+    DesignXhighOverride,
+    /// Step-down applied by the `investigation_routing` experiment.
+    InvestigationRouting,
+    /// Pre-merge review batch member profile.
+    ReviewProfile,
+    /// Post-merge review batch member profile (fixed `medium` effort).
+    PostMergeReviewProfile,
+    /// Review batch supervisor profile.
+    ReviewSupervisorProfile,
+    /// Enforced-fixed `pr_review_guide` profile.
+    ReviewGuideProfile,
+    /// Driver supports an effort knob, and Boss omitted the flag (or let the
+    /// driver's own default apply).
+    DriverDefault,
+    /// The resolved driver or model exposes no effort knob (for example Kiro
+    /// `amazon-ergo` or a driver whose `effort_value_for_level` returns `None`).
+    NoEffortKnob,
+}
+
+impl EffortResolutionSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EffortLevel => "effort_level",
+            Self::DesignXhighOverride => "design_xhigh_override",
+            Self::InvestigationRouting => "investigation_routing",
+            Self::ReviewProfile => "review_profile",
+            Self::PostMergeReviewProfile => "post_merge_review_profile",
+            Self::ReviewSupervisorProfile => "review_supervisor_profile",
+            Self::ReviewGuideProfile => "review_guide_profile",
+            Self::DriverDefault => "driver_default",
+            Self::NoEffortKnob => "no_effort_knob",
+        }
+    }
+}
+
 /// Spawn resolution refuses to construct an invalid model/driver pair. The
 /// later spawn-time compatibility gate remains a separate defence in depth.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,6 +363,9 @@ pub struct SpawnConfig {
     /// entirely in that case and lets the driver fall through to its own
     /// default.
     pub effort_value: Option<&'static str>,
+    /// Which precedence branch selected [`Self::effort_value`].
+    #[builder(default = EffortResolutionSource::DriverDefault)]
+    pub effort_source: EffortResolutionSource,
     /// Resolved model slug. Always present: the dispatcher passes
     /// `--model <slug>` even for the engine-default fall-through so
     /// the choice is visible on the dispatch stream.
@@ -374,6 +418,22 @@ pub const WORKER_OUTPUT_CHANNEL_INSTRUCTIONS: &str = "instructions";
 pub const WORKER_OUTPUT_CHANNEL_PROMPT: &str = "prompt";
 
 impl SpawnConfig {
+    /// The driver-level effort value to persist on durable execution records
+    /// and `pane_spawned` dispatch events.
+    ///
+    /// Returns `Some("default")` when the driver supports an effort knob and
+    /// Boss omitted the flag so the driver uses its own default
+    /// ([`EffortResolutionSource::DriverDefault`]), and `None` only when the
+    /// resolved driver or model has no effort knob
+    /// ([`EffortResolutionSource::NoEffortKnob`]).
+    pub fn persisted_effort_value(&self) -> Option<&'static str> {
+        match (self.effort_value, self.effort_source) {
+            (Some(value), _) => Some(value),
+            (None, EffortResolutionSource::DriverDefault) => Some("default"),
+            (None, _) => None,
+        }
+    }
+
     /// Worker spawn line sent into the worker's tmux pane as its
     /// initial input. Resolves [`Self::driver`] against the
     /// default [`DriverRegistry`] and delegates to that driver's
@@ -467,6 +527,29 @@ pub fn resolve_driver(task_driver: Option<&str>, product_default_driver: Option<
         return d.to_owned();
     }
     ENGINE_DEFAULT_DRIVER.to_owned()
+}
+
+/// Returns `true` when `model` under `menu` exposes a configurable effort knob.
+/// Returns `false` when the driver's `effort_value_for_level` returns `None` for
+/// every level, or when `menu.resolve_model_effort` strips effort to `None` for
+/// `model` (for example Kiro `amazon-ergo`).
+pub fn model_supports_effort_knob(menu: &boss_engine_driver::ModelMenu, model: &str) -> bool {
+    let probe = [
+        EffortLevel::Medium,
+        EffortLevel::Small,
+        EffortLevel::Large,
+        EffortLevel::Trivial,
+        EffortLevel::Max,
+    ]
+    .into_iter()
+    .find_map(|level| (menu.effort_value_for_level)(level));
+    let Some(sample_effort) = probe else {
+        return false;
+    };
+    match menu.resolve_model_effort {
+        Some(resolve) => resolve(model, Some(sample_effort)).1.is_some(),
+        None => true,
+    }
 }
 
 /// Resolve the [`boss_engine_driver::ModelMenu`] for the given driver slug
@@ -824,16 +907,18 @@ pub fn resolve_spawn_config_in_with_evidence(
         });
     }
 
-    let effort_value = if explicit_xhigh {
-        Some("xhigh")
+    let (raw_effort_value, raw_effort_source) = if explicit_xhigh {
+        (Some("xhigh"), EffortResolutionSource::DesignXhighOverride)
     } else if let Some(routed) = routing.and_then(|routing| routing.effort_value) {
-        Some(routed)
+        (Some(routed), EffortResolutionSource::InvestigationRouting)
+    } else if let Some(value) = effort_level.and_then(|l| (menu.effort_value_for_level)(l)) {
+        (Some(value), EffortResolutionSource::EffortLevel)
     } else {
-        effort_level.and_then(|l| (menu.effort_value_for_level)(l))
+        (None, EffortResolutionSource::DriverDefault)
     };
     let (model, effort_value) = match menu.resolve_model_effort {
-        Some(resolve) => resolve(&model, effort_value),
-        None => (model, effort_value),
+        Some(resolve) => resolve(&model, raw_effort_value),
+        None => (model, raw_effort_value),
     };
 
     if explicit_xhigh && effort_value.is_none() {
@@ -844,10 +929,19 @@ pub fn resolve_spawn_config_in_with_evidence(
         });
     }
 
+    let effort_source = if effort_value.is_some() {
+        raw_effort_source
+    } else if model_supports_effort_knob(&menu, &model) {
+        EffortResolutionSource::DriverDefault
+    } else {
+        EffortResolutionSource::NoEffortKnob
+    };
+
     Ok(SpawnConfig {
         effort_level,
         reasoning: input.reasoning,
         effort_value,
+        effort_source,
         model,
         model_source,
         driver,
@@ -1621,6 +1715,7 @@ mod tests {
                     effort_level: None,
                     reasoning: None,
                     effort_value: None,
+                    effort_source: EffortResolutionSource::DriverDefault,
                     model: model.to_owned(),
                     model_source: ModelResolutionSource::TaskOverride,
                     driver: ENGINE_DEFAULT_DRIVER.to_owned(),
@@ -1652,6 +1747,7 @@ mod tests {
                 effort_level: None,
                 reasoning: None,
                 effort_value: None,
+                effort_source: EffortResolutionSource::DriverDefault,
                 model: model.to_owned(),
                 model_source: ModelResolutionSource::TaskOverride,
                 driver: ENGINE_DEFAULT_DRIVER.to_owned(),
@@ -1682,6 +1778,7 @@ mod tests {
                 effort_level: None,
                 reasoning: None,
                 effort_value: None,
+                effort_source: EffortResolutionSource::DriverDefault,
                 model: model.to_owned(),
                 model_source: ModelResolutionSource::TaskOverride,
                 driver: ENGINE_DEFAULT_DRIVER.to_owned(),
@@ -1746,6 +1843,7 @@ mod tests {
                     effort_level: None,
                     reasoning: None,
                     effort_value: None,
+                    effort_source: EffortResolutionSource::DriverDefault,
                     model: model.to_owned(),
                     model_source: ModelResolutionSource::TaskOverride,
                     driver: "claude".to_owned(),
@@ -2708,6 +2806,101 @@ mod tests {
             .build();
         let cfg = resolve_spawn_config_in(&registry, &input).unwrap();
         assert_eq!(cfg.model, "stub-standard");
+        assert_eq!(cfg.effort_source, EffortResolutionSource::EffortLevel);
+    }
+
+    #[test]
+    fn effort_resolution_source_covers_precedence_driver_default_and_no_effort_knob() {
+        // EffortLevel mapping
+        let mapped = resolve_spawn_config(
+            &SpawnResolutionInput::builder()
+                .effort_level(EffortLevel::Medium)
+                .build(),
+        )
+        .unwrap();
+        assert_eq!(mapped.effort_value, Some("high"));
+        assert_eq!(mapped.effort_source, EffortResolutionSource::EffortLevel);
+        assert_eq!(mapped.persisted_effort_value(), Some("high"));
+
+        // Explicit design xhigh override
+        let design_xhigh = resolve_spawn_config(
+            &SpawnResolutionInput::builder()
+                .kind(&TaskKind::Design)
+                .effort_level(EffortLevel::Medium)
+                .design_reasoning_effort_xhigh(true)
+                .build(),
+        )
+        .unwrap();
+        assert_eq!(design_xhigh.effort_value, Some("xhigh"));
+        assert_eq!(design_xhigh.effort_source, EffortResolutionSource::DesignXhighOverride);
+        assert_eq!(design_xhigh.persisted_effort_value(), Some("xhigh"));
+
+        // Investigation routing step-down
+        let routed = resolve_spawn_config(
+            &SpawnResolutionInput::builder()
+                .kind(&TaskKind::Design)
+                .effort_level(EffortLevel::Large)
+                .investigation_routing(true)
+                .build(),
+        )
+        .unwrap();
+        assert_eq!(routed.effort_value, Some("high"));
+        assert_eq!(routed.effort_source, EffortResolutionSource::InvestigationRouting);
+        assert_eq!(routed.persisted_effort_value(), Some("high"));
+
+        // DriverDefault when driver supports effort knob and no effort_level was supplied
+        let driver_default = resolve_spawn_config(&SpawnResolutionInput::default()).unwrap();
+        assert_eq!(driver_default.effort_value, None);
+        assert_eq!(driver_default.effort_source, EffortResolutionSource::DriverDefault);
+        assert_eq!(driver_default.persisted_effort_value(), Some("default"));
+
+        // Kiro amazon-ergo has no effort knob even when effort_level is set
+        let kiro_ergo = resolve_spawn_config(
+            &SpawnResolutionInput::builder()
+                .task_driver("kiro")
+                .reasoning(ReasoningMode::Standard)
+                .effort_level(EffortLevel::Large)
+                .build(),
+        )
+        .unwrap();
+        assert_eq!(kiro_ergo.model, "amazon-ergo");
+        assert_eq!(kiro_ergo.effort_value, None);
+        assert_eq!(kiro_ergo.effort_source, EffortResolutionSource::NoEffortKnob);
+        assert_eq!(kiro_ergo.persisted_effort_value(), None);
+
+        // Kiro claude-sonnet-5.5 supports effort: None effort_level -> DriverDefault
+        let kiro_sonnet_default = resolve_spawn_config(
+            &SpawnResolutionInput::builder()
+                .task_driver("kiro")
+                .model_override("claude-sonnet-5.5")
+                .build(),
+        )
+        .unwrap();
+        assert_eq!(kiro_sonnet_default.effort_value, None);
+        assert_eq!(kiro_sonnet_default.effort_source, EffortResolutionSource::DriverDefault);
+        assert_eq!(kiro_sonnet_default.persisted_effort_value(), Some("default"));
+
+        // Stub driver whose effort_value_for_level always returns None -> NoEffortKnob
+        fn no_effort(_level: EffortLevel) -> Option<&'static str> {
+            None
+        }
+        let mut no_effort_desc = stub_descriptor();
+        no_effort_desc.name = "stub-no-effort";
+        no_effort_desc.harness = "stub-no-effort";
+        no_effort_desc.model_menu.effort_value_for_level = no_effort;
+        let no_effort_driver = StubDriver::new(no_effort_desc, CapabilitySet::new([Capability::Spawn]));
+        let registry = DriverRegistry::default().with_driver("stub-no-effort", Arc::new(no_effort_driver));
+        let stub_cfg = resolve_spawn_config_in(
+            &registry,
+            &SpawnResolutionInput::builder()
+                .task_driver("stub-no-effort")
+                .effort_level(EffortLevel::Medium)
+                .build(),
+        )
+        .unwrap();
+        assert_eq!(stub_cfg.effort_value, None);
+        assert_eq!(stub_cfg.effort_source, EffortResolutionSource::NoEffortKnob);
+        assert_eq!(stub_cfg.persisted_effort_value(), None);
     }
 }
 

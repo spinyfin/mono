@@ -443,16 +443,17 @@ impl ExecutionCoordinator {
                     run
                 };
                 if let Some(spawn) = spawn_config_for_event.as_ref() {
-                    if let Err(err) = self
-                        .work_db
-                        .record_execution_launch(&crate::work::ExecutionLaunchRecord {
-                            execution_id: &execution.id,
-                            driver: &spawn.driver,
-                            model: &spawn.model,
-                            effort_level: spawn.effort_level,
-                            experiment_arms: spawn.experiment_arms.as_deref(),
-                        })
-                    {
+                    if let Err(err) = self.work_db.record_execution_launch(
+                        &crate::work::ExecutionLaunchRecord::builder()
+                            .execution_id(&execution.id)
+                            .driver(&spawn.driver)
+                            .model(&spawn.model)
+                            .maybe_effort_level(spawn.effort_level)
+                            .maybe_effort_value(spawn.persisted_effort_value())
+                            .effort_source(spawn.effort_source.as_str())
+                            .maybe_experiment_arms(spawn.experiment_arms.as_deref())
+                            .build(),
+                    ) {
                         tracing::error!(
                             ?err,
                             execution_id = %execution.id,
@@ -503,7 +504,8 @@ impl ExecutionCoordinator {
                 if let Some(spawn) = spawn_config_for_event {
                     details["spawn_config"] = serde_json::json!({
                         "effort_level": spawn.effort_level.map(|level| level.as_str()),
-                        "effort_value": spawn.effort_value,
+                        "effort_value": spawn.persisted_effort_value(),
+                        "effort_source": spawn.effort_source.as_str(),
                         // The capability signal is what actually picked the
                         // model for any classified row, so the dispatch stream
                         // has to carry it to answer *why* this model — without

@@ -23,7 +23,9 @@ use anyhow::Context as _;
 use boss_engine_gh_invocation::gh_output;
 use boss_gh_telemetry::{callers, scope as gh_scope};
 
-use crate::effort::{PoolModelTier, SpawnConfig, SpawnResolutionInput, resolve_spawn_config_in};
+use crate::effort::{
+    EffortResolutionSource, PoolModelTier, SpawnConfig, SpawnResolutionInput, resolve_spawn_config_in,
+};
 use crate::structured_output::StructuredOutputKind;
 use crate::work::{
     REASON_ALLOCATION, REASON_CAPABILITY, REASON_LEGACY_PERCENTAGE, WorkDb, WorkExecution, WorkItem, pin_is_honourable,
@@ -730,8 +732,16 @@ fn resolve_batch_reviewer_spawn_with_evidence(
         .task_driver(member.requested_driver.as_str())
         .maybe_kind(work_item_kind)
         .build();
-    resolve_spawn_config_in(registry, &input)
-        .map_err(|error| anyhow::anyhow!("review batch effort/model resolution: {error}"))
+    let mut config = resolve_spawn_config_in(registry, &input)
+        .map_err(|error| anyhow::anyhow!("review batch effort/model resolution: {error}"))?;
+    if config.effort_source != EffortResolutionSource::NoEffortKnob {
+        config.effort_source = match member.role {
+            ReviewBatchMemberRole::PostMergeReviewer => EffortResolutionSource::PostMergeReviewProfile,
+            ReviewBatchMemberRole::Supervisor => EffortResolutionSource::ReviewSupervisorProfile,
+            _ => EffortResolutionSource::ReviewProfile,
+        };
+    }
+    Ok(config)
 }
 
 /// Shared inputs for the main-pool (and legacy review/automation pool) spawn
@@ -939,9 +949,10 @@ fn resolve_review_guide_spawn_config(
         .model_override(REVIEW_GUIDE_MODEL)
         .task_driver(REVIEW_GUIDE_DRIVER)
         .build();
-    let config = resolve_spawn_config_in(registry, &input)
+    let mut config = resolve_spawn_config_in(registry, &input)
         .map_err(|error| anyhow::anyhow!("review-guide Astra profile resolution: {error}"))?;
     ensure_review_guide_profile(&config, profile)?;
+    config.effort_source = EffortResolutionSource::ReviewGuideProfile;
     Ok(config)
 }
 
@@ -1958,6 +1969,8 @@ pub async fn compose_worker_spawn(
         model = %spawn_config.model,
         driver_source = spawn_config.driver_source.as_str(),
         model_source = spawn_config.model_source.as_str(),
+        effort_value = spawn_config.persisted_effort_value().unwrap_or("none"),
+        effort_source = spawn_config.effort_source.as_str(),
         experiment_arms = spawn_config.experiment_arms.as_deref().unwrap_or(""),
         "resolved worker model/driver pair",
     );
@@ -2109,6 +2122,7 @@ mod review_guide_profile_tests {
         assert_eq!(config.driver, REVIEW_GUIDE_DRIVER);
         assert_eq!(config.model, "gpt-6-astra");
         assert_eq!(config.effort_value, Some("medium"));
+        assert_eq!(config.effort_source, EffortResolutionSource::ReviewGuideProfile);
     }
 
     #[test]

@@ -3,11 +3,53 @@ use std::collections::BTreeMap;
 use super::*;
 
 pub(crate) const RUN_EXPERIMENT_MATCHES_MIGRATION_ID: &str = "20261203_0653_run_experiment_matches";
+pub(crate) const EXECUTION_AND_COORDINATOR_EFFORT_MIGRATION_ID: &str = "20261209_2358_execution_and_coordinator_effort";
 
 pub(crate) fn migrate_run_experiment_matches(conn: &Connection) -> Result<()> {
     if !crate::schema_init::table_has_column(conn, "work_runs", "experiment_matches")? {
         conn.execute_batch("ALTER TABLE work_runs ADD COLUMN experiment_matches TEXT")?;
     }
+    Ok(())
+}
+
+pub(crate) fn migrate_execution_and_coordinator_effort(conn: &Connection) -> Result<()> {
+    for (table, column) in [
+        ("work_executions", "effort_value"),
+        ("work_executions", "effort_source"),
+        ("coordinator_usage_slices", "effort_value"),
+        ("coordinator_usage_slices", "effort_source"),
+        ("coordinator_usage_capture_state", "effort_value"),
+        ("coordinator_usage_capture_state", "effort_source"),
+    ] {
+        if !crate::schema_init::table_has_column(conn, table, column)? {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
+        }
+    }
+    // Backfill historical pr_review_guide executions from durable
+    // pr_review_guide_attempts.effort_value (exact recorded spawn config).
+    conn.execute_batch(
+        "UPDATE work_executions
+         SET effort_value = (
+                 SELECT TRIM(a.effort_value)
+                 FROM pr_review_guide_attempts a
+                 WHERE a.execution_id = work_executions.id
+                   AND a.effort_value IS NOT NULL
+                   AND TRIM(a.effort_value) != ''
+                 ORDER BY a.ordinal DESC, a.id DESC
+                 LIMIT 1
+             ),
+             effort_source = 'review_guide_profile'
+         WHERE kind = 'pr_review_guide'
+           AND effort_value IS NULL
+           AND effort_source IS NULL
+           AND EXISTS (
+               SELECT 1
+               FROM pr_review_guide_attempts a
+               WHERE a.execution_id = work_executions.id
+                 AND a.effort_value IS NOT NULL
+                 AND TRIM(a.effort_value) != ''
+           );",
+    )?;
     Ok(())
 }
 
@@ -35,12 +77,22 @@ const ARM_STOPPED: &str = "stopped";
 
 /// Everything the launch record stores for one execution, written together in
 /// one transaction after the runner has launched the worker.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, bon::Builder)]
 pub struct ExecutionLaunchRecord<'a> {
     pub execution_id: &'a str,
     pub driver: &'a str,
     pub model: &'a str,
     pub effort_level: Option<EffortLevel>,
+    /// Resolved driver-level reasoning effort value persisted for this launch
+    /// (e.g. `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`, or `"default"`
+    /// when Boss omitted the flag for a driver that supports an effort knob).
+    /// `None` when the driver or model has no effort knob
+    /// (`effort_source = Some("no_effort_knob")`) or was not recorded.
+    pub effort_value: Option<&'a str>,
+    /// Which resolution path produced [`Self::effort_value`] (e.g.
+    /// `"effort_level"`, `"design_xhigh_override"`, `"review_profile"`,
+    /// `"driver_default"`, `"no_effort_knob"`).
+    pub effort_source: Option<&'a str>,
     /// Canonical text of the experiment arm set this launch ran under
     /// (`boss_feature_flags::ExperimentArmSet::encode`): a JSON object from
     /// experiment key to `control`, `treatment`, `stopped` or `not_applicable`.
@@ -51,6 +103,16 @@ pub struct ExecutionLaunchRecord<'a> {
     /// execution changes it in one way only: a key it names as `stopped` is
     /// rewritten to `stopped` in the stored set, whichever arm it held.
     pub experiment_arms: Option<&'a str>,
+}
+
+/// One historical execution row eligible for exact `effort_value` /
+/// `effort_source` backfill from durable `pane_spawned` dispatch events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionEffortBackfillCandidate {
+    pub execution_id: String,
+    pub kind: String,
+    pub driver: String,
+    pub model: Option<String>,
 }
 
 /// What the launch record holds for an execution's experiment arms, for the
@@ -164,13 +226,14 @@ impl WorkDb {
         model: &str,
         effort_level: Option<EffortLevel>,
     ) -> Result<WorkExecution> {
-        self.record_execution_launch(&ExecutionLaunchRecord {
-            execution_id,
-            driver,
-            model,
-            effort_level,
-            experiment_arms: None,
-        })
+        self.record_execution_launch(
+            &ExecutionLaunchRecord::builder()
+                .execution_id(execution_id)
+                .driver(driver)
+                .model(model)
+                .maybe_effort_level(effort_level)
+                .build(),
+        )
     }
 
     /// The single launch-record writer: driver, model, effort level and the
@@ -226,13 +289,17 @@ impl WorkDb {
              SET driver = ?2,
                  model = ?3,
                  effort_level = ?4,
-                 experiment_arms = ?5
+                 effort_value = ?5,
+                 effort_source = ?6,
+                 experiment_arms = ?7
              WHERE id = ?1",
             params![
                 execution_id,
                 record.driver,
                 record.model,
                 record.effort_level.map(|level| level.as_str()),
+                record.effort_value,
+                record.effort_source,
                 arms.as_ref().map(canonical_arm_text),
             ],
         )?;
@@ -339,6 +406,54 @@ impl WorkDb {
             params![run_id, encoded],
         )?;
         Ok(())
+    }
+
+    /// List executions with a recorded `driver` that still have both
+    /// `effort_value` and `effort_source` NULL, for exact historical backfill
+    /// from durable `pane_spawned` dispatch events.
+    pub fn list_executions_for_effort_backfill(&self) -> Result<Vec<ExecutionEffortBackfillCandidate>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, driver, model
+             FROM work_executions
+             WHERE driver IS NOT NULL
+               AND TRIM(driver) != ''
+               AND effort_value IS NULL
+               AND effort_source IS NULL
+             ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ExecutionEffortBackfillCandidate {
+                execution_id: row.get(0)?,
+                kind: row.get(1)?,
+                driver: row.get(2)?,
+                model: row.get(3)?,
+            })
+        })?;
+        collect_rows(rows)
+    }
+
+    /// Apply an exact historical backfill update to `work_executions` only when
+    /// both `effort_value` and `effort_source` are still NULL (idempotent).
+    /// Returns `true` when the row was updated.
+    pub fn backfill_execution_effort(
+        &self,
+        execution_id: &str,
+        effort_value: Option<&str>,
+        effort_source: &str,
+    ) -> Result<bool> {
+        let conn = self.connect()?;
+        let updated = conn.execute(
+            "UPDATE work_executions
+             SET effort_value = ?2,
+                 effort_source = ?3
+             WHERE id = ?1
+               AND driver IS NOT NULL
+               AND effort_value IS NULL
+               AND effort_source IS NULL",
+            params![execution_id, effort_value, effort_source],
+        )?;
+        Ok(updated == 1)
     }
 }
 

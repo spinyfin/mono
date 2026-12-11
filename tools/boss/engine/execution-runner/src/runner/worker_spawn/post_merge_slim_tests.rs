@@ -317,6 +317,8 @@ async fn post_merge_review_sonnet_compose_records_arms_resolves_model_and_stops_
         driver: "codex",
         model: "gpt-5.6-terra",
         effort_level: Some(EffortLevel::Medium),
+        effort_value: Some("high"),
+        effort_source: Some("effort_level"),
         experiment_arms: first_composed.spawn_config.experiment_arms.as_deref(),
     })
     .unwrap();
@@ -388,6 +390,8 @@ async fn post_merge_review_sonnet_compose_records_arms_resolves_model_and_stops_
         driver: &treated_pm.spawn_config.driver,
         model: &treated_pm.spawn_config.model,
         effort_level: treated_pm.spawn_config.effort_level,
+        effort_value: treated_pm.spawn_config.persisted_effort_value(),
+        effort_source: Some(treated_pm.spawn_config.effort_source.as_str()),
         experiment_arms: treated_pm.spawn_config.experiment_arms.as_deref(),
     })
     .unwrap();

@@ -972,13 +972,17 @@ mod tests {
 
         // Persisting the spoke SpawnConfig opens the PR family outcome ledger with
         // the spoke's driver as first_driver and pins experiment_arms to "{}".
-        db.record_execution_launch(&crate::work::ExecutionLaunchRecord {
-            execution_id: &execution.id,
-            driver: &spoke_config.driver,
-            model: &spoke_config.model,
-            effort_level: spoke_config.effort_level,
-            experiment_arms: spoke_config.experiment_arms.as_deref(),
-        })
+        db.record_execution_launch(
+            &crate::work::ExecutionLaunchRecord::builder()
+                .execution_id(&execution.id)
+                .driver(&spoke_config.driver)
+                .model(&spoke_config.model)
+                .maybe_effort_level(spoke_config.effort_level)
+                .maybe_effort_value(spoke_config.persisted_effort_value())
+                .effort_source(spoke_config.effort_source.as_str())
+                .maybe_experiment_arms(spoke_config.experiment_arms.as_deref())
+                .build(),
+        )
         .unwrap();
         assert_eq!(
             db.stored_experiment_arms(&execution.id).unwrap(),

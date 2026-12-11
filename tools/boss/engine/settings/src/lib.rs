@@ -498,6 +498,14 @@ impl SettingsStore {
         )
     }
 
+    /// Return the explicitly persisted override for a registered string
+    /// setting, or `None` when the setting is using its built-in default.
+    pub fn get_string_override(&self, key: &str) -> Option<String> {
+        let _spec = STRING_REGISTRY.iter().find(|spec| spec.key == key)?;
+        let guard = self.state.lock().expect("settings lock poisoned");
+        guard.strings.get(key).cloned()
+    }
+
     /// Set a registered string setting and atomically persist. Validates before
     /// writing and publishes to in-memory state only after the atomic rename
     /// succeeds.

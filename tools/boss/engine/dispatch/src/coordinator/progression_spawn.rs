@@ -198,17 +198,19 @@ impl ExecutionCoordinator {
                         .unwrap_or(run),
                     None => run,
                 };
-                if let Some(spawn) = outcome.spawn_config.as_ref() {
-                    if let Err(err) = self
-                        .work_db
-                        .record_execution_launch(&crate::work::ExecutionLaunchRecord {
-                            execution_id: &execution.id,
-                            driver: &spawn.driver,
-                            model: &spawn.model,
-                            effort_level: spawn.effort_level,
-                            experiment_arms: spawn.experiment_arms.as_deref(),
-                        })
-                    {
+                let spawn_config_for_event = outcome.spawn_config.clone();
+                if let Some(spawn) = spawn_config_for_event.as_ref() {
+                    if let Err(err) = self.work_db.record_execution_launch(
+                        &crate::work::ExecutionLaunchRecord::builder()
+                            .execution_id(&execution.id)
+                            .driver(&spawn.driver)
+                            .model(&spawn.model)
+                            .maybe_effort_level(spawn.effort_level)
+                            .maybe_effort_value(spawn.persisted_effort_value())
+                            .effort_source(spawn.effort_source.as_str())
+                            .maybe_experiment_arms(spawn.experiment_arms.as_deref())
+                            .build(),
+                    ) {
                         tracing::error!(?err, execution_id = %execution.id, "failed to persist progression launch configuration");
                     }
                     if let Some(matched) = spawn.matched_experiments.as_deref()
@@ -257,15 +259,34 @@ impl ExecutionCoordinator {
                         tracing::error!(?err, execution_id = %execution.id, "failed to record progression completion")
                     }
                 }
+                let mut details = serde_json::json!({
+                    "run_id": run.id,
+                    "slot_id": slot_id_from_worker_id(&worker_id),
+                });
+                if let Some(spawn) = spawn_config_for_event {
+                    details["spawn_config"] = serde_json::json!({
+                        "effort_level": spawn.effort_level.map(|level| level.as_str()),
+                        "effort_value": spawn.persisted_effort_value(),
+                        "effort_source": spawn.effort_source.as_str(),
+                        "reasoning": spawn.reasoning.map(|mode| mode.as_str()),
+                        "model": spawn.model,
+                        "model_source": spawn.model_source.as_str(),
+                        "driver": spawn.driver,
+                        "driver_source": spawn.driver_source.as_str(),
+                        "prompt_addendum_applied": spawn.prompt_addendum.is_some(),
+                        "experiment_arms": spawn
+                            .experiment_arms
+                            .as_deref()
+                            .and_then(|arms| serde_json::from_str::<serde_json::Value>(arms).ok()),
+                        "worker_output_channel": spawn.worker_output_channel,
+                    });
+                }
                 self.dispatch_events
                     .emit(
                         DispatchEvent::new(Stage::PaneSpawned, DispatchOutcome::Ok, &execution.id)
                             .with_work_item(&execution.work_item_id)
                             .with_worker(&worker_id)
-                            .with_details(serde_json::json!({
-                                "run_id": run.id,
-                                "slot_id": slot_id_from_worker_id(&worker_id),
-                            })),
+                            .with_details(details),
                     )
                     .await;
             }

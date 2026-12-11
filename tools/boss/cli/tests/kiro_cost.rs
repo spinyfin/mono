@@ -93,13 +93,15 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
             .status(ExecutionStatus::Ready)
             .build(),
     )?;
-    db.record_execution_launch(&ExecutionLaunchRecord {
-        execution_id: &kiro_exec.id,
-        driver: DRIVER_SLUG_KIRO,
-        model: "claude-sonnet-5-5",
-        effort_level: Some(EffortLevel::Small),
-        experiment_arms: Some(exp_arms),
-    })?;
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&kiro_exec.id)
+            .driver(DRIVER_SLUG_KIRO)
+            .model("claude-sonnet-5-5")
+            .effort_level(EffortLevel::Small)
+            .experiment_arms(exp_arms)
+            .build(),
+    )?;
     db.start_execution_run(&kiro_exec.id, "w-kiro-1", "mono", "lease-k1", "ws-k1", "/tmp/ws-k1")?;
 
     // 2. Auxiliary-only Kiro run (partial portions: main & delegated absent).
@@ -110,13 +112,14 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
             .status(ExecutionStatus::Ready)
             .build(),
     )?;
-    db.record_execution_launch(&ExecutionLaunchRecord {
-        execution_id: &kiro_partial_exec.id,
-        driver: DRIVER_SLUG_KIRO,
-        model: "claude-sonnet-5-5",
-        effort_level: Some(EffortLevel::Small),
-        experiment_arms: None,
-    })?;
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&kiro_partial_exec.id)
+            .driver(DRIVER_SLUG_KIRO)
+            .model("claude-sonnet-5-5")
+            .effort_level(EffortLevel::Small)
+            .build(),
+    )?;
     db.start_execution_run(
         &kiro_partial_exec.id,
         "w-kiro-2",
@@ -135,13 +138,15 @@ async fn kiro_credits_capture_replay_and_report_across_boss_cost_commands() -> R
             .status(ExecutionStatus::Ready)
             .build(),
     )?;
-    db.record_execution_launch(&ExecutionLaunchRecord {
-        execution_id: &claude_exec.id,
-        driver: "claude",
-        model: "claude-sonnet-5-5",
-        effort_level: Some(EffortLevel::Medium),
-        experiment_arms: Some(exp_arms),
-    })?;
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&claude_exec.id)
+            .driver("claude")
+            .model("claude-sonnet-5-5")
+            .effort_level(EffortLevel::Medium)
+            .experiment_arms(exp_arms)
+            .build(),
+    )?;
     db.start_execution_run(&claude_exec.id, "w-claude-1", "mono", "lease-c1", "ws-c1", "/tmp/ws-c1")?;
 
     // Capture transcripts incrementally (including resume + replay after forget).

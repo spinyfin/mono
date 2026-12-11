@@ -187,13 +187,14 @@ mod tests {
             None
         );
         let arms = r#"{"terse_worker_output_instructions":"treatment"}"#;
-        db.record_execution_launch(&crate::work::ExecutionLaunchRecord {
-            execution_id: &execution.id,
-            driver: "claude",
-            model: "opus",
-            effort_level: None,
-            experiment_arms: Some(arms),
-        })
+        db.record_execution_launch(
+            &crate::work::ExecutionLaunchRecord::builder()
+                .execution_id(&execution.id)
+                .driver("claude")
+                .model("opus")
+                .experiment_arms(arms)
+                .build(),
+        )
         .unwrap();
         let (recorded, mut applications) = for_launch(&db, &execution.id, &ExperimentArmSet::new(), true).unwrap();
         assert_eq!(recorded.as_deref(), Some(arms));

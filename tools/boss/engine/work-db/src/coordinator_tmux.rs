@@ -21,6 +21,7 @@ const SPAWN_TOKEN_KEY: &str = "coordinator.tmux_spawn_token";
 const SPAWN_STATE_KEY: &str = "coordinator.tmux_spawn_state";
 const MODEL_KEY: &str = "coordinator.tmux_model";
 const EFFORT_KEY: &str = "coordinator.tmux_effort";
+const EFFORT_SOURCE_KEY: &str = "coordinator.tmux_effort_source";
 const CLAUDE_VERSION_KEY: &str = "coordinator.tmux_claude_version";
 /// Unix epoch seconds at which the spawn intent for the current record was
 /// committed — i.e. when this coordinator session was started. Read back by
@@ -68,6 +69,10 @@ pub struct CoordinatorTmuxRecord {
     /// Non-default reasoning effort level this session launched with, when set.
     /// `None` for `"default"` or pre-effort records.
     pub effort: Option<String>,
+    /// Where the session's effort level came from (`"coordinator_setting"`,
+    /// `"coordinator_default"`, or `"driver_default"`). `None` for records
+    /// written before effort provenance was tracked.
+    pub effort_source: Option<String>,
     /// The `claude --version` output this session actually launched with,
     /// probed once at creation time. `None` for a record predating this
     /// field, or when the probe failed — never a guess.
@@ -99,6 +104,29 @@ pub struct CoordinatorTmuxRecord {
     /// Audit label of the in-flight start reason, present while
     /// `spawn_state == "intended"`.
     pub pending_start_reason: Option<String>,
+}
+
+impl CoordinatorTmuxRecord {
+    /// Resolved `(effort_value, effort_source)` to persist on coordinator usage
+    /// slices and capture state. Returns `(Some("default"), Some("driver_default"))`
+    /// when Boss omitted the effort flag on a driver-default launch, and
+    /// `(None, None)` for pre-effort records.
+    pub fn resolved_effort(&self) -> (Option<String>, Option<String>) {
+        let source = self
+            .effort_source
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        let value = self
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .or_else(|| (source.as_deref() == Some("driver_default")).then(|| "default".to_owned()));
+        (value, source)
+    }
 }
 
 #[work_db_boundary::instrument]
@@ -214,6 +242,9 @@ impl WorkDb {
         let effort = value_for(EFFORT_KEY)?
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty() && v != "default");
+        let effort_source = value_for(EFFORT_SOURCE_KEY)?
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
         // Same compat posture as `model`: a record predating this field (or
         // written when the version probe failed) has no opinion, not an
         // empty string — the update-available check must treat that as
@@ -246,6 +277,7 @@ impl WorkDb {
             spawn_state,
             model,
             effort,
+            effort_source,
             launched_claude_version,
             spawned_at,
             pane_id,
@@ -342,6 +374,11 @@ impl WorkDb {
             .map(str::trim)
             .filter(|v| !v.is_empty() && *v != "default")
             .unwrap_or_default();
+        let effort_source = if effort_value.is_empty() {
+            "driver_default"
+        } else {
+            "coordinator_setting"
+        };
         let mut conn = self.connect()?;
         let spawned_at = boss_engine_utils::epoch_time::now_epoch_secs().to_string();
         let authorization = (self.token_generator)();
@@ -390,6 +427,7 @@ impl WorkDb {
             (SPAWN_STATE_KEY, "intended"),
             (MODEL_KEY, model),
             (EFFORT_KEY, effort_value),
+            (EFFORT_SOURCE_KEY, effort_source),
             (CLAUDE_VERSION_KEY, claude_version.unwrap_or_default()),
             (SPAWNED_AT_KEY, spawned_at.as_str()),
             (PANE_ID_KEY, ""),
@@ -557,6 +595,7 @@ mod tests {
                 spawn_state: "intended".to_owned(),
                 model: "opus".to_owned(),
                 effort: None,
+                effort_source: Some("driver_default".to_owned()),
                 launched_claude_version: Some("2.1.0".to_owned()),
                 spawned_at: None,
                 pane_id: None,
@@ -798,6 +837,7 @@ mod tests {
         let rec = db.coordinator_tmux_record().unwrap().unwrap();
         assert_eq!(rec.model, "sonnet");
         assert_eq!(rec.effort.as_deref(), Some("high"));
+        assert_eq!(rec.effort_source.as_deref(), Some("coordinator_setting"));
 
         db.record_coordinator_tmux_spawn_intent_with_backend_and_effort(
             "boss-coordinator",

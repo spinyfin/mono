@@ -12,13 +12,14 @@ fn launched_execution(db: &WorkDb, arms: Option<&str>) -> WorkExecution {
     let product = create_test_product(db);
     let task = create_test_chore(db, &product.id, "Experiments");
     let execution = create_ready_chore_execution(db, &task.id);
-    db.record_execution_launch(&ExecutionLaunchRecord {
-        execution_id: &execution.id,
-        driver: "claude",
-        model: "model",
-        effort_level: None,
-        experiment_arms: arms,
-    })
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&execution.id)
+            .driver("claude")
+            .model("model")
+            .maybe_experiment_arms(arms)
+            .build(),
+    )
     .unwrap();
     execution
 }
@@ -161,13 +162,14 @@ fn family_attribution_distinguishes_enrolled_mixed_and_not_enrolled() {
     // records treatment for `exp_a`, and omits `exp_other` -> unlisted is not_enrolled.
     let enrolled_task = create_test_chore(&db, &product.id, "Enrolled");
     let first = create_ready_chore_execution(&db, &enrolled_task.id);
-    db.record_execution_launch(&ExecutionLaunchRecord {
-        execution_id: &first.id,
-        driver: "claude",
-        model: "model",
-        effort_level: None,
-        experiment_arms: Some(r#"{"exp_a":"treatment"}"#),
-    })
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&first.id)
+            .driver("claude")
+            .model("model")
+            .experiment_arms(r#"{"exp_a":"treatment"}"#)
+            .build(),
+    )
     .unwrap();
     db.connect()
         .unwrap()
@@ -187,13 +189,14 @@ fn family_attribution_distinguishes_enrolled_mixed_and_not_enrolled() {
 
     // Mixed: a second launched execution in the same family draws a different arm.
     let second = create_ready_chore_execution(&db, &enrolled_task.id);
-    db.record_execution_launch(&ExecutionLaunchRecord {
-        execution_id: &second.id,
-        driver: "claude",
-        model: "model",
-        effort_level: None,
-        experiment_arms: Some(r#"{"exp_a":"control"}"#),
-    })
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&second.id)
+            .driver("claude")
+            .model("model")
+            .experiment_arms(r#"{"exp_a":"control"}"#)
+            .build(),
+    )
     .unwrap();
     let read_mixed = db.execution_experiments(&[&second.id], &every_driver).unwrap();
     let mixed_family = read_mixed[&second.id].family.as_ref().expect("family present");
@@ -204,13 +207,14 @@ fn family_attribution_distinguishes_enrolled_mixed_and_not_enrolled() {
     // Not enrolled: launched execution recorded an empty arm set (`{}`).
     let unenrolled_task = create_test_chore(&db, &product.id, "NotEnrolled");
     let third = create_ready_chore_execution(&db, &unenrolled_task.id);
-    db.record_execution_launch(&ExecutionLaunchRecord {
-        execution_id: &third.id,
-        driver: "claude",
-        model: "model",
-        effort_level: None,
-        experiment_arms: Some("{}"),
-    })
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&third.id)
+            .driver("claude")
+            .model("model")
+            .experiment_arms("{}")
+            .build(),
+    )
     .unwrap();
     let read_unenrolled = db.execution_experiments(&[&third.id], &every_driver).unwrap();
     let unenrolled_family = read_unenrolled[&third.id].family.as_ref().expect("family present");
@@ -233,25 +237,27 @@ fn family_first_driver_follows_outcome_ledger_when_launch_sort_order_differs() {
 
     // First launch opens the outcome ledger with first_driver = "codex".
     let ledger_opener = create_ready_chore_execution(&db, &task.id);
-    db.record_execution_launch(&ExecutionLaunchRecord {
-        execution_id: &ledger_opener.id,
-        driver: "codex",
-        model: "model",
-        effort_level: None,
-        experiment_arms: Some(r#"{"exp_codex":"treatment","exp_claude":"treatment"}"#),
-    })
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&ledger_opener.id)
+            .driver("codex")
+            .model("model")
+            .experiment_arms(r#"{"exp_codex":"treatment","exp_claude":"treatment"}"#)
+            .build(),
+    )
     .unwrap();
 
     // A second execution launches with "claude" but carries an earlier timestamp,
     // so it sorts first in `launches` even though the ledger recorded "codex".
     let earlier_sorted = create_ready_chore_execution(&db, &task.id);
-    db.record_execution_launch(&ExecutionLaunchRecord {
-        execution_id: &earlier_sorted.id,
-        driver: "claude",
-        model: "model",
-        effort_level: None,
-        experiment_arms: Some(r#"{"exp_codex":"treatment","exp_claude":"treatment"}"#),
-    })
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&earlier_sorted.id)
+            .driver("claude")
+            .model("model")
+            .experiment_arms(r#"{"exp_codex":"treatment","exp_claude":"treatment"}"#)
+            .build(),
+    )
     .unwrap();
     db.connect()
         .unwrap()

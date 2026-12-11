@@ -1316,8 +1316,8 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
     }
     seed_prompt_nudge_baseline(work_db, working_directory);
     let persisted = work_db.coordinator_tmux_record().ok().flatten();
-    let spawned_at = persisted.as_ref().and_then(|record| record.spawned_at);
-    let experiment_arms = persisted.and_then(|record| record.experiment_arms);
+    let default_src = effort.map_or("driver_default", |_| "coordinator_setting");
+    let effort_source = persisted.as_ref().and_then(|r| r.effort_source.clone());
     Ok(StartedCoordinator {
         record: CoordinatorTmuxRecord {
             session_name: COORDINATOR_SESSION_NAME.to_owned(),
@@ -1325,11 +1325,12 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
             spawn_state: "created".to_owned(),
             model: model.to_owned(),
             effort: effort.map(str::to_owned),
+            effort_source: effort_source.or_else(|| Some(default_src.to_owned())),
             launched_claude_version: claude_version,
-            spawned_at,
+            spawned_at: persisted.as_ref().and_then(|r| r.spawned_at),
             pane_id: Some(pane_id),
             liveness_passed_at: Some(boss_engine_utils::epoch_time::now_epoch_secs()),
-            experiment_arms,
+            experiment_arms: persisted.and_then(|r| r.experiment_arms),
             backend,
             chat_generation_id,
             previous_spawn_token: previous.as_ref().map(|p| p.spawn_token.clone()),

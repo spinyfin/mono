@@ -1638,6 +1638,14 @@ async fn serve_scoped(
         });
     }
 
+    // Idempotent startup backfill for historical work_executions rows that have
+    // a recorded driver but NULL effort_value and effort_source, reconstructing
+    // only exact durable spawn evidence from `pane_spawned` dispatch events.
+    super::effort::spawn_execution_effort_backfill(
+        server_state.work_db.clone(),
+        server_state.dispatch_event_root.clone(),
+    );
+
     // Spawn the database backup loop. Fires immediately on boot (startup
     // snapshot) and then every `backup_interval` (default: 1 hour).
     // Uses SQLite's VACUUM INTO for a crash-safe, WAL-compatible copy.

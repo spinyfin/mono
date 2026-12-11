@@ -149,13 +149,14 @@ async fn execution_rpcs_live_states_and_launch_prompt_handler_serve_recorded_exp
         .unwrap();
     let execution = boss_engine_runtime::test_support::create_ready_chore_execution(db, &task.id);
     let arms_json = r#"{"terse_worker_output_instructions":"treatment"}"#;
-    db.record_execution_launch(&ExecutionLaunchRecord {
-        execution_id: &execution.id,
-        driver: "claude",
-        model: "claude-opus-4-7",
-        effort_level: None,
-        experiment_arms: Some(arms_json),
-    })
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&execution.id)
+            .driver("claude")
+            .model("claude-opus-4-7")
+            .experiment_arms(arms_json)
+            .build(),
+    )
     .unwrap();
     let mut applications = TreatmentApplications::new();
     applications.insert(

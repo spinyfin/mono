@@ -76,3 +76,294 @@ pub(super) async fn handle_record_effort_escalation(ctx: Dispatch, req: Frontend
         }
     }
 }
+
+/// Extract exact `(effort_value, effort_source)` from a durable `pane_spawned`
+/// event's `details.spawn_config`. Never guesses `effort_value` from
+/// `effort_level`: returns `None` when exact spawn evidence is absent or
+/// ambiguous.
+pub(crate) fn extract_spawn_effort_from_event(
+    event: &boss_dispatch_events::DispatchEvent,
+    execution_kind: &str,
+    registry: &boss_engine_driver::DriverRegistry,
+) -> Option<(Option<String>, String)> {
+    if event.stage != boss_dispatch_events::Stage::PaneSpawned.as_str()
+        || event.outcome != boss_dispatch_events::Outcome::Ok.as_str()
+    {
+        return None;
+    }
+    let spawn = event.details.get("spawn_config")?.as_object()?;
+    let explicit_source = spawn
+        .get("effort_source")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_effort_value = spawn
+        .get("effort_value")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Case 1: event carries explicit `effort_source` (post-change events).
+    if let Some(source) = explicit_source {
+        let value = match (raw_effort_value, source) {
+            (Some(v), _) => Some(v.to_owned()),
+            (None, "driver_default") => Some("default".to_owned()),
+            (None, _) => None,
+        };
+        return Some((value, source.to_owned()));
+    }
+
+    // Case 2: historical event with an exact recorded `effort_value`.
+    if let Some(value) = raw_effort_value {
+        let source = if execution_kind == "pr_review_guide" {
+            "review_guide_profile"
+        } else {
+            "dispatch_event"
+        };
+        return Some((Some(value.to_owned()), source.to_owned()));
+    }
+
+    // Case 3: historical event where `effort_value` was explicitly `null`.
+    // Only reconstruct when the key is present as null AND the registered
+    // driver/model unambiguously identifies `no_effort_knob` vs `driver_default`.
+    if !matches!(spawn.get("effort_value"), Some(serde_json::Value::Null)) {
+        return None;
+    }
+    let driver = spawn
+        .get("driver")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let model = spawn
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let descriptor = registry.get(driver)?.descriptor();
+    if !boss_engine_effort::model_supports_effort_knob(&descriptor.model_menu, model) {
+        return Some((
+            None,
+            boss_engine_effort::EffortResolutionSource::NoEffortKnob
+                .as_str()
+                .to_owned(),
+        ));
+    }
+    let effort_level_absent = spawn
+        .get("effort_level")
+        .is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()));
+    if effort_level_absent {
+        return Some((
+            Some("default".to_owned()),
+            boss_engine_effort::EffortResolutionSource::DriverDefault
+                .as_str()
+                .to_owned(),
+        ));
+    }
+    None
+}
+
+/// Idempotent startup backfill for `work_executions.(effort_value, effort_source)`
+/// from durable `pane_spawned` events (`executions/<id>/dispatch.jsonl` first,
+/// then `dispatch-events/current.jsonl*` for any remaining candidates).
+/// Spawns the startup backfill as a background task and logs its outcome.
+pub(super) fn spawn_execution_effort_backfill(work_db: Arc<WorkDb>, dispatch_event_root: PathBuf) {
+    boss_task_scope::spawn(async move {
+        match boss_work_db::db_diagnostics::spawn_blocking(move || {
+            backfill_execution_effort_from_dispatch_events(&work_db, &dispatch_event_root)
+        })
+        .await
+        {
+            Ok(Ok((0, remaining))) => {
+                tracing::debug!(
+                    remaining_unknown = remaining,
+                    "execution effort backfill: no historical rows updated",
+                );
+            }
+            Ok(Ok((updated, remaining))) => {
+                tracing::info!(
+                    updated,
+                    remaining_unknown = remaining,
+                    "execution effort backfill: reconstructed historical effort values from dispatch events",
+                );
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(?err, "execution effort backfill: failed; skipping");
+            }
+            Err(err) => {
+                tracing::warn!(?err, "execution effort backfill: blocking task failed; skipping");
+            }
+        }
+    });
+}
+
+/// Returns `(backfilled_count, remaining_unknown_count)`.
+pub(crate) fn backfill_execution_effort_from_dispatch_events(
+    work_db: &WorkDb,
+    dispatch_event_root: &Path,
+) -> Result<(usize, usize)> {
+    let candidates = work_db.list_executions_for_effort_backfill()?;
+    if candidates.is_empty() {
+        return Ok((0, 0));
+    }
+    let registry = boss_engine_driver::DriverRegistry::default();
+    let mut updated = 0usize;
+    let mut remaining: HashMap<String, String> = HashMap::new();
+
+    for candidate in candidates {
+        let matched = boss_dispatch_reader::read_execution(dispatch_event_root, &candidate.execution_id)
+            .ok()
+            .and_then(|read| {
+                read.events
+                    .iter()
+                    .find_map(|event| extract_spawn_effort_from_event(event, &candidate.kind, &registry))
+            });
+        if let Some((effort_value, effort_source)) = matched {
+            if work_db.backfill_execution_effort(&candidate.execution_id, effort_value.as_deref(), &effort_source)? {
+                updated += 1;
+            }
+        } else {
+            remaining.insert(candidate.execution_id, candidate.kind);
+        }
+    }
+
+    if !remaining.is_empty()
+        && let Ok(current) = boss_dispatch_reader::read_current(dispatch_event_root)
+    {
+        for event in &current.events {
+            let Some(kind) = remaining.get(&event.execution_id) else {
+                continue;
+            };
+            if let Some((effort_value, effort_source)) = extract_spawn_effort_from_event(event, kind, &registry) {
+                if work_db.backfill_execution_effort(&event.execution_id, effort_value.as_deref(), &effort_source)? {
+                    updated += 1;
+                }
+                remaining.remove(&event.execution_id);
+                if remaining.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok((updated, remaining.len()))
+}
+
+#[cfg(test)]
+mod effort_backfill_tests {
+    use super::*;
+    use boss_dispatch_events::{DispatchEvent, Outcome, Stage};
+
+    fn write_jsonl(path: &Path, events: &[DispatchEvent]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let body: String = events
+            .iter()
+            .map(|e| format!("{}\n", serde_json::to_string(e).unwrap()))
+            .collect();
+        std::fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn backfills_from_mirrors_and_current_stream_and_leaves_unknown_rows_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute_batch(
+            "INSERT INTO products (id, name, slug, status, created_at, updated_at)
+               VALUES ('p1', 'P', 'p', 'active', '1', '1');
+             INSERT INTO tasks (id, product_id, kind, name, status, created_at, updated_at)
+               VALUES ('t1', 'p1', 'chore', 'T', 'done', '1', '1');
+             INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at, driver, model, effort_level)
+               VALUES ('exec_mirror', 't1', 'chore_implementation', 'completed', 'u', '100', 'claude', 'sonnet', 'medium'),
+                      ('exec_current', 't1', 'chore_implementation', 'completed', 'u', '101', 'codex', 'gpt-6-astra', 'small'),
+                      ('exec_ergo', 't1', 'chore_implementation', 'completed', 'u', '102', 'kiro', 'amazon-ergo', 'large'),
+                      ('exec_default', 't1', 'automation_triage', 'completed', 'u', '103', 'claude', 'opus', NULL),
+                      ('exec_unknown', 't1', 'chore_implementation', 'completed', 'u', '104', 'claude', 'sonnet', 'large'),
+                      ('exec_no_driver', 't1', 'chore_implementation', 'failed', 'u', '105', NULL, NULL, 'medium');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let root = dir.path().join("state");
+        // 1. Per-execution mirror with historical spawn_config (no effort_source).
+        write_jsonl(
+            &boss_dispatch_reader::execution_path(&root, "exec_mirror"),
+            &[
+                DispatchEvent::new(Stage::PaneSpawned, Outcome::Ok, "exec_mirror").with_details(serde_json::json!({
+                    "spawn_config": {
+                        "effort_level": "medium",
+                        "effort_value": "high",
+                        "driver": "claude",
+                        "model": "sonnet"
+                    }
+                })),
+            ],
+        );
+        // 2. Rotated current.jsonl.<ts> segment for exec_current (explicit effort_source) + exec_ergo + exec_default.
+        write_jsonl(
+            &root.join("dispatch-events").join("current.jsonl.1700000000"),
+            &[
+                DispatchEvent::new(Stage::PaneSpawned, Outcome::Ok, "exec_current").with_details(serde_json::json!({
+                    "spawn_config": {
+                        "effort_level": "small",
+                        "effort_value": "medium",
+                        "effort_source": "review_profile",
+                        "driver": "codex",
+                        "model": "gpt-6-astra"
+                    }
+                })),
+                DispatchEvent::new(Stage::PaneSpawned, Outcome::Ok, "exec_ergo").with_details(serde_json::json!({
+                    "spawn_config": {
+                        "effort_level": "large",
+                        "effort_value": null,
+                        "driver": "kiro",
+                        "model": "amazon-ergo"
+                    }
+                })),
+                DispatchEvent::new(Stage::PaneSpawned, Outcome::Ok, "exec_default").with_details(serde_json::json!({
+                    "spawn_config": {
+                        "effort_level": null,
+                        "effort_value": null,
+                        "driver": "claude",
+                        "model": "opus"
+                    }
+                })),
+            ],
+        );
+
+        let (updated, remaining) = backfill_execution_effort_from_dispatch_events(&db, &root).unwrap();
+        assert_eq!(updated, 4);
+        assert_eq!(remaining, 1, "exec_unknown has no spawn event");
+
+        let conn = db.connect().unwrap();
+        let read = |id: &str| -> (Option<String>, Option<String>) {
+            conn.query_row(
+                "SELECT effort_value, effort_source FROM work_executions WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            read("exec_mirror"),
+            (Some("high".to_owned()), Some("dispatch_event".to_owned()))
+        );
+        assert_eq!(
+            read("exec_current"),
+            (Some("medium".to_owned()), Some("review_profile".to_owned()))
+        );
+        assert_eq!(read("exec_ergo"), (None, Some("no_effort_knob".to_owned())));
+        assert_eq!(
+            read("exec_default"),
+            (Some("default".to_owned()), Some("driver_default".to_owned()))
+        );
+        // Never guessed from effort_level = 'large'.
+        assert_eq!(read("exec_unknown"), (None, None));
+        assert_eq!(read("exec_no_driver"), (None, None));
+        drop(conn);
+
+        // Second pass is idempotent.
+        let (updated_again, remaining_again) = backfill_execution_effort_from_dispatch_events(&db, &root).unwrap();
+        assert_eq!(updated_again, 0);
+        assert_eq!(remaining_again, 1);
+    }
+}

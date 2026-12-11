@@ -321,13 +321,13 @@ mod tests {
         let product = create_product(&db);
         let task = create_active_chore(&db, &product, "cached Codex run");
         let execution = create_spawned_execution(&db, &task, 60);
-        db.record_execution_launch(&crate::work::ExecutionLaunchRecord {
-            execution_id: &execution,
-            driver: "codex",
-            model: "gpt-6.1-sol",
-            effort_level: None,
-            experiment_arms: None,
-        })
+        db.record_execution_launch(
+            &crate::work::ExecutionLaunchRecord::builder()
+                .execution_id(&execution)
+                .driver("codex")
+                .model("gpt-6.1-sol")
+                .build(),
+        )
         .unwrap();
         set_cost(&db, &execution, Some(20_000_000), Some(19_000_000), Some(20));
         let live_states = LiveWorkerStateRegistry::new();

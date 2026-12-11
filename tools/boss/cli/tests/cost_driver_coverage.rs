@@ -186,13 +186,14 @@ async fn seed_run(
             .status(ExecutionStatus::Ready)
             .build(),
     )?;
-    db.record_execution_launch(&ExecutionLaunchRecord {
-        execution_id: &exec.id,
-        driver: seed.driver,
-        model: seed.model,
-        effort_level: Some(EffortLevel::Small),
-        experiment_arms: None,
-    })?;
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&exec.id)
+            .driver(seed.driver)
+            .model(seed.model)
+            .effort_level(EffortLevel::Small)
+            .build(),
+    )?;
     db.start_execution_run(
         &exec.id,
         &format!("w-{idx}"),
