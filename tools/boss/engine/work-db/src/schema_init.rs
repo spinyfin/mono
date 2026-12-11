@@ -1804,6 +1804,10 @@ mod floor_tests {
             super::super::merge_retry::MIGRATION_ID,
             Box::new(|c| super::super::merge_retry::migrate(c).unwrap()),
         ));
+        steps.push((
+            super::super::auto_merge_migration::REVISION_HOLD_MIGRATION_ID,
+            Box::new(|c| super::super::auto_merge_migration::migrate_revision_hold(c).unwrap()),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);
