@@ -20,8 +20,6 @@ TEST_ALIASES = {
     "//tools/boss/engine/merge-poller:merge_poller_test_support": "boss_engine_merge_poller",
     "//tools/boss/engine/observation-contracts": "boss_observation_contracts_production",
     "//tools/boss/engine/observation-contracts:observation_contracts_test_support": "boss_observation_contracts",
-    "//tools/boss/engine/progression-network-gate": "boss_progression_network_gate_production",
-    "//tools/boss/engine/progression-network-gate:progression_network_gate_test_support": "boss_progression_network_gate",
     "//tools/boss/engine/work-db:work-db": "boss_work_db_production",
     "//tools/boss/engine/work-db:work_db_test_support": "boss_work_db",
     "//tools/boss/engine/spoke-hub": "boss_spoke_hub_production",
@@ -38,7 +36,6 @@ TEST_SWAPS = [
     "//tools/boss/engine/live-worker-state",
     "//tools/boss/engine/merge-poller",
     "//tools/boss/engine/observation-contracts",
-    "//tools/boss/engine/progression-network-gate",
     "//tools/boss/engine/spoke-hub",
     "//tools/boss/engine/work-db",
     "//tools/boss/engine/deterministic-resolvers",
@@ -52,10 +49,25 @@ TEST_DEPS = [
     "//tools/boss/engine/live-worker-state:live_worker_state_test_support",
     "//tools/boss/engine/merge-poller:merge_poller_test_support",
     "//tools/boss/engine/observation-contracts:observation_contracts_test_support",
-    "//tools/boss/engine/progression-network-gate:progression_network_gate_test_support",
     "//tools/boss/engine/spoke-hub:spoke_hub_test_support",
     "//tools/boss/engine/work-db:work_db_test_support",
     "//tools/boss/engine/deterministic-resolvers:deterministic_resolvers_test_support",
+]
+
+# progression-network-gate is visible only to core. Keep its direct test
+# wiring here rather than in the shared lists app_test loads: app reaches the
+# gate through runtime_test_support's re-export, so it needs no direct dep.
+CORE_TEST_ALIASES = TEST_ALIASES | {
+    "//tools/boss/engine/progression-network-gate": "boss_progression_network_gate_production",
+    "//tools/boss/engine/progression-network-gate:progression_network_gate_test_support": "boss_progression_network_gate",
+}
+
+CORE_TEST_SWAPS = TEST_SWAPS + [
+    "//tools/boss/engine/progression-network-gate",
+]
+
+CORE_TEST_DEPS = TEST_DEPS + [
+    "//tools/boss/engine/progression-network-gate:progression_network_gate_test_support",
 ]
 
 def runtime_libraries():
@@ -233,10 +245,10 @@ def runtime_libraries():
     fixture_attrs = dict(attrs)
     fixture_attrs.update(
         testonly = True,
-        aliases = {k: v for k, v in TEST_ALIASES.items() if not v.endswith("_production")},
+        aliases = {k: v for k, v in CORE_TEST_ALIASES.items() if not v.endswith("_production")},
         crate_features = ["test-support"],
         crate_name = "boss_engine_runtime_test_support",
-        deps = [d for d in attrs["deps"] if d not in TEST_SWAPS] + TEST_DEPS + [
+        deps = [d for d in attrs["deps"] if d not in CORE_TEST_SWAPS] + CORE_TEST_DEPS + [
             "@mono_crates//:tempfile",
         ],
     )

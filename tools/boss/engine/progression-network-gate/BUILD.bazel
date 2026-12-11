@@ -18,12 +18,7 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
-    # The app's tests link the engine runtime's test variant (core's
-    # TEST_DEPS / TEST_ALIASES), which names both variants of this crate.
-    visibility = [
-        "//tools/boss/engine/app:__pkg__",
-        "//tools/boss/engine/core:__pkg__",
-    ],
+    visibility = ["//tools/boss/engine/core:__pkg__"],
     deps = DEPS + ["//tools/boss/engine/work-db"] + all_crate_deps(normal = True),
 )
 
@@ -40,12 +35,7 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
-    # The app's tests link the engine runtime's test variant (core's
-    # TEST_DEPS / TEST_ALIASES), which names both variants of this crate.
-    visibility = [
-        "//tools/boss/engine/app:__pkg__",
-        "//tools/boss/engine/core:__pkg__",
-    ],
+    visibility = ["//tools/boss/engine/core:__pkg__"],
     deps = DEPS + ["//tools/boss/engine/work-db:work_db_test_support"] + all_crate_deps(normal = True),
 )
 
