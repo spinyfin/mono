@@ -1672,6 +1672,15 @@ async fn boss_bug_filing_uses_live_developer_mode_and_bound_background_identity(
     assert_eq!(snapshot(&state), before);
 
     state.settings.set("coordinator.direct_developer_mode", true).unwrap();
+    // Check refusal before successful filing wakes asynchronous dispatch.
+    state.bind_gatekeeper_event(None);
+    let before = snapshot(&state);
+    assert_eq!(request(&state, file.clone()).await["type"], "worker_tier_denied");
+    assert_eq!(snapshot(&state), before);
+    state.bind_gatekeeper_event(Some(GatekeeperBinding {
+        event_id: "gk_test".into(),
+        spawn_token: "spawn-secret".into(),
+    }));
     let searched = request(&state, search).await;
     assert_eq!(searched["type"], "gatekeeper_event", "{searched}");
     // The setting can change within a long-lived coordinator session.
@@ -1690,9 +1699,4 @@ async fn boss_bug_filing_uses_live_developer_mode_and_bound_background_identity(
     };
     assert!(created.autostart);
     assert_eq!(created.name, "Correct superseded repair accounting");
-
-    state.bind_gatekeeper_event(None);
-    let before = snapshot(&state);
-    assert_eq!(request(&state, file).await["type"], "worker_tier_denied");
-    assert_eq!(snapshot(&state), before);
 }

@@ -629,6 +629,12 @@ remaining_requests! {
         run_id: String,
     },
 
+    /// Developer-mode Boss defect search, reference, or filing. Replies with GatekeeperEvent.
+    GatekeeperBossBug {
+        event_id: String,
+        action: crate::GatekeeperBugAction,
+    },
+
     /// Generate a guide for an existing PR, capturing sources if needed.
     /// Resolves revisions to their chain root and requires a PR and repository.
     /// Works for open, merged, and closed PRs regardless of automatic rollout

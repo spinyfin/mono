@@ -633,6 +633,7 @@ R::ExecutionTranscript { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAcc
 R::FeatureFlagCleanup { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::FindWorkItemsByPr { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::FocusWorkerPane { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
+R::GatekeeperBossBug { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::GenerateReviewGuide { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::GetAttentionGroup { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::GetAttentionItem { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
@@ -859,7 +860,6 @@ R::SyncProductExternalTracker { .. } => {
             ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny)
         }
 R::TailRunTranscript { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
-R::GatekeeperBossBug { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::TriageFollowupProposal { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::TriggerPrReview { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::TrunkSetToken { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),

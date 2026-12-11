@@ -18,6 +18,7 @@ pub(crate) enum BugCommand {
     /// Record that an existing open Boss item covers the defect.
     Duplicate {
         event: String,
+        #[arg(value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
         task_id: String,
         #[arg(long)]
         reason: String,

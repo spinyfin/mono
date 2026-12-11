@@ -150,6 +150,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::FeatureFlagCleanup { .. } => on_heap(|| engine_meta::flag_cleanup::handle(ctx, r)),
         r @ FrontendRequest::FindWorkItemsByPr { .. } => on_heap(|| work_items::handle_find_work_items_by_pr(ctx, r)),
         r @ FrontendRequest::FocusWorkerPane { .. } => on_heap(|| panes::handle_focus_worker_pane(ctx, r)),
+        r @ FrontendRequest::GatekeeperBossBug { .. } => on_heap(|| gatekeeper::handle(ctx, r)),
         r @ FrontendRequest::GenerateReviewGuide { .. } => {
             on_heap(|| review_guide::handle_generate_review_guide(ctx, r))
         }
@@ -457,7 +458,6 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
             on_heap(|| external_tracker::handle_sync_product_external_tracker(ctx, r))
         }
         r @ FrontendRequest::TailRunTranscript { .. } => on_heap(|| executions::handle_tail_run_transcript(ctx, r)),
-        r @ FrontendRequest::GatekeeperBossBug { .. } => on_heap(|| gatekeeper::handle(ctx, r)),
         r @ FrontendRequest::TriageFollowupProposal { .. } => on_heap(|| gatekeeper::handle(ctx, r)),
         r @ FrontendRequest::TriggerPrReview { .. } => on_heap(|| review_start::handle_trigger_pr_review(ctx, r)),
         r @ FrontendRequest::TrunkSetToken { .. } => on_heap(|| trunk_auth::handle_trunk_set_token(ctx, r)),

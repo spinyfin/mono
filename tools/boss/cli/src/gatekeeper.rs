@@ -416,7 +416,7 @@ pub(crate) async fn run(command: GatekeeperCommand, ctx: &RunContext) -> Result<
             command: NotesCommand::Show
         }
     );
-    let request = match command {
+    let mut request = match command {
         GatekeeperCommand::Resolve(args) => args.request()?,
         GatekeeperCommand::Digest { product, limit } => FrontendRequest::GetGatekeeperDigest {
             product_id: product,
@@ -447,6 +447,13 @@ pub(crate) async fn run(command: GatekeeperCommand, ctx: &RunContext) -> Result<
         GatekeeperCommand::Bug { command } => command.request()?,
     };
     let mut client = connect_for_work(ctx).await?;
+    if let FrontendRequest::GatekeeperBossBug {
+        action: boss_protocol::GatekeeperBugAction::Duplicate { task_id, .. },
+        ..
+    } = &mut request
+    {
+        *task_id = crate::resolve_selector_to_primary_id(&mut client, ctx, task_id, Some("boss".into())).await?;
+    }
     let value = match client.send_request(&request).await.map_err(CliError::internal)? {
         FrontendEvent::GatekeeperEvent { detail } => serde_json::to_value(detail).map_err(CliError::internal)?,
         FrontendEvent::GatekeeperDigest { digest } => {
