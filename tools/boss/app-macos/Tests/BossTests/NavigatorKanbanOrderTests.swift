@@ -263,12 +263,10 @@ final class NavigatorKanbanOrderTests: XCTestCase {
         let model = NavigatorTestFixture.model([beta, completed, mergingSecond, alpha, mergingFirst])
         model.workBoardGrouping = .project
 
-        for (section, column) in [(NavigatorSection.backlog, WorkBoardColumnKey.backlog)] {
-            XCTAssertEqual(
-                model.navigatorSections.first { $0.section == section }?.rows.map(\.id),
-                model.workSections(in: column).flatMap { $0.items.map(\.id) }
-            )
-        }
+        XCTAssertEqual(
+            model.navigatorSections.first { $0.section == .backlog }?.rows.map(\.id),
+            model.workSections(in: .backlog).flatMap { $0.items.map(\.id) }
+        )
         XCTAssertEqual(model.navigatorSections.filter { $0.section == .merging || $0.section == .landed }.flatMap { $0.rows.map(\.id) },
                        model.workSections(in: .done).flatMap { $0.items.map(\.id) })
         XCTAssertEqual(model.navigatorSections.first { $0.section == .merging }?.rows.map(\.id), ["merging_first", "merging_second"])
@@ -311,6 +309,7 @@ final class NavigatorKanbanOrderTests: XCTestCase {
             model.workItems(in: .backlog).map(\.id)
         )
     }
+
     func testMergingMatchesBoardMembershipOrderCountsAndCollapse() throws {
         var queued = Self.makeTask(id: "queued", name: "Queued", status: "in_review",
                                   navigatorSection: "backlog", sortKey: "9")
@@ -365,5 +364,4 @@ final class NavigatorKanbanOrderTests: XCTestCase {
             XCTAssertTrue(model.navigatorSections.first { $0.section == .backlog }?.rows.isEmpty == true, kind)
         }
     }
-
 }

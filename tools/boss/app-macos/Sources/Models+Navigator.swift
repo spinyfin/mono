@@ -123,11 +123,11 @@ struct NavigatorRow: Identifiable, Equatable {
     let matchingAskID: String?
     let section: NavigatorSection
 
-    init(task: WorkTask, projection: NavigatorRoot, matchingAskID: String?, section: NavigatorSection? = nil) {
+    init(task: WorkTask, projection: NavigatorRoot, matchingAskID: String?, section: NavigatorSection) {
         self.task = task
         self.projection = projection
         self.matchingAskID = matchingAskID
-        self.section = section ?? task.navigatorSection(column: task.boardColumn, doingMembership: [:])
+        self.section = section
     }
     var id: String { task.id }
 

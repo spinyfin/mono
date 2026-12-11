@@ -156,7 +156,7 @@ extension ChatViewModel {
         if isNewRoot {
             navigator.selectedRootID = root.id
             navigator.selectedAtSection = navigatorSection(for: root)
-            navigator.tab = NavigatorDefaultTab.slot(for: detail)
+            navigator.tab = NavigatorDefaultTab.slot(for: detail, section: navigatorSection(for: root))
             navigator.tabs = [.activity, .agent, .history, navigator.tab]
         }
         if let historicalID = askID ?? (task.id != root.id ? task.id : nil) {

@@ -75,8 +75,11 @@ final class NavigatorAgentTabTests: XCTestCase {
             ("working with no run", root(section: "working", activities: []), .activity),
         ]
         for (label, task, expected) in cases {
-            XCTAssertEqual(NavigatorDefaultTab.slot(for: task.navigator!.root!), expected, label)
             let model = model(task)
+            XCTAssertEqual(
+                NavigatorDefaultTab.slot(for: task.navigator!.root!, section: model.navigatorSection(for: task)),
+                expected, label
+            )
             XCTAssertEqual(model.navigator.tab, expected, "\(label): selecting the root applies the rule")
             XCTAssertTrue(model.navigator.tabs.contains(.agent), "\(label): Agent is always offered")
         }

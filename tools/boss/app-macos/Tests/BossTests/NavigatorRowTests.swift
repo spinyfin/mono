@@ -98,7 +98,7 @@ final class NavigatorRowTests: XCTestCase {
         task.prMergeableState = "conflicting"
         task.ciRequiredState = "fail"
         task.reviewRequiredState = "changes_requested"
-        let row = NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil)
+        let row = NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil, section: .working)
         for width: CGFloat in [260, 360, 520] {
             let presentation = NavigatorRowPresentation(row: row, project: "Navigation", width: width)
             XCTAssertEqual(presentation.showsSecondaryIndicators, width >= 340)
@@ -125,7 +125,7 @@ final class NavigatorRowTests: XCTestCase {
 
     func testWorkingRowAccessibilityDistinguishesActiveAndIdle() throws {
         let task = NavigatorTestFixture.task(section: "working")
-        let row = NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil)
+        let row = NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil, section: .working)
         let idle = NavigatorRowPresentation(row: row, project: nil, width: 260)
         let active = NavigatorRowPresentation(row: row, project: nil, width: 260, isWorkerActive: true)
         XCTAssertTrue(idle.accessibilityLabel.contains("Worker idle"))
@@ -135,10 +135,10 @@ final class NavigatorRowTests: XCTestCase {
     func testAccessibilityLabelIncludesShortIDOnlyWhenPresent() throws {
         var task = NavigatorTestFixture.task()
         task.shortID = 42
-        var row = NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil)
+        var row = NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil, section: .working)
         XCTAssertTrue(NavigatorRowPresentation(row: row, project: nil, width: 260).accessibilityLabel.contains("ID T42"))
         task.shortID = nil
-        row = NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil)
+        row = NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil, section: .working)
         XCTAssertFalse(NavigatorRowPresentation(row: row, project: nil, width: 260).accessibilityLabel.contains("ID T"))
     }
 
@@ -191,7 +191,7 @@ final class NavigatorRowTests: XCTestCase {
             chromeReads += 1
             return NavigatorChromeValue(model: model)
         }
-        let row = NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil)
+        let row = NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil, section: .working)
         let rowState = NavigatorRowLiveState(model: model, row: row)
         var chromeChanges = 0
         var rowChanges = 0
@@ -215,7 +215,7 @@ final class NavigatorRowTests: XCTestCase {
 
     func testActiveDetectionMapsLiveWorkerStateToRow() throws {
         let task = NavigatorTestFixture.task(section: "working")
-        let row = NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil)
+        let row = NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil, section: .working)
         func live(_ id: String, _ activity: WorkerActivity) -> WorkerLiveState {
             WorkerLiveState(slotId: 1, runId: id, model: "model", shellPid: 1, lastEventAt: nil, currentTool: nil,
                             lastToolEndedAt: nil, activity: activity, liveStatus: nil, liveStatusAt: nil,
@@ -291,7 +291,7 @@ final class NavigatorRowTests: XCTestCase {
         task.reviewRequiredState = "changes_requested"
         func presentation() throws -> NavigatorRowPresentation {
             NavigatorRowPresentation(row: NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root),
-                                                       matchingAskID: nil), project: nil, width: 260)
+                                                       matchingAskID: nil, section: .working), project: nil, width: 260)
         }
         XCTAssertEqual(try presentation().health, NavigatorRowHealth(label: "Merge conflict", symbol: "arrow.triangle.branch", tint: .warning))
         task.conflictResolutionDeferred = true
@@ -321,7 +321,7 @@ final class NavigatorRowTests: XCTestCase {
         task.ciRequiredState = "success"
         task.reviewRequiredState = "approved"
         let ready = NavigatorRowPresentation(
-            row: NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil),
+            row: NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil, section: .ready),
             project: nil, width: 360)
         XCTAssertNil(ready.health)
         XCTAssertTrue(ready.accessibilityLabel.contains("CI passed"))
@@ -330,7 +330,7 @@ final class NavigatorRowTests: XCTestCase {
         task.ciRequiredState = "success"
         task.reviewRequiredState = "approved"
         let working = NavigatorRowPresentation(
-            row: NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil),
+            row: NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil, section: .working),
             project: nil, width: 360)
         XCTAssertEqual(working.health?.label, "Review approved")
     }
@@ -412,7 +412,10 @@ final class NavigatorRowTests: XCTestCase {
         model.presentationUpdates.flush()
 
         func rowState(for task: WorkTask) throws -> NavigatorRowLiveState {
-            let row = NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil)
+            let row = NavigatorRow(
+                task: task, projection: try XCTUnwrap(task.navigator?.root),
+                matchingAskID: nil, section: model.navigatorSection(for: task)
+            )
             return NavigatorRowLiveState(model: model, row: row)
         }
 
@@ -434,7 +437,10 @@ final class NavigatorRowTests: XCTestCase {
         XCTAssertEqual(redState.attentionStatuses, cardSnapshot.statuses.filter(\.needsHumanAttention),
                        "Row attention icons must come from the exact same WorkCardStatus rule as kanban cards")
 
-        let redRow = NavigatorRow(task: allRed, projection: try XCTUnwrap(allRed.navigator?.root), matchingAskID: nil)
+        let redRow = NavigatorRow(
+            task: allRed, projection: try XCTUnwrap(allRed.navigator?.root),
+            matchingAskID: nil, section: model.navigatorSection(for: allRed)
+        )
         let redPresentation = NavigatorRowPresentation(
             row: redRow, project: "Mono", width: 360, isWorkerActive: false,
             attentionStatuses: redState.attentionStatuses
@@ -575,7 +581,7 @@ final class NavigatorRowTests: XCTestCase {
         task.conflictResolutionDeferred = deferred
         task.ciRequiredState = ci
         return NavigatorRowPresentation(
-            row: NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil),
+            row: NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil, section: .working),
             project: nil, width: 360
         )
     }
@@ -599,7 +605,7 @@ final class NavigatorRowTests: XCTestCase {
             task.prMergeableState = spec.mergeable
             task.conflictResolutionDeferred = spec.deferred
             task.ciRequiredState = spec.ci
-            return NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil)
+            return NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil, section: .working)
         }
         return VStack(alignment: .leading, spacing: 4) {
             ForEach(Array(rows.enumerated()), id: \.offset) { _, row in

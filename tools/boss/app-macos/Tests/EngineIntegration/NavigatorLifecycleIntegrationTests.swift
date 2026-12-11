@@ -177,7 +177,10 @@ final class NavigatorLifecycleIntegrationTests: XCTestCase {
         XCTAssertEqual(activity.taskId, taskID)
         XCTAssertEqual(activity.runId, executionID + "-run")
         XCTAssertNotEqual(activity.runId, activity.executionId)
-        let row = NavigatorRow(task: root, projection: projection, matchingAskID: nil)
+        let row = NavigatorRow(
+            task: root, projection: projection, matchingAskID: nil,
+            section: model.navigatorSection(for: root)
+        )
         let observed = NavigatorRowLiveState(model: model, row: row)
         // Worker registration uses execution.id, while work_runs has its own spawn id.
         // Feed the wire parser and observable store, not a hand-keyed lookup dictionary.

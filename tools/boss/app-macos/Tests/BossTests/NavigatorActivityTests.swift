@@ -580,6 +580,21 @@ final class NavigatorActivityTests: XCTestCase {
         XCTAssertEqual(model.pendingParkRequest?.id, "root")
     }
 
+    func testDoneWithoutPRUsesLandedActivityAndCannotEdit() {
+        var root = activityTask(section: "backlog")
+        root.status = "done"
+        root.prURL = nil
+        root.autostart = false
+        let model = NavigatorTestFixture.model([root])
+        model.isConnected = true
+        model.selectWorkCard("root")
+        model.setWorkViewMode(.navigator)
+        let view = WorkNavigatorActivity(context: context(model))
+        XCTAssertEqual(model.navigatorSection(for: root), .landed)
+        XCTAssertEqual(view.variant, .landed)
+        XCTAssertFalse(model.navigatorBriefCanEdit(root))
+    }
+
     func testLandedBriefCannotEditOrSave() {
         let root = activityTask(section: "landed", merge: true)
         let model = NavigatorTestFixture.model([root])
