@@ -351,6 +351,16 @@ pub(crate) fn abandon_stale_drafts<R: CommandRunner>(
     let mut abandoned = Vec::new();
     let mut first_seen = Vec::new();
     let mut unresolved = Vec::new();
+    for release in releases.iter().filter(|release| {
+        release.draft
+            && release.tag_name.starts_with(&context.config.tag_prefix)
+            && !drafts.iter().any(|draft| draft.release.tag_name == release.tag_name)
+    }) {
+        unresolved.push(format!(
+            "`{}`: from an earlier or unrecognized version series; inspect it before manually deleting the draft and its tag",
+            release.tag_name
+        ));
+    }
     // Read on first use: most runs have no older draft to compare.
     let mut history = None;
     for draft in drafts.iter().filter(|draft| draft.counter < superseding_counter) {
@@ -1713,6 +1723,32 @@ source = "github-generated"
             )),
             "{message}"
         );
+    }
+
+    #[test]
+    fn a_new_release_reports_drafts_outside_the_current_version_series() {
+        let forge = FakeForge::new().published(4, "c4");
+        for (id, tag, draft) in [
+            (98, "demo-v0.9.8", true),
+            (99, "demo-vunknown", true),
+            (100, "other-v0.9.8", true),
+            (101, "demo-v0.8.1", false),
+        ] {
+            forge
+                .github
+                .add_release(FakeGitHub::release(id, tag, "Demo", draft, "notes"));
+        }
+        prepare(&forge, &one_job_config(), scheduled()).expect("fresh release");
+        let (message, style) = forge.annotation().expect("unresolved drafts reported");
+        assert_eq!(style, "warning");
+        assert!(message.contains("Could not clean up 2"), "{message}");
+        assert!(message.contains("demo-v0.9.8"), "{message}");
+        assert!(message.contains("demo-vunknown"), "{message}");
+        assert!(message.contains("earlier or unrecognized version series"), "{message}");
+        assert!(!message.contains("other-v0.9.8"), "{message}");
+        assert!(!message.contains("demo-v0.8.1"), "{message}");
+        assert!(!forge.ran("gh api -X DELETE"));
+        assert!(!forge.ran("git push origin :refs/tags/"));
     }
 
     #[test]

@@ -371,10 +371,9 @@ pub fn publish(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str) -
     let stage = tempdir().context("could not create asset verification directory")?;
     for asset in &to_verify {
         let sidecar_name = format!("{asset}.sha256");
-        let asset_url = remote_assets
+        let remote_asset = remote_assets
             .get(asset.as_str())
-            .map(|entry| entry.download_url())
-            .filter(|url| !url.is_empty())
+            .filter(|entry| !entry.download_url().is_empty())
             .ok_or_else(|| anyhow!("asset {asset} has no download URL on {tag}; leaving the release draft"))?;
         let sidecar_url = remote_assets
             .get(sidecar_name.as_str())
@@ -386,7 +385,7 @@ pub fn publish(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str) -
             tag,
             stage.path(),
             asset,
-            asset_url,
+            remote_asset,
             sidecar_url,
             auth_token.as_deref(),
         )?;
@@ -977,21 +976,25 @@ fn verify_remote_asset(
     tag: &str,
     stage: &Path,
     asset: &str,
-    asset_url: &str,
+    remote_asset: &ReleaseViewAsset,
     sidecar_url: &str,
     auth_token: Option<&str>,
 ) -> Result<()> {
     let asset_path = stage.join(asset);
     let sidecar_path = stage.join(format!("{asset}.sha256"));
-    let config = DownloadConfig::default();
+    // Two minutes of setup plus transfer time at one megabit per second.
+    let config = DownloadConfig {
+        overall_timeout: Duration::from_secs(120 + remote_asset.size.div_ceil(125_000)),
+        ..DownloadConfig::default()
+    };
 
     runner
         .download_file(&DownloadRequest {
-            url: asset_url.to_owned(),
+            url: remote_asset.download_url().to_owned(),
             destination: asset_path.clone(),
             auth_token: auth_token.map(str::to_owned),
             accept: Some("application/octet-stream".to_owned()),
-            config: config.clone(),
+            config,
         })
         .map_err(|error| anyhow!("{error}"))
         .with_context(|| format!("failed to download {asset} from {tag}; leaving the release draft"))?;
@@ -1002,7 +1005,7 @@ fn verify_remote_asset(
             destination: sidecar_path.clone(),
             auth_token: auth_token.map(str::to_owned),
             accept: Some("application/octet-stream".to_owned()),
-            config,
+            config: DownloadConfig::default(),
         })
         .map_err(|error| anyhow!("{error}"))
         .with_context(|| format!("failed to download {asset}.sha256 from {tag}; leaving the release draft"))?;
@@ -1148,11 +1151,22 @@ project = "tool/PROJECT.yaml"
 
     type FixtureResponse = std::result::Result<CommandOutput, RunnerError>;
 
+    /// How `FixtureRunner` materializes `gh release download` into the stage dir.
+    #[derive(Clone, Copy)]
+    enum DownloadMaterialize {
+        /// Leave downloads to the response queue (or fail if none is queued).
+        None,
+        /// Write the asset and a matching sidecar digest.
+        Matching,
+    }
+
     struct FixtureRunner {
         responses: RefCell<VecDeque<FixtureResponse>>,
         calls: RefCell<Vec<Command>>,
         sleeps: RefCell<Vec<Duration>>,
         notes_file: RefCell<Option<String>>,
+        downloads: RefCell<Vec<DownloadRequest>>,
+        download: DownloadMaterialize,
     }
 
     impl FixtureRunner {
@@ -1162,7 +1176,14 @@ project = "tool/PROJECT.yaml"
                 calls: RefCell::new(Vec::new()),
                 sleeps: RefCell::new(Vec::new()),
                 notes_file: RefCell::new(None),
+                downloads: RefCell::new(Vec::new()),
+                download: DownloadMaterialize::None,
             }
+        }
+
+        fn with_matching_download(mut self) -> Self {
+            self.download = DownloadMaterialize::Matching;
+            self
         }
     }
 
@@ -1187,7 +1208,19 @@ project = "tool/PROJECT.yaml"
         }
 
         fn download_file(&self, request: &DownloadRequest) -> std::result::Result<(), RunnerError> {
-            panic!("unexpected download of {}", request.url);
+            self.downloads.borrow_mut().push(request.clone());
+            match self.download {
+                DownloadMaterialize::None => {
+                    panic!(
+                        "unexpected download of {}; tests must call with_matching_download()",
+                        request.url
+                    );
+                }
+                DownloadMaterialize::Matching => {
+                    materialize_download(&request.destination);
+                    Ok(())
+                }
+            }
         }
 
         fn sleep(&self, duration: Duration) {
@@ -1196,6 +1229,24 @@ project = "tool/PROJECT.yaml"
 
         fn now(&self) -> std::time::SystemTime {
             UNIX_EPOCH + Duration::from_secs(NOW)
+        }
+    }
+
+    fn materialize_download(destination: &Path) {
+        use sha2::{Digest, Sha256};
+
+        let name = destination
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("destination file name");
+        let bytes = b"downloaded release asset";
+        if let Some(asset) = name.strip_suffix(".sha256") {
+            let mut hasher = Sha256::new();
+            hasher.update(bytes);
+            let checksum = format!("{:x}", hasher.finalize());
+            fs::write(destination, format!("{checksum}  {asset}\n")).expect("write downloaded sidecar");
+        } else {
+            fs::write(destination, bytes).expect("write downloaded asset");
         }
     }
 
@@ -2074,6 +2125,42 @@ source = "github-generated"
             assert_eq!(before.assets[0].id, after.assets[0].id);
             assert!(!after.is_draft);
             assert_eq!(github.downloads().len(), 2);
+        }
+    }
+
+    #[test]
+    fn verification_download_deadline_scales_with_asset_size() {
+        let runner = FixtureRunner::new([]).with_matching_download();
+        let stage = tempdir().expect("stage");
+        for (size, seconds) in [(0, 120), (125_001, 122), (64_600_000, 637)] {
+            let asset = ReleaseViewAsset {
+                id: 0,
+                name: "demo-linux".to_owned(),
+                url: String::new(),
+                browser_download_url: String::new(),
+                size,
+                digest: None,
+                state: "uploaded".to_owned(),
+            };
+            verify_remote_asset(
+                &runner,
+                "demo-v1.0.0",
+                stage.path(),
+                &asset.name,
+                &asset,
+                "https://example.test/checksum",
+                None,
+            )
+            .expect("verified download");
+            let downloads = runner.downloads.borrow();
+            let asset_config = &downloads[downloads.len() - 2].config;
+            assert_eq!(asset_config.overall_timeout, Duration::from_secs(seconds));
+            assert_eq!(asset_config.connect_timeout, Duration::from_secs(30));
+            assert_eq!(asset_config.stall_timeout, Duration::from_secs(30));
+            assert_eq!(
+                downloads.last().expect("sidecar").config.overall_timeout,
+                Duration::from_secs(300)
+            );
         }
     }
 
