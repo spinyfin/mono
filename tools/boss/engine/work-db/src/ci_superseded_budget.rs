@@ -104,7 +104,7 @@ mod tests {
             })
             .unwrap()
             .unwrap();
-        let revision = create_test_chore_manual(db, root.product_id.clone(), &format!("fix-{head}"));
+        let revision = create_test_chore_manual(db, root.product_id.clone(), format!("fix-{head}"));
         db.set_ci_remediation_revision_task_id(&attempt.id, &revision.id)
             .unwrap()
             .unwrap()
