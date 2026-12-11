@@ -88,7 +88,7 @@ fn owner_exit_codes_name_the_failure_stage_without_secrets() {
         assert!(launch_error.is::<crate::DriverCredentialsUnavailable>());
         assert_eq!(
             crate::is_definite_cli_refusal(&admission_result(Err(launch_error)).unwrap_err()),
-            !matches!(code, 7 | 8)
+            !matches!(code, 3 | 7 | 8)
         );
         assert!(error.contains(needle), "{error}");
         assert!(!error.contains("secret sentinel"), "{error}");

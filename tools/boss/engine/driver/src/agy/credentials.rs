@@ -93,7 +93,7 @@ fn owner_failure(status: std::process::ExitStatus) -> anyhow::Error {
         _ => "credential owner could not refresh or seed private token",
     };
     let error: anyhow::Error = DriverCredentialsUnavailable::new("agy", format!("{detail} ({status})")).into();
-    if matches!(status.code(), Some(OWNER_DIR | OWNER_LOCK)) {
+    if matches!(status.code(), Some(OWNER_VENDOR | OWNER_DIR | OWNER_LOCK)) {
         error.context(AdmissionInconclusive)
     } else {
         error
