@@ -2381,3 +2381,93 @@ mod review_quota_hold_tests;
 
 #[path = "cli_admission_wait_tests.rs"]
 mod cli_admission_wait_tests;
+
+#[test]
+fn kiro_credit_throttle_holds_pins_and_reroutes_allocated_work() {
+    use boss_engine_driver::{AgentDriver, kiro::KiroDriver};
+
+    for (hint, wait) in [
+        (Some(3_600_000), 3600),
+        (Some(300_000), 300),
+        (None, DRIVER_REPROBE_SECS),
+    ] {
+        for pinned in [false, true] {
+            let (_dir, db) = open_db();
+            db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit {
+                kiro: 100,
+                ..boss_protocol::DriverTrafficSplit::new(0, 0, 0, 0)
+            })
+            .unwrap();
+            let product = create_test_product(&db);
+            let task = create_test_chore(&db, &product.id, "Kiro throttle");
+            if pinned {
+                db.connect()
+                    .unwrap()
+                    .execute("UPDATE tasks SET driver='kiro' WHERE id=?1", [&task.id])
+                    .unwrap();
+            }
+            let exec = create_ready_chore_execution(&db, &task.id);
+            assert_eq!(
+                db.get_execution_driver_decision(&exec.id)
+                    .unwrap()
+                    .unwrap()
+                    .driver
+                    .as_deref(),
+                Some("kiro")
+            );
+            db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit {
+                codex: 50,
+                kiro: 50,
+                ..boss_protocol::DriverTrafficSplit::new(0, 0, 0, 0)
+            })
+            .unwrap();
+            let observed = now();
+            let hint = hint.map(|ms| format!(", retryAfterHintMs: {ms}")).unwrap_or_default();
+            let raw = format!(
+                "[ACPEventAdapter] warning\nhooks.trigger.sessionEndSemanticsChanged\nHTTP 429 ThrottlingException: ClientThrottleError: Too many requests, reason: CREDIT_CONSUMPTION_RATE_EXCEEDED{hint}"
+            );
+            let signal = KiroDriver::default().extract_provider_limit(&raw, observed).unwrap();
+            let resumed = db
+                .requeue_provider_limit(&exec.id, "kiro", &signal, observed, &signal.provider_message)
+                .unwrap()
+                .successor()
+                .unwrap();
+            let until = observed + wait;
+            let exhaustion = db.list_driver_exhaustion().unwrap();
+            assert_eq!(exhaustion["kiro"].until_epoch_s, until);
+            assert_eq!(exhaustion["kiro"].reset_reported, !hint.is_empty());
+            assert_driver_held(&db, "kiro", until);
+            let availability = db.driver_availability().unwrap();
+            assert_eq!(availability.effective.unwrap().kiro, 0);
+            assert!(availability.blocked.iter().any(|block| block.driver == "kiro"));
+            assert!(
+                db.get_execution(&exec.id)
+                    .unwrap()
+                    .last_error
+                    .unwrap()
+                    .starts_with("HTTP 429")
+            );
+            assert_eq!(resumed.transient_failure_count, exec.transient_failure_count);
+            if pinned {
+                assert_eq!(resumed.dispatch_not_before.as_deref(), Some(until.to_string().as_str()));
+                assert_eq!(
+                    db.claim_execution_for_dispatch(&resumed.id).unwrap(),
+                    DispatchClaimOutcome::Rejected
+                );
+            } else {
+                assert_eq!(
+                    db.get_execution_driver_decision(&resumed.id)
+                        .unwrap()
+                        .unwrap()
+                        .driver
+                        .as_deref(),
+                    Some("codex")
+                );
+                assert_eq!(
+                    db.claim_execution_for_dispatch(&resumed.id).unwrap(),
+                    DispatchClaimOutcome::Won
+                );
+            }
+        }
+    }
+}

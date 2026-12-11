@@ -1175,3 +1175,43 @@ async fn read_transcript_for_fatal_recovery_refuses_unregistered_launch_stamp() 
     );
     assert!(view.assistant_turns.is_empty());
 }
+
+#[tokio::test]
+async fn fatal_kiro_credit_throttle_uses_429_headline_and_records_driver_hold() {
+    let workspace = tempdir().unwrap();
+    let homes = tempdir().unwrap();
+    let _env = crate::driver::test_support::kiro_homes_override(homes.path());
+    let (_dir, db, _product_id, _chore_id, exec_id) = fixture(workspace.path());
+    db.record_execution_launch_config(&exec_id, "kiro", "claude-sonnet-5.5", None)
+        .unwrap();
+    let logs = homes.path().join(&exec_id).join("kiro-home/logs/session");
+    std::fs::create_dir_all(&logs).unwrap();
+    let log = [
+        json!({"level":"warn", "message":"[ACPEventAdapter] warning"}),
+        json!({"level":"warn", "message":"hooks.trigger.sessionEndSemanticsChanged"}),
+        json!({"level":"error", "message":"HTTP 429 ThrottlingException: ClientThrottleError: Too many requests", "reason":"CREDIT_CONSUMPTION_RATE_EXCEEDED", "retryAfterHintMs":3600000}),
+    ].map(|row| row.to_string()).join("\n");
+    std::fs::write(logs.join("kiro.log"), log).unwrap();
+    let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let outcome = harness
+        .handler
+        .on_stop_with_turn_end(&exec_id, Some(&other_turn_end()))
+        .await;
+    assert!(
+        matches!(outcome, StopOutcome::ProviderLimitRequeued { .. }),
+        "{outcome:?}"
+    );
+    let error = db.get_execution(&exec_id).unwrap().last_error.unwrap();
+    assert!(
+        error.starts_with("Requeued after kiro provider limit: kiro quota exhausted:"),
+        "{error}"
+    );
+    assert!(error.contains("HTTP 429"), "{error}");
+    assert!(!error.contains("ACPEventAdapter"), "{error}");
+    assert!(!error.contains("sessionEndSemanticsChanged"), "{error}");
+    let exhaustion = db.list_driver_exhaustion().unwrap();
+    assert_eq!(
+        exhaustion["kiro"].until_epoch_s,
+        exhaustion["kiro"].last_seen_epoch_s.unwrap() + 3600
+    );
+}

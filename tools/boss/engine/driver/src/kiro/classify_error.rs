@@ -261,6 +261,7 @@ pub(super) fn extract_kiro_provider_limit(text: &str, now_epoch_s: i64) -> Optio
     if contains_any(
         &lower,
         &[
+            "credit_consumption_rate_exceeded",
             "insufficient credits",
             "out of credits",
             "credit limit",
@@ -368,6 +369,24 @@ pub(super) fn classify_kiro_error(raw: &str) -> WorkerErrorClass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credit_consumption_throttle_is_quota_even_for_a_short_or_missing_hint() {
+        for (hint, wait) in [
+            ("retryAfterHintMs: 3600000", Some(3600)),
+            ("retryAfterHintMs: 300000", Some(300)),
+            ("", None),
+        ] {
+            let text = format!(
+                "[ACPEventAdapter] warning\nhooks.trigger.sessionEndSemanticsChanged\nHTTP 429 ThrottlingException: ClientThrottleError: Too many requests\n  reason: CREDIT_CONSUMPTION_RATE_EXCEEDED\n  {hint}"
+            );
+            let signal = extract_kiro_provider_limit(&text, 100).unwrap();
+            assert_eq!(signal.kind, ProviderLimitKind::QuotaExhausted);
+            assert_eq!(signal.retry_after_secs, wait);
+            assert_eq!(signal.reset_epoch_s, wait.map(|secs| 100 + secs as i64));
+            assert!(signal.provider_message.starts_with("HTTP 429"), "{signal:?}");
+        }
+    }
 
     #[test]
     fn permission_relay_failure_is_a_permanent_driver_error() {
