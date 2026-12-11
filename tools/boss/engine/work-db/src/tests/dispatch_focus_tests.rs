@@ -494,6 +494,18 @@ fn answer_agent_on_a_pr_doc_comment_follows_the_design_task_that_owns_the_doc() 
     let on_focused = comment_on(&db, "pr_doc", &format!("pr_doc:{REPO}:main:{DOC_PATH}"));
     let on_other = comment_on(&db, "pr_doc", &format!("pr_doc:{REPO}:main:docs/other.md"));
     let on_unowned = comment_on(&db, "pr_doc", &format!("pr_doc:{REPO}:main:docs/nobody.md"));
+    let owner: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT id FROM tasks WHERE project_id = ?1 AND kind = 'design'",
+            [&focused.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(db.owning_work_item_id(&on_focused.id), owner);
+    assert_eq!(db.owning_work_item_id(&on_unowned.id), on_unowned.id);
+    assert_eq!(db.owning_work_item_id("cmt_missing"), "cmt_missing");
     assert!(in_focus(&db, &on_focused.id, &focus));
     assert!(!in_focus(&db, &on_other.id, &focus));
     assert!(!in_focus(&db, &on_unowned.id, &focus));
@@ -536,6 +548,16 @@ fn answer_agent_on_a_review_guide_comment_follows_the_series_root_task() {
 
     let in_comment = add_guide_comment(&db, &in_series, "why?");
     let out_comment = add_guide_comment(&db, &out_series, "why?");
+    let owner: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT id FROM tasks WHERE project_id = ?1 AND name = 'PR 9'",
+            [&focused.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(db.owning_work_item_id(&in_comment.id), owner);
     assert!(in_focus(&db, &in_comment.id, &focus));
     assert!(!in_focus(&db, &out_comment.id, &focus));
 }

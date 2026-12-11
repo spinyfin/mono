@@ -771,7 +771,7 @@ pub(super) fn prepush_blocked_action(run_done_seam_enabled: bool) -> String {
     } else {
         "Call `\"$BOSS_BIN\" propose blocked --reason \"...\"` naming the failing/timed-out command and its output, then stop your turn"
     };
-    format!("{action} (see \"If you are blocked or the work is bigger than estimated\" below for the exact syntax)")
+    format!("{action} (see \"If you are blocked\" below for the exact syntax)")
 }
 
 /// [`prepush_blocked_action`] for gates that name their own blocker.
@@ -1128,7 +1128,7 @@ An accepted `propose done --outcome blocked` ends the run and releases its slot 
     };
     format!(
         r#"{effort}
-## If you are blocked or the work is bigger than estimated
+## If you are blocked
 
 Report blockers through the CLI, never through a text marker in your reply.
 
@@ -1233,7 +1233,7 @@ fn no_op_completion_directive(slim_worker_brief: bool) -> String {
         "This replaces the generic \"stop and explain what went wrong\" for the already-done case: \
          an empty diff because the work is done is a success terminal, not an error. Do NOT declare \
          `no-changes-needed` to abandon work you simply found hard or are blocked on — if you are \
-         blocked, {blocked_pointer} (see \"If you are blocked or the work is bigger than estimated\" \
+         blocked, {blocked_pointer} (see \"If you are blocked\" \
          above), and the engine will route it for a human to look at without nudging you to produce a PR.\n"
     ));
     out
@@ -1294,9 +1294,8 @@ fn revision_no_op_completion_directive(slim_worker_brief: bool) -> String {
     ));
     out.push_str(&format!(
         "Do NOT declare `no-changes-needed` to abandon a finding you simply find hard, ambiguous, \
-         or are blocked on — if you are blocked, {blocked_pointer} (see \"If you are blocked or the \
-         work is bigger than estimated\" above). This declaration is specifically for a finding you \
-         have determined, after investigation, requires no code change.\n",
+         or are blocked on — if you are blocked, {blocked_pointer} (see \"If you are blocked\" above). \
+         This declaration is specifically for a finding you have determined, after investigation, requires no code change.\n",
     ));
     out
 }

@@ -4,8 +4,9 @@
 //! Blockers use `boss propose blocked` or a terminal `boss propose done --outcome blocked`.
 //! Blockers file an attention item synchronously through the proposal apply
 //! pipeline. Effort escalations are applied there too: with
-//! `auto_apply_effort_escalation` on, the work item's effort level changes and
-//! the run is released; with it off, an attention item is filed instead.
+//! `auto_apply_effort_escalation` on (the default), task/chore effort changes
+//! and the run is released. With it off, or without a task/chore effort field,
+//! an attention item is filed instead and the run continues.
 //!
 //! Transcript markers (`[effort-escalation]`, `[blocked]`) and guidance-ask
 //! prose are never turned into records. The one exception to not reading them:

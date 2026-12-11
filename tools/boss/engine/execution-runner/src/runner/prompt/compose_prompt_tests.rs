@@ -2009,6 +2009,16 @@ fn deferred_scope_directive_teaches_boss_propose_verb_with_proposal_guidance_for
     );
 }
 
+/// Slice from `heading` through the line before the next markdown heading.
+fn markdown_section_starting_at<'a>(prompt: &'a str, heading: &str) -> &'a str {
+    let start = prompt
+        .find(heading)
+        .unwrap_or_else(|| panic!("missing heading {heading:?} in prompt:\n{prompt}"));
+    let after = start + heading.len();
+    let end = prompt[after..].find("\n## ").map(|i| after + i).unwrap_or(prompt.len());
+    &prompt[start..end]
+}
+
 #[test]
 fn revision_no_op_directive_teaches_no_changes_needed_declaration() {
     // `no_op_completion_directive` is gated to `TaskImplementation |
@@ -2040,6 +2050,33 @@ fn revision_no_op_directive_teaches_no_changes_needed_declaration() {
         prompt.contains("If the finding needs no code change"),
         "revision prompt must carry the revision-flavoured no-op directive, keyed on the \
          dispatched finding rather than an empty diff:\n{prompt}",
+    );
+    assert!(
+        prompt.contains("## If you are blocked\n"),
+        "revision prompt must render the renamed blocked heading:\n{prompt}",
+    );
+    assert!(
+        !prompt.contains("If you are blocked or the work is bigger than estimated"),
+        "composed revision prompt must not contain the removed combined heading, including \
+         across source-line splits:\n{prompt}",
+    );
+    assert!(
+        prompt.contains("(see \"If you are blocked\" above)"),
+        "revision no-op pointer must name the renamed heading:\n{prompt}",
+    );
+    // `## If the work is bigger than estimated` remains a sibling effort
+    // heading. Scope the old title's distinctive phrase to the blocked
+    // heading and the no-op pointers that cite it, so a split source string
+    // cannot escape a single-line grep of prompt.rs.
+    let blocked = markdown_section_starting_at(&prompt, "## If you are blocked\n");
+    assert!(
+        !blocked.contains("bigger than estimated"),
+        "blocked heading must not retain the removed combined title:\n{blocked}",
+    );
+    let no_op = markdown_section_starting_at(&prompt, "## If the finding needs no code change");
+    assert!(
+        !no_op.contains("bigger than estimated"),
+        "revision no-op pointers must not cite the removed combined heading:\n{no_op}",
     );
 }
 
@@ -2206,7 +2243,7 @@ fn escalation_protocol_directive_teaches_boss_propose_verb_with_proposal_guidanc
             .build(),
     );
     assert!(
-        prompt.contains("## If you are blocked or the work is bigger than estimated"),
+        prompt.contains("## If you are blocked"),
         "revision_implementation prompt, proposal guidance: must still render the escalation-protocol \
              section:\n{prompt}",
     );

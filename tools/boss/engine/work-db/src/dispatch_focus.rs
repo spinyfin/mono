@@ -260,7 +260,7 @@ impl<'a> ScopeResolver<'a> {
 /// `pr_review_guide` comments; every other artifact has no owner. Shared by
 /// focus scope resolution and the explicit answer-agent launch so both
 /// attribute a comment to the same task.
-fn comment_owner_on(conn: &Connection, comment_id: &str) -> Result<Option<String>> {
+pub(crate) fn comment_owner_on(conn: &Connection, comment_id: &str) -> Result<Option<String>> {
     let comment: Option<(String, String)> = conn
         .query_row(
             "SELECT artifact_kind, artifact_id FROM work_comments WHERE id = ?1",

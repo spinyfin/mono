@@ -53,14 +53,7 @@ use boss_work_db::{SubmitWorkerProposalInput, SubmitWorkerProposalOutcome, WorkD
 /// Board items resolve directly. A review-guide comparison maps through its
 /// series root task. A comment maps through the commented artifact's owner.
 fn product_id_for_attention_publish(work_db: &WorkDb, work_item_id: &str) -> anyhow::Result<String> {
-    let owning_id = if let Some(comment) = work_db.get_comment(work_item_id)? {
-        work_db
-            .resolve_feedback_target(&comment.artifact_kind, &comment.artifact_id)?
-            .map(|target| target.owner_task_id().to_owned())
-            .unwrap_or_else(|| work_item_id.to_owned())
-    } else {
-        work_db.owning_work_item_id(work_item_id)
-    };
+    let owning_id = work_db.owning_work_item_id(work_item_id);
     Ok(work_db.get_work_item(&owning_id)?.product_id().to_owned())
 }
 

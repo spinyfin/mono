@@ -2481,6 +2481,10 @@ fn source_mention_does_not_replace_effort_instructions() {
     assert!(prompt.contains(
         "Submission is synchronous and validated immediately: the response states whether effort was applied or attention was filed."
     ));
+    assert!(prompt.contains("`auto_apply_effort_escalation` enabled (the default)"));
+    assert!(prompt.contains(
+        "Legacy effort markers receive corrective guidance only; they neither apply effort nor file attention."
+    ));
     assert!(prompt.contains("Read the returned decision to learn whether effort changed or the run was released."));
     assert!(prompt.contains("Attention-only outcome: Submission does not change effort or release the run"));
     assert!(

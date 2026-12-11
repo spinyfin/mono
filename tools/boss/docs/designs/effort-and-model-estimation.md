@@ -284,9 +284,15 @@ Legacy `[effort-escalation]` text is never applied or filed as attention: a left
 
 Synchronous validation lets workers fix malformed requests immediately. Persisting the applied result makes replay and recovery independent of later flag changes. The current run never swaps models in place; applied effort changes take effect on the next dispatch.
 
+### Why not swap mid-flight
+
+- A Claude session is bound to one model; a different model requires a new session.
+- Frequent escalation indicates the estimation heuristic needs correction. The escalation signal also feeds back into that heuristic.
+- Finishing on a too-small model has a bounded cost, while aborting loses the session's accumulated context and work. Attention-only outcomes therefore continue the current run; automatic application uses an explicit release and successor dispatch rather than swapping models in place.
+
 ### Out of scope for this design
 
-- **The coordinator's logic for processing the escalation signal beyond updating the level.** Filed under the sibling coordinator task (`task_18aebf144b365660_10`).
+- **The coordinator's handling of the worker_escalation attention item.** This is separate from synchronous proposal application.
 - **Worker-emitted _de-escalation_ signals** ("this was easier than estimated, I'm done early"). Useful for the heuristic feedback loop but not load-bearing for v1. Filed as a follow-up.
 - **Cross-row escalation** ("this medium chore is actually part of a large project I just realised existed"). Out of scope; the human files the project and re-parents.
 
@@ -336,7 +342,7 @@ The three sibling tasks of this project are exactly the right granularity:
 
 After all three land, two follow-ups become natural:
 
-- **Escalation handler** (the Q5 Stop-boundary path on the coordinator side). Cheap once (3) is in place.
+- **Escalation handler** (the Q5 `boss propose effort-escalation` path). Cheap once (3) is in place.
 - **Heuristic feedback loop.** Compare each row's original level against any escalation that fired; surface "marker X under-classified Y% of the time" as an audit report. Lets us tune the marker lists per Q4 without code changes.
 
 ---
