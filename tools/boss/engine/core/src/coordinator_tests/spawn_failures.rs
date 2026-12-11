@@ -1626,7 +1626,6 @@ async fn pane_spawned_event_carries_spawn_config_details() {
             prompt_addendum: None,
             experiment_arms: Some(r#"{"batched_search":"treatment","ranged_reads":"control"}"#.to_owned()),
             matched_experiments: None,
-            worker_output_channel: Some(crate::effort::WORKER_OUTPUT_CHANNEL_INSTRUCTIONS),
             investigation_routing_qualifies: None,
         }),
         ..FakeExecutionRunner::default()
@@ -1657,7 +1656,7 @@ async fn pane_spawned_event_carries_spawn_config_details() {
     assert_eq!(spawn["driver"], crate::effort::ENGINE_DEFAULT_DRIVER);
     assert_eq!(spawn["driver_source"], "engine_default");
     assert_eq!(spawn["prompt_addendum_applied"], false);
-    assert_eq!(spawn["worker_output_channel"], "instructions");
+    assert!(spawn.get("worker_output_channel").is_none());
     // The arm set rides the event as an object, so a diagnose verb can show
     // which arm of each experiment this launch ran under.
     assert_eq!(spawn["experiment_arms"]["batched_search"], "treatment");

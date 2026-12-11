@@ -463,59 +463,6 @@ fn treated_launch_options_append_only_the_background_terminal_timeout() {
     assert_eq!(treated.env.len(), control.env.len());
 }
 
-/// Free text with the characters a pane shell and a TOML string both treat
-/// specially.
-const TRICKY_DIRECTIVE: &str = "Do not narrate; it's \"quiet\" time. Use $HOME and `tick` verbatim -m -- \\ end.";
-
-#[test]
-fn worker_output_directive_is_delivered_as_a_developer_instructions_override() {
-    let driver = CodexDriver::default();
-    let control = driver.spawn_invocation(spawn_request("gpt-5.6-terra", "run-directive-1"));
-    assert!(
-        !control.command.contains("developer_instructions"),
-        "{}",
-        control.command
-    );
-    let treated = driver.spawn_invocation_with_options(
-        spawn_request("gpt-5.6-terra", "run-directive-1"),
-        &LaunchOptions {
-            worker_output_directive: Some(TRICKY_DIRECTIVE),
-            ..LaunchOptions::default()
-        },
-    );
-    let expected = format!(
-        "{} -c {}\n",
-        control.command.trim_end_matches('\n'),
-        boss_ssh_transport::shell_quote(&format!(
-            "developer_instructions={}",
-            toml_basic_string(TRICKY_DIRECTIVE)
-        ))
-    );
-    assert_eq!(treated.command, expected);
-    assert_eq!(treated.env.len(), control.env.len());
-    assert!(
-        treated
-            .command
-            .contains(r#"developer_instructions="Do not narrate; it"#),
-        "{}",
-        treated.command
-    );
-}
-
-#[test]
-fn worker_output_directive_composes_with_the_background_terminal_timeout() {
-    let driver = CodexDriver::default();
-    let treated = driver.spawn_invocation_with_options(
-        spawn_request("gpt-5.6-terra", "run-directive-2"),
-        &LaunchOptions {
-            worker_output_directive: Some(TRICKY_DIRECTIVE),
-            ..treated_launch_options()
-        },
-    );
-    assert!(treated.command.contains(" -c background_terminal_max_timeout=900000"));
-    assert!(treated.command.contains(" -c 'developer_instructions="));
-}
-
 #[test]
 fn default_launch_options_leave_the_codex_rules_preamble_unchanged() {
     let driver = CodexDriver::default();

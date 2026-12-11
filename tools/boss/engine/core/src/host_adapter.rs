@@ -1176,7 +1176,6 @@ impl HostAdapter for SshHostAdapter {
         });
         let engine_socket = self.events_socket_path.display().to_string();
         boss_execution_runner::remote_launch_options(&mut applications);
-        let instruction_payloads = driver.launch_instruction_payloads(&crate::driver::LaunchOptions::default());
         let experiment_directives = boss_execution_runner::launch_experiment_directives(driver.as_ref(), &applications);
         self.work_db.record_launch_evidence(
             &crate::work::LaunchEvidenceInput::builder()
@@ -1186,7 +1185,7 @@ impl HostAdapter for SshHostAdapter {
                 .prompt(&prompt_text)
                 .maybe_arms(evidence_arms.as_deref())
                 .applications(&applications)
-                .instruction_payloads(&instruction_payloads)
+                .instruction_payloads(&[])
                 .experiment_directives(&experiment_directives)
                 .transport("ssh")
                 .build(),

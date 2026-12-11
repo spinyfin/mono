@@ -946,10 +946,6 @@ fn spawn_config_event_json(spawn: &boss_engine_effort::SpawnConfig) -> serde_jso
             .experiment_arms
             .as_deref()
             .and_then(|arms| serde_json::from_str::<serde_json::Value>(arms).ok()),
-        // Where a treated launch's terse-output directive was delivered
-        // (`instructions` or `prompt`); null when the launch carried no
-        // directive.
-        "worker_output_channel": spawn.worker_output_channel,
     })
 }
 

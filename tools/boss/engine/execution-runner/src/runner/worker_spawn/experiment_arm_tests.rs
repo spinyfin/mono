@@ -1043,7 +1043,6 @@ async fn retired_terse_arms_leave_every_driver_prompt_unchanged() {
     for slug in registry.slugs() {
         let untreated = compose_terse_for_driver(slug, None, workspace.path()).await;
         assert!(!untreated.prompt_text.contains(TERSE_RULE));
-        assert_eq!(untreated.spawn_config.worker_output_channel, None);
         for (key, reason) in [
             (TERSE_WORKER_OUTPUT_EXPERIMENT, "retired_restarted"),
             (TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, "retired_dropped"),
@@ -1052,7 +1051,6 @@ async fn retired_terse_arms_leave_every_driver_prompt_unchanged() {
                 let arms: ExperimentArmSet = [(key, arm)].into_iter().collect();
                 let composed = compose_terse_for_driver(slug, Some(arms.clone()), workspace.path()).await;
                 assert_eq!(composed.prompt_text, untreated.prompt_text, "{slug} {key} {arm:?}");
-                assert_eq!(composed.spawn_config.worker_output_channel, None);
                 assert_eq!(
                     composed.applications.get(key),
                     Some(&crate::work::TreatmentApplication::not_applied(reason))
@@ -1122,7 +1120,6 @@ async fn retired_terse_instructions_stop_old_arms_on_subsequent_launches() {
     .await
     .unwrap();
     assert_eq!(retry.prompt_text.matches(TERSE_RULE).count(), 0);
-    assert_eq!(retry.spawn_config.worker_output_channel, None);
     assert_eq!(
         retry.spawn_config.experiment_arms.as_deref(),
         Some(r#"{"terse_worker_output_instructions":"stopped"}"#)
@@ -1774,7 +1771,6 @@ async fn retired_delta_key_records_retirement_for_every_review_role() {
 
 #[tokio::test]
 async fn retired_standard_worker_prompt_view_omits_directive_and_records_retirement() {
-    use crate::driver::TERSE_WORKER_OUTPUT_DIRECTIVE;
     use crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT;
     use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
     use crate::work::LaunchEvidenceInput;
@@ -1825,7 +1821,7 @@ async fn retired_standard_worker_prompt_view_omits_directive_and_records_retirem
     assert_eq!(view.state, boss_protocol::LaunchPromptState::Recorded);
     let prompt = view.prompt.as_deref().expect("persisted prompt");
     assert!(
-        !prompt.contains(TERSE_WORKER_OUTPUT_DIRECTIVE),
+        !prompt.contains("**Do not narrate between tool calls.**"),
         "retired treatment must not insert a directive"
     );
     let summary = view.launch.expect("launch summary");
@@ -1881,7 +1877,7 @@ async fn retired_standard_worker_prompt_view_omits_directive_and_records_retirem
             .prompt
             .as_deref()
             .expect("control prompt")
-            .contains(TERSE_WORKER_OUTPUT_DIRECTIVE)
+            .contains("**Do not narrate between tool calls.**")
     );
     let control_outcome =
         &control_view.launch.expect("control summary").applications[TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT];

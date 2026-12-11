@@ -219,24 +219,6 @@ twin_test(
     ],
 )
 
-# Network-free parse and append-contract check against the installed Grok.
-twin_test(
-    name = "grok_cli_flags_live_test",
-    size = "small",
-    timeout = "moderate",
-    args = ["conformance::version_pin::inline_rules_still_parse_and_append_on_installed_grok"],
-    binary = ":engine_lib_test",
-    data = ["@host_grok//:grok"],
-    env = {
-        "BOSS_GROK_BIN": "$(rootpath @host_grok//:grok)",
-        "BOSS_REQUIRE_GROK_CLI": "1",
-    },
-    tags = [
-        "manual",
-        "no-remote-exec",
-    ],
-)
-
 # Reuses :engine_lib_test's compiled binary (no extra rustc or Clippy action).
 # Keep this a twin_test: a separate `rust_test(crate = ":runtime")` would
 # compile the whole engine crate a second time, and the Clippy aspect in
