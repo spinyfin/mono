@@ -89,21 +89,8 @@ pub(super) fn rebase_at(
     }
     let (remote, owner_repo) = super::reset::resolve_github_remote_for_workspace(runner, database_path, cwd)?;
     let base = if let Some(pr) = pr {
-        runner.run(&RealCommandRunner::invocation(
-            cwd,
-            "gh",
-            &[
-                "pr",
-                "view",
-                &pr.to_string(),
-                "-R",
-                &owner_repo,
-                "--json",
-                "baseRefName",
-                "--jq",
-                ".baseRefName",
-            ],
-        ))?
+        let pr = super::gh_pr::fetch_pr_json(runner, cwd, &owner_repo, pr)?;
+        pr["base"]["ref"].as_str().unwrap_or_default().to_owned()
     } else {
         base.unwrap_or_default().to_owned()
     };
