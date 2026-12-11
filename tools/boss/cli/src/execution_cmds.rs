@@ -10,7 +10,7 @@ pub(crate) enum ExecutionCommand {
 
 #[derive(Debug, Args)]
 #[command(
-    after_help = "Filters combine with AND; repeated or comma-separated values combine with OR.\nUse '(unset)' for missing values. Driver is recorded when allocated, including runs that fail before the first turn. Model and effort are recorded at launch; reasoning is the current task setting.\nExamples:\n  boss execution list --created-via progression_sweep --status queued,ready,waiting_dependency,claimed,running --group-by status,dispatch_wait_reason\n  boss execution list --since 3d --group-by reasoning,model --json"
+    after_help = "Filters combine with AND; repeated or comma-separated values combine with OR.\nUse '(unset)' for missing values. Driver is recorded when allocated, including runs that fail before the first turn. Model and work-item effort are recorded at launch; effort value is the driver-level value frozen at launch; reasoning is the current task setting.\nExamples:\n  boss execution list --created-via progression_sweep --status queued,ready,waiting_dependency,claimed,running --group-by status,dispatch_wait_reason\n  boss execution list --since 3d --group-by reasoning,model --json\n  boss execution list --effort-value high,xhigh,max --group-by effort_value"
 )]
 pub(crate) struct ExecutionListArgs {
     #[arg(long, value_delimiter = ',')]
@@ -28,6 +28,11 @@ pub(crate) struct ExecutionListArgs {
     reasoning: Vec<String>,
     #[arg(long, value_delimiter = ',')]
     effort: Vec<String>,
+    /// Driver-level reasoning effort at launch (e.g. low, medium, high,
+    /// xhigh, max, default, none, unknown). Distinct from --effort, which
+    /// filters the work-item size label.
+    #[arg(long, value_delimiter = ',')]
+    effort_value: Vec<String>,
     /// Inclusive creation-time bound: RFC3339 or duration ago (24h, 3d).
     #[arg(long)]
     since: Option<String>,
@@ -37,7 +42,8 @@ pub(crate) struct ExecutionListArgs {
     /// Case-sensitive literal substring of execution or run error text.
     #[arg(long)]
     error_match: Option<String>,
-    /// status, dispatch_wait_reason, progression_disposition, model, driver, reasoning, effort.
+    /// status, dispatch_wait_reason, progression_disposition, model, driver,
+    /// reasoning, effort, effort_value.
     #[arg(long, value_delimiter = ',')]
     group_by: Vec<ExecutionQueryDimension>,
 }
@@ -57,6 +63,7 @@ impl ExecutionListArgs {
             .model(self.model)
             .reasoning(self.reasoning)
             .effort(self.effort)
+            .effort_value(self.effort_value)
             .maybe_since_epoch_s(since)
             .maybe_product(self.product)
             .maybe_error_match(self.error_match)
@@ -93,6 +100,8 @@ fn table(result: &ExecutionQueryResult) -> Table {
             "Model",
             "Reasoning",
             "Effort",
+            "Effort value",
+            "Effort source",
             "Last error",
         ]);
         for row in &result.rows {
@@ -110,6 +119,8 @@ fn table(result: &ExecutionQueryResult) -> Table {
                 value(&row.model),
                 value(&row.reasoning),
                 value(&row.effort),
+                value(&row.effort_value),
+                value(&row.effort_source),
                 value(&row.last_error),
             ]);
         }
@@ -128,4 +139,32 @@ fn table(result: &ExecutionQueryResult) -> Table {
         }
     }
     table
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execution_list_parses_effort_value_filter_and_group_by() {
+        let cli = crate::commands::Cli::try_parse_from([
+            "boss",
+            "execution",
+            "list",
+            "--effort-value",
+            "high,none",
+            "--group-by",
+            "effort_value",
+        ])
+        .unwrap();
+        let crate::commands::Commands::Execution {
+            command: ExecutionCommand::List(args),
+        } = cli.command
+        else {
+            panic!("expected execution list");
+        };
+        let query = args.into_query().unwrap();
+        assert_eq!(query.effort_value, ["high", "none"]);
+        assert_eq!(query.group_by, [ExecutionQueryDimension::EffortValue]);
+    }
 }

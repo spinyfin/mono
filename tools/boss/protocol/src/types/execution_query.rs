@@ -12,10 +12,13 @@ pub enum ExecutionQueryDimension {
     Driver,
     Reasoning,
     Effort,
+    /// Driver-level reasoning effort actually used at launch. Distinct from
+    /// `Effort`, which is the work-item size label.
+    EffortValue,
 }
 
 impl ExecutionQueryDimension {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Status,
         Self::DispatchWaitReason,
         Self::ProgressionDisposition,
@@ -23,6 +26,7 @@ impl ExecutionQueryDimension {
         Self::Driver,
         Self::Reasoning,
         Self::Effort,
+        Self::EffortValue,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -34,6 +38,7 @@ impl ExecutionQueryDimension {
             Self::Driver => "driver",
             Self::Reasoning => "reasoning",
             Self::Effort => "effort",
+            Self::EffortValue => "effort_value",
         }
     }
 }
@@ -77,6 +82,11 @@ pub struct ExecutionQuery {
     /// Recorded execution effort, frozen at launch, never inferred from current policy.
     #[builder(default)]
     pub effort: Vec<String>,
+    /// Driver-level reasoning effort the execution was launched with. Use
+    /// `none` for drivers without an effort knob and `unknown` for a historical
+    /// launch whose exact value was not recorded.
+    #[builder(default)]
+    pub effort_value: Vec<String>,
     pub since_epoch_s: Option<i64>,
     /// Product slug or canonical product id.
     pub product: Option<String>,
@@ -105,6 +115,12 @@ pub struct ExecutionQueryRow {
     pub model: Option<String>,
     pub reasoning: Option<String>,
     pub effort: Option<String>,
+    /// Driver-level reasoning effort the execution was launched with.
+    /// `Some("none")` means no effort knob; `Some("unknown")` means exact
+    /// launch-time evidence was unavailable.
+    pub effort_value: Option<String>,
+    /// Provenance of [`Self::effort_value`].
+    pub effort_source: Option<String>,
     pub last_error: Option<String>,
 }
 

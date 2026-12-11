@@ -1738,7 +1738,8 @@ pub(super) fn query_coordinator_cost_records(
                 cache_creation_tokens, cache_read_tokens,
                 agent_active_ms, usage_unavailable,
                 cache_creation_5m_tokens, cache_creation_1h_tokens,
-                launched_model, rounds, compactions, inbound_turns, kind
+                launched_model, rounds, compactions, inbound_turns, kind,
+                effort_value, effort_source
          FROM coordinator_usage_slices
          WHERE bucket_start_epoch_s >= ?1 AND bucket_start_epoch_s < ?2
            AND (
@@ -1792,6 +1793,8 @@ fn map_cost_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
         execution_model: row.get(15)?,
         reasoning: None,
         effort_level: None,
+        effort_value: row.get(20)?,
+        effort_source: row.get(21)?,
         input_tokens: row.get(7)?,
         output_tokens: row.get(8)?,
         cache_creation_tokens: row.get(9)?,
@@ -1822,7 +1825,7 @@ pub(super) fn query_coordinator_usage_records(
                 cache_creation_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens,
                 cache_read_tokens, rounds, agent_active_ms, usage_unavailable,
                 bucket_start_epoch_s, peak_context_tokens, compactions, inbound_turns,
-                experiment_arms, kind
+                experiment_arms, kind, effort_value, effort_source
          FROM coordinator_usage_slices
          WHERE bucket_start_epoch_s >= ?1 AND bucket_start_epoch_s < ?2
          ORDER BY bucket_start_epoch_s ASC, id ASC",
@@ -1886,6 +1889,8 @@ fn map_usage_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
         driver,
         execution_model: launched_model,
         execution_effort: None,
+        execution_effort_value: row.get(26)?,
+        execution_effort_source: row.get(27)?,
         execution_run_done_outcome: None,
         execution_error_text: None,
         execution_abandon_reason: None,

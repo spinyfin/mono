@@ -31,6 +31,40 @@ pub const DRIVER_SLUG_KIRO: &str = "kiro";
 /// Canonical credit unit string for Kiro runs.
 pub const PROVIDER_CREDIT_UNIT_KIRO: &str = "kiro_credit";
 
+/// Explicit report value for a driver/model that has no reasoning-effort knob.
+pub const EFFORT_VALUE_NONE: &str = "none";
+/// Explicit report value for a run whose launch-time effort was not recorded
+/// and cannot be reconstructed exactly.
+pub const EFFORT_VALUE_UNKNOWN: &str = "unknown";
+/// Launch-time provenance value written when the driver or model has no
+/// reasoning-effort knob.
+pub const EFFORT_SOURCE_NO_EFFORT_KNOB: &str = "no_effort_knob";
+/// Explicit report provenance for a run whose launch-time effort source is
+/// unavailable.
+pub const EFFORT_SOURCE_UNKNOWN: &str = "unknown";
+
+/// The driver-level effort value to show for one run. `None` in storage means
+/// either “no effort knob” (when its source says so) or “unknown”; it must never
+/// be filled in from the work-item effort level.
+pub fn reported_effort_value(value: Option<&str>, source: Option<&str>) -> String {
+    if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
+        value.to_owned()
+    } else if source == Some(EFFORT_SOURCE_NO_EFFORT_KNOB) {
+        EFFORT_VALUE_NONE.to_owned()
+    } else {
+        EFFORT_VALUE_UNKNOWN.to_owned()
+    }
+}
+
+/// The launch-time effort provenance to show for one run.
+pub fn reported_effort_source(source: Option<&str>) -> String {
+    source
+        .map(str::trim)
+        .filter(|source| !source.is_empty())
+        .unwrap_or(EFFORT_SOURCE_UNKNOWN)
+        .to_owned()
+}
+
 fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }
@@ -289,7 +323,8 @@ pub struct TaskCostReport {
 /// Output shape for `boss cost window` — cost recorded in
 /// `[since_epoch_s, until_epoch_s)`, broken down by the dimensions
 /// that proved decision-relevant in practice: execution kind, model,
-/// reasoning mode, and effort level.
+/// reasoning mode, work-item effort level, and the driver-level effort value
+/// actually used at launch.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct WindowCostReport {
@@ -297,6 +332,11 @@ pub struct WindowCostReport {
     #[builder(default)]
     pub by_driver: Vec<CostBucket>,
     pub by_effort_level: Vec<CostBucket>,
+    /// Driver-level reasoning effort the execution was launched with. These
+    /// are launch-time values, not the work item's current effort level.
+    #[serde(default)]
+    #[builder(default)]
+    pub by_effort_value: Vec<CostBucket>,
     pub by_kind: Vec<CostBucket>,
     pub by_model: Vec<CostBucket>,
     pub by_reasoning: Vec<CostBucket>,
@@ -340,6 +380,18 @@ pub struct CostTopRow {
     pub total_tokens: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_level: Option<String>,
+    /// Driver-level reasoning effort the execution was launched with
+    /// (`low`/`medium`/`high`/`xhigh`/`max`/`default`). `Some("none")`
+    /// means the driver or model has no effort knob; `Some("unknown")`
+    /// means a historical launch could not be reconstructed exactly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_value: Option<String>,
+    /// Which launch-time path selected [`Self::effort_value`] (for example
+    /// `effort_level`, `design_xhigh_override`, `review_profile`,
+    /// `driver_default`, or `no_effort_knob`). `Some("unknown")` when no
+    /// exact provenance is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_source: Option<String>,
     /// Driver slug the run's execution launched under (or resolved to when the
     /// launch tuple was empty); `None` when it was never recorded and could not
     /// be resolved.
@@ -413,6 +465,12 @@ pub struct CostCreditTopRow {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_level: Option<String>,
+    /// As [`CostTopRow::effort_value`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_value: Option<String>,
+    /// As [`CostTopRow::effort_source`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_epoch_s: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1537,5 +1595,25 @@ mod work_item_cost_wire_tests {
         assert_eq!(with_driver_json["driver"], "codex");
         assert_eq!(with_driver_json["input_convention"], "gross");
         assert_eq!(with_driver_json["caveats"][0]["code"], "gross_input");
+    }
+}
+
+#[cfg(test)]
+mod effort_reporting_tests {
+    use super::*;
+
+    #[test]
+    fn report_effort_values_keep_none_and_unknown_distinct() {
+        assert_eq!(reported_effort_value(Some("high"), Some("effort_level")), "high");
+        assert_eq!(
+            reported_effort_value(None, Some(EFFORT_SOURCE_NO_EFFORT_KNOB)),
+            EFFORT_VALUE_NONE
+        );
+        assert_eq!(reported_effort_value(None, None), EFFORT_VALUE_UNKNOWN);
+        assert_eq!(
+            reported_effort_source(Some(EFFORT_SOURCE_NO_EFFORT_KNOB)),
+            EFFORT_SOURCE_NO_EFFORT_KNOB
+        );
+        assert_eq!(reported_effort_source(None), EFFORT_SOURCE_UNKNOWN);
     }
 }

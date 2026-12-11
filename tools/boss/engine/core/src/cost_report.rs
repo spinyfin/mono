@@ -674,6 +674,7 @@ pub fn build_window_cost_report(
     let mut by_model: BTreeMap<String, RunFold> = BTreeMap::new();
     let mut by_reasoning: BTreeMap<String, RunFold> = BTreeMap::new();
     let mut by_effort_level: BTreeMap<String, RunFold> = BTreeMap::new();
+    let mut by_effort_value: BTreeMap<String, RunFold> = BTreeMap::new();
 
     for record in records {
         if is_event_only_coordinator_record(record) {
@@ -714,11 +715,23 @@ pub fn build_window_cost_report(
             want_usd,
             &mut gaps,
         );
+        fold_record(
+            by_effort_value
+                .entry(boss_protocol::reported_effort_value(
+                    record.effort_value.as_deref(),
+                    record.effort_source.as_deref(),
+                ))
+                .or_default(),
+            record,
+            want_usd,
+            &mut gaps,
+        );
     }
 
     WindowCostReport::builder()
         .by_driver(finish_buckets(by_driver))
         .by_effort_level(finish_buckets(by_effort_level))
+        .by_effort_value(finish_buckets(by_effort_value))
         .by_kind(finish_buckets(by_kind))
         .by_model(finish_buckets(by_model))
         .by_reasoning(finish_buckets(by_reasoning))
@@ -822,6 +835,11 @@ pub fn build_top_cost_report(
                 .maybe_driver(record.driver.clone())
                 .maybe_model(record.model.clone())
                 .maybe_effort_level(record.effort_level.clone())
+                .effort_value(boss_protocol::reported_effort_value(
+                    record.effort_value.as_deref(),
+                    record.effort_source.as_deref(),
+                ))
+                .effort_source(boss_protocol::reported_effort_source(record.effort_source.as_deref()))
                 .maybe_started_at_epoch_s(record.started_at_epoch_s)
                 .maybe_provider_credits(wire_credits(record))
                 .maybe_unpriceable_cause(unpriceable_cause)
@@ -858,6 +876,11 @@ pub fn build_top_cost_report(
                         .any(Option::is_none),
                 )
                 .maybe_effort_level(record.effort_level.clone())
+                .effort_value(boss_protocol::reported_effort_value(
+                    record.effort_value.as_deref(),
+                    record.effort_source.as_deref(),
+                ))
+                .effort_source(boss_protocol::reported_effort_source(record.effort_source.as_deref()))
                 .maybe_driver(record.driver.clone())
                 .caveats(record_caveats(record, usd))
                 .input_convention(input_convention(record_driver_slug(record)))
@@ -2210,5 +2233,58 @@ mod tests {
         assert_eq!(weekly.start_used_percent, 3.0);
         assert_eq!(weekly.end_used_percent, 4.0);
         assert_eq!(weekly.tokens.total_tokens, 500);
+    }
+}
+
+#[cfg(test)]
+mod effort_value_report_tests {
+    use super::*;
+
+    fn run_with_effort(run_id: &str, value: Option<&str>, source: Option<&str>, input: i64) -> CostRunRecord {
+        let mut record = CostRunRecord::builder()
+            .run_id(run_id)
+            .execution_id(run_id)
+            .work_item_id("task_1")
+            .work_item_name("Fix cursor flicker")
+            .execution_kind("chore_implementation")
+            .execution_status("completed")
+            .run_status("completed")
+            .created_at_epoch_s(1_800_000_000)
+            .effort_level("medium")
+            .input_tokens(input)
+            .output_tokens(0)
+            .cache_creation_tokens(0)
+            .cache_read_tokens(0)
+            .build();
+        record.effort_value = value.map(str::to_owned);
+        record.effort_source = source.map(str::to_owned);
+        record
+    }
+
+    #[test]
+    fn cost_outputs_show_launch_effort_value_none_and_unknown_distinctly() {
+        let records = vec![
+            run_with_effort("run-high", Some("high"), Some("effort_level"), 100),
+            run_with_effort("run-no-knob", None, Some("no_effort_knob"), 50),
+            run_with_effort("run-unknown", None, None, 25),
+        ];
+        let window = build_window_cost_report(0, 10, &records, false, 0);
+        let labels: std::collections::BTreeMap<_, _> = window
+            .by_effort_value
+            .iter()
+            .map(|bucket| (bucket.label.as_str(), bucket.measurement.runs_total))
+            .collect();
+        assert_eq!(labels, [("high", 1), ("none", 1), ("unknown", 1)].into());
+
+        let top = build_top_cost_report(0, 10, 10, &records, false, 0);
+        let row = top.rows.iter().find(|row| row.run_id == "run-high").unwrap();
+        assert_eq!(row.effort_value.as_deref(), Some("high"));
+        assert_eq!(row.effort_source.as_deref(), Some("effort_level"));
+        let row = top.rows.iter().find(|row| row.run_id == "run-no-knob").unwrap();
+        assert_eq!(row.effort_value.as_deref(), Some("none"));
+        assert_eq!(row.effort_source.as_deref(), Some("no_effort_knob"));
+        let row = top.rows.iter().find(|row| row.run_id == "run-unknown").unwrap();
+        assert_eq!(row.effort_value.as_deref(), Some("unknown"));
+        assert_eq!(row.effort_source.as_deref(), Some("unknown"));
     }
 }

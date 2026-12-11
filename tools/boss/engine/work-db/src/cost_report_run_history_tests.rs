@@ -368,7 +368,8 @@ fn cost_row_mapping_preserves_every_owned_field_and_null() {
         .query_row(
             "SELECT 'run-a', 'exec-a', 'task-a', 'Work name', 'task_implementation',
                     'completed', 'orphaned', 100, 42, 'model-a', 'high', 'medium',
-                    0, 11, 12, 5, 7, 13, 14, 99, 'grok', NULL, 2, 80, 60, 1, 'launch-model', 120",
+                    0, 11, 12, 5, 7, 13, 14, 99, 'grok', NULL, 2, 80, 60, 1, 'launch-model', 120,
+                    'high', 'effort_level'",
             [],
             map_cost_run_record,
         )
@@ -403,6 +404,8 @@ fn cost_row_mapping_preserves_every_owned_field_and_null() {
         .compactions(1)
         .execution_model("launch-model")
         .finished_at_epoch_s(120)
+        .effort_value("high")
+        .effort_source("effort_level")
         .build();
     assert_eq!(record, expected);
 
@@ -410,7 +413,8 @@ fn cost_row_mapping_preserves_every_owned_field_and_null() {
         .query_row(
             "SELECT 'run-a', 'exec-a', 'task-a', NULL, 'task_implementation',
                     'completed', 'orphaned', 100, NULL, NULL, NULL, NULL,
-                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL",
+                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                    NULL, NULL",
             [],
             map_cost_run_record,
         )

@@ -136,8 +136,13 @@ pub enum UsageDimension {
     Driver,
     /// The run's observed model, falling back to the execution's launched model.
     Model,
-    /// The execution's launched effort, falling back to the task's current setting.
+    /// The execution's launched work-item effort level (trivial/small/medium/large),
+    /// falling back to the task's current setting.
     Effort,
+    /// The driver-level reasoning effort the execution was launched with
+    /// (`low`/`medium`/`high`/`xhigh`/`max`/`default`), plus the explicit
+    /// `none` and `unknown` states. Never derived from `effort`.
+    EffortValue,
     /// The task's *current* reasoning setting; the launch tuple does not record it.
     Reasoning,
     TaskStatus,
@@ -150,7 +155,7 @@ pub enum UsageDimension {
 }
 
 impl UsageDimension {
-    pub const ALL: [UsageDimension; 16] = [
+    pub const ALL: [UsageDimension; 17] = [
         Self::Product,
         Self::Project,
         Self::TaskKind,
@@ -159,6 +164,7 @@ impl UsageDimension {
         Self::Driver,
         Self::Model,
         Self::Effort,
+        Self::EffortValue,
         Self::Reasoning,
         Self::TaskStatus,
         Self::ExecutionStatus,
@@ -179,6 +185,7 @@ impl UsageDimension {
             Self::Driver => "driver",
             Self::Model => "model",
             Self::Effort => "effort",
+            Self::EffortValue => "effort_value",
             Self::Reasoning => "reasoning",
             Self::TaskStatus => "task_status",
             Self::ExecutionStatus => "execution_status",
@@ -698,6 +705,14 @@ pub struct RunUsageRow {
     pub created_at_epoch_s: i64,
     pub host_id: String,
     pub input_convention: InputConvention,
+    /// Driver-level reasoning effort this run's execution launched with.
+    /// `Some("none")` means no effort knob; `Some("unknown")` means exact
+    /// launch-time evidence was unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_value: Option<String>,
+    /// Provenance of [`Self::effort_value`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_source: Option<String>,
     pub status: String,
     #[serde(default)]
     #[builder(default)]
@@ -794,7 +809,15 @@ pub struct ExecutionUsageNode {
     #[builder(default)]
     pub runs: Vec<RunUsageRow>,
     pub driver: Option<String>,
+    /// Work-item effort level recorded on the execution at launch
+    /// (trivial/small/medium/large), not the driver-level effort value.
     pub effort_launched: Option<String>,
+    /// Driver-level reasoning effort the execution launched with.
+    /// `Some("none")` means no effort knob; `Some("unknown")` means exact
+    /// launch-time evidence was unavailable.
+    pub effort_value: Option<String>,
+    /// Provenance of [`Self::effort_value`].
+    pub effort_source: Option<String>,
     pub finished_at_epoch_s: Option<i64>,
     pub host_id: Option<String>,
     pub model_launched: Option<String>,

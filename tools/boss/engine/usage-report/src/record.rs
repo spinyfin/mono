@@ -125,6 +125,12 @@ pub struct UsageRunRecord {
     pub execution_model: Option<String>,
     /// `work_executions.effort_level`: the effort the execution launched with.
     pub execution_effort: Option<String>,
+    /// `work_executions.effort_value`: the driver-level reasoning effort the
+    /// execution launched with, before report-level "none"/"unknown" labels.
+    pub execution_effort_value: Option<String>,
+    /// `work_executions.effort_source`: provenance of
+    /// `execution_effort_value`, including `no_effort_knob`.
+    pub execution_effort_source: Option<String>,
     /// `work_executions.run_done_outcome`: typed worker done-declaration
     /// outcome (`delivered`, `no_changes_needed`, `blocked`), when declared.
     pub execution_run_done_outcome: Option<String>,
@@ -220,6 +226,8 @@ pub struct UsageDurationExecutionRecord {
     pub driver: RecordedDriver,
     pub execution_model: Option<String>,
     pub execution_effort: Option<String>,
+    pub execution_effort_value: Option<String>,
+    pub execution_effort_source: Option<String>,
     pub execution_run_done_outcome: Option<String>,
     pub execution_error_text: Option<String>,
     pub execution_abandon_reason: Option<String>,
@@ -296,6 +304,10 @@ pub struct UsageExecutionRecord {
     pub execution_model: Option<String>,
     /// `work_executions.effort_level`: the effort the execution launched with.
     pub execution_effort: Option<String>,
+    /// As [`UsageRunRecord::execution_effort_value`].
+    pub execution_effort_value: Option<String>,
+    /// As [`UsageRunRecord::execution_effort_source`].
+    pub execution_effort_source: Option<String>,
     /// As [`UsageRunRecord::execution_run_done_outcome`].
     pub execution_run_done_outcome: Option<String>,
     /// As [`UsageRunRecord::execution_error_text`].
@@ -341,6 +353,8 @@ impl TryFrom<UsageDurationExecutionRecord> for UsageExecutionRecord {
             driver: record.driver,
             execution_model: record.execution_model,
             execution_effort: record.execution_effort,
+            execution_effort_value: record.execution_effort_value,
+            execution_effort_source: record.execution_effort_source,
             execution_run_done_outcome: record.execution_run_done_outcome,
             execution_error_text: record.execution_error_text,
             execution_abandon_reason: record.execution_abandon_reason,

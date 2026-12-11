@@ -274,6 +274,13 @@ pub(super) fn print_window_cost_report(report: &WindowCostReport, tz: &DisplayTz
             "these labels reflect each work item's current setting, not necessarily the setting in force when a run executed.",
         ),
     );
+    print_cost_buckets(
+        "BY EFFORT VALUE",
+        &report.by_effort_value,
+        Some(
+            "driver-level reasoning effort frozen at launch; none means the driver has no effort knob, unknown means exact launch evidence was unavailable.",
+        ),
+    );
 }
 
 #[cfg(test)]

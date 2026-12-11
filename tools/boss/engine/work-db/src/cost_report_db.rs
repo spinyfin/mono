@@ -107,7 +107,9 @@ pub(crate) const COST_RECORD_COLUMNS: &str = "
     wr.first_call_context_tokens,
     wr.compactions,
     we.model,
-    CAST(wr.finished_at AS INTEGER)
+    CAST(wr.finished_at AS INTEGER),
+    we.effort_value,
+    we.effort_source
 ";
 
 pub(crate) fn map_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
@@ -143,15 +145,17 @@ pub(crate) fn map_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> 
         pipeline_stage: None,
         provider_credits: None,
         finished_at_epoch_s: row.get(27)?,
+        effort_value: row.get(28)?,
+        effort_source: row.get(29)?,
     })
 }
 
 /// Reads stage provenance appended immediately after `COST_RECORD_COLUMNS`
-/// (column 28 = `review_role`, column 29 = `created_via`).
+/// (column 30 = `review_role`, column 31 = `created_via`).
 pub(crate) fn map_staged_cost_run_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
     let mut run = map_cost_run_record(row)?;
-    let role = row.get_ref(28)?.as_str_or_null()?;
-    let created_via = row.get_ref(29)?.as_str_or_null()?;
+    let role = row.get_ref(30)?.as_str_or_null()?;
+    let created_via = row.get_ref(31)?.as_str_or_null()?;
     run.pipeline_stage = Some(boss_usage_report::pipeline_stage_of(&run.execution_kind, role, created_via).to_owned());
     Ok(run)
 }
@@ -266,7 +270,9 @@ static USAGE_RUN_COLUMNS: LazyLock<String> = LazyLock::new(|| {
          ORDER BY a.id DESC
          LIMIT 1
     ) END,
-    {launch_failed}
+    {launch_failed},
+    we.effort_value,
+    we.effort_source
 "
     )
 });
@@ -318,6 +324,8 @@ fn map_usage_run_record(row: &Row) -> rusqlite::Result<UsageRunRecord> {
         execution_error_text: row.get(37)?,
         execution_abandon_reason: row.get(38)?,
         execution_launch_failed: row.get::<_, i64>(39)? != 0,
+        execution_effort_value: row.get(40)?,
+        execution_effort_source: row.get(41)?,
         first_call_context_tokens: row.get(28)?,
         first_call_cache_write_tokens: row.get(29)?,
         peak_context_tokens: row.get(30)?,
@@ -489,7 +497,9 @@ static USAGE_EXECUTION_COLUMNS: LazyLock<String> = LazyLock::new(|| {
          ORDER BY a.id DESC
          LIMIT 1
     ) END,
-    {launch_failed}
+    {launch_failed},
+    we.effort_value,
+    we.effort_source
 "
     )
 });
@@ -517,6 +527,8 @@ fn map_duration_execution_record(row: &Row) -> rusqlite::Result<UsageDurationExe
         experiment_arms: row.get(12)?,
         review_member_role: row.get(13)?,
         owning_task_id: row.get(14)?,
+        execution_effort_value: row.get(19)?,
+        execution_effort_source: row.get(20)?,
     })
 }
 
