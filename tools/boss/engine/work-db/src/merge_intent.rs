@@ -677,6 +677,20 @@ impl MergeIntentCiFixDecline {
     }
 }
 
+/// `RemovedFromMergeQueueEvent.reason` values whose cause the engine fixes
+/// itself, so the person's standing merge request survives the departure.
+/// Every other reason ends the request.
+pub const MERGE_QUEUE_ENGINE_FIXABLE_REASONS: &[&str] = &["failed_checks", "merge_conflict"];
+
+/// Whether a merge-queue dequeue reason leaves the standing request in
+/// place. GitHub's `reason` is a free-form string, so anything outside
+/// [`MERGE_QUEUE_ENGINE_FIXABLE_REASONS`] is a genuine removal.
+pub fn merge_queue_reason_keeps_request(reason: &str) -> bool {
+    MERGE_QUEUE_ENGINE_FIXABLE_REASONS
+        .iter()
+        .any(|engine_fixable| reason.eq_ignore_ascii_case(engine_fixable))
+}
+
 /// What a merge-queue departure meant for the standing request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeQueueDeparture {
@@ -1107,7 +1121,7 @@ impl WorkDb {
                 params![intent.id, event_created_at.to_string()],
             )?;
             MergeQueueDeparture::Standing
-        } else if queue_reason.eq_ignore_ascii_case("merge_conflict") {
+        } else if merge_queue_reason_keeps_request(&reason) {
             MergeQueueDeparture::Standing
         } else {
             let end = MergeIntentEnd {
