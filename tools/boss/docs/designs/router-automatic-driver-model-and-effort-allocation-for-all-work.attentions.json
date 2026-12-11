@@ -22,5 +22,10 @@
     "question_type": "yes_no",
     "prompt": "Should post-merge review, automation triage and progression be treated as background work, which runs only when a driver has spare capacity and waits otherwise (recommended)? Today the queue treats them like new work. No means they compete with new implementation work for paced capacity.",
     "anchor": "risks--open-questions"
+  },
+  {
+    "question_type": "yes_no",
+    "prompt": "When a driver's included plan budget runs out (for example Claude's weekly limit), should Boss stop starting new work on it rather than let that work run on paid extra usage or overage credits, until you turn paid use on for that driver (recommended)? Yes means work that only Claude can do today, such as the review supervisor and some CI and merge-conflict repair jobs, waits for the reset, and nothing is billed beyond your plan without your switch. No means the switch starts on for Claude, so that finishing work keeps running at extra-usage prices, bounded only by the spend limit on your Claude account.",
+    "anchor": "risks--open-questions"
   }
 ]
