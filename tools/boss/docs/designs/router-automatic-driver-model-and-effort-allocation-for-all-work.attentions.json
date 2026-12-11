@@ -1,0 +1,26 @@
+[
+  {
+    "question_type": "multiple_choice",
+    "prompt": "An open pull request (mono#4214) adds per-driver concurrency caps and a quota burn estimator that overlap this design's capacity model. Its caps use constants that were not set from recorded traffic, and it adds a per-driver override menu. What should happen to it?",
+    "choices": [
+      "Close it; the router work lifts its burn estimator into the new router crate (recommended)",
+      "Merge it first for relief while the router only observes; the router later reuses its estimator and replaces its caps"
+    ],
+    "anchor": "risks--open-questions"
+  },
+  {
+    "question_type": "yes_no",
+    "prompt": "When every driver that could run a piece of new work is being paced to protect its quota, should that work wait at its normal model tier (recommended), rather than start sooner on a cheaper tier? Yes means it waits and no tier changes without a measured trial. No means a later design adds a step-down rule, which changes quality without measurement.",
+    "anchor": "risks--open-questions"
+  },
+  {
+    "question_type": "yes_no",
+    "prompt": "When only one review driver can launch (the others are out of quota or failing), should a pull request review go ahead with a single reviewer and no supervisor (recommended), rather than wait for a second driver? Yes keeps finishing work moving with a reduced review that is recorded and visible; it can still be turned off later with the `router_single_reviewer` flag. No means reviews, and everything that needs one, wait until a second driver returns.",
+    "anchor": "risks--open-questions"
+  },
+  {
+    "question_type": "yes_no",
+    "prompt": "Should post-merge review, automation triage and progression be treated as background work, which runs only when a driver has spare capacity and waits otherwise (recommended)? Today the queue treats them like new work. No means they compete with new implementation work for paced capacity.",
+    "anchor": "risks--open-questions"
+  }
+]
