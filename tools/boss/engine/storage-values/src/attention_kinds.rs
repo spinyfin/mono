@@ -725,7 +725,9 @@ mod tests {
             ENGINE_HEALTH_COORDINATOR_RESTART_CHURN_ATTENTION_KIND,
             ENGINE_HEALTH_TMUX_ATTENTION_KIND,
         ];
+        let mut seen = std::collections::HashSet::new();
         for kind in declared {
+            assert!(seen.insert(kind), "attention kind {kind} is listed twice");
             assert!(lifecycle_for(kind).is_some(), "attention kind {kind} has no lifecycle");
         }
         // `driver_credentials_unavailable` is declared in work-db, not this crate.
