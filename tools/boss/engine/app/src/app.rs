@@ -125,6 +125,7 @@ mod ideas;
 pub mod isolation;
 mod launch_environment;
 mod live_status;
+mod live_worker_board_projection;
 mod live_worker_broadcast;
 mod metrics;
 #[cfg(test)]
@@ -915,6 +916,11 @@ struct ServerState {
     work_revision: Arc<AtomicU64>,
     #[builder(default)]
     work_tree_loads: work_tree_loads::WorkTreeLoads,
+    /// In-memory projection of the database inputs a live-worker board
+    /// snapshot needs. Invalidated by the shared write connection's row
+    /// observer; see `live_worker_board_projection`.
+    #[builder(default)]
+    live_worker_board_projection: live_worker_board_projection::LiveWorkerBoardProjection,
     /// Pid of the process the engine trusts as the macOS app — must
     /// match a session's `peer_pid` for `RegisterAppSession` to
     /// succeed. `None` only in tests; production seeds this from
@@ -1260,6 +1266,12 @@ impl ServerState {
                 .with_engine_build_identity(boss_engine_runtime::build_info::build_identity()),
         );
         timeline.mark("work_db_open");
+        // Attach before any other subsystem can write through this handle:
+        // the projection must observe every write that changes a snapshot
+        // input. Failure is fatal because a snapshot would otherwise serve
+        // stale inputs with no way to notice.
+        let live_worker_board_projection = live_worker_board_projection::LiveWorkerBoardProjection::default();
+        live_worker_board_projection.attach(&work_db)?;
         let anthropic_api_key = cfg.anthropic_api_key();
         // A cube that cannot resolve is a distinct, loud failure: log it and
         // surface it in the health report rather than letting it masquerade
@@ -1841,6 +1853,7 @@ impl ServerState {
                     boss_engine_runtime::syspolicyd_monitor::SyspolicydHealth::new(),
                 ))
                 .work_revision(work_revision)
+                .live_worker_board_projection(live_worker_board_projection)
                 .app_pid(StdMutex::new(app_pid))
                 .boss_pid(StdMutex::new(None))
                 .app_session(Arc::new(Mutex::new(None)))

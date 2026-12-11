@@ -5,7 +5,7 @@ use std::{
     future::Future,
     panic::Location,
     rc::Rc,
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, OnceLock, Weak},
     time::{Duration, Instant},
 };
 
@@ -376,6 +376,59 @@ pub(super) fn install_read_observer(conn: &rusqlite::Connection) {
     read_volume::install(conn);
 }
 
+/// A same-connection row-write observer. The engine's in-memory live-worker
+/// board projection uses it to invalidate cached inputs from the write that
+/// changed them, so a snapshot never has to poll the database for freshness.
+///
+/// The callback runs synchronously on the writing thread, before the write
+/// commits. It must therefore be cheap and must not execute SQL; bumping an
+/// in-memory epoch is the intended use. A rolled-back write conservatively
+/// invalidates too, which only costs a recompute.
+pub type DataChangeObserver = dyn Fn(&str) + Send + Sync + 'static;
+
+/// Observers are keyed by the SQLite connection handle the update hook belongs
+/// to. Weak references keep a dropped engine's projection from being retained
+/// by the registry; the projection owns the strong observer reference.
+static DATA_CHANGE_OBSERVERS: LazyLock<Mutex<HashMap<usize, Weak<DataChangeObserver>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The tables an observer is interested in. Registered once by the engine
+/// before any writes; a write to any other table skips the registry entirely.
+static OBSERVED_TABLES: OnceLock<&'static [&'static str]> = OnceLock::new();
+
+/// Restrict observer callbacks to `tables`. The first registration wins; the
+/// engine has one projection with one table set.
+pub fn observe_tables(tables: &'static [&'static str]) {
+    let _ = OBSERVED_TABLES.set(tables);
+}
+
+fn should_notify(table: &str) -> bool {
+    OBSERVED_TABLES.get().is_none_or(|tables| tables.contains(&table))
+}
+
+/// Install `observer` for the connection's row-write hook, replacing any
+/// previous observer on that connection. The caller keeps `observer` alive.
+pub fn set_data_change_observer(conn: &rusqlite::Connection, observer: Arc<DataChangeObserver>) {
+    // SAFETY: the handle is only used as an identity key; the update hook
+    // registered by `install_update_observer` receives the same value.
+    let id = unsafe { conn.handle() } as usize;
+    DATA_CHANGE_OBSERVERS
+        .lock()
+        .expect("data change observer registry poisoned")
+        .insert(id, Arc::downgrade(&observer));
+}
+
+fn notify_data_changed(id: usize, table: &str) {
+    let observer = DATA_CHANGE_OBSERVERS
+        .lock()
+        .expect("data change observer registry poisoned")
+        .get(&id)
+        .and_then(Weak::upgrade);
+    if let Some(observer) = observer {
+        observer(table);
+    }
+}
+
 /// Called once a write actually changes a row, including autocommit writes
 /// that may still be executing when another connection reports BUSY.
 pub(super) fn install_update_observer(conn: &rusqlite::Connection) {
@@ -383,12 +436,15 @@ pub(super) fn install_update_observer(conn: &rusqlite::Connection) {
     // SAFETY: callbacks run synchronously on this connection's thread. The
     // progress callback only inspects transaction state; it never executes SQL.
     let id = unsafe { conn.handle() } as usize;
-    conn.update_hook(Some(move |_: rusqlite::hooks::Action, _: &str, _: &str, _: i64| {
+    conn.update_hook(Some(move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
         ACTIVE.with_borrow(|active| {
             if let Some(observation) = active.get(&id) {
                 observation.set_writing(id, true);
             }
         });
+        if should_notify(table) {
+            notify_data_changed(id, table);
+        }
     }));
     // A no-op UPDATE can hold the writer while scanning many rows without
     // firing an update hook. Observe that ownership during execution, too.
