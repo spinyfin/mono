@@ -3,6 +3,7 @@ use std::time::Duration;
 use git_utils::gh_cli::{GhFailure, classify_failure};
 use serde::Deserialize;
 
+use crate::draft_claim::DraftClaim;
 use crate::version::{highest_matching_tag, matching_tag_counter};
 use crate::{Command, CommandRunner, ReleaseConfig, ReleaseError, Result, retry_command};
 
@@ -25,6 +26,84 @@ pub struct GitHubRelease {
     /// last worked on it.
     #[serde(default)]
     pub body: Option<String>,
+    /// The release title. The tool titles a release `"{title_prefix} {version}"`,
+    /// which is how an old draft whose claim names no tag is still recognised.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The branch or commit GitHub would tag if the tag did not exist. An edit
+    /// that sends the tag also sends this, so the edit changes nothing else.
+    #[serde(default)]
+    pub target_commitish: Option<String>,
+    /// Set when `tag_name` was recovered from the draft's claim or title
+    /// because GitHub reported the draft as `untagged-<hash>`.
+    #[serde(skip)]
+    pub detached: bool,
+}
+
+/// What GitHub puts in `tag_name` for a draft that is not attached to a tag.
+const UNTAGGED_PREFIX: &str = "untagged-";
+
+impl GitHubRelease {
+    /// Whether GitHub reports this draft as not attached to any tag. A body-only
+    /// edit of a draft does that, even when its tag still exists on the remote.
+    fn is_untagged(&self) -> bool {
+        self.draft && self.tag_name.starts_with(UNTAGGED_PREFIX)
+    }
+}
+
+/// The tag an untagged draft belongs to, read from what the tool itself wrote
+/// on it: the tag in the claim, or for a claim written before tags were
+/// recorded, the title together with the claim's presence. A draft with no
+/// claim was not written by this tool and is never matched.
+fn untagged_draft_tag(release: &GitHubRelease, config: &ReleaseConfig) -> Option<String> {
+    if !release.is_untagged() {
+        return None;
+    }
+    let claim = DraftClaim::from_notes(release.body.as_deref()?)?;
+    if let Some(tag) = claim.tag {
+        return tag.starts_with(&config.tag_prefix).then_some(tag);
+    }
+    let version = release
+        .name
+        .as_deref()?
+        .strip_prefix(&format!("{} ", config.title_prefix))?
+        .trim();
+    (!version.is_empty()).then(|| format!("{}{version}", config.tag_prefix))
+}
+
+/// Gives every untagged draft in the configured version family the tag it was
+/// made for, so the rest of a run sees the same release list as if GitHub had
+/// kept the draft attached. The tag is never invented: a draft whose claim and
+/// title name no tag in the family is left as GitHub reported it.
+fn restore_untagged_draft_tags(
+    releases: &mut [GitHubRelease],
+    config: &ReleaseConfig,
+    manifest_contents: Option<&str>,
+) -> Result<()> {
+    for release in releases.iter_mut() {
+        let Some(tag) = untagged_draft_tag(release, config) else {
+            continue;
+        };
+        if matching_tag_counter(&config.version, &config.tag_prefix, manifest_contents, &tag)?.is_some() {
+            release.tag_name = tag;
+            release.detached = true;
+        }
+    }
+    Ok(())
+}
+
+/// The release for `tag`, draft or published, including a draft GitHub reports
+/// as untagged but whose claim or title says it is for `tag`.
+pub(crate) fn find_release_by_tag<'a>(
+    releases: &'a [GitHubRelease],
+    config: &ReleaseConfig,
+    tag: &str,
+) -> Option<&'a GitHubRelease> {
+    releases.iter().find(|release| release.tag_name == tag).or_else(|| {
+        releases
+            .iter()
+            .find(|release| untagged_draft_tag(release, config).as_deref() == Some(tag))
+    })
 }
 
 /// Most-recent published and draft releases, held separately so a draft never
@@ -36,8 +115,8 @@ pub struct LastReleases {
 }
 
 /// A release API snapshot together with its independently enumerated remote
-/// tags. The constructor verifies that the snapshot cannot under-report a
-/// newer matching tag.
+/// tags. The constructor verifies that every matching remote tag is accounted
+/// for by a published release or a recognised draft.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseState {
     pub releases: Vec<GitHubRelease>,
@@ -53,7 +132,8 @@ pub fn query_release_state(
     config: &ReleaseConfig,
     manifest_contents: Option<&str>,
 ) -> Result<ReleaseState> {
-    let releases = list_releases(runner, &config.repo)?;
+    let mut releases = list_releases(runner, &config.repo, Pages::All)?;
+    restore_untagged_draft_tags(&mut releases, config, manifest_contents)?;
     let remote_tags = list_remote_tags(runner, &config.tag_prefix)?;
     verify_remote_tags(runner, config, manifest_contents, &releases, &remote_tags)?;
     let last = resolve_last_release(&releases, config, manifest_contents)?;
@@ -118,19 +198,29 @@ pub(crate) fn family_drafts(
     Ok(drafts)
 }
 
-fn list_releases(runner: &impl CommandRunner, repo: &str) -> Result<Vec<GitHubRelease>> {
-    let command = Command::new(
-        "gh",
-        [
-            "api".to_owned(),
-            format!("repos/{repo}/releases"),
-            "--paginate".to_owned(),
-            "-X".to_owned(),
-            "GET".to_owned(),
-            "-F".to_owned(),
-            "per_page=100".to_owned(),
-        ],
-    );
+/// How much of the release list to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pages {
+    /// Every page.
+    All,
+    /// The newest page only. A draft being worked on is among the newest
+    /// releases, so most lookups need no more.
+    Newest,
+}
+
+pub(crate) fn list_releases(runner: &impl CommandRunner, repo: &str, pages: Pages) -> Result<Vec<GitHubRelease>> {
+    let mut args = vec![
+        "api".to_owned(),
+        format!("repos/{repo}/releases"),
+        "-X".to_owned(),
+        "GET".to_owned(),
+        "-F".to_owned(),
+        "per_page=100".to_owned(),
+    ];
+    if pages == Pages::All {
+        args.insert(2, "--paginate".to_owned());
+    }
+    let command = Command::new("gh", args);
     let mut last_error = String::new();
     for attempt in 1..=RELEASE_LIST_ATTEMPTS {
         match runner.run_with_timeout(&command, API_TIMEOUT) {
@@ -187,18 +277,28 @@ fn verify_remote_tags(
         .map(|release| release.tag_name.clone())
         .collect::<Vec<_>>();
     let highest_api = highest_matching_tag(&config.version, &config.tag_prefix, manifest_contents, &release_tags)?;
-    let highest_remote = highest_matching_tag(&config.version, &config.tag_prefix, manifest_contents, remote_tags)?;
-
-    let Some((remote_counter, remote_tag)) = highest_remote else {
-        return Ok(());
-    };
-    if highest_api
-        .as_ref()
-        .is_some_and(|(api_counter, _)| *api_counter >= remote_counter)
-    {
-        return Ok(());
+    for remote_tag in remote_tags {
+        if release_tags.contains(remote_tag)
+            || matching_tag_counter(&config.version, &config.tag_prefix, manifest_contents, remote_tag)?.is_none()
+        {
+            continue;
+        }
+        verify_unlisted_tag(
+            runner,
+            config,
+            highest_api.as_ref().map(|(_, tag)| tag.clone()),
+            remote_tag.clone(),
+        )?;
     }
+    Ok(())
+}
 
+fn verify_unlisted_tag(
+    runner: &impl CommandRunner,
+    config: &ReleaseConfig,
+    api_tag: Option<String>,
+    remote_tag: String,
+) -> Result<()> {
     let command = Command::new(
         "gh",
         [
@@ -210,10 +310,7 @@ fn verify_remote_tags(
     for attempt in 1..=REMOTE_TAG_ATTEMPTS {
         match runner.run_with_timeout(&command, TAG_LOOKUP_TIMEOUT) {
             Ok(output) if output.success => {
-                return Err(ReleaseError::ReleaseListUnderreported {
-                    api_tag: highest_api.map(|(_, tag)| tag),
-                    remote_tag,
-                });
+                return Err(ReleaseError::ReleaseListUnderreported { api_tag, remote_tag });
             }
             Ok(output) => {
                 // Only a confirmed HTTP 404 means the tag has no release.

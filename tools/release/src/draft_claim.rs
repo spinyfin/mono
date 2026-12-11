@@ -16,6 +16,7 @@ const MARKER_OPEN: &str = "<!-- release-tool:";
 const MARKER_CLOSE: &str = "-->";
 const CLAIMED_AT_KEY: &str = "claimed-at";
 const SCHEDULED_RESUMES_KEY: &str = "scheduled-resumes";
+const TAG_KEY: &str = "tag";
 const BUILD_KEY: &str = "build";
 
 /// What a run recorded when it last worked on a draft.
@@ -26,6 +27,9 @@ pub(crate) struct DraftClaim {
     pub claimed_at: u64,
     /// How many times scheduled runs have resumed the draft so far.
     pub scheduled_resumes: u32,
+    /// The tag this draft is for. GitHub may replace a draft's `tag_name` with
+    /// `untagged-<hash>`; this field is how later runs still recognise it.
+    pub tag: Option<String>,
     /// The CI build that created or resumed the draft, when the run knew it.
     pub build_url: Option<String>,
 }
@@ -40,6 +44,7 @@ impl DraftClaim {
 
         let mut claimed_at = None;
         let mut scheduled_resumes = 0;
+        let mut tag = None;
         let mut build_url = None;
         for field in fields.split_whitespace() {
             let Some((key, value)) = field.split_once('=') else {
@@ -48,6 +53,7 @@ impl DraftClaim {
             match key {
                 CLAIMED_AT_KEY => claimed_at = value.parse().ok(),
                 SCHEDULED_RESUMES_KEY => scheduled_resumes = value.parse().ok()?,
+                TAG_KEY => tag = Some(value.to_owned()),
                 BUILD_KEY => build_url = Some(value.to_owned()),
                 _ => {}
             }
@@ -55,6 +61,7 @@ impl DraftClaim {
         Some(Self {
             claimed_at: claimed_at?,
             scheduled_resumes,
+            tag,
             build_url,
         })
     }
@@ -65,6 +72,9 @@ impl DraftClaim {
             "{MARKER_OPEN} {CLAIMED_AT_KEY}={} {SCHEDULED_RESUMES_KEY}={}",
             self.claimed_at, self.scheduled_resumes
         );
+        if let Some(tag) = self.tag.as_deref().filter(|tag| is_storable_tag(tag)) {
+            marker.push_str(&format!(" {TAG_KEY}={tag}"));
+        }
         if let Some(url) = self.build_url.as_deref().filter(|url| is_storable_url(url)) {
             marker.push_str(&format!(" {BUILD_KEY}={url}"));
         }
@@ -151,6 +161,16 @@ fn is_storable_url(url: &str) -> bool {
             .all(|character| character.is_ascii_graphic() && character != '<' && character != '>')
 }
 
+/// A tag is stored only when it is a single claim field: no spaces, and it
+/// cannot close the HTML comment early.
+fn is_storable_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && !tag.contains(MARKER_CLOSE)
+        && tag
+            .chars()
+            .all(|character| character.is_ascii_graphic() && character != '<' && character != '>')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,6 +179,7 @@ mod tests {
         DraftClaim {
             claimed_at: 1_800_000_000,
             scheduled_resumes: 2,
+            tag: Some("demo-v1.0.7".to_owned()),
             build_url: Some("https://buildkite.example/org/pipeline/builds/7".to_owned()),
         }
     }
@@ -169,7 +190,7 @@ mod tests {
 
         assert_eq!(
             notes,
-            "## Changes\n\n* one\n\n<!-- release-tool: claimed-at=1800000000 scheduled-resumes=2 build=https://buildkite.example/org/pipeline/builds/7 -->\n"
+            "## Changes\n\n* one\n\n<!-- release-tool: claimed-at=1800000000 scheduled-resumes=2 tag=demo-v1.0.7 build=https://buildkite.example/org/pipeline/builds/7 -->\n"
         );
         assert_eq!(DraftClaim::from_notes(&notes), Some(claim()));
     }
@@ -180,6 +201,7 @@ mod tests {
         let second = DraftClaim {
             claimed_at: 1_800_000_900,
             scheduled_resumes: 3,
+            tag: None,
             build_url: None,
         };
 
@@ -227,6 +249,7 @@ mod tests {
         let next = DraftClaim {
             claimed_at: 1_800_000_900,
             scheduled_resumes: read.scheduled_resumes + 1,
+            tag: None,
             build_url: None,
         };
         let rewritten = next.write_into(reflowed);
@@ -285,6 +308,7 @@ mod tests {
             Some(DraftClaim {
                 claimed_at: 5,
                 scheduled_resumes: 0,
+                tag: None,
                 build_url: None,
             })
         );
@@ -301,6 +325,7 @@ mod tests {
             let marker = DraftClaim {
                 claimed_at: 5,
                 scheduled_resumes: 0,
+                tag: None,
                 build_url: Some(url.to_owned()),
             }
             .marker();
@@ -308,6 +333,37 @@ mod tests {
             assert_eq!(
                 marker, "<!-- release-tool: claimed-at=5 scheduled-resumes=0 -->",
                 "{url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_claim_written_before_tags_were_recorded_reads_without_one() {
+        let old = "<!-- release-tool: claimed-at=1796884457 build=https://buildkite.example/builds/34151 -->";
+
+        let read = DraftClaim::from_notes(old).expect("old claim");
+
+        assert_eq!(read.tag, None);
+        assert_eq!(
+            read.build_url.as_deref(),
+            Some("https://buildkite.example/builds/34151")
+        );
+    }
+
+    #[test]
+    fn a_tag_that_could_break_the_comment_is_not_stored() {
+        for tag in ["demo v1", "demo-->", "<demo>", ""] {
+            let marker = DraftClaim {
+                claimed_at: 5,
+                scheduled_resumes: 0,
+                tag: Some(tag.to_owned()),
+                build_url: None,
+            }
+            .marker();
+
+            assert_eq!(
+                marker, "<!-- release-tool: claimed-at=5 scheduled-resumes=0 -->",
+                "{tag:?}"
             );
         }
     }

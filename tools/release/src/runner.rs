@@ -14,7 +14,8 @@ const SSH_KEEPALIVE_OPTIONS: &[&str] = &[
 
 /// Inactivity on stdout/stderr after which a still-running child is treated as stalled.
 /// Applied only to commands that stream output; silent transfers (`gh release
-/// upload`) and `git ls-remote` use the overall timeout alone.
+/// upload`, or `gh api` posting an asset to the uploads host) and `git
+/// ls-remote` use the overall timeout alone.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One subprocess invocation, represented as data so tests can inject a
@@ -246,6 +247,17 @@ fn is_gh_release_upload(command: &Command) -> bool {
             .any(|window| window[0] == "release" && window[1] == "upload")
 }
 
+/// `gh api` posting an asset body to GitHub's uploads host: as silent as
+/// `gh release upload` while the file streams.
+fn is_gh_api_asset_upload(command: &Command) -> bool {
+    command.program == "gh"
+        && command.args.first().is_some_and(|arg| arg == "api")
+        && command
+            .args
+            .iter()
+            .any(|arg| arg.starts_with("https://uploads.github.com/"))
+}
+
 /// Output-inactivity stall is only a progress signal when the child writes
 /// stdout/stderr. `gh release upload` is silent with piped stdio and
 /// `git ls-remote` does not support `--progress` (printing nothing until the
@@ -253,7 +265,7 @@ fn is_gh_release_upload(command: &Command) -> bool {
 /// alone. Git fetch/push/clone get `--progress` (forced onto stderr even
 /// without a TTY) and SSH keepalives.
 fn stall_timeout_for(command: &Command) -> Option<Duration> {
-    if is_gh_release_upload(command) || is_git_ls_remote(command) {
+    if is_gh_release_upload(command) || is_gh_api_asset_upload(command) || is_git_ls_remote(command) {
         None
     } else {
         Some(STALL_TIMEOUT)
@@ -481,6 +493,20 @@ mod tests {
     fn gh_release_upload_does_not_use_output_inactivity_stall() {
         let upload = Command::new("gh", ["release", "upload", "tag", "asset", "--clobber"]);
         assert_eq!(stall_timeout_for(&upload), None);
+        let api_upload = Command::new(
+            "gh",
+            [
+                "api",
+                "-X",
+                "POST",
+                "https://uploads.github.com/repos/o/r/releases/7/assets?name=a",
+                "--input",
+                "asset",
+            ],
+        );
+        assert_eq!(stall_timeout_for(&api_upload), None);
+        let api_read = Command::new("gh", ["api", "repos/o/r/releases/7"]);
+        assert_eq!(stall_timeout_for(&api_read), Some(STALL_TIMEOUT));
         let view = Command::new("gh", ["release", "view", "tag"]);
         assert_eq!(stall_timeout_for(&view), Some(STALL_TIMEOUT));
         let fetch = Command::new("git", ["fetch", "--tags", "origin"]);

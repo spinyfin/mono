@@ -20,8 +20,13 @@ use tempfile::{NamedTempFile, TempDir, tempdir};
 
 use crate::draft_claim::{DraftClaim, strip_claim};
 use crate::draft_recovery::{
-    HeadDraftOutcome, RecoveryContext, abandon_stale_drafts, fresh_claim, handle_head_draft, refresh_claim,
-    resolve_family_drafts,
+    DraftTagChanged, HeadDraftOutcome, RecoveryContext, abandon_stale_drafts, fresh_claim, handle_head_draft,
+    refresh_claim, resolve_family_drafts,
+};
+pub(crate) use crate::release_api::view_release;
+use crate::release_api::{
+    API_TIMEOUT, DEFAULT_BACKOFF, NETWORK_ATTEMPTS, ReleaseView, ReleaseViewAsset, edit_draft, upload_asset,
+    view_release_by_id,
 };
 use crate::version::matching_tag_counter;
 use crate::{
@@ -34,16 +39,10 @@ use crate::{
 /// build and publish phases. Pipelines are isolated, so one fixed key is safe.
 pub const BUILDKITE_TAG_KEY: &str = "release-tag";
 
-const UPLOAD_ATTEMPTS: usize = 3;
-const NETWORK_ATTEMPTS: usize = 3;
-const API_TIMEOUT: Duration = Duration::from_secs(30);
 const GIT_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 const GIT_UNSHALLOW_TIMEOUT: Duration = Duration::from_secs(180);
 const GIT_PUSH_TIMEOUT: Duration = Duration::from_secs(60);
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const BUILDKITE_TIMEOUT: Duration = Duration::from_secs(30);
-const DEFAULT_BACKOFF: Duration = Duration::from_secs(5);
-const UPLOAD_BACKOFF: Duration = Duration::from_secs(15);
 const BUILDKITE_BACKOFF: Duration = Duration::from_secs(2);
 const VERSION_PLACEHOLDER: &str = "{version}";
 
@@ -202,7 +201,7 @@ pub fn prepare(
             tag: &next.tag,
             version: &next.version,
             buildkite_job_id,
-            claim: &fresh_claim(&recovery),
+            claim: &fresh_claim(&recovery, &next.tag),
         },
     )?;
 
@@ -283,7 +282,7 @@ pub fn upload(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str, as
     let assets = expand_upload_assets(config, tag, assets)?;
     validate_upload_assets(config, tag, &assets)?;
 
-    // `--clobber` deletes an asset before it uploads the replacement. On a
+    // Replacing an asset deletes the earlier upload by id first. On a
     // published release that would take a verified asset away from users, so
     // uploads only ever go to a draft. A published release here means another
     // run finished this version while this one was still building.
@@ -292,24 +291,18 @@ pub fn upload(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str, as
     if !view.is_draft {
         bail!("release {tag} is already published; not replacing the assets of a published release");
     }
-    keep_claim_fresh(runner, config, tag, &view);
+    keep_claim_fresh(runner, config, tag, &view)?;
 
+    // The draft is addressed by its id from here on: GitHub does not always
+    // report a draft under its tag, and a lookup by tag would then not find it.
     let stage = stage_assets(&assets)?;
-    let mut args = vec!["release".to_owned(), "upload".to_owned(), tag.to_owned()];
     for asset in assets {
-        args.push(stage.path().join(&asset.name).display().to_string());
-        args.push(
-            stage
-                .path()
-                .join(format!("{}.sha256", asset.name))
-                .display()
-                .to_string(),
-        );
+        for name in [asset.name.clone(), format!("{}.sha256", asset.name)] {
+            upload_asset(runner, config, tag, view.id, &name, &stage.path().join(&name))
+                .with_context(|| format!("could not upload {name} to release {tag}"))?;
+        }
     }
-    args.extend(["--repo".to_owned(), config.repo.clone(), "--clobber".to_owned()]);
-
-    let command = Command::new("gh", args);
-    retry_upload(runner, &command)
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -326,7 +319,7 @@ pub fn publish(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str) -
     let view = view_release(runner, config, tag)
         .with_context(|| format!("could not list assets for {tag}; leaving the release draft"))?;
     if view.is_draft {
-        keep_claim_fresh(runner, config, tag, &view);
+        keep_claim_fresh(runner, config, tag, &view)?;
     }
     let remote_assets: HashMap<&str, &ReleaseViewAsset> = view
         .assets
@@ -393,7 +386,7 @@ pub fn publish(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str) -
     // published is what was verified and the notes written back are the ones
     // the release holds now. Another run that resumed this draft would have
     // replaced an asset in the meantime, which gives it a new identity.
-    let latest = view_release(runner, config, tag).with_context(|| {
+    let latest = view_release_by_id(runner, config, tag, view.id).with_context(|| {
         format!("verification passed, but {tag} could not be read again before publishing; leaving the release draft")
     })?;
     // Every configured asset, required or optional, including those that were
@@ -411,142 +404,59 @@ pub fn publish(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str) -
         }
     }
 
-    let mut args = vec![
-        "release".to_owned(),
-        "edit".to_owned(),
-        tag.to_owned(),
-        "--repo".to_owned(),
-        config.repo.clone(),
-        "--draft=false".to_owned(),
-    ];
-    // The claim in a draft's notes is bookkeeping for release runs. It is
-    // removed in the same edit that publishes, so it never becomes public and
-    // a failed edit leaves the draft exactly as it was.
-    let mut notes_file = None;
+    if !latest.is_draft {
+        return Ok(());
+    }
+
+    // The edit names the tag and its target, as every edit of a draft does, so
+    // it cannot detach the draft from its tag. The claim in a draft's notes is
+    // bookkeeping for release runs: it is removed in the same edit that
+    // publishes, so it never becomes public and a failed edit leaves the
+    // draft exactly as it was.
+    let mut fields = serde_json::json!({ "draft": false });
     if let Some(notes) = latest.body.as_deref().and_then(strip_claim) {
-        let mut file = NamedTempFile::new().context("could not create release-notes file")?;
-        file.write_all(notes.as_bytes())
-            .context("could not write release notes")?;
-        args.extend(["--notes-file".to_owned(), file.path().display().to_string()]);
-        notes_file = Some(file);
+        fields["body"] = serde_json::Value::from(notes);
     }
-    let edit_cmd = Command::new("gh", args);
-    let result = retry_command(
-        runner,
-        "gh release edit",
-        &edit_cmd,
-        API_TIMEOUT,
-        NETWORK_ATTEMPTS,
-        DEFAULT_BACKOFF,
-    );
-    drop(notes_file);
-    result
-        .map_err(|error| anyhow!("{error}"))
-        .with_context(|| format!("verification passed, but publishing {tag} failed; the release remains a draft"))?;
+    let published = edit_draft(runner, &config.repo, view.id, tag, fields)
+        .with_context(|| format!("verification passed, but publishing {tag} failed"))?;
+    if published.is_draft || published.tag_name != tag {
+        bail!(
+            "published {tag}, but GitHub now reports it as {} ({}); check the release before using it",
+            published.tag_name,
+            if published.is_draft {
+                "still a draft"
+            } else {
+                "published"
+            }
+        );
+    }
     Ok(())
-}
-
-/// What `gh release view` reports about a release, draft or published.
-#[derive(Debug, Deserialize)]
-pub(crate) struct ReleaseView {
-    #[serde(default)]
-    pub assets: Vec<ReleaseViewAsset>,
-    #[serde(default)]
-    pub body: Option<String>,
-    /// The release's address in the REST API, which ends in its id.
-    #[serde(rename = "apiUrl")]
-    pub api_url: String,
-    #[serde(rename = "isDraft")]
-    pub is_draft: bool,
-}
-
-impl ReleaseView {
-    /// The id the REST API addresses the release by, or `0` when the address
-    /// does not end in one. It is read from `apiUrl` because every `gh` that
-    /// can print a release as JSON reports that field, while `databaseId`
-    /// only exists in newer versions.
-    pub(crate) fn release_id(&self) -> u64 {
-        self.api_url
-            .rsplit('/')
-            .next()
-            .and_then(|id| id.parse().ok())
-            .unwrap_or_default()
-    }
-}
-
-/// One uploaded asset. Replacing an asset gives it a new `id`, so two views
-/// that agree on every field here are looking at the same upload.
-#[derive(Debug, PartialEq, Eq, Deserialize)]
-pub(crate) struct ReleaseViewAsset {
-    pub name: String,
-    #[serde(default, rename = "apiUrl")]
-    pub api_url: String,
-    #[serde(default)]
-    pub url: String,
-    #[serde(default)]
-    pub size: u64,
-    #[serde(default)]
-    pub id: Option<String>,
-    #[serde(default, rename = "updatedAt")]
-    pub updated_at: Option<String>,
-}
-
-impl ReleaseViewAsset {
-    fn download_url(&self) -> &str {
-        if !self.api_url.trim().is_empty() {
-            &self.api_url
-        } else {
-            &self.url
-        }
-    }
-}
-
-/// Reads a release by tag. Unlike GitHub's lookup by tag, this finds drafts.
-pub(crate) fn view_release(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str) -> Result<ReleaseView> {
-    let view_cmd = Command::new(
-        "gh",
-        [
-            "release".to_owned(),
-            "view".to_owned(),
-            tag.to_owned(),
-            "--repo".to_owned(),
-            config.repo.clone(),
-            "--json".to_owned(),
-            "apiUrl,assets,body,isDraft".to_owned(),
-        ],
-    );
-    let output = retry_command(
-        runner,
-        "gh release view",
-        &view_cmd,
-        API_TIMEOUT,
-        NETWORK_ATTEMPTS,
-        DEFAULT_BACKOFF,
-    )
-    .map_err(|error| anyhow!("{error}"))?;
-    serde_json::from_str(&output.stdout)
-        .with_context(|| format!("could not read GitHub's description of release {tag}"))
 }
 
 /// Dates the claim on a draft to now, so other runs can see that this one is
 /// working on it and neither resume nor abandon it meanwhile.
 ///
-/// This is not allowed to fail the phase. A draft whose claim could not be
-/// dated is no worse protected than before the attempt, and the upload or
-/// verification that follows is the work that matters.
-fn keep_claim_fresh(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str, view: &ReleaseView) {
+/// Ordinary bookkeeping failures warn and let the phase continue. A changed
+/// draft tag fails the phase because subsequent work must use the expected tag.
+fn keep_claim_fresh(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str, view: &ReleaseView) -> Result<()> {
     if let Err(error) = refresh_claim(
         runner,
         &config.repo,
-        view.release_id(),
+        view.id,
         tag,
         view.body.as_deref().unwrap_or_default(),
         unix_now(runner),
     ) {
+        // A draft that GitHub detached from its tag is not a bookkeeping
+        // problem: something about the edit is wrong, and it is said loudly.
+        if error.downcast_ref::<DraftTagChanged>().is_some() {
+            return Err(error);
+        }
         eprintln!(
             "warning: could not record that release {tag} is being worked on; another run may take it for abandoned: {error:#}"
         );
     }
+    Ok(())
 }
 
 fn unix_now(runner: &impl CommandRunner) -> u64 {
@@ -1032,19 +942,6 @@ fn stage_assets(assets: &[Asset]) -> Result<TempDir> {
     Ok(stage)
 }
 
-fn retry_upload(runner: &impl CommandRunner, command: &Command) -> Result<()> {
-    retry_command(
-        runner,
-        "asset upload",
-        command,
-        UPLOAD_TIMEOUT,
-        UPLOAD_ATTEMPTS,
-        UPLOAD_BACKOFF,
-    )
-    .map(|_| ())
-    .map_err(|error| anyhow!("{error}"))
-}
-
 fn resolve_github_token(runner: &impl CommandRunner) -> Option<String> {
     for var in ["GH_TOKEN", "GITHUB_TOKEN"] {
         if let Ok(token) = std::env::var(var) {
@@ -1189,10 +1086,11 @@ fn display_command(command: &Command) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::collections::VecDeque;
 
     use super::*;
+    use crate::fake_github::{FakeGitHub, NOW};
     use crate::{CommandOutput, RunnerError};
 
     const CONFIG: &str = r#"
@@ -1212,7 +1110,7 @@ source = "github-generated"
 "#;
 
     /// The claim a fixture run records: made at `NOW`, by no known build.
-    const FIXTURE_CLAIM: &str = "<!-- release-tool: claimed-at=1800000000 scheduled-resumes=0 -->";
+    const FIXTURE_CLAIM: &str = "<!-- release-tool: claimed-at=1800000000 scheduled-resumes=0 tag=demo-v1.0.0 -->";
 
     fn request<'a>(trigger_source: &'a str, buildkite_job_id: Option<&'a str>) -> PrepareRequest<'a> {
         PrepareRequest {
@@ -1220,52 +1118,6 @@ source = "github-generated"
             buildkite_job_id,
             ..PrepareRequest::default()
         }
-    }
-
-    /// `gh release view` output for a draft holding `assets`, each a few
-    /// bytes long, and `notes`.
-    fn release_view(assets: &[&str], notes: &str) -> FixtureResponse {
-        success(&view_json(assets, notes, true, 1).to_string())
-    }
-
-    /// `upload` counts as a new generation of an asset: it changes the id.
-    fn view_json(assets: &[&str], notes: &str, draft: bool, generation: u32) -> serde_json::Value {
-        let assets = assets
-            .iter()
-            .enumerate()
-            .map(|(idx, name)| {
-                serde_json::json!({
-                    "name": name,
-                    "apiUrl": format!("https://api.github.com/repos/example/project/releases/assets/{idx}"),
-                    "url": format!("https://github.com/example/project/releases/download/tag/{name}"),
-                    "size": 24,
-                    "id": format!("{name}-upload-{generation}"),
-                    "updatedAt": "2026-11-19T00:00:00Z",
-                })
-            })
-            .collect::<Vec<_>>();
-        serde_json::json!({
-            "apiUrl": "https://api.github.com/repos/example/project/releases/7",
-            "assets": assets,
-            "body": notes,
-            "isDraft": draft,
-        })
-    }
-
-    /// What a publish of a draft asks for, in order, when nothing goes wrong:
-    /// the release, the claim write, the release again, and the edit.
-    fn publish_responses(assets: &[&str], notes: &str) -> [FixtureResponse; 4] {
-        [
-            release_view(assets, notes),
-            success(""),
-            release_view(assets, notes),
-            success(""),
-        ]
-    }
-
-    fn is_claim_write(call: &Command) -> bool {
-        call.args
-            .starts_with(&["api", "-X", "PATCH", "repos/example/project/releases/7"].map(str::to_owned))
     }
 
     const CHANGELOG_CONFIG: &str = r#"
@@ -1287,57 +1139,21 @@ project = "tool/PROJECT.yaml"
 
     type FixtureResponse = std::result::Result<CommandOutput, RunnerError>;
 
-    /// How `FixtureRunner` materializes `gh release download` into the stage dir.
-    #[derive(Clone, Copy)]
-    enum DownloadMaterialize {
-        /// Leave downloads to the response queue (or fail if none is queued).
-        None,
-        /// Write the asset and a matching sidecar digest.
-        Matching,
-        /// Write the asset and a well-formed but wrong 64-hex sidecar digest.
-        Mismatched,
-    }
-
     struct FixtureRunner {
         responses: RefCell<VecDeque<FixtureResponse>>,
         calls: RefCell<Vec<Command>>,
-        downloads: RefCell<Vec<DownloadRequest>>,
         sleeps: RefCell<Vec<Duration>>,
-        download: DownloadMaterialize,
-        /// Downloads that fail before the materialized ones start succeeding.
-        download_failures: Cell<usize>,
         notes_file: RefCell<Option<String>>,
     }
-
-    /// The fixed time fixtures report, so claims in notes are predictable.
-    const NOW: u64 = 1_800_000_000;
 
     impl FixtureRunner {
         fn new(responses: impl IntoIterator<Item = FixtureResponse>) -> Self {
             Self {
                 responses: RefCell::new(responses.into_iter().collect()),
                 calls: RefCell::new(Vec::new()),
-                downloads: RefCell::new(Vec::new()),
                 sleeps: RefCell::new(Vec::new()),
-                download: DownloadMaterialize::None,
-                download_failures: Cell::new(0),
                 notes_file: RefCell::new(None),
             }
-        }
-
-        fn failing_the_first_downloads(self, count: usize) -> Self {
-            self.download_failures.set(count);
-            self
-        }
-
-        fn with_matching_download(mut self) -> Self {
-            self.download = DownloadMaterialize::Matching;
-            self
-        }
-
-        fn with_mismatched_download(mut self) -> Self {
-            self.download = DownloadMaterialize::Mismatched;
-            self
         }
     }
 
@@ -1362,25 +1178,7 @@ project = "tool/PROJECT.yaml"
         }
 
         fn download_file(&self, request: &DownloadRequest) -> std::result::Result<(), RunnerError> {
-            self.downloads.borrow_mut().push(request.clone());
-            if self.download_failures.get() > 0 {
-                self.download_failures.set(self.download_failures.get() - 1);
-                return Err(RunnerError::new(
-                    "stream error: stream ID 1; PROTOCOL_ERROR; received from peer",
-                ));
-            }
-            match self.download {
-                DownloadMaterialize::None => {
-                    panic!(
-                        "unexpected download of {}; tests must call with_matching_download() or with_mismatched_download()",
-                        request.url
-                    );
-                }
-                mode => {
-                    materialize_download(&request.destination, mode);
-                    Ok(())
-                }
-            }
+            panic!("unexpected download of {}", request.url);
         }
 
         fn sleep(&self, duration: Duration) {
@@ -1389,28 +1187,6 @@ project = "tool/PROJECT.yaml"
 
         fn now(&self) -> std::time::SystemTime {
             UNIX_EPOCH + Duration::from_secs(NOW)
-        }
-    }
-
-    fn materialize_download(destination: &Path, mode: DownloadMaterialize) {
-        let name = destination
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("destination file name");
-        let bytes = b"downloaded release asset";
-        if let Some(asset) = name.strip_suffix(".sha256") {
-            let mut hasher = Sha256::new();
-            hasher.update(bytes);
-            let matching = format!("{:x}", hasher.finalize());
-            let checksum = match mode {
-                DownloadMaterialize::None => unreachable!("download intercept disabled"),
-                DownloadMaterialize::Matching => matching,
-                // Well-formed 64-hex digest that will not match the written bytes.
-                DownloadMaterialize::Mismatched => "0".repeat(64),
-            };
-            fs::write(destination, format!("{checksum}  {asset}\n")).expect("write downloaded sidecar");
-        } else {
-            fs::write(destination, bytes).expect("write downloaded asset");
         }
     }
 
@@ -1464,90 +1240,6 @@ project = "tool/PROJECT.yaml"
     }
 
     #[test]
-    fn upload_stages_a_sha256sum_sidecar_and_clobbers_remote_asset() {
-        let source_dir = tempdir().expect("source dir");
-        let source = source_dir.path().join("binary");
-        fs::write(&source, b"release bytes").expect("write source");
-        let config = ReleaseConfig::parse(CONFIG).expect("config");
-        let asset = Asset {
-            name: "demo-linux".to_owned(),
-            source,
-        };
-        let stage = stage_assets(std::slice::from_ref(&asset)).expect("stage assets");
-        let sidecar = fs::read_to_string(stage.path().join("demo-linux.sha256")).expect("read sidecar");
-        assert_eq!(
-            sidecar,
-            "ff7a5e6429d2c8511521e4abf41cd54a3e525ef4a1f24f8d1c67ede9d17874dd  demo-linux\n"
-        );
-
-        let runner = FixtureRunner::new([release_view(&[], "notes\n"), success(""), success("")]);
-
-        upload(&runner, &config, "demo-v1.0.0", &[asset]).expect("upload");
-
-        let calls = runner.calls.into_inner();
-        assert_eq!(calls.len(), 3);
-        assert_eq!(calls[0].args[0..2], ["release", "view"]);
-        assert!(
-            is_claim_write(&calls[1]),
-            "the claim is dated before the upload starts: {calls:?}"
-        );
-        assert_eq!(calls[2].program, "gh");
-        assert_eq!(calls[2].args[0..2], ["release", "upload"]);
-        assert!(
-            calls[2]
-                .args
-                .ends_with(&["--repo", "example/project", "--clobber"].map(str::to_owned))
-        );
-        assert!(calls[2].args.iter().any(|arg| arg.ends_with("demo-linux.sha256")));
-    }
-
-    #[test]
-    fn upload_does_not_replace_the_assets_of_a_published_release() {
-        let source_dir = tempdir().expect("source dir");
-        let source = source_dir.path().join("binary");
-        fs::write(&source, b"release bytes").expect("write source");
-        let config = ReleaseConfig::parse(CONFIG).expect("config");
-        let published = view_json(&["demo-linux", "demo-linux.sha256"], "notes\n", false, 1);
-        let runner = FixtureRunner::new([success(&published.to_string())]);
-
-        let error = upload(
-            &runner,
-            &config,
-            "demo-v1.0.0",
-            &[Asset {
-                name: "demo-linux".to_owned(),
-                source,
-            }],
-        )
-        .expect_err("a published release keeps its verified assets");
-
-        assert!(error.to_string().contains("already published"), "{error:#}");
-        assert_eq!(runner.calls.borrow().len(), 1, "nothing was written or uploaded");
-    }
-
-    #[test]
-    fn upload_goes_ahead_when_the_claim_cannot_be_dated() {
-        let source_dir = tempdir().expect("source dir");
-        let source = source_dir.path().join("binary");
-        fs::write(&source, b"release bytes").expect("write source");
-        let config = ReleaseConfig::parse(CONFIG).expect("config");
-        let runner = FixtureRunner::new([release_view(&[], "notes\n"), failure("HTTP 502"), success("")]);
-
-        upload(
-            &runner,
-            &config,
-            "demo-v1.0.0",
-            &[Asset {
-                name: "demo-linux".to_owned(),
-                source,
-            }],
-        )
-        .expect("bookkeeping does not fail an upload");
-
-        assert_eq!(runner.calls.borrow().len(), 3);
-    }
-
-    #[test]
     #[should_panic(expected = "unexpected download")]
     fn fixture_runner_panics_on_unexpected_download() {
         let runner = FixtureRunner::new([]);
@@ -1598,6 +1290,7 @@ project = "tool/PROJECT.yaml"
             tag_name: "demo-v1.0.0".to_owned(),
             draft: true,
             body: None,
+            ..GitHubRelease::default()
         };
         let runner = FixtureRunner::new([
             failure("fatal: ambiguous argument 'demo-v1.0.0': unknown revision"),
@@ -1627,6 +1320,7 @@ project = "tool/PROJECT.yaml"
             tag_name: "demo-v1.0.0".to_owned(),
             draft: false,
             body: None,
+            ..GitHubRelease::default()
         };
         let runner = FixtureRunner::new([
             failure("fatal: ambiguous argument 'demo-v1.0.0': unknown revision"),
@@ -1665,39 +1359,6 @@ project = "tool/PROJECT.yaml"
         );
     }
 
-    #[test]
-    fn upload_retries_with_the_script_backoff_schedule() {
-        let source_dir = tempdir().expect("source dir");
-        let source = source_dir.path().join("binary");
-        fs::write(&source, b"release bytes").expect("write source");
-        let config = ReleaseConfig::parse(CONFIG).expect("config");
-        let runner = FixtureRunner::new([
-            release_view(&[], "notes\n"),
-            success(""),
-            failure("first"),
-            failure("second"),
-            failure("third"),
-        ]);
-
-        let error = upload(
-            &runner,
-            &config,
-            "demo-v1.0.0",
-            &[Asset {
-                name: "demo-linux".to_owned(),
-                source,
-            }],
-        )
-        .expect_err("all retries fail");
-
-        assert!(error.to_string().contains("after 3 attempts"), "{error:#}");
-        assert_eq!(runner.calls.borrow().len(), 5);
-        assert_eq!(
-            *runner.sleeps.borrow(),
-            vec![Duration::from_secs(15), Duration::from_secs(30)]
-        );
-    }
-
     const BOSS_CONFIG: &str = r#"
 repo = "example/project"
 tag_prefix = "boss-v"
@@ -1727,70 +1388,6 @@ source = "github-generated"
         let error =
             expand_asset_name("Boss-{version}.zip", "checkleft-v1.0.0", "boss-v").expect_err("tag must match prefix");
         assert!(error.to_string().contains("does not start with"), "{error:#}");
-    }
-
-    #[test]
-    fn upload_expands_versioned_asset_names_from_config_and_cli() {
-        let source_dir = tempdir().expect("source dir");
-        let source = source_dir.path().join("binary");
-        fs::write(&source, b"release bytes").expect("write source");
-        let config = ReleaseConfig::parse(BOSS_CONFIG).expect("config");
-        let runner = FixtureRunner::new([release_view(&[], "notes\n"), success(""), success("")]);
-
-        upload(
-            &runner,
-            &config,
-            "boss-v1.0.10",
-            &[Asset {
-                name: "Boss-{version}.zip".to_owned(),
-                source: source.clone(),
-            }],
-        )
-        .expect("placeholder on the CLI");
-
-        let calls = runner.calls.into_inner();
-        assert!(
-            calls[2].args.iter().any(|arg| arg.ends_with("Boss-1.0.10.zip")),
-            "{:?}",
-            calls[2].args
-        );
-        assert!(
-            calls[2].args.iter().any(|arg| arg.ends_with("Boss-1.0.10.zip.sha256")),
-            "{:?}",
-            calls[2].args
-        );
-
-        let runner = FixtureRunner::new([release_view(&[], "notes\n"), success(""), success("")]);
-        upload(
-            &runner,
-            &config,
-            "boss-v1.0.10",
-            &[Asset {
-                name: "Boss-1.0.10.zip".to_owned(),
-                source,
-            }],
-        )
-        .expect("already-expanded CLI name");
-        let calls = runner.calls.into_inner();
-        assert!(calls[2].args.iter().any(|arg| arg.ends_with("Boss-1.0.10.zip")));
-    }
-
-    #[test]
-    fn publish_verifies_the_expanded_versioned_asset_name() {
-        let config = ReleaseConfig::parse(BOSS_CONFIG).expect("config");
-        let runner = FixtureRunner::new(publish_responses(
-            &["Boss-1.0.10.zip", "Boss-1.0.10.zip.sha256"],
-            "notes\n",
-        ))
-        .with_matching_download();
-
-        publish(&runner, &config, "boss-v1.0.10").expect("publish versioned zip");
-
-        let downloads = runner.downloads.into_inner();
-        assert_eq!(downloads.len(), 2);
-        assert!(downloads[0].url.ends_with("/repos/example/project/releases/assets/0"));
-        assert!(downloads[0].destination.ends_with("Boss-1.0.10.zip"));
-        assert!(downloads[1].destination.ends_with("Boss-1.0.10.zip.sha256"));
     }
 
     #[test]
@@ -1854,6 +1451,7 @@ source = "github-generated"
         let claim = DraftClaim {
             claimed_at: NOW,
             scheduled_resumes: 0,
+            tag: Some("demo-v1.0.0".to_owned()),
             build_url: None,
         };
 
@@ -2083,13 +1681,16 @@ source = "github-generated"
         let runner = FixtureRunner::new([
             success(""),
             repo_root_response(root.path()),
-            success(r#"[{"id":7,"tag_name":"demo-v1.0.0","draft":true,"body":"notes\n"}]"#),
+            success(r#"[{"id":7,"tag_name":"demo-v1.0.0","draft":true,"body":"notes\n","target_commitish":"main"}]"#),
             success("head refs/tags/demo-v1.0.0\n"),
             success("head\n"),
             success("head\n"),
-            // The draft is read again before its notes are written.
-            success(r#"{"id":7,"tag_name":"demo-v1.0.0","draft":true,"body":"notes\n"}"#),
+            // The draft is read again before its claim is recorded, and again
+            // when its notes are edited, and a third time to check its tag.
+            success(r#"{"id":7,"tag_name":"demo-v1.0.0","draft":true,"body":"notes\n","target_commitish":"main"}"#),
+            success(r#"{"id":7,"tag_name":"demo-v1.0.0","draft":true,"body":"notes\n","target_commitish":"main"}"#),
             success(""),
+            success(r#"{"id":7,"tag_name":"demo-v1.0.0","draft":true,"body":"notes\n","target_commitish":"main"}"#),
             success(""),
         ]);
 
@@ -2122,323 +1723,6 @@ source = "github-generated"
     }
 
     #[test]
-    fn publish_verifies_the_downloaded_required_asset_before_editing_the_release() {
-        let config = ReleaseConfig::parse(CONFIG).expect("config");
-        let runner = FixtureRunner::new(publish_responses(&["demo-linux", "demo-linux.sha256"], "notes\n"))
-            .with_matching_download();
-
-        publish(&runner, &config, "demo-v1.0.0").expect("publish verified release");
-
-        let calls = runner.calls.into_inner();
-        assert_eq!(calls.len(), 5);
-        assert_eq!(calls[0].args[0..2], ["release", "view"]);
-        assert!(
-            is_claim_write(&calls[1]),
-            "the claim is dated before verification starts: {calls:?}"
-        );
-        assert_eq!(calls[2].args, ["auth", "token"]);
-        assert_eq!(
-            calls[3].args[0..2],
-            ["release", "view"],
-            "the release is read again once verification is done"
-        );
-        assert_eq!(
-            calls[4].args,
-            [
-                "release",
-                "edit",
-                "demo-v1.0.0",
-                "--repo",
-                "example/project",
-                "--draft=false"
-            ]
-            .map(str::to_owned)
-        );
-        assert_eq!(runner.downloads.borrow().len(), 2);
-    }
-
-    #[test]
-    fn publish_leaves_the_release_draft_when_a_required_asset_is_missing() {
-        let config = ReleaseConfig::parse(CONFIG).expect("config");
-        let runner = FixtureRunner::new([release_view(&["demo-linux"], "notes\n"), success("")]);
-
-        let error = publish(&runner, &config, "demo-v1.0.0").expect_err("missing sidecar blocks publish");
-
-        assert!(error.to_string().contains("demo-linux.sha256"), "{error:#}");
-        assert_eq!(runner.calls.borrow().len(), 2);
-        assert!(!published_draft(&runner));
-    }
-
-    #[test]
-    fn publish_leaves_the_release_draft_on_checksum_mismatch() {
-        let config = ReleaseConfig::parse(CONFIG).expect("config");
-        let runner = FixtureRunner::new([
-            release_view(&["demo-linux", "demo-linux.sha256"], "notes\n"),
-            success(""),
-        ])
-        .with_mismatched_download();
-
-        let error = publish(&runner, &config, "demo-v1.0.0").expect_err("checksum mismatch blocks publish");
-
-        assert!(error.to_string().contains("checksum mismatch"), "{error:#}");
-        assert!(!published_draft(&runner));
-    }
-
-    #[test]
-    fn publish_leaves_the_release_draft_when_optional_asset_lacks_sidecar() {
-        let config = ReleaseConfig::parse(CONFIG).expect("config");
-        let runner = FixtureRunner::new([
-            release_view(&["demo-linux", "demo-linux.sha256", "demo-darwin"], "notes\n"),
-            success(""),
-        ]);
-
-        let error =
-            publish(&runner, &config, "demo-v1.0.0").expect_err("optional asset without sidecar blocks publish");
-
-        assert!(error.to_string().contains("without demo-darwin.sha256"), "{error:#}");
-        assert_eq!(runner.calls.borrow().len(), 2);
-        assert!(!published_draft(&runner));
-    }
-
-    #[test]
-    fn publish_leaves_the_release_draft_when_every_verification_download_fails() {
-        let config = ReleaseConfig::parse(CONFIG).expect("config");
-        let runner = FixtureRunner::new([
-            release_view(&["demo-linux", "demo-linux.sha256"], "notes\n"),
-            success(""),
-        ])
-        .with_matching_download()
-        .failing_the_first_downloads(1);
-
-        let error = publish(&runner, &config, "demo-v1.0.0").expect_err("an unverified release must stay a draft");
-
-        let rendered = format!("{error:#}");
-        assert!(rendered.contains("PROTOCOL_ERROR"), "{rendered}");
-        assert!(rendered.contains("leaving the release draft"), "{rendered}");
-        assert!(!published_draft(&runner));
-    }
-
-    #[test]
-    fn publish_removes_the_claim_from_the_notes_in_the_edit_that_publishes() {
-        let config = ReleaseConfig::parse(CONFIG).expect("config");
-        let notes = format!("## Changes\n\n* one\n\n{FIXTURE_CLAIM}\n");
-        // Notes edited while the assets were being verified must survive: the
-        // edit that publishes starts from the notes as read just before it.
-        let edited = format!("## Changes\n\n* one\n* two\n\n{FIXTURE_CLAIM}\n");
-        let runner = FixtureRunner::new([
-            release_view(&["demo-linux", "demo-linux.sha256"], &notes),
-            success(""),
-            release_view(&["demo-linux", "demo-linux.sha256"], &edited),
-            success(""),
-        ])
-        .with_matching_download();
-
-        publish(&runner, &config, "demo-v1.0.0").expect("publish");
-
-        assert_eq!(
-            runner.notes_file.borrow().as_deref(),
-            Some("## Changes\n\n* one\n* two\n"),
-            "the published notes are the latest notes without the claim"
-        );
-        let calls = runner.calls.into_inner();
-        let edit = calls.last().expect("edit call");
-        assert_eq!(
-            edit.args[..6],
-            [
-                "release",
-                "edit",
-                "demo-v1.0.0",
-                "--repo",
-                "example/project",
-                "--draft=false"
-            ]
-            .map(str::to_owned)
-        );
-        assert_eq!(edit.args[6], "--notes-file");
-        assert_eq!(edit.args.len(), 8);
-    }
-
-    #[test]
-    fn publish_reports_an_unreadable_asset_list_instead_of_publishing() {
-        let config = ReleaseConfig::parse(CONFIG).expect("config");
-        let runner = FixtureRunner::new([success("demo-linux\ndemo-linux.sha256\n")]);
-
-        let error = publish(&runner, &config, "demo-v1.0.0").expect_err("a list that cannot be read blocks publish");
-
-        assert!(
-            format!("{error:#}").contains("could not list assets for demo-v1.0.0"),
-            "{error:#}"
-        );
-        assert!(!published_draft(&runner));
-    }
-
-    #[test]
-    fn the_release_id_is_read_from_the_address_every_gh_version_reports() {
-        let view: ReleaseView = serde_json::from_value(view_json(&[], "notes\n", true, 1)).expect("view");
-        assert_eq!(view.release_id(), 7);
-
-        let odd: ReleaseView = serde_json::from_value(serde_json::json!({
-            "apiUrl": "https://api.github.com/repos/example/project/releases/latest",
-            "isDraft": true,
-        }))
-        .expect("view");
-        assert_eq!(odd.release_id(), 0, "an address without an id is not guessed at");
-    }
-
-    #[test]
-    fn publish_stops_when_an_asset_is_replaced_while_it_is_being_verified() {
-        let config = ReleaseConfig::parse(CONFIG).expect("config");
-        let assets = ["demo-linux", "demo-linux.sha256"];
-        let runner = FixtureRunner::new([
-            success(&view_json(&assets, "notes\n", true, 1).to_string()),
-            success(""),
-            success(&view_json(&assets, "notes\n", true, 2).to_string()),
-        ])
-        .with_matching_download();
-
-        let error = publish(&runner, &config, "demo-v1.0.0")
-            .expect_err("bytes that were not the ones verified must not be published");
-
-        assert!(
-            error.to_string().contains("changed while it was being verified"),
-            "{error:#}"
-        );
-        assert!(!published_draft(&runner));
-    }
-
-    #[test]
-    fn publish_leaves_the_release_draft_when_an_optional_asset_appears_during_verification() {
-        let config = ReleaseConfig::parse(CONFIG).expect("config");
-        let required = ["demo-linux", "demo-linux.sha256"];
-        let with_optional = ["demo-linux", "demo-linux.sha256", "demo-darwin", "demo-darwin.sha256"];
-        let runner = FixtureRunner::new([
-            success(&view_json(&required, "notes\n", true, 1).to_string()),
-            success(""),
-            success(&view_json(&with_optional, "notes\n", true, 1).to_string()),
-        ])
-        .with_matching_download();
-
-        let error = publish(&runner, &config, "demo-v1.0.0")
-            .expect_err("an optional asset that was not verified must not be published");
-
-        assert!(
-            error
-                .to_string()
-                .contains("demo-darwin on demo-v1.0.0 changed while it was being verified"),
-            "{error:#}"
-        );
-        assert!(!published_draft(&runner));
-    }
-
-    #[test]
-    fn publish_leaves_the_release_draft_when_an_optional_asset_appears_without_its_sidecar() {
-        let config = ReleaseConfig::parse(CONFIG).expect("config");
-        let required = ["demo-linux", "demo-linux.sha256"];
-        let optional_alone = ["demo-linux", "demo-linux.sha256", "demo-darwin"];
-        let runner = FixtureRunner::new([
-            success(&view_json(&required, "notes\n", true, 1).to_string()),
-            success(""),
-            success(&view_json(&optional_alone, "notes\n", true, 1).to_string()),
-        ])
-        .with_matching_download();
-
-        let error = publish(&runner, &config, "demo-v1.0.0")
-            .expect_err("an optional asset without a sidecar must not be published");
-
-        assert!(
-            error
-                .to_string()
-                .contains("demo-darwin on demo-v1.0.0 changed while it was being verified"),
-            "{error:#}"
-        );
-        assert!(!published_draft(&runner));
-    }
-
-    #[test]
-    fn upload_retries_a_failed_release_view() {
-        let source_dir = tempdir().expect("source dir");
-        let source = source_dir.path().join("binary");
-        fs::write(&source, b"release bytes").expect("write source");
-        let config = ReleaseConfig::parse(CONFIG).expect("config");
-        let runner = FixtureRunner::new([
-            failure("HTTP 502"),
-            release_view(&[], "notes\n"),
-            success(""),
-            success(""),
-        ]);
-
-        upload(
-            &runner,
-            &config,
-            "demo-v1.0.0",
-            &[Asset {
-                name: "demo-linux".to_owned(),
-                source,
-            }],
-        )
-        .expect("the second view succeeds");
-
-        let views = runner
-            .calls
-            .borrow()
-            .iter()
-            .filter(|call| call.args.starts_with(&["release".to_owned(), "view".to_owned()]))
-            .count();
-        assert_eq!(views, 2);
-        assert_eq!(*runner.sleeps.borrow(), vec![Duration::from_secs(5)]);
-        assert!(
-            runner
-                .calls
-                .borrow()
-                .iter()
-                .any(|call| call.args.starts_with(&["release".to_owned(), "upload".to_owned()]))
-        );
-    }
-
-    #[test]
-    fn publish_retries_a_failed_release_view() {
-        let config = ReleaseConfig::parse(CONFIG).expect("config");
-        let assets = ["demo-linux", "demo-linux.sha256"];
-        let runner = FixtureRunner::new([
-            failure("HTTP 502"),
-            release_view(&assets, "notes\n"),
-            success(""),
-            release_view(&assets, "notes\n"),
-            success(""),
-        ])
-        .with_matching_download();
-
-        publish(&runner, &config, "demo-v1.0.0").expect("the second view succeeds");
-
-        let views = runner
-            .calls
-            .borrow()
-            .iter()
-            .filter(|call| call.args.starts_with(&["release".to_owned(), "view".to_owned()]))
-            .count();
-        assert_eq!(views, 3, "one retried view before verification, one after");
-        assert_eq!(*runner.sleeps.borrow(), vec![Duration::from_secs(5)]);
-        assert!(published_draft(&runner));
-    }
-
-    #[test]
-    fn publishing_a_release_that_is_already_published_writes_no_claim() {
-        let config = ReleaseConfig::parse(CONFIG).expect("config");
-        let published = view_json(&["demo-linux", "demo-linux.sha256"], "notes\n", false, 1).to_string();
-        let runner =
-            FixtureRunner::new([success(&published), success(&published), success("")]).with_matching_download();
-
-        publish(&runner, &config, "demo-v1.0.0").expect("a second publish verifies and changes nothing");
-
-        let calls = runner.calls.into_inner();
-        assert!(
-            !calls.iter().any(is_claim_write),
-            "published notes are not touched: {calls:?}"
-        );
-        assert_eq!(calls.last().expect("edit").args.len(), 6, "no notes are rewritten");
-    }
-
-    #[test]
     fn read_tag_returns_none_when_prepare_recorded_nothing() {
         let runner = FixtureRunner::new([success("")]);
 
@@ -2466,12 +1750,468 @@ source = "github-generated"
         assert!(runner.calls.borrow().is_empty());
     }
 
-    fn published_draft(runner: &FixtureRunner) -> bool {
-        runner.calls.borrow().iter().any(|call| {
-            call.program == "gh"
-                && call.args.windows(2).any(|window| window == ["edit", "demo-v1.0.0"])
-                && call.args.iter().any(|arg| arg == "--draft=false")
-        })
+    /// The id the fake GitHub gives the release the upload and publish tests use.
+    const RELEASE_ID: u64 = 7;
+
+    /// A draft of `tag`, as `prepare` leaves it: the notes carry a claim.
+    fn github_with_draft(tag: &str, title: &str) -> FakeGitHub {
+        let github = FakeGitHub::new("example/project");
+        let version = tag.rsplit_once('v').map_or(tag, |(_, version)| version);
+        github.add_release(FakeGitHub::release(
+            RELEASE_ID,
+            tag,
+            &format!("{title} {version}"),
+            true,
+            &format!("notes\n\n{FIXTURE_CLAIM}\n"),
+        ));
+        github
+    }
+
+    fn demo_asset(dir: &Path) -> Asset {
+        let source = dir.join("binary");
+        fs::write(&source, b"release bytes").expect("write source");
+        Asset {
+            name: "demo-linux".to_owned(),
+            source,
+        }
+    }
+
+    #[test]
+    fn upload_stages_a_sha256sum_sidecar() {
+        let source_dir = tempdir().expect("source dir");
+        let asset = demo_asset(source_dir.path());
+        let stage = stage_assets(std::slice::from_ref(&asset)).expect("stage assets");
+        let sidecar = fs::read_to_string(stage.path().join("demo-linux.sha256")).expect("read sidecar");
+        assert_eq!(
+            sidecar,
+            "ff7a5e6429d2c8511521e4abf41cd54a3e525ef4a1f24f8d1c67ede9d17874dd  demo-linux\n"
+        );
+    }
+
+    #[test]
+    fn upload_addresses_the_draft_by_id_and_replaces_assets_of_the_same_name() {
+        let source_dir = tempdir().expect("source dir");
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = github_with_draft("demo-v1.0.0", "Demo");
+        github.add_asset(RELEASE_ID, "demo-linux", b"left by an earlier attempt");
+
+        upload(&github, &config, "demo-v1.0.0", &[demo_asset(source_dir.path())]).expect("upload");
+
+        let release = github.release_by_id(RELEASE_ID).expect("release");
+        let bytes = |name: &str| {
+            release
+                .assets
+                .iter()
+                .find(|asset| asset.name == name)
+                .map(|asset| asset.bytes.clone())
+        };
+        assert_eq!(bytes("demo-linux").as_deref(), Some(b"release bytes".as_slice()));
+        assert!(
+            String::from_utf8(bytes("demo-linux.sha256").expect("sidecar"))
+                .expect("utf8")
+                .ends_with("  demo-linux\n")
+        );
+        assert_eq!(
+            release.assets.len(),
+            2,
+            "the earlier upload was replaced, not kept beside it"
+        );
+        assert!(
+            !github.ran("gh release"),
+            "no step looks the draft up by its tag: {:?}",
+            github.calls()
+        );
+        assert!(github.ran(&format!(
+            "gh api -X POST https://uploads.github.com/repos/example/project/releases/{RELEASE_ID}/assets?name=demo-linux "
+        )));
+        let edits = github.edits_of(RELEASE_ID);
+        assert_eq!(edits.len(), 1, "the claim is dated before the upload starts");
+        assert_eq!(edits[0]["tag_name"], "demo-v1.0.0");
+    }
+
+    #[test]
+    fn upload_reaches_a_draft_github_reports_as_untagged() {
+        let source_dir = tempdir().expect("source dir");
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = FakeGitHub::new("example/project");
+        // An untagged draft with a legacy claim is identified by its title.
+        github.add_release(FakeGitHub::release(
+            RELEASE_ID,
+            "untagged-0123456789ab",
+            "Demo 1.0.0",
+            true,
+            &format!("notes\n\n{FIXTURE_CLAIM}\n"),
+        ));
+
+        upload(&github, &config, "demo-v1.0.0", &[demo_asset(source_dir.path())]).expect("upload");
+
+        let release = github.release_by_id(RELEASE_ID).expect("release");
+        assert_eq!(release.assets.len(), 2);
+        assert_eq!(
+            release.tag_name, "demo-v1.0.0",
+            "the claim write that comes with the upload attaches the draft to its tag again"
+        );
+    }
+
+    #[test]
+    fn upload_does_not_replace_the_assets_of_a_published_release() {
+        let source_dir = tempdir().expect("source dir");
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = FakeGitHub::new("example/project");
+        github.add_release(FakeGitHub::release(
+            RELEASE_ID,
+            "demo-v1.0.0",
+            "Demo 1.0.0",
+            false,
+            "notes\n",
+        ));
+        github.add_verified_asset(RELEASE_ID, "demo-linux", b"verified bytes");
+
+        let error = upload(&github, &config, "demo-v1.0.0", &[demo_asset(source_dir.path())])
+            .expect_err("a published release keeps its verified assets");
+
+        assert!(error.to_string().contains("already published"), "{error:#}");
+        assert!(github.edits_of(RELEASE_ID).is_empty());
+        assert_eq!(github.release_by_id(RELEASE_ID).expect("release").assets.len(), 2);
+        assert!(!github.ran("gh api -X POST"));
+    }
+
+    #[test]
+    fn upload_goes_ahead_when_the_claim_cannot_be_dated() {
+        let source_dir = tempdir().expect("source dir");
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = github_with_draft("demo-v1.0.0", "Demo");
+        github.fail("gh api -X PATCH", 1);
+
+        upload(&github, &config, "demo-v1.0.0", &[demo_asset(source_dir.path())])
+            .expect("bookkeeping does not fail an upload");
+
+        assert_eq!(github.release_by_id(RELEASE_ID).expect("release").assets.len(), 2);
+    }
+
+    #[test]
+    fn upload_stops_when_the_claim_write_detaches_the_draft_from_its_tag() {
+        let source_dir = tempdir().expect("source dir");
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = github_with_draft("demo-v1.0.0", "Demo");
+        github.detach_every_edit();
+
+        let error = upload(&github, &config, "demo-v1.0.0", &[demo_asset(source_dir.path())])
+            .expect_err("a draft that lost its tag is not bookkeeping");
+
+        assert!(format!("{error:#}").contains("changed its tag"), "{error:#}");
+        assert!(!github.ran("gh api -X POST"), "nothing is uploaded after the failure");
+    }
+
+    #[test]
+    fn upload_retries_with_the_script_backoff_schedule() {
+        let source_dir = tempdir().expect("source dir");
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = github_with_draft("demo-v1.0.0", "Demo");
+        github.fail("gh api -X POST", 3);
+
+        let error =
+            upload(&github, &config, "demo-v1.0.0", &[demo_asset(source_dir.path())]).expect_err("all retries fail");
+
+        assert!(error.to_string().contains("could not upload demo-linux"), "{error:#}");
+        assert!(format!("{error:#}").contains("after 3 attempts"), "{error:#}");
+        assert_eq!(github.count("gh api -X POST"), 3);
+        assert_eq!(github.sleeps(), vec![Duration::from_secs(15), Duration::from_secs(30)]);
+    }
+
+    #[test]
+    fn upload_retries_a_failed_release_view() {
+        let source_dir = tempdir().expect("source dir");
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = github_with_draft("demo-v1.0.0", "Demo");
+        github.fail(&format!("gh api repos/example/project/releases/{RELEASE_ID}"), 1);
+
+        upload(&github, &config, "demo-v1.0.0", &[demo_asset(source_dir.path())]).expect("the second view succeeds");
+
+        assert_eq!(github.sleeps(), vec![Duration::from_secs(5)]);
+        assert_eq!(github.release_by_id(RELEASE_ID).expect("release").assets.len(), 2);
+    }
+
+    #[test]
+    fn upload_expands_versioned_asset_names_from_config_and_cli() {
+        let source_dir = tempdir().expect("source dir");
+        let source = source_dir.path().join("binary");
+        fs::write(&source, b"release bytes").expect("write source");
+        let config = ReleaseConfig::parse(BOSS_CONFIG).expect("config");
+        for cli_name in ["Boss-{version}.zip", "Boss-1.0.10.zip"] {
+            let github = github_with_draft("boss-v1.0.10", "Boss");
+
+            upload(
+                &github,
+                &config,
+                "boss-v1.0.10",
+                &[Asset {
+                    name: cli_name.to_owned(),
+                    source: source.clone(),
+                }],
+            )
+            .expect("upload");
+
+            let names = github
+                .release_by_id(RELEASE_ID)
+                .expect("release")
+                .assets
+                .into_iter()
+                .map(|asset| asset.name)
+                .collect::<Vec<_>>();
+            assert_eq!(names, ["Boss-1.0.10.zip", "Boss-1.0.10.zip.sha256"], "{cli_name}");
+        }
+    }
+
+    fn github_with_verified_draft() -> FakeGitHub {
+        let github = github_with_draft("demo-v1.0.0", "Demo");
+        github.add_verified_asset(RELEASE_ID, "demo-linux", b"release bytes");
+        github
+    }
+
+    #[test]
+    fn publish_verifies_the_downloaded_required_asset_before_publishing_by_id() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = github_with_verified_draft();
+
+        publish(&github, &config, "demo-v1.0.0").expect("publish verified release");
+
+        assert!(github.is_published(RELEASE_ID));
+        assert_eq!(github.downloads().len(), 2);
+        assert!(!github.ran("gh release"), "no step looks the draft up by its tag");
+        let edits = github.edits_of(RELEASE_ID);
+        assert_eq!(edits.len(), 2, "one claim write, then the edit that publishes");
+        assert!(
+            edits[0]["body"].is_string(),
+            "the claim is dated before verification starts"
+        );
+        assert_eq!(edits[1]["draft"], false);
+        assert_eq!(
+            edits[1]["tag_name"], "demo-v1.0.0",
+            "the edit that publishes names the tag"
+        );
+        assert_eq!(edits[1]["target_commitish"], "main");
+    }
+
+    #[test]
+    fn publish_verifies_the_expanded_versioned_asset_name() {
+        let config = ReleaseConfig::parse(BOSS_CONFIG).expect("config");
+        let github = github_with_draft("boss-v1.0.10", "Boss");
+        github.add_verified_asset(RELEASE_ID, "Boss-1.0.10.zip", b"zip bytes");
+
+        publish(&github, &config, "boss-v1.0.10").expect("publish versioned zip");
+
+        let downloads = github.downloads();
+        assert_eq!(downloads.len(), 2);
+        assert!(downloads[0].url.contains("/repos/example/project/releases/assets/"));
+        assert!(downloads[0].destination.ends_with("Boss-1.0.10.zip"));
+        assert!(downloads[1].destination.ends_with("Boss-1.0.10.zip.sha256"));
+    }
+
+    #[test]
+    fn publish_leaves_the_release_draft_when_a_required_asset_is_missing() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = github_with_draft("demo-v1.0.0", "Demo");
+        github.add_asset(RELEASE_ID, "demo-linux", b"release bytes");
+
+        let error = publish(&github, &config, "demo-v1.0.0").expect_err("missing sidecar blocks publish");
+
+        assert!(error.to_string().contains("demo-linux.sha256"), "{error:#}");
+        assert!(!github.is_published(RELEASE_ID));
+    }
+
+    #[test]
+    fn publish_leaves_the_release_draft_on_checksum_mismatch() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = github_with_draft("demo-v1.0.0", "Demo");
+        github.add_asset(RELEASE_ID, "demo-linux", b"release bytes");
+        github.add_asset(
+            RELEASE_ID,
+            "demo-linux.sha256",
+            format!("{}  demo-linux\n", "0".repeat(64)).as_bytes(),
+        );
+
+        let error = publish(&github, &config, "demo-v1.0.0").expect_err("checksum mismatch blocks publish");
+
+        assert!(error.to_string().contains("checksum mismatch"), "{error:#}");
+        assert!(!github.is_published(RELEASE_ID));
+    }
+
+    #[test]
+    fn publish_leaves_the_release_draft_when_optional_asset_lacks_sidecar() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = github_with_verified_draft();
+        github.add_asset(RELEASE_ID, "demo-darwin", b"mac bytes");
+
+        let error =
+            publish(&github, &config, "demo-v1.0.0").expect_err("optional asset without sidecar blocks publish");
+
+        assert!(error.to_string().contains("without demo-darwin.sha256"), "{error:#}");
+        assert!(!github.is_published(RELEASE_ID));
+    }
+
+    #[test]
+    fn publish_leaves_the_release_draft_when_every_verification_download_fails() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = github_with_verified_draft();
+        github.fail_downloads(1);
+
+        let error = publish(&github, &config, "demo-v1.0.0").expect_err("an unverified release must stay a draft");
+
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("PROTOCOL_ERROR"), "{rendered}");
+        assert!(rendered.contains("leaving the release draft"), "{rendered}");
+        assert!(!github.is_published(RELEASE_ID));
+    }
+
+    #[test]
+    fn publish_removes_the_claim_from_the_notes_in_the_edit_that_publishes() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        // Notes edited while the assets were being verified must survive: the
+        // edit that publishes starts from the notes as read just before it.
+        let edited = format!("## Changes\n\n* one\n* two\n\n{FIXTURE_CLAIM}\n");
+        let github =
+            github_with_verified_draft().during_first_download(move |github| github.set_body(RELEASE_ID, &edited));
+
+        publish(&github, &config, "demo-v1.0.0").expect("publish");
+
+        let release = github.release_by_id(RELEASE_ID).expect("release");
+        assert_eq!(
+            release.body, "## Changes\n\n* one\n* two\n",
+            "the published notes are the latest notes without the claim"
+        );
+        assert!(!release.draft);
+        assert_eq!(release.tag_name, "demo-v1.0.0");
+    }
+
+    #[test]
+    fn publish_reports_an_unreadable_asset_list_instead_of_publishing() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = github_with_verified_draft();
+        github.fail("gh api repos/example/project/releases -X GET", 100);
+
+        let error = publish(&github, &config, "demo-v1.0.0").expect_err("a list that cannot be read blocks publish");
+
+        assert!(
+            format!("{error:#}").contains("could not list assets for demo-v1.0.0"),
+            "{error:#}"
+        );
+        assert!(!github.is_published(RELEASE_ID));
+    }
+
+    #[test]
+    fn publish_reports_a_release_that_does_not_exist() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = FakeGitHub::new("example/project");
+
+        let error = publish(&github, &config, "demo-v1.0.0").expect_err("nothing to publish");
+
+        assert!(format!("{error:#}").contains("was not found"), "{error:#}");
+    }
+
+    #[test]
+    fn publish_stops_when_an_asset_is_replaced_while_it_is_being_verified() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = github_with_verified_draft()
+            .during_first_download(|github| github.add_verified_asset(RELEASE_ID, "demo-linux", b"release bytes"));
+
+        let error = publish(&github, &config, "demo-v1.0.0")
+            .expect_err("bytes that were not the ones verified must not be published");
+
+        assert!(
+            error.to_string().contains("changed while it was being verified"),
+            "{error:#}"
+        );
+        assert!(!github.is_published(RELEASE_ID));
+    }
+
+    #[test]
+    fn publish_leaves_the_release_draft_when_an_optional_asset_appears_during_verification() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = github_with_verified_draft()
+            .during_first_download(|github| github.add_verified_asset(RELEASE_ID, "demo-darwin", b"mac bytes"));
+
+        let error = publish(&github, &config, "demo-v1.0.0")
+            .expect_err("an optional asset that was not verified must not be published");
+
+        assert!(
+            error
+                .to_string()
+                .contains("demo-darwin on demo-v1.0.0 changed while it was being verified"),
+            "{error:#}"
+        );
+        assert!(!github.is_published(RELEASE_ID));
+    }
+
+    #[test]
+    fn publish_leaves_the_release_draft_when_an_optional_asset_appears_without_its_sidecar() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = github_with_verified_draft()
+            .during_first_download(|github| github.add_asset(RELEASE_ID, "demo-darwin", b"mac bytes"));
+
+        let error = publish(&github, &config, "demo-v1.0.0")
+            .expect_err("an optional asset without a sidecar must not be published");
+
+        assert!(
+            error
+                .to_string()
+                .contains("demo-darwin on demo-v1.0.0 changed while it was being verified"),
+            "{error:#}"
+        );
+        assert!(!github.is_published(RELEASE_ID));
+    }
+
+    #[test]
+    fn publish_retries_a_failed_release_view() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = github_with_verified_draft();
+        github.fail(&format!("gh api repos/example/project/releases/{RELEASE_ID}"), 1);
+
+        publish(&github, &config, "demo-v1.0.0").expect("the second view succeeds");
+
+        assert_eq!(github.sleeps(), vec![Duration::from_secs(5)]);
+        assert!(github.is_published(RELEASE_ID));
+    }
+
+    #[test]
+    fn publish_stops_when_the_claim_write_detaches_the_draft() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = github_with_verified_draft();
+        github.detach_every_edit();
+
+        let error = publish(&github, &config, "demo-v1.0.0").expect_err("a detached release is reported");
+
+        assert!(format!("{error:#}").contains("changed its tag"), "{error:#}");
+    }
+
+    #[test]
+    fn publish_notices_when_the_publishing_edit_detaches_the_release() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = github_with_verified_draft();
+        github.detach_publish_edit();
+        let error = publish(&github, &config, "demo-v1.0.0").expect_err("detached publish");
+        assert!(format!("{error:#}").contains("GitHub now reports it as"), "{error:#}");
+        assert!(github.edits_of(RELEASE_ID).iter().any(|edit| edit["draft"] == false));
+        assert!(github.is_published(RELEASE_ID));
+    }
+
+    #[test]
+    fn publish_of_a_published_release_writes_no_claim() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = FakeGitHub::new("example/project");
+        github.add_release(FakeGitHub::release(
+            RELEASE_ID,
+            "demo-v1.0.0",
+            "Demo 1.0.0",
+            false,
+            "notes\n",
+        ));
+        github.add_verified_asset(RELEASE_ID, "demo-linux", b"release bytes");
+
+        publish(&github, &config, "demo-v1.0.0").expect("a second publish verifies and changes nothing");
+
+        let edits = github.edits_of(RELEASE_ID);
+        assert!(edits.is_empty(), "a published release is verified without edits");
     }
 
     fn release_create_args(calls: &[Command]) -> &[String] {

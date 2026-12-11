@@ -1,0 +1,449 @@
+//! A stand-in for GitHub's releases API, for tests.
+//!
+//! It answers the `gh api` calls the release tool makes by what they ask, not
+//! by their order, and keeps the state they change. It also reproduces the one
+//! behaviour of the real API that broke releases: a draft release whose edit
+//! does not name `tag_name` is detached from its tag, and GitHub reports its
+//! tag as `untagged-<hash>` from then on.
+
+use std::cell::{Cell, RefCell};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::{Command, CommandOutput, CommandRunner, DownloadRequest, RunnerError};
+
+/// The time the fake reports, so claims in notes are predictable.
+pub(crate) const NOW: u64 = 1_800_000_000;
+
+type Reply = std::result::Result<CommandOutput, RunnerError>;
+
+#[derive(Debug, Clone)]
+pub(crate) struct FakeAsset {
+    pub id: u64,
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FakeRelease {
+    pub id: u64,
+    pub tag_name: String,
+    pub name: String,
+    pub draft: bool,
+    pub body: String,
+    pub target_commitish: String,
+    pub assets: Vec<FakeAsset>,
+}
+
+/// A change made to the releases at a chosen moment.
+type Hook = Box<dyn Fn(&FakeGitHub)>;
+
+pub(crate) struct FakeGitHub {
+    repo: String,
+    releases: RefCell<Vec<FakeRelease>>,
+    next_asset_id: Cell<u64>,
+    /// Releases, by id, that turn out to be published when read by id.
+    published_meanwhile: Vec<u64>,
+    /// Releases, by id, whose notes differ when read by id from what the
+    /// release list reported.
+    claimed_meanwhile: Vec<(u64, String)>,
+    /// Command lines, by their start, that fail, and how many times more.
+    failing: RefCell<Vec<(String, usize)>>,
+    download_failures: Cell<usize>,
+    calls: RefCell<Vec<String>>,
+    sleeps: RefCell<Vec<Duration>>,
+    downloads: RefCell<Vec<DownloadRequest>>,
+    /// Edits sent to releases: the release id and what the edit contained.
+    edits: RefCell<Vec<(u64, serde_json::Value)>>,
+    /// Something that happens to the releases once the first asset and its
+    /// checksum have been downloaded, as another run's upload or edit would.
+    during_first_download: RefCell<Option<Hook>>,
+    /// Detach every edited draft, whatever the edit says, as a GitHub that
+    /// does not honour `tag_name` would.
+    detaches_every_edit: Cell<bool>,
+    detaches_publish_edit: Cell<bool>,
+}
+
+impl FakeGitHub {
+    pub(crate) fn new(repo: &str) -> Self {
+        Self {
+            repo: repo.to_owned(),
+            releases: RefCell::new(Vec::new()),
+            next_asset_id: Cell::new(1000),
+            published_meanwhile: Vec::new(),
+            claimed_meanwhile: Vec::new(),
+            failing: RefCell::new(Vec::new()),
+            download_failures: Cell::new(0),
+            calls: RefCell::new(Vec::new()),
+            sleeps: RefCell::new(Vec::new()),
+            downloads: RefCell::new(Vec::new()),
+            edits: RefCell::new(Vec::new()),
+            during_first_download: RefCell::new(None),
+            detaches_every_edit: Cell::new(false),
+            detaches_publish_edit: Cell::new(false),
+        }
+    }
+
+    /// Runs `change` once the first asset and its checksum have been served.
+    pub(crate) fn during_first_download(self, change: impl Fn(&FakeGitHub) + 'static) -> Self {
+        *self.during_first_download.borrow_mut() = Some(Box::new(change));
+        self
+    }
+
+    /// From now on, every edit leaves the release untagged, whatever it sends.
+    pub(crate) fn detach_every_edit(&self) {
+        self.detaches_every_edit.set(true);
+    }
+
+    pub(crate) fn detach_publish_edit(&self) {
+        self.detaches_publish_edit.set(true);
+    }
+
+    /// Replaces the notes of a release without it being an edit by the tool.
+    pub(crate) fn set_body(&self, id: u64, body: &str) {
+        let mut releases = self.releases.borrow_mut();
+        let release = releases.iter_mut().find(|release| release.id == id).expect("release");
+        release.body = body.to_owned();
+    }
+
+    pub(crate) fn add_release(&self, release: FakeRelease) {
+        self.releases.borrow_mut().push(release);
+    }
+
+    /// A release with no assets.
+    pub(crate) fn release(id: u64, tag: &str, name: &str, draft: bool, body: &str) -> FakeRelease {
+        FakeRelease {
+            id,
+            tag_name: tag.to_owned(),
+            name: name.to_owned(),
+            draft,
+            body: body.to_owned(),
+            target_commitish: "main".to_owned(),
+            assets: Vec::new(),
+        }
+    }
+
+    pub(crate) fn published_meanwhile(mut self, id: u64) -> Self {
+        self.published_meanwhile.push(id);
+        self
+    }
+
+    pub(crate) fn claimed_meanwhile(mut self, id: u64, notes: String) -> Self {
+        self.claimed_meanwhile.push((id, notes));
+        self
+    }
+
+    /// Makes commands whose line starts with `command_line` fail `times` times.
+    pub(crate) fn fail(&self, command_line: &str, times: usize) {
+        self.failing.borrow_mut().push((command_line.to_owned(), times));
+    }
+
+    pub(crate) fn fail_downloads(&self, count: usize) {
+        self.download_failures.set(count);
+    }
+
+    /// Puts an asset on a release, as an upload would.
+    pub(crate) fn add_asset(&self, release_id: u64, name: &str, bytes: &[u8]) {
+        let id = self.next_asset_id.get();
+        self.next_asset_id.set(id + 1);
+        let mut releases = self.releases.borrow_mut();
+        let release = releases
+            .iter_mut()
+            .find(|release| release.id == release_id)
+            .expect("release to add an asset to");
+        release.assets.retain(|asset| asset.name != name);
+        release.assets.push(FakeAsset {
+            id,
+            name: name.to_owned(),
+            bytes: bytes.to_vec(),
+        });
+    }
+
+    /// Puts an asset on a release together with a sidecar that matches it.
+    pub(crate) fn add_verified_asset(&self, release_id: u64, name: &str, bytes: &[u8]) {
+        use sha2::{Digest, Sha256};
+        self.add_asset(release_id, name, bytes);
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let sidecar = format!("{:x}  {name}\n", hasher.finalize());
+        self.add_asset(release_id, &format!("{name}.sha256"), sidecar.as_bytes());
+    }
+
+    pub(crate) fn release_by_id(&self, id: u64) -> Option<FakeRelease> {
+        self.releases.borrow().iter().find(|release| release.id == id).cloned()
+    }
+
+    pub(crate) fn releases(&self) -> Vec<FakeRelease> {
+        self.releases.borrow().clone()
+    }
+
+    pub(crate) fn calls(&self) -> Vec<String> {
+        self.calls.borrow().clone()
+    }
+
+    pub(crate) fn ran(&self, command_line: &str) -> bool {
+        self.calls.borrow().iter().any(|call| call.starts_with(command_line))
+    }
+
+    pub(crate) fn count(&self, command_line: &str) -> usize {
+        self.calls
+            .borrow()
+            .iter()
+            .filter(|call| call.starts_with(command_line))
+            .count()
+    }
+
+    pub(crate) fn sleeps(&self) -> Vec<Duration> {
+        self.sleeps.borrow().clone()
+    }
+
+    pub(crate) fn downloads(&self) -> Vec<DownloadRequest> {
+        self.downloads.borrow().clone()
+    }
+
+    /// The edits sent to release `id`, oldest first.
+    pub(crate) fn edits_of(&self, id: u64) -> Vec<serde_json::Value> {
+        self.edits
+            .borrow()
+            .iter()
+            .filter(|(edited, _)| *edited == id)
+            .map(|(_, edit)| edit.clone())
+            .collect()
+    }
+
+    /// The notes of the last edit that wrote notes to release `id`.
+    pub(crate) fn notes_written_to(&self, id: u64) -> Option<String> {
+        self.edits_of(id)
+            .iter()
+            .rev()
+            .find_map(|edit| edit["body"].as_str().map(str::to_owned))
+    }
+
+    pub(crate) fn is_published(&self, id: u64) -> bool {
+        self.release_by_id(id).is_some_and(|release| !release.draft)
+    }
+
+    fn asset_json(&self, asset: &FakeAsset) -> serde_json::Value {
+        serde_json::json!({
+            "id": asset.id,
+            "name": asset.name,
+            "url": format!("https://api.github.com/repos/{}/releases/assets/{}", self.repo, asset.id),
+            "browser_download_url": format!("https://github.com/{}/releases/download/x/{}", self.repo, asset.name),
+            "size": asset.bytes.len(),
+            "updated_at": "2026-11-19T00:00:00Z",
+        })
+    }
+
+    fn release_json(&self, release: &FakeRelease) -> serde_json::Value {
+        serde_json::json!({
+            "id": release.id,
+            "tag_name": release.tag_name,
+            "name": release.name,
+            "draft": release.draft,
+            "body": release.body,
+            "target_commitish": release.target_commitish,
+            "assets": release.assets.iter().map(|asset| self.asset_json(asset)).collect::<Vec<_>>(),
+        })
+    }
+
+    /// The release as a read by id sees it, which is how the tool notices
+    /// what changed since it read the release list.
+    fn release_now(&self, id: u64) -> Option<serde_json::Value> {
+        let mut release = self.releases.borrow().iter().find(|release| release.id == id)?.clone();
+        if self.published_meanwhile.contains(&id) {
+            release.draft = false;
+        }
+        if let Some((_, notes)) = self.claimed_meanwhile.iter().find(|(release, _)| *release == id) {
+            release.body = notes.clone();
+        }
+        Some(self.release_json(&release))
+    }
+
+    fn edit_release(&self, id: u64, edit: &serde_json::Value) -> Reply {
+        self.edits.borrow_mut().push((id, edit.clone()));
+        let mut releases = self.releases.borrow_mut();
+        let Some(release) = releases.iter_mut().find(|release| release.id == id) else {
+            return fails("Not Found (HTTP 404)");
+        };
+        if let Some(body) = edit["body"].as_str() {
+            release.body = body.to_owned();
+        }
+        if let Some(target) = edit["target_commitish"].as_str() {
+            release.target_commitish = target.to_owned();
+        }
+        match edit["tag_name"].as_str() {
+            Some(_)
+                if self.detaches_every_edit.get() || (self.detaches_publish_edit.get() && edit["draft"] == false) =>
+            {
+                release.tag_name = format!("untagged-{:012x}", release.id * 0x9e37_79b9);
+            }
+            Some(tag) => release.tag_name = tag.to_owned(),
+            // The behaviour the release tool must never trigger.
+            None if release.draft => release.tag_name = format!("untagged-{:012x}", release.id * 0x9e37_79b9),
+            None => {}
+        }
+        if let Some(draft) = edit["draft"].as_bool() {
+            release.draft = draft;
+        }
+        ok(&self.release_json(release).to_string())
+    }
+
+    fn handle(&self, args: &[&str]) -> Reply {
+        let list = format!("repos/{}/releases", self.repo);
+        let release_prefix = format!("repos/{}/releases/", self.repo);
+        let upload_prefix = format!("https://uploads.github.com/repos/{}/releases/", self.repo);
+        match args {
+            ["api", path, rest @ ..] if *path == list && !rest.contains(&"PATCH") => {
+                let releases = self.releases.borrow();
+                // Newest first, as GitHub lists them.
+                let mut listed = releases.iter().collect::<Vec<_>>();
+                listed.sort_by_key(|release| std::cmp::Reverse(release.id));
+                let listed = listed
+                    .into_iter()
+                    .map(|release| self.release_json(release))
+                    .collect::<Vec<_>>();
+                ok(&serde_json::Value::Array(listed).to_string())
+            }
+            ["api", path] if path.starts_with(&release_prefix) && !path.contains("/assets/") => {
+                match path[release_prefix.len()..]
+                    .parse()
+                    .ok()
+                    .and_then(|id| self.release_now(id))
+                {
+                    Some(release) => ok(&release.to_string()),
+                    None => fails("Not Found (HTTP 404)"),
+                }
+            }
+            ["api", "-X", "PATCH", path, "--input", file] if path.starts_with(&release_prefix) => {
+                let Ok(id) = path[release_prefix.len()..].parse() else {
+                    return fails("Not Found (HTTP 404)");
+                };
+                let edit: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(file).expect("read the edit")).expect("edit json");
+                self.edit_release(id, &edit)
+            }
+            ["api", "-X", "DELETE", path] if path.starts_with(&format!("{release_prefix}assets/")) => {
+                let Ok(asset_id) = path[release_prefix.len() + "assets/".len()..].parse::<u64>() else {
+                    return fails("Not Found (HTTP 404)");
+                };
+                for release in self.releases.borrow_mut().iter_mut() {
+                    release.assets.retain(|asset| asset.id != asset_id);
+                }
+                ok("")
+            }
+            ["api", "-X", "DELETE", path] if path.starts_with(&release_prefix) => {
+                let Ok(id) = path[release_prefix.len()..].parse::<u64>() else {
+                    return fails("Not Found (HTTP 404)");
+                };
+                self.releases.borrow_mut().retain(|release| release.id != id);
+                ok("")
+            }
+            ["api", "-X", "POST", url, "-H", _, "--input", file] if url.starts_with(&upload_prefix) => {
+                let rest = &url[upload_prefix.len()..];
+                let Some((id, name)) = rest.split_once("/assets?name=") else {
+                    return fails("Not Found (HTTP 404)");
+                };
+                let Ok(id) = id.parse::<u64>() else {
+                    return fails("Not Found (HTTP 404)");
+                };
+                if self.release_by_id(id).is_none() {
+                    return fails("Not Found (HTTP 404)");
+                }
+                if self
+                    .release_by_id(id)
+                    .is_some_and(|release| release.assets.iter().any(|asset| asset.name == name))
+                {
+                    return fails("Validation Failed: already_exists (HTTP 422)");
+                }
+                self.add_asset(id, name, &std::fs::read(file).expect("read the upload"));
+                ok("{}")
+            }
+            ["auth", "token"] => ok("fixture-token\n"),
+            _ => panic!(
+                "the fake GitHub was asked something it has no answer for: gh {}",
+                args.join(" ")
+            ),
+        }
+    }
+}
+
+pub(crate) fn ok(stdout: &str) -> Reply {
+    Ok(CommandOutput {
+        success: true,
+        stdout: stdout.to_owned(),
+        stderr: String::new(),
+    })
+}
+
+pub(crate) fn fails(stderr: &str) -> Reply {
+    Ok(CommandOutput {
+        success: false,
+        stdout: String::new(),
+        stderr: stderr.to_owned(),
+    })
+}
+
+impl CommandRunner for FakeGitHub {
+    fn run(&self, command: &Command) -> Reply {
+        let line = std::iter::once(command.program.as_str())
+            .chain(command.args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.calls.borrow_mut().push(line.clone());
+        {
+            let mut failing = self.failing.borrow_mut();
+            if let Some((_, times)) = failing
+                .iter_mut()
+                .find(|(start, times)| *times > 0 && line.starts_with(start))
+            {
+                *times -= 1;
+                return fails("scripted failure (HTTP 502)");
+            }
+        }
+        assert_eq!(command.program, "gh", "the fake GitHub only answers gh: {line}");
+        let args = command.args.iter().map(String::as_str).collect::<Vec<_>>();
+        self.handle(&args)
+    }
+
+    fn download_file(&self, request: &DownloadRequest) -> std::result::Result<(), RunnerError> {
+        self.downloads.borrow_mut().push(request.clone());
+        if self.download_failures.get() > 0 {
+            self.download_failures.set(self.download_failures.get() - 1);
+            return Err(RunnerError::new(
+                "stream error: stream ID 1; PROTOCOL_ERROR; received from peer",
+            ));
+        }
+        let bytes = self
+            .releases
+            .borrow()
+            .iter()
+            .flat_map(|release| release.assets.iter())
+            .find(|asset| self.asset_json(asset)["url"] == request.url.as_str())
+            .map(|asset| asset.bytes.clone());
+        match bytes {
+            Some(bytes) => {
+                std::fs::write(&request.destination, bytes).expect("write the download");
+                // After the checksum sidecar, so the pair being verified was served whole.
+                if request
+                    .destination
+                    .extension()
+                    .is_some_and(|extension| extension == "sha256")
+                {
+                    let change = self.during_first_download.borrow_mut().take();
+                    if let Some(change) = change {
+                        change(self);
+                    }
+                }
+                Ok(())
+            }
+            None => Err(RunnerError::new(format!("no asset at {}", request.url))),
+        }
+    }
+
+    fn sleep(&self, duration: Duration) {
+        self.sleeps.borrow_mut().push(duration);
+    }
+
+    fn now(&self) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(NOW)
+    }
+}
