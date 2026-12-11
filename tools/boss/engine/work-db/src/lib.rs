@@ -894,9 +894,6 @@ mod pr_state;
 mod pr_terminal_watch;
 mod pre_start_failure;
 mod prerequisite_decisions;
-pub use pr_terminal_watch::{
-    ORPHANED_REVISION_PR_CLOSED_UNMERGED_BASIS, ORPHANED_REVISION_PR_MERGED_BASIS, OrphanedRevisionChain, PrClose,
-};
 mod prerequisite_edge_resolution;
 mod prerequisite_link;
 mod prerequisite_question;
