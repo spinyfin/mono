@@ -5,6 +5,9 @@
 //! behavioural change. See [`super::Dispatch`] for the per-request
 //! context every handler receives.
 
+#[path = "flag_cleanup.rs"]
+pub(super) mod flag_cleanup;
+
 use super::*;
 
 use boss_protocol::{DriverTrafficSplit, PauseReason, ReviewDrivers};

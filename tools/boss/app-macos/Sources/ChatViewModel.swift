@@ -720,6 +720,9 @@ final class ChatViewModel: ObservableObject {
     /// (incident 001 AI #5). Empty when the pane has never been opened
     /// in this session.
     @Published var featureFlags: [FeatureFlag] = []
+    @Published var flagCleanupResponses: [String: FlagCleanupPreview] = [:]
+    @Published var flagCleanupErrors: [String: String] = [:]
+    var flagCleanupRequests: [String: String] = [:]
     /// Live experiment listing from the same `list_feature_flags` snapshot,
     /// used to badge a switched-on experiment that is held by its lane.
     @Published var featureFlagExperiments: [ExperimentListEntry] = []

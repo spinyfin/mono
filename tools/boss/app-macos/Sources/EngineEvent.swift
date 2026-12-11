@@ -236,6 +236,7 @@ enum EngineEvent {
     /// live experiment listing (including lane holds). Drives the
     /// Feature Flags debug pane.
     case featureFlagsList(flags: [FeatureFlag], experiments: [ExperimentListEntry])
+    case featureFlagCleanup(FlagCleanupPreview, requestId: String?)
     /// Echoed result of a `set_feature_flag` toggle: the engine has
     /// persisted the new value and consumer-side `is_enabled` checks
     /// will see it immediately. The debug pane uses this as the

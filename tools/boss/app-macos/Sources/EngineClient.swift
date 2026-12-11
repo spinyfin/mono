@@ -1453,6 +1453,10 @@ final class EngineClient: @unchecked Sendable {
         type: String, payload: [String: Any], requestId envelopeRequestId: String?
     ) -> Bool {
         switch type {
+        case "feature_flag_cleanup":
+            if let preview = FlagCleanupPreview.parse(payload) {
+                emit(.featureFlagCleanup(preview, requestId: envelopeRequestId))
+            }
         case "feature_flags_list":
             let raw = payload["flags"] as? [[String: Any]] ?? []
             let flags = raw.compactMap(parseFeatureFlag)

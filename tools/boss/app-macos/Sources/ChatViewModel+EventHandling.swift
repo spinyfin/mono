@@ -304,6 +304,10 @@ extension ChatViewModel {
         case .workItemRefused(let id, let code, let message, let suggestedAction, let requestId):
             handleWorkItemRefused(id: id, code: code, message: message, suggestedAction: suggestedAction, requestId: requestId)
         case .workError(let message, let requestId):
+            if let requestId, let name = flagCleanupRequests.removeValue(forKey: requestId) {
+                flagCleanupErrors[name] = message
+                return
+            }
             if settleGrantCiFixWorkError(message: message, requestId: requestId) { return }
             if liveWorkerStates.finishCheck(requestID: requestId, error: message) { return }
             if settleMergeRequestError(message: message, requestID: requestId) { return }
@@ -492,6 +496,10 @@ extension ChatViewModel {
         case .featureFlagsList(let flags, let experiments):
             featureFlags = flags
             featureFlagExperiments = experiments
+        case .featureFlagCleanup(let preview, let requestId):
+            if let requestId { flagCleanupRequests.removeValue(forKey: requestId) }
+            flagCleanupErrors.removeValue(forKey: preview.name)
+            flagCleanupResponses[preview.name] = preview
         case .featureFlagSet(let name, let enabled):
             // Patch the cached snapshot so the toggle commits without
             // a second round-trip. The engine has already persisted

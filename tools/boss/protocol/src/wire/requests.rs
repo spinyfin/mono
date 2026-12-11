@@ -590,6 +590,16 @@ remaining_requests! {
         execution_id: String,
     },
 
+    /// Preview a flag cleanup, or file it with an explicit permanent value.
+    /// App-local flags report their observed value; engine flags never trust it.
+    FeatureFlagCleanup {
+        name: String,
+        #[serde(default)]
+        keep_enabled: Option<bool>,
+        #[serde(default)]
+        app_local_enabled: Option<bool>,
+    },
+
     /// Look up the work item(s) bound to a GitHub PR number, spanning
     /// the *entire* `tasks` table — every kind (`project_task`,
     /// `chore`, `design`, `investigation`, `revision`) across every

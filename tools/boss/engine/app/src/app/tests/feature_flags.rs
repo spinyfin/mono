@@ -294,3 +294,257 @@ async fn cli_admission_flag_controls_routing_at_runtime() {
     ));
     assert!(state.work_db.driver_availability().unwrap().all_unavailable);
 }
+
+fn cleanup_product(state: &Arc<ServerState>) -> String {
+    state.settings.set("coordinator.direct_developer_mode", true).unwrap();
+    state
+        .work_db
+        .create_product(
+            boss_protocol::CreateProductInput::builder()
+                .name("Boss")
+                .repo_remote_url("https://github.com/example/boss")
+                .build(),
+        )
+        .unwrap()
+        .id
+}
+
+async fn flag_cleanup(state: &Arc<ServerState>, name: &str, keep: Option<bool>) -> FrontendEvent {
+    let sink = make_session_sink();
+    crate::app::engine_meta::flag_cleanup::handle(
+        dispatch(state, &sink, "cleanup"),
+        FrontendRequest::FeatureFlagCleanup {
+            name: name.into(),
+            keep_enabled: keep,
+            app_local_enabled: None,
+        },
+    )
+    .await;
+    next_event(&sink, "cleanup").await
+}
+
+#[tokio::test]
+async fn flag_cleanup_plain_on_and_off_briefs_and_chore_defaults() {
+    for enabled in [true, false] {
+        let (state, _dir) = test_server_state();
+        let product = cleanup_product(&state);
+        state.feature_flags.set("editorial_controls", enabled).unwrap();
+        let event = flag_cleanup(&state, "editorial_controls", None).await;
+        assert!(matches!(event, FrontendEvent::FeatureFlagCleanup {
+            suggested_enabled: Some(value), task_id: None, ..
+        } if value == enabled));
+        let event = flag_cleanup(&state, "editorial_controls", Some(enabled)).await;
+        let FrontendEvent::FeatureFlagCleanup { task_id: Some(id), .. } = event else {
+            panic!("{event:?}")
+        };
+        let task = state
+            .work_db
+            .flag_cleanup_task(&product, "editorial_controls", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.id, id);
+        assert!(task.autostart);
+        assert!(
+            state
+                .work_db
+                .list_ready_executions()
+                .unwrap()
+                .iter()
+                .any(|run| run.work_item_id == task.id)
+        );
+        assert_eq!(task.kind, boss_protocol::TaskKind::Chore);
+        assert_eq!(task.effort_level, Some(boss_protocol::EffortLevel::Small));
+        assert_eq!(task.reasoning, Some(boss_protocol::ReasoningMode::Standard));
+        assert!(
+            task.name
+                .ends_with(if enabled { "permanently on" } else { "permanently off" })
+        );
+        for required in [
+            "editorial_controls",
+            "Locate the registration and every reference",
+            "never leave it registered but defaulted",
+            "bin/checkleft run",
+            "bazel build",
+            "bazel test",
+            "update tests",
+        ] {
+            assert!(task.description.contains(required), "{required}: {}", task.description);
+        }
+        assert!(task.description.contains(if enabled {
+            "delete the OFF branch"
+        } else {
+            "delete the feature code path"
+        }));
+        assert!(!task.description.contains(&task.id));
+    }
+}
+
+#[tokio::test]
+async fn flag_cleanup_split_pair_requires_choice_and_deduplicates_both_names() {
+    let (state, _dir) = test_server_state();
+    let product = cleanup_product(&state);
+    state.feature_flags.set("token_experiments", true).unwrap();
+    state.feature_flags.set("containing_project_slim", true).unwrap();
+    // Remove lane holds so this fixture exercises a live split.
+    for spec in boss_feature_flags::EXPERIMENT_REGISTRY.iter() {
+        if spec.key != "containing_project_slim" {
+            state.feature_flags.set(spec.key, false).unwrap();
+        }
+    }
+    let event = flag_cleanup(&state, "containing_project_slim_ab_split", None).await;
+    assert!(matches!(event, FrontendEvent::FeatureFlagCleanup {
+        ref name, ref current_state, suggested_enabled: None, task_id: None, ..
+    } if name == "containing_project_slim" && current_state.contains("Split")));
+    let first = flag_cleanup(&state, "containing_project_slim_ab_split", Some(false)).await;
+    let FrontendEvent::FeatureFlagCleanup {
+        task_id: Some(first), ..
+    } = first
+    else {
+        panic!("{first:?}")
+    };
+    let second = flag_cleanup(&state, "containing_project_slim", Some(true)).await;
+    assert!(matches!(second, FrontendEvent::FeatureFlagCleanup { task_id: Some(id), .. } if id == first));
+    let preview = flag_cleanup(&state, "containing_project_slim", None).await;
+    assert!(matches!(preview, FrontendEvent::FeatureFlagCleanup { task_id: Some(id), .. } if id == first));
+    let task = state
+        .work_db
+        .flag_cleanup_task(&product, "containing_project_slim", None)
+        .unwrap()
+        .unwrap();
+    for required in [
+        "containing_project_slim_ab_split",
+        "RETIRED_EXPERIMENTS",
+        "Dropped",
+        "historical outcome readouts",
+        "lane membership",
+    ] {
+        assert!(task.description.contains(required), "{required}: {}", task.description);
+    }
+}
+
+#[tokio::test]
+async fn flag_cleanup_rejects_wrong_mode_unknown_flags_and_stale_confirmation() {
+    let (state, _dir) = test_server_state();
+    assert!(matches!(
+        flag_cleanup(&state, "editorial_controls", Some(false)).await,
+        FrontendEvent::WorkError { .. }
+    ));
+    cleanup_product(&state);
+    assert!(matches!(
+        flag_cleanup(&state, "unknown_flag", Some(false)).await,
+        FrontendEvent::WorkError { .. }
+    ));
+    state.feature_flags.set("editorial_controls", true).unwrap();
+    assert!(
+        matches!(flag_cleanup(&state, "editorial_controls", Some(false)).await, FrontendEvent::WorkError { message } if message.contains("state changed"))
+    );
+}
+
+#[tokio::test]
+async fn flag_cleanup_driver_scope_is_ambiguous_even_without_a_split() {
+    let (state, _dir) = test_server_state();
+    cleanup_product(&state);
+    state.feature_flags.set("token_experiments", true).unwrap();
+    state.feature_flags.set("claude_lean_environment_v2", true).unwrap();
+    state
+        .feature_flags
+        .set("claude_lean_environment_v2_ab_split", false)
+        .unwrap();
+    assert!(matches!(
+        flag_cleanup(&state, "claude_lean_environment_v2", None).await,
+        FrontendEvent::FeatureFlagCleanup {
+            suggested_enabled: None,
+            task_id: None,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn flag_cleanup_duplicate_guard_is_atomic_and_survives_renames() {
+    let (state, _dir) = test_server_state();
+    let product = cleanup_product(&state);
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            let state = state.clone();
+            let product = product.clone();
+            std::thread::spawn(move || {
+                state
+                    .work_db
+                    .flag_cleanup_task(
+                        &product,
+                        "editorial_controls",
+                        Some(
+                            boss_protocol::CreateChoreInput::builder()
+                                .product_id(product.clone())
+                                .name("Remove editorial controls")
+                                .build(),
+                        ),
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .id
+            })
+        })
+        .collect();
+    let ids: Vec<_> = threads.into_iter().map(|thread| thread.join().unwrap()).collect();
+    assert!(ids.iter().all(|id| id == &ids[0]));
+    state
+        .work_db
+        .update_work_item(
+            &ids[0],
+            boss_protocol::WorkItemPatch::builder().name("Renamed cleanup").build(),
+        )
+        .unwrap();
+    assert_eq!(
+        state
+            .work_db
+            .flag_cleanup_task(&product, "editorial_controls", None)
+            .unwrap()
+            .unwrap()
+            .id,
+        ids[0]
+    );
+    state
+        .work_db
+        .update_work_item(
+            &ids[0],
+            boss_protocol::WorkItemPatch::builder().status("archived").build(),
+        )
+        .unwrap();
+    assert!(
+        state
+            .work_db
+            .flag_cleanup_task(&product, "editorial_controls", None)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn flag_cleanup_app_local_value_is_required_and_used_only_for_the_watchdog() {
+    let (state, _dir) = test_server_state();
+    cleanup_product(&state);
+    assert!(matches!(
+        flag_cleanup(&state, "boss.uiStalls.monitoring", None).await,
+        FrontendEvent::WorkError { .. }
+    ));
+    let sink = make_session_sink();
+    crate::app::engine_meta::flag_cleanup::handle(
+        dispatch(&state, &sink, "cleanup"),
+        FrontendRequest::FeatureFlagCleanup {
+            name: "boss.uiStalls.monitoring".into(),
+            keep_enabled: None,
+            app_local_enabled: Some(true),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&sink, "cleanup").await,
+        FrontendEvent::FeatureFlagCleanup {
+            suggested_enabled: Some(true),
+            task_id: None,
+            ..
+        }
+    ));
+}

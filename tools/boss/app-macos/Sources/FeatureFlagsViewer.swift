@@ -250,6 +250,7 @@ private struct AppFeatureFlagsSection: View {
                     .foregroundStyle(.tertiary)
             }
             Spacer(minLength: 8)
+            FlagCleanupButton(name: name, appLocalEnabled: isOn.wrappedValue)
             Toggle("", isOn: isOn)
                 .labelsHidden()
                 .toggleStyle(.switch)
@@ -362,6 +363,7 @@ private struct FeatureFlagRow: View {
                     .foregroundStyle(.tertiary)
             }
             Spacer(minLength: 8)
+            FlagCleanupButton(name: flag.name)
             Toggle("", isOn: Binding(
                 get: { flag.enabled },
                 set: { newValue in onToggle(newValue) }
