@@ -22,5 +22,10 @@
     "question_type": "yes_no",
     "prompt": "Should post-merge review, automation triage and progression be treated as background work, which runs only when a driver has spare capacity and waits otherwise (recommended)? Today the queue treats them like new work. No means they compete with new implementation work for paced capacity.",
     "anchor": "risks--open-questions"
+  },
+  {
+    "question_type": "yes_no",
+    "prompt": "When an included budget runs out, should Boss block new automatic launches in enabled routing scopes until paid use is turned on for that driver (recommended)? Yes keeps those launches waiting for included capacity; No starts Claude's switch on so finishing work with no included alternative may use paid capacity after its short reset wait. This rule covers split-allocated work under router, review members only when review routing is enabled, and fixed roles only when their routing is enabled. Legacy pool roles, utility calls, the background coordinator, already-running workers and owner pins may still use paid capacity. Neither answer guarantees that account billing stops at the plan price.",
+    "anchor": "risks--open-questions"
   }
 ]
