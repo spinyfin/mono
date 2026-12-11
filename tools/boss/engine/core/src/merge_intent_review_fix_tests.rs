@@ -378,6 +378,43 @@ async fn unclassifiable_review_fix_fails_closed() {
 }
 
 #[tokio::test]
+async fn review_fix_failure_backs_off_and_ends_after_three_attempts() {
+    let scene = ReviewFixScene::new();
+    let rev = scene.create_review_revision("prop_retry", "Review findings", "src/a.rs", true);
+    scene.finish_revision_and_green_pr(&rev.id, FIXED_1);
+    let reviewer = RecordingReviewFixReviewer::returning(Err(TransientFailure("service unavailable".into())));
+    for attempt in 1..=3 {
+        for _ in 0..2 {
+            settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true)
+                .await
+                .unwrap();
+        }
+        assert_eq!(reviewer.calls().len(), attempt);
+        if attempt < 3 {
+            assert_ne!(scene.on_card().unwrap().status, MERGE_INTENT_NEEDS_REVIEW);
+            scene
+                .db
+                .connect()
+                .unwrap()
+                .execute(
+                    "UPDATE merge_intent_review_attempts SET last_attempt = last_attempt - 300",
+                    [],
+                )
+                .unwrap();
+        }
+    }
+    let ended = scene.on_card().unwrap();
+    assert_eq!(ended.status, MERGE_INTENT_NEEDS_REVIEW);
+    assert!(
+        ended
+            .detail
+            .unwrap()
+            .contains("significance review of the review fix failed three times: service unavailable")
+    );
+    assert!(scene.executor.merges().is_empty());
+}
+
+#[tokio::test]
 async fn flag_off_keeps_current_behaviour_at_creation_and_mid_hold() {
     // 1. Flag off at revision creation: immediately ends request with today's text.
     let off_scene = ReviewFixScene::new();
