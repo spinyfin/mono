@@ -151,8 +151,12 @@ The engine copies the bytes into a content-addressed store under its state
 root — outside the cube workspace, which is released and recycled — and prints
 a loopback gallery URL (`http://127.0.0.1:8419/w/<work-item-id>`). That gallery
 is only reachable on the machine that captured the screenshot, so its URL (or
-any other localhost link) must not go in a PR body. Use `boss attach --list`
-to inspect what a work item already has locally.
+any other localhost link) must not go in a PR body. To put the same capture
+in a GitHub PR body, upload the PNG to GitHub's user-attachments endpoint
+(`POST https://uploads.github.com/user-attachments/assets`) and embed the
+returned `https://github.com/user-attachments/assets/...` URL. Do not commit
+the PNG. Use `boss attach --list` to inspect what a work item already has
+locally.
 
 Retention is bounded (90 days, with a 1 GiB backstop; see
 `BOSS_ATTACHMENT_RETENTION_DAYS`) and a reclaimed link explains itself rather

@@ -270,6 +270,7 @@ fn claude_md_requires_concrete_pr_evidence_or_specific_limitations() {
         "needed to gather it",
         "Summarize registered screenshots by caption in the evidence",
         "Do not put an attachment URL",
+        "uploads.github.com/user-attachments",
     ] {
         assert!(rendered.contains(rule), "missing evidence rule: {rule}");
     }
