@@ -1011,6 +1011,7 @@ pub const LEASE_PRESERVATION_FAILED_TITLE: &str = "Workspace recovery could not 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attention_lifecycle::lifecycle_for;
     use std::collections::BTreeSet;
 
     #[test]
@@ -1024,8 +1025,10 @@ mod tests {
     }
 
     #[test]
-    fn every_attention_kind_constant_in_the_crate_is_registered() {
+    fn explicit_attention_kind_coverage_matches_registry() {
         let declared = [
+            ATTENTION_PROPOSAL_DEFAULT_KIND,
+            DRIVER_CREDENTIAL_ATTENTION_KIND,
             PR_REVIEW_HELD_REVISION_UNPLACEABLE_ATTENTION_KIND,
             REVIEW_OUTCOMES_NOT_SUBMITTED_ATTENTION_KIND,
             ABANDONED_EXECUTION_BOOKMARK_ATTENTION_KIND,
@@ -1131,8 +1134,7 @@ mod tests {
         for kind in declared {
             assert!(lifecycle_for(kind).is_some(), "attention kind {kind} has no lifecycle");
         }
-        // `driver_credentials_unavailable` is declared in work-db, not this crate.
-        assert_eq!(declared.len() + 1, ATTENTION_LIFECYCLES.len());
+        assert_eq!(declared.len(), ATTENTION_LIFECYCLES.len());
     }
 
     fn duplicates<'a>(kinds: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
