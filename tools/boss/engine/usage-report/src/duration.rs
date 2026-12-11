@@ -88,6 +88,18 @@ pub fn build_execution_duration_report(
     query: &UsageRowsQuery,
     records: &UsageWindowRecords,
 ) -> ExecutionDurationReport {
+    build_execution_duration_report_observing(query, records, |_, _, _| {})
+}
+
+/// Build the same report while exposing each execution's classified sample to
+/// consumers that need additional denominators (such as distinct families).
+/// The observer sees the same filters, completeness and correction rules as
+/// the aggregate; it must not reinterpret missing measurements as zero.
+pub fn build_execution_duration_report_observing(
+    query: &UsageRowsQuery,
+    records: &UsageWindowRecords,
+    mut observe: impl FnMut(&UsageDurationExecutionRecord, Option<&UsageTaskRecord>, &ExecutionDurationGroup),
+) -> ExecutionDurationReport {
     let mut notes = Vec::new();
     if records.host_timing_since_epoch_s.is_none() {
         notes.push(UsageNote {
@@ -122,6 +134,12 @@ pub fn build_execution_duration_report(
     let mut timing = Vec::new();
 
     for exec in &records.duration_executions {
+        let anchor = exec
+            .execution_started_at_epoch_s
+            .unwrap_or(exec.execution_created_at_epoch_s);
+        if anchor < query.since_epoch_s || anchor >= query.until_epoch_s {
+            continue;
+        }
         let task = tasks.get(exec.task_key()).copied();
         let sample = Sample::from_execution(exec, task, query.experiment.as_deref(), &runs_by_execution);
         if !sample.passes(&compiled_filters) {
@@ -134,6 +152,14 @@ pub fn build_execution_duration_report(
             inferred_driver += 1;
         }
         let classified = sample.classify(query.generated_at_epoch_s);
+        let mut single = Acc::default();
+        single.add(
+            &classified,
+            &exec.execution_status,
+            sample.end_reason,
+            exec.timing.as_ref(),
+        );
+        observe(exec, task, &sample.group_key().into_group(single));
         if let Classified::Eligible {
             active_completeness_unproven,
             active_eval,

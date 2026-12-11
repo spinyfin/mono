@@ -35,6 +35,7 @@ use boss_cost_pricing as cost_pricing;
 /// it never priced anything, so it is not an observed model.
 pub const SYNTHETIC_MODEL: &str = "<synthetic>";
 
+pub mod duration_outcomes;
 pub mod outcomes;
 
 pub mod sol {

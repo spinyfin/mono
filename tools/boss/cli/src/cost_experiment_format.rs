@@ -259,6 +259,9 @@ pub(super) fn experiment_outcome_lines(
         ));
     }
     lines.extend(outcomes.notes.iter().map(|note| format!("  {note}")));
+    if let Some(duration) = &outcomes.execution_durations {
+        lines.extend(super::experiment_duration::lines(duration, tz));
+    }
     lines
 }
 
@@ -735,7 +738,7 @@ fn format_optional_duration_secs(value: Option<f64>) -> String {
     }
 }
 
-fn format_optional_signed_duration_secs(value: Option<f64>) -> String {
+pub(super) fn format_optional_signed_duration_secs(value: Option<f64>) -> String {
     match value {
         Some(secs) => {
             let rounded = secs.round() as i64;

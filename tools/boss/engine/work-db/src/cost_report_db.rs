@@ -831,6 +831,25 @@ impl WorkDb {
     /// snapshot is released, executions whose launch tuple is NULL are
     /// resolved in one batched lookup via [`Self::get_execution_driver_slugs_lenient`].
     pub fn usage_records_for_window(&self, since_epoch_s: i64, until_epoch_s: i64) -> Result<UsageWindowRecords> {
+        self.usage_window_records(since_epoch_s, until_epoch_s, true)
+    }
+
+    /// The same execution timing projection without token-window rows. Used by
+    /// experiment outcomes, whose family token cohort is read separately.
+    pub fn usage_duration_records_for_window(
+        &self,
+        since_epoch_s: i64,
+        until_epoch_s: i64,
+    ) -> Result<UsageWindowRecords> {
+        self.usage_window_records(since_epoch_s, until_epoch_s, false)
+    }
+
+    fn usage_window_records(
+        &self,
+        since_epoch_s: i64,
+        until_epoch_s: i64,
+        include_tokens: bool,
+    ) -> Result<UsageWindowRecords> {
         let mut runs;
         let mut duration_executions;
         let mut duration_runs;
@@ -847,15 +866,20 @@ impl WorkDb {
                  ORDER BY CAST(wr.created_at AS INTEGER) ASC, wr.id ASC",
                 run_columns = *USAGE_RUN_COLUMNS
             );
-            runs = tx
-                .prepare(&sql)?
-                .query_map(params![since_epoch_s, until_epoch_s], map_usage_run_record)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            runs.extend(coordinator_usage::query_coordinator_usage_records(
-                &tx,
-                since_epoch_s,
-                until_epoch_s,
-            )?);
+            runs = if include_tokens {
+                tx.prepare(&sql)?
+                    .query_map(params![since_epoch_s, until_epoch_s], map_usage_run_record)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            } else {
+                Vec::new()
+            };
+            if include_tokens {
+                runs.extend(coordinator_usage::query_coordinator_usage_records(
+                    &tx,
+                    since_epoch_s,
+                    until_epoch_s,
+                )?);
+            }
 
             duration_executions = tx
                 .prepare(&duration_window_sql())?

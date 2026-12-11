@@ -88,6 +88,113 @@ fn arm<'a>(outcomes: &'a ExperimentOutcomes, name: &str) -> &'a ArmOutcomes {
 }
 
 #[test]
+fn execution_durations_keep_actual_driver_and_unpublished_executions_separate_from_family_outcomes() {
+    use crate::cost_report::duration_outcomes::build_experiment_execution_outcomes;
+    use boss_usage_report::UsageRowsQuery;
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let f = family(&db, &product, "first launch", "claude", TREATED);
+    let revision = create_test_chore(&db, &product, "codex revision");
+    raw(&db)
+        .execute(
+            "UPDATE tasks SET kind='revision', parent_task_id=?2 WHERE id=?1",
+            params![revision.id, f.root.id],
+        )
+        .unwrap();
+    let second = create_ready_chore_execution(&db, &revision.id);
+    launch(&db, &second, "codex", TREATED);
+    let unpublished = create_test_chore(&db, &product, "no PR yet");
+    let ongoing = create_ready_chore_execution(&db, &unpublished.id);
+    launch(&db, &ongoing, "codex", CONTROL);
+    for (execution, finish) in [(&f.first, Some(130)), (&second, Some(160)), (&ongoing, None)] {
+        run(&db, execution, 900, None); // Recovered run outside the execution window.
+        raw(&db)
+            .execute(
+                "UPDATE work_executions SET started_at='100', finished_at=?2, status=?3 WHERE id=?1",
+                params![
+                    execution.id,
+                    finish.map(|v| v.to_string()),
+                    if finish.is_some() { "completed" } else { "running" }
+                ],
+            )
+            .unwrap();
+    }
+    raw(&db)
+        .execute(
+            "UPDATE metadata SET value='100' WHERE key='execution_guardrails_since'",
+            [],
+        )
+        .unwrap();
+    let wait = db
+        .record_declared_wait(
+            crate::work::DeclareDurableWaitInput::builder()
+                .execution_id(&ongoing.id)
+                .reason("CI wait")
+                .declared_at_epoch(110)
+                .expires_at_epoch(120)
+                .granted_secs(10)
+                .build(),
+        )
+        .unwrap();
+    db.record_wait_expired_by_id(&wait.wait_id, 150).unwrap();
+    let family_report = build_experiment_outcomes(
+        Some("alpha"),
+        &db.family_outcome_records(Some("alpha"), None, None).unwrap(),
+    );
+    assert_eq!(arm(&family_report, "treatment").outcomes.families, 1);
+    assert_eq!(arm(&family_report, "treatment").by_driver[0].driver, "claude");
+    assert_eq!(arm(&family_report, "control").outcomes.families, 0);
+    let records = db.usage_duration_records_for_window(100, 101).unwrap();
+    assert!(
+        records.runs.is_empty(),
+        "execution-only projection skips token-window rows"
+    );
+    assert_eq!(
+        records.duration_runs.len(),
+        3,
+        "recovered runs outside the window still contribute"
+    );
+    let ids = records
+        .duration_executions
+        .iter()
+        .map(|e| e.execution_id.clone())
+        .collect::<Vec<_>>();
+    let q = UsageRowsQuery::builder()
+        .experiment("alpha")
+        .since_epoch_s(100)
+        .until_epoch_s(101)
+        .generated_at_epoch_s(1000)
+        .capture_start_epoch_s(0)
+        .retention_max_age_secs(1000)
+        .build();
+    let report = build_experiment_execution_outcomes(
+        &q,
+        &records,
+        db.execution_guardrails_since().unwrap(),
+        &db.execution_guardrail_counts(&ids, 1000).unwrap(),
+    );
+    let codex = report
+        .groups
+        .iter()
+        .find(|g| g.duration.driver == "codex" && g.duration.experiment_arm == "treatment")
+        .unwrap();
+    assert_eq!(codex.duration.wall.median_ms, Some(60_000.0));
+    assert_eq!(codex.duration.complete_active.coverage.missing, 1);
+    let ongoing = report
+        .groups
+        .iter()
+        .find(|g| g.duration.experiment_arm == "control")
+        .unwrap();
+    assert_eq!(ongoing.duration.wall.coverage.censored, 1);
+    assert!(ongoing.duration.wall.median_ms.is_none());
+    assert_eq!(ongoing.guardrails.covered.waits_expired, 1);
+    assert_eq!(ongoing.guardrails.wait_expiry_rate, Some(1.0));
+    assert_eq!(ongoing.guardrails.ongoing_instrumented_executions, 1);
+    assert_eq!(report.report.wall.coverage.measured, 2);
+    assert_eq!(report.report.censored_age.median_ms, Some(900_000.0));
+}
+
+#[test]
 fn an_experiment_compares_arms_excludes_mixed_and_stopped_families_and_splits_by_driver() {
     let (_dir, db) = open_db();
     let product = create_product(&db);
