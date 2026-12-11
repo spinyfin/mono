@@ -3,7 +3,7 @@ load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tools/test-sandbox:defs.bzl", "network_enabled_rust_test", "network_enabled_twin_test", "twin_test")
 load(":engine_binary.bzl", "ENGINE_BINARY_NAME")
-load(":runtime.bzl", "TEST_ALIASES", "TEST_DEPS", "runtime_libraries")
+load(":runtime.bzl", "CORE_TEST_ALIASES", "CORE_TEST_DEPS", "runtime_libraries")
 
 filegroup(
     name = "handoff_reset_prompt_source",
@@ -143,7 +143,7 @@ rust_test(
     timeout = "moderate",
     # crate inheritance keeps the production dependency; compile this test
     # against the fixture variant under its usual Rust name instead.
-    aliases = TEST_ALIASES,
+    aliases = CORE_TEST_ALIASES,
     crate = ":runtime",
     data = [
         "//tools/boss/event-shim:boss-event",
@@ -172,7 +172,7 @@ rust_test(
         proc_macro_dev = True,
     ),
     shard_count = 12,
-    deps = TEST_DEPS + [
+    deps = CORE_TEST_DEPS + [
         ":bg_coordinator_adversarial_fixture",
         "//tools/boss/engine/coordinator-chat:mock_host",
         "//tools/boss/engine/pane-summary",

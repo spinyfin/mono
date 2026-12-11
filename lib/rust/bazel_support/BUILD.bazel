@@ -14,6 +14,7 @@ rust_library(
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/driver:__pkg__",
         "//tools/boss/engine/network-verification:__pkg__",
+        "//tools/boss/engine/progression-network-gate:__pkg__",
         "//tools/cube:__pkg__",
         "//tools/repobin:__pkg__",
     ],

@@ -1,0 +1,25 @@
+[package]
+name = "boss-progression-network-gate"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+anyhow = { workspace = true }
+bazel-support = { path = "../../../../lib/rust/bazel_support" }
+bon = { workspace = true }
+boss-engine-driver = { path = "../driver" }
+boss-engine-network-verification = { path = "../network-verification" }
+boss-engine-utils = { path = "../utils" }
+boss-protocol = { path = "../../protocol" }
+boss-work-db = { path = "../work-db" }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["rt", "time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+boss-work-db = { path = "../work-db", features = ["test-support"] }
+rusqlite = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }

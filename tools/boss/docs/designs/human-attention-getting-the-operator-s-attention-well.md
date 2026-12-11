@@ -74,7 +74,7 @@ The difference tracks placement and contract, not volume. Card questions sit on 
 
 - A question from an item that cannot be parked (already in review) skips the background reviewer, is stored as withdrawn and appears only in Notifications (mono#4384). On 2026-12-09 the owner chose to keep this rule in mono#4390. Notifications is the surface the owner does not read.
 - Dismissing a card question leaves the task `blocked` with `blocked_reason = 'question_dismissed'` and `autostart = 0` (`engine/work-db/src/question_dismissal.rs`). The note the owner typed goes nowhere.
-- The background reviewer's only channel to the owner is a card. `engine/app/src/app/background_confinement.rs` denies it `CoordinatorChat` and `SetCoordinatorHandoff`. It is driven by events, and no event describes a fleet-wide condition, so during an outage it is never asked. The engine has health issue kinds for an unreachable endpoint (`infrastructure_outage` in `engine/core/src/progression_network_gate.rs`) and a stalled merge poller (`engine/merge-poller/src/pass_trace.rs`), and no detector for "CI is not moving".
+- The background reviewer's only channel to the owner is a card. `engine/app/src/app/background_confinement.rs` denies it `CoordinatorChat` and `SetCoordinatorHandoff`. It is driven by events, and no event describes a fleet-wide condition, so during an outage it is never asked. The engine has health issue kinds for an unreachable endpoint (`infrastructure_outage` in `engine/progression-network-gate/src/lib.rs`) and a stalled merge poller (`engine/merge-poller/src/pass_trace.rs`), and no detector for "CI is not moving".
 
 ## Goals
 

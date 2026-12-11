@@ -38,6 +38,7 @@ rust_library(
         "//tools/boss/engine/metrics-registry:__pkg__",
         "//tools/boss/engine/offsite-backup:__pkg__",
         "//tools/boss/engine/pane-summary:__pkg__",
+        "//tools/boss/engine/progression-network-gate:__pkg__",
         "//tools/boss/engine/spoke-adapter:__pkg__",
         "//tools/boss/engine/structured-call:__pkg__",
         "//tools/boss/engine/structured-output:__pkg__",

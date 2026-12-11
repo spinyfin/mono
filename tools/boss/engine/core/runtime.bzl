@@ -54,6 +54,22 @@ TEST_DEPS = [
     "//tools/boss/engine/deterministic-resolvers:deterministic_resolvers_test_support",
 ]
 
+# progression-network-gate is visible only to core. Keep its direct test
+# wiring here rather than in the shared lists app_test loads: app reaches the
+# gate through runtime_test_support's re-export, so it needs no direct dep.
+CORE_TEST_ALIASES = TEST_ALIASES | {
+    "//tools/boss/engine/progression-network-gate": "boss_progression_network_gate_production",
+    "//tools/boss/engine/progression-network-gate:progression_network_gate_test_support": "boss_progression_network_gate",
+}
+
+CORE_TEST_SWAPS = TEST_SWAPS + [
+    "//tools/boss/engine/progression-network-gate",
+]
+
+CORE_TEST_DEPS = TEST_DEPS + [
+    "//tools/boss/engine/progression-network-gate:progression_network_gate_test_support",
+]
+
 def runtime_libraries():
     """Declare production runtime and its test-only fixture variant in core."""
     attrs = dict(
@@ -195,6 +211,7 @@ def runtime_libraries():
             "//tools/boss/engine/pr-review",
             "//tools/boss/engine/pr-review-sources",
             "//tools/boss/engine/pr-template",
+            "//tools/boss/engine/progression-network-gate",
             "//tools/boss/engine/recovery",
             "//tools/boss/engine/settings",
             "//tools/boss/engine/review-guide",
@@ -228,10 +245,10 @@ def runtime_libraries():
     fixture_attrs = dict(attrs)
     fixture_attrs.update(
         testonly = True,
-        aliases = {k: v for k, v in TEST_ALIASES.items() if not v.endswith("_production")},
+        aliases = {k: v for k, v in CORE_TEST_ALIASES.items() if not v.endswith("_production")},
         crate_features = ["test-support"],
         crate_name = "boss_engine_runtime_test_support",
-        deps = [d for d in attrs["deps"] if d not in TEST_SWAPS] + TEST_DEPS + [
+        deps = [d for d in attrs["deps"] if d not in CORE_TEST_SWAPS] + CORE_TEST_DEPS + [
             "@mono_crates//:tempfile",
         ],
     )

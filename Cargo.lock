@@ -1394,6 +1394,7 @@ dependencies = [
  "boss-pr-review",
  "boss-pr-review-sources",
  "boss-pr-template",
+ "boss-progression-network-gate",
  "boss-prose-vocabulary",
  "boss-protocol",
  "boss-protocol-spoke",
@@ -1936,6 +1937,26 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "boss-progression-network-gate"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bazel-support",
+ "bon",
+ "boss-engine-driver",
+ "boss-engine-network-verification",
+ "boss-engine-utils",
+ "boss-protocol",
+ "boss-work-db",
+ "rusqlite",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

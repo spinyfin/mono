@@ -1,0 +1,59 @@
+load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+DEPS = [
+    "//lib/rust/bazel_support",
+    "//tools/boss/engine/driver",
+    "//tools/boss/engine/network-verification",
+    "//tools/boss/engine/utils",
+    "//tools/boss/protocol",
+]
+
+rust_library(
+    name = "progression-network-gate",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_progression_network_gate",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    visibility = ["//tools/boss/engine/core:__pkg__"],
+    deps = DEPS + ["//tools/boss/engine/work-db"] + all_crate_deps(normal = True),
+)
+
+# Built against work-db's test-support variant so engine-core test builds,
+# which swap in that variant, see one `WorkDb` type.
+rust_library(
+    name = "progression_network_gate_test_support",
+    testonly = True,
+    srcs = glob(["src/**/*.rs"]),
+    aliases = {
+        "//tools/boss/engine/work-db:work_db_test_support": "boss_work_db",
+    },
+    crate_name = "boss_progression_network_gate_test_support",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    visibility = ["//tools/boss/engine/core:__pkg__"],
+    deps = DEPS + ["//tools/boss/engine/work-db:work_db_test_support"] + all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "progression-network-gate_test",
+    size = "small",
+    aliases = {
+        "//tools/boss/engine/work-db": "boss_work_db_production",
+        "//tools/boss/engine/work-db:work_db_test_support": "boss_work_db",
+    },
+    crate = ":progression-network-gate",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = ["//tools/boss/engine/work-db:work_db_test_support"] + all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)

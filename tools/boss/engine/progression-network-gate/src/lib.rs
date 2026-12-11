@@ -102,7 +102,7 @@ use boss_engine_network_verification::{
 };
 use boss_protocol::EngineHealthIssue;
 
-use crate::work::{
+use boss_work_db::{
     GhPrStateChecker, NetworkCandidate, NetworkFailureEvidence, NetworkObservation, NetworkRetryOutcome, NetworkSignal,
     NetworkSignalKind, NetworkVerdict, PrStateChecker, WorkDb,
 };
@@ -1086,8 +1086,8 @@ mod tests {
     use boss_protocol::{CreateExecutionInput, ExecutionKind, ExecutionStatus, WorkItem};
 
     use super::*;
-    use crate::test_support::{create_test_chore_manual, create_test_product, open_db};
-    use crate::work::{FakePrStateChecker, PrOpenState};
+    use boss_work_db::test_support::{create_test_chore_manual, create_test_product, open_db};
+    use boss_work_db::{FakePrStateChecker, PrOpenState};
 
     const HUB: &str = "grpc://hub.example.net:8980";
     const ERROR: &str = "bazel test //... exited 34\nERROR: Failed to query remote execution capabilities: \
@@ -1331,7 +1331,7 @@ mod tests {
 
         /// Start the progression agent the mint produced for `item`, the way
         /// the runner does, and return its execution id.
-        fn start_progression(&self, mint: &crate::work::ProgressionMint, item: &str) -> String {
+        fn start_progression(&self, mint: &boss_work_db::ProgressionMint, item: &str) -> String {
             assert_eq!(mint.minted.len(), 1, "an agent is minted for {item}");
             let run = mint.minted[0].1.id.clone();
             self.sql("UPDATE work_executions SET status = 'running' WHERE id = ?1", [&run]);
@@ -1359,7 +1359,7 @@ mod tests {
                 let refusal = self
                     .db
                     .submit_progression_verb(
-                        crate::work::SubmitWorkerProposalInput {
+                        boss_work_db::SubmitWorkerProposalInput {
                             execution_id: run,
                             work_item_id: item,
                             kind,
@@ -1395,7 +1395,7 @@ mod tests {
                 let result = self
                     .db
                     .submit_progression_verb(
-                        crate::work::SubmitWorkerProposalInput {
+                        boss_work_db::SubmitWorkerProposalInput {
                             execution_id: run,
                             work_item_id: item,
                             kind,
@@ -1461,7 +1461,7 @@ mod tests {
         }
 
         /// A whole sweep pass: the gate, then the mint it clears.
-        async fn pass(&self, now: i64) -> (NetworkGateOutcome, crate::work::ProgressionMint) {
+        async fn pass(&self, now: i64) -> (NetworkGateOutcome, boss_work_db::ProgressionMint) {
             let gated = self.gate(now).await;
             let mint = self
                 .db

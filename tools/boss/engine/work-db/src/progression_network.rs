@@ -5,7 +5,7 @@
 //! A stuck item whose work failed with a connection timeout, a DNS error, a
 //! reset, a remote-execution `UNAVAILABLE` or an unreachable GitHub or model
 //! API is not handed to a progression agent to guess at. The progression
-//! sweep's network gate (`boss_engine_runtime::progression_network_gate`)
+//! sweep's network gate (`boss_progression_network_gate`)
 //! probes live conditions from the host the work ran on and acts on the
 //! result itself. This module is what that gate reads and writes:
 //!
