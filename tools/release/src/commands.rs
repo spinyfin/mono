@@ -24,7 +24,10 @@ use crate::draft_recovery::{
     refresh_claim, resolve_family_drafts,
 };
 pub(crate) use crate::release_api::view_release;
-use crate::release_api::{ReleaseView, ReleaseViewAsset, patch_command, upload_asset, view_release_by_id};
+use crate::release_api::{
+    API_TIMEOUT, DEFAULT_BACKOFF, NETWORK_ATTEMPTS, ReleaseView, ReleaseViewAsset, edit_draft, upload_asset,
+    view_release_by_id,
+};
 use crate::version::matching_tag_counter;
 use crate::{
     Command, CommandOutput, CommandRunner, DownloadConfig, DownloadRequest, GitHubRelease, NotesSource, ReleaseConfig,
@@ -36,13 +39,10 @@ use crate::{
 /// build and publish phases. Pipelines are isolated, so one fixed key is safe.
 pub const BUILDKITE_TAG_KEY: &str = "release-tag";
 
-const NETWORK_ATTEMPTS: usize = 3;
-const API_TIMEOUT: Duration = Duration::from_secs(30);
 const GIT_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 const GIT_UNSHALLOW_TIMEOUT: Duration = Duration::from_secs(180);
 const GIT_PUSH_TIMEOUT: Duration = Duration::from_secs(60);
 const BUILDKITE_TIMEOUT: Duration = Duration::from_secs(30);
-const DEFAULT_BACKOFF: Duration = Duration::from_secs(5);
 const BUILDKITE_BACKOFF: Duration = Duration::from_secs(2);
 const VERSION_PLACEHOLDER: &str = "{version}";
 
@@ -282,7 +282,7 @@ pub fn upload(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str, as
     let assets = expand_upload_assets(config, tag, assets)?;
     validate_upload_assets(config, tag, &assets)?;
 
-    // `--clobber` deletes an asset before it uploads the replacement. On a
+    // Replacing an asset deletes the earlier upload by id first. On a
     // published release that would take a verified asset away from users, so
     // uploads only ever go to a draft. A published release here means another
     // run finished this version while this one was still building.
@@ -404,34 +404,21 @@ pub fn publish(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str) -
         }
     }
 
+    if !latest.is_draft {
+        return Ok(());
+    }
+
     // The edit names the tag and its target, as every edit of a draft does, so
     // it cannot detach the draft from its tag. The claim in a draft's notes is
     // bookkeeping for release runs: it is removed in the same edit that
     // publishes, so it never becomes public and a failed edit leaves the
     // draft exactly as it was.
-    let mut fields = serde_json::json!({ "draft": false, "tag_name": tag });
-    if let Some(target) = latest.target_commitish.as_deref().filter(|target| !target.is_empty()) {
-        fields["target_commitish"] = serde_json::Value::from(target);
-    }
+    let mut fields = serde_json::json!({ "draft": false });
     if let Some(notes) = latest.body.as_deref().and_then(strip_claim) {
         fields["body"] = serde_json::Value::from(notes);
     }
-    let (edit_cmd, payload) = patch_command(&config.repo, view.id, &fields)?;
-    let result = retry_command(
-        runner,
-        "release publish",
-        &edit_cmd,
-        API_TIMEOUT,
-        NETWORK_ATTEMPTS,
-        DEFAULT_BACKOFF,
-    );
-    drop(payload);
-    result
-        .map_err(|error| anyhow!("{error}"))
-        .with_context(|| format!("verification passed, but publishing {tag} failed; the release remains a draft"))?;
-
-    let published = view_release_by_id(runner, config, tag, view.id)
-        .with_context(|| format!("published {tag}, but could not read it back to check it"))?;
+    let published = edit_draft(runner, &config.repo, view.id, tag, fields)
+        .with_context(|| format!("verification passed, but publishing {tag} failed"))?;
     if published.is_draft || published.tag_name != tag {
         bail!(
             "published {tag}, but GitHub now reports it as {} ({}); check the release before using it",
@@ -449,9 +436,8 @@ pub fn publish(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str) -
 /// Dates the claim on a draft to now, so other runs can see that this one is
 /// working on it and neither resume nor abandon it meanwhile.
 ///
-/// This is not allowed to fail the phase. A draft whose claim could not be
-/// dated is no worse protected than before the attempt, and the upload or
-/// verification that follows is the work that matters.
+/// Ordinary bookkeeping failures warn and let the phase continue. A changed
+/// draft tag fails the phase because subsequent work must use the expected tag.
 fn keep_claim_fresh(runner: &impl CommandRunner, config: &ReleaseConfig, tag: &str, view: &ReleaseView) -> Result<()> {
     if let Err(error) = refresh_claim(
         runner,
@@ -1695,16 +1681,16 @@ source = "github-generated"
         let runner = FixtureRunner::new([
             success(""),
             repo_root_response(root.path()),
-            success(r#"[{"id":7,"tag_name":"demo-v1.0.0","draft":true,"body":"notes\n"}]"#),
+            success(r#"[{"id":7,"tag_name":"demo-v1.0.0","draft":true,"body":"notes\n","target_commitish":"main"}]"#),
             success("head refs/tags/demo-v1.0.0\n"),
             success("head\n"),
             success("head\n"),
             // The draft is read again before its claim is recorded, and again
             // when its notes are edited, and a third time to check its tag.
-            success(r#"{"id":7,"tag_name":"demo-v1.0.0","draft":true,"body":"notes\n"}"#),
-            success(r#"{"id":7,"tag_name":"demo-v1.0.0","draft":true,"body":"notes\n"}"#),
+            success(r#"{"id":7,"tag_name":"demo-v1.0.0","draft":true,"body":"notes\n","target_commitish":"main"}"#),
+            success(r#"{"id":7,"tag_name":"demo-v1.0.0","draft":true,"body":"notes\n","target_commitish":"main"}"#),
             success(""),
-            success(r#"{"id":7,"tag_name":"demo-v1.0.0","draft":true,"body":"notes\n"}"#),
+            success(r#"{"id":7,"tag_name":"demo-v1.0.0","draft":true,"body":"notes\n","target_commitish":"main"}"#),
             success(""),
         ]);
 
@@ -1848,8 +1834,7 @@ source = "github-generated"
         let source_dir = tempdir().expect("source dir");
         let config = ReleaseConfig::parse(CONFIG).expect("config");
         let github = FakeGitHub::new("example/project");
-        // The shape the real draft had when releases broke: no tag, a claim
-        // written before claims named the tag, and the title.
+        // An untagged draft with a legacy claim is identified by its title.
         github.add_release(FakeGitHub::release(
             RELEASE_ID,
             "untagged-0123456789ab",
@@ -2189,7 +2174,7 @@ source = "github-generated"
     }
 
     #[test]
-    fn publish_notices_when_the_edit_that_publishes_leaves_the_release_untagged() {
+    fn publish_stops_when_the_claim_write_detaches_the_draft() {
         let config = ReleaseConfig::parse(CONFIG).expect("config");
         let github = github_with_verified_draft();
         github.detach_every_edit();
@@ -2197,6 +2182,17 @@ source = "github-generated"
         let error = publish(&github, &config, "demo-v1.0.0").expect_err("a detached release is reported");
 
         assert!(format!("{error:#}").contains("changed its tag"), "{error:#}");
+    }
+
+    #[test]
+    fn publish_notices_when_the_publishing_edit_detaches_the_release() {
+        let config = ReleaseConfig::parse(CONFIG).expect("config");
+        let github = github_with_verified_draft();
+        github.detach_publish_edit();
+        let error = publish(&github, &config, "demo-v1.0.0").expect_err("detached publish");
+        assert!(format!("{error:#}").contains("GitHub now reports it as"), "{error:#}");
+        assert!(github.edits_of(RELEASE_ID).iter().any(|edit| edit["draft"] == false));
+        assert!(github.is_published(RELEASE_ID));
     }
 
     #[test]
@@ -2215,8 +2211,7 @@ source = "github-generated"
         publish(&github, &config, "demo-v1.0.0").expect("a second publish verifies and changes nothing");
 
         let edits = github.edits_of(RELEASE_ID);
-        assert_eq!(edits.len(), 1, "only the publish edit: published notes are not touched");
-        assert!(edits[0].get("body").is_none(), "no notes are rewritten");
+        assert!(edits.is_empty(), "a published release is verified without edits");
     }
 
     fn release_create_args(calls: &[Command]) -> &[String] {

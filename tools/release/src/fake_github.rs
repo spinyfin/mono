@@ -60,6 +60,7 @@ pub(crate) struct FakeGitHub {
     /// Detach every edited draft, whatever the edit says, as a GitHub that
     /// does not honour `tag_name` would.
     detaches_every_edit: Cell<bool>,
+    detaches_publish_edit: Cell<bool>,
 }
 
 impl FakeGitHub {
@@ -78,6 +79,7 @@ impl FakeGitHub {
             edits: RefCell::new(Vec::new()),
             during_first_download: RefCell::new(None),
             detaches_every_edit: Cell::new(false),
+            detaches_publish_edit: Cell::new(false),
         }
     }
 
@@ -90,6 +92,10 @@ impl FakeGitHub {
     /// From now on, every edit leaves the release untagged, whatever it sends.
     pub(crate) fn detach_every_edit(&self) {
         self.detaches_every_edit.set(true);
+    }
+
+    pub(crate) fn detach_publish_edit(&self) {
+        self.detaches_publish_edit.set(true);
     }
 
     /// Replaces the notes of a release without it being an edit by the tool.
@@ -265,7 +271,9 @@ impl FakeGitHub {
             release.target_commitish = target.to_owned();
         }
         match edit["tag_name"].as_str() {
-            Some(_) if self.detaches_every_edit.get() => {
+            Some(_)
+                if self.detaches_every_edit.get() || (self.detaches_publish_edit.get() && edit["draft"] == false) =>
+            {
                 release.tag_name = format!("untagged-{:012x}", release.id * 0x9e37_79b9);
             }
             Some(tag) => release.tag_name = tag.to_owned(),

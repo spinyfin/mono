@@ -115,8 +115,8 @@ pub struct LastReleases {
 }
 
 /// A release API snapshot together with its independently enumerated remote
-/// tags. The constructor verifies that the snapshot cannot under-report a
-/// newer matching tag.
+/// tags. The constructor verifies that every matching remote tag is accounted
+/// for by a published release or a recognised draft.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseState {
     pub releases: Vec<GitHubRelease>,
@@ -277,18 +277,28 @@ fn verify_remote_tags(
         .map(|release| release.tag_name.clone())
         .collect::<Vec<_>>();
     let highest_api = highest_matching_tag(&config.version, &config.tag_prefix, manifest_contents, &release_tags)?;
-    let highest_remote = highest_matching_tag(&config.version, &config.tag_prefix, manifest_contents, remote_tags)?;
-
-    let Some((remote_counter, remote_tag)) = highest_remote else {
-        return Ok(());
-    };
-    if highest_api
-        .as_ref()
-        .is_some_and(|(api_counter, _)| *api_counter >= remote_counter)
-    {
-        return Ok(());
+    for remote_tag in remote_tags {
+        if release_tags.contains(remote_tag)
+            || matching_tag_counter(&config.version, &config.tag_prefix, manifest_contents, remote_tag)?.is_none()
+        {
+            continue;
+        }
+        verify_unlisted_tag(
+            runner,
+            config,
+            highest_api.as_ref().map(|(_, tag)| tag.clone()),
+            remote_tag.clone(),
+        )?;
     }
+    Ok(())
+}
 
+fn verify_unlisted_tag(
+    runner: &impl CommandRunner,
+    config: &ReleaseConfig,
+    api_tag: Option<String>,
+    remote_tag: String,
+) -> Result<()> {
     let command = Command::new(
         "gh",
         [
@@ -300,10 +310,7 @@ fn verify_remote_tags(
     for attempt in 1..=REMOTE_TAG_ATTEMPTS {
         match runner.run_with_timeout(&command, TAG_LOOKUP_TIMEOUT) {
             Ok(output) if output.success => {
-                return Err(ReleaseError::ReleaseListUnderreported {
-                    api_tag: highest_api.map(|(_, tag)| tag),
-                    remote_tag,
-                });
+                return Err(ReleaseError::ReleaseListUnderreported { api_tag, remote_tag });
             }
             Ok(output) => {
                 // Only a confirmed HTTP 404 means the tag has no release.

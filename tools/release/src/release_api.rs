@@ -18,11 +18,11 @@ use tempfile::NamedTempFile;
 use crate::release_state::{Pages, find_release_by_tag, list_releases};
 use crate::{Command, CommandRunner, ReleaseConfig, retry_command};
 
-const NETWORK_ATTEMPTS: usize = 3;
+pub(crate) const NETWORK_ATTEMPTS: usize = 3;
 const UPLOAD_ATTEMPTS: usize = 3;
-const API_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const API_TIMEOUT: Duration = Duration::from_secs(30);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
-const DEFAULT_BACKOFF: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_BACKOFF: Duration = Duration::from_secs(5);
 const UPLOAD_BACKOFF: Duration = Duration::from_secs(15);
 
 /// One release as GitHub's REST API describes it, draft or published.
@@ -85,7 +85,16 @@ pub(crate) fn view_release_by_id(
     tag: &str,
     id: u64,
 ) -> Result<ReleaseView> {
-    let command = Command::new("gh", ["api".to_owned(), format!("repos/{}/releases/{id}", config.repo)]);
+    read_release_by_id(runner, &config.repo, tag, id)
+}
+
+pub(crate) fn read_release_by_id<T: serde::de::DeserializeOwned>(
+    runner: &impl CommandRunner,
+    repo: &str,
+    tag: &str,
+    id: u64,
+) -> Result<T> {
+    let command = Command::new("gh", ["api".to_owned(), format!("repos/{repo}/releases/{id}")]);
     let output = retry_command(
         runner,
         "gh api",
@@ -97,6 +106,49 @@ pub(crate) fn view_release_by_id(
     .map_err(|error| anyhow!("{error}"))?;
     serde_json::from_str(&output.stdout)
         .with_context(|| format!("could not read GitHub's description of release {tag}"))
+}
+
+/// Edits a draft with its tag and target preserved, then verifies its tag by id.
+pub(crate) fn edit_draft(
+    runner: &impl CommandRunner,
+    repo: &str,
+    id: u64,
+    tag: &str,
+    mut fields: serde_json::Value,
+) -> Result<ReleaseView> {
+    if id == 0 {
+        bail!("GitHub did not report an id for release {tag}; cannot edit it");
+    }
+    let current: ReleaseView = read_release_by_id(runner, repo, tag, id)?;
+    if !current.is_draft {
+        bail!("release {tag} is no longer a draft; not editing it");
+    }
+    let target = current
+        .target_commitish
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .with_context(|| format!("release {tag} has no target_commitish; cannot safely edit it"))?;
+    fields["tag_name"] = tag.into();
+    fields["target_commitish"] = target.into();
+    let (command, _payload) = patch_command(repo, id, &fields)?;
+    retry_command(
+        runner,
+        "release edit",
+        &command,
+        API_TIMEOUT,
+        NETWORK_ATTEMPTS,
+        DEFAULT_BACKOFF,
+    )
+    .map_err(|error| anyhow!("{error}"))?;
+    let after: ReleaseView = read_release_by_id(runner, repo, tag, id)?;
+    if after.tag_name != tag {
+        return Err(crate::draft_recovery::DraftTagChanged {
+            tag: tag.to_owned(),
+            now: after.tag_name,
+        }
+        .into());
+    }
+    Ok(after)
 }
 
 /// Finds the id of the release for `tag`. A draft being worked on is among the
@@ -238,6 +290,36 @@ fn percent_encode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_null_and_empty_targets_are_rejected_before_any_patch() {
+        struct ReadOnly(serde_json::Value);
+        impl CommandRunner for ReadOnly {
+            fn run(&self, command: &Command) -> std::result::Result<crate::CommandOutput, crate::RunnerError> {
+                assert_eq!(command.args, ["api", "repos/example/project/releases/5"]);
+                Ok(crate::CommandOutput {
+                    success: true,
+                    stdout: self.0.to_string(),
+                    stderr: String::new(),
+                })
+            }
+        }
+        for target in [None, Some(serde_json::Value::Null), Some("".into()), Some("  ".into())] {
+            let mut release = serde_json::json!({ "id": 5, "tag_name": "demo-v1.0.5", "draft": true });
+            if let Some(target) = target {
+                release["target_commitish"] = target;
+            }
+            let error = edit_draft(
+                &ReadOnly(release),
+                "example/project",
+                5,
+                "demo-v1.0.5",
+                serde_json::json!({"body": "notes"}),
+            )
+            .expect_err("no trustworthy target");
+            assert!(error.to_string().contains("no target_commitish"), "{error:#}");
+        }
+    }
 
     #[test]
     fn asset_names_are_encoded_for_a_query_string() {

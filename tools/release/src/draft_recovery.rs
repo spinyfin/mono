@@ -21,10 +21,7 @@
 //! Every one of these outcomes is reported on the build page as well as in the
 //! job log.
 
-use std::io::Write;
-
 use anyhow::{Context, Result, bail};
-use tempfile::NamedTempFile;
 
 use crate::commands::{ensure_full_history, nonempty, resolve_tag_sha, run_checked, view_release};
 use crate::draft_claim::DraftClaim;
@@ -280,9 +277,10 @@ pub(crate) fn handle_head_draft<R: CommandRunner>(
         }
         HeadDraftAction::Stranded { attempts_used } => {
             let message = format!(
-                "Release `{tag}` is stranded as an unpublished draft for this commit: scheduled runs resumed it {attempts_used} time(s), the limit is {}, and it is still not published. {} Scheduled runs will not retry it again. To retry it, start this pipeline by hand on this commit, or set `{FORCE_RESUME_VARIABLE}=1` on a scheduled build. To abandon it, run `gh release delete {tag} --repo {repo} --yes` and `git push origin :refs/tags/{tag}`. A release of a newer commit abandons it automatically.",
+                "Release `{tag}` is stranded as an unpublished draft for this commit: scheduled runs resumed it {attempts_used} time(s), the limit is {}, and it is still not published. {} Scheduled runs will not retry it again. To retry it, start this pipeline by hand on this commit, or set `{FORCE_RESUME_VARIABLE}=1` on a scheduled build. To abandon it, run `gh api -X DELETE repos/{repo}/releases/{}` and `git push origin :refs/tags/{tag}`. A release of a newer commit abandons it automatically.",
                 recovery.scheduled_resume_attempts,
                 sentence(&last_run, "last worked on it."),
+                draft.release.id,
             );
             annotate(context, Severity::Error, tag, &message);
             bail!(message)
@@ -358,8 +356,8 @@ pub(crate) fn abandon_stale_drafts<R: CommandRunner>(
         let tag = draft.release.tag_name.as_str();
         let Some(commit) = draft.commit.as_deref() else {
             unresolved.push(format!(
-                "`{tag}`: its tag no longer exists, so it cannot be matched to a commit; if it is not wanted, delete it with `gh release delete {tag} --repo {} --yes`",
-                context.config.repo
+                "`{tag}`: its tag no longer exists, so it cannot be matched to a commit; if it is not wanted, delete it with `gh api -X DELETE repos/{}/releases/{}`",
+                context.config.repo, draft.release.id
             ));
             continue;
         };
@@ -392,6 +390,14 @@ pub(crate) fn abandon_stale_drafts<R: CommandRunner>(
             Ok(Abandonment::Deleted) => abandoned.push(label),
             Ok(Abandonment::FirstSeen) => first_seen.push(format!("`{tag}` at `{}`", short_sha(commit))),
             Ok(Abandonment::Kept) => {}
+            Err(error) if error.downcast_ref::<DraftTagChanged>().is_some() => {
+                report(
+                    context,
+                    Severity::Error,
+                    "draft-tag-changed",
+                    &format!("{label}: {error:#}"),
+                );
+            }
             Err(error) => unresolved.push(format!("{label}: {error:#}")),
         }
     }
@@ -513,11 +519,7 @@ fn first_sighting_claim<R>(context: &RecoveryContext<'_, R>) -> DraftClaim {
 
 /// Reads one release from GitHub by id.
 fn read_release(runner: &impl CommandRunner, repo: &str, release_id: u64) -> Result<GitHubRelease> {
-    let output = run_checked(
-        runner,
-        Command::new("gh", ["api".to_owned(), format!("repos/{repo}/releases/{release_id}")]),
-    )?;
-    serde_json::from_str(&output.stdout).context("GitHub's description of the release could not be read")
+    crate::release_api::read_release_by_id(runner, repo, &release_id.to_string(), release_id)
 }
 
 /// Reads one draft again by id. Refused if it has been published since the
@@ -587,7 +589,7 @@ impl std::fmt::Display for DraftTagChanged {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "editing the notes of draft {} changed its tag to {}; the draft keeps the tag in its claim, and a later run attaches it again",
+            "editing release {} changed its tag; GitHub now reports it as {}; check the release before using it",
             self.tag, self.now
         )
     }
@@ -603,47 +605,7 @@ impl std::error::Error for DraftTagChanged {}
 /// afterwards. A release that is no longer a draft is refused: its notes are
 /// not this tool's to write.
 fn write_notes(runner: &impl CommandRunner, repo: &str, release_id: u64, tag: &str, notes: &str) -> Result<()> {
-    if release_id == 0 {
-        bail!("GitHub did not report an id for release {tag}; cannot edit it");
-    }
-    let current = read_release(runner, repo, release_id)
-        .with_context(|| format!("could not read release {tag} before updating its notes"))?;
-    if !current.draft {
-        bail!("release {tag} is no longer a draft; not editing its notes");
-    }
-
-    let mut edit = serde_json::json!({ "body": notes, "tag_name": tag });
-    if let Some(target) = current.target_commitish.as_deref().filter(|target| !target.is_empty()) {
-        edit["target_commitish"] = serde_json::Value::from(target);
-    }
-    let mut payload = NamedTempFile::new().context("could not create a file for the release notes")?;
-    serde_json::to_writer(&mut payload, &edit).context("could not write the release notes")?;
-    payload.flush().context("could not write the release notes")?;
-    run_checked(
-        runner,
-        Command::new(
-            "gh",
-            [
-                "api".to_owned(),
-                "-X".to_owned(),
-                "PATCH".to_owned(),
-                format!("repos/{repo}/releases/{release_id}"),
-                "--input".to_owned(),
-                payload.path().display().to_string(),
-            ],
-        ),
-    )
-    .with_context(|| format!("could not update the notes of release {tag}"))?;
-
-    let after = read_release(runner, repo, release_id)
-        .with_context(|| format!("updated the notes of release {tag}, but could not read it back to check its tag"))?;
-    if after.tag_name != tag {
-        return Err(DraftTagChanged {
-            tag: tag.to_owned(),
-            now: after.tag_name,
-        }
-        .into());
-    }
+    crate::release_api::edit_draft(runner, repo, release_id, tag, serde_json::json!({ "body": notes }))?;
     Ok(())
 }
 
@@ -1248,7 +1210,7 @@ source = "github-generated"
                 }
                 // A tag that is not in the repository has no commit on GitHub either.
                 ("gh", ["api", _, "--jq", ".sha"]) => fails("Not Found (HTTP 404)"),
-                ("gh", ["api", ..]) => self.github.run(command),
+                ("gh", ["api", ..]) | ("gh", ["auth", "token"]) => self.github.run(command),
                 ("gh", ["release", "view", tag, ..]) => {
                     match self.github.releases().iter().find(|release| release.tag_name == *tag) {
                         Some(release) => ok(&serde_json::json!({
@@ -1261,9 +1223,24 @@ source = "github-generated"
                         None => fails("release not found"),
                     }
                 }
-                ("gh", ["release", "create", ..]) | ("buildkite-agent", _) => ok(""),
+                ("gh", ["release", "create", tag, rest @ ..]) => {
+                    let value = |flag| {
+                        rest.windows(2)
+                            .find(|pair| pair[0] == flag)
+                            .map(|pair| pair[1])
+                            .unwrap_or("")
+                    };
+                    self.github
+                        .add_release(FakeGitHub::release(100, tag, value("--title"), true, value("--notes")));
+                    ok("")
+                }
+                ("buildkite-agent", _) => ok(""),
                 _ => panic!("the fake forge was asked something it has no answer for: {line}"),
             }
+        }
+
+        fn download_file(&self, request: &crate::DownloadRequest) -> std::result::Result<(), RunnerError> {
+            self.github.download_file(request)
         }
 
         fn sleep(&self, _duration: Duration) {}
@@ -1516,7 +1493,7 @@ source = "github-generated"
         assert!(rendered.contains("resumed it 3 time(s), the limit is 3"), "{rendered}");
         assert!(rendered.contains("RELEASE_RESUME_DRAFT=1"), "{rendered}");
         assert!(
-            rendered.contains("gh release delete demo-v1.0.5 --repo example/project --yes"),
+            rendered.contains("gh api -X DELETE repos/example/project/releases/5"),
             "{rendered}"
         );
         assert!(rendered.contains(BUILD), "{rendered}");
@@ -1810,6 +1787,99 @@ source = "github-generated"
     }
 
     #[test]
+    fn stranded_drafts_recover_upload_and_publish_on_one_github() {
+        for legacy in [true, false] {
+            for older in [true, false] {
+                let notes = if legacy {
+                    claimed_before_tags_were_recorded()
+                } else {
+                    DraftClaim {
+                        tag: Some("demo-v1.0.5".into()),
+                        ..DraftClaim::from_notes(&claimed(180, 0)).expect("claim")
+                    }
+                    .write_into("notes")
+                };
+                let forge = FakeForge::new()
+                    .published(4, "c4")
+                    .stranded_draft(5, if older { "c5" } else { HEAD }, &notes)
+                    .behind_head("c5");
+                assert!(forge.github.release_by_id(5).expect("draft").assets.is_empty());
+                let config = one_job_config();
+                let outcome = prepare(&forge, &config, scheduled()).expect("prepare");
+                let (tag, id) = match outcome {
+                    PrepareOutcome::Resumed { tag } if !older => (tag, 5),
+                    PrepareOutcome::Created { tag } if older => (tag, 100),
+                    other => panic!("unexpected outcome: {other:?}"),
+                };
+                let asset = forge.root.path().join("demo-linux");
+                std::fs::write(&asset, b"release bytes").expect("asset");
+                crate::commands::upload(
+                    &forge,
+                    &config,
+                    &tag,
+                    &[crate::commands::Asset {
+                        name: "demo-linux".into(),
+                        source: asset,
+                    }],
+                )
+                .expect("upload");
+                crate::commands::publish(&forge, &config, &tag).expect("publish");
+                let release = forge.github.release_by_id(id).expect("release");
+                assert!(!release.draft);
+                assert_eq!(release.tag_name, tag);
+                assert_eq!(release.assets.len(), 2);
+                assert_eq!(
+                    release
+                        .assets
+                        .iter()
+                        .find(|asset| asset.name == "demo-linux")
+                        .expect("asset")
+                        .bytes,
+                    b"release bytes"
+                );
+                assert!(release.assets.iter().any(|asset| asset.name == "demo-linux.sha256"));
+                assert!(DraftClaim::from_notes(&release.body).is_none());
+                if older {
+                    assert!(forge.github.release_by_id(5).is_none());
+                    assert!(forge.ran("git push origin :refs/tags/demo-v1.0.5"));
+                    for edit in forge.github.edits_of(5) {
+                        assert_eq!(edit["tag_name"], "demo-v1.0.5");
+                        assert_eq!(edit["target_commitish"], "main");
+                    }
+                }
+                for edit in forge.github.edits_of(id) {
+                    assert_eq!(edit["tag_name"], tag);
+                    assert_eq!(edit["target_commitish"], "main");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_higher_recovered_draft_does_not_hide_an_unrelated_remote_tag() {
+        let mut forge = FakeForge::new().published(4, "c4").untagged_draft(6);
+        forge.tags.push(("demo-v1.0.5".into(), "c5".into()));
+        let error = prepare(&forge, &config(""), scheduled()).expect_err("unaccounted remote tag");
+        assert!(format!("{error:#}").contains("demo-v1.0.5"), "{error:#}");
+        assert!(error.downcast_ref::<crate::ReleaseError>().is_some_and(
+            |error| matches!(error, crate::ReleaseError::LeakedRemoteTag { tag } if tag == "demo-v1.0.5")
+        ));
+    }
+
+    #[test]
+    fn abandoning_a_draft_reports_tag_changes_as_errors() {
+        let forge = FakeForge::new()
+            .published(4, "c4")
+            .draft(5, "c5", "notes")
+            .behind_head("c5");
+        forge.github.detach_every_edit();
+        prepare(&forge, &config(""), scheduled()).expect("new release");
+        let (message, style) = forge.annotation().expect("annotation");
+        assert_eq!(style, "error");
+        assert!(message.contains("changed its tag"), "{message}");
+    }
+
+    #[test]
     fn a_scheduled_run_re_attaches_a_draft_whose_tag_was_detached_and_resumes_it() {
         // What a body-only edit of a draft left behind: the draft is reported
         // as untagged, holds no assets, and its tag is still on the remote.
@@ -1848,8 +1918,7 @@ source = "github-generated"
 
     #[test]
     fn a_draft_stranded_by_an_older_tool_is_found_by_its_title_and_resumed() {
-        // The claim on the four drafts the earlier bug stranded names no tag:
-        // only the claim itself and the title say what they are for.
+        // A claim without tag= names no tag, so the claim and title identify the draft.
         let forge = FakeForge::new()
             .published(4, "c4")
             .stranded_draft(5, HEAD, &claimed_before_tags_were_recorded());
@@ -1931,8 +2000,8 @@ source = "github-generated"
 
     #[test]
     fn a_body_only_edit_of_a_draft_detaches_it_in_the_fake_as_on_github() {
-        // The behaviour the fix works around, kept in the fake so the tests
-        // above would fail if the tool went back to sending only the notes.
+        // GitHub detaches a draft when an edit omits tag_name; the fake does
+        // the same so tool edits without tag_name fail the tests.
         let github = FakeGitHub::new("example/project");
         github.add_release(FakeGitHub::release(5, "demo-v1.0.5", "Demo 1.0.5", true, "old\n"));
         let file = tempfile::NamedTempFile::new().expect("payload file");
@@ -1990,7 +2059,7 @@ source = "github-generated"
         );
         assert!(message.contains("`demo-v1.0.3`: its tag no longer exists"), "{message}");
         assert!(
-            message.contains("gh release delete demo-v1.0.3 --repo example/project --yes"),
+            message.contains("gh api -X DELETE repos/example/project/releases/3"),
             "{message}"
         );
     }
