@@ -1816,13 +1816,20 @@ pub enum FrontendEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         probe_id: Option<String>,
     },
+    /// Changed workers since the preceding session-local sequence. Missing a
+    /// base requires ListWorkerLiveStates before applying further deltas.
+    #[worker(passthrough)]
+    WorkerLiveStatesDelta {
+        update: crate::worker_live_delta::WorkerLiveDelta,
+    },
     /// Snapshot of every allocated worker slot's live state. Used as
     /// both the response to [`FrontendRequest::ListWorkerLiveStates`]
     /// and the body of pushes on the `worker.live_states` topic. The
-    /// list is the entire snapshot, not a delta — receivers can
-    /// blindly replace their local map.
+    /// list is authoritative and establishes the base for subsequent deltas.
     #[worker(passthrough)]
     WorkerLiveStatesList {
+        #[serde(default)]
+        sequence: u64,
         states: Vec<LiveWorkerState>,
         /// Board payload keyed by owning work-item id. Replaces the entire
         /// prior map; absent keys mean Queued, independent of dispatch status.

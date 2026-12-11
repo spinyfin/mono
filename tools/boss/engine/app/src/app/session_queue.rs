@@ -108,6 +108,8 @@ pub(super) struct SessionQueue {
     /// Full-state pushes indexed by kind, with the same lifetime as topic slots.
     #[builder(default)]
     pending_snapshots: HashMap<&'static str, usize>,
+    #[builder(default)]
+    worker_live_cache: boss_protocol::worker_live_delta::WorkerLiveCache,
     #[builder(default = false)]
     pub(super) closed: bool,
     /// One-shot backpressure latch. Set when an enqueue overflows
@@ -130,6 +132,7 @@ impl SessionQueue {
             items: VecDeque::new(),
             pending_topics: HashMap::new(),
             pending_snapshots: HashMap::new(),
+            worker_live_cache: Default::default(),
             closed: false,
             slow: false,
             last_write_progress: None,
@@ -177,9 +180,10 @@ impl SessionQueue {
                 coalesce_topic_event(&mut self.items[idx].1, env);
                 return EnqueueOutcome::Coalesced;
             }
-            if let Some(idx) = snapshot_event_kind(&env.payload)
-                .and_then(|kind| self.pending_snapshots.get(kind))
-                .copied()
+            if !matches!(env.payload, FrontendEvent::WorkerLiveStatesDelta { .. })
+                && let Some(idx) = snapshot_event_kind(&env.payload)
+                    .and_then(|kind| self.pending_snapshots.get(kind))
+                    .copied()
             {
                 debug_assert!(idx < self.items.len());
                 // Preserve the original instant and position. Full snapshots
@@ -445,8 +449,10 @@ fn snapshot_event_kind(payload: &FrontendEvent) -> Option<&'static str> {
     match payload {
         // Complete current OAuth state, including any pending device-flow UI.
         FrontendEvent::GitHubAuthState { .. } => Some("git_hub_auth_state"),
-        // Every allocated worker slot's live state, not a changed-slot delta.
-        FrontendEvent::WorkerLiveStatesList { .. } => Some("worker_live_states_list"),
+        // A pending worker delta may only be superseded by a full snapshot.
+        FrontendEvent::WorkerLiveStatesList { .. } | FrontendEvent::WorkerLiveStatesDelta { .. } => {
+            Some("worker_live_states_list")
+        }
         // Complete health report, including all current issues and pause flags.
         FrontendEvent::EngineHealthResult { .. } => Some("engine_health_result"),
         // All pool capacities and the coordinator model for this engine.
@@ -585,7 +591,20 @@ impl SessionSink {
             }
             env.request_id = Some(id);
         }
-        let outcome = self.queue.lock().expect("session queue lock poisoned").enqueue(env);
+        let outcome = {
+            let mut queue = self.queue.lock().expect("session queue lock poisoned");
+            if matches!(env.payload, FrontendEvent::WorkerLiveStatesList { .. }) {
+                // Never replace a pending delta with another delta: the replacement
+                // must include changes to every worker since the last delivered frame.
+                let full = env.request_id.is_some() || queue.pending_snapshots.contains_key("worker_live_states_list");
+                let Some(payload) = queue.worker_live_cache.update(env.payload, full) else {
+                    return EnqueueOutcome::Coalesced;
+                };
+                env.payload = payload;
+            }
+
+            queue.enqueue(env)
+        };
         if let Some(kind) = push_kind {
             super::frontend_metrics::record_push(&self.metrics, kind, &outcome);
         }

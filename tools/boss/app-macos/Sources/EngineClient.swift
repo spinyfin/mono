@@ -193,6 +193,7 @@ final class EngineClient: @unchecked Sendable {
     private var rejectedDecodeGeneration: Int?
     // Accessed only on the serial decode queue.
     private var workTreeCache = WorkTreeDeltaCache()
+    private var workerLiveCache = WorkerLiveDeltaCache()
     let doneRequests = WorkDoneRequests()
 
     private lazy var handoff = LineDecodeHandoff(
@@ -740,6 +741,7 @@ final class EngineClient: @unchecked Sendable {
                 let generation = self.connectionGeneration
                 self.handoff.afterPendingLines { [weak self] in
                     self?.workTreeCache.startConnection(generation)
+                    self?.workerLiveCache.startConnection(generation)
                     self?.decodingGeneration = generation
                 }
                 let lines = self.frameLines().map { (data: $0, recvNanos: recvNanos) }
@@ -1260,6 +1262,13 @@ final class EngineClient: @unchecked Sendable {
             default:
                 emit(.error(message:"engine_request unknown kind: \(kind)"))
             }
+        case "worker_live_states_delta":
+            if let update = payload["update"] as? [String: Any],
+               let event = workerLiveCache.apply(update, parse: parseWorkerLiveState) {
+                emit(event)
+            } else if workerLiveCache.requestResync() {
+                sendListWorkerLiveStates()
+            }
         case "worker_live_states_list":
             guard let raw = payload["states"] as? [[String: Any]] else {
                 emit(.error(message: "worker_live_states_list missing states", requestId: envelopeRequestId))
@@ -1278,6 +1287,8 @@ final class EngineClient: @unchecked Sendable {
             let sections = rawSections.compactMapValues(DoingSection.init(rawValue:))
             let rawDispatch = payload["queued_dispatch"] as? [String: [String: Any]] ?? [:]
             let queuedDispatch = rawDispatch.compactMapValues(QueuedDispatch.init(payload:))
+            workerLiveCache.snapshot(sequence: payload["sequence"] as? UInt64, states: states,
+                                     sections: sections, dispatch: queuedDispatch)
             emit(.workerLiveStatesList(states: states, doingSections: sections, queuedDispatch: queuedDispatch, requestID: envelopeRequestId))
         default:
             return false

@@ -140,6 +140,7 @@ fn allowlisted_kinds_are_independent_and_correlated_replies_are_never_coalesced(
     let snapshots = [
         auth_snapshot(0).payload,
         FrontendEvent::WorkerLiveStatesList {
+            sequence: 0,
             states: vec![],
             doing_sections: Default::default(),
             queued_dispatch: Default::default(),
@@ -311,4 +312,105 @@ fn row_events_and_control_requests_retain_each_envelope() {
         }
         assert!(q.pop_front().is_none());
     }
+}
+
+fn worker_snapshot(tools: &[(&str, u8, &str)]) -> FrontendEventEnvelope {
+    let states = tools
+        .iter()
+        .map(|(id, slot, tool)| {
+            serde_json::from_value(serde_json::json!({
+                "run_id": id, "slot_id": slot, "model": "test", "shell_pid": 0,
+                "activity": "working", "current_tool": tool
+            }))
+            .unwrap()
+        })
+        .collect();
+    FrontendEventEnvelope::push(FrontendEvent::WorkerLiveStatesList {
+        sequence: 0,
+        states,
+        doing_sections: Default::default(),
+        queued_dispatch: Default::default(),
+    })
+}
+
+#[test]
+fn worker_delta_queue_replacement_preserves_all_workers_and_reply_barriers() {
+    let sink = make_session_sink();
+    sink.enqueue(worker_snapshot(&[("a", 1, "Read"), ("b", 2, "Read")]));
+    assert!(matches!(
+        sink.try_next().unwrap().payload,
+        FrontendEvent::WorkerLiveStatesList { sequence: 1, .. }
+    ));
+    sink.enqueue(worker_snapshot(&[("a", 1, "Edit"), ("b", 2, "Read")]));
+    // Changing b must not erase a's unsent change.
+    sink.enqueue(worker_snapshot(&[("a", 1, "Edit"), ("b", 2, "Test")]));
+    let FrontendEvent::WorkerLiveStatesList { sequence, states, .. } = sink.try_next().unwrap().payload else {
+        panic!("full replacement")
+    };
+    assert_eq!(sequence, 3);
+    assert_eq!(states[0].current_tool.as_deref(), Some("Edit"));
+    assert_eq!(states[1].current_tool.as_deref(), Some("Test"));
+    assert!(sink.try_next().is_none());
+    sink.enqueue(worker_snapshot(&[("b", 2, "Test")]));
+    let mut reply = worker_snapshot(&[("b", 2, "Test")]);
+    reply.request_id = Some("resync".into());
+    sink.enqueue(reply);
+    sink.enqueue(worker_snapshot(&[("b", 2, "Done")]));
+    let FrontendEvent::WorkerLiveStatesDelta { update } = sink.try_next().unwrap().payload else {
+        panic!("removal")
+    };
+    assert_eq!(update.removals, vec!["a"]);
+    assert_eq!((update.base_sequence, update.sequence), (3, 4));
+    let reply = sink.try_next().unwrap();
+    assert_eq!(reply.request_id.as_deref(), Some("resync"));
+    assert!(matches!(
+        reply.payload,
+        FrontendEvent::WorkerLiveStatesList { sequence: 5, .. }
+    ));
+    let FrontendEvent::WorkerLiveStatesDelta { update } = sink.try_next().unwrap().payload else {
+        panic!("post-resync delta")
+    };
+    assert_eq!((update.base_sequence, update.sequence), (5, 6));
+    assert_eq!(update.upserts[0].current_tool.as_deref(), Some("Done"));
+    sink.enqueue(worker_snapshot(&[("b", 2, "Done")]));
+    assert!(sink.try_next().is_none(), "unchanged broadcasts send no frame");
+    sink.enqueue(worker_snapshot(&[("b", 2, "Done"), ("c", 3, "Start")]));
+    let FrontendEvent::WorkerLiveStatesDelta { update } = sink.try_next().unwrap().payload else {
+        panic!("addition")
+    };
+    assert_eq!((update.base_sequence, update.sequence), (6, 7));
+    assert_eq!(
+        update.upserts.iter().map(|s| s.run_id.as_str()).collect::<Vec<_>>(),
+        vec!["c"]
+    );
+    assert!(update.removals.is_empty());
+}
+
+#[test]
+fn shedding_a_worker_delta_announces_resync_and_full_reply_restores_the_base() {
+    let sink = make_session_sink();
+    sink.enqueue(worker_snapshot(&[("a", 1, "Read")]));
+    sink.try_next().unwrap();
+    sink.enqueue(worker_snapshot(&[("a", 1, "Edit")]));
+    for i in 0..MAX_SESSION_QUEUE {
+        sink.enqueue(row_delta(i));
+    }
+    let mut saw_resync = false;
+    while let Some(env) = sink.try_next() {
+        saw_resync |= topic_of(&env).as_deref() == Some(RESYNC_TOPIC);
+        assert!(!matches!(env.payload, FrontendEvent::WorkerLiveStatesDelta { .. }));
+    }
+    assert!(saw_resync);
+    let mut reply = worker_snapshot(&[("a", 1, "Edit")]);
+    reply.request_id = Some("resync".into());
+    sink.enqueue(reply);
+    assert!(matches!(
+        sink.try_next().unwrap().payload,
+        FrontendEvent::WorkerLiveStatesList { sequence: 3, .. }
+    ));
+    sink.enqueue(worker_snapshot(&[("a", 1, "Done")]));
+    let FrontendEvent::WorkerLiveStatesDelta { update } = sink.try_next().unwrap().payload else {
+        panic!("resynced delta")
+    };
+    assert_eq!(update.base_sequence, 3);
 }

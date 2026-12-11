@@ -130,9 +130,10 @@ async fn hook_burst_cost_budget() {
         );
         tokio::time::advance(LIVE_WORKER_BROADCAST_INTERVAL).await;
         let envelope = sink.next().await.unwrap();
-        let FrontendEvent::WorkerLiveStatesList { states, .. } = envelope.payload else {
-            panic!("board frame")
+        let FrontendEvent::WorkerLiveStatesDelta { update } = envelope.payload else {
+            panic!("board delta")
         };
+        let states = update.upserts;
         assert_eq!(states.len(), usize::from(WORKERS));
         assert!(
             states
@@ -213,11 +214,12 @@ async fn slow_build_is_single_flight_and_keeps_the_final_hook() {
     resume.send(()).unwrap();
     loop {
         let envelope = sink.next().await.unwrap();
-        let FrontendEvent::WorkerLiveStatesList {
-            states, doing_sections, ..
-        } = envelope.payload
-        else {
-            panic!("board frame")
+        let (states, doing_sections) = match envelope.payload {
+            FrontendEvent::WorkerLiveStatesList {
+                states, doing_sections, ..
+            } => (states, doing_sections),
+            FrontendEvent::WorkerLiveStatesDelta { update } => (update.upserts, update.doing_sections.unwrap()),
+            other => panic!("board frame: {other:?}"),
         };
         if !states.is_empty() {
             assert_eq!(states.len(), usize::from(WORKERS));
@@ -250,6 +252,7 @@ fn snapshot_parts(
         states,
         doing_sections,
         queued_dispatch,
+        ..
     } = state.live_worker_board_snapshot()
     else {
         panic!("board frame")
@@ -743,3 +746,6 @@ fn comment_and_project_owner_writes_move_the_live_card() {
     db.connect().unwrap().execute("UPDATE projects SET design_doc_repo_remote_url = 'git@example.com:doc.git', design_doc_branch = 'main', design_doc_path = 'design.md' WHERE id = ?1", [&roots[1].0]).unwrap();
     assert!(snapshot_doing(&state).contains_key(&roots[1].1));
 }
+
+#[path = "worker_live_traffic_tests.rs"]
+mod traffic;

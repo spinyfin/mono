@@ -10,8 +10,10 @@ async fn next_worker(sink: &SessionSink) -> boss_protocol::LiveWorkerState {
         .await
         .expect("fresh progress must publish the cleared hung warning")
         .expect("worker subscription closed");
-    let FrontendEvent::WorkerLiveStatesList { states, .. } = envelope.payload else {
-        panic!("expected a worker snapshot");
+    let states = match envelope.payload {
+        FrontendEvent::WorkerLiveStatesList { states, .. } => states,
+        FrontendEvent::WorkerLiveStatesDelta { update } => update.upserts,
+        other => panic!("expected worker state, got {other:?}"),
     };
     assert_eq!(states.len(), 1);
     states.into_iter().next().unwrap()

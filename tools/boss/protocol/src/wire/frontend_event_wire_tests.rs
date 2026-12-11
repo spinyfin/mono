@@ -744,8 +744,21 @@ fn tag_cases() -> Vec<TagCase> {
             expected_tag: "engine_request",
         },
         TagCase {
+            label: "WorkerLiveStatesDelta",
+            event: FrontendEvent::WorkerLiveStatesDelta {
+                update: crate::worker_live_delta::WorkerLiveDelta::builder()
+                    .sequence(2)
+                    .base_sequence(1)
+                    .upserts(vec![])
+                    .removals(vec!["run-removed".into()])
+                    .build(),
+            },
+            expected_tag: "worker_live_states_delta",
+        },
+        TagCase {
             label: "WorkerLiveStatesList",
             event: FrontendEvent::WorkerLiveStatesList {
+                sequence: 0,
                 states: vec![],
                 doing_sections: Default::default(),
                 queued_dispatch: Default::default(),
@@ -2339,6 +2352,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::WorkerInputSent { .. }
         | FrontendEvent::WorkerPaneInterrupted { .. }
         | FrontendEvent::EngineRequest { .. }
+        | FrontendEvent::WorkerLiveStatesDelta { .. }
         | FrontendEvent::WorkerLiveStatesList { .. }
         | FrontendEvent::TmuxWorkerStatusesList { .. }
         | FrontendEvent::ExecutionCancelled { .. }
