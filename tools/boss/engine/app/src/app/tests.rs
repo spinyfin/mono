@@ -333,7 +333,7 @@ pub(super) fn install_live_tmux_delivery(
         .register_tmux_run_slot(run_id, slot_id, session_name);
     register_tmux_identity_for_test(server_state, run_id, session_name, tmux_stub::TEST_SPAWN_TOKEN);
     let runner = std::sync::Arc::new(tmux_stub::RecordingPaneRunner::new(session_name));
-    *server_state.pane_delivery_tmux_override.write().unwrap() = Some(tmux_stub::tmux_with_runner(runner.clone()));
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(tmux_stub::tmux_with_runner(runner.clone()));
     runner
 }
 

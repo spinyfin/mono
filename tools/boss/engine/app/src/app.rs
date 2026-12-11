@@ -3,7 +3,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -126,6 +126,7 @@ mod metrics;
 mod native_boundary;
 mod pane_delivery;
 mod pane_ops;
+mod pane_state;
 mod pane_viewers;
 mod panes;
 mod panic_hook;
@@ -184,6 +185,7 @@ pub use server::{
 
 use background_state::BackgroundState;
 use coordinator_state::CoordinatorState;
+use pane_state::{DeliveryWaiter, PaneState};
 use tmux_state::TmuxState;
 // Re-import so child modules can access IsolationPaths via `use super::*`.
 use isolation::IsolationPaths;
@@ -225,7 +227,7 @@ use pane_delivery::{PaneInjectOutcome, PaneInjectRequest, PaneInputPosture, Pane
 pub use app_session::SendToAppError;
 use app_session::{APP_CHANNEL_UNHEALTHY_STREAK, AppChannelHealth, AppSessionHandle};
 use pid_file::PidFileGuard;
-use probes::{InFlightProbe, PendingProbe, ProbeDispatchOutcome, ProbeRecord, ServerStateProbeQueuer};
+use probes::{ProbeDispatchOutcome, ServerStateProbeQueuer};
 pub use trust::{PeerClass, RpcTier};
 
 // The worker exposure boundary: the verb policy `trust::worker_tier_denial`
@@ -394,7 +396,7 @@ impl boss_engine_runtime::spawn_flow::WorkerSpawner for ServerState {
             "spawn-time viewer attach failed; scheduling the bounded worker pane re-attach"
         );
         // Give a newly spawned worker a fresh retry budget.
-        self.viewer_reattach_retry_attempt.store(0, Ordering::Relaxed);
+        self.pane.viewer_reattach_retry_attempt.store(0, Ordering::Relaxed);
         self.schedule_worker_viewer_reattach_retry().await;
     }
 
@@ -547,18 +549,6 @@ impl boss_engine_runtime::transient_recovery::TransientRecoveryReaper for Server
 
 use tmux_teardown::ServerStatePaneReleaser;
 
-/// One outstanding waiter for a `UserPromptSubmit` hook that would
-/// confirm a specific pane-injection attempt. See the
-/// `ServerState::delivery_waiters` field docs for why these are kept
-/// in a per-run `Vec` rather than a single slot.
-struct DeliveryWaiter {
-    token: u64,
-    /// The (normalized) text this waiter is trying to match against
-    /// an arriving `UserPromptSubmit` prompt.
-    match_text: String,
-    tx: oneshot::Sender<String>,
-}
-
 /// Optional collaborators tests (and [`server::serve_with_overrides`]) inject
 /// instead of production ones when constructing [`ServerState`].
 ///
@@ -658,9 +648,6 @@ struct ServerState {
     /// `spoke_projection`) as they take the ordinary worker-event fan-out.
     #[builder(default)]
     spoke_turns: spoke_probes::SpokeTurns,
-    /// Read-only remote pane viewers: one capture task per run being watched.
-    #[builder(default)]
-    pane_viewers: pane_viewers::PaneViewers,
     execution_coordinator: Arc<ExecutionCoordinator>,
     completion_handler: Arc<WorkerCompletionHandler>,
     /// Direct handle to the cube client, used by control verbs that
@@ -728,12 +715,6 @@ struct ServerState {
     /// `ListWorkerLiveStates` and pushed on the
     /// `worker.live_states` topic whenever any slot changes.
     live_worker_states: Arc<LiveWorkerStateRegistry>,
-    /// Executions whose startup pane reconcile could not ask the app about
-    /// pane presence. App registration consumes this one-shot restart cohort;
-    /// ordinary in-flight executions must never be retried here because a
-    /// dispatch may still be completing its initial pane-spawn round-trip.
-    #[builder(default)]
-    startup_pane_retry_ids: Arc<StdMutex<HashSet<String>>>,
     /// Operator-placed holds (`bossctl agents hold`/`release-hold`) that
     /// exempt a live run from the idle-park and auto-reap sweeps. Shared
     /// with the completion handler (idle-park) and the stale-worker sweep
@@ -787,13 +768,12 @@ struct ServerState {
     /// did. Set once, before the engine serves requests; empty until then.
     #[builder(default)]
     review_guide_reenqueue: Arc<std::sync::RwLock<Option<boss_work_db::ReviewGuideReenqueueReport>>>,
-    /// Optional tmux controller override for pane delivery. Production uses
-    /// the preflighted executable; tests inject a command runner.
-    #[builder(default = Arc::new(std::sync::RwLock::new(None)))]
-    pane_delivery_tmux_override: Arc<std::sync::RwLock<Option<boss_tmux::Tmux>>>,
     /// Coordinator session lifecycle, chat, handoff, and usage state.
     #[builder(default)]
     coordinator: CoordinatorState,
+    /// Worker pane, viewer, pane-delivery, and probe state.
+    #[builder(default)]
+    pane: PaneState,
     tmux: TmuxState,
     /// Background-coordinator trust roots, completion staging caches, queued-dispatch
     /// refresh machinery, and id counters.
@@ -956,59 +936,6 @@ struct ServerState {
     /// which the hooks stop).
     #[builder(default)]
     converging_terminal_runs: StdMutex<HashSet<String>>,
-    /// Pending probes per run, FIFO. Each entry is the engine-minted
-    /// `probe_id` paired with the verbatim text the caller queued.
-    /// The events-socket consumer pops one entry per `Stop` hook event
-    /// for the matching run and types it into the worker pane via tmux
-    /// `send-keys`.
-    pending_probes: StdMutex<HashMap<String, VecDeque<PendingProbe>>>,
-    /// Probes that have been dispatched into a worker pane and are
-    /// awaiting the *next* `Stop` boundary so the engine can extract
-    /// the worker's reply from its transcript and emit
-    /// `FrontendEvent::ProbeReplied`. One entry per run at most — the
-    /// next Stop after dispatch consumes it. The transcript byte
-    /// offset captured at dispatch time bounds the read, so we don't
-    /// re-emit text that pre-dated the probe.
-    in_flight_probes: StdMutex<HashMap<String, InFlightProbe>>,
-    /// Per-`probe_id` delivery record: the run it targets, whether it was
-    /// urgent, its current [`ProbeDeliveryState`] and an optional
-    /// operator-facing note. Written at each transition (queued / injected /
-    /// consumed / buffered / unconfirmed / replied) and read by
-    /// `dispatch_probe_reply_on_stop`, by the `ProbeStatus` RPC that
-    /// `bossctl probe-status` calls, and by tests asserting the corrected
-    /// no-auto-redelivery behavior. See [`ProbeRecord`].
-    #[builder(default)]
-    probe_lifecycle: StdMutex<HashMap<String, ProbeRecord>>,
-    /// `probe_id` → `run_id` for a probe queued through the human/coordinator
-    /// `ProbeRun` RPC, whose acceptance is the documented ack gesture for a
-    /// worker-declared effort-escalation/blocker signal. Resolving the
-    /// run's open `worker_signal` attention items at *accept* time — rather
-    /// than at actual delivery — created an asymmetry worse than either half
-    /// alone: the auto-nudge suppression lifted because the attention read
-    /// resolved, while the acknowledgement text itself could still be
-    /// abandoned/orphaned and never reach the worker. An entry here is
-    /// resolved (and removed) the moment that probe's lifecycle first
-    /// reaches [`ProbeDeliveryState::is_delivered`] in
-    /// [`ServerState::set_probe_lifecycle_detail`] — the single choke point
-    /// every settlement path already writes through — so a probe that never
-    /// gets delivered leaves the attention exactly as open as the signal it
-    /// answers.
-    #[builder(default)]
-    probe_worker_signal_resolution: StdMutex<HashMap<String, String>>,
-    /// One-shot waiters for the next `UserPromptSubmit` hook on a
-    /// run, keyed by `run_id`. Each run can have *multiple* waiters
-    /// registered concurrently (an urgent probe and a chore-update
-    /// notice can both be mid-flight within the same verification
-    /// window — they run from unrelated call sites with no shared
-    /// serialization), so entries are stored in a `Vec` alongside the
-    /// text each waiter is trying to confirm. `resolve_delivery_waiter`
-    /// resolves only the entry whose `match_text` is contained in the
-    /// arrived prompt (normalized for whitespace/reflow), so an
-    /// unrelated prompt from the worker can't steal a waiter that was
-    /// registered for different injected text, and a second concurrent
-    /// registration for the same run no longer drops the first.
-    #[builder(default)]
-    delivery_waiters: StdMutex<HashMap<String, Vec<DeliveryWaiter>>>,
     /// Currently-registered app session, if any. Engine→app requests
     /// are routed only to this session.
     app_session: Arc<Mutex<Option<AppSessionHandle>>>,
@@ -1029,18 +956,6 @@ struct ServerState {
     /// per-call `Send(Timeout)` WARNs. See [`AppChannelHealth`].
     #[builder(default)]
     app_channel_health: Arc<AppChannelHealth>,
-    /// Serialize app viewer allocation independently of tmux worker creation.
-    attach_pane_lock: Arc<Mutex<()>>,
-    /// Bumped when the registered app session is replaced so an in-flight
-    /// viewer-reattach retry aborts instead of talking to a new session.
-    #[builder(default)]
-    viewer_reattach_epoch: AtomicU64,
-    /// True while a backed-off viewer reattach retry is sleeping.
-    #[builder(default)]
-    viewer_reattach_retry_scheduled: AtomicBool,
-    /// Consecutive failed reconcile passes for the current app session.
-    #[builder(default)]
-    viewer_reattach_retry_attempt: AtomicU32,
     /// Append-only JSONL log of every engine↔app IPC exchange. Each
     /// `send_to_app` call appends an `engine→app` record; each
     /// `deliver_app_response` call appends an `app→engine` record.
@@ -1916,10 +1831,7 @@ impl ServerState {
                 .work_revision(work_revision)
                 .app_pid(StdMutex::new(app_pid))
                 .boss_pid(StdMutex::new(None))
-                .pending_probes(StdMutex::new(HashMap::new()))
-                .in_flight_probes(StdMutex::new(HashMap::new()))
                 .app_session(Arc::new(Mutex::new(None)))
-                .attach_pane_lock(Arc::new(Mutex::new(())))
                 .ipc_logger(ipc_logger)
                 .self_weak(weak_self.clone())
                 .feature_flags(feature_flags_for_state)

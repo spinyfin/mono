@@ -445,7 +445,7 @@ pub(super) async fn serve_frontend_connection(
         .iter()
         .any(|topic| boss_protocol::pane_capture_topic_run(topic).is_some())
     {
-        server_state.pane_viewers.viewers_may_have_left().await;
+        server_state.pane.viewers.viewers_may_have_left().await;
     }
     // Clears the app-session registration iff this was the app (logged there).
     server_state.drop_app_session_if_matches(&session_id).await;

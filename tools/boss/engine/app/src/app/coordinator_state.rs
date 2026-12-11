@@ -83,7 +83,7 @@ pub(super) struct CoordinatorState {
     /// child-exit supervisor, and UI-confirmed reset): when set,
     /// [`super::ServerState::tmux_from_program`] returns it instead of building a
     /// handle from the preflighted executable. Distinct from
-    /// `pane_delivery_tmux_override`, which only redirects worker pane delivery.
+    /// `PaneState::delivery_tmux_override`, which only redirects worker pane delivery.
     pub(super) tmux_override: Option<boss_tmux::Tmux>,
     /// Test seam for the coordinator session directory; see [`Self::session_directory`].
     pub(super) working_directory_override: Option<PathBuf>,

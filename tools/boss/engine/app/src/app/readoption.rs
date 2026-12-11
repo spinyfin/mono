@@ -847,7 +847,8 @@ impl ServerState {
         )
         .await;
         if !outcome.undetermined_execution_ids.is_empty() {
-            self.startup_pane_retry_ids
+            self.pane
+                .startup_retry_ids
                 .lock()
                 .expect("startup pane retry lock poisoned")
                 .extend(outcome.undetermined_execution_ids);
@@ -861,7 +862,8 @@ impl ServerState {
     pub(crate) async fn retry_startup_pane_reconcile(&self) {
         let candidate_ids = std::mem::take(
             &mut *self
-                .startup_pane_retry_ids
+                .pane
+                .startup_retry_ids
                 .lock()
                 .expect("startup pane retry lock poisoned"),
         );
@@ -978,7 +980,7 @@ impl ServerState {
         if outcome.had_failures || any_attach_failed {
             self.schedule_worker_viewer_reattach_retry().await;
         } else {
-            self.viewer_reattach_retry_attempt.store(0, Ordering::Relaxed);
+            self.pane.viewer_reattach_retry_attempt.store(0, Ordering::Relaxed);
         }
     }
 
@@ -1058,27 +1060,32 @@ impl ServerState {
         let Some(state) = self._self_weak.upgrade() else {
             return;
         };
-        if self.viewer_reattach_retry_scheduled.swap(true, Ordering::Relaxed) {
+        if self.pane.viewer_reattach_retry_scheduled.swap(true, Ordering::Relaxed) {
             return;
         }
-        let attempt = self.viewer_reattach_retry_attempt.fetch_add(1, Ordering::Relaxed);
+        let attempt = self.pane.viewer_reattach_retry_attempt.fetch_add(1, Ordering::Relaxed);
         if attempt >= VIEWER_REATTACH_RETRY_MAX_ATTEMPTS {
-            self.viewer_reattach_retry_scheduled.store(false, Ordering::Relaxed);
+            self.pane
+                .viewer_reattach_retry_scheduled
+                .store(false, Ordering::Relaxed);
             tracing::warn!(
                 attempt,
                 "worker pane reconciliation retries exhausted for this app session"
             );
             return;
         }
-        let epoch = self.viewer_reattach_epoch.load(Ordering::Relaxed);
+        let epoch = self.pane.viewer_reattach_epoch.load(Ordering::Relaxed);
         let delay = VIEWER_REATTACH_RETRY_BASE.saturating_mul(1u32 << attempt.min(3));
         tracing::info!(attempt, ?delay, "retrying worker pane reconciliation");
         boss_task_scope::spawn(async move {
             tokio::time::sleep(delay).await;
-            if state.viewer_reattach_epoch.load(Ordering::Relaxed) != epoch {
+            if state.pane.viewer_reattach_epoch.load(Ordering::Relaxed) != epoch {
                 return;
             }
-            state.viewer_reattach_retry_scheduled.store(false, Ordering::Relaxed);
+            state
+                .pane
+                .viewer_reattach_retry_scheduled
+                .store(false, Ordering::Relaxed);
             let still_same_session = state
                 .app_session
                 .lock()
