@@ -252,6 +252,36 @@ async fn assert_move_starts_a_worker(state: &Arc<ServerState>, seeded: &Seeded) 
 }
 
 #[tokio::test]
+async fn dragging_future_work_to_doing_approves_and_starts_it() {
+    for status in ["todo", "blocked", "active"] {
+        let (state, _dir) = test_server_state_with_fakes();
+        let seeded = seed(&state);
+        state
+            .work_db
+            .update_work_item(
+                &seeded.task.id,
+                WorkItemPatch::builder().status(status).deferred(true).build(),
+            )
+            .expect("mark future work");
+        assert!(current_task(&state, &seeded.task.id).deferred);
+
+        assert_moved_to_active(drop_on_doing(&state, &seeded.task.id).await);
+        let execution = executions(&state, &seeded.task.id)
+            .into_iter()
+            .find(|execution| !seeded.prior.contains(&execution.id))
+            .expect("approval creates a new execution");
+        wait_until_started(&state, &execution.id).await;
+        assert_eq!(execution.kind, ExecutionKind::TaskImplementation);
+        assert!(launch_recorded(&state, &seeded, &seeded.task.id));
+
+        assert!(
+            !current_task(&state, &seeded.task.id).deferred,
+            "a Doing drop approves future work"
+        );
+    }
+}
+
+#[tokio::test]
 async fn moving_a_previously_failed_task_to_doing_starts_it_with_focus_off() {
     let (state, _dir) = test_server_state_with_fakes();
     let seeded = seed(&state);

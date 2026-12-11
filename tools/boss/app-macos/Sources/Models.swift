@@ -81,7 +81,7 @@ struct WorkTask: Identifiable, Hashable {
     /// until a human explicitly approves it. Distinct from `autostart` (a
     /// one-shot dispatch-timing pause) and from the transient
     /// `deferred_scope` attention marker. Rendered as a muted "Future"
-    /// badge on the card. Defaults to `false` when absent from the wire.
+    /// badge in Backlog regardless of status. Defaults to `false` when absent from the wire.
     var deferred: Bool = false
     /// When `true`, a person performs or judges this work — no agent
     /// worker is spawned and nothing auto-completes the row. The card
@@ -617,6 +617,8 @@ extension WorkTask {
     /// without merging, the next poll clears `mergeQueueState` and this
     /// same switch naturally routes the card back to Review.
     var boardColumn: WorkBoardColumnKey {
+        // Keep in sync with the engine BoardRow position used to resolve drops.
+        if deferred { return .backlog }
         switch status {
         case "active":
             return .doing

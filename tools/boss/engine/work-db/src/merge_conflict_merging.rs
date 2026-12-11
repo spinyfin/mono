@@ -1371,6 +1371,7 @@ mod tests {
                 BoardRow {
                     status: task.status.clone(),
                     autostart: task.autostart,
+                    deferred: task.deferred,
                     blocked_reason: task.blocked_reason,
                     merge_queue_state: task.merge_queue_state
                 }
@@ -2305,6 +2306,7 @@ mod tests {
         BoardRow {
             status: task.status.clone(),
             autostart: task.autostart,
+            deferred: task.deferred,
             blocked_reason: task.blocked_reason.clone(),
             merge_queue_state: task.merge_queue_state.clone(),
         }

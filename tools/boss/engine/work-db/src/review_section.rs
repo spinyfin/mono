@@ -78,6 +78,7 @@ pub fn classify_review_section(task: &Task) -> Option<ReviewSection> {
     let position = BoardRow {
         status: task.status.clone(),
         autostart: task.autostart,
+        deferred: task.deferred,
         blocked_reason: task.blocked_reason.clone(),
         merge_queue_state: task.merge_queue_state.clone(),
     }
@@ -228,6 +229,13 @@ mod tests {
             revision.status = status.clone();
             assert_eq!(classify_review_section(&revision), None, "{status:?}");
         }
+    }
+
+    #[test]
+    fn future_work_has_no_review_section() {
+        let mut task = ready_card();
+        task.deferred = true;
+        assert_eq!(classify_review_section(&task), None);
     }
 
     #[test]

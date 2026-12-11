@@ -21,6 +21,9 @@ enum BossQueuedOrderCapture {
         model.products = [product]
         model.selectWorkProduct(product.id)
         model.setNavigationMode(.work)
+        model.navigator.mode = .kanban
+        model.includeChores = true
+        model.isBossPanelCollapsed = true
 
         func card(_ id: String, _ name: String, age: Int, shortID: Int) -> WorkTask {
             let stamp = "2026-10-\(String(format: "%02d", age))T00:00:00Z"
@@ -60,7 +63,12 @@ enum BossQueuedOrderCapture {
 
         // Task creation order runs opposite to dispatch order, so the capture shows
         // Queued following the engine's positions rather than task age.
+        var future = card("future", "Future scheduler improvements", age: 1, shortID: 112)
+        future.status = "todo"
+        future.autostart = true
+        future.deferred = true
         let rows = [
+            future,
             card("coding", "Implement the new scheduler", age: 1, shortID: 101),
             decision("ask1", "Expand the migration scope", age: 2, shortID: 102,
                      text: "Approve touching 48 files?", askedAt: "1790000100"),
@@ -77,6 +85,7 @@ enum BossQueuedOrderCapture {
         ]
         let blocker = DispatchWaitBlocker(workItemID: "coding", productID: product.id, shortID: 101)
         let runtimes = [
+            runtime("future", reason: "deferred", label: "deferred until it is approved to start"),
             runtime("conflict"),
             runtime("review"),
             runtime("retried", reason: "pool_exhausted", label: "worker pool full"),
