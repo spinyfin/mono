@@ -36,6 +36,7 @@ use boss_engine_coordinator_chat::{
 };
 
 pub use boss_engine_coordinator_chat::{AUTHORIZATION_MARKER_PREFIX, RESET_REQUEST_MARKER_PREFIX};
+use boss_protocol::CoordinatorChatEngineMessageKind;
 use serde_json::json;
 
 use super::inbox::{DELIVERY_TIMEOUT, HandoffDelivery, PendingConfirmation, PendingTurnEnd};
@@ -115,7 +116,7 @@ impl ChatDelivery {
         let stages = Arc::new(Stages::new(self.timeout, &record.spawn_token));
         let service = self.resolve_service(record, &stages)?;
         let mut delivery = service
-            .queue_engine_prompt_tracked(prompt.to_owned())
+            .queue_engine_prompt_tracked_as(prompt.to_owned(), engine_message_kind(prompt))
             .await
             .context("queueing engine prompt on chat backend")?;
         let intent_id = delivery.intent_id();
@@ -212,7 +213,7 @@ impl HandoffDelivery for ChatDelivery {
         let stages = Arc::new(Stages::new(self.timeout, &record.spawn_token));
         let service = self.resolve_service(record, &stages)?;
         let mut delivery = service
-            .queue_engine_prompt_tracked(prompt.to_owned())
+            .queue_engine_prompt_tracked_as(prompt.to_owned(), engine_message_kind(prompt))
             .await
             .context("queueing engine prompt on chat backend")?;
         let intent_id = delivery.intent_id();
@@ -380,6 +381,23 @@ impl Stages {
             }
         };
         anyhow!("coordinator prompt delivery deadline ({secs}s) expired {detail}")
+    }
+}
+
+/// Kind of control message the engine is about to queue for the coordinator.
+///
+/// `prompt` is text the engine itself composed in a handoff or reset delivery
+/// path, so its prefix reflects what the engine is sending. The result is
+/// recorded on the queued message so the app never has to inspect text: a
+/// session-authored message that merely imitates a marker never reaches this
+/// path and carries no kind.
+fn engine_message_kind(prompt: &str) -> Option<CoordinatorChatEngineMessageKind> {
+    if extract_reset_request_id(prompt).is_some() {
+        Some(CoordinatorChatEngineMessageKind::ResetRequest)
+    } else if extract_authorization_id(prompt).is_some() {
+        Some(CoordinatorChatEngineMessageKind::HandoffAuthorization)
+    } else {
+        None
     }
 }
 

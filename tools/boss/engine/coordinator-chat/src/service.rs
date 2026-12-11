@@ -507,7 +507,25 @@ impl ChatService {
     /// the adapter returns the response for that turn. Fails immediately if
     /// the session is already in `Failed`.
     pub async fn queue_engine_prompt_tracked(&self, text: String) -> Result<EnginePromptDelivery, ChatError> {
-        self.ask(|reply| Command::QueueEngineTracked { text, reply }).await?
+        self.queue_engine_prompt_tracked_as(text, None).await
+    }
+
+    /// Like [`Self::queue_engine_prompt_tracked`], recording `engine_kind` on
+    /// the resulting chat message so the app can leave internal control
+    /// messages (handoff authorization, reset request) out of the transcript.
+    /// The kind is the caller's own knowledge of what it is sending; it is
+    /// never inferred from the text.
+    pub async fn queue_engine_prompt_tracked_as(
+        &self,
+        text: String,
+        engine_kind: Option<boss_protocol::CoordinatorChatEngineMessageKind>,
+    ) -> Result<EnginePromptDelivery, ChatError> {
+        self.ask(|reply| Command::QueueEngineTracked {
+            text,
+            engine_kind,
+            reply,
+        })
+        .await?
     }
 
     /// Withdraws a still-queued engine prompt so it cannot be sent late. See

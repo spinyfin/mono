@@ -13,6 +13,7 @@ fn prompt(intent_id: u64, origin: PromptOrigin, text: &str) -> QueuedPrompt {
         },
         client_message_id: (origin == PromptOrigin::Operator).then(|| format!("cm-{intent_id}")),
         queued_ts_ms: 1_795_000_000_000 + intent_id,
+        engine_kind: None,
     }
 }
 

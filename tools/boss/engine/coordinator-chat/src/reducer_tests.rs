@@ -335,6 +335,7 @@ fn redacts_credential_in_tool_input_output_permission_and_intent_prompt() {
             text: format!("Private handoff write authorization: {TEST_SECRET}"),
             client_message_id: None,
             images: Vec::new(),
+            engine_kind: None,
         },
     });
     reducer.apply_intent_record(&IntentRecord {
@@ -935,6 +936,7 @@ fn replay_with_intent_log_matches_live_interleaved_reduction() {
                 text: "hello".to_owned(),
                 client_message_id: Some("cm-1".to_owned()),
                 images: Vec::new(),
+                engine_kind: None,
             },
         },
         IntentRecord {
@@ -1503,6 +1505,7 @@ mod restart_and_snapshot_tests {
                     text: "first turn engine".to_owned(),
                     client_message_id: None,
                     images: Vec::new(),
+                    engine_kind: None,
                 },
             },
             IntentRecord {
@@ -1523,6 +1526,7 @@ mod restart_and_snapshot_tests {
                     text: "second turn operator".to_owned(),
                     client_message_id: Some("cm-2".to_owned()),
                     images: Vec::new(),
+                    engine_kind: None,
                 },
             },
             IntentRecord {
@@ -1543,6 +1547,7 @@ mod restart_and_snapshot_tests {
                     text: "crashed before host journalled".to_owned(),
                     client_message_id: Some("cm-3".to_owned()),
                     images: Vec::new(),
+                    engine_kind: None,
                 },
             },
             IntentRecord {
@@ -1719,6 +1724,7 @@ mod restart_and_snapshot_tests {
                     text: format!("Turn {turn} prompt text describing coordinator work item status."),
                     client_message_id: (origin == PromptOrigin::Operator).then(|| format!("cm-{turn}")),
                     images: Vec::new(),
+                    engine_kind: None,
                 },
             });
             intent_seq += 1;
@@ -2475,6 +2481,7 @@ mod restart_and_snapshot_tests {
                 text: text.to_owned(),
                 client_message_id: None,
                 images: Vec::new(),
+                engine_kind: None,
             },
         )
     }

@@ -105,6 +105,7 @@ fn coordinator_chat_turn_bursts_preserve_delivery_text_and_the_next_turn() {
             text: "ok, hello new coordinator!".to_owned(),
             client_message_id: Some("client-1".to_owned()),
             images: Vec::new(),
+            engine_kind: None,
         },
     });
     let mut expected = replay(

@@ -172,6 +172,26 @@ enum BossCoordinatorChatCapture {
                 ),
                 inProgress: nil
             )
+        } else if CommandLine.arguments.contains("--capture-engine-control-messages") {
+            // Without `--capture-engine-control-unmarked` the handoff messages carry the engine's
+            // control-message kind and are hidden; with it they are plain engine messages, which
+            // is how every engine message was rendered before the kind existed.
+            let marked = !CommandLine.arguments.contains("--capture-engine-control-unmarked")
+            func engineMessage(_ seq: UInt64, _ text: String, _ kind: CoordinatorChatEngineMessageKind) -> CoordinatorChatItem {
+                CoordinatorChatItem(id: "ctl-\(seq)", seq: seq, updatedSeq: seq, tsMs: 1_795_000_000_000 + seq,
+                    kind: .message(CoordinatorChatMessageItem(role: .engine, text: text, clientMessageId: nil,
+                        messageId: nil, sender: nil, engineKind: marked ? kind : nil)))
+            }
+            model.loadFixture(items: [
+                CoordinatorChatItem(id: "op", seq: 1, updatedSeq: 1, tsMs: 1_795_000_000_001,
+                    kind: .message(CoordinatorChatMessageItem(role: .operator, text: "Please write a handoff.",
+                        clientMessageId: nil, messageId: nil, sender: nil))),
+                engineMessage(2, "[Boss handoff authorization id=fde29c1a] Run boss handoff verify --authorization fde29c1a. Only if it succeeds, use boss handoff write --authorization [redacted] - for rolling handoff writes.", .handoffAuthorization),
+                engineMessage(3, "[Boss reset request id=r-42] Verify the request, then write your handoff.", .resetRequest),
+                CoordinatorChatItem(id: "reply", seq: 4, updatedSeq: 4, tsMs: 1_795_000_000_004,
+                    kind: .message(CoordinatorChatMessageItem(role: .coordinator, text: "Handoff written.",
+                        clientMessageId: nil, messageId: "m-4", sender: nil))),
+            ])
         } else if CommandLine.arguments.contains("--capture-agent-messages") {
             model.loadFixture(items: BossCoordinatorChatSourceFixtures.items())
         } else if captureAgents || CommandLine.arguments.contains("--capture-foreground-agents") {

@@ -990,3 +990,16 @@ fn generated_reset_prompt_round_trips_through_its_id_extractor() {
     assert!(prompt.starts_with(RESET_REQUEST_MARKER_PREFIX), "{prompt}");
     assert_eq!(extract_reset_request_id(&prompt), Some("req-123"));
 }
+
+#[test]
+fn engine_message_kind_follows_the_engine_composed_marker() {
+    assert_eq!(
+        engine_message_kind("[Boss handoff authorization id=a1] verify"),
+        Some(CoordinatorChatEngineMessageKind::HandoffAuthorization)
+    );
+    assert_eq!(
+        engine_message_kind("[Boss reset request id=r1] reset"),
+        Some(CoordinatorChatEngineMessageKind::ResetRequest)
+    );
+    assert_eq!(engine_message_kind("Session start brief"), None);
+}

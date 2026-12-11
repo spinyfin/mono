@@ -66,6 +66,7 @@ pub(super) enum Command {
     },
     QueueEngineTracked {
         text: String,
+        engine_kind: Option<boss_protocol::CoordinatorChatEngineMessageKind>,
         reply: oneshot::Sender<Result<EnginePromptDelivery, ChatError>>,
     },
     WithdrawEngine {
@@ -382,11 +383,15 @@ impl Actor {
             Command::QueueEngine { text, reply } => {
                 let _ = reply.send(self.queue_engine(text).await);
             }
-            Command::QueueEngineTracked { text, reply } => {
+            Command::QueueEngineTracked {
+                text,
+                engine_kind,
+                reply,
+            } => {
                 // Acceptance is the durable intent append. Reply before
                 // dispatching so a host that stalls the socket write cannot
                 // delay the caller's acceptance (and its lifecycle lock).
-                match self.queue_engine_tracked(text) {
+                match self.queue_engine_tracked(text, engine_kind) {
                     Ok(delivery) => {
                         let _ = reply.send(Ok(delivery));
                         self.dispatch().await;
@@ -521,7 +526,11 @@ impl Actor {
         Ok(intent_id)
     }
 
-    fn queue_engine_tracked(&mut self, text: String) -> Result<EnginePromptDelivery, ChatError> {
+    fn queue_engine_tracked(
+        &mut self,
+        text: String,
+        engine_kind: Option<boss_protocol::CoordinatorChatEngineMessageKind>,
+    ) -> Result<EnginePromptDelivery, ChatError> {
         if self.upkeep.frozen_for_upgrade {
             return Err(ChatError::Rejected(
                 "the coordinator is upgrading; please retry in a moment".to_owned(),
@@ -533,7 +542,7 @@ impl Actor {
         let record = self
             .convo
             .intent
-            .append_queued(PromptOrigin::Engine, text, None, Vec::new())
+            .append_queued_engine_kind(text, engine_kind)
             .map_err(|error| self.storage_failed(&error))?;
         let intent_id = record.intent_id();
         self.convo.reducer.apply_intent_record(&record);

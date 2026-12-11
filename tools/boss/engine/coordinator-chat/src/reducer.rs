@@ -309,6 +309,7 @@ impl ConversationReducer {
                 text,
                 client_message_id,
                 images,
+                engine_kind,
             } => {
                 self.queue_state.queue.enqueue(QueuedPrompt {
                     intent_id: *intent_id,
@@ -319,6 +320,7 @@ impl ConversationReducer {
                     },
                     client_message_id: client_message_id.clone(),
                     queued_ts_ms: record.ts_ms,
+                    engine_kind: *engine_kind,
                 });
             }
             IntentRecordKind::Sent { intent_id, request_id } => {
@@ -558,6 +560,7 @@ impl ConversationReducer {
                             client_message_id: in_flight.prompt.client_message_id.clone(),
                             message_id: None,
                             sender: None,
+                            engine_kind: in_flight.prompt.engine_kind,
                         }),
                     };
                     self.redactor.redact_item(&mut item);
@@ -1158,6 +1161,7 @@ impl ConversationReducer {
                 client_message_id: None,
                 message_id: active.meta.message_id,
                 sender: None,
+                engine_kind: None,
             }),
         });
         delta.upserted_item_ids.push(item_id);
