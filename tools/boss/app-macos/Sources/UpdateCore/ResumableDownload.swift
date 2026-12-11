@@ -34,6 +34,8 @@ enum AssetDownloadError: Error, LocalizedError, Equatable {
     case httpStatus(Int)
     /// The response ended before `expected` bytes arrived.
     case incompleteBody(expected: Int, received: Int)
+    /// Bytes kept arriving too slowly for the inactivity timeout to detect a stall.
+    case slowConnection(bytesPerSecond: Int)
     /// The server kept contradicting the partial download (different artifact each
     /// time), so continuing it was abandoned.
     case unstableArtifact(String)
@@ -48,6 +50,8 @@ enum AssetDownloadError: Error, LocalizedError, Equatable {
             return "the server answered HTTP \(status)"
         case .incompleteBody(let expected, let received):
             return "the connection ended after \(received) of \(expected) bytes"
+        case .slowConnection(let rate):
+            return "the connection slowed to \(rate) bytes/s"
         case .unstableArtifact(let detail):
             return "the release file kept changing while it downloaded (\(detail))"
         case .retriesExhausted(let retries, let percent, let lastError):
@@ -82,7 +86,7 @@ enum AssetDownloadError: Error, LocalizedError, Equatable {
         guard let downloadError = error as? AssetDownloadError else { return false }
         switch downloadError {
         case .httpStatus(let status): return isRetryableStatus(status)
-        case .incompleteBody: return true
+        case .incompleteBody, .slowConnection: return true
         case .unstableArtifact, .retriesExhausted, .storage: return false
         }
     }
@@ -346,11 +350,13 @@ enum RangeResponseRules {
 struct ResumableTransfer: Sendable {
     let store: PartialDownloadStore
     let policy: DownloadRetryPolicy
-    /// Inactivity timeout for one request; a stalled link fails (and is retried)
-    /// instead of hanging.
+    /// Inactivity timeout and throughput measurement window for one request. A
+    /// silent connection fails; a slow connection gets one fresh-session recovery.
     let stallTimeout: TimeInterval
     /// Waits between retries. Injectable so tests don't sleep.
     let sleep: @Sendable (TimeInterval) async throws -> Void
+    var minimumBytesPerSecond: Double = 64 * 1024
+    var log: UpdateLog? = nil
 
     func run(
         _ request: AssetDownloadRequest,
@@ -362,6 +368,7 @@ struct ResumableTransfer: Sendable {
         var consecutiveFailures = 0
         var totalRetries = 0
         var restarts = 0
+        var slowRecoveries = 0
 
         while true {
             try Task.checkCancellation()
@@ -378,6 +385,7 @@ struct ResumableTransfer: Sendable {
                 url: request.url, partFile: current.file,
                 offset: partial, expectedSize: request.expectedSize,
                 etag: current.etag, lastModified: current.lastModified, stallTimeout: stallTimeout,
+                minimumBytesPerSecond: slowRecoveries == 0 ? minimumBytesPerSecond : nil, log: log,
                 onValidators: { etag, lastModified in
                     store.recordValidators(etag: etag, lastModified: lastModified, for: request)
                 },
@@ -429,6 +437,17 @@ struct ResumableTransfer: Sendable {
                 throw failure
             }
 
+            // A fresh connection that is also slow must be allowed to finish,
+            // including when a server ignores Range and starts the file over.
+            // This recovery does not spend the budget for network failures.
+            if case AssetDownloadError.slowConnection = failure {
+                slowRecoveries += 1
+                onProgress(.retrying(fraction: Self.fraction(store.current(for: request).offset,
+                                                           of: request.expectedSize),
+                                     attempt: 1, maxAttempts: 1))
+                try await sleep(policy.delay(forRetry: 1))
+                continue
+            }
             if report.bytesReceived > 0 { consecutiveFailures = 0 }
             consecutiveFailures += 1
             totalRetries += 1
