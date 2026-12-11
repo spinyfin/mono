@@ -848,7 +848,7 @@ impl WorkDb {
             },
         )?;
         let now = now_string();
-        crate::task_status_audit::execute(
+        let resumed = crate::task_status_audit::execute(
             tx,
             "gatekeeper_rebrief",
             ACTOR,
@@ -860,6 +860,13 @@ impl WorkDb {
         };
         if !parking::upkeep_eligible(tx, &task.id)? {
             return Ok(());
+        }
+        // A re-brief that lifts the hold is a recorded decision: re-open a
+        // revision's retired spawning attempt so the reconciler queues the
+        // retry on the parent PR's branch instead of settling the row straight
+        // back to blocked.
+        if resumed > 0 && task.kind == TaskKind::Revision {
+            reopen_retired_spawning_attempt_after_decision(tx, &task)?;
         }
         if !deps::gating_prereqs_for(tx, &task.id)?.is_empty() {
             maybe_engine_block_dependent(pending, tx, &task.id, &now)?;

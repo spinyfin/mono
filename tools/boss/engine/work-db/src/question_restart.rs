@@ -157,12 +157,12 @@ pub(crate) fn restart_after_answer_from(
         maybe_engine_block_dependent(pending, tx, &task.id, now)?;
         let task = query_task(tx, &task.id).require("task", &task.id)?;
         if task.kind == TaskKind::Revision {
-            if !suppress_start
-                && !background_admission
-                && let Some(retired) = retired_spawning_attempt(tx, &task)?
-                && conflict_attempt_preempting_ci_reopen(tx, &retired)?.is_none()
-            {
-                reopen_retired_spawning_attempt(tx, &task)?;
+            // An owner's answer that may start, or a background coordinator
+            // answer (a recorded decision with ordinary admission), re-opens
+            // a retired spawning attempt so the continuation survives the
+            // reconciler's retired-attempt gate once the prerequisite clears.
+            if !suppress_start || background_admission {
+                reopen_retired_spawning_attempt_after_decision(tx, &task)?;
             }
             if retired_spawning_attempt(tx, &task)?.is_none() {
                 reconcile_revision_execution(pending, tx, &mut ExecutionReconcileResult::default(), &task)?;

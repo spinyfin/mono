@@ -689,9 +689,15 @@ pub(super) fn continue_after_answer(
     if task.kind == TaskKind::Revision {
         // A revision whose spawning attempt retired unsuccessfully is settled by
         // the reconciler's retired-attempt gate (blocked, cascading to its
-        // dependents). Leave it `todo`: only an explicit start reopens the
-        // attempt, and settling it here would release dependents the gate
-        // should still hold.
+        // dependents). A background coordinator answer is a recorded decision
+        // that leaves a schedulable continuation, so it re-opens the attempt
+        // the way an explicit start does and the reconciler queues the retry.
+        // Otherwise (an owner's start-suppressed answer, or an explicit start
+        // that was refused) leave it `todo`: settling it here would release
+        // dependents the gate should still hold.
+        if options.background_admission {
+            reopen_retired_spawning_attempt_after_decision(tx, &task)?;
+        }
         if retired_spawning_attempt(tx, &task)?.is_none() {
             reconcile_revision_execution(pending, tx, &mut ExecutionReconcileResult::default(), &task)?;
         }

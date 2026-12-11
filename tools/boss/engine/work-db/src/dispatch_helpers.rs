@@ -1274,6 +1274,47 @@ pub(crate) fn reopen_retired_spawning_attempt(
     Ok((rows > 0).then_some(retired))
 }
 
+/// Re-open `task`'s retired spawning attempt because a decision was recorded
+/// on the revision: the background coordinator answered its question or
+/// re-briefed it.
+///
+/// The worker that asked had already retired the attempt (for example a
+/// conflict-fix worker escalating with `conflicts mark-failed --reason
+/// product_decision_required`), so without this the answer moves the row to
+/// `todo` and the reconciler's retired-attempt gate settles it straight back
+/// to `blocked` without dispatching the retry. A recorded decision is the
+/// same "try again on this branch" signal as an explicit start, so it
+/// re-opens the attempt the same way. It never applies to a revision with no
+/// recorded decision, and it refuses the one re-open an explicit start also
+/// refuses: a CI-fix attempt while a merge-conflict attempt is active for the
+/// same PR (see [`conflict_attempt_preempting_ci_reopen`]).
+///
+/// Returns the attempt as it was before re-opening, or `Ok(None)` when
+/// nothing was re-opened.
+pub(crate) fn reopen_retired_spawning_attempt_after_decision(
+    conn: &Connection,
+    task: &Task,
+) -> Result<Option<RetiredSpawningAttempt>> {
+    let Some(retired) = retired_spawning_attempt(conn, task)? else {
+        return Ok(None);
+    };
+    if conflict_attempt_preempting_ci_reopen(conn, &retired)?.is_some() {
+        return Ok(None);
+    }
+    let reopened = reopen_retired_spawning_attempt(conn, task)?;
+    if let Some(attempt) = &reopened {
+        tracing::info!(
+            work_item_id = %task.id,
+            attempt_table = attempt.table,
+            attempt_id = %attempt.attempt_id,
+            prior_status = %attempt.status,
+            prior_failure_reason = ?attempt.failure_reason,
+            "recorded decision on an engine-spawned revision re-opened its retired spawning attempt",
+        );
+    }
+    Ok(reopened)
+}
+
 /// The active merge-conflict attempt that pre-empts re-opening `retired`,
 /// if there is one.
 ///
@@ -1469,8 +1510,10 @@ pub fn reconcile_revision_execution(
     // `request_execution_in_tx_with_live_check`: a kanban drag, `bossctl
     // work start` or an affirmative answer re-opens the retired attempt
     // (`reopen_retired_spawning_attempt`) before minting its execution, so
-    // this gate does not fire for a run a human deliberately started. The
-    // `blocked_detail` written below names that path. The one start that
+    // this gate does not fire for a run a human deliberately started. A
+    // background coordinator answer or re-brief is a recorded decision and
+    // re-opens the attempt too (`reopen_retired_spawning_attempt_after_decision`).
+    // The `blocked_detail` written below names that path. The one start that
     // funnel refuses is a CI-fix re-open while a merge-conflict attempt is
     // active for the same PR (`conflict_attempt_preempting_ci_reopen`); the
     // detail says so, and the row stays settled here until the conflict is
