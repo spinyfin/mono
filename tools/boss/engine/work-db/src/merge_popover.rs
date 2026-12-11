@@ -250,6 +250,19 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
                 "neutral",
             );
         }
+        if let Some(fix) = blocking.filter(|b| {
+            b.next_step
+                .as_deref()
+                .is_some_and(|step| step.starts_with(crate::merge_blocking::START_CONFLICT_FIX_ACTION_PREFIX))
+        }) {
+            // The parked conflict-fix revision is the only way the repair
+            // resumes; give the same action the revision itself gives.
+            return status(
+                "Merge: conflict needs attention",
+                &with_action(&fix.tooltip, fix.next_step.as_deref().unwrap_or_default()),
+                "attention",
+            );
+        }
         return status(
             "Merge: conflict needs attention",
             &with_action(

@@ -205,6 +205,15 @@ pub(crate) struct ActiveRevisionSummary {
     pub status: String,
 }
 
+/// The conflict-fix revision of a stopped merge-conflict attempt, parked on
+/// [`crate::BLOCKED_REASON_SPAWNING_ATTEMPT_RETIRED`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoppedConflictFix {
+    pub revision_name: String,
+    /// How the attempt ended (`failed: <reason>`), as the revision states it.
+    pub outcome: String,
+}
+
 /// Per-task signals loaded from side tables in batch.
 #[derive(Debug, Default, bon::Builder)]
 #[builder(on(String, into))]
@@ -216,6 +225,10 @@ pub(crate) struct MergeBlockingSignals {
     #[builder(default)]
     pub has_finished_conflict_resolution: bool,
     pub stopped_conflict_reason: Option<String>,
+    /// Set when the stopped attempt's own conflict-fix revision is parked by
+    /// the retired-attempt gate, so nothing will dispatch it until a person
+    /// starts it.
+    pub stopped_conflict_fix: Option<StoppedConflictFix>,
     #[builder(default)]
     pub has_github_ci_eviction: bool,
     #[builder(default)]
@@ -507,15 +520,30 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
                                   AND (root.merge_queue_state IS NULL OR root.merge_queue_state = 'resolving_conflicts')
                                   AND (mi.last_dequeue_at IS NULL OR
                                        CAST(we.finished_at AS INTEGER) >= mi.last_dequeue_at))))
+                       -- Only work started for this attempt or after it can
+                       -- replace it. An older revision whose last run predates
+                       -- the attempt repaired an earlier conflict, and a later
+                       -- unrelated row update does not make it a replacement.
                        AND (CAST(rt.created_at AS INTEGER) >= CAST(cr.created_at AS INTEGER)
-                            OR CAST(rt.updated_at AS INTEGER) >= CAST(cr.created_at AS INTEGER))
-                )
+                            OR EXISTS (
+                                SELECT 1 FROM work_executions later
+                                 WHERE later.work_item_id = rt.id
+                                   AND later.kind = 'revision_implementation'
+                                   AND CAST(later.created_at AS INTEGER) >= CAST(cr.created_at AS INTEGER)))
+                ),
+                CASE WHEN own.status = 'blocked'
+                          AND own.blocked_reason = '{retired}'
+                          AND own.deleted_at IS NULL
+                          AND own.archived_at IS NULL
+                     THEN own.name END
            FROM conflict_resolutions cr
+           LEFT JOIN tasks own ON own.id = cr.revision_task_id
           WHERE cr.work_item_id IN ({placeholders})
             AND cr.event_source NOT IN ('speculative_predicted', 'ci_merge_rebase')
             AND cr.status != 'deferred'
             AND cr.deferral_end_reason IS NULL
-          ORDER BY CAST(cr.created_at AS INTEGER) DESC, cr.rowid DESC"
+          ORDER BY CAST(cr.created_at AS INTEGER) DESC, cr.rowid DESC",
+        retired = crate::BLOCKED_REASON_SPAWNING_ATTEMPT_RETIRED,
     );
     let mut stmt = conn.prepare(&stopped_sql)?;
     let stopped_rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
@@ -525,10 +553,11 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
             row.get::<_, String>(2)?,
             row.get::<_, Option<String>>(3)?,
             row.get::<_, bool>(4)?,
+            row.get::<_, Option<String>>(5)?,
         ))
     })?)?;
     let mut seen_latest_conflict: HashSet<String> = HashSet::new();
-    for (work_item_id, pr_url, status, failure_reason, has_newer_revision) in stopped_rows {
+    for (work_item_id, pr_url, status, failure_reason, has_newer_revision, parked_fix_name) in stopped_rows {
         if pr_by_id.get(work_item_id.as_str()).copied() != Some(pr_url.as_str()) {
             continue;
         }
@@ -553,6 +582,18 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
         } else if is_stopped {
             let entry = result.entry(work_item_id).or_default();
             if !entry.has_active_conflict_resolution {
+                if let Some(revision_name) = parked_fix_name {
+                    let attempt = crate::RetiredSpawningAttempt {
+                        table: "conflict_resolutions",
+                        attempt_id: String::new(),
+                        status,
+                        failure_reason: failure_reason.clone(),
+                    };
+                    entry.stopped_conflict_fix = Some(StoppedConflictFix {
+                        revision_name,
+                        outcome: attempt.outcome_label(),
+                    });
+                }
                 entry.stopped_conflict_reason = Some(failure_reason.unwrap_or_default());
             }
         }
@@ -844,6 +885,15 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
     // current mergeability; a later resubmission (new intent) or a live
     // GitHub submission (queued / auto-merge armed) clears it. An in-flight
     // resolution already matched rule 1.
+    //
+    // A conflict-fix revision parked after its attempt failed is the one
+    // thing that resumes the repair, so its start action outranks the
+    // generic eviction advice and matches what the revision itself says.
+    if let Some(fix) = signals.and_then(|s| s.stopped_conflict_fix.as_ref())
+        && (is_pr_conflicting || is_conflict_blocked || (has_github_conflict_eviction && !live_github_submission))
+    {
+        return Some(stopped_conflict_fix(fix));
+    }
     if !live_github_submission {
         if has_github_conflict_eviction {
             return Some(queue_rejected_conflict());
@@ -1057,6 +1107,32 @@ fn resolve_ended_merge_intent(
         next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
         next_step: Some(next_step),
         popover_title: Some(popover_title.to_owned()),
+    }
+}
+
+/// Prefix of the next step [`stopped_conflict_fix`] writes, so the merge
+/// popover can present the same single action.
+pub(crate) const START_CONFLICT_FIX_ACTION_PREFIX: &str = "Your action: start the conflict-fix revision";
+
+/// A stopped conflict whose conflict-fix revision is parked: nothing will
+/// dispatch it, and starting that revision is the one way to resume.
+fn stopped_conflict_fix(fix: &StoppedConflictFix) -> MergeBlockingState {
+    MergeBlockingState {
+        kind: MERGE_BLOCKING_KIND_CONFLICT.to_owned(),
+        badge_label: "Conflict — needs a human".to_owned(),
+        status_line: "Automatic conflict resolution stopped — needs a human".to_owned(),
+        tooltip: format!(
+            "Boss's automatic conflict resolution ended ({}) before a fix landed, so the engine will not \
+             dispatch its conflict-fix revision on its own.",
+            fix.outcome
+        ),
+        next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
+        next_step: Some(format!(
+            "{START_CONFLICT_FIX_ACTION_PREFIX} “{}” — {} — to retry on the same branch.",
+            fix.revision_name,
+            crate::RETIRED_ATTEMPT_START_PATHS,
+        )),
+        popover_title: None,
     }
 }
 
