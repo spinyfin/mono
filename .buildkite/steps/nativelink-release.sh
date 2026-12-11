@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# NativeLink release jobs run only from trusted main builds.
+# Release and pre-merge verification share the same build and test recipe.
 set -euo pipefail
 set +x
-[[ "${BUILDKITE:-}" == true && "${BUILDKITE_BRANCH:-}" == main && "${BUILDKITE_PULL_REQUEST:-false}" == false ]] || {
-  echo 'NativeLink releases require a main-branch Buildkite build' >&2
-  exit 1
-}
+[[ "${BUILDKITE:-}" == true ]] || { echo 'NativeLink jobs require Buildkite' >&2; exit 1; }
+if [[ "${1:-}" != verify ]]; then
+  [[ "${BUILDKITE_BRANCH:-}" == main && "${BUILDKITE_PULL_REQUEST:-false}" == false ]] || {
+    echo 'NativeLink releases require a main-branch Buildkite build' >&2
+    exit 1
+  }
+fi
 repo="${BUILDKITE_BUILD_CHECKOUT_PATH:?}"
 release="${repo}/tools/remote-execution/nativelink/release"
 # Manual Buildkite builds can carry BUILDKITE_COMMIT=HEAD. Name the actual
@@ -30,7 +33,7 @@ case "${1:-}" in
     export NATIVELINK_RELEASE_VERSION="$version"
     buildkite-agent pipeline upload "${repo}/.buildkite/pipeline-nativelink-release.yml"
     ;;
-  build)
+  build|verify)
     target="${2:?platform required}"
     case "$(uname -s)-$(uname -m)" in
       Darwin-arm64) actual=darwin-arm64 ;;
@@ -52,7 +55,13 @@ case "${1:-}" in
     source_dir="${HOME}/.cache/nativelink-release/${target}/${recipe}"
     binaries="${repo}/nativelink-build/${version}/${target}"
     mkdir -p "$(dirname "$source_dir")" "$binaries"
-    if [[ "$target" == darwin-arm64 ]]; then
+    if [[ "${1}" == verify ]]; then
+      # Never load credentials or sign outputs from a PR, including on macOS.
+      bash "${release}/../build-worker.sh" --verify-only --src "$source_dir"
+      if [[ "$target" == linux-x86_64 ]]; then
+        bash "${release}/../build-worker.sh" --verify-only --role hub --src "${source_dir}-hub"
+      fi
+    elif [[ "$target" == darwin-arm64 ]]; then
       source "${repo}/.buildkite/steps/boss-signing-env.sh"
       load_signing_settings
       with_signing_env bash "${release}/../build-worker.sh" --src "$source_dir" --out "$binaries"
@@ -63,6 +72,7 @@ case "${1:-}" in
     fi
     bazel build --remote_download_outputs=toplevel //tools/remote-execution/nativelink/release-probe:release-probe
     bazel test //tools/remote-execution/nativelink/release-probe:release-probe_test //tools/remote-execution:release_test
+    [[ "${1}" != verify ]] || exit 0
     cp "${repo}/bazel-bin/tools/remote-execution/nativelink/release-probe/release-probe" "${binaries}/release-probe"
     cp "${source_dir}/LICENSE" "${binaries}/LICENSE"
     python3 "$release/bundle.py" pack --repo "$repo" --binaries "$binaries" \
@@ -95,5 +105,5 @@ case "${1:-}" in
     python3 "$release/controller.py" deploy --artifacts "$artifacts" \
       --identity "${credentials}/identity" --known-hosts "${credentials}/known_hosts" --team "$team"
     ;;
-  *) echo 'usage: nativelink-release.sh select|build <platform>|deploy' >&2; exit 1 ;;
+  *) echo 'usage: nativelink-release.sh select|build <platform>|verify <platform>|deploy' >&2; exit 1 ;;
 esac

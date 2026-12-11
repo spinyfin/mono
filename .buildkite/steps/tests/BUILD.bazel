@@ -1,6 +1,19 @@
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 sh_test(
+    name = "nativelink_pipeline_test",
+    size = "small",
+    srcs = ["nativelink_pipeline_test.sh"],
+    data = [
+        "nativelink_pipeline_test.py",
+        "//.buildkite:pipeline_ymls",
+        "//.buildkite/steps:mac_app_build_decision.py",
+        "//.buildkite/steps:nativelink-release.sh",
+        "//.buildkite/steps:nativelink_pipeline.py",
+    ],
+)
+
+sh_test(
     name = "exec_with_timeout_test",
     size = "small",
     srcs = ["exec_with_timeout_test.sh"],
