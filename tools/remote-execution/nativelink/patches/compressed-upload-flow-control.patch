@@ -34,7 +34,7 @@ diff --git a/nativelink-config/src/cas_server.rs b/nativelink-config/src/cas_ser
 +    /// reading. Otherwise queued zstd uploads can exhaust shared credit while
 +    /// the admitted uploads need that credit to finish and release their slots.
 +    /// The default exceeds twice 200 * 65,535 bytes, including headroom for
-+    /// HTTP/2's batched WINDOW_UPDATE notifications. Explicit overrides must
++    /// HTTP/2's batched `WINDOW_UPDATE` notifications. Explicit overrides must
 +    /// keep the connection window above twice streams * stream window too.
 +    pub fn http2_connection_window(&self) -> u32 {
 +        self.experimental_http2_initial_connection_window_size
