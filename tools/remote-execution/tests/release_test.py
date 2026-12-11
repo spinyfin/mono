@@ -261,19 +261,19 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
             config._replace_linux_slots("// max_inflight_tasks: 12\n" + template, 16)
 
     def test_cas_inventory_is_a_separate_role_with_dedicated_storage(self):
-        roles = self.fleet["cas_servers"]
-        self.assertEqual(len(roles), 1)
-        role = roles[0]
-        self.assertEqual(role["host"], "ethicsgradient")
-        self.assertEqual(role["data"], "/mnt/ssd/nativelink-cas/v1.8")
-        self.assertEqual(role["max_bytes"], 3000000000000)
-        self.assertEqual(role["port"], 50051)
-        self.assertTrue(role["data"].startswith("/mnt/ssd/"))
-        host = next(h for h in self.fleet["hosts"] if h["name"] == role["host"])
-        self.assertEqual(host["platform"], "linux-x86_64")
-        self.assertNotEqual(role["data"], host["data"])
-        # The role is not another worker; the worker inventory is unchanged.
-        self.assertEqual(len(self.fleet["hosts"]), 13)
+        for role in self.fleet["cas_servers"]:
+            with self.subTest(host=role["host"]):
+                host = next(h for h in self.fleet["hosts"] if h["name"] == role["host"])
+                self.assertEqual(host["platform"], "linux-x86_64")
+                data, worker = Path(role["data"]), Path(host["data"])
+                self.assertTrue(data.is_relative_to("/mnt/ssd"))
+                self.assertFalse(data.is_relative_to(worker))
+                self.assertFalse(worker.is_relative_to(data))
+        without_cas = copy.deepcopy(self.fleet)
+        without_cas.pop("cas_servers")
+        path = self.root / "workers-only.json"
+        path.write_text(json.dumps(without_cas))
+        self.assertEqual(config.inventory(path)["hosts"], self.fleet["hosts"])
 
     def test_cas_inventory_rejects_invalid_roles(self):
         base = copy.deepcopy(self.fleet)
@@ -303,6 +303,10 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         mac_role = copy.deepcopy(base)
         mac_role["cas_servers"][0]["host"] = "anaplian"
         mutations.append((mac_role, "requires Linux"))
+        for key in ("name", "data_dir", "listen_port", "max_byte"):
+            unknown_key = copy.deepcopy(base)
+            unknown_key["cas_servers"][0][key] = "typo"
+            mutations.append((unknown_key, "Unknown CAS server keys"))
         for document, message in mutations:
             path = self.root / "bad-cas-hosts.json"
             path.write_text(json.dumps(document))
@@ -459,6 +463,79 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
                 failed.deploy()
         self.assertEqual((failed.root / "nativelink").read_text(), "hub-candidate")
         self.assertNotIn("pending", failed.state)
+
+    def cas_recovery_fixture(self):
+        _, baseline = self.package(version="2-" + "d" * 40, content="baseline",
+                                   platform="linux-x86_64")
+        _, candidate = self.package(version="3-" + "e" * 40, platform="linux-x86_64")
+        role = copy.deepcopy(self.fleet["cas_servers"][0])
+        host = copy.deepcopy(next(h for h in self.fleet["hosts"] if h["name"] == role["host"]))
+        host["home"] = str(self.root / "cas-recovery-home")
+        initial = install.CasInstallation(baseline, host, role)
+        initial.root.mkdir(parents=True)
+        initial.service.parent.mkdir(parents=True)
+        for source, destination in initial.release_mapping(baseline):
+            destination.write_bytes(source.read_bytes())
+        initial.state = {"release": str(baseline), "version": bundle.verify(baseline)["version"]}
+        install.save(initial.state_path, initial.state)
+        return baseline, candidate, host, role
+
+    def test_cas_recovers_committed_candidate_using_either_runtime(self):
+        baseline, candidate, host, role = self.cas_recovery_fixture()
+        for runtime in (candidate, baseline):
+            with self.subTest(runtime=runtime), patch.object(install, "run"), \
+                    patch.object(install, "cas_healthy"), \
+                    patch.object(install.CasInstallation, "_service_active", return_value=True), \
+                    patch.object(install.CasInstallation, "check_data"):
+                deployed = install.CasInstallation(candidate, host, role)
+                deployed.deploy()
+                self.assertNotIn("pending", deployed.state)
+                self.assertEqual((deployed.root / "nativelink").read_bytes(),
+                                 (candidate / "hub/nativelink").read_bytes())
+                # The controller still has its candidate fence after the remote commit.
+                recovery = install.CasInstallation(runtime, host, role, pending_release=candidate)
+                recovery.recover_pending()
+                self.assertEqual(recovery.state["release"], str(baseline))
+                self.assertEqual(recovery.state["version"], bundle.verify(baseline)["version"])
+                for source, destination in recovery.release_mapping(baseline):
+                    self.assertEqual(destination.read_bytes(), source.read_bytes())
+                # A repeated recovery proves the restored baseline without reinstalling.
+                with patch.object(recovery, "_restore") as restore:
+                    recovery.recover_pending()
+                restore.assert_not_called()
+
+    def test_cas_pending_snapshot_and_unchanged_baseline_recovery(self):
+        baseline, candidate, host, role = self.cas_recovery_fixture()
+        with patch.object(install, "run"), patch.object(install, "cas_healthy"), \
+                patch.object(install.CasInstallation, "_service_active", return_value=True):
+            recovery = install.CasInstallation(baseline, host, role, pending_release=candidate)
+            with patch.object(recovery, "_restore") as restore:
+                recovery.recover_pending()
+            restore.assert_not_called()
+            snapshot = recovery._snapshot()
+            deploying = install.CasInstallation(candidate, host, role)
+            deploying._begin_transaction(snapshot)
+            recovery = install.CasInstallation(baseline, host, role, pending_release=candidate)
+            (recovery.root / "nativelink").write_text("interrupted candidate")
+            recovery.recover_pending()
+            self.assertEqual((recovery.root / "nativelink").read_bytes(),
+                             (baseline / "hub/nativelink").read_bytes())
+            self.assertNotIn("pending", recovery.state)
+            self.assertIn(str(candidate), recovery.state["owned_releases"])
+
+    def test_cas_retention_rejects_release_directory_symlink_traversal(self):
+        baseline, _, host, role = self.cas_recovery_fixture()
+        instance = install.CasInstallation(baseline, host, role)
+        elsewhere = self.root / "outside-cas-releases"
+        elsewhere.mkdir()
+        protected = elsewhere / "retired"
+        protected.mkdir()
+        (protected / "keep").write_text("must survive cleanup")
+        (instance.root / "releases").symlink_to(elsewhere, target_is_directory=True)
+        instance.state["owned_releases"] = [str(instance.root / "releases/retired")]
+        with self.assertRaisesRegex(RuntimeError, "Unsafe retired release path"):
+            instance.cleanup()
+        self.assertEqual((protected / "keep").read_text(), "must survive cleanup")
 
     def test_artifacts_verify_roundtrip_and_idempotent_stage(self):
         archive, release = self.package()

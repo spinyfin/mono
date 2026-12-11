@@ -162,7 +162,7 @@ fn verify_cas_read(expected: &Blob, responses: &[ReadResponse]) -> Result<(), Er
     if response.status.as_ref().is_some_and(|s| s.code != 0) {
         return Err(format!("CAS read failed: {:?}", response.status).into());
     }
-    if !response.compressor.is_empty() && response.compressor != "identity" {
+    if response.compressor != 0 {
         return Err(format!("unexpected CAS read compressor: {}", response.compressor).into());
     }
     if response.data != expected.data {

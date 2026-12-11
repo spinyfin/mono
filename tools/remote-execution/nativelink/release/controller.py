@@ -371,7 +371,6 @@ def main(argv=None):
             rollback_cas(fleet, args, transport, state_path)
             return
         if args.command == "rollback":
-            scheduler = Scheduler(fleet["admin"])
             rollback_host(fleet, args, transport, state_path)
             return
         if args.command == "check-developer-tools":

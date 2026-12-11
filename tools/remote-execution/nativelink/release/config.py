@@ -73,12 +73,6 @@ def _memory_bytes(text):
 
 
 def _cas_role_field(role, field):
-    if field == "host":
-        return role.get("host", role.get("name"))
-    if field == "data":
-        return role.get("data", role.get("data_dir"))
-    if field == "port":
-        return role.get("port", role.get("listen_port"))
     if field == "memory_high":
         return role.get("memory_high", CAS_MEMORY_HIGH)
     if field == "memory_max":
@@ -98,6 +92,9 @@ def _validate_cas_servers(value, hosts):
         raise ValueError("cas_servers must be a list")
     seen = set()
     for role in roles:
+        allowed = {"host", "data", "port", "max_bytes", "memory_high", "memory_max"}
+        if not isinstance(role, dict) or set(role) - allowed:
+            raise ValueError(f"Unknown CAS server keys: {role}")
         name = _cas_role_field(role, "host")
         if name not in hosts:
             raise ValueError(f"CAS server names unknown host: {name}")
@@ -127,9 +124,6 @@ def _validate_cas_servers(value, hosts):
             raise ValueError(f"Invalid CAS memory limits for {name}")
         if _memory_bytes(high) > _memory_bytes(maximum):
             raise ValueError(f"CAS MemoryHigh exceeds MemoryMax for {name}")
-        # Normalize the accepted aliases so rendering and installation use one
-        # spelling. The checked-in inventory already uses these canonical keys.
-        role.update(host=name, data=str(data), port=port)
 
 
 def macos_config_env_refs(text):

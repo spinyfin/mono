@@ -70,7 +70,202 @@ def save(path, value):
     atomic(path, (json.dumps(value, indent=2) + "\n").encode())
 
 
-class Installation:
+class ReleaseInstallation:
+    """Shared durable transaction and retention rules for independent roles."""
+
+    def _record_owned(self, state, snapshot=None, release=None):
+        snapshots = list(state.get("owned_snapshots", []))
+        if snapshot and all(s["directory"] != snapshot["directory"] for s in snapshots):
+            snapshots.append(snapshot)
+        state["owned_snapshots"] = snapshots
+        releases = list(state.get("owned_releases", []))
+        if release and str(release) not in releases:
+            releases.append(str(release))
+        state["owned_releases"] = sorted(releases)
+
+    def print_config_diff(self):
+        files = self.release_files(self.release)
+        for candidate in sorted(files.iterdir()):
+            name = candidate.name
+            installed = self.installed_path(name)
+            old_lines = (installed.read_text().splitlines(keepends=True)
+                         if installed.exists() else [])
+            new_lines = candidate.read_text().splitlines(keepends=True)
+            fromfile = (f"installed:{installed}" if installed.exists()
+                        else f"installed:{installed} (missing)")
+            diff = list(difflib.unified_diff(
+                old_lines, new_lines, fromfile=fromfile, tofile=f"rendered:{name}",
+            ))
+            if diff:
+                print(f"--- preflight config diff on {self.host['name']} ({name})", flush=True)
+                print("".join(diff), end="" if diff[-1].endswith("\n") else "\n", flush=True)
+            else:
+                print(f"preflight config unchanged on {self.host['name']}: {name}", flush=True)
+
+    def _matches_release(self):
+        return all(destination.is_file() and not destination.is_symlink()
+                   and digest(destination) == digest(source)
+                   for source, destination in self.release_mapping(self.release))
+
+    def _verify_installed_matches_release(self, release_dir):
+        release_dir = Path(release_dir)
+        if release_dir.is_symlink() or not release_dir.is_dir():
+            raise RuntimeError(f"Invalid committed release directory: {release_dir}")
+        manifest = verify(release_dir)
+        if self.state.get("version") != manifest["version"]:
+            raise RuntimeError(
+                f"Installed version {self.state.get('version')!r} does not match "
+                f"committed release {manifest['version']!r}")
+        self.verify_installed_binary()
+        for source, destination in self.release_mapping(release_dir):
+            if (not destination.is_file() or destination.is_symlink()
+                    or digest(destination) != digest(source)):
+                raise RuntimeError(
+                    f"Installed file does not match committed release: {destination.name}")
+
+    def verify_installed_binary(self):
+        pass
+
+    def _check_snapshot_files(self, record):
+        directory = Path(record["directory"])
+        if (directory.parent != self.root / "release-snapshots" or directory.is_symlink()
+                or directory.resolve() != directory or not directory.is_dir()):
+            raise RuntimeError("Invalid rollback snapshot directory")
+        expected = self.snapshot_names(directory)
+        if set(record["files"]) != expected or {p.name for p in directory.iterdir()} != expected:
+            raise RuntimeError("Incomplete or unexpected rollback snapshot files")
+        for name, checksum in record["files"].items():
+            if digest(directory / name) != checksum or (directory / name).is_symlink():
+                raise RuntimeError(f"Rollback snapshot checksum mismatch: {name}")
+        return directory
+
+    def deploy(self):
+        manifest = self.preflight()
+        if self.state.get("pending"):
+            raise RuntimeError("Interrupted transaction; run rollback before deploying")
+        if self.state.get("version") == manifest["version"] and self._matches_release():
+            self.check_unchanged_deployment()
+            return
+        previous = self.deployment_snapshot()
+        old_state = self._begin_transaction(previous)
+        context = self.prepare_deployment(previous, old_state)
+        try:
+            self.activate_deployment(context)
+        except BaseException as error:
+            self.restore_failed_deployment(previous, old_state)
+            self._record_restored(old_state, previous)
+            if isinstance(error, Exception):
+                raise RestoredAfterFailure(str(error)) from error
+            raise
+        self._commit_transaction(manifest, previous, old_state)
+
+    def _begin_transaction(self, previous):
+        old_state = copy.deepcopy(self.state)
+        self.state["pending"] = previous
+        self.state["pending_release"] = str(self.release)
+        save(self.state_path, self.state)
+        return old_state
+
+    def _record_restored(self, old_state, previous):
+        self.state = copy.deepcopy(old_state)
+        self._record_owned(self.state, snapshot=previous, release=self.release)
+        self._record_pending_restore(previous, self.release)
+        save(self.state_path, self.state)
+
+    def _commit_transaction(self, manifest, previous, old_state):
+        bootstrap = bool(previous.get("bootstrap"))
+        self.state = {"version": manifest["version"], "release": str(self.release),
+                      "previous_release": None if bootstrap else old_state.get("release"),
+                      "previous": None if bootstrap else previous,
+                      "owned_snapshots": list(old_state.get("owned_snapshots", [])),
+                      "owned_releases": list(old_state.get("owned_releases", []))}
+        self._commit_role_state(old_state)
+        self._record_owned(self.state, snapshot=previous, release=self.release)
+        save(self.state_path, self.state)
+        try:
+            self.cleanup()
+        except Exception as error:
+            print(f"WARNING: post-deploy cleanup failed on {self.host['name']} "
+                  f"(deployment succeeded): {error}", file=sys.stderr, flush=True)
+
+    def _commit_role_state(self, old_state):
+        pass
+
+    def rollback(self):
+        verify(self.release)
+        was_pending = bool(self.state.get("pending"))
+        record = self.state.get("pending") or self.state.get("previous")
+        if not record:
+            raise RuntimeError("No previous installation recorded")
+        probe_release = (self.state.get("release") if was_pending
+                         else self.state.get("previous_release"))
+        self.restore_record(record, was_pending, probe_release)
+        self.state.pop("pending", None)
+        pending_release = self.state.pop("pending_release", None)
+        self.state["version"] = record["version"]
+        if was_pending:
+            self._record_owned(self.state, snapshot=record,
+                               release=pending_release or self.pending_release)
+            self._record_pending_restore(record, pending_release or self.pending_release)
+        else:
+            self.state["release"] = self.state.get("previous_release")
+        # Repeated rollback always restores the same saved version.
+        save(self.state_path, self.state)
+
+    def _record_pending_restore(self, record, pending_release):
+        pass
+
+    def verify_recovery_release(self):
+        return verify(self.release)
+
+    def recover_pending(self):
+        manifest = self.verify_recovery_release()
+        committed_candidate = (
+            self.state.get("release") == str(self.pending_release)
+            or (self.pending_release == self.release
+                and self.state.get("version") == manifest["version"]))
+        if self.state.get("pending") or (committed_candidate and self.state.get("previous")):
+            self.rollback()
+        elif committed_candidate:
+            self.recover_committed()
+        else:
+            self.recover_baseline()
+
+    def _cleanup_snapshots(self):
+        keep = (self.state.get("previous") or {}).get("directory")
+        for record in list(self.state.get("owned_snapshots", [])):
+            if record["directory"] == keep:
+                continue
+            directory = Path(record["directory"])
+            if (directory.parent != self.root / "release-snapshots" or directory.is_symlink()
+                    or (directory.exists() and directory.resolve() != directory)):
+                raise RuntimeError("Invalid rollback snapshot directory")
+            if directory.exists():
+                directory = self.retiring_snapshot(record)
+                shutil.rmtree(directory)
+            self.state["owned_snapshots"] = [
+                s for s in self.state.get("owned_snapshots", [])
+                if s["directory"] != record["directory"]]
+            save(self.state_path, self.state)
+
+    def _retire_owned_releases(self):
+        keep = {self.state.get("release"), self.state.get("previous_release")}
+        for name in sorted(set(self.state.get("owned_releases", []))):
+            if name in keep:
+                continue
+            path = Path(name)
+            if (path.parent != self.root / "releases" or path.is_symlink()
+                    or (path.exists() and path.resolve() != path)):
+                raise RuntimeError("Unsafe retired release path")
+            if path.exists():
+                verify(path)
+                shutil.rmtree(path)
+            self.state["owned_releases"] = sorted(
+                r for r in set(self.state.get("owned_releases", [])) if r != name)
+            save(self.state_path, self.state)
+
+
+class Installation(ReleaseInstallation):
     def __init__(self, release, host, team, scheduler, pending_release=None):
         self.release = release
         self.pending_release = pending_release or release
@@ -125,29 +320,6 @@ class Installation:
             "files": dict(record["files"]),
             "warning": "one-time bootstrap rollback to unsigned baseline",
         }
-
-    def _verify_installed_matches_release(self, release_dir):
-        if release_dir.is_symlink() or not release_dir.is_dir():
-            raise RuntimeError(f"Invalid committed release directory: {release_dir}")
-        manifest = verify(release_dir)
-        if self.state.get("version") != manifest["version"]:
-            raise RuntimeError(
-                f"Installed version {self.state.get('version')!r} does not match "
-                f"committed release {manifest['version']!r}"
-            )
-        binary = self.active_binary()
-        if binary != self.root / "nativelink":
-            raise RuntimeError(f"Active worker binary does not match installed path: {binary}")
-        self.signature(binary)
-        if digest(binary) != digest(release_dir / "nativelink"):
-            raise RuntimeError("Installed binary checksum does not match committed release")
-        files = release_dir / "hosts" / self.host["name"]
-        for candidate in sorted(files.iterdir()):
-            installed = self.installed_path(candidate.name)
-            if not installed.is_file() or installed.is_symlink() or digest(installed) != digest(candidate):
-                raise RuntimeError(
-                    f"Installed file does not match committed release: {candidate.name}"
-                )
 
     def _verify_bootstrap_rollback_files(self, binary):
         rollback_record = self.state.get("bootstrap_rollback")
@@ -226,25 +398,6 @@ class Installation:
         if previous_slots is None:
             return None
         return (previous_slots, self.host["store_cap"], self.host["data"])
-
-    def print_config_diff(self):
-        files = self.release / "hosts" / self.host["name"]
-        for candidate in sorted(files.iterdir()):
-            name = candidate.name
-            installed = self.installed_path(name)
-            old_lines = (installed.read_text().splitlines(keepends=True)
-                         if installed.exists() else [])
-            new_lines = candidate.read_text().splitlines(keepends=True)
-            fromfile = (f"installed:{installed}" if installed.exists()
-                        else f"installed:{installed} (missing)")
-            diff = list(difflib.unified_diff(
-                old_lines, new_lines, fromfile=fromfile, tofile=f"rendered:{name}",
-            ))
-            if diff:
-                print(f"--- preflight config diff on {self.host['name']} ({name})", flush=True)
-                print("".join(diff), end="" if diff[-1].endswith("\n") else "\n", flush=True)
-            else:
-                print(f"preflight config unchanged on {self.host['name']}: {name}", flush=True)
 
     def preflight(self):
         if self.root.resolve() != self.root:
@@ -512,20 +665,7 @@ class Installation:
         return record, binary
 
     def check_snapshot(self, record, allow_bootstrap=False):
-        directory = Path(record["directory"])
-        if (directory.parent != self.root / "release-snapshots" or directory.is_symlink()
-                or directory.resolve() != directory or not directory.is_dir()):
-            raise RuntimeError("Invalid rollback snapshot directory")
-        expected = {"nativelink", "service", self.config}
-        if self.mac:
-            expected.add("action-env.sh")
-            if log_service.uses_logger((directory / "service").read_bytes()):
-                expected.update(log_service.FILES)
-        if set(record["files"]) != expected or {p.name for p in directory.iterdir()} != expected:
-            raise RuntimeError("Incomplete or unexpected rollback snapshot files")
-        for name, checksum in record["files"].items():
-            if digest(directory / name) != checksum or (directory / name).is_symlink():
-                raise RuntimeError(f"Rollback snapshot checksum mismatch: {name}")
+        directory = self._check_snapshot_files(record)
         if record.get("bootstrap"):
             if not allow_bootstrap:
                 raise RuntimeError("Bootstrap rollback to unsigned baseline is not permitted")
@@ -563,16 +703,6 @@ class Installation:
             raise RuntimeError("Installed service checksum mismatch")
         if verify_signature:
             self.signature(self.root / "nativelink")
-
-    def _record_owned(self, state, snapshot=None, release=None):
-        snapshots = list(state.get("owned_snapshots", []))
-        if snapshot and all(s["directory"] != snapshot["directory"] for s in snapshots):
-            snapshots.append(snapshot)
-        state["owned_snapshots"] = snapshots
-        releases = list(state.get("owned_releases", []))
-        if release and str(release) not in releases:
-            releases.append(str(release))
-        state["owned_releases"] = sorted(releases)
 
     def recovery_probe(self, target_release=None):
         if target_release:
@@ -634,27 +764,13 @@ class Installation:
             self.host, self.recovery_probe(probe_release), old_id,
             expected_slots=restored_slots)
 
-    def deploy(self):
-        manifest = self.preflight()
-        if self.state.get("pending"):
-            raise RuntimeError("Interrupted transaction; run rollback before deploying")
-        files = self.release / "hosts" / self.host["name"]
-        installed = {name: self.installed_path(name)
-                     for name in (p.name for p in files.iterdir())}
-        if (self.state.get("version") == manifest["version"]
-                and digest(self.root / "nativelink") == digest(self.release / "nativelink")
-                and all(path.exists() and digest(path) == digest(files / name)
-                        for name, path in installed.items())):
-            self._ensure_logger_started()
-            self.scheduler.healthy(self.host, self.release / "release-probe", "")
-            return
-        previous, binary = self.snapshot(bootstrap=self._bootstrap_baseline)
-        old_state = copy.deepcopy(self.state)
-        self.state["pending"] = previous
-        self.state["pending_release"] = str(self.release)
-        save(self.state_path, self.state)
+    def deployment_snapshot(self):
+        previous, self._replaced_binary = self.snapshot(bootstrap=self._bootstrap_baseline)
+        return previous
+
+    def prepare_deployment(self, previous, old_state):
         try:
-            old_id = self.scheduler.drain(self.host, expected_slots=self._installed_slots)
+            return self.scheduler.drain(self.host, expected_slots=self._installed_slots)
         except BaseException as error:
             try:
                 worker = self.scheduler.worker(self.host, expected_slots=self._installed_slots)
@@ -668,146 +784,117 @@ class Installation:
                 if isinstance(error, Exception):
                     raise RestoredAfterFailure(str(error)) from error
             raise
-        try:
-            self.stop()
-            with tempfile.TemporaryDirectory(dir=self.root) as temp:
-                staged = Path(temp)
-                for path in (self.release / "hosts" / self.host["name"]).iterdir():
-                    shutil.copy2(path, staged / path.name)
-                shutil.copy2(self.release / "nativelink", staged / "nativelink")
-                self.write_installation(staged)
-            self.start()
-            self.scheduler.healthy(self.host, self.release / "release-probe", old_id)
-        except BaseException as error:
-            self.recover(previous, probe_release=old_state.get("release"))
-            self.state = copy.deepcopy(old_state)
-            self._record_owned(self.state, snapshot=previous, release=self.release)
-            if previous.get("bootstrap"):
-                self._record_bootstrap_rollback(self.state, previous, self.release)
-            save(self.state_path, self.state)
-            if isinstance(error, Exception):
-                raise RestoredAfterFailure(str(error)) from error
-            raise
-        is_bootstrap = bool(previous.get("bootstrap"))
-        self.state = {"version": manifest["version"], "release": str(self.release),
-                      "signed_baseline": True,
-                      "previous_release": None if is_bootstrap else old_state.get("release"),
-                      "previous": None if is_bootstrap else previous,
-                      "owned_snapshots": list(old_state.get("owned_snapshots", [])),
-                      "owned_releases": list(old_state.get("owned_releases", [])),
-                      "superseded_binaries": list(old_state.get("superseded_binaries", []))}
+
+    def activate_deployment(self, old_id):
+        self.stop()
+        with tempfile.TemporaryDirectory(dir=self.root) as temp:
+            staged = Path(temp)
+            for path in self.release_files(self.release).iterdir():
+                shutil.copy2(path, staged / path.name)
+            shutil.copy2(self.release / "nativelink", staged / "nativelink")
+            self.write_installation(staged)
+        self.start()
+        self.scheduler.healthy(self.host, self.release / "release-probe", old_id)
+
+    def restore_failed_deployment(self, previous, old_state):
+        self.recover(previous, probe_release=old_state.get("release"))
+
+    def check_unchanged_deployment(self):
+        self._ensure_logger_started()
+        self.scheduler.healthy(self.host, self.release / "release-probe", "")
+
+    def release_files(self, release):
+        return release / "hosts" / self.host["name"]
+
+    def release_mapping(self, release):
+        return [(release / "nativelink", self.root / "nativelink")] + [
+            (p, self.installed_path(p.name)) for p in self.release_files(release).iterdir()]
+
+    def verify_installed_binary(self):
+        binary = self.active_binary()
+        if binary != self.root / "nativelink":
+            raise RuntimeError(f"Active worker binary does not match installed path: {binary}")
+        self.signature(binary)
+
+    def snapshot_names(self, directory):
+        expected = {"nativelink", "service", self.config}
+        if self.mac:
+            expected.add("action-env.sh")
+            if log_service.uses_logger((directory / "service").read_bytes()):
+                expected.update(log_service.FILES)
+        return expected
+
+    def _commit_role_state(self, old_state):
+        self.state["signed_baseline"] = True
+        self.state["superseded_binaries"] = list(old_state.get("superseded_binaries", []))
         if "bootstrap_rollback" in old_state:
             self.state["bootstrap_rollback"] = copy.deepcopy(old_state["bootstrap_rollback"])
-        self._record_owned(self.state, snapshot=previous, release=self.release)
+        binary = self._replaced_binary
         if binary != self.root / "nativelink":
             self.state["superseded_binaries"].append({"path": str(binary), "sha256": digest(binary)})
-        save(self.state_path, self.state)
-        try:
-            self.cleanup()
-        except Exception as error:
-            print(f"WARNING: post-deploy cleanup failed on {self.host['name']} "
-                  f"(deployment succeeded): {error}", file=sys.stderr, flush=True)
 
-    def rollback(self):
-        verify(self.release)
-        was_pending = bool(self.state.get("pending"))
-        record = self.state.get("pending") or self.state.get("previous")
-        if not record:
-            raise RuntimeError("No previous installation recorded")
-        is_bootstrap = bool(record.get("bootstrap")) and was_pending and self._can_bootstrap()
-        self.check_snapshot(record, allow_bootstrap=is_bootstrap)
-        probe_release = (self.state.get("release") if was_pending
-                         else self.state.get("previous_release"))
+    def restore_record(self, record, was_pending, probe_release):
+        bootstrap = bool(record.get("bootstrap")) and was_pending and self._can_bootstrap()
+        self.check_snapshot(record, allow_bootstrap=bootstrap)
         self.recover(record, probe_release=probe_release)
-        self.state.pop("pending", None)
-        pending_release = self.state.pop("pending_release", None)
-        self.state["version"] = record["version"]
-        if was_pending:
-            self._record_owned(self.state, snapshot=record,
-                               release=pending_release or self.pending_release)
-            if is_bootstrap:
-                self._record_bootstrap_rollback(
-                    self.state, record, pending_release or self.pending_release)
-        else:
-            self.state["release"] = self.state.get("previous_release")
-        # Keep the same previous snapshot: repeating an explicit rollback
-        # restores the same saved version and never toggles to the candidate.
-        save(self.state_path, self.state)
 
-    def recover_pending(self):
-        manifest = verify(self.release)
-        committed_candidate = (
-            self.state.get("release") == str(self.pending_release)
-            or (self.pending_release == self.release
-                and self.state.get("version") == manifest["version"])
+    def _record_pending_restore(self, record, pending_release):
+        if record.get("bootstrap") and self._can_bootstrap():
+            self._record_bootstrap_rollback(self.state, record, pending_release)
+
+    def retiring_snapshot(self, record):
+        directory = self.check_snapshot(record, allow_bootstrap=bool(record.get("bootstrap")))
+        self.cleanup_store(record["data"])
+        return directory
+
+    def recover_committed(self):
+        committed_release = (
+            Path(self.state["release"]) if self.state.get("release") else self.release
         )
-        if self.state.get("pending"):
-            self.rollback()
-        elif committed_candidate:
-            if self.state.get("previous"):
-                self.rollback()
-            else:
-                committed_release = (
-                    Path(self.state["release"]) if self.state.get("release") else self.release
-                )
-                self._verify_installed_matches_release(committed_release)
-                self._ensure_registered_service_started()
-                self.scheduler.healthy(
-                    self.host, self.recovery_probe(str(committed_release)), "",
-                    expected_slots=self._live_slots(),
-                )
+        self._verify_installed_matches_release(committed_release)
+        self._ensure_registered_service_started()
+        self.scheduler.healthy(
+            self.host, self.recovery_probe(str(committed_release)), "",
+            expected_slots=self._live_slots(),
+        )
+        print(
+            f"recover_pending on {self.host['name']}: committed bootstrap release "
+            f"{self.state.get('version')} is signed and healthy with no previous "
+            f"snapshot to restore; clearing pending fence without rollback",
+            file=sys.stderr, flush=True,
+        )
+
+    def recover_baseline(self):
+        # The controller may lose the SSH connection before this host
+        # reaches its snapshot, or after it has already restored safely.
+        # Prove the unchanged baseline is healthy instead of requiring a
+        # snapshot that could not have been created yet.
+        binary = self.active_binary()
+        try:
+            self.signature(binary)
+        except (subprocess.CalledProcessError, RuntimeError):
+            if not self._can_bootstrap():
+                raise
+            self._verify_bootstrap_rollback_files(binary)
+            if self.state.get("bootstrap_rollback"):
                 print(
-                    f"recover_pending on {self.host['name']}: committed bootstrap release "
-                    f"{self.state.get('version')} is signed and healthy with no previous "
-                    f"snapshot to restore; clearing pending fence without rollback",
+                    f"WARNING: recover_pending on {self.host['name']} verified unsigned/ad-hoc "
+                    f"baseline {binary} against recorded bootstrap rollback checksums",
                     file=sys.stderr, flush=True,
                 )
-        else:
-            # The controller may lose the SSH connection before this host
-            # reaches its snapshot, or after it has already restored safely.
-            # Prove the unchanged baseline is healthy instead of requiring a
-            # snapshot that could not have been created yet.
-            binary = self.active_binary()
-            try:
-                self.signature(binary)
-            except (subprocess.CalledProcessError, RuntimeError):
-                if not self._can_bootstrap():
-                    raise
-                self._verify_bootstrap_rollback_files(binary)
-                if self.state.get("bootstrap_rollback"):
-                    print(
-                        f"WARNING: recover_pending on {self.host['name']} verified unsigned/ad-hoc "
-                        f"baseline {binary} against recorded bootstrap rollback checksums",
-                        file=sys.stderr, flush=True,
-                    )
-                else:
-                    print(
-                        f"WARNING: recover_pending on {self.host['name']} found unsigned/ad-hoc "
-                        f"baseline {binary} before snapshot creation",
-                        file=sys.stderr, flush=True,
-                    )
-            self._ensure_registered_service_started()
-            self.scheduler.healthy(
-                self.host, self.recovery_probe(self.state.get("release")), "",
-                expected_slots=self._live_slots())
+            else:
+                print(
+                    f"WARNING: recover_pending on {self.host['name']} found unsigned/ad-hoc "
+                    f"baseline {binary} before snapshot creation",
+                    file=sys.stderr, flush=True,
+                )
+        self._ensure_registered_service_started()
+        self.scheduler.healthy(
+            self.host, self.recovery_probe(self.state.get("release")), "",
+            expected_slots=self._live_slots())
 
     def cleanup(self):
-        keep = (self.state.get("previous") or {}).get("directory")
-        for record in list(self.state.get("owned_snapshots", [])):
-            if record["directory"] == keep:
-                continue
-            directory = Path(record["directory"])
-            if directory.parent != self.root / "release-snapshots" or directory.is_symlink():
-                raise RuntimeError("Invalid rollback snapshot directory")
-            if directory.exists():
-                directory = self.check_snapshot(record, allow_bootstrap=bool(record.get("bootstrap")))
-                self.cleanup_store(record["data"])
-                shutil.rmtree(directory)
-            self.state["owned_snapshots"] = [
-                s for s in self.state.get("owned_snapshots", [])
-                if s["directory"] != record["directory"]
-            ]
-            save(self.state_path, self.state)
+        self._cleanup_snapshots()
         for record in list(self.state.get("superseded_binaries", [])):
             path = Path(record["path"])
             if path.parent != self.root or path.is_symlink() or path.name == "nativelink":
@@ -821,21 +908,7 @@ class Installation:
                 if b["path"] != record["path"]
             ]
             save(self.state_path, self.state)
-        keep_releases = {self.state.get("release"), self.state.get("previous_release")}
-        for name in sorted(set(self.state.get("owned_releases", []))):
-            if name in keep_releases:
-                continue
-            path = Path(name)
-            if (path.parent != self.root / "releases" or path.is_symlink()
-                    or (path.exists() and path.resolve() != path)):
-                raise RuntimeError("Unsafe retired release path")
-            if path.exists():
-                verify(path)
-                shutil.rmtree(path)
-            self.state["owned_releases"] = sorted(
-                r for r in set(self.state.get("owned_releases", [])) if r != name
-            )
-            save(self.state_path, self.state)
+        self._retire_owned_releases()
 
     def cleanup_store(self, name):
         # Only paths captured from an installation this deploy replaced are
@@ -852,7 +925,7 @@ class Installation:
             shutil.rmtree(path)
 
 
-class CasInstallation:
+class CasInstallation(ReleaseInstallation):
     """One host's CAS-only role; never touches the worker unit or scheduler.
 
     The role runs the hub-patched binary from the same checksummed bundle.
@@ -860,10 +933,11 @@ class CasInstallation:
     all distinct from the worker's, so a worker rollout cannot restart it.
     """
 
-    def __init__(self, release, host, role, probe=None):
+    def __init__(self, release, host, role, probe=None, pending_release=None):
         self.release = Path(release)
         self.host = host
         self.role = role
+        self.pending_release = pending_release or self.release
         self.root = Path(host["home"]) / CAS_ROOT
         self.config = CAS_CONFIG
         self.service = Path(host["home"]) / ".config/systemd/user" / CAS_SERVICE
@@ -887,6 +961,9 @@ class CasInstallation:
         if not binary.is_file() or binary.is_symlink():
             raise RuntimeError("Release has no hub-patched CAS binary")
         return manifest
+
+    def verify_recovery_release(self):
+        return self._verify_release()
 
     def _expected_capacity(self):
         return self.role["max_bytes"], self.role["data"]
@@ -921,24 +998,6 @@ class CasInstallation:
             path = data / name
             if path.exists() and path.stat().st_dev != device:
                 raise RuntimeError(f"CAS namespace is on another filesystem: {path}")
-
-    def print_config_diff(self):
-        for candidate in sorted(self.role_files.iterdir()):
-            installed = self.installed_path(candidate.name)
-            old_lines = (installed.read_text().splitlines(keepends=True)
-                         if installed.exists() else [])
-            new_lines = candidate.read_text().splitlines(keepends=True)
-            fromfile = (f"installed:{installed}" if installed.exists()
-                        else f"installed:{installed} (missing)")
-            diff = list(difflib.unified_diff(
-                old_lines, new_lines, fromfile=fromfile, tofile=f"rendered:{candidate.name}"))
-            if diff:
-                print(f"--- preflight CAS config diff on {self.host['name']} "
-                      f"({candidate.name})", flush=True)
-                print("".join(diff), end="" if diff[-1].endswith("\n") else "\n", flush=True)
-            else:
-                print(f"preflight CAS config unchanged on {self.host['name']}: "
-                      f"{candidate.name}", flush=True)
 
     def preflight(self):
         if self.root.resolve() != self.root:
@@ -987,17 +1046,7 @@ class CasInstallation:
                 "files": {p.name: digest(p) for p in directory.iterdir()}}
 
     def _check_snapshot(self, record):
-        directory = Path(record["directory"])
-        if (directory.parent != self.root / "release-snapshots" or directory.is_symlink()
-                or directory.resolve() != directory or not directory.is_dir()):
-            raise RuntimeError("Invalid CAS rollback snapshot directory")
-        expected = {"nativelink", self.config, "service"}
-        if set(record["files"]) != expected or {p.name for p in directory.iterdir()} != expected:
-            raise RuntimeError("Incomplete or unexpected CAS rollback snapshot files")
-        for name, checksum in record["files"].items():
-            if digest(directory / name) != checksum or (directory / name).is_symlink():
-                raise RuntimeError(f"CAS rollback snapshot checksum mismatch: {name}")
-        return directory
+        return self._check_snapshot_files(record)
 
     def _install_files(self):
         files = ((self.release / "hub/nativelink", self.root / "nativelink", 0o755),
@@ -1032,142 +1081,57 @@ class CasInstallation:
         self.start()
         self._wait_healthy()
 
-    def _verify_installed_matches_release(self, release_dir):
-        release_dir = Path(release_dir)
-        if release_dir.is_symlink() or not release_dir.is_dir():
-            raise RuntimeError(f"Invalid committed CAS release directory: {release_dir}")
-        manifest = verify(release_dir)
-        if self.state.get("version") != manifest["version"]:
-            raise RuntimeError(
-                f"Installed CAS version {self.state.get('version')!r} does not match "
-                f"committed release {manifest['version']!r}")
-        for source, destination in (
-                (release_dir / "hub/nativelink", self.root / "nativelink"),
-                (release_dir / "cas" / self.host["name"] / self.config, self.root / self.config),
-                (release_dir / "cas" / self.host["name"] / "service", self.service)):
-            if (not destination.is_file() or destination.is_symlink()
-                    or digest(destination) != digest(source)):
-                raise RuntimeError(
-                    f"Installed CAS file does not match committed release: {destination.name}")
+    def deployment_snapshot(self):
+        return self._snapshot()
 
-    def deploy(self):
-        manifest = self.preflight()
-        if self.state.get("pending"):
-            raise RuntimeError("Interrupted CAS transaction; roll it back before deploying")
-        files = self.role_files
-        installed = {name: self.installed_path(name) for name in (self.config, "service")}
-        if (self.state.get("version") == manifest["version"]
-                and (self.root / "nativelink").is_file()
-                and digest(self.root / "nativelink") == digest(self.release / "hub/nativelink")
-                and all(path.is_file() and digest(path) == digest(files / name)
-                        for name, path in installed.items())):
-            if not self._service_active():
-                self.start()
-            self._wait_healthy()
-            return
-        previous = self._snapshot()
-        old_state = copy.deepcopy(self.state)
-        self.state["pending"] = previous
-        self.state["pending_release"] = str(self.release)
-        save(self.state_path, self.state)
-        try:
-            self.stop()
-            self._install_files()
-            self.start()
-            self._wait_healthy()
-        except BaseException as error:
-            self._restore(previous)
-            self.state = copy.deepcopy(old_state)
-            self._record_owned(self.state, snapshot=previous, release=self.release)
-            save(self.state_path, self.state)
-            if isinstance(error, Exception):
-                raise RestoredAfterFailure(str(error)) from error
-            raise
-        self.state = {"version": manifest["version"], "release": str(self.release),
-                      "previous_release": old_state.get("release"),
-                      "previous": previous,
-                      "owned_snapshots": list(old_state.get("owned_snapshots", [])),
-                      "owned_releases": list(old_state.get("owned_releases", []))}
-        self._record_owned(self.state, snapshot=previous, release=self.release)
-        save(self.state_path, self.state)
-        try:
-            self.cleanup()
-        except Exception as error:
-            print(f"WARNING: post-deploy CAS cleanup failed on {self.host['name']} "
-                  f"(deployment succeeded): {error}", file=sys.stderr, flush=True)
+    def prepare_deployment(self, previous, old_state):
+        return None
 
-    def _record_owned(self, state, snapshot=None, release=None):
-        snapshots = list(state.get("owned_snapshots", []))
-        if snapshot and all(s["directory"] != snapshot["directory"] for s in snapshots):
-            snapshots.append(snapshot)
-        state["owned_snapshots"] = snapshots
-        releases = list(state.get("owned_releases", []))
-        if release and str(release) not in releases:
-            releases.append(str(release))
-        state["owned_releases"] = sorted(releases)
+    def activate_deployment(self, context):
+        self.stop()
+        self._install_files()
+        self.start()
+        self._wait_healthy()
 
-    def rollback(self):
-        verify(self.release)
-        was_pending = bool(self.state.get("pending"))
-        record = self.state.get("pending") or self.state.get("previous")
-        if not record:
-            raise RuntimeError("No previous CAS installation recorded")
+    def restore_failed_deployment(self, previous, old_state):
+        self._restore(previous)
+
+    def check_unchanged_deployment(self):
+        self._ensure_healthy()
+
+    def release_files(self, release):
+        return release / "cas" / self.host["name"]
+
+    def release_mapping(self, release):
+        return [(release / "hub/nativelink", self.root / "nativelink")] + [
+            (p, self.installed_path(p.name)) for p in self.release_files(release).iterdir()]
+
+    def snapshot_names(self, directory):
+        return {"nativelink", self.config, "service"}
+
+    def restore_record(self, record, was_pending, probe_release):
         self._restore(record)
-        self.state.pop("pending", None)
-        self.state.pop("pending_release", None)
-        self.state["version"] = record["version"]
-        if was_pending:
-            self._record_owned(self.state, snapshot=record, release=self.release)
-        else:
-            self.state["release"] = self.state.get("previous_release")
-        save(self.state_path, self.state)
 
-    def recover_pending(self):
-        self._verify_release()
-        if self.state.get("pending"):
-            self.rollback()
-            return
-        committed = self.state.get("release")
-        if not self.state.get("version"):
-            # The controller can die after fencing this host but before the
-            # first snapshot exists. Prove the unchanged manual baseline is
-            # healthy rather than requiring a snapshot that was never taken.
-            if not self._service_active():
-                self.start()
-            self._wait_healthy()
-            print(f"recover_pending on {self.host['name']}: no CAS deployment was "
-                  "recorded; the manual baseline is active and healthy",
-                  file=sys.stderr, flush=True)
-            return
-        self._verify_installed_matches_release(committed or self.release)
+    def retiring_snapshot(self, record):
+        return self._check_snapshot(record)
+
+    def recover_committed(self):
+        self._verify_installed_matches_release(self.state.get("release") or self.release)
+        self._ensure_healthy()
+
+    def recover_baseline(self):
+        if self.state.get("release"):
+            self._verify_installed_matches_release(self.state["release"])
+        self._ensure_healthy()
+
+    def _ensure_healthy(self):
         if not self._service_active():
             self.start()
         self._wait_healthy()
 
     def cleanup(self):
-        keep = (self.state.get("previous") or {}).get("directory")
-        for record in list(self.state.get("owned_snapshots", [])):
-            if record["directory"] == keep:
-                continue
-            directory = self._check_snapshot(record)
-            shutil.rmtree(directory)
-            self.state["owned_snapshots"] = [
-                s for s in self.state.get("owned_snapshots", [])
-                if s["directory"] != record["directory"]]
-            save(self.state_path, self.state)
-        keep_releases = {self.state.get("release"), self.state.get("previous_release")}
-        for name in sorted(set(self.state.get("owned_releases", []))):
-            if name in keep_releases:
-                continue
-            path = Path(name)
-            if path.parent != self.root / "releases" or path.is_symlink():
-                raise RuntimeError("Unsafe retired CAS release path")
-            if path.exists():
-                verify(path)
-                shutil.rmtree(path)
-            self.state["owned_releases"] = sorted(
-                r for r in set(self.state.get("owned_releases", [])) if r != name)
-            save(self.state_path, self.state)
+        self._cleanup_snapshots()
+        self._retire_owned_releases()
 
 
 def main():
@@ -1212,7 +1176,7 @@ def main():
         pending_release = args.pending_release.resolve() if args.pending_release else None
         release = args.release.resolve()
         if is_cas:
-            install = CasInstallation(release, host, role)
+            install = CasInstallation(release, host, role, pending_release=pending_release)
         else:
             install = Installation(release, host, args.team, Scheduler(args.admin),
                                    pending_release=pending_release)

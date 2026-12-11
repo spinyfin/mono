@@ -170,10 +170,10 @@ pub struct ReadResponse {
     pub digest: Option<Digest>,
     #[prost(bytes = "vec", tag = "2")]
     pub data: Vec<u8>,
-    #[prost(string, tag = "3")]
-    pub compressor: String,
-    #[prost(message, optional, tag = "4")]
+    #[prost(message, optional, tag = "3")]
     pub status: Option<Status>,
+    #[prost(int32, tag = "4")]
+    pub compressor: i32,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -188,7 +188,7 @@ pub struct FindMissingBlobsRequest {
     pub instance_name: String,
     #[prost(message, repeated, tag = "2")]
     pub blob_digests: Vec<Digest>,
-    #[prost(int32, tag = "4")]
+    #[prost(int32, tag = "3")]
     pub digest_function: i32,
 }
 

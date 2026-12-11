@@ -111,7 +111,7 @@ fn cas_health_requires_the_written_blob_and_finds_it() {
     let good = ReadResponse {
         digest: Some(digest.clone()),
         data: expected.data.clone(),
-        compressor: "identity".into(),
+        compressor: 0,
         status: Some(wire::Status {
             code: 0,
             message: String::new(),
@@ -124,4 +124,44 @@ fn cas_health_requires_the_written_blob_and_finds_it() {
     wrong.data = b"different".to_vec();
     assert!(verify_cas_read(&expected, &[wrong]).is_err());
     assert!(verify_found(std::slice::from_ref(&digest), &digest).is_err());
+}
+
+#[test]
+fn cas_reads_decode_reapi_status_and_compressor_fields() {
+    // Protobuf wire fixtures encoded directly from REAPI v2's
+    // BatchReadBlobsResponse.Response schema: digest=1, data=2,
+    // google.rpc.Status status=3, Compressor.Value compressor=4.
+    // These deliberately do not use ReadResponse to encode the fixtures.
+    let expected = Blob {
+        digest: Some(Digest {
+            hash: "a".into(),
+            size_bytes: 1,
+        }),
+        data: b"x".to_vec(),
+    };
+    let missing = BatchReadBlobsResponse::decode(
+        &b"\x0a\x17\x0a\x05\x0a\x01a\x10\x01\x12\x01x\x1a\x0b\x08\x05\x12\x07missing"[..],
+    )
+    .unwrap();
+    let error = verify_cas_read(&expected, &missing.responses).unwrap_err().to_string();
+    assert!(error.contains("CAS read failed"), "{error}");
+    assert!(error.contains("missing"), "{error}");
+
+    // OK status can carry a message; it is not a compressor string.
+    let ok =
+        BatchReadBlobsResponse::decode(&b"\x0a\x10\x0a\x05\x0a\x01a\x10\x01\x12\x01x\x1a\x04\x12\x02ok"[..]).unwrap();
+    assert!(verify_cas_read(&expected, &ok.responses).is_ok());
+    let zstd = BatchReadBlobsResponse::decode(&b"\x0a\x0c\x0a\x05\x0a\x01a\x10\x01\x12\x01x\x20\x01"[..]).unwrap();
+    let error = verify_cas_read(&expected, &zstd.responses).unwrap_err().to_string();
+    assert!(error.contains("unexpected CAS read compressor: 1"), "{error}");
+}
+
+#[test]
+fn find_missing_encodes_the_reapi_digest_function_tag() {
+    let request = FindMissingBlobsRequest {
+        instance_name: String::new(),
+        blob_digests: vec![],
+        digest_function: 1,
+    };
+    assert_eq!(request.encode_to_vec(), b"\x18\x01");
 }
