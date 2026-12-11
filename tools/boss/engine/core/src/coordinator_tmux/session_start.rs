@@ -1,0 +1,400 @@
+//! Creating a fresh coordinator tmux session and composing the
+//! session-start handoff brief it receives as its initial prompt.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use boss_protocol::CoordinatorBackend;
+use boss_tmux::{DisplayField, NewSession};
+use serde_json::json;
+
+use super::{
+    COORDINATOR_SESSION_NAME, CoordinatorSpawn, FRONTEND_SOCKET_ENV, SESSION_SCHEMA_ENV, SPAWN_TOKEN_ENV,
+    SPAWN_TOKEN_OPTION, StartedCoordinator, chat_backend, inbox, seed_prompt_nudge_baseline,
+};
+use crate::audit;
+use crate::coordinator_handoff::{self, CoordinatorStartReason, HandoffState, PreviousSession, StartBriefInputs};
+use crate::engine_control::generate_token;
+use crate::spawn_flow::TMUX_SESSION_SCHEMA;
+use crate::tmux_session_options::insert_color_environment;
+use crate::work::{CoordinatorTmuxRecord, WorkDb};
+
+/// Create a fresh coordinator session. `reason` says why the previous one
+/// (if any) is being replaced; it is rendered into the session-start
+/// handoff brief the new session receives as its initial prompt (see
+/// [`prepare_session_start_brief`]).
+pub(super) async fn start_new(
+    spawn: &CoordinatorSpawn<'_>,
+    reason: CoordinatorStartReason,
+) -> Result<StartedCoordinator> {
+    let CoordinatorSpawn {
+        work_db,
+        create_tmux: tmux,
+        model,
+        effort,
+        working_directory,
+        version_probe,
+        design_docs,
+        engine_socket_path,
+        experiment_arms,
+        backend,
+        chat,
+        ..
+    } = *spawn;
+    let model = model.trim();
+    if model.is_empty() {
+        bail!("coordinator model may not be empty");
+    }
+    if !working_directory.is_dir() {
+        bail!(
+            "coordinator session directory is not prepared: {}",
+            working_directory.display()
+        );
+    }
+
+    // Persist the launch intent before preflight so the supervisor retries
+    // failed first starts; unstarted intents keep the predecessor identity.
+    let previous = work_db
+        .coordinator_tmux_record()?
+        .and_then(|r| PreviousSession::from_record(&r));
+    let effort = inbox::non_default_effort(effort);
+    let spawn_token = generate_token();
+    if backend == CoordinatorBackend::Chat {
+        work_db.record_coordinator_tmux_spawn_intent_with_backend_and_effort(
+            COORDINATOR_SESSION_NAME,
+            &spawn_token,
+            (model, effort),
+            None,
+            backend,
+            (None, experiment_arms, Some(reason.audit_label())),
+        )?;
+    }
+    let chat_plan = if backend == CoordinatorBackend::Chat {
+        Some(chat_backend::prepare_chat_launch(tmux, working_directory, chat).await?)
+    } else {
+        None
+    };
+    let claude_version = match chat_plan
+        .as_ref()
+        .and_then(|plan| plan.preflight.claude_version.clone())
+    {
+        Some(version) => Some(version),
+        None => version_probe.probe().await,
+    };
+    let chat_generation_id = chat_plan.as_ref().map(|plan| plan.generation.id().to_owned());
+    work_db.record_coordinator_tmux_spawn_intent_with_backend_and_effort(
+        COORDINATOR_SESSION_NAME,
+        &spawn_token,
+        (model, effort),
+        claude_version.as_deref(),
+        backend,
+        (
+            chat_generation_id.as_deref(),
+            experiment_arms,
+            Some(reason.audit_label()),
+        ),
+    )?;
+    // Product guidance is read from GitHub before the brief is composed
+    // (concurrently per product, each within SESSION_START_FETCH_BUDGET), so
+    // the incoming session is bound by product rules on its first turn.
+    let (guidance, guidance_error) = crate::coordinator_guidance::load_session_start_guidance(
+        design_docs,
+        work_db,
+        boss_engine_utils::epoch_time::now_epoch_secs(),
+    )
+    .await;
+    let initial_prompt = prepare_session_start_brief(
+        work_db,
+        working_directory,
+        previous.as_ref(),
+        reason,
+        &guidance,
+        guidance_error.as_deref(),
+        &spawn_token,
+    );
+
+    let mut environment = BTreeMap::from([
+        (SPAWN_TOKEN_ENV.to_owned(), spawn_token.clone()),
+        (SESSION_SCHEMA_ENV.to_owned(), TMUX_SESSION_SCHEMA.to_owned()),
+    ]);
+    if let Ok(bin_dir) = std::env::var("BOSS_BIN_DIR")
+        && !bin_dir.is_empty()
+    {
+        environment.insert("BOSS_BIN_DIR".to_owned(), bin_dir.clone());
+        environment.insert("BOSS_BIN".to_owned(), format!("{bin_dir}/boss"));
+    }
+    if let Some(socket) = engine_socket_path {
+        environment.insert(FRONTEND_SOCKET_ENV.to_owned(), socket.display().to_string());
+    }
+    insert_color_environment(&mut environment);
+
+    let command = if let Some(plan) = &chat_plan {
+        chat_backend::write_private_initial_prompt(working_directory, &initial_prompt)
+            .context("writing private coordinator brief for chat backend")?;
+        chat_backend::build_agent_host_launch_command(&plan.preflight, &plan.host_socket, &plan.generation.wire_path())
+    } else {
+        // Keep one bounded input directory for this singleton session. The relay
+        // loads the brief before the next coordinator can replace these files.
+        let input_dir = working_directory.with_extension("coordinator-input");
+        std::fs::create_dir_all(&input_dir).context("creating private coordinator input home")?;
+        crate::driver::initial_prompt::warm_preflight()
+            .await
+            .context("checking python3 for coordinator terminal input")?;
+        crate::driver::initial_prompt::provision(&input_dir, &input_dir, &initial_prompt, &crate::driver::ClaudeDriver)
+            .context("provisioning coordinator terminal input")?;
+        let launch = inbox::relay_launch_command_with_effort(&input_dir, "claude", model, effort);
+        format!(
+            "{}unset ANTHROPIC_API_KEY; {launch}",
+            crate::runner::pane_spawn::path_prepend_clause("BOSS_BIN_DIR")
+        )
+    };
+    crate::tmux_session_options::prepare_server(tmux)
+        .await
+        .context("preparing Boss tmux server before creating coordinator session")?;
+    tmux.new_session(&NewSession {
+        name: COORDINATOR_SESSION_NAME.to_owned(),
+        environment,
+        working_directory: working_directory.to_path_buf(),
+        command: command.clone(),
+    })
+    .await
+    .context("creating detached coordinator tmux session")?;
+    crate::tmux_session_options::apply(tmux, COORDINATOR_SESSION_NAME)
+        .await
+        .context("applying Boss coordinator tmux session options")?;
+    tmux.set_option(COORDINATOR_SESSION_NAME, SPAWN_TOKEN_OPTION, &spawn_token)
+        .await
+        .context("mirroring coordinator spawn token in tmux")?;
+    let pane_id = tmux
+        .display_message(COORDINATOR_SESSION_NAME, DisplayField::PaneId)
+        .await?;
+
+    let chat_service = if let Some(plan) = chat_plan {
+        let owned_chat = effort
+            .map(|level| -> Result<_> {
+                let mut ctx = chat.cloned().unwrap_or_default();
+                ctx.inbound_settings_json = Some(inbox::coordinator_inline_settings_json(
+                    ctx.inbound_settings_json.as_deref(),
+                    Some(level),
+                )?);
+                Ok(ctx)
+            })
+            .transpose()?;
+        let effective_chat = owned_chat.as_ref().or(chat);
+        Some(
+            chat_backend::complete_chat_launch(
+                work_db,
+                tmux,
+                &spawn_token,
+                model,
+                working_directory,
+                effective_chat,
+                plan,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
+    if !work_db.record_coordinator_tmux_session_created_with_pane(&spawn_token, &pane_id)? {
+        if let Some(service) = chat_service {
+            service.shutdown().await;
+        }
+        bail!("coordinator session was created but its metadata intent was replaced");
+    }
+    seed_prompt_nudge_baseline(work_db, working_directory);
+    let persisted = work_db.coordinator_tmux_record().ok().flatten();
+    let default_src = effort.map_or("driver_default", |_| "coordinator_setting");
+    let effort_source = persisted.as_ref().and_then(|r| r.effort_source.clone());
+    Ok(StartedCoordinator {
+        record: CoordinatorTmuxRecord {
+            session_name: COORDINATOR_SESSION_NAME.to_owned(),
+            spawn_token,
+            spawn_state: "created".to_owned(),
+            model: model.to_owned(),
+            effort: effort.map(str::to_owned),
+            effort_source: effort_source.or_else(|| Some(default_src.to_owned())),
+            launched_claude_version: claude_version,
+            spawned_at: persisted.as_ref().and_then(|r| r.spawned_at),
+            pane_id: Some(pane_id),
+            liveness_passed_at: Some(boss_engine_utils::epoch_time::now_epoch_secs()),
+            experiment_arms: persisted.and_then(|r| r.experiment_arms),
+            backend,
+            chat_generation_id,
+            previous_spawn_token: previous.as_ref().map(|p| p.spawn_token.clone()),
+            previous_spawned_at: previous.as_ref().and_then(|p| p.spawned_at),
+            pending_start_reason: Some(reason.audit_label().to_owned()),
+        },
+        command,
+        chat_service,
+    })
+}
+
+/// Compose the session-start handoff brief for a fresh coordinator
+/// session, persist it under the session directory, and return its text for
+/// private terminal delivery.
+///
+/// If the archived brief cannot be written, return a short recovery prompt that says so and points the
+/// session at `boss handoff show` — the incoming session must never start
+/// silently, as if there were nothing to hand off, because the engine hit
+/// a filesystem error. Every outcome is audited as
+/// `coordinator_handoff_brief`.
+pub(super) fn prepare_session_start_brief(
+    work_db: &WorkDb,
+    working_directory: &Path,
+    previous: Option<&PreviousSession>,
+    reason: CoordinatorStartReason,
+    guidance: &[boss_protocol::CoordinatorGuidanceView],
+    guidance_error: Option<&str>,
+    spawn_token: &str,
+) -> String {
+    let state = work_db.coordinator_handoff_state();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let transcript_dir = coordinator_handoff::existing_transcript_dir(working_directory);
+    let (background_activity, background_activity_error) =
+        match work_db.gatekeeper_digest(None, coordinator_handoff::START_BRIEF_GATEKEEPER_LIMIT) {
+            Ok(digest) => (Some(digest), None),
+            Err(error) => {
+                tracing::error!(
+                    error = %format!("{error:#}"),
+                    "coordinator handoff: could not read background coordinator activity"
+                );
+                (None, Some(format!("{error:#}")))
+            }
+        };
+    let brief = coordinator_handoff::compose_start_brief(
+        StartBriefInputs::builder()
+            .state(&state)
+            .maybe_previous(previous)
+            .reason(reason)
+            .now_epoch_secs(now)
+            .maybe_transcript_dir(transcript_dir.as_deref())
+            .guidance(guidance)
+            .maybe_guidance_error(guidance_error)
+            .maybe_background_activity(background_activity.as_ref())
+            .maybe_background_activity_error(background_activity_error.as_deref())
+            .build(),
+    );
+    let (handoff_written_at, written_by_previous) = match &state {
+        HandoffState::Present(handoff) => (
+            Some(handoff.written_at),
+            previous.is_some_and(|p| !p.spawn_token.is_empty() && p.spawn_token == handoff.writer_spawn_token),
+        ),
+        _ => (None, false),
+    };
+    audit::record_event(
+        "coordinator_handoff_brief",
+        &json!({
+            "outcome": state.audit_outcome(),
+            "start_reason": reason.audit_label(),
+            "previous_spawn_token": previous.map(|p| p.spawn_token.as_str()),
+            "previous_spawned_at": previous.and_then(|p| p.spawned_at),
+            "handoff_written_at": handoff_written_at,
+            "handoff_written_by_previous_session": written_by_previous,
+        }),
+    );
+    let written = coordinator_handoff::write_start_brief(working_directory, &brief);
+    audit::record_event(
+        "coordinator_guidance_brief",
+        &json!({
+            "start_reason": reason.audit_label(),
+            "products": crate::coordinator_guidance::audit_summary(guidance),
+            "product_list_error": guidance_error,
+            "delivery": if written.is_ok() { "brief_written" } else { "brief_unwritable" },
+            "write_error": written.as_ref().err().map(|error| format!("{error:#}")),
+        }),
+    );
+    let mut delivered = match written {
+        Ok(path) => {
+            tracing::info!(
+                path = %path.display(),
+                outcome = state.audit_outcome(),
+                start_reason = reason.audit_label(),
+                "coordinator handoff: session-start brief written for the incoming session"
+            );
+            brief
+        }
+        Err(error) => {
+            let error = format!("{error:#}");
+            tracing::error!(
+                error = %error,
+                "coordinator handoff: could not archive the session-start brief; preparing a private recovery notice instead"
+            );
+            audit::record_event(
+                "coordinator_handoff_brief",
+                &json!({
+                    "outcome": "brief_unwritable",
+                    "handoff_state": state.audit_outcome(),
+                    "error": error,
+                }),
+            );
+            format!(
+                "[Boss coordinator session start] The engine could not write your session-start handoff brief \
+                 ({error}). Stored handoff state per the engine: {}. Run `boss handoff show` now to read the \
+                 stored coordinator handoff, tell the operator in your first reply that the brief could not be \
+                 written, and follow the \"Session handoff\" section of your instructions. Product guidance was NOT \
+                 delivered. Before product-scoped work, run `boss guidance show` and report each product's \
+                 guidance state in your first reply; a failure means unknown rules, not no guidance.",
+                state.audit_outcome()
+            )
+        }
+    };
+    match work_db.coordinator_handoff_authorization() {
+        Ok(Some(authorization)) => {
+            delivered.push_str(&format!(
+                "\nPrivate handoff write authorization: {authorization}\nUse `boss handoff write --authorization {authorization} -`. Never share this credential with subagents or store it in shared files. After compaction, run `boss handoff show --redeliver` to request delivery to this main session.\n"
+            ));
+            // The brief is the fresh session's first prompt, so adoption
+            // after a later engine restart must not redeliver the credential.
+            if let Err(error) = work_db.record_coordinator_handoff_authorization_delivered(spawn_token) {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "coordinator handoff: could not record that the brief carries the credential"
+                );
+            }
+        }
+        result => {
+            tracing::error!(?result, "coordinator handoff authorization unavailable");
+            delivered.push_str("\nHandoff authorization is unavailable; report this to the operator.\n");
+        }
+    }
+    delivered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unwritable_brief_requires_guidance_recovery_before_product_work() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".claude"), "not a directory").unwrap();
+        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        db.record_coordinator_tmux_spawn_intent("boss-coordinator", "fallback-token", "opus", None)
+            .unwrap();
+        let prompt = prepare_session_start_brief(
+            &db,
+            dir.path(),
+            None,
+            CoordinatorStartReason::FirstCreation,
+            &[],
+            None,
+            "fallback-token",
+        );
+        assert!(prompt.contains(&db.coordinator_handoff_authorization().unwrap().unwrap()));
+        assert!(
+            db.coordinator_handoff_authorization_delivered_to("fallback-token")
+                .unwrap(),
+            "a brief that carries the credential counts as delivering it"
+        );
+        assert!(prompt.contains("Product guidance was NOT delivered"), "{prompt}");
+        assert!(
+            prompt.contains("Before product-scoped work, run `boss guidance show`"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("guidance state in your first reply"), "{prompt}");
+        assert!(prompt.contains("boss handoff show --redeliver"), "{prompt}");
+    }
+}
