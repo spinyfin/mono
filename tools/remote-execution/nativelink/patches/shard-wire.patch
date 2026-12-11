@@ -1,0 +1,211 @@
+shard-wire: forward compressed CAS frames through weighted digest routing.
+Applies to NativeLink v1.8.6 (37f3b206a8e6d55613abae2b18a0665fff24e096).
+Apply after size-partitioning-wire.patch. See shard-grpc-wire.md.
+
+diff --git a/nativelink-store/src/shard_store.rs b/nativelink-store/src/shard_store.rs
+--- a/nativelink-store/src/shard_store.rs
++++ b/nativelink-store/src/shard_store.rs
+@@ -19,15 +19,19 @@
+ use std::sync::Arc;
+ 
+ use async_trait::async_trait;
++use bytes::Bytes;
+ use futures::future::try_join_all;
+ use futures::stream::{FuturesUnordered, TryStreamExt};
+ use nativelink_config::stores::ShardSpec;
+ use nativelink_error::{Error, ResultExt, error_if};
+ use nativelink_metric::MetricsComponent;
+ use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
++use nativelink_util::common::DigestInfo;
++use nativelink_util::digest_hasher::DigestHasherFunc;
+ use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
+ use nativelink_util::store_trait::{
+-    RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
++    RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo, WireCompressionStore,
++    WireCompressor,
+ };
+ 
+ #[derive(Debug, MetricsComponent)]
+@@ -90,6 +94,12 @@
+         }))
+     }
+ 
++    fn wire_shard(&self, digest: DigestInfo) -> Result<Arc<dyn WireCompressionStore>, Error> {
++        self.get_store(&digest.into())
++            .wire_compression_store()
++            .err_tip(|| "Selected shard has no wire-compression capability")
++    }
++
+     fn get_store_index(&self, store_key: &StoreKey) -> usize {
+         let key = match store_key {
+             StoreKey::Digest(digest) => {
+@@ -146,7 +156,63 @@
+ }
+ 
+ #[async_trait]
++impl WireCompressionStore for ShardStore {
++    async fn update_compressed(
++        self: Arc<Self>,
++        digest: DigestInfo,
++        digest_function: DigestHasherFunc,
++        compressor: WireCompressor,
++        reader: DropCloserReadHalf,
++    ) -> Result<u64, Error> {
++        self.wire_shard(digest)?
++            .update_compressed(digest, digest_function, compressor, reader)
++            .await
++    }
++
++    async fn get_compressed(
++        self: Arc<Self>,
++        digest: DigestInfo,
++        compressor: WireCompressor,
++        writer: DropCloserWriteHalf,
++    ) -> Result<(), Error> {
++        self.wire_shard(digest)?
++            .get_compressed(digest, compressor, writer)
++            .await
++    }
++
++    async fn update_compressed_oneshot(
++        self: Arc<Self>,
++        digest: DigestInfo,
++        digest_function: DigestHasherFunc,
++        compressor: WireCompressor,
++        data: Bytes,
++    ) -> Result<(), Error> {
++        self.wire_shard(digest)?
++            .update_compressed_oneshot(digest, digest_function, compressor, data)
++            .await
++    }
++
++    async fn get_for_batch(
++        self: Arc<Self>,
++        digest: DigestInfo,
++        acceptable_compressors: &[WireCompressor],
++    ) -> Result<(Bytes, Option<WireCompressor>), Error> {
++        self.wire_shard(digest)?
++            .get_for_batch(digest, acceptable_compressors)
++            .await
++    }
++}
++
++#[async_trait]
+ impl StoreDriver for ShardStore {
++    fn wire_compression_store(self: Arc<Self>) -> Option<Arc<dyn WireCompressionStore>> {
++        // Discovery precedes digest selection. Every possible route must work.
++        for shard in &self.weights_and_stores {
++            shard.store.wire_compression_store()?;
++        }
++        Some(self)
++    }
++
+     async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+         let mut futures = vec![];
+         for store_and_weight in &self.weights_and_stores {
+diff --git a/nativelink-store/tests/zstd_store_test.rs b/nativelink-store/tests/zstd_store_test.rs
+--- a/nativelink-store/tests/zstd_store_test.rs
++++ b/nativelink-store/tests/zstd_store_test.rs
+@@ -2569,3 +2569,102 @@
+     }
+     Ok(())
+ }
++
++#[nativelink_test]
++async fn shards_preserve_frames_and_route_by_digest() -> Result<(), Error> {
++    use nativelink_config::stores::{ShardConfig, ShardSpec};
++    use nativelink_store::shard_store::ShardStore;
++
++    let backends = [
++        Store::new(MemoryStore::new(&MemorySpec::default())),
++        Store::new(MemoryStore::new(&MemorySpec::default())),
++    ];
++    let children = backends
++        .iter()
++        .map(|backend| Ok(Store::new(ZstdStore::new(&spec(), backend.clone())?)))
++        .collect::<Result<Vec<_>, Error>>()?;
++    let shard_spec = ShardSpec {
++        stores: [1, 3]
++            .into_iter()
++            .map(|weight| ShardConfig {
++                store: StoreSpec::Memory(MemorySpec::default()),
++                weight: Some(weight),
++            })
++            .collect(),
++    };
++    let store = Store::new(ShardStore::new(&shard_spec, children.clone())?);
++    let wire = store.wire_compression_store().unwrap();
++    let mut visited = [false, false];
++    for value in 0..64u8 {
++        let data = vec![value; 4096];
++        let digest = digest_for(&data);
++        let mut frames = zstd::stream::encode_all(&data[..2048], 1).unwrap();
++        frames.extend(zstd::stream::encode_all(&data[2048..], 7).unwrap());
++        let frames = Bytes::from(frames);
++        // First establish ownership using the ordinary uncompressed route.
++        store
++            .update_oneshot(digest, Bytes::from(data.clone()))
++            .await?;
++        let owner = usize::from(backends[0].has(digest).await?.is_none());
++        visited[owner] = true;
++        assert_eq!(backends[1 - owner].has(digest).await?, None);
++        if value % 2 == 0 {
++            wire.clone()
++                .update_compressed_oneshot(
++                    digest,
++                    DigestHasherFunc::Sha256,
++                    WireCompressor::Zstd,
++                    frames.clone(),
++                )
++                .await?;
++        } else {
++            let (mut tx, rx) = make_buf_channel_pair();
++            let (written, ()) = tokio::try_join!(
++                wire.clone().update_compressed(
++                    digest,
++                    DigestHasherFunc::Sha256,
++                    WireCompressor::Zstd,
++                    rx
++                ),
++                async {
++                    tx.send(frames.clone()).await?;
++                    tx.send_eof()
++                }
++            )?;
++            assert_eq!(written, frames.len() as u64);
++        }
++        assert_eq!(
++            backends[owner].get_part_unchunked(digest, 0, None).await?,
++            frames
++        );
++        assert_eq!(backends[1 - owner].has(digest).await?, None);
++        let (tx, mut rx) = make_buf_channel_pair();
++        let ((), read) = tokio::try_join!(
++            wire.clone()
++                .get_compressed(digest, WireCompressor::Zstd, tx),
++            rx.consume(None)
++        )?;
++        assert_eq!(read, frames);
++        assert_eq!(
++            wire.clone()
++                .get_for_batch(digest, &[WireCompressor::Zstd])
++                .await?,
++            (frames, Some(WireCompressor::Zstd))
++        );
++        assert_eq!(
++            wire.clone().get_for_batch(digest, &[]).await?,
++            (Bytes::from(data), None)
++        );
++    }
++    assert!(visited.into_iter().all(|seen| seen));
++    for index in 0..children.len() {
++        let mut mixed = children.clone();
++        mixed[index] = backends[index].clone();
++        assert!(
++            Store::new(ShardStore::new(&shard_spec, mixed)?)
++                .wire_compression_store()
++                .is_none()
++        );
++    }
++    Ok(())
++}
