@@ -3,8 +3,7 @@ import XCTest
 
 /// Covers the durable `deferred` (future-scope) classification on the
 /// kanban model: it decodes from the wire, defaults to `false` when absent
-/// (legacy rows), and — being a chrome/badge concern only — does not alter
-/// which column a card routes to.
+/// (legacy rows), and keeps future work in Backlog until approved.
 @MainActor
 final class DeferredFutureScopeTests: XCTestCase {
 
@@ -37,16 +36,23 @@ final class DeferredFutureScopeTests: XCTestCase {
         XCTAssertEqual(task?.deferred, false, "a legacy row without the field must decode as not-deferred")
     }
 
-    /// The classification is a badge/chrome concern only: a deferred backlog
-    /// card stays in Backlog exactly like any other `todo`, non-autostart row.
-    func testDeferredDoesNotChangeBoardColumn() {
-        var deferred = makeTask(deferred: true)
-        deferred.autostart = false
-        XCTAssertEqual(deferred.boardColumn, .backlog)
+    func testDeferredAlwaysRoutesToBacklog() {
+        for status in ["todo", "blocked", "active", "in_review", "done"] {
+            var task = makeTask(deferred: true)
+            task.status = status
+            task.autostart = true
+            task.blockedReason = "ci_failure"
+            task.mergeQueueState = "queued"
+            XCTAssertEqual(task.boardColumn, .backlog, status)
+        }
+    }
 
-        var notDeferred = makeTask(deferred: false)
-        notDeferred.autostart = false
-        XCTAssertEqual(notDeferred.boardColumn, deferred.boardColumn)
+    func testApprovalReturnsQueuedWorkToDoing() {
+        var task = makeTask(deferred: true)
+        task.autostart = true
+        XCTAssertEqual(task.boardColumn, .backlog)
+        task.deferred = false
+        XCTAssertEqual(task.boardColumn, .doing)
     }
 
     private func makeTask(deferred: Bool) -> WorkTask {

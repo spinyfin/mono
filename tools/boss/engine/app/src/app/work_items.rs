@@ -884,7 +884,11 @@ pub(super) async fn handle_move_work_item_on_board(ctx: Dispatch, req: FrontendR
                     return;
                 }
             }
-            let patch = WorkItemPatch::builder().status(status.as_str()).build();
+            let approval = row.deferred && status == TaskStatus::Active;
+            let patch = WorkItemPatch::builder()
+                .status(status.as_str())
+                .maybe_deferred(approval.then_some(false))
+                .build();
             let pause_bypass = bypass_dispatch_pause.then_some(BoardDragPauseBypass {
                 observed_pause_since_epoch_s,
             });
@@ -901,7 +905,7 @@ pub(super) async fn handle_move_work_item_on_board(ctx: Dispatch, req: FrontendR
     }
 }
 
-/// Read the four columns board layout is derived from. Products and projects
+/// Read the five columns board layout is derived from. Products and projects
 /// have no board position — they are not cards — so a drop naming one is an
 /// error rather than a silently ignored no-op. Any revision the engine projects
 /// as folded (including review-phase blocks) has no standalone board position.
@@ -913,6 +917,7 @@ fn board_row_for_id(work_db: &WorkDb, id: &str) -> Result<BoardRow> {
         WorkItem::Task(task) | WorkItem::Chore(task) => Ok(BoardRow {
             status: task.status,
             autostart: task.autostart,
+            deferred: task.deferred,
             blocked_reason: task.blocked_reason,
             merge_queue_state: task.merge_queue_state,
         }),
@@ -1005,10 +1010,12 @@ pub(super) async fn apply_work_item_patch_from(
         // applies. We only care about task/chore — products and
         // projects have no execution lifecycle.
         let previous_task_status = task_status_for_id(&work_db, &id);
-        let previous_block = work_db.get_work_item(&id).ok().and_then(|item| match item {
-            WorkItem::Task(t) | WorkItem::Chore(t) => Some((t.blocked_reason, t.blocked_detail)),
+        let previous_task = work_db.get_work_item(&id).ok().and_then(|item| match item {
+            WorkItem::Task(t) | WorkItem::Chore(t) => Some(t),
             _ => None,
         });
+        let previous_deferred = previous_task.as_ref().is_some_and(|task| task.deferred);
+        let previous_block = previous_task.map(|task| (task.blocked_reason, task.blocked_detail));
         // Capture name+description before the update so the
         // chore-update worker notification can report old → new.
         // Only read when the patch touches these fields to avoid
@@ -1036,9 +1043,10 @@ pub(super) async fn apply_work_item_patch_from(
         // execution would already own the dispatch slot —
         // there's no point validating a code path we won't run.
         let intends_active_transition = patch.status.as_deref() == Some("active")
-            && previous_task_status
+            && (previous_task_status
                 .as_ref()
-                .is_some_and(|prev| *prev != TaskStatus::Active);
+                .is_some_and(|prev| *prev != TaskStatus::Active)
+                || (board_gesture && previous_deferred));
         // Human-driven rows enter Doing without a worker — skip the repo
         // precheck that would otherwise refuse a card that intentionally
         // has no agent dispatch target. Treat the *effective* flag as the

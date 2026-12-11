@@ -2,7 +2,7 @@
 //!
 //! The work board is a rendering of engine state, not a store of it. A row's
 //! column and — in the Done column — its group are both derived from
-//! `status`, `autostart`, `blocked_reason` and `merge_queue_state`; nothing
+//! `status`, `deferred`, `autostart`, `blocked_reason` and `merge_queue_state`; nothing
 //! about the layout is written down anywhere. So a drop cannot be turned into
 //! a status by looking at the drop target alone: the *same* drop target is a
 //! reorder for a card that was already there and a transition for one that
@@ -34,7 +34,7 @@ use boss_protocol::{BoardColumn, BoardDropTarget, BoardGroup, TaskStatus};
 
 /// The board-relevant slice of a work item. Deliberately a value type over
 /// primitive fields rather than a `&Task`: the derivation depends on exactly
-/// these four columns, and naming them keeps it obvious when a future field
+/// these five columns, and naming them keeps it obvious when a future field
 /// starts affecting board layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoardRow {
@@ -43,6 +43,8 @@ pub struct BoardRow {
     /// row is `todo` but renders in Doing, which is why Backlog and Doing can
     /// both map to `todo`.
     pub autostart: bool,
+    /// Future work stays in Backlog until explicitly approved.
+    pub deferred: bool,
     /// `tasks.blocked_reason`, `None` for any non-`blocked` row (the DB
     /// enforces that invariant on every write path).
     pub blocked_reason: Option<String>,
@@ -92,6 +94,9 @@ impl BoardRow {
     /// out cards without a round trip; this one is the authority for deciding
     /// what a gesture meant. Any change to one is a change to both.
     pub fn position(&self) -> BoardPosition {
+        if self.deferred {
+            return BoardPosition::column(BoardColumn::Backlog);
+        }
         match self.status {
             TaskStatus::Active => BoardPosition::column(BoardColumn::Doing),
             _ if self.is_merging() => BoardPosition::group(BoardColumn::Done, BoardGroup::Merging),
@@ -235,6 +240,9 @@ pub fn resolve_drop(row: &BoardRow, target: BoardDropTarget) -> DropResolution {
     }
 
     let target_status = status_for_column(target.column);
+    if row.deferred && target.column == BoardColumn::Doing {
+        return DropResolution::SetStatus(TaskStatus::Active);
+    }
     if target_status == row.status {
         // The only way to reach this: Doing → Backlog for a `todo` +
         // `autostart` row, the one pair of columns that map to the same
@@ -271,6 +279,7 @@ mod tests {
         BoardRow {
             status,
             autostart: false,
+            deferred: false,
             blocked_reason: None,
             merge_queue_state: None,
         }
@@ -381,6 +390,34 @@ mod tests {
             ..row(TaskStatus::Blocked)
         };
         assert_eq!(other.position(), BoardPosition::column(BoardColumn::Backlog));
+    }
+
+    #[test]
+    fn future_work_stays_in_backlog_until_a_doing_drop() {
+        for status in [
+            TaskStatus::Todo,
+            TaskStatus::Blocked,
+            TaskStatus::Active,
+            TaskStatus::InReview,
+            TaskStatus::Done,
+        ] {
+            let future = BoardRow {
+                deferred: true,
+                autostart: true,
+                blocked_reason: Some("ci_failure".into()),
+                merge_queue_state: Some("queued".into()),
+                ..row(status)
+            };
+            assert_eq!(future.position(), BoardPosition::column(BoardColumn::Backlog));
+            assert_eq!(
+                resolve_drop(&future, target(BoardColumn::Doing, None)),
+                DropResolution::SetStatus(TaskStatus::Active)
+            );
+            assert!(matches!(
+                resolve_drop(&future, target(BoardColumn::Backlog, None)),
+                DropResolution::Reorder { .. }
+            ));
+        }
     }
 
     // ── the defect this crate exists for ────────────────────────────────
