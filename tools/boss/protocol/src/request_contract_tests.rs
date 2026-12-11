@@ -24,7 +24,7 @@ fn gatekeeper_requests_are_coordinator_only_and_writes_are_not_replayed() {
         },
         FrontendRequest::ResolveGatekeeperEvent {
             event_id: "gk_one".into(),
-            decision_summary: crate::GatekeeperOutcome {
+            outcome: crate::GatekeeperOutcome {
                 situation: "A worker requested help.".into(),
                 decision: "repair".into(),
                 reason: "The recorded evidence supports this resolution.".into(),

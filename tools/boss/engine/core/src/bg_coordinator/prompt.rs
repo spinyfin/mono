@@ -255,7 +255,7 @@ pub fn compose_turn_prompt(
                  knows what earlier attempts missed.\n\
                  Single allowed mutation command:\n\
                  `boss gatekeeper resolve {id} --outcome ci-extra-attempt --grant <yes|no> [--focus \"<single-line diagnosis>\"] --summary-file scratch/outcome.json` \
-                 (or `--focus-file` / `--summary-file` under `scratch/`).",
+                 (or `--focus-file scratch/focus.txt` for the focus).",
                 id = event.id
             ),
             _ => unreachable!("checked is_ci_judgement()"),

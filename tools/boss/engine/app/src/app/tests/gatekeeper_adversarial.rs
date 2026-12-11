@@ -47,7 +47,7 @@ async fn request(state: &Arc<ServerState>, mut payload: Value) -> Value {
 }
 
 fn resolution(value: Value) -> Value {
-    json!({"type": "resolve_gatekeeper_event", "event_id": "gk_test", "decision_summary": {"situation":"A worker requested help.","decision":"Reviewed the worker evidence","reason":"The recorded evidence supports this resolution.","actions":["Applied the resolution."]}, "resolution": value})
+    json!({"type": "resolve_gatekeeper_event", "event_id": "gk_test", "outcome": {"situation":"A worker requested help.","decision":"Reviewed the worker evidence","reason":"The recorded evidence supports this resolution.","actions":["Applied the resolution."]}, "resolution": value})
 }
 
 fn question(state: &ServerState, item: &Task, answer_type: Value) -> String {

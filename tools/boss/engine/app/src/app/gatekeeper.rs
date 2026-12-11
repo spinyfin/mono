@@ -179,12 +179,10 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
             return;
         }
         FrontendRequest::ResolveGatekeeperEvent {
-            resolution,
-            decision_summary,
-            ..
+            resolution, outcome, ..
         } => ctx
             .work_db
-            .resolve_structured_gatekeeper_event(&binding, &decision_summary, resolution)
+            .resolve_structured_gatekeeper_event(&binding, &outcome, resolution)
             .map(|detail| FrontendEvent::GatekeeperEvent { detail }),
         FrontendRequest::TriageFollowupProposal { member_id, action, .. } => {
             if !ctx

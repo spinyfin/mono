@@ -244,9 +244,14 @@ impl WorkDb {
             .or_else(|| detail.get("classification"))
             .and_then(serde_json::Value::as_str)?;
         let classification: CiCoordinatorClassification = raw_class.parse().ok()?;
-        let reason = event
-            .decision_summary
-            .clone()
+        let reason = detail
+            .get("outcome")
+            .and_then(|o| o.get("reason"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned)
+            .or_else(|| event.decision_summary.clone())
             .or_else(|| {
                 detail
                     .get("summary")

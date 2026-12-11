@@ -228,7 +228,7 @@ fn parse_bool_choice(raw: &str, flag: &str) -> Result<bool, CliError> {
 
 impl ResolveArgs {
     fn request(self) -> Result<FrontendRequest, CliError> {
-        let decision_summary = match (self.summary, self.summary_file) {
+        let raw_outcome = match (self.summary, self.summary_file) {
             (Some(_), Some(_)) => {
                 return Err(CliError::usage("Pass either --summary or --summary-file, not both."));
             }
@@ -236,9 +236,9 @@ impl ResolveArgs {
             (None, Some(path)) => read_file(&path)?.trim().to_owned(),
             (None, None) => return Err(CliError::usage("Pass --summary or --summary-file.")),
         };
-        let decision_summary: boss_protocol::GatekeeperOutcome = serde_json::from_str(&decision_summary)
+        let outcome: boss_protocol::GatekeeperOutcome = serde_json::from_str(&raw_outcome)
             .map_err(|error| CliError::usage(format!("Invalid outcome JSON: {error}")))?;
-        decision_summary.validate().map_err(CliError::usage)?;
+        outcome.validate().map_err(CliError::usage)?;
         let resolution = match self.outcome {
             Outcome::Answer => {
                 let answer = self.answer.map(|value| match value.as_str() {
@@ -323,7 +323,7 @@ impl ResolveArgs {
         };
         Ok(FrontendRequest::ResolveGatekeeperEvent {
             event_id: self.event,
-            decision_summary,
+            outcome,
             resolution,
         })
     }
@@ -477,6 +477,8 @@ mod tests {
     use super::*;
     use clap::Parser;
 
+    const OUTCOME_JSON: &str = r#"{"situation":"A worker asked for help.","decision":"Repair the brief.","reason":"The brief was incomplete.","actions":["Updated the brief."]}"#;
+
     #[test]
     fn digest_reports_withdrawal_with_plain_reason_and_no_passthrough() {
         let event = boss_protocol::GatekeeperEvent::builder()
@@ -526,7 +528,7 @@ mod tests {
             "--outcome",
             "answer",
             "--summary",
-            r#"{"situation":"A worker asked for help.","decision":"Repair the brief.","reason":"The brief was incomplete.","actions":["Updated the brief."]}"#,
+            OUTCOME_JSON,
         ]) else {
             panic!("resolve")
         };
@@ -545,7 +547,7 @@ mod tests {
             "--outcome",
             "answer",
             "--summary",
-            r#"{"situation":"A worker asked for help.","decision":"Repair the brief.","reason":"The brief was incomplete.","actions":["Updated the brief."]}"#,
+            OUTCOME_JSON,
             "--answer",
             "yes",
         ]) else {
@@ -620,7 +622,7 @@ mod tests {
             "--outcome",
             "re-brief",
             "--summary",
-            r#"{"situation":"A worker asked for help.","decision":"Repair the brief.","reason":"The brief was incomplete.","actions":["Updated the brief."]}"#,
+            OUTCOME_JSON,
             "--brief-file",
             file.path().to_str().unwrap(),
         ]) else {
@@ -637,7 +639,7 @@ mod tests {
             "--outcome",
             "forward",
             "--summary",
-            r#"{"situation":"A worker asked for help.","decision":"Repair the brief.","reason":"The brief was incomplete.","actions":["Updated the brief."]}"#,
+            OUTCOME_JSON,
             "--question",
             "Continue?",
             "--explanation-file",
@@ -782,7 +784,7 @@ mod tests {
             "--classification",
             "infrastructure",
             "--summary",
-            r#"{"situation":"A worker asked for help.","decision":"Repair the brief.","reason":"The brief was incomplete.","actions":["Updated the brief."]}"#,
+            OUTCOME_JSON,
         ]) else {
             panic!("ci-classify")
         };
@@ -806,7 +808,7 @@ mod tests {
             "--refund",
             "yes",
             "--summary",
-            r#"{"situation":"A worker asked for help.","decision":"Repair the brief.","reason":"The brief was incomplete.","actions":["Updated the brief."]}"#,
+            OUTCOME_JSON,
         ]) else {
             panic!("ci-refund")
         };
@@ -830,7 +832,7 @@ mod tests {
             "--focus",
             "Linux-only: argv over 128 KiB in permissions_tests.rs:1274; pass the policy path instead of inlining it",
             "--summary",
-            r#"{"situation":"A worker asked for help.","decision":"Repair the brief.","reason":"The brief was incomplete.","actions":["Updated the brief."]}"#,
+            OUTCOME_JSON,
         ]) else {
             panic!("ci-extra-attempt")
         };
@@ -855,7 +857,7 @@ mod tests {
             "--grant",
             "yes",
             "--summary",
-            r#"{"situation":"A worker asked for help.","decision":"Repair the brief.","reason":"The brief was incomplete.","actions":["Updated the brief."]}"#,
+            OUTCOME_JSON,
         ]) else {
             panic!("ci-extra-attempt missing focus")
         };

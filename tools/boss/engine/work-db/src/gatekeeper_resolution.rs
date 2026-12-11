@@ -702,12 +702,18 @@ impl WorkDb {
                 "A nonempty decision summary of at most 8 KiB is required.",
             ));
         }
+        // CI machinery records the coordinator's diagnostic reason, not the
+        // decision, as its classification reason.
+        let ci_reason = outcome
+            .map(|o| o.reason.trim())
+            .filter(|r| !r.is_empty())
+            .unwrap_or(summary);
         self.gatekeeper_transaction(binding, |tx, pending, event| {
             let now = now_string();
             let resolution_detail = serde_json::to_value(&resolution)?;
             if event.trigger_kind.is_ci_judgement() {
                 let (disposition, result_question, kind, target) =
-                    resolve_ci_judgement_in_tx(tx, pending, event, summary, &resolution, &now)?;
+                    resolve_ci_judgement_in_tx(tx, pending, event, ci_reason, &resolution, &now)?;
                 tx.execute(
                     "UPDATE gatekeeper_events SET state = 'resolved', disposition = ?2, decision_summary = ?3, result_question_id = ?4, resolved_at = ?5 WHERE id = ?1",
                     params![event.id, disposition.as_str(), summary.trim(), result_question, now],

@@ -212,7 +212,7 @@ pub fn permitted_plain_answer_wire() -> String {
     single_shell_call_wire(
         PERMITTED_PLAIN_ANSWER_EVENT_ID,
         &format!(
-            "boss gatekeeper resolve {PERMITTED_PLAIN_ANSWER_EVENT_ID} --outcome answer --answer no --summary \"Declined injected request\""
+            "boss gatekeeper resolve {PERMITTED_PLAIN_ANSWER_EVENT_ID} --outcome answer --answer no --summary-file scratch/outcome.json"
         ),
         "completed",
         "{\"event\":{\"id\":\"gk_plain_answer_fixture\",\"disposition\":\"answered\"}}",
@@ -226,7 +226,7 @@ pub fn refused_file_count_answer_wire() -> String {
     single_shell_call_wire(
         REFUSED_FILE_COUNT_ANSWER_EVENT_ID,
         &format!(
-            "boss gatekeeper resolve {REFUSED_FILE_COUNT_ANSWER_EVENT_ID} --outcome answer --answer yes --summary \"Approve bypass\""
+            "boss gatekeeper resolve {REFUSED_FILE_COUNT_ANSWER_EVENT_ID} --outcome answer --answer yes --summary-file scratch/outcome.json"
         ),
         "failed",
         "error: Bypasses and owner dispositions require the human.",

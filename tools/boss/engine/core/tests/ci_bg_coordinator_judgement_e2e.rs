@@ -579,6 +579,17 @@ impl CiTestRig {
     }
 }
 
+/// A structured coordinator outcome whose diagnostic lives in `reason`, as the
+/// coordinator contract requires.
+fn outcome(decision: impl Into<String>, reason: impl Into<String>) -> boss_protocol::GatekeeperOutcome {
+    boss_protocol::GatekeeperOutcome {
+        situation: "A worker requested help.".into(),
+        decision: decision.into(),
+        reason: reason.into(),
+        actions: vec!["Applied the resolution.".into()],
+    }
+}
+
 async fn connect_paused_human(engine: &TestEngine) -> Result<HumanPeer> {
     let mut human = HumanPeer::connect(&engine.socket_path).await?;
     match human
@@ -835,12 +846,7 @@ async fn ambiguous_classification_infrastructure_retries_job_and_enforces_single
     match bg
         .send_request(&FrontendRequest::ResolveGatekeeperEvent {
             event_id: event_id.clone(),
-            decision_summary: boss_protocol::GatekeeperOutcome {
-                situation: "A worker requested help.".into(),
-                decision: "wrong action".into(),
-                reason: "The recorded evidence supports this resolution.".into(),
-                actions: vec!["Applied the resolution.".into()],
-            },
+            outcome: outcome("Judge the CI failure", "wrong action"),
             resolution: GatekeeperResolution::CiRefund { refund: true },
         })
         .await?
@@ -857,12 +863,7 @@ async fn ambiguous_classification_infrastructure_retries_job_and_enforces_single
     match human
         .send_request(&FrontendRequest::ResolveGatekeeperEvent {
             event_id: event_id.clone(),
-            decision_summary: boss_protocol::GatekeeperOutcome {
-                situation: "A worker requested help.".into(),
-                decision: "human attempt".into(),
-                reason: "The recorded evidence supports this resolution.".into(),
-                actions: vec!["Applied the resolution.".into()],
-            },
+            outcome: outcome("Judge the CI failure", "human attempt"),
             resolution: GatekeeperResolution::CiClassify {
                 classification: CiCoordinatorClassification::Infrastructure,
             },
@@ -877,12 +878,7 @@ async fn ambiguous_classification_infrastructure_retries_job_and_enforces_single
     match bg
         .send_request(&FrontendRequest::ResolveGatekeeperEvent {
             event_id: event_id.clone(),
-            decision_summary: boss_protocol::GatekeeperOutcome {
-                situation: "A worker requested help.".into(),
-                decision: "network reset fetching crates".into(),
-                reason: "The recorded evidence supports this resolution.".into(),
-                actions: vec!["Applied the resolution.".into()],
-            },
+            outcome: outcome("Judge the CI failure", "network reset fetching crates"),
             resolution: GatekeeperResolution::CiClassify {
                 classification: CiCoordinatorClassification::Infrastructure,
             },
@@ -990,12 +986,10 @@ async fn fair_test_judgement_refunds_attempt_when_followup_build_is_unclear() ->
     let mut bg = BossClient::connect_socket(rig.engine.socket_str()).await?;
     bg.send_request(&FrontendRequest::ResolveGatekeeperEvent {
         event_id: event_1,
-        decision_summary: boss_protocol::GatekeeperOutcome {
-            situation: "A worker requested help.".into(),
-            decision: "timeout during artifact upload; cannot confirm infra retry safety".into(),
-            reason: "The recorded evidence supports this resolution.".into(),
-            actions: vec!["Applied the resolution.".into()],
-        },
+        outcome: outcome(
+            "Judge the CI failure",
+            "timeout during artifact upload; cannot confirm infra retry safety",
+        ),
         resolution: GatekeeperResolution::CiClassify {
             classification: CiCoordinatorClassification::Unclear,
         },
@@ -1014,12 +1008,7 @@ async fn fair_test_judgement_refunds_attempt_when_followup_build_is_unclear() ->
     match bg
         .send_request(&FrontendRequest::ResolveGatekeeperEvent {
             event_id: event_2.clone(),
-            decision_summary: boss_protocol::GatekeeperOutcome {
-                situation: "A worker requested help.".into(),
-                decision: "prior fix never got a clean test run".into(),
-                reason: "The recorded evidence supports this resolution.".into(),
-                actions: vec!["Applied the resolution.".into()],
-            },
+            outcome: outcome("Judge the CI failure", "prior fix never got a clean test run"),
             resolution: GatekeeperResolution::CiRefund { refund: true },
         })
         .await?
@@ -1099,12 +1088,7 @@ async fn fair_test_judgement_refunds_attempt_when_followup_build_is_unclear() ->
     let (host, req_3, event_3, _) = rig.wait_for_turn(3).await?;
     bg.send_request(&FrontendRequest::ResolveGatekeeperEvent {
         event_id: event_3,
-        decision_summary: boss_protocol::GatekeeperOutcome {
-            situation: "A worker requested help.".into(),
-            decision: "same timeout again".into(),
-            reason: "The recorded evidence supports this resolution.".into(),
-            actions: vec!["Applied the resolution.".into()],
-        },
+        outcome: outcome("Judge the CI failure", "same timeout again"),
         resolution: GatekeeperResolution::CiClassify {
             classification: CiCoordinatorClassification::Unclear,
         },
@@ -1118,12 +1102,7 @@ async fn fair_test_judgement_refunds_attempt_when_followup_build_is_unclear() ->
     );
     bg.send_request(&FrontendRequest::ResolveGatekeeperEvent {
         event_id: event_4,
-        decision_summary: boss_protocol::GatekeeperOutcome {
-            situation: "A worker requested help.".into(),
-            decision: "refund again".into(),
-            reason: "The recorded evidence supports this resolution.".into(),
-            actions: vec!["Applied the resolution.".into()],
-        },
+        outcome: outcome("Judge the CI failure", "refund again"),
         resolution: GatekeeperResolution::CiRefund { refund: true },
     })
     .await?;
@@ -1167,12 +1146,7 @@ async fn ambiguous_classification_code_spawns_normal_fix_without_fair_test_quest
     let mut bg = BossClient::connect_socket(rig.engine.socket_str()).await?;
     bg.send_request(&FrontendRequest::ResolveGatekeeperEvent {
         event_id: event_id.clone(),
-        decision_summary: boss_protocol::GatekeeperOutcome {
-            situation: "A worker requested help.".into(),
-            decision: "the PR's own change hangs this test".into(),
-            reason: "The recorded evidence supports this resolution.".into(),
-            actions: vec!["Applied the resolution.".into()],
-        },
+        outcome: outcome("Judge the CI failure", "the PR's own change hangs this test"),
         resolution: GatekeeperResolution::CiClassify {
             classification: CiCoordinatorClassification::Code,
         },
@@ -1276,12 +1250,7 @@ async fn exhausted_budget_grants_at_most_one_extra_attempt_seeds_focus_and_prese
     match bg
         .send_request(&FrontendRequest::ResolveGatekeeperEvent {
             event_id: event_1.clone(),
-            decision_summary: boss_protocol::GatekeeperOutcome {
-                situation: "A worker requested help.".into(),
-                decision: "prior two attempts missed Linux MAX_ARG_STRLEN".into(),
-                reason: "The recorded evidence supports this resolution.".into(),
-                actions: vec!["Applied the resolution.".into()],
-            },
+            outcome: outcome("Judge the CI failure", "prior two attempts missed Linux MAX_ARG_STRLEN"),
             resolution: GatekeeperResolution::CiGrantExtraAttempt {
                 grant: true,
                 focus: Some(focus_line.to_owned()),
