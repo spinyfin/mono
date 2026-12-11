@@ -61,7 +61,7 @@ final class EngineClient: @unchecked Sendable {
         "comments_create", "comments_set_status", "comments_set_intent",
         "comments_dismiss", "comments_post_followup", "comments_update_anchor",
         "comments_approve_edit", "comments_dismiss_edit",
-        "set_setting", "set_feature_flag", "set_dispatch_paused",
+        "set_setting", "set_feature_flag", "set_experiment_state", "set_dispatch_paused",
         "set_driver_traffic_split", "set_offsite_backup", "set_product_editorial_rules",
         "set_product_external_tracker", "set_product_merge_mechanism", "set_host_enabled",
         "add_host", "remove_host", "add_host_tag", "remove_host_tag",

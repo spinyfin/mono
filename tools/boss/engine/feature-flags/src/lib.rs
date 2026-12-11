@@ -401,23 +401,52 @@ impl FeatureFlagsStore {
     /// the in-memory map is left unchanged so memory and disk stay in
     /// sync.
     pub fn set(&self, name: &str, enabled: bool) -> Result<()> {
-        if !REGISTRY.iter().any(|spec| spec.name == name) {
-            anyhow::bail!("unknown feature flag: {name}");
+        self.set_values(&[(name, enabled)])
+    }
+
+    /// Set the existing experiment flags in one persisted update. Lane and
+    /// prerequisite evaluation remains in `experiment_state`.
+    pub fn set_experiment_state(&self, name: &str, state: &str) -> Result<()> {
+        let spec = experiment_spec(name).ok_or_else(|| {
+            anyhow::anyhow!("Experiment {name} is not active. Closed experiments need a new version before restarting.")
+        })?;
+        let (enabled, split) = match state {
+            "off" => (false, false),
+            "split" if spec.splits => (true, true),
+            "all" => (true, false),
+            _ => anyhow::bail!("Choose Off, A/B, or On; A/B requires an experiment with a split flag."),
+        };
+        if spec.splits {
+            self.set_values(&[(name, enabled), (&format!("{name}_ab_split"), split)])
+        } else {
+            self.set_values(&[(name, enabled)])
+        }
+    }
+
+    fn set_values(&self, values: &[(&str, bool)]) -> Result<()> {
+        for (name, _) in values {
+            if !REGISTRY.iter().any(|spec| spec.name == *name) {
+                anyhow::bail!("unknown feature flag: {name}");
+            }
         }
         let mut guard = self.state.lock().expect("feature-flags lock poisoned");
         let mut proposed = guard.clone();
-        proposed.insert(name.to_owned(), enabled);
+        for (name, enabled) in values {
+            proposed.insert((*name).to_owned(), *enabled);
+        }
         self.write_map_to_disk(&proposed)?;
-        let default = REGISTRY
-            .iter()
-            .find(|spec| spec.name == name)
-            .is_some_and(|spec| spec.default_enabled);
-        if guard.get(name).copied().unwrap_or(default) != enabled {
-            let mut generations = self
-                .generations
-                .lock()
-                .expect("feature-flags generations lock poisoned");
-            *generations.entry(name.to_owned()).or_default() += 1;
+        let mut generations = self
+            .generations
+            .lock()
+            .expect("feature-flags generations lock poisoned");
+        for (name, enabled) in values {
+            let default = REGISTRY
+                .iter()
+                .find(|spec| spec.name == *name)
+                .is_some_and(|spec| spec.default_enabled);
+            if guard.get(*name).copied().unwrap_or(default) != *enabled {
+                *generations.entry((*name).to_owned()).or_default() += 1;
+            }
         }
         *guard = proposed;
         Ok(())

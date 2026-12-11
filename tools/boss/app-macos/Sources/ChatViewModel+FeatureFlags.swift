@@ -1,6 +1,10 @@
 import Foundation
 
 extension ChatViewModel {
+    func setExperimentState(name: String, state: String) {
+        _ = engine.sendLine(["type": "set_experiment_state", "name": name, "state": state])
+    }
+
     var isFlagCleanupEnabled: Bool {
         engineSettings.first { $0.key == "coordinator.direct_developer_mode" }?.enabled == true
     }

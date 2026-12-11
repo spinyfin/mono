@@ -3,6 +3,29 @@ import XCTest
 
 final class FeatureFlagFilterTests: XCTestCase {
     @MainActor
+    func testExperimentPairIsOneItemEvenWhenOnlySplitMatches() {
+        let pair = BossFeatureFlagsCapture.fixtureFlags.filter { $0.name.hasPrefix("ci_fix_standard_tier") }
+        let experiments = [ExperimentListEntry(key: "ci_fix_standard_tier", state: "split")]
+        XCTAssertEqual(FeatureFlagFilter.items(pair, experiments: experiments,
+                                             query: .init(text: "ab_split")).map(\.name), ["ci_fix_standard_tier"])
+        XCTAssertEqual(FeatureFlagFilter.items(flags, experiments: [], query: .init()), flags)
+        let flag = FeatureFlag(name: "ci_fix_standard_tier", description: "", category: "experiments",
+                               defaultEnabled: false, enabled: true, capabilityPresent: nil)
+        XCTAssertEqual(FeatureFlagExperimentState.selection(flag: flag, flags: pair), "split")
+        let off = FeatureFlag(name: flag.name, description: flag.description, category: flag.category,
+                              defaultEnabled: false, enabled: false, capabilityPresent: nil)
+        XCTAssertEqual(FeatureFlagExperimentState.selection(flag: off, flags: pair), "off")
+        XCTAssertEqual(FeatureFlagExperimentState.selection(flag: flag, flags: [flag]), "all")
+    }
+
+    func testEffectiveExperimentStatusExplainsHeldAndWaiting() {
+        XCTAssertEqual(FeatureFlagExperimentState.status(.init(key: "example", state: "held", heldBy: "other")),
+                       "held by other")
+        XCTAssertEqual(FeatureFlagExperimentState.status(.init(key: "example", state: "waiting", waitingOn: ["token_experiments"])),
+                       "waiting on token_experiments")
+    }
+
+    @MainActor
     func testCleanupRepliesAndErrorsBelongToTheirRequest() {
         let model = ChatViewModel(socketPath: "/tmp/boss-cleanup-replies-\(UUID().uuidString).sock")
         model.flagCleanupRequests["cleanup-request"] = "editorial_controls"

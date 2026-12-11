@@ -127,6 +127,17 @@ enum FeatureFlagFilter {
         flags.filter { matches($0, query: query) }
     }
 
+    /// Filter the pair as one item: a split-only match still reveals its experiment.
+    static func items(_ flags: [FeatureFlag], experiments: [ExperimentListEntry], query: Query) -> [FeatureFlag] {
+        let matched = Set(matching(flags, query: query).map { flag in
+            FlagCleanupPreview.experimentKey(forSplitFlag: flag.name, experiments: experiments) ?? flag.name
+        })
+        return flags.filter {
+            FlagCleanupPreview.experimentKey(forSplitFlag: $0.name, experiments: experiments) == nil
+                && matched.contains($0.name)
+        }
+    }
+
     /// Header caption. Unfiltered keeps `"57 flags"`; a live filter
     /// becomes `"3 of 57 flags"`.
     static func countLabel(matched: Int, total: Int, filterActive: Bool) -> String {

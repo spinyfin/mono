@@ -27,7 +27,11 @@ struct FlagCleanupPreview: Equatable {
     }
 
     static func showsButton(name: String, developmentMode: Bool, experiments: [ExperimentListEntry]) -> Bool {
-        developmentMode && !experiments.contains { $0.splits && name == "\($0.key)_ab_split" }
+        developmentMode && experimentKey(forSplitFlag: name, experiments: experiments) == nil
+    }
+
+    static func experimentKey(forSplitFlag name: String, experiments: [ExperimentListEntry]) -> String? {
+        experiments.first { $0.splits && name == "\($0.key)_ab_split" }?.key
     }
 }
 

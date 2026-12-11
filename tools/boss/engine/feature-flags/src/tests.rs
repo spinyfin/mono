@@ -522,3 +522,43 @@ pub(crate) fn store() -> (tempfile::TempDir, FeatureFlagsStore) {
     store.load().unwrap();
     (tmp, store)
 }
+
+#[test]
+fn experiment_control_persists_each_pair_and_preserves_plain_flags() {
+    let tmp = TempDir::new().unwrap();
+    let store = make_store(&tmp);
+    store.set("editorial_controls", true).unwrap();
+    for (state, expected) in [("off", (false, false)), ("split", (true, true)), ("all", (true, false))] {
+        store.set_experiment_state("containing_project_slim", state).unwrap();
+        let reloaded = FeatureFlagsStore::new(store.path().to_owned());
+        reloaded.load().unwrap();
+        assert_eq!(
+            (
+                reloaded.is_enabled("containing_project_slim"),
+                reloaded.is_enabled("containing_project_slim_ab_split")
+            ),
+            expected
+        );
+        assert!(reloaded.is_enabled("editorial_controls"));
+    }
+    assert!(
+        store
+            .set_experiment_state("ci_as_build", "split")
+            .unwrap_err()
+            .to_string()
+            .contains("new version")
+    );
+}
+
+#[test]
+fn experiment_control_failed_persistence_changes_neither_flag() {
+    let tmp = TempDir::new().unwrap();
+    let store = make_store(&tmp);
+    store.set_experiment_state("containing_project_slim", "off").unwrap();
+    std::fs::remove_file(store.path()).unwrap();
+    std::fs::create_dir(store.path()).unwrap();
+    assert!(store.set_experiment_state("containing_project_slim", "split").is_err());
+    assert!(!store.is_enabled("containing_project_slim"));
+    assert!(!store.is_enabled("containing_project_slim_ab_split"));
+    assert!(store.set_experiment_state("editorial_controls", "all").is_err());
+}

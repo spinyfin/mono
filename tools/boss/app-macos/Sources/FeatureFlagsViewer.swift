@@ -128,17 +128,22 @@ struct FeatureFlagsViewer: View {
     /// Flags grouped by category after the live filter. Order is the
     /// registry's first-seen category order, unchanged by refresh.
     private var groupedFlags: [(String, [FeatureFlag])] {
-        FeatureFlagFilter.grouped(chatModel.featureFlags, query: query)
+        FeatureFlagFilter.grouped(visibleItems, query: FeatureFlagFilter.Query())
+    }
+
+    private var visibleItems: [FeatureFlag] {
+        FeatureFlagFilter.items(chatModel.featureFlags, experiments: chatModel.featureFlagExperiments, query: query)
     }
 
     private var matchedEngineCount: Int {
-        FeatureFlagFilter.matching(chatModel.featureFlags, query: query).count
+        visibleItems.count
     }
 
     private var countLabel: String {
         FeatureFlagFilter.countLabel(
             matched: matchedEngineCount,
-            total: chatModel.featureFlags.count,
+            total: FeatureFlagFilter.items(chatModel.featureFlags, experiments: chatModel.featureFlagExperiments,
+                                           query: FeatureFlagFilter.Query()).count,
             filterActive: query.isActive
         )
     }
@@ -261,6 +266,21 @@ private struct AppFeatureFlagsSection: View {
 }
 
 enum FeatureFlagExperimentState {
+    static func selection(flag: FeatureFlag, flags: [FeatureFlag]) -> String {
+        guard flag.enabled else { return "off" }
+        return flags.first { $0.name == "\(flag.name)_ab_split" }?.enabled == true ? "split" : "all"
+    }
+
+    static func status(_ entry: ExperimentListEntry) -> String {
+        switch entry.state {
+        case "held": return "held by \(entry.heldBy ?? "another experiment")"
+        case "waiting": return "waiting on \(entry.waitingOn.joined(separator: ", "))"
+        case "split": return "A/B · eligible work is split"
+        case "all": return "On · all eligible work receives treatment"
+        default: return "Off · no work receives treatment"
+        }
+    }
+
     /// Badge for an experiment flag that is on but inert because another
     /// experiment in its lane is splitting traffic.
     static func heldByBadge(flagName: String, experiments: [ExperimentListEntry]) -> String? {
@@ -304,6 +324,14 @@ private struct FeatureFlagSection: View {
 }
 
 private struct FeatureFlagRow: View {
+    @EnvironmentObject private var chatModel: ChatViewModel
+
+    private var experiment: ExperimentListEntry? { experiments.first { $0.key == flag.name } }
+    private var isOverridden: Bool {
+        flag.enabled != flag.defaultEnabled || (experiment?.splits == true && chatModel.featureFlags.contains {
+            $0.name == "\(flag.name)_ab_split" && $0.enabled != $0.defaultEnabled
+        })
+    }
     let flag: FeatureFlag
     let experiments: [ExperimentListEntry]
     let onToggle: (Bool) -> Void
@@ -315,7 +343,7 @@ private struct FeatureFlagRow: View {
                     Text(flag.name)
                         .font(.system(.body, design: .monospaced).weight(.semibold))
                         .textSelection(.enabled)
-                    if flag.enabled != flag.defaultEnabled {
+                    if isOverridden {
                         Text("override")
                             .font(.caption2.weight(.semibold))
                             .padding(.horizontal, 6)
@@ -325,21 +353,6 @@ private struct FeatureFlagRow: View {
                                     .fill(Color.accentColor.opacity(0.2))
                             )
                             .foregroundStyle(Color.accentColor)
-                    }
-                    if let heldBy = FeatureFlagExperimentState.heldByBadge(
-                        flagName: flag.name,
-                        experiments: experiments
-                    ) {
-                        Text(heldBy)
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(Color.orange.opacity(0.2))
-                            )
-                            .foregroundStyle(Color.orange)
-                            .help("This experiment is on, but another experiment in its lane is splitting traffic, so it records no arms.")
                     }
                     if flag.enabled, flag.capabilityPresent == false {
                         Text("capability absent")
@@ -358,19 +371,42 @@ private struct FeatureFlagRow: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                if let experiment {
+                    Text("Lane: \(experiment.lane ?? "independent") · \(FeatureFlagExperimentState.status(experiment))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("Closed experiments require a new version before restarting with a changed basis.")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
                 Text("default: \(flag.defaultEnabled ? "ON" : "OFF")")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
             Spacer(minLength: 8)
             FlagCleanupButton(name: flag.name)
-            Toggle("", isOn: Binding(
-                get: { flag.enabled },
-                set: { newValue in onToggle(newValue) }
-            ))
-            .labelsHidden()
-            .toggleStyle(.switch)
-            .padding(.top, 2)
+            if let experiment {
+                Picker("Experiment state", selection: Binding(
+                    get: { FeatureFlagExperimentState.selection(flag: flag, flags: chatModel.featureFlags) },
+                    set: { chatModel.setExperimentState(name: flag.name, state: $0) }
+                )) {
+                    Text("Off").tag("off")
+                    if experiment.splits { Text("A/B").tag("split") }
+                    Text("On").tag("all")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 156)
+                .help("Off: no treatment. A/B: split eligible work. On: treat all eligible work.")
+            } else {
+                Toggle("", isOn: Binding(
+                    get: { flag.enabled },
+                    set: { newValue in onToggle(newValue) }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .padding(.top, 2)
+            }
         }
         .padding(12)
     }

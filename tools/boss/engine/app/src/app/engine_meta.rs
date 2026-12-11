@@ -286,6 +286,26 @@ pub(super) async fn handle_list_feature_flags(ctx: Dispatch, req: FrontendReques
 /// macOS Feature Flags pane, which predates the `source` field.
 const DEFAULT_FLAG_CHANGE_SOURCE: &str = "macos-app";
 
+pub(super) async fn handle_set_experiment_state(ctx: Dispatch, req: FrontendRequest) {
+    let FrontendRequest::SetExperimentState { name, state } = req else {
+        unreachable!()
+    };
+    match ctx.server_state.feature_flags.set_experiment_state(&name, &state) {
+        Ok(()) => {
+            tracing::info!(experiment = %name, state = %state, source = "macos-app", "feature-flags: experiment state set");
+            send_response(
+                &ctx.sink,
+                &ctx.request_id,
+                FrontendEvent::FeatureFlagsList {
+                    flags: feature_flags_snapshot_to_wire(&ctx.server_state),
+                    experiments: experiment_listings_to_wire(&ctx.server_state),
+                },
+            );
+        }
+        Err(err) => send_work_error(&ctx.sink, &ctx.request_id, &err),
+    }
+}
+
 pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         server_state,
