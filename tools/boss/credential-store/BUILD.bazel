@@ -1,0 +1,35 @@
+load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "credential-store",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_credential_store",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    # Minimal visibility: the native implementation and the GitHub credential
+    # consumers are the only crates that may name this contract.
+    visibility = [
+        "//tools/boss/github_tracker:__pkg__",
+        "//tools/boss/keychain:__pkg__",
+    ],
+    deps = all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "credential-store_test",
+    size = "small",
+    crate = ":credential-store",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = all_crate_deps(
+        normal = True,
+        normal_dev = True,
+    ),
+)

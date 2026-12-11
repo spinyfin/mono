@@ -10,8 +10,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 
 use async_trait::async_trait;
+use boss_credential_store::CredentialStore;
 use thiserror::Error;
 use tokio::process::Command;
 
@@ -164,6 +166,15 @@ impl KeychainOAuthResolver {
         }
     }
 
+    /// Creates a resolver directly over the lower-level credential contract.
+    ///
+    /// The OAuth-specific serialization stays in [`KeychainTokenStore`]; this
+    /// constructor lets the composition root supply a native store without
+    /// exposing its implementation to credential-resolution policy.
+    pub fn from_credential_store(store: Arc<dyn CredentialStore>) -> Self {
+        Self::new(KeychainTokenStore::from_shared(store))
+    }
+
     /// Test constructor: supply a custom fallback resolver (e.g. one pointing
     /// at a fake `gh` binary).
     #[cfg(test)]
@@ -203,6 +214,8 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
+
+    use boss_credential_store::CredentialStoreError;
 
     use crate::github_oauth::{FakeStore, KeychainTokenStore, TokenRecord};
 
@@ -285,6 +298,22 @@ mod tests {
         }
     }
 
+    struct FailingStore;
+
+    impl CredentialStore for FailingStore {
+        fn get_raw(&self) -> Result<Option<String>, CredentialStoreError> {
+            Err(CredentialStoreError::new("keychain unavailable"))
+        }
+
+        fn set_raw(&self, _value: &str) -> Result<(), CredentialStoreError> {
+            Err(CredentialStoreError::new("keychain unavailable"))
+        }
+
+        fn delete_raw(&self) -> Result<(), CredentialStoreError> {
+            Err(CredentialStoreError::new("keychain unavailable"))
+        }
+    }
+
     #[tokio::test]
     async fn keychain_resolver_returns_stored_token_when_present() {
         let store = KeychainTokenStore::with_backend(FakeStore::prefilled(&sample_record()));
@@ -307,6 +336,30 @@ mod tests {
             .await
             .expect("should succeed");
         assert_eq!(cred.token, ""); // ambient credential
+    }
+
+    #[tokio::test]
+    async fn keychain_resolver_falls_back_when_credential_store_errors() {
+        let fake_gh = make_fake_gh("exit 0");
+        let store = KeychainTokenStore::from_shared(Arc::new(FailingStore));
+        let fallback = GhAuthStatusResolver::with_gh_binary(&*fake_gh);
+        let resolver = KeychainOAuthResolver::with_fallback(store, fallback);
+        let cred = resolver
+            .resolve("github", &serde_json::Value::Null)
+            .await
+            .expect("a storage error must not block the gh fallback");
+        assert_eq!(cred.token, "");
+    }
+
+    #[tokio::test]
+    async fn keychain_resolver_can_be_built_directly_from_contract() {
+        let store: Arc<dyn CredentialStore> = Arc::new(FakeStore::prefilled(&sample_record()));
+        let resolver = KeychainOAuthResolver::from_credential_store(store);
+        let cred = resolver
+            .resolve("github", &serde_json::Value::Null)
+            .await
+            .expect("should succeed");
+        assert_eq!(cred.token, "gho_resolver_test_token");
     }
 
     #[tokio::test]

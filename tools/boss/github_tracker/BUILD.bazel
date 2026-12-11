@@ -18,10 +18,10 @@ rust_library(
         "//tools/boss/engine/core:__pkg__",
     ],
     deps = [
+        "//tools/boss/credential-store",
         "//tools/boss/engine/task-scope",
         "//tools/boss/engine/utils",
         "//tools/boss/github",
-        "//tools/boss/keychain",
         "//tools/boss/protocol",
     ] + all_crate_deps(normal = True),
 )
@@ -42,10 +42,10 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
+        "//tools/boss/credential-store",
         "//tools/boss/engine/task-scope",
         "//tools/boss/engine/utils",
         "//tools/boss/github",
-        "//tools/boss/keychain",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         normal = True,

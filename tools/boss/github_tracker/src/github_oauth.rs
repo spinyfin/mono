@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, watch};
 use tokio::time::sleep;
 
+use boss_credential_store::{CredentialStore, CredentialStoreError};
 use boss_protocol::{GitHubAuthStateDto, OrgAuthState, Product};
 
 use crate::github::GitHubConfig;
@@ -975,52 +976,51 @@ fn unix_now() -> i64 {
 // ── KeychainTokenStore ────────────────────────────────────────────────────────
 
 /// OS keychain coordinates for the stored OAuth token.
-pub(crate) const KEYCHAIN_SERVICE: &str = "dev.spinyfin.boss.github";
-pub(crate) const KEYCHAIN_ACCOUNT: &str = "oauth-user-token@github.com";
-const FILE_FALLBACK_NAME: &str = "github-oauth-token";
+///
+/// Public so the app composition root can construct the native store and
+/// inject it into [`KeychainTokenStore`]. The native keychain dependency must
+/// stay out of this crate's compile graph.
+pub const KEYCHAIN_SERVICE: &str = "dev.spinyfin.boss.github";
+pub const KEYCHAIN_ACCOUNT: &str = "oauth-user-token@github.com";
+pub const FILE_FALLBACK_NAME: &str = "github-oauth-token";
 
 /// Error type for [`KeychainTokenStore`] operations.
 #[derive(Debug, thiserror::Error)]
 pub enum TokenStoreError {
     #[error("keychain error: {0}")]
-    Keychain(#[from] boss_keychain::TokenStoreError),
+    Keychain(#[from] CredentialStoreError),
     #[error("token record (de)serialization failed: {0}")]
     Json(#[from] serde_json::Error),
 }
 
-/// Stores and retrieves a [`TokenRecord`] in the OS keychain.
+/// Stores and retrieves a [`TokenRecord`] in the configured credential store.
 ///
 /// The value at rest is a JSON blob serialised from / into [`TokenRecord`].
-/// The backend selection (macOS Data Protection Keychain vs. dev-build file
-/// fallback vs. plain `keyring` elsewhere) lives in [`boss_keychain`], shared
-/// with `boss-trunk-auth`. Production code constructs this with
-/// [`KeychainTokenStore::new`]; tests supply a [`FakeStore`] via
-/// [`KeychainTokenStore::with_backend`].
+/// The store is the lower-level [`CredentialStore`] contract; native
+/// construction (macOS Data Protection Keychain vs. dev-build file fallback vs.
+/// plain `keyring` elsewhere) lives in the app composition root. Production
+/// code constructs this with [`KeychainTokenStore::new`]; tests supply a
+/// [`FakeStore`] via [`KeychainTokenStore::with_backend`].
 pub struct KeychainTokenStore {
-    inner: boss_keychain::KeychainStore,
-}
-
-impl Default for KeychainTokenStore {
-    fn default() -> Self {
-        Self::new()
-    }
+    inner: Arc<dyn CredentialStore>,
 }
 
 impl KeychainTokenStore {
-    /// Creates a store backed by the platform's native credential store.
-    pub fn new() -> Self {
-        Self {
-            inner: boss_keychain::KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, FILE_FALLBACK_NAME),
-        }
+    /// Creates a token store over a caller-supplied credential store.
+    pub fn new(store: impl CredentialStore + 'static) -> Self {
+        Self { inner: Arc::new(store) }
+    }
+
+    /// Creates a token store over an already shared credential store.
+    pub fn from_shared(store: Arc<dyn CredentialStore>) -> Self {
+        Self { inner: store }
     }
 
     /// Creates a store backed by the given test fake.  Only available in
     /// `#[cfg(test)]` builds.
     #[cfg(test)]
-    pub(crate) fn with_backend(backend: impl boss_keychain::KeystoreBackend + 'static) -> Self {
-        Self {
-            inner: boss_keychain::KeychainStore::with_backend(backend),
-        }
+    pub(crate) fn with_backend(backend: impl CredentialStore + 'static) -> Self {
+        Self::new(backend)
     }
 
     /// Returns the stored [`TokenRecord`], or `None` if no token is present.
@@ -1031,22 +1031,23 @@ impl KeychainTokenStore {
         }
     }
 
-    /// Persists a [`TokenRecord`] in the keychain, overwriting any prior value.
+    /// Persists a [`TokenRecord`] in the credential store, overwriting any prior value.
     pub fn set(&self, record: &TokenRecord) -> Result<(), TokenStoreError> {
         let s = serde_json::to_string(record)?;
-        Ok(self.inner.set_raw(&s)?)
+        self.inner.set_raw(&s)?;
+        Ok(())
     }
 
     /// Removes the stored token.  A no-op if none is present.
     pub fn delete(&self) -> Result<(), TokenStoreError> {
-        Ok(self.inner.delete_raw()?)
+        self.inner.delete_raw()?;
+        Ok(())
     }
 }
 
 // ── FakeStore (test-only) ─────────────────────────────────────────────────────
 
-/// In-memory [`boss_keychain::KeystoreBackend`] for tests.  Never touches the
-/// real keychain.
+/// In-memory [`CredentialStore`] for tests.  Never touches the real keychain.
 #[cfg(test)]
 pub(crate) struct FakeStore(std::sync::Mutex<Option<String>>);
 
@@ -1063,17 +1064,17 @@ impl FakeStore {
 }
 
 #[cfg(test)]
-impl boss_keychain::KeystoreBackend for FakeStore {
-    fn get_raw(&self) -> Result<Option<String>, boss_keychain::TokenStoreError> {
+impl CredentialStore for FakeStore {
+    fn get_raw(&self) -> Result<Option<String>, CredentialStoreError> {
         Ok(self.0.lock().unwrap().clone())
     }
 
-    fn set_raw(&self, value: &str) -> Result<(), boss_keychain::TokenStoreError> {
+    fn set_raw(&self, value: &str) -> Result<(), CredentialStoreError> {
         *self.0.lock().unwrap() = Some(value.to_owned());
         Ok(())
     }
 
-    fn delete_raw(&self) -> Result<(), boss_keychain::TokenStoreError> {
+    fn delete_raw(&self) -> Result<(), CredentialStoreError> {
         *self.0.lock().unwrap() = None;
         Ok(())
     }

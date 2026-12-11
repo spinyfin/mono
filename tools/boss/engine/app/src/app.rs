@@ -36,7 +36,8 @@ use boss_engine_runtime::events_socket::{bind_events_socket, peer_pid};
 use boss_engine_runtime::external_tracker::WorkDbOrgStateSink;
 use boss_engine_runtime::external_tracker::auth_forwarder::run_auth_forwarder;
 use boss_engine_runtime::external_tracker::github_oauth::{
-    DeviceFlow, GitHubAuthController, GitHubAuthState, KeychainTokenStore, probe_and_record_org_state,
+    DeviceFlow, FILE_FALLBACK_NAME, GitHubAuthController, GitHubAuthState, KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE,
+    KeychainTokenStore, probe_and_record_org_state,
 };
 use boss_engine_runtime::host_adapter::LocalHostAdapter;
 use boss_engine_runtime::ipc_log::IpcLogger;
@@ -67,6 +68,19 @@ use tokio::time::{Duration, timeout};
 /// An unacknowledged detach retains a terminal execution's pool claim until
 /// the claim sweep can reconcile it.
 const PANE_RELEASE_ACK_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Builds the GitHub OAuth token store over the native OS credential store.
+///
+/// Native keychain construction lives in the app composition root so the
+/// runtime's GitHub tracker depends only on the `credential-store` contract.
+/// App remains a native consumer for this cut.
+fn native_github_oauth_token_store() -> KeychainTokenStore {
+    KeychainTokenStore::new(boss_keychain::KeychainStore::new(
+        KEYCHAIN_SERVICE,
+        KEYCHAIN_ACCOUNT,
+        FILE_FALLBACK_NAME,
+    ))
+}
 
 mod agent_launch_guard;
 mod app_session;
@@ -1505,7 +1519,7 @@ impl ServerState {
         // any persisted token at boot and pushes state transitions to the app.
         let (github_auth_controller, _github_auth_rx) = GitHubAuthController::with_store(
             DeviceFlow::production(github_auth::github_oauth_http_client()),
-            Arc::new(KeychainTokenStore::new()),
+            Arc::new(native_github_oauth_token_store()),
         );
         let github_auth_for_state = Arc::new(github_auth_controller);
 
@@ -1541,7 +1555,7 @@ impl ServerState {
             dyn boss_engine_runtime::external_tracker::credentials::TrackerCredentialResolver,
         > = Arc::new(
             boss_engine_runtime::external_tracker::credentials::KeychainOAuthResolver::new(
-                boss_engine_runtime::external_tracker::github_oauth::KeychainTokenStore::new(),
+                native_github_oauth_token_store(),
             ),
         );
         let ci_probe: Arc<dyn MergeProbe> = merge_probe_override.unwrap_or_else(|| Arc::new(CommandMergeProbe::new()));
