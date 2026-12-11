@@ -17,6 +17,9 @@ use syn::{
 // matches this SDK. The path is relative to this source file.
 const WIT_CONTENT: &str = include_str!("../../wit/check.wit");
 
+#[cfg(test)]
+mod tests;
+
 // ---------------------------------------------------------------------------
 // #[check] attribute macro
 // ---------------------------------------------------------------------------
