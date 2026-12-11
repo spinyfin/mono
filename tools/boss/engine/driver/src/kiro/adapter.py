@@ -663,7 +663,8 @@ def canonicalise_permission_request(payload, policy):
             fail_closed("PermissionRequest is missing permission metadata")
         cap = perm.get("capability")
         resource = perm.get("resource")
-        if cap != expected_cap:
+        cwd_read = not PRE_TOOL_USE_DENY_ONLY and native_tool == "execute_bash" and cap == "fs_read"
+        if cap != expected_cap and not cwd_read:
             fail_closed("tool %r reported capability %r, expected %r" % (native_tool, cap, expected_cap))
         if not isinstance(resource, str) or not resource.strip():
             fail_closed("PermissionRequest permission.resource must be a non-empty string")
@@ -731,15 +732,28 @@ def canonicalise_permission_request(payload, policy):
         cmd = args.get("command")
         if not isinstance(cmd, str) or not cmd.strip():
             fail_closed("execute_bash requires a non-empty string command")
-        if resource and resource != cmd:
+        if cap == "shell" and resource and resource != cmd:
             fail_closed("execute_bash permission.resource differs from tool_input.command")
         arg_cwd = args.get("cwd")
         if arg_cwd is not None:
             if not isinstance(arg_cwd, str) or not arg_cwd.strip():
                 fail_closed("execute_bash cwd must be a non-empty string when provided")
+            if "$" in arg_cwd or re.match(r"^~[^/]", arg_cwd):
+                fail_closed("unexpanded variable or user-tilde in execute_bash cwd")
             resolved_cwds = resolve_candidate_forms(arg_cwd, policy, payload_cwd)
             effective_cwd = resolved_cwds[0]
-            effective_paths.append(arg_cwd)
+            effective_paths.extend(resolved_cwds)
+        if cap == "fs_read":
+            # KAS asks to read the explicit cwd before executing the command.
+            # Its resource is relative to the session cwd, not the new cwd.
+            if arg_cwd is None:
+                fail_closed("execute_bash fs_read requires an explicit cwd")
+            if "$" in resource or re.match(r"^~[^/]", resource):
+                fail_closed("unexpanded variable or user-tilde in execute_bash fs_read resource")
+            resource_forms = resolve_candidate_forms(resource, policy, payload_cwd)
+            if set(resource_forms) != set(resolved_cwds):
+                fail_closed("execute_bash fs_read resource differs from tool_input.cwd")
+            effective_paths.extend(resource_forms)
         tool_input["command"] = cmd
         tool_input["cwd"] = effective_cwd
 
@@ -1044,7 +1058,7 @@ def structural_reason(native_tool, cap, effective_paths, canonical, policy):
             if not all(is_within_any(f, [ws]) for f in forms):
                 return "%s workers may only read inside the workspace (%s)" % (worker_kind, ws)
 
-    if cap == "shell":
+    if native_tool == "execute_bash":
         cmd = canonical["tool_input"]["command"]
         reason = inspect_shell_command(cmd, policy, worker_kind, cwd)
         if reason:
@@ -1142,7 +1156,7 @@ def authorize(payload, policy):
     run_guards(policy, canonical)
 
     if policy["approval"] == "deny_unless_prior_grant":
-        if cap == "shell":
+        if native_tool == "execute_bash":
             cmd = canonical["tool_input"]["command"]
             if not command_grant_covers(cmd, policy["command_grants"], policy):
                 emit_deny(

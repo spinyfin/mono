@@ -94,6 +94,95 @@ fn pr_payload(cwd: &Path, tool_name: &str, capability: &str, resource: &str, too
 }
 
 #[tokio::test]
+async fn shell_cwd_read_requires_matching_operands_and_preserves_shell_authorization() {
+    let fx = KiroTestFixture::new(None, true);
+    let driver = KiroDriver::default();
+    let ws = fs::canonicalize(&fx.workspace).unwrap();
+    let subdir = ws.join("tools/boss/app-macos");
+    fs::create_dir_all(&subdir).unwrap();
+    // Captured from CLI 3.8.2 / KAS 0.66.145, with only session and root sanitized.
+    let mut captured: Value = serde_json::from_str(include_str!("testdata/cwd-permission-3.8.2.json")).unwrap();
+    captured["cwd"] = json!(ws);
+    captured["tool_input"]["cwd"] = json!(subdir);
+
+    for kind in [
+        WorkerKind::Standard,
+        WorkerKind::Reviewer,
+        WorkerKind::Triage,
+        WorkerKind::ReviewGuide,
+    ] {
+        let run_id = format!("cwd-read-{kind:?}");
+        let state = driver
+            .provision_workspace(&ws, "brief", &run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
+        let input = fx.permission_input(&run_id, kind, false);
+        driver.write_permission_config(&input, &ws).await.unwrap();
+        let mut captured = captured.clone();
+        if kind == WorkerKind::ReviewGuide {
+            captured["tool_input"]["command"] = json!("cat AGENTS.md");
+        }
+
+        for cwd in [json!(subdir), json!("tools/boss/app-macos")] {
+            let mut request = captured.clone();
+            request["tool_input"]["cwd"] = cwd;
+            let (behavior, message) = invoke_json(&runtime.control_dir, &request, &[]);
+            assert_eq!(behavior, "allow", "{kind:?}: {message}");
+        }
+        let mut root = captured.clone();
+        root["tool_input"]["cwd"] = json!(ws);
+        root["permission"]["resource"] = json!(".");
+        assert_eq!(invoke_json(&runtime.control_dir, &root, &[]).0, "allow");
+
+        for command in ["sudo -n true", "cat ~/.kiro/settings"] {
+            let mut denied = captured.clone();
+            denied["tool_input"]["command"] = json!(command);
+            assert_eq!(invoke_json(&runtime.control_dir, &denied, &[]).0, "deny", "{command}");
+        }
+        for path in [runtime.kiro_home.clone(), runtime.control_dir.clone()] {
+            let mut denied = captured.clone();
+            denied["tool_input"]["cwd"] = json!(path);
+            denied["permission"]["resource"] = json!(path);
+            assert_eq!(invoke_json(&runtime.control_dir, &denied, &[]).0, "deny");
+        }
+        let linked = ws.join(format!("protected-{kind:?}"));
+        std::os::unix::fs::symlink(&runtime.kiro_home, &linked).unwrap();
+        let mut denied = captured.clone();
+        denied["tool_input"]["cwd"] = json!(linked);
+        denied["permission"]["resource"] = json!(linked);
+        assert_eq!(invoke_json(&runtime.control_dir, &denied, &[]).0, "deny");
+        for bad_cwd in [Value::Null, json!(""), json!(42), json!("$PWD"), json!("~other")] {
+            let mut denied = captured.clone();
+            denied["tool_input"]["cwd"] = bad_cwd;
+            assert_eq!(invoke_json(&runtime.control_dir, &denied, &[]).0, "deny");
+        }
+        for resource in [json!("."), json!("pwd"), json!(""), Value::Null] {
+            let mut denied = captured.clone();
+            denied["permission"]["resource"] = resource;
+            assert_eq!(invoke_json(&runtime.control_dir, &denied, &[]).0, "deny");
+        }
+        if kind != WorkerKind::Standard {
+            let mut denied = captured.clone();
+            denied["tool_input"]["command"] = json!("touch new-file");
+            assert_eq!(invoke_json(&runtime.control_dir, &denied, &[]).0, "deny");
+        }
+        if kind == WorkerKind::ReviewGuide {
+            let mut denied = captured.clone();
+            denied["tool_input"]["command"] = json!("jj status");
+            let (behavior, message) = invoke_json(&runtime.control_dir, &denied, &[]);
+            assert_eq!(behavior, "deny");
+            assert!(message.contains("review-guide workers may only"), "{message}");
+            denied["tool_input"]["command"] = json!("cat AGENTS.md");
+            denied["tool_input"]["cwd"] = json!(fx._temp.path());
+            denied["permission"]["resource"] = json!(fx._temp.path());
+            assert_eq!(invoke_json(&runtime.control_dir, &denied, &[]).0, "deny");
+        }
+    }
+}
+
+#[tokio::test]
 async fn profile_validation_enforces_fifteen_leaf_rules_nine_tools_and_refuses_early_allow() {
     assert_eq!(KIRO_PERMISSION_HOOK_TIMEOUT_SECS, 30);
     assert_eq!(KIRO_UNANSWERED_APPROVAL_DEADLINE_SECS, 45);
