@@ -341,11 +341,12 @@ pub(super) async fn handle_list_tasks(ctx: Dispatch, req: FrontendRequest) {
         query.selector.as_deref(),
     ) {
         Ok(mut tasks) => {
-            let term = query.match_term.as_deref().map(str::to_lowercase);
             tasks.retain(|task| {
-                term.as_ref().is_none_or(|term| {
-                    task.name.to_lowercase().contains(term) || task.description.to_lowercase().contains(term)
-                }) && (query.kinds.is_empty() || query.kinds.contains(&task.kind))
+                query
+                    .match_term
+                    .as_deref()
+                    .is_none_or(|term| boss_work_db::task_matches_match_term(&task.name, &task.description, term))
+                    && (query.kinds.is_empty() || query.kinds.contains(&task.kind))
                     && query.created_since.is_none_or(|since| {
                         boss_engine_utils::iso8601::parse_stored_timestamp(&task.created_at)
                             .is_some_and(|created| created >= since)

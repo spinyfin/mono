@@ -294,6 +294,12 @@ impl WorkDb {
                 },
             )
             .optional()?;
+        // Filing outcomes live in durable actions; terminal paths may have
+        // replaced the coordinator summary, so compose the read view here.
+        {
+            let conn = self.connect()?;
+            crate::gatekeeper_bugs::enrich_event_outcome(&conn, &mut event)?;
+        }
         Ok(GatekeeperEventDetail {
             event,
             actions: self.list_gatekeeper_actions_for_event(event_id)?,

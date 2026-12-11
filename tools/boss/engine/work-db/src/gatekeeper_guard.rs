@@ -149,7 +149,20 @@ impl WorkDb {
             task.deleted_at.is_some() || task_description_sha256(&task.description) != event.task_description_sha256
         });
         if snapshot_stale {
-            tx.execute("UPDATE gatekeeper_events SET state = 'resolved', disposition = 'superseded_by_operator', resolved_at = ?2 WHERE id = ?1", params![event.id, now_string()])?;
+            tx.execute(
+                "UPDATE gatekeeper_events
+                 SET state = 'resolved', disposition = 'superseded_by_operator', resolved_at = ?2,
+                     decision_summary = CASE
+                         WHEN COALESCE(decision_summary, '') = '' THEN ?3
+                         ELSE decision_summary || char(10) || ?3
+                     END
+                 WHERE id = ?1",
+                params![
+                    event.id,
+                    now_string(),
+                    "Superseded because the work item changed after the event snapshot"
+                ],
+            )?;
             tx.commit()?;
             return Err(refuse(
                 GatekeeperRefusal::SupersededByOperator,
@@ -176,8 +189,18 @@ impl WorkDb {
                 tx.execute_batch("ROLLBACK TO SAVEPOINT gatekeeper_apply; RELEASE SAVEPOINT gatekeeper_apply;")?;
                 tx.execute("DELETE FROM gatekeeper_mutation_context", [])?;
                 tx.execute(
-                    "UPDATE gatekeeper_events SET state = 'resolved', disposition = 'superseded_by_operator', resolved_at = ?2 WHERE id = ?1",
-                    params![event.id, now_string()],
+                    "UPDATE gatekeeper_events
+                     SET state = 'resolved', disposition = 'superseded_by_operator', resolved_at = ?2,
+                         decision_summary = CASE
+                             WHEN COALESCE(decision_summary, '') = '' THEN ?3
+                             ELSE decision_summary || char(10) || ?3
+                         END
+                     WHERE id = ?1",
+                    params![
+                        event.id,
+                        now_string(),
+                        "Superseded by an operator edit while the action was being applied"
+                    ],
                 )?;
                 tx.commit()?;
                 return Err(error);

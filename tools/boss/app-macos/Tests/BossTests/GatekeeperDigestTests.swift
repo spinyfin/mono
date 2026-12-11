@@ -45,6 +45,11 @@ final class GatekeeperDigestTests: XCTestCase {
         )
         XCTAssertEqual(GatekeeperActionDetailPresentation.parse(action: capped).chipLabel, "Bug filing cap reached")
         XCTAssertTrue(GatekeeperActionDetailPresentation.parse(action: capped).summaryText?.contains("5/5") == true)
+
+        let searchKind = GatekeeperActionKind(rawValue: "search_boss_bugs")
+        XCTAssertEqual(searchKind, .searchBossBugs)
+        XCTAssertEqual(searchKind.chipLabel, "Searched Boss bugs")
+        XCTAssertFalse(searchKind.isHeadlineChip)
     }
 
     private let referenceNow = Date(timeIntervalSince1970: 1_796_400_000)

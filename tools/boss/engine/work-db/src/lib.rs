@@ -26,6 +26,14 @@ const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const CHORE_LIKE_KINDS_SQL: &str =
     "'chore', 'project_task', 'design', 'investigation', 'followup', 'design_postmortem'";
 
+/// The `boss task list --match` predicate: case-insensitive substring matching
+/// against a work item's name or description. Shared so engine-side callers
+/// (including developer-mode Boss-bug dedup) cannot drift from the list surface.
+pub fn task_matches_match_term(name: &str, description: &str, term: &str) -> bool {
+    let term = term.to_lowercase();
+    name.to_lowercase().contains(&term) || description.to_lowercase().contains(&term)
+}
+
 /// A live engine-triggered CI-fix revision, plus its `ci_remediations`
 /// ledger row when one exists (including a terminal ledger row whose
 /// revision worker is still in flight).

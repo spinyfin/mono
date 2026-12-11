@@ -5,8 +5,14 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GatekeeperBugAction {
-    /// Read all open Boss items before deciding whether the defect is new.
-    Search,
+    /// Search open Boss items before deciding whether the defect is new.
+    /// `query` uses the same case-insensitive name/description matching as
+    /// `boss task list --match`; an omitted query returns a bounded first page.
+    Search {
+        #[serde(default)]
+        query: Option<String>,
+    },
+
     /// Reference an existing open Boss item without changing it.
     Duplicate { task_id: String, reason: String },
     /// File one evidenced defect; the engine selects the product and dispatch policy.

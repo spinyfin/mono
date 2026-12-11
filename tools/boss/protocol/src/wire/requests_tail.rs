@@ -860,8 +860,8 @@ macro_rules! remaining_requests {
             },
 
             /// Background coordinator only: accept (optionally with edits), reject with a recorded reason, or forward as a
-            /// human card one pending member of an evaluating followup_proposals gatekeeper event.
-            /// Replies with GatekeeperEvent.
+            /// human card one pending member (`atn_…` or `prp_…`) of an evaluating `followup_proposals` gatekeeper event.
+            /// Replies with [`FrontendEvent::GatekeeperEvent`].
             TriageFollowupProposal {
                 event_id: String,
                 member_id: String,

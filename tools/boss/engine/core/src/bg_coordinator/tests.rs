@@ -2188,6 +2188,24 @@ fn system_prompt_embeds_canonical_classification_rules() {
 }
 
 #[test]
+fn background_prompt_quotes_interactive_classification_rules() {
+    let prompt = environment::SYSTEM_PROMPT;
+    for instruction in [
+        "## Reasoning classification",
+        "Never inflate `--effort` to get a stronger model",
+        "## Effort estimation",
+        "### Worked examples",
+        "rule 7 (short desc fallback)",
+        "Engine-minted revisions",
+    ] {
+        assert!(
+            prompt.contains(instruction),
+            "background prompt must quote the interactive classification rules: {instruction}"
+        );
+    }
+}
+
+#[test]
 fn followup_prompt_requires_source_sizing_before_accept_or_forward() {
     let prompt = environment::SYSTEM_PROMPT;
     for instruction in [
