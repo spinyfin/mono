@@ -131,7 +131,7 @@ class HubCompressionTests(unittest.TestCase):
             for _ in range(2):
                 result = prepare()
                 self.assertEqual(result.returncode, 0, result.stdout)
-            self.assertIn('version = "1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning"',
+            self.assertIn('version = "1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning.shard-wire.grpc-wire"',
                           (checkout / "BUILD.bazel").read_text())
             service = (checkout / "nativelink-service/src/bytestream_server.rs").read_text()
             self.assertIn("instance.store.wire_compression_store()", service)

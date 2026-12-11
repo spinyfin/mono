@@ -69,6 +69,8 @@ PATCHES=(
   "zstd-at-rest-tests.patch - Linux hub"
   "zstd-at-rest-wire.patch - Linux hub"
   "size-partitioning-wire.patch size-partitioning Linux hub"
+  "shard-wire.patch shard-wire Linux hub"
+  "grpc-wire.patch grpc-wire Linux hub"
 )
 
 die() {
@@ -138,6 +140,9 @@ case "${role}-${platform}" in
       //nativelink-config:integration_tests/json5_test_test
       //nativelink-config:unit_test
       //nativelink-store:integration_tests/size_partitioning_store_test_test
+      //nativelink-store:integration_tests/shard_store_test_test
+      //nativelink-store:integration_tests/grpc_store_test_test
+      //nativelink-store:integration_tests/grpc_wire_test_test
       //nativelink-store:integration_tests/zstd_store_test_test
       //nativelink-store:integration_tests/compression_store_test_test
       //nativelink-store:unit_test
