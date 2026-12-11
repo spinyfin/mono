@@ -1734,7 +1734,7 @@
       },
       "targets": [
         {
-          "expr": "max(nativelink_hub_cas_oldest_entry_age_seconds)",
+          "expr": "max(nativelink_hub_cas_oldest_entry_age_seconds{partition=\"\"})",
           "refId": "A"
         }
       ],
@@ -1989,12 +1989,12 @@
       },
       "targets": [
         {
-          "expr": "max(nativelink_hub_cas_oldest_entry_age_seconds)",
+          "expr": "max(nativelink_hub_cas_oldest_entry_age_seconds{partition=\"\"})",
           "legendFormat": "oldest cached entry (LRU frontier)",
           "refId": "A"
         },
         {
-          "expr": "max(nativelink_hub_cas_evicted_lifetime_seconds)",
+          "expr": "max(nativelink_hub_cas_evicted_lifetime_seconds{partition=\"\"})",
           "legendFormat": "write-to-eviction lifetime (median)",
           "refId": "B"
         },

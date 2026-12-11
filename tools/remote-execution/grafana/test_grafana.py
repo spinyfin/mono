@@ -219,8 +219,8 @@ class DashboardsTest(unittest.TestCase):
             self.assertRegex(expr, r"by \(instance(, platform)?\)")
             self.assertNotIn("without", expr)
 
-    def test_cas_traffic_queries_separate_aggregate_and_partitions(self):
-        metric = r"nativelink_hub_cas_(?:inserted|evicted)_(?:bytes|entries)_total"
+    def test_cas_queries_separate_aggregate_and_partitions(self):
+        metric = r"nativelink_hub_cas_(?:(?:inserted|evicted)_(?:bytes|entries)_total|oldest_entry_age_seconds|evicted_lifetime_seconds)"
         aggregate_metrics = set()
         partition_metrics = set()
         for name in DASHBOARDS:
@@ -230,12 +230,13 @@ class DashboardsTest(unittest.TestCase):
                     for match in re.finditer(metric, expr):
                         with self.subTest(dashboard=name, panel=panel["title"], expr=expr):
                             selector = re.match(r'\{partition=(?:""|~"\.\+")\}', expr[match.end():])
-                            self.assertIsNotNone(selector, "CAS counters must exclude either partitions or aggregate")
+                            self.assertIsNotNone(selector, "CAS metrics must exclude either partitions or aggregate")
                             if selector.group() == '{partition=""}':
                                 aggregate_metrics.add(match.group())
                             else:
                                 partition_metrics.add(match.group())
-                                self.assertIn("sum by (partition)", expr)
+                                aggregation = "sum" if match.group().endswith("_total") else "max"
+                                self.assertIn(aggregation + " by (partition)", expr)
                                 self.assertIn("{{partition}}", target["legendFormat"])
         self.assertTrue(aggregate_metrics)
         self.assertEqual(aggregate_metrics, partition_metrics)
