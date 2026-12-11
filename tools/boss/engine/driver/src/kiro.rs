@@ -627,6 +627,10 @@ impl AgentDriver for KiroDriver {
         Some(turn_end_recovery::PLAN)
     }
 
+    fn prepare_pane_text<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        composer_text::composer_stable(text).into()
+    }
+
     fn boundary_control(&self, run_id: &str) -> Option<Box<dyn crate::BoundaryControl>> {
         Some(Box::new(turn_end_recovery::KiroControl(run_id.to_owned())))
     }

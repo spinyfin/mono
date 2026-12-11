@@ -309,9 +309,13 @@ def main():
         )
         return proc.returncode
 
+    message_index = 0
+
     def append_msg(payload: dict):
+        nonlocal message_index
+        message_index += 1
         with (sess_dir / "messages.jsonl").open("a") as f:
-            f.write(json.dumps({"id": "m", "timestamp": "2026-12-03T23:00:00Z", "payload": payload}) + "\n")
+            f.write(json.dumps({"id": f"m-{message_index}", "timestamp": "2026-12-03T23:00:00Z", "payload": payload}) + "\n")
 
     def draw_composer(effort):
         effort_label = effort if effort else "-"
@@ -325,6 +329,7 @@ def main():
 
     buf = b""
     current_paste = None
+    delivered_turns = 0
     while True:
         r, _, _ = select.select([0], [], [], 0.1)
         if not r:
@@ -406,7 +411,9 @@ def main():
                 # Real turn!
                 (tmp_dir / "delivered-prompts.txt").open("a").write(submitted + "\n---PROMPT---\n")
                 append_msg({"type": "user", "content": submitted})
-                append_msg({"type": "turn_start", "turnId": "turn-1"})
+                delivered_turns += 1
+                turn_id = f"turn-{delivered_turns}"
+                append_msg({"type": "turn_start", "turnId": turn_id})
                 if MODE != "skip_session_start":
                     run_hook("SessionStart", {"session_id": session_id, "hook_event_name": "SessionStart", "cwd": str(workspace)})
                 if MODE == "slow_first_response":
@@ -415,11 +422,13 @@ def main():
                     time.sleep(3.5)
                 append_msg({"type": "assistant", "content": "ACK"})
                 run_hook("Stop", {"session_id": session_id, "hook_event_name": "Stop", "cwd": str(workspace)})
-                append_msg({"type": "turn_end", "turnId": "turn-1", "stopReason": "end_turn"})
+                append_msg({"type": "turn_end", "turnId": turn_id, "stopReason": "end_turn"})
                 os.write(1, b"\r\n\xe2\x80\xa2 ACK\r\n")
                 draw_composer(current_effort)
                 if MODE == "skip_session_start":
                     time.sleep(60)  # The relay must terminate this owned process.
+                if MODE == "composer_rewrites" and os.environ.get("BOSS_TEST_LATER_TURN") and delivered_turns < 2:
+                    continue
                 time.sleep(0.2)
                 os.write(1, b"\x1b[?2004l")
                 return 0

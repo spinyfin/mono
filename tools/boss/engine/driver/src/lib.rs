@@ -2746,6 +2746,13 @@ pub trait AgentDriver: Send + Sync {
         MidTurnPaneInput::Rejects
     }
 
+    /// Prepare pane input for this driver's composer. The engine must use the
+    /// returned text for authorization, paste, and revocation of that paste.
+    /// Drivers whose composers preserve input return it unchanged.
+    fn prepare_pane_text<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        std::borrow::Cow::Borrowed(text)
+    }
+
     /// How long the engine waits between the last byte of text it types into
     /// this driver's composer and the Return that submits it.
     ///
