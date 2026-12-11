@@ -11,6 +11,14 @@
 
 pub mod breakdown;
 pub mod footprint;
+pub mod project_plan;
+
+pub use project_plan::validate_project_plan;
+
+/// Default hard cap on the number of implementation entries in one project
+/// plan. Shared by the planner (LLM path) and the worker-submitted project
+/// plan contract so the two cannot drift.
+pub const DEFAULT_MAX_TASKS: usize = 30;
 
 use std::collections::{HashMap, HashSet};
 

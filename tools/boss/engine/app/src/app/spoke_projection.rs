@@ -27,7 +27,7 @@
 use async_trait::async_trait;
 use boss_engine_driver::{AgentDriver, DriverRegistry};
 use boss_engine_live_worker_state::DriverSignalKind;
-use boss_engine_proposal_validation::{derive_idempotency_key, validate_caller_idempotency_key, validate_payload};
+use boss_engine_proposal_validation::{derive_idempotency_key, validate_caller_idempotency_key};
 use boss_engine_runtime::hub::{HubStream, projection};
 use boss_engine_runtime::live_status_loop::{LiveStatusBroadcaster, LiveStatusRun, TranscriptPathResolver};
 use boss_engine_runtime::worker_refresh_liveness::WorkerRefreshPermit;
@@ -51,7 +51,7 @@ use tokio::sync::oneshot;
 
 use super::{
     ServerState,
-    proposals::{self, AttributedCaller, Submission},
+    proposals::{self, AttributedCaller, Submission, validate_submission_for_execution},
     run_writes::{self, ConflictMarked, WriteOrigin},
     worker_events::dispatch_worker_event_fanout,
 };
@@ -338,7 +338,7 @@ impl ObservationApplier for ServerApplier {
         };
         // Re-validate with the hub's own validators. The spoke validated too,
         // but a spoke's word is not what the hub applies.
-        let validated = match validate_payload(kind, payload) {
+        let validated = match validate_submission_for_execution(&state.work_db, execution_id, kind, payload) {
             Ok(validated) => validated,
             Err(fields) => return Proposed::Decided(rejected(&ProposalSubmissionError::validation(fields))),
         };

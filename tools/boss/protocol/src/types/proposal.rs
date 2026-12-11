@@ -33,6 +33,8 @@ pub enum ProposalKind {
     FollowupTask,
     AutomationOutcome,
     PrCreated,
+    /// Design worker's validated implementation plan for a project.
+    ProjectPlan,
     ReviewGuide,
     ReviewReport,
     ReviewVerdict,
@@ -79,6 +81,7 @@ impl ProposalKind {
         ProposalKind::FollowupTask,
         ProposalKind::AutomationOutcome,
         ProposalKind::PrCreated,
+        ProposalKind::ProjectPlan,
         ProposalKind::ReviewGuide,
         ProposalKind::ReviewReport,
         ProposalKind::ReviewVerdict,
@@ -132,6 +135,7 @@ impl ProposalKind {
             | ProposalKind::FollowupTask
             | ProposalKind::AutomationOutcome
             | ProposalKind::PrCreated
+            | ProposalKind::ProjectPlan
             | ProposalKind::ReviewGuide
             | ProposalKind::ReviewReport
             | ProposalKind::ReviewVerdict
@@ -151,6 +155,7 @@ impl ProposalKind {
             ProposalKind::FollowupTask => "followup_task",
             ProposalKind::AutomationOutcome => "automation_outcome",
             ProposalKind::PrCreated => "pr_created",
+            ProposalKind::ProjectPlan => "project_plan",
             ProposalKind::ReviewGuide => "review_guide",
             ProposalKind::ReviewReport => "review_report",
             ProposalKind::ReviewOutcomes => "review_outcomes",
@@ -188,6 +193,7 @@ impl std::str::FromStr for ProposalKind {
             "followup_task" => Ok(ProposalKind::FollowupTask),
             "automation_outcome" => Ok(ProposalKind::AutomationOutcome),
             "pr_created" => Ok(ProposalKind::PrCreated),
+            "project_plan" => Ok(ProposalKind::ProjectPlan),
             "review_guide" => Ok(ProposalKind::ReviewGuide),
             "review_report" => Ok(ProposalKind::ReviewReport),
             "review_outcomes" => Ok(ProposalKind::ReviewOutcomes),
@@ -206,7 +212,7 @@ impl std::str::FromStr for ProposalKind {
             "unblock" => Ok(ProposalKind::Unblock),
             other => Err(format!(
                 "unknown proposal kind `{other}`; expected one of: attention, effort_escalation, \
-                 blocked, deferred_scope, followup_task, automation_outcome, pr_created, review_guide, review_report, \
+                 blocked, deferred_scope, followup_task, automation_outcome, pr_created, project_plan, review_guide, review_report, \
                  review_verdict, finding_disposition, review_outcomes, run_done, wait, revise, supersede_revision, precursor, depend, undepend, redispatch, clear_signal, \
                  archive_revision, unblock"
             )),

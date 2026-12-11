@@ -932,6 +932,7 @@ mod progression_ladder;
 mod progression_network;
 mod progression_scope;
 mod progression_verbs;
+mod project_plans;
 mod project_postmortem;
 mod prompt_confirmation;
 mod proposal_apply;

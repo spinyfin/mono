@@ -105,6 +105,7 @@ pub fn apply_policy(kind: ProposalKind) -> ProposalApplyPolicy {
         | ProposalKind::DeferredScope
         | ProposalKind::AutomationOutcome
         | ProposalKind::PrCreated
+        | ProposalKind::ProjectPlan
         | ProposalKind::ReviewGuide
         | ProposalKind::ReviewReport
         | ProposalKind::FindingDisposition
@@ -248,6 +249,9 @@ pub(super) fn apply_in_transaction(
         ProposalKind::AutomationOutcome => apply_automation_outcome(tx, execution_id, payload_json, proposal_id),
         ProposalKind::PrCreated => {
             apply_pr_created(tx, execution_id, payload_json, ctx.flags.pr_created_proposals_seam)
+        }
+        ProposalKind::ProjectPlan => {
+            super::project_plans::apply_project_plan(tx, execution_id, payload_json, proposal_id, &now_string())
         }
         ProposalKind::ReviewGuide => super::review_guide_submission::accept(
             tx,

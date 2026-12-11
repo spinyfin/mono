@@ -239,6 +239,7 @@ mod tests {
                 "worker_proposals.submitted.followup_task",
                 "worker_proposals.submitted.pr_created",
                 "worker_proposals.submitted.precursor",
+                "worker_proposals.submitted.project_plan",
                 "worker_proposals.submitted.redispatch",
                 "worker_proposals.submitted.review_guide",
                 "worker_proposals.submitted.review_outcomes",

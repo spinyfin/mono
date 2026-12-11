@@ -31,15 +31,17 @@
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
+pub use boss_engine_planner_validation::validate_project_plan;
 use boss_protocol::{
     ArchiveRevisionProposalPayload, AttentionProposalPayload, AutomationOutcomeProposalPayload, BlockedProposalPayload,
     CLEARABLE_BLOCK_REASONS, ClearSignalProposalPayload, DeferredScopeProposalPayload, DependProposalPayload,
     EffortEscalationProposalPayload, FindingDisposition, FindingDispositionProposalPayload,
     FollowupTaskProposalPayload, PROPOSAL_CAP_PER_KIND_PER_EXECUTION, PROPOSAL_CAP_TOTAL_PER_EXECUTION,
-    PrCreatedProposalPayload, PrecursorProposalPayload, ProgressionQuestionCriterion, ProposalErrorCode,
-    ProposalFieldError, ProposalKind, ProposalSubmissionError, RedispatchProposalPayload, ReviewReportProposalPayload,
-    ReviewVerdictProposalPayload, ReviseProposalPayload, RunDoneOutcome, RunDoneProposalPayload,
-    UnblockProposalPayload, UndependProposalPayload, WAIT_MAX_DURATION_SECS, WaitProposalPayload,
+    PrCreatedProposalPayload, PrecursorProposalPayload, ProgressionQuestionCriterion, ProjectPlan,
+    ProjectPlanProposalPayload, ProjectPlanValidationContext, ProposalErrorCode, ProposalFieldError, ProposalKind,
+    ProposalSubmissionError, RedispatchProposalPayload, ReviewReportProposalPayload, ReviewVerdictProposalPayload,
+    ReviseProposalPayload, RunDoneOutcome, RunDoneProposalPayload, UnblockProposalPayload, UndependProposalPayload,
+    WAIT_MAX_DURATION_SECS, WaitProposalPayload,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -456,9 +458,54 @@ pub fn validate_payload(kind: ProposalKind, payload: &Value) -> Result<Validated
             reader.finish()?;
             to_json(&UnblockProposalPayload {})
         }
+        ProposalKind::ProjectPlan => {
+            let plan = decode_project_plan(payload)?;
+            to_json(&plan)
+        }
     };
 
     Ok(ValidatedPayload { canonical_json })
+}
+
+/// Decode a project plan with the same schema error shape as the other
+/// proposal kinds: a field-scoped message the CLI can print directly.
+fn decode_project_plan(payload: &Value) -> Result<ProjectPlan, Vec<ProposalFieldError>> {
+    serde_json::from_value(payload.clone()).map_err(|err| {
+        vec![ProposalFieldError::new(
+            "payload",
+            format!("invalid project plan: {err}"),
+        )]
+    })
+}
+
+/// Validate a raw `project-plan` payload against the plan contract and the
+/// engine-derived submission context, returning the canonical envelope to
+/// persist. Semantic validation runs after schema decoding so every rule
+/// violation is reported together.
+///
+/// The caller (the engine app handler) supplies the context resolved from
+/// the attributed design-task execution. This keeps the DB reads out of the
+/// pure validator while ensuring the worker cannot claim a different design
+/// task, PR URL, or PR head.
+pub fn validate_project_plan_payload(
+    payload: &Value,
+    context: &ProjectPlanValidationContext,
+    execution_id: &str,
+) -> Result<ValidatedPayload, Vec<ProposalFieldError>> {
+    let plan = decode_project_plan(payload)?;
+    let errors = validate_project_plan(&plan, context);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(ValidatedPayload {
+        canonical_json: to_json(&ProjectPlanProposalPayload {
+            design_task_id: context.design_task_id.clone(),
+            submitted_execution_id: execution_id.to_owned(),
+            pr_url: context.pr_url.clone(),
+            pr_head_sha: context.pr_head_sha.clone(),
+            plan,
+        }),
+    })
 }
 
 /// Observed proposal counts for one execution, as read inside the
