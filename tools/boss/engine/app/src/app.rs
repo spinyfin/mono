@@ -631,6 +631,7 @@ struct ServerStateOverrides {
     /// Prepared coordinator session directory. `None` uses the production
     /// directory under Application Support.
     coordinator_working_directory: Option<PathBuf>,
+    coordinator_usage_recorder: Option<Arc<boss_engine_runtime::coordinator_usage::CoordinatorUsageRecorder>>,
     /// Skip hub binding and its startup guard, for a test that rebuilds a server
     /// over spoke hosts without hub configuration. Injecting a database alone does not.
     #[builder(default)]
@@ -1223,6 +1224,7 @@ impl ServerState {
             tmux: tmux_override,
             coordinator_tmux: coordinator_tmux_override,
             coordinator_working_directory: coordinator_working_directory_override,
+            coordinator_usage_recorder: coordinator_usage_recorder_override,
             skip_hub_installation,
             utility_model: utility_model_override,
         } = overrides;
@@ -1787,6 +1789,7 @@ impl ServerState {
                     coordinator_chat_delivery_timeout_override,
                     coordinator_tmux_override,
                     coordinator_working_directory_override,
+                    coordinator_usage_recorder_override,
                 ))
                 .execution_coordinator(execution_coordinator)
                 .completion_handler(completion_handler)

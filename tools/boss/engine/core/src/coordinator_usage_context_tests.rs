@@ -369,3 +369,120 @@ async fn a_flag_flip_before_first_capture_still_records_the_launch_arms() {
         "the first capture copies the arms written at spawn, not whatever flags are on now"
     );
 }
+
+#[tokio::test]
+async fn observed_context_tracks_latest_main_call_ignoring_sidechain_and_reflecting_compaction_drop() {
+    let (_db_dir, db) = crate::test_support::open_db();
+    let dir = TempDir::new().unwrap();
+    let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
+    let transcript = projects_dir.join("sess-latest.jsonl");
+
+    // Turn 1: main-session context grows past 150k (1 + 10_000 + 150_000 = 160_001).
+    let main_over = r#"{"type":"assistant","timestamp":"2026-11-25T10:01:00Z","message":{"id":"msg_1","model":"claude-opus-5-5","usage":{"input_tokens":1,"cache_creation_input_tokens":10000,"cache_read_input_tokens":150000,"output_tokens":50}}}"#;
+    // A huge sidechain / subagent prompt must not replace the main-session reading.
+    let sidechain_huge = r#"{"type":"assistant","isSidechain":true,"timestamp":"2026-11-25T10:02:00Z","message":{"id":"msg_sub","model":"claude-opus-5-5","usage":{"input_tokens":1,"cache_creation_input_tokens":5000,"cache_read_input_tokens":900000,"output_tokens":50}}}"#;
+    std::fs::write(&transcript, format!("{main_over}\n{sidechain_huge}\n")).unwrap();
+
+    let ctx = context(&working_dir, &claude_config);
+    let recorder = CoordinatorUsageRecorder::for_claude_transcripts();
+    recorder.sync(&db, &ctx).await.unwrap();
+
+    assert_eq!(recorder.observed_context_tokens_for("tok-context"), Some(160_001));
+    assert_eq!(
+        recorder.observed_context_tokens_for("other-token"),
+        None,
+        "a reading belongs only to its own spawn token"
+    );
+
+    // An unchanged poll still keeps the latest reading available.
+    recorder.sync(&db, &ctx).await.unwrap();
+    assert_eq!(recorder.observed_context_tokens_for("tok-context"), Some(160_001));
+
+    // After compaction, a smaller main-session call replaces the latest reading
+    // even though the session's historical peak stays 160_001.
+    let compact_boundary =
+        r#"{"type":"system","subtype":"compact_boundary","uuid":"cmp-1","timestamp":"2026-11-25T10:03:00Z"}"#;
+    let main_after_compact = r#"{"type":"assistant","timestamp":"2026-11-25T10:04:00Z","message":{"id":"msg_2","model":"claude-opus-5-5","usage":{"input_tokens":1,"cache_creation_input_tokens":2000,"cache_read_input_tokens":38000,"output_tokens":50}}}"#;
+    append_line(&transcript, compact_boundary);
+    append_line(&transcript, main_after_compact);
+
+    recorder.sync(&db, &ctx).await.unwrap();
+    assert_eq!(
+        recorder.observed_context_tokens_for("tok-context"),
+        Some(40_001),
+        "latest observed context drops after compaction instead of staying pinned at peak"
+    );
+}
+
+#[test]
+fn coordinator_cost_records_carry_launched_model_into_top_run_caveats() {
+    let (_dir, db) = crate::test_support::open_db();
+    db.upsert_coordinator_session_usage(
+        &CoordinatorSessionSnapshot::builder()
+            .session_id("inferred")
+            .slices(vec![
+                CoordinatorUsageSlice::builder()
+                    .session_id("inferred")
+                    .source("claude_transcript")
+                    .driver("claude")
+                    .launched_model("opus")
+                    .bucket_start_epoch_s(3_600)
+                    .first_event_at(3_610)
+                    .last_event_at(3_900)
+                    .input_tokens(10)
+                    .output_tokens(0)
+                    .cache_creation_tokens(0)
+                    .cache_read_tokens(0)
+                    .build(),
+            ])
+            .build(),
+    )
+    .unwrap();
+    db.upsert_coordinator_session_usage(
+        &CoordinatorSessionSnapshot::builder()
+            .session_id("synth")
+            .slices(vec![
+                CoordinatorUsageSlice::builder()
+                    .session_id("synth")
+                    .source("claude_transcript")
+                    .driver("claude")
+                    .launched_model("sonnet")
+                    .bucket_start_epoch_s(3_600)
+                    .first_event_at(3_610)
+                    .last_event_at(3_900)
+                    .model(crate::run_cost::SYNTHETIC_MODEL)
+                    .input_tokens(5)
+                    .output_tokens(0)
+                    .cache_creation_tokens(0)
+                    .cache_read_tokens(0)
+                    .build(),
+            ])
+            .build(),
+    )
+    .unwrap();
+
+    let records = db.cost_records_for_window(0, i64::MAX).unwrap();
+    assert_eq!(records.len(), 2);
+    let by_session = |suffix: &str| records.iter().find(|r| r.execution_id.ends_with(suffix)).unwrap();
+    assert_eq!(by_session("inferred").model, None);
+    assert_eq!(by_session("inferred").execution_model.as_deref(), Some("opus"));
+    assert_eq!(
+        by_session("synth").model.as_deref(),
+        Some(crate::run_cost::SYNTHETIC_MODEL)
+    );
+    assert_eq!(by_session("synth").execution_model.as_deref(), Some("sonnet"));
+
+    let top = crate::cost_report::build_top_cost_report(0, i64::MAX, 10, &records, false, 0);
+    let detail = |suffix: &str, code: &str| {
+        top.rows
+            .iter()
+            .find(|r| r.execution_id.ends_with(suffix))
+            .unwrap()
+            .caveats
+            .iter()
+            .find(|c| c.code == code)
+            .and_then(|c| c.detail.clone())
+    };
+    assert_eq!(detail("inferred", "model_from_launch_tuple").as_deref(), Some("opus"));
+    assert_eq!(detail("synth", "synthetic_model").as_deref(), Some("sonnet"));
+}

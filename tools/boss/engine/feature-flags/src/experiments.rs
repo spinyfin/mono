@@ -516,6 +516,12 @@ pub fn assign_arm(state: ExperimentState, bucket: u8) -> Option<ExperimentArm> {
 /// The arm set a family launches under: an entry for every running experiment
 /// in `specs` and none for the rest, without filtering by driver.
 ///
+/// Experiments in [`ExperimentLane::CoordinatorContext`] are never recorded
+/// here: their treatment changes the coordinator session, not a family, so
+/// they resolve through [`resolve_coordinator_arms`] instead. They still take
+/// part in lane contention, which [`experiment_state`] resolves over the whole
+/// registry.
+///
 /// `bucket_for_key` returns the family's bucket for one experiment key. Two
 /// keys hash differently, so two experiments' assignments are independent of
 /// each other.
@@ -542,6 +548,7 @@ pub fn resolve_arms_for_driver(
 ) -> ExperimentArmSet {
     specs
         .iter()
+        .filter(|spec| spec.lane != Some(ExperimentLane::CoordinatorContext))
         .filter_map(|spec| {
             let state = experiment_state(specs, spec.key, flag);
             if !state.is_running() {

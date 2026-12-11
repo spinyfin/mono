@@ -305,7 +305,9 @@ async fn agy_uses_row_effort_and_execution_role_at_composition() {
 
 #[tokio::test]
 async fn kiro_composition_uses_qualified_models_and_excludes_token_experiments() {
-    use crate::feature_flags::{EXPERIMENT_REGISTRY, ExperimentArm, ExperimentArmSet, FeatureFlagsStore};
+    use crate::feature_flags::{
+        EXPERIMENT_REGISTRY, ExperimentArm, ExperimentArmSet, ExperimentLane, FeatureFlagsStore,
+    };
     let workspace = tempfile::tempdir().unwrap();
     let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
     let product = crate::test_support::create_test_product(&db);
@@ -375,7 +377,16 @@ async fn kiro_composition_uses_qualified_models_and_excludes_token_experiments()
         assert_eq!(composed.spawn_config.effort_value, effort);
         let arms = ExperimentArmSet::decode(composed.spawn_config.experiment_arms.as_deref().unwrap()).unwrap();
         for spec in EXPERIMENT_REGISTRY.iter() {
-            assert_eq!(arms.get(spec.key), Some(ExperimentArm::NotApplicable), "{}", spec.key);
+            if spec.lane == Some(ExperimentLane::CoordinatorContext) {
+                assert_eq!(
+                    arms.get(spec.key),
+                    None,
+                    "{} must be omitted from worker arm sets",
+                    spec.key
+                );
+            } else {
+                assert_eq!(arms.get(spec.key), Some(ExperimentArm::NotApplicable), "{}", spec.key);
+            }
         }
     }
 }

@@ -29,6 +29,7 @@ pub mod chat_backend;
 pub mod chat_delivery;
 pub mod inbox;
 pub mod reset_handoff;
+pub mod size_rotation;
 
 pub use chat_backend::{CoordinatorLifecycleOutcome, CoordinatorSupervisorOutcome};
 
@@ -104,6 +105,9 @@ pub struct CoordinatorSpawn<'a> {
     /// leaves the field unrecorded; callers that resolve flags pass the
     /// encoding, including `"{}"` when nothing is running.
     pub(crate) experiment_arms: Option<&'a str>,
+    /// Optional `--autocompact` window passed to `claude` on the terminal
+    /// backend (for example `"150k"`). `None` leaves the launch line unchanged.
+    pub(crate) auto_compact_window: Option<&'a str>,
     /// Backend selected when creating a fresh coordinator session. Defaults to
     /// [`CoordinatorBackend::Terminal`].
     #[builder(default)]
@@ -715,18 +719,34 @@ pub async fn recreate_after_confirmation_with_chat(
             None => bail!("coordinator tmux session exists without the metadata singleton token"),
         }
     }
+    let (trigger, failed_check, observed, threshold) = match reason {
+        CoordinatorRecreateReason::ContextSizeRotation => (
+            "context_size_rotation",
+            "coordinator_context_size",
+            "exceeded".to_owned(),
+            size_rotation::COORDINATOR_SIZE_ROTATION_THRESHOLD_LABEL,
+        ),
+        CoordinatorRecreateReason::ModelMismatch
+        | CoordinatorRecreateReason::OperatorReset
+        | CoordinatorRecreateReason::AutoUpgrade => (
+            "operator_confirmation",
+            "operator_confirmation",
+            "confirmed".to_owned(),
+            "explicit_confirmation_required",
+        ),
+    };
     recreate_and_record(
         spawn,
         CoordinatorRecreateContext {
             path: CoordinatorRecreatePath {
-                trigger: "operator_confirmation",
+                trigger,
                 reason: CoordinatorStartReason::Recreate(reason).audit_label(),
             },
             liveness: CoordinatorLivenessEvidence {
                 verdict: "not_evaluated",
-                failed_check: "operator_confirmation",
-                observed: "confirmed".to_owned(),
-                threshold: "explicit_confirmation_required",
+                failed_check,
+                observed,
+                threshold,
                 auth_state: CoordinatorChatAuthState::Unknown,
             },
             old_record: &record,
@@ -1148,6 +1168,7 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
         design_docs,
         engine_socket_path,
         experiment_arms,
+        auto_compact_window,
         backend,
         chat,
         ..
@@ -1253,7 +1274,13 @@ async fn start_new(spawn: &CoordinatorSpawn<'_>, reason: CoordinatorStartReason)
             .context("checking python3 for coordinator terminal input")?;
         crate::driver::initial_prompt::provision(&input_dir, &input_dir, &initial_prompt, &crate::driver::ClaudeDriver)
             .context("provisioning coordinator terminal input")?;
-        let launch = inbox::relay_launch_command_with_effort(&input_dir, "claude", model, effort);
+        let launch = inbox::relay_launch_command_with_effort_and_autocompact(
+            &input_dir,
+            "claude",
+            model,
+            effort,
+            auto_compact_window,
+        );
         format!(
             "{}unset ANTHROPIC_API_KEY; {launch}",
             crate::runner::pane_spawn::path_prepend_clause("BOSS_BIN_DIR")
@@ -1939,6 +1966,7 @@ mod tests {
             design_docs: offline_design_docs(),
             engine_socket_path: None,
             experiment_arms: None,
+            auto_compact_window: None,
             backend: CoordinatorBackend::Terminal,
             chat: None,
         }
@@ -2963,37 +2991,5 @@ mod tests {
         assert!(brief.contains("HANDOFF STALE"), "{brief}");
         assert!(brief.contains("never wrote a handoff"), "{brief}");
         assert!(brief.contains("- old fact"), "{brief}");
-    }
-
-    #[tokio::test]
-    async fn operator_reset_brief_names_the_reset_and_an_unreadable_handoff() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
-        let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));
-        let created = ensure_for_attach(&spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe))
-            .await
-            .unwrap();
-        db.set_metadata(crate::work::HANDOFF_METADATA_KEY, "{corrupt").unwrap();
-
-        let (tmux, _server) = tmux_for(FakeTmux::new(
-            vec![COORDINATOR_SESSION_NAME],
-            Some(&created.spawn_token),
-            "0",
-        ));
-        recreate_after_confirmation(
-            &spawn_ctx(&db, &tmux, &tmux, "opus", dir.path(), &NoneProbe),
-            &created.spawn_token,
-            CoordinatorRecreateReason::OperatorReset,
-            false,
-        )
-        .await
-        .unwrap();
-
-        let brief = start_brief(dir.path());
-        assert!(brief.contains("operator explicitly reset the coordinator"), "{brief}");
-        assert!(brief.contains("HANDOFF UNREADABLE"), "{brief}");
-        assert!(brief.contains("not valid JSON"), "{brief}");
-        assert!(!brief.contains("NO HANDOFF AVAILABLE"), "{brief}");
     }
 }

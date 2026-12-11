@@ -123,36 +123,70 @@ pub fn coordinator_inline_settings_json(base_json: Option<&str>, effort: Option<
     Ok(parsed.to_string())
 }
 
+/// Auto-compact window passed to `claude --autocompact` when the
+/// `coordinator_autocompact` experiment is active for a fresh session.
+pub const COORDINATOR_AUTO_COMPACT_WINDOW: &str = "150k";
+
 /// Shared production command. The brief is never part of it: the terminal
 /// relay delivers it from a private file (see [`relay_launch_command`]).
-fn coordinator_launch_command(executable: &str, model: &str, effort: Option<&str>) -> String {
+fn coordinator_launch_command(
+    executable: &str,
+    model: &str,
+    effort: Option<&str>,
+    auto_compact_window: Option<&str>,
+) -> String {
     let effort_arg = non_default_effort(effort)
         .map(|level| format!(" --effort {}", boss_ssh_transport::shell_quote(level)))
         .unwrap_or_default();
-    format!(
+    let mut command = format!(
         "exec {} --model {}{} --permission-mode auto --settings {}",
         boss_ssh_transport::shell_quote(executable),
         boss_ssh_transport::shell_quote(model),
         effort_arg,
         boss_ssh_transport::shell_quote(COORDINATOR_INBOUND_SETTINGS)
-    )
+    );
+    if let Some(window) = auto_compact_window {
+        command.push_str(&format!(" --autocompact {}", boss_ssh_transport::shell_quote(window)));
+    }
+    command
 }
 
-/// The exact pane command `start_new` runs: the coordinator behind the terminal
-/// relay that delivers the private brief from `input_dir`.
+/// The exact pane command `start_new` runs when no auto-compact window override
+/// is set: the coordinator behind the terminal relay that delivers the private
+/// brief from `input_dir`.
 pub fn relay_launch_command(input_dir: &Path, executable: &str, model: &str) -> String {
     relay_launch_command_with_effort(input_dir, executable, model, None)
 }
 
-/// Same as [`relay_launch_command`], appending `--effort <level>` when
-/// `effort` is non-default.
+/// Launch with an explicit effort setting.
 pub fn relay_launch_command_with_effort(
     input_dir: &Path,
     executable: &str,
     model: &str,
     effort: Option<&str>,
 ) -> String {
-    let driver_command = coordinator_launch_command(executable, model, effort);
+    relay_launch_command_with_effort_and_autocompact(input_dir, executable, model, effort, None)
+}
+
+/// Launch with an auto-compact window override.
+pub fn relay_launch_command_with_autocompact(
+    input_dir: &Path,
+    executable: &str,
+    model: &str,
+    auto_compact_window: Option<&str>,
+) -> String {
+    relay_launch_command_with_effort_and_autocompact(input_dir, executable, model, None, auto_compact_window)
+}
+
+/// Launch with both effort and auto-compact settings.
+pub fn relay_launch_command_with_effort_and_autocompact(
+    input_dir: &Path,
+    executable: &str,
+    model: &str,
+    effort: Option<&str>,
+    auto_compact_window: Option<&str>,
+) -> String {
+    let driver_command = coordinator_launch_command(executable, model, effort, auto_compact_window);
     format!(
         "exec {}",
         crate::driver::initial_prompt::launcher_command(
@@ -672,14 +706,14 @@ mod effort_tests {
 
     #[test]
     fn terminal_launch_command_adds_effort_only_when_non_default() {
-        let default_cmd = coordinator_launch_command("claude", "opus", None);
+        let default_cmd = coordinator_launch_command("claude", "opus", None, None);
         assert!(!default_cmd.contains("--effort"), "{default_cmd}");
         assert!(default_cmd.contains("--permission-mode auto"), "{default_cmd}");
 
-        let explicit_default = coordinator_launch_command("claude", "opus", Some("default"));
+        let explicit_default = coordinator_launch_command("claude", "opus", Some("default"), None);
         assert_eq!(explicit_default, default_cmd);
 
-        let high_cmd = coordinator_launch_command("claude", "sonnet", Some("high"));
+        let high_cmd = coordinator_launch_command("claude", "sonnet", Some("high"), None);
         assert!(
             high_cmd.contains("--model 'sonnet' --effort 'high' --permission-mode auto"),
             "{high_cmd}"

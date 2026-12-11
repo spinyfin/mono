@@ -151,6 +151,7 @@ fn pipeline_stages_follow_kind_role_and_provenance() {
         assert_eq!(pipeline_stage("pr_review", Some(role), Some(&t)), expected);
     }
     for (kind, expected) in [
+        (boss_protocol::COORDINATOR_USAGE_KIND, "coordinator_session"),
         ("task_implementation", "filed_work"),
         ("chore_implementation", "filed_work"),
         ("investigation_implementation", "filed_work"),
@@ -422,6 +423,7 @@ fn every_experiments_primary_stage_is_a_known_pipeline_stage() {
     // The vocabulary is exactly what the classifier can return.
     let mut produced = std::collections::BTreeSet::new();
     for kind in [
+        boss_protocol::COORDINATOR_USAGE_KIND,
         "task_implementation",
         "revision_implementation",
         "pr_review",

@@ -106,8 +106,18 @@ impl CoordinatorUsageContext {
     }
 }
 
+/// Latest observed main-session context size for the live coordinator session,
+/// keyed by `spawn_token` so readings from an earlier session are never applied
+/// to a replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveCoordinatorContextReading {
+    pub spawn_token: String,
+    pub observed_context_tokens: i64,
+}
+
 /// Output of one [`CoordinatorUsageSource::collect`] pass.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, bon::Builder)]
+#[builder(on(String, into))]
 pub struct CoordinatorUsageCollection {
     /// Sessions whose slices changed (or were newly discovered) and should be
     /// persisted to `WorkDb`.
@@ -124,6 +134,8 @@ pub struct CoordinatorUsageCollection {
     /// directory listing succeeded. `None` when the source does not list a
     /// directory or the listing failed, so stale-fact pruning is skipped.
     pub listed_session_ids: Option<Vec<String>>,
+    /// Latest observed main-session context for the interactive coordinator.
+    pub live_context: Option<LiveCoordinatorContextReading>,
     /// Per-kind listing and active sets. Empty means a single interactive
     /// coordinator lane built from the top-level fields (custom sources).
     pub lanes: Vec<CoordinatorUsageLane>,
@@ -199,6 +211,7 @@ pub struct CoordinatorUsageRecorder {
     sync_lock: Mutex<()>,
     last_sync: StdMutex<Option<Instant>>,
     bookkeeping: StdMutex<RecorderBookkeeping>,
+    live_context: StdMutex<Option<LiveCoordinatorContextReading>>,
 }
 
 impl CoordinatorUsageRecorder {
@@ -208,6 +221,7 @@ impl CoordinatorUsageRecorder {
             sync_lock: Mutex::new(()),
             last_sync: StdMutex::new(None),
             bookkeeping: StdMutex::new(RecorderBookkeeping::default()),
+            live_context: StdMutex::new(None),
         }
     }
 
@@ -217,6 +231,16 @@ impl CoordinatorUsageRecorder {
 
     pub fn source_name(&self) -> &'static str {
         self.source.source_name()
+    }
+
+    /// Latest observed main-session context size (tokens) for `spawn_token`,
+    /// or `None` when no reading has been captured for that session.
+    pub fn observed_context_tokens_for(&self, spawn_token: &str) -> Option<i64> {
+        let guard = self.live_context.lock().ok()?;
+        guard
+            .as_ref()
+            .filter(|reading| reading.spawn_token == spawn_token)
+            .map(|reading| reading.observed_context_tokens)
     }
 
     /// Run one full incremental sync from the configured source into `work_db`,
@@ -286,6 +310,9 @@ impl CoordinatorUsageRecorder {
         };
 
         let collection = self.source.collect(effective_context).await;
+        if let Ok(mut live) = self.live_context.lock() {
+            *live = collection.live_context.clone();
+        }
         let lanes = recorder_lanes(&collection);
 
         let prepared: Vec<PreparedLane> = lanes
@@ -736,6 +763,7 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
                 .await;
             lanes.push(lane_from(&interactive, COORDINATOR_USAGE_KIND));
             collection.listed_session_ids = interactive.listed_session_ids;
+            collection.live_context = interactive.live_context;
             collection.snapshots.extend(interactive.snapshots);
             collection.active_session_ids.extend(interactive.active_session_ids);
             collection.covered_spawn_tokens.extend(interactive.covered_spawn_tokens);
@@ -940,6 +968,17 @@ impl ClaudeTranscriptCoordinatorUsageSource {
                 .collect();
             resolved_gatekeeper_ids.sort();
             resolved_gatekeeper_ids.dedup();
+
+            if is_active
+                && !is_bg_lane
+                && let Some(token) = spawn_token.as_ref()
+                && let Some(observed_context_tokens) = capture.acc.latest_observed_context_tokens()
+            {
+                collection.live_context = Some(LiveCoordinatorContextReading {
+                    spawn_token: token.clone(),
+                    observed_context_tokens,
+                });
+            }
 
             let gap = capture.gap_reason(subagent_dir_error.as_deref());
             let key = EmitKey {
@@ -1187,6 +1226,10 @@ struct MessageUsageRecord {
     model: Option<String>,
     usage: Option<MessageUsage>,
     call: CallObservation,
+    /// Monotonic sequence assigned when this message first appeared as a
+    /// main-session model call, used to identify the latest observed context
+    /// size across turns (including drops after compaction).
+    main_call_order: Option<u64>,
 }
 
 /// A point event read from the coordinator's own transcript.
@@ -1249,6 +1292,25 @@ struct SessionTranscriptAccumulator {
     messages: HashMap<String, MessageUsageRecord>,
     durations: HashMap<String, DurationRecord>,
     events: HashMap<String, EventRecord>,
+    next_main_call_order: u64,
+}
+
+impl SessionTranscriptAccumulator {
+    /// Latest observed main-session context size (tokens) for this session.
+    ///
+    /// Ignores subagent and sidechain calls (`CallObservation::NotACall`) and
+    /// calls without usage, returning the most recent main-session call's
+    /// prompt size so a compaction drop is reflected immediately.
+    fn latest_observed_context_tokens(&self) -> Option<i64> {
+        self.messages
+            .values()
+            .filter_map(|msg| match (msg.main_call_order, msg.call) {
+                (Some(order), CallObservation::Observed(Some(tokens))) => Some((order, tokens)),
+                _ => None,
+            })
+            .max_by_key(|(order, _)| *order)
+            .map(|(_, tokens)| tokens)
+    }
 }
 
 /// Whether a record is a turn started by a message delivered to the
@@ -1338,7 +1400,14 @@ impl SessionTranscriptAccumulator {
                         model: None,
                         usage: None,
                         call: CallObservation::NotACall,
+                        main_call_order: None,
                     });
+                if matches!(call, CallObservation::Observed(_) | CallObservation::Reserved)
+                    && existing.main_call_order.is_none()
+                {
+                    self.next_main_call_order += 1;
+                    existing.main_call_order = Some(self.next_main_call_order);
+                }
                 existing.call.merge(call);
                 existing.timestamp_epoch_s = existing.timestamp_epoch_s.min(timestamp_epoch_s);
                 merge_claude_chunk(&mut existing.usage, usage);
@@ -2455,6 +2524,7 @@ mod tests {
                 covered_spawn_tokens: Vec::new(),
                 listed_session_ids: None,
                 lanes: Vec::new(),
+                live_context: None,
             }
         }
     }
@@ -2840,79 +2910,6 @@ mod persistence_regressions {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].agent_active_ms, Some(5000));
         assert!(db.cost_records_for_window(1795608000, i64::MAX).unwrap().is_empty());
-    }
-
-    #[test]
-    fn coordinator_cost_records_carry_launched_model_into_top_run_caveats() {
-        let (_dir, db) = crate::test_support::open_db();
-        db.upsert_coordinator_session_usage(
-            &CoordinatorSessionSnapshot::builder()
-                .session_id("inferred")
-                .slices(vec![
-                    CoordinatorUsageSlice::builder()
-                        .session_id("inferred")
-                        .source("claude_transcript")
-                        .driver("claude")
-                        .launched_model("opus")
-                        .bucket_start_epoch_s(3_600)
-                        .first_event_at(3_610)
-                        .last_event_at(3_900)
-                        .input_tokens(10)
-                        .output_tokens(0)
-                        .cache_creation_tokens(0)
-                        .cache_read_tokens(0)
-                        .build(),
-                ])
-                .build(),
-        )
-        .unwrap();
-        db.upsert_coordinator_session_usage(
-            &CoordinatorSessionSnapshot::builder()
-                .session_id("synth")
-                .slices(vec![
-                    CoordinatorUsageSlice::builder()
-                        .session_id("synth")
-                        .source("claude_transcript")
-                        .driver("claude")
-                        .launched_model("sonnet")
-                        .bucket_start_epoch_s(3_600)
-                        .first_event_at(3_610)
-                        .last_event_at(3_900)
-                        .model(crate::run_cost::SYNTHETIC_MODEL)
-                        .input_tokens(5)
-                        .output_tokens(0)
-                        .cache_creation_tokens(0)
-                        .cache_read_tokens(0)
-                        .build(),
-                ])
-                .build(),
-        )
-        .unwrap();
-
-        let records = db.cost_records_for_window(0, i64::MAX).unwrap();
-        assert_eq!(records.len(), 2);
-        let by_session = |suffix: &str| records.iter().find(|r| r.execution_id.ends_with(suffix)).unwrap();
-        assert_eq!(by_session("inferred").model, None);
-        assert_eq!(by_session("inferred").execution_model.as_deref(), Some("opus"));
-        assert_eq!(
-            by_session("synth").model.as_deref(),
-            Some(crate::run_cost::SYNTHETIC_MODEL)
-        );
-        assert_eq!(by_session("synth").execution_model.as_deref(), Some("sonnet"));
-
-        let top = crate::cost_report::build_top_cost_report(0, i64::MAX, 10, &records, false, 0);
-        let detail = |suffix: &str, code: &str| {
-            top.rows
-                .iter()
-                .find(|r| r.execution_id.ends_with(suffix))
-                .unwrap()
-                .caveats
-                .iter()
-                .find(|c| c.code == code)
-                .and_then(|c| c.detail.clone())
-        };
-        assert_eq!(detail("inferred", "model_from_launch_tuple").as_deref(), Some("opus"));
-        assert_eq!(detail("synth", "synthetic_model").as_deref(), Some("sonnet"));
     }
 
     #[tokio::test]

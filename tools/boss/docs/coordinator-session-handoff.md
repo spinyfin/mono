@@ -7,6 +7,8 @@ When the coordinator session restarts, the incoming session starts with none of 
 The coordinator is a single long-lived Claude Code session. It is replaced by a fresh one when:
 
 - a Claude Code update ends the `claude` process (or the operator resets the coordinator to pick the update up),
+- the operator confirms replacing the coordinator to change its model (`model_mismatch`),
+- the `coordinator_size_rotation` experiment observes the live main-session context pass 150,000 tokens and rotates the session through the handoff flow (`context_size_rotation`, bounded by a 30-minute minimum interval between rotations),
 - the app or engine restarts in a way that loses the tmux session,
 - the `claude` process crashes or exits,
 - the engine's coordinator restart supervisor recreates it after a failure streak.
@@ -109,7 +111,7 @@ The brief also carries, after the handoff, a "Product coordinator guidance" sect
 
 An _adopted_ session — the engine restarted but the coordinator's tmux session and underlying process survived — keeps its own context and receives no brief. That path is the prompt-change nudge (`maybe_nudge_prompt_change_with_chat` in `coordinator_tmux.rs`), which asks the session to re-read the rendered `CLAUDE.md` when its content changed across the restart, plus the handoff credential delivery described under "Write authorization" when the session has not yet received one. On the terminal backend the nudge uses `tmux send_keys` (auditing `coordinator_prompt_nudge` with `outcome: "sent"` / `"sent_unpersisted"`); on the chat backend it travels through `deliver_prompt_change_nudge` via `queue_engine_prompt_tracked`, returns at durable queue acceptance, is never withdrawn on timeout, audits `outcome: "queued"` / `"queued_unpersisted"`, and advances the stored prompt hash at acceptance. Wire confirmation is audited later from a detached task (stages `intent_queued`, then `prompt_sent` or `prompt_failed`). A later send failure does not re-trigger the nudge on attach. The mechanisms are complementary and share the coordinator lifecycle code; none replaces another.
 
-The brief also carries **why** the previous session ended (tmux session missing, `claude` process exited, operator reset, model change, forced reset without a fresh handoff, or first creation), rendered from `CoordinatorStartReason`.
+The brief also carries **why** the previous session ended (tmux session missing, `claude` process exited, operator reset, model change, automatic context-size rotation, forced reset or context-size rotation without a fresh handoff, or first creation), rendered from `CoordinatorStartReason`.
 
 ### The states the brief reports
 
@@ -183,6 +185,8 @@ To locate where time went in a slow reset, compare the timestamps in order: `coo
 The cause of slow resets seen before these bounds existed is unattributed; a hung retired `-L boss` probe is the leading hypothesis. Attributing one needs a live trace joining `coordinator_reset_rpc_send` with the engine events above.
 
 Inbox delivery records `coordinator_inbox_delivery_stage` for registration read, connection, frame write, lifecycle lock release, and transcript or receipt confirmation. Chat delivery records the equivalent `coordinator_chat_delivery_stage` event for `service_resolved`, `intent_queued`, `lifecycle_lock_released`, and `prompt_sent` (or `prompt_failed` / `prompt_withdrawn` / `prompt_dispatched_unconfirmed`). Each includes an elapsed duration (`elapsed_ms`) and wall-clock timestamp (`ts_epoch_ms`). These measurements distinguish a slow transport from waiting for Claude to accept input, and the furthest stage or queue wait state reached is what a `coordinator_handoff_delivery_failed` deadline error names. Credential deliveries (adoption and `boss handoff show --redeliver`) record `coordinator_handoff_authorization_delivery` with their trigger and outcome.
+
+Automatic context-size rotations (`coordinator_size_rotation`) use the same inbox handoff delivery and 30 s grace path with `CoordinatorRecreateReason::ContextSizeRotation`. They record `coordinator_size_rotation_started`, `coordinator_size_rotation_completed` (with `old_spawn_token`, `new_spawn_token`, `observed_context_tokens`, `threshold_tokens`, and `fresh_handoff`), `coordinator_size_rotation_failed` (with `phase` `handoff_delivery`, `handoff_not_written`, `recreation_lock`, or `recreation`, leaving the running session alive and engaging a 5-minute retry backoff; an unattended rotation never restarts a coordinator that wrote no handoff within the grace window), and `coordinator_size_rotation_aborted` (if the kill switch was turned off before recreation). Rotations are spaced by at least 30 minutes (`COORDINATOR_SIZE_ROTATION_MIN_INTERVAL`), measured from the previous rotation and from the live session's recorded spawn time, so an engine restart does not reset the cooldown.
 
 ### Manual verification targets
 
