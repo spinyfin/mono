@@ -11,9 +11,9 @@
 // (hub.env), so this file is the same on any host and names no address. A
 // variable that is not set fails the start; nothing has a default.
 //
-//   NL_HUB_DATA            Directory for the stores, on the internal disk.
-//   NL_HUB_CAS_MAX_BYTES   Physical CAS cap; reserve the retained raw CAS,
-//                          5 GB action cache, other users and staging first.
+//   NL_HUB_DATA            Directory for the stores, on headcrash's /mnt/cache.
+//   NL_HUB_CAS_LARGE_MAX_BYTES  Large partition physical cap; reserve retained
+//                          CAS, 300 GB small CAS, 20 GB AC and staging first.
 //                          See release/README.md before the namespace switch.
 //   NL_HUB_CLIENT_LISTEN   <address>:<port> for Bazel clients and workers'
 //                          cache traffic. Clients name it as
@@ -24,25 +24,52 @@
   stores: [
     {
       name: "CAS_MAIN_STORE",
-      // Must be the immediate instance store for wire passthrough. Never
-      // point this backend at cas-content: raw and zstd entries share keys.
-      compression: {
-        compression_algorithm: {
-          zstd: {
-            temp_path: "${NL_HUB_DATA}/cas-zstd-stage-v1",
-            // Preserve uploaded frames; identity uploads encode once at level 3.
-            compression_level: 3,
-            // Required and positive: a store with 0 refuses to construct.
-            // Uploads whose compressed size exceeds it are rejected.
-            max_compressed_upload_size: "512MiB",
-            max_recompression_size: 0,
+      // Route by uncompressed digest size, preserving zstd wire passthrough.
+      // Separate eviction budgets protect small outputs from large binaries.
+      size_partitioning: {
+        size: 1048576,
+        lower_store: {
+          compression: {
+            compression_algorithm: {
+              zstd: {
+                temp_path: "${NL_HUB_DATA}/cas-zstd-small-stage-v1",
+                // Preserve uploaded frames; identity uploads encode once at level 3.
+                compression_level: 3,
+                // Required and positive: a store with 0 refuses to construct.
+                // Uploads whose compressed size exceeds it are rejected.
+                max_compressed_upload_size: "512MiB",
+                max_recompression_size: 0,
+              },
+            },
+            backend: {
+              filesystem: {
+                content_path: "${NL_HUB_DATA}/cas-zstd-small-content-v1",
+                temp_path: "${NL_HUB_DATA}/cas-zstd-small-tmp-v1",
+                eviction_policy: { max_bytes: 300000000000 },
+              },
+            },
           },
         },
-        backend: {
-          filesystem: {
-            content_path: "${NL_HUB_DATA}/cas-zstd-content-v1",
-            temp_path: "${NL_HUB_DATA}/cas-zstd-tmp-v1",
-            eviction_policy: { max_bytes: "${NL_HUB_CAS_MAX_BYTES}" },
+        upper_store: {
+          compression: {
+            compression_algorithm: {
+              zstd: {
+                temp_path: "${NL_HUB_DATA}/cas-zstd-large-stage-v1",
+                // Preserve uploaded frames; identity uploads encode once at level 3.
+                compression_level: 3,
+                // Required and positive: a store with 0 refuses to construct.
+                // Uploads whose compressed size exceeds it are rejected.
+                max_compressed_upload_size: "512MiB",
+                max_recompression_size: 0,
+              },
+            },
+            backend: {
+              filesystem: {
+                content_path: "${NL_HUB_DATA}/cas-zstd-large-content-v1",
+                temp_path: "${NL_HUB_DATA}/cas-zstd-large-tmp-v1",
+                eviction_policy: { max_bytes: "${NL_HUB_CAS_LARGE_MAX_BYTES}" },
+              },
+            },
           },
         },
       },
@@ -59,7 +86,7 @@
           filesystem: {
             content_path: "${NL_HUB_DATA}/ac-content",
             temp_path: "${NL_HUB_DATA}/ac-tmp",
-            eviction_policy: { max_bytes: 5000000000 },
+            eviction_policy: { max_bytes: 20000000000 },
           },
         },
         cas_store: { ref_store: { name: "CAS_MAIN_STORE" } },

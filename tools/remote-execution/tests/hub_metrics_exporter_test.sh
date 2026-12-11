@@ -19,6 +19,7 @@ python3 -c '
 import http.server
 import importlib.util
 import json
+import re
 import os
 import sys
 import threading
@@ -113,8 +114,8 @@ import io
 
 # The compressed CAS has physical sizes unrelated to its digest filenames.
 # Logical traffic must not inflate the disk-usage snapshot between scans.
-assert mod._CONTENT.endswith("/cas-zstd-content-v1/d2")
-assert mod._TMP.endswith("/cas-zstd-tmp-v1/d2")
+assert [p.rsplit("/", 2)[1] for p in mod._CONTENTS] == ["cas-zstd-small-content-v1", "cas-zstd-large-content-v1"]
+assert [p.rsplit("/", 2)[1] for p in mod._TMPS] == ["cas-zstd-small-tmp-v1", "cas-zstd-large-tmp-v1"]
 with patch.dict(mod._st, {"ins_n": 5, "ev_n": 2, "ins_b": 9000, "ev_b": 3000,
                           "scan": (100, 10, 1234, 50, 1, 1, (0, 0))}):
     lines = mod.eviction()
@@ -122,6 +123,50 @@ with patch.dict(mod._st, {"ins_n": 5, "ev_n": 2, "ins_b": 9000, "ev_b": 3000,
     assert "nativelink_hub_cas_content_bytes 1234" in lines
     assert "nativelink_hub_cas_inserted_bytes_total 9000" in lines
     assert "nativelink_hub_cas_evicted_bytes_total 3000" in lines
+
+# Scan both physical namespaces, and sum configured caps from the live process.
+import tempfile
+from pathlib import Path
+with tempfile.TemporaryDirectory() as tmp:
+    contents = (str(Path(tmp) / "small"), str(Path(tmp) / "large"))
+    for directory, payload in zip(contents, (b"abc", b"defgh")):
+        Path(directory).mkdir()
+        (Path(directory) / "blob").write_bytes(payload)
+    with patch.object(mod, "_CONTENTS", contents), patch.object(mod.os, "setpriority"), \
+         patch.object(mod.ctypes, "CDLL"), patch.object(mod.time, "sleep", side_effect=InterruptedError):
+        try:
+            mod._scan_loop()
+        except InterruptedError:
+            pass
+    assert mod._st["scan"][1:3] == (2, 8), mod._st["scan"]
+    assert mod._partitions["small"]["scan"][1:3] == (1, 3)
+    assert mod._partitions["large"]["scan"][1:3] == (1, 5)
+
+# Derive the small cap from the hub template, then check both cap sources.
+config = Path(path).with_name("hub.json5").read_text()
+config = re.sub(r"//[^\n]*", "", config)
+config = re.sub(r"([\{,]\s*)([a-zA-Z_][a-zA-Z_0-9]*)(\s*:)", lambda m: m[1] + chr(34) + m[2] + chr(34) + m[3], config)
+config = json.loads(re.sub(r",\s*([}\]])", r"\1", config))
+cas = next(s for s in config["stores"] if s["name"] == "CAS_MAIN_STORE")
+small_cap = int(cas["size_partitioning"]["lower_store"]["compression"]["backend"]["filesystem"]["eviction_policy"]["max_bytes"])
+with patch.object(mod.subprocess, "run", side_effect=OSError), patch.dict(os.environ, {"NL_HUB_CAS_LARGE_MAX_BYTES": "123"}):
+    assert mod.hub_cas_cap() == small_cap + 123
+with patch.object(mod.subprocess, "run", return_value=SimpleNamespace(stdout="123")), patch("builtins.open", return_value=io.BytesIO(b"NL_HUB_CAS_LARGE_MAX_BYTES=456\0")):
+    assert mod.hub_cas_cap() == small_cap + 456
+
+# Independent retention frontiers and physical sizes remain observable.
+for partition, age, size in (("small", 800, 3), ("large", 20, 5)):
+    mod._partitions[partition].update(ins_n=4, ev_n=1, ins_b=100, ev_b=10,
+        scan=(100, 10, size, 50, 1, 1, (0, 0)))
+    mod._partition_recent[partition].append((1000, 1000-age, 100))
+with patch.object(mod.time, "time", return_value=1000):
+    lines = mod.eviction()
+for partition, age, size in (("small", 800, 3), ("large", 20, 5)):
+    for metric, value in (("oldest_entry_age_seconds", age), ("content_bytes", size),
+                          ("entries", 13), ("inserted_entries_total", 4),
+                          ("evicted_entries_total", 1), ("inserted_bytes_total", 100),
+                          ("evicted_bytes_total", 10)):
+        assert f"nativelink_hub_cas_{metric}{{partition=\"{partition}\"}} {value}" in lines, lines
 
 def entry(cursor, message):
     return json.dumps({"__CURSOR": cursor, "MESSAGE": message})

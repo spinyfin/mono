@@ -48,7 +48,7 @@ What decides whether a build executes remotely is elsewhere: [`.buildkite/README
 
 ## Hosts
 
-The hub is a Linux host with the stores on an internal disk. It runs no actions. Its listen addresses, data directory and store size are in `~/nativelink-macos-hub/hub.env` on that host, which is not in the repository; `hub.json5` lists the variables. The formerly documented `NL_HUB_CAS_MAX_BYTES` was 3734977866444 bytes (95% of the filesystem minus 5 GB AC). While retaining the old raw CAS, subtract its allocation, the colocated worker cap, other disk consumers, and temporary-write reserves before setting the new physical CAS cap; see the [disk preflight](nativelink/release/README.md#headcrash-disk-preflight).
+The hub is a Linux host with the stores on an internal disk. It runs no actions. Its listen addresses, data directory and store size are in `~/nativelink-macos-hub/hub.env` on that host, which is not in the repository; `hub.json5` lists the variables. The formerly documented `NL_HUB_CAS_MAX_BYTES` was 3734977866444 bytes (95% of the filesystem minus 5 GB AC). The size-partitioned CAS reserves 300 GB for small blobs and grows AC to 20 GB, leaving at most 3419977866444 bytes for the large partition within the former combined budget. Subtract retained raw/zstd allocations, colocated worker growth when sharing capacity, other consumers and temporary-write reserves before setting `NL_HUB_CAS_LARGE_MAX_BYTES`; see the [disk preflight](nativelink/release/README.md#headcrash-disk-preflight).
 
 Live LaunchAgents inspected on 2026-12-06 already have the intended content caps and slots below. Use these values for new installations; set slots by hand. No worker cap/slot rollout is needed; provision the disk-headroom and missing-monitor alerts and complete the owner-run capacity plan below.
 
@@ -173,7 +173,7 @@ Measured on 2026-11-22 against a hub with this `hub.json5` and three workers on 
 
 Every host runs NativeLink **1.8.6** (`37f3b206a8e6d55613abae2b18a0665fff24e096`), and the hub and the workers are upgraded together: an older binary rejects fields these configs use, and an older worker does not acknowledge a dispatch, which `dispatch_ack_timeout_s` relies on.
 
-- **The hub** release carries `compressed-upload-restart.patch`, `duration-histogram-buckets.patch`, and the [zstd at-rest patch series](nativelink/patches/zstd-at-rest.md). The Linux release job builds it with `build-worker.sh --role hub`; it reports `nativelink 1.8.6+compressed-restart.duration-buckets.zstd-at-rest`. The worker patches are not applied to it. Installation requires the separate [hub maintenance procedure](nativelink/release/README.md#hub-zstd-cas-rollout), including a new CAS namespace. Roll back the saved binary and config together; an older binary cannot read the zstd namespace.
+- **The hub** release carries `compressed-upload-restart.patch`, `duration-histogram-buckets.patch`, the [zstd at-rest patch series](nativelink/patches/zstd-at-rest.md), and [size partitioning passthrough](nativelink/patches/size-partitioning-wire.md). The Linux release job builds it with `build-worker.sh --role hub`; it reports `nativelink 1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning`. The worker patches are not applied to it. Installation requires the separate [hub maintenance procedure](nativelink/release/README.md#hub-zstd-cas-rollout), including a new CAS namespace. Roll back the saved binary and config together; an older binary cannot read the zstd namespace.
 - **The workers** run that release with the patches in [`nativelink/patches/`](nativelink/patches/), built from source by `build-worker.sh` on a host of the worker's platform. The script's `PATCHES` list says which patch goes into which platform's binary, and stamps the version from it: a macOS worker reports `nativelink 1.8.6+macos-clonefile.stale-entry.local-network` and a Linux worker `nativelink 1.8.6+stale-entry`, so a worker that was given an upstream binary by mistake, or one that is a patch behind, can be told apart. Every worker of a platform runs the same file: compare its sha256 after copying it.
 
 | Patch                                                                                       | Workers         | Why                                                                                                                                       |
@@ -325,7 +325,7 @@ Two exporters run on the hub so Prometheus can see what NativeLink's own metrics
 
 **Restarts and hub memory.** The hub is a system unit (`User=bduff`), so `systemctl show` reads it without `--user`. `hub-textfile-metrics.sh` runs as root every 30 s (`nativelink-hub-textfile.timer`) and writes `/var/lib/prometheus/node-exporter/nativelink_hub.prom` atomically. The figures are systemd's `NRestarts`, the current main process start time, whether the unit is active, the last `Result` (so an `oom-kill` is visible), the last main-process exit status, and the unit's cgroup memory (`MemoryCurrent` and `MemoryPeak`, exported as `nativelink_hub_memory_current_bytes` and `nativelink_hub_memory_peak_bytes`). The script only reads the unit; it never restarts it.
 
-**Slots, store health, journal events, and CAS.** `worker-slots-exporter.py` listens on `127.0.0.1:9108/metrics`. On each scrape it asks the hub's admin API (loopback, `NL_HUB_ADMIN_LISTEN`) for each worker's slots, running actions, and total/per-OS connected worker counts (`nativelink_hub_connected_workers`, `nativelink_hub_connected_workers_by_os`, plus `nativelink_hub_expected_workers` from `NL_HEALTH_EXPECTED_WORKERS`). A background thread probes `http://$NL_HUB_ADMIN_LISTEN/status` every 15 s (10 s timeout) so a stalled store health check never blocks `/metrics` scrapes, exporting `nativelink_hub_status_up`, `nativelink_hub_status_http_code`, `nativelink_hub_status_duration_seconds`, and `nativelink_hub_status_probes_total{outcome}`. A second background thread confirms journal access with `journalctl --unit nativelink-macos-hub.service --output json --all --lines=1`, then follows with `--follow --no-tail --after-cursor <cursor>` and counts `FilesystemStore::check_health: stat timed out`, kill-ack and silence worker evictions, scheduler `Action.timeout` (`Timing out operation`), `Action ended by a kill`, `Command timed out on the worker`, and compressed-upload decoded-size errors, with every counter initialized to `0` on exporter start. `--all` keeps fields over 4096 bytes as text; a null or byte-array `MESSAGE` is treated as empty so the cursor still advances. NativeLink 1.8.6 has no eviction counter, so inserts and evictions are counted from inotify: a rename into `cas-zstd-content-v1/d2` is an insert, a rename into `cas-zstd-tmp-v1/d2` is an eviction, and the logical digest size is in the file name. A walk of `cas-zstd-content-v1/d2` every 15 minutes, at nice 19 and idle I/O priority, gives the entry count and physical compressed bytes; only the entry count is advanced between walks, since logical byte counters cannot measure compressed disk use. The CAS cap it exports (`nativelink_hub_cache_cap_bytes`) is `NL_HUB_CAS_MAX_BYTES` from the _running_ hub process, so an edit of `hub.env` is not reported until the hub itself is restarted. The exporter only reads; it never changes the hub.
+**Slots, store health, journal events, and CAS.** `worker-slots-exporter.py` listens on `127.0.0.1:9108/metrics`. On each scrape it asks the hub's admin API (loopback, `NL_HUB_ADMIN_LISTEN`) for each worker's slots, running actions, and total/per-OS connected worker counts (`nativelink_hub_connected_workers`, `nativelink_hub_connected_workers_by_os`, plus `nativelink_hub_expected_workers` from `NL_HEALTH_EXPECTED_WORKERS`). A background thread probes `http://$NL_HUB_ADMIN_LISTEN/status` every 15 s (10 s timeout) so a stalled store health check never blocks `/metrics` scrapes, exporting `nativelink_hub_status_up`, `nativelink_hub_status_http_code`, `nativelink_hub_status_duration_seconds`, and `nativelink_hub_status_probes_total{outcome}`. A second background thread confirms journal access with `journalctl --unit nativelink-macos-hub.service --output json --all --lines=1`, then follows with `--follow --no-tail --after-cursor <cursor>` and counts `FilesystemStore::check_health: stat timed out`, kill-ack and silence worker evictions, scheduler `Action.timeout` (`Timing out operation`), `Action ended by a kill`, `Command timed out on the worker`, and compressed-upload decoded-size errors, with every counter initialized to `0` on exporter start. `--all` keeps fields over 4096 bytes as text; a null or byte-array `MESSAGE` is treated as empty so the cursor still advances. NativeLink 1.8.6 has no eviction counter, so inserts and evictions are counted from inotify: a rename into `cas-zstd-{small,large}-content-v1/d2` is an insert, a rename into `cas-zstd-{small,large}-tmp-v1/d2` is an eviction, and the logical digest size is in the file name. A walk of `cas-zstd-{small,large}-content-v1/d2` every 15 minutes, at nice 19 and idle I/O priority, gives the entry count and physical compressed bytes; only the entry count is advanced between walks, since logical byte counters cannot measure compressed disk use. The CAS cap it exports (`nativelink_hub_cache_cap_bytes`) is 300 GB plus `NL_HUB_CAS_LARGE_MAX_BYTES` from the _running_ hub process, so an edit of `hub.env` is not reported until the hub itself is restarted. The exporter only reads; it never changes the hub.
 
 **Grafana dashboards and alerting.** Grafana on `headcrash` file-provisions dashboards from `/etc/grafana/nativelink-dashboards` via `/etc/grafana/provisioning/dashboards/nativelink.yaml` (`updateIntervalSeconds: 30`, `allowUiUpdates: false`). Buildkite publishes the four dashboards and that provider from `grafana/` after a change merges to `main` ([grafana/README.md](grafana/README.md)). Unified Alerting rules still live in `grafana/alerting/*.yaml` and are copied onto `headcrash` by hand ("Installing or updating hub files"); Grafana loads them on startup/restart. Prometheus on `headcrash` has no Alertmanager configured and Grafana's default notification receiver is `empty`, so provisioned alert rules evaluate and surface in Grafana's Alerting UI immediately; external paging requires adding a Grafana contact point.
 
@@ -562,7 +562,7 @@ A hub that needed a restart to schedule again has a bug. With the saved log, ope
 
 The files in `nativelink/` are copied onto the hub by hand. `install` always writes, which changes mtime and can make systemd treat a unit as changed; a re-run whose bytes already match the host must leave the host alone. `copy_if_changed` does that: identical content is a no-op.
 
-**Warning: the repo's `hub.json5` and `worker-slots-exporter.py` are for the zstd at-rest binary only.** The block below installs them only when the installed `nativelink --version` contains `zstd-at-rest`; under any other binary it skips them, because the old binary cannot parse the new `hub.json5` and the hub would crash-loop at its next restart. The zstd release installs them together with its binary (`nativelink/release/README.md`).
+**Warning: the repo's `hub.json5` and `worker-slots-exporter.py` are for the size-partitioned zstd binary only.** The block below installs them only when the installed `nativelink --version` contains `zstd-at-rest.size-partitioning`; under any other binary it skips them, because older builds either cannot parse zstd or cannot forward compressed frames through the partitions. The new config also needs `NL_HUB_CAS_LARGE_MAX_BYTES` in `hub.env` before restart. The zstd release installs them together with its binary (`nativelink/release/README.md`).
 
 Do not restart the hub as part of a copy. A changed `hub.json5` is picked up only at the next hub start, which is a person following "Recovery". Restarting the slots exporter (not the hub) is needed only when that script's bytes changed.
 
@@ -589,16 +589,16 @@ REPO=<checkout>/tools/remote-execution/nativelink
 
 # hub.json5 and worker-slots-exporter.py in the repo describe the zstd at-rest
 # CAS (cas-zstd-* directories). Only a binary whose --version contains
-# zstd-at-rest can parse that hub.json5, and with Restart=always any later
-# restart under the old binary would crash-loop the hub. Install both only
+# zstd-at-rest.size-partitioning can serve that hub.json5, and with Restart=always any later
+# restart needs the matching binary and large-cap environment. Install both only
 # with a binary that carries it: the release bundle does so in its own
 # procedure (nativelink/release/README.md). Never copy them from a checkout
 # under the raw-store binary.
-if "$NL/nativelink" --version 2>&1 | grep -q 'zstd-at-rest'; then
+if "$NL/nativelink" --version 2>&1 | grep -q 'zstd-at-rest.size-partitioning'; then
   hub_has_zstd=1
 else
   hub_has_zstd=0
-  echo "SKIPPING hub.json5 and worker-slots-exporter.py: installed binary lacks zstd-at-rest" >&2
+  echo "SKIPPING hub.json5 and worker-slots-exporter.py: installed binary lacks zstd-at-rest.size-partitioning" >&2
 fi
 
 if [[ "$hub_has_zstd" == 1 ]]; then
@@ -648,7 +648,7 @@ On a Mac worker the same helper applies to files that are installed unmodified (
 
 ### Updating the hub's binary
 
-The Linux gated release now includes a separately built and tested hub binary, reporting `nativelink 1.8.6+compressed-restart.duration-buckets.zstd-at-rest`. Follow the [hub zstd CAS rollout](nativelink/release/README.md#hub-zstd-cas-rollout): save and install the binary, config, environment, and exporter together during an owner-run maintenance window. The worker controller does not install the hub artifact. A binary-only update is insufficient because at-rest compression requires a new empty namespace. Keep the old raw CAS directories untouched for rollback.
+The Linux gated release now includes a separately built and tested hub binary, reporting `nativelink 1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning`. Follow the [hub zstd CAS rollout](nativelink/release/README.md#hub-zstd-cas-rollout): save and install the binary, config, environment, and exporter together during an owner-run maintenance window. The worker controller does not install the hub artifact. A binary-only update is insufficient because at-rest compression requires a new empty namespace. Keep the old raw CAS directories untouched for rollback.
 
 ### The hub unit and the host's memory
 
@@ -739,13 +739,13 @@ copy_if_changed() {
 }
 # The repo's hub.json5 and worker-slots-exporter.py need the zstd at-rest
 # binary; the upstream tarball above cannot parse that hub.json5. Install them
-# only once ./nativelink --version contains zstd-at-rest (the release bundle's
+# only once ./nativelink --version contains zstd-at-rest.size-partitioning (the release bundle's
 # hub/ files, per nativelink/release/README.md).
-if ./nativelink --version 2>&1 | grep -q 'zstd-at-rest'; then
+if ./nativelink --version 2>&1 | grep -q 'zstd-at-rest.size-partitioning'; then
   copy_if_changed "$REPO/hub.json5" hub.json5 644
   copy_if_changed "$REPO/worker-slots-exporter.py" worker-slots-exporter.py 755
 else
-  echo "hub.json5 and worker-slots-exporter.py NOT installed: binary lacks zstd-at-rest" >&2
+  echo "hub.json5 and worker-slots-exporter.py NOT installed: binary lacks zstd-at-rest.size-partitioning" >&2
 fi
 copy_if_changed "$REPO/hub-health.sh" hub-health.sh 755
 copy_if_changed "$REPO/hub-textfile-metrics.sh" hub-textfile-metrics.sh 755
@@ -772,8 +772,8 @@ sudo_copy_if_changed "$REPO/nativelink-hub-textfile.timer" /etc/systemd/system/n
 Write `~/nativelink-macos-hub/hub.env`. The addresses are this host's own and stay on the host:
 
 ```sh
-NL_HUB_DATA=<a directory on the internal disk>
-NL_HUB_CAS_MAX_BYTES=<physical cap from the release README disk preflight, in bytes>
+NL_HUB_DATA=<a directory on /mnt/cache>
+NL_HUB_CAS_LARGE_MAX_BYTES=<large partition physical cap from the release README disk preflight, in bytes>
 NL_HUB_CLIENT_LISTEN=<address>:50051
 NL_HUB_WORKER_LISTEN=<address>:50061
 NL_HUB_ADMIN_LISTEN=127.0.0.1:50071
