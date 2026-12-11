@@ -1074,9 +1074,24 @@ pub(crate) fn render_merged_parent_deletion_block(deletions: &[String]) -> Strin
     out
 }
 
+pub(crate) const MIRROR_TESTS_RUBRIC: &str = "- **Mirror tests** *(first-class, explicit check)* — flag every \
+               newly added test that restates production data or structure in a \
+               second, hand-maintained copy and asserts the two agree: a \
+               hand-written list of constants compared against a registry, a \
+               count assertion (especially with an offset like `len() + 1`), or \
+               a test that re-lists enum variants, flag names, routes or config \
+               keys. Such tests fail on correct changes until the copy is also \
+               updated, and pass silently when something is added but never \
+               registered. Recommend one source of truth that generates both the \
+               items and the list of all items, a compile-time invariant such as \
+               an exhaustive match, or testing behaviour instead of inventory. \
+               If a mirror seems unavoidable, the expected set must be derived \
+               from the same source, not written out by hand. \
+               (`category: \"tests\"`)\n";
+
 pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
     match scope {
-        ReviewScope::Code => "## Review rubric — code PR\n\
+        ReviewScope::Code => ["## Review rubric — code PR\n\
              \n\
              Apply a **high bar**: push back only on real problems, not \
              stylistic preferences. Every finding must name a file (and \
@@ -1222,7 +1237,9 @@ pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
                (`category: \"readability\"`)\n\
              - **Test coverage gaps** — untested new behaviour, missing \
                edge-case tests. (`category: \"tests\"`)\n\
-             - **Edge cases/gotchas** — boundary conditions, nullability, \
+",
+            MIRROR_TESTS_RUBRIC,
+            "- **Edge cases/gotchas** — boundary conditions, nullability, \
                concurrency, failure modes. (`category: \"edgecase\"`)\n\
              \n\
              **Docs-only fallback:** if you determine that every changed file \
@@ -1235,7 +1252,7 @@ pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
              - Required-sections check for design docs (problem/goals/approach \
                headings present).\n\
              \n"
-        .to_owned(),
+        ].concat(),
         ReviewScope::DocsOnly => "## Review rubric — docs-only PR\n\
              \n\
              This PR contains only documentation files. Apply the **light \
@@ -1718,6 +1735,21 @@ mod tests {
         assert!(prompt.contains("regressions"));
         assert!(prompt.contains("architecture"));
         assert!(prompt.contains("tests"));
+    }
+
+    #[test]
+    fn code_scope_prompt_contains_mirror_test_guidance() {
+        let prompt = render_reviewer_initial_prompt(
+            "Add a feature",
+            "Implement the new feature.",
+            "https://github.com/org/repo/pull/42",
+            "/tmp/bwo/exec.json",
+            ReviewScope::Code,
+            None,
+            "org/repo",
+        );
+        assert!(prompt.contains("**Mirror tests**"));
+        assert!(prompt.contains("the expected set must be derived from the same source"));
     }
 
     /// The reuse/duplication rubric dimension (a sixth

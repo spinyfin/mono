@@ -14,7 +14,7 @@
 //! This module takes only plain review inputs and never sees an experiment key.
 
 use crate::brief::ReviewBriefPacket;
-use crate::render::{ReviewerReportDestination, render_merged_parent_deletion_block};
+use crate::render::{MIRROR_TESTS_RUBRIC, ReviewerReportDestination, render_merged_parent_deletion_block};
 use crate::types::{PrReviewContext, ReviewFindingCategory, ReviewFindingSeverity, ReviewScope};
 
 /// One finding from the immediately preceding pre-merge review round.
@@ -533,7 +533,8 @@ fn render_delta_rubric_section(scope: &ReviewScope, history_rewritten: bool) -> 
                \"the operator\"/actor references, or lineage-narrating code comments added by \
                the PR.\n\
              - **Tests** (`tests`) — missing or weakened tests for behaviour changed by the \
-               PR.\n"
+               PR.\n\
+             {MIRROR_TESTS_RUBRIC}"
         ),
         (ReviewScope::DocsOnly, true) => format!(
             "## Full-PR re-review rubric — docs-only PR\n\
@@ -548,7 +549,8 @@ fn render_delta_rubric_section(scope: &ReviewScope, history_rewritten: bool) -> 
              - Run the single **Whole-PR duplication check** over the **Changed files** list \
                to confirm no duplicate document copy was left behind.\n"
         ),
-        (ReviewScope::Code, false) => "## Delta review rubric — code PR\n\
+        (ReviewScope::Code, false) => format!(
+            "## Delta review rubric — code PR\n\
              \n\
              Apply a **high bar** on the delta and prior findings: push back only on real \
              problems, not stylistic preferences. Every finding must name a file and state \
@@ -573,8 +575,9 @@ fn render_delta_rubric_section(scope: &ReviewScope, history_rewritten: bool) -> 
                \"the operator\"/actor references, or lineage-narrating code comments added by \
                the delta.\n\
              - **Tests** (`tests`) — missing or weakened tests for behaviour changed by the \
-               delta.\n"
-            .to_owned(),
+               delta.\n\
+             {MIRROR_TESTS_RUBRIC}"
+        ),
         (ReviewScope::DocsOnly, false) => "## Delta review rubric — docs-only PR\n\
              \n\
              This PR contains only documentation files. Apply the **light rubric** to the \
@@ -633,6 +636,28 @@ mod tests {
                     .build(),
             ])
             .build()
+    }
+
+    #[test]
+    fn repeat_code_prompts_contain_mirror_test_guidance() {
+        for history_rewritten in [false, true] {
+            let delta = DeltaRereviewContext::builder()
+                .history_rewritten(history_rewritten)
+                .build();
+            let prompt = render_delta_rereviewer_initial_prompt(
+                &ReviewBriefPacket::from_task("Add a feature", "Implement the feature."),
+                &sample_destination(),
+                ReviewScope::Code,
+                Some(&sample_ctx()),
+                &delta,
+                "org/repo",
+            );
+            assert!(prompt.contains("**Mirror tests**"), "{prompt}");
+            assert!(
+                prompt.contains("the expected set must be derived from the same source"),
+                "{prompt}"
+            );
+        }
     }
 
     #[test]
