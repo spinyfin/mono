@@ -207,6 +207,7 @@ sh_test(
     size = "small",
     srcs = ["tests/hub_metrics_exporter_test.sh"],
     data = [
+        "nativelink/hub.json5",
         "nativelink/hub-textfile-metrics.sh",
         "nativelink/worker-slots-exporter.py",
     ],

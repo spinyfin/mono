@@ -166,6 +166,8 @@ _IN_MOVED_TO, _IN_Q_OVERFLOW, _IN_IGNORED = 0x80, 0x4000, 0x8000
 _lock = threading.Lock()
 _st = {"ins_n": 0, "ins_b": 0, "ev_n": 0, "ev_b": 0, "overflows": 0, "watch_up": 0,
        "last_evict": 0.0, "scan": None}
+_partitions = {p: dict(_st) for p in ("small", "large")}
+_partition_recent = {p: collections.deque(maxlen=1000) for p in _partitions}
 _recent = collections.deque(maxlen=1000)  # (evicted at, atime, mtime)
 
 def _size(name):
@@ -186,8 +188,9 @@ def _watch_once():
     libc = ctypes.CDLL("libc.so.6", use_errno=True)
     while True:
         fd = libc.inotify_init1(os.O_CLOEXEC)
-        watches = {libc.inotify_add_watch(fd, path.encode(), _IN_MOVED_TO): (path, insert)
-                   for paths, insert in ((_CONTENTS, True), (_TMPS, False)) for path in paths}
+        watches = {libc.inotify_add_watch(fd, path.encode(), _IN_MOVED_TO): (path, insert, partition)
+                   for paths, insert in ((_CONTENTS, True), (_TMPS, False))
+                   for partition, path in zip(_partitions, paths)}
         if fd < 0 or -1 in watches:
             _st["watch_up"] = 0
             if fd >= 0: os.close(fd)
@@ -208,16 +211,22 @@ def _watch_once():
                     elif mask & _IN_IGNORED:
                         rearm = True
                     elif wd in watches and watches[wd][1]:
-                        with _lock: _st["ins_n"] += 1; _st["ins_b"] += _size(name)
+                        with _lock:
+                            for st in (_st, _partitions[watches[wd][2]]):
+                                st["ins_n"] += 1; st["ins_b"] += _size(name)
                     elif wd in watches:
                         now = time.time()
                         try:
                             s = os.stat(f"{watches[wd][0]}/{name}")
-                            _recent.append((now, s.st_atime, s.st_mtime))
+                            with _lock:
+                                event = (now, s.st_atime, s.st_mtime)
+                                _recent.append(event)
+                                _partition_recent[watches[wd][2]].append(event)
                         except OSError:
                             pass
                         with _lock:
-                            _st["ev_n"] += 1; _st["ev_b"] += _size(name); _st["last_evict"] = now
+                            for st in (_st, _partitions[watches[wd][2]]):
+                                st["ev_n"] += 1; st["ev_b"] += _size(name); st["last_evict"] = now
             if time.time() > next_check:  # hub restart may recreate the dirs
                 next_check = time.time() + 30
                 try:
@@ -239,8 +248,13 @@ def _scan_loop():
         with _lock:
             base = (_st["ins_n"] - _st["ev_n"], _st["ins_b"] - _st["ev_b"])
         n = b = 0; oldest = None
+        scans = {}
         try:
-            for content in _CONTENTS:
+            for partition, content in zip(_partitions, _CONTENTS):
+                with _lock:
+                    st = _partitions[partition]
+                    partition_base = (st["ins_n"] - st["ev_n"], st["ins_b"] - st["ev_b"])
+                pn = pb = 0; po = None
                 with os.scandir(content) as it:
                     for e in it:
                         try:
@@ -248,8 +262,13 @@ def _scan_loop():
                         except OSError:
                             continue
                         n += 1; b += s.st_size
+                        pn += 1; pb += s.st_size
+                        if po is None or s.st_atime < po: po = s.st_atime
                         if oldest is None or s.st_atime < oldest: oldest = s.st_atime
+                scans[partition] = (time.time(), pn, pb, po or 0, time.time() - t0, time.thread_time() - c0, partition_base)
             with _lock:
+                for partition, scan in scans.items():
+                    _partitions[partition]["scan"] = scan
                 _st["scan"] = (time.time(), n, b, oldest or 0, time.time() - t0, time.thread_time() - c0, base)
         except OSError:
             pass
@@ -277,6 +296,13 @@ def eviction():
     now = time.time()
     with _lock:
         st = dict(_st); recent = list(_recent)
+        partitions = [(p, dict(st), list(_partition_recent[p])) for p, st in _partitions.items()]
+    out = _eviction_rows(st, recent, now)
+    for partition, state, events in partitions:
+        out += _eviction_rows(state, events, now, partition)
+    return out
+
+def _eviction_rows(st, recent, now, partition=None):
     rows = [
         ("nativelink_hub_cas_watch_up", "gauge", "1 if the inotify watch on the CAS directories is running.", st["watch_up"]),
         ("nativelink_hub_cas_inotify_overflows_total", "counter", "inotify queue overflows (events lost; counters undercount).", st["overflows"]),
@@ -310,7 +336,12 @@ def eviction():
         ]
     out = []
     for metric, typ, help_, v in rows:
-        out += [f"# HELP {metric} {help_}", f"# TYPE {metric} {typ}", f"{metric} {v}"]
+        if partition:
+            if metric in ("nativelink_hub_cas_watch_up", "nativelink_hub_cas_inotify_overflows_total"):
+                continue
+            out.append(f'{metric}{{partition="{partition}"}} {v}')
+        else:
+            out += [f"# HELP {metric} {help_}", f"# TYPE {metric} {typ}", f"{metric} {v}"]
     return out
 
 # ---------------------------------------------------------------------------

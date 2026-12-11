@@ -2412,7 +2412,7 @@
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
       },
-      "description": "Filesystem usage of /mnt/cache (nvme1n1p1) alongside the configured CAS eviction cap (NL_HUB_CAS_MAX_BYTES, ~94.9%). Alert threshold: 96%.",
+      "description": "Filesystem usage of /mnt/cache (nvme1n1p1) alongside the combined CAS eviction cap (300 GB small + NL_HUB_CAS_LARGE_MAX_BYTES). AC adds 20 GB; retained stores and reserves require the owner preflight in tools/remote-execution/nativelink/release/README.md#headcrash-disk-preflight. Alert threshold: 96%.",
       "fieldConfig": {
         "defaults": {
           "custom": {

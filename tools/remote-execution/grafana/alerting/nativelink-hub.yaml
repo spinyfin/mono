@@ -33,10 +33,12 @@
 #   - Decoded-size compressed-upload errors: 0/day on 11-23..11-26 after
 #     compressed-upload-restart.patch; 7-8 on 11-27 -> fire on any error (>= 1
 #     in 5m).
-#   - /mnt/cache fullness: steady-state p50=94.95%, p99=94.96%, max=95.01%
-#     because NL_HUB_CAS_MAX_BYTES is 95% of filesystem minus 5 GB (~94.87%).
-#     Threshold > 96% for 5m avoids permanent false firing under the current
-#     cap while alerting if the store overshoots its cap or cas-tmp leaks.
+#   - /mnt/cache fullness: former unpartitioned steady-state p50=94.95%,
+#     p99=94.96%, max=95.01%; partitioned rollout requires a fresh preflight.
+#     Caps are 300 GB small + NL_HUB_CAS_LARGE_MAX_BYTES + 20 GB AC.
+#     See tools/remote-execution/nativelink/release/README.md#headcrash-disk-preflight.
+#     Threshold > 96% for 5m alerts if the store overshoots its budget,
+#     staging leaks, or other writers exhaust the reserved free space.
 apiVersion: 1
 groups:
   - orgId: 1
@@ -464,8 +466,10 @@ groups:
         annotations:
           summary: /mnt/cache is above 96% full for 5m
           description: >-
-            NL_HUB_CAS_MAX_BYTES holds /mnt/cache at ~94.95% steady state
-            (measured 8-day max 95.01%). Exceeding 96% indicates CAS cap
+            Caps are 300 GB small CAS + NL_HUB_CAS_LARGE_MAX_BYTES + 20 GB AC;
+            retained stores and other allocations also consume space. Follow
+            tools/remote-execution/nativelink/release/README.md#headcrash-disk-preflight.
+            Exceeding 96% indicates CAS cap
             overshoot, leaked cas-tmp files, or another writer filling the
             volume toward ENOSPC.
         labels:
