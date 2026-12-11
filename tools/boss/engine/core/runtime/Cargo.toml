@@ -27,6 +27,7 @@ boss-execution-contracts = { path = "../../execution-contracts" }
 boss-observation-contracts = { path = "../../observation-contracts" }
 boss-engine-storage-values = { path = "../../storage-values" }
 boss-cost-pricing = { path = "../../cost-pricing" }
+boss-cost-report = { path = "../../cost-report" }
 boss-usage-report = { path = "../../usage-report" }
 boss-work-db = { path = "../../work-db" }
 boss-host-execution = { path = "../../host-execution" }

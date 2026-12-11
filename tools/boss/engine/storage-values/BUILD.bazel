@@ -14,6 +14,7 @@ rust_library(
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/cost-report:__pkg__",
         "//tools/boss/engine/dispatch:__pkg__",
         "//tools/boss/engine/execution-contracts:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",

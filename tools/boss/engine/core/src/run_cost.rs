@@ -102,9 +102,7 @@ mod tool_classes;
 #[cfg(test)]
 mod turn_timing_tests;
 
-/// Placeholder model Claude stamps on locally synthesized assistant records;
-/// it never priced anything, so it is not an observed model.
-pub(crate) const SYNTHETIC_MODEL: &str = "<synthetic>";
+pub(crate) use boss_cost_report::SYNTHETIC_MODEL;
 
 /// Where a capture's parent transcript came from, which decides whether its
 /// sibling `<stem>/subagents` directory can be found.

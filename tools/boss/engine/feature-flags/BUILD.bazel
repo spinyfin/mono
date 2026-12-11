@@ -87,6 +87,7 @@ rust_library(
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/cost-report:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
         "//tools/boss/engine/merge-poller:__pkg__",
         "//tools/boss/engine/pr-review:__pkg__",

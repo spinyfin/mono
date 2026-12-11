@@ -49,7 +49,7 @@ pub(super) struct RunCostFold {
 }
 
 pub(super) fn price_run(run: &CostRunRecord) -> RunPrice {
-    match crate::cost_report::price_cost_run(run) {
+    match crate::price_cost_run(run) {
         UsdOutcome::Estimate { usd, .. } => RunPrice::Priced(usd),
         UsdOutcome::Unpriceable(why) if why == cause::UNMEASURED => RunPrice::Unmeasured,
         UsdOutcome::Unpriceable(_) | UsdOutcome::NotRequested => RunPrice::Unpriced,

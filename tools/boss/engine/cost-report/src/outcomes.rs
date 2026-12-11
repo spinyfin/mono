@@ -350,7 +350,7 @@ pub fn build_experiment_outcomes_with_options(
         .min_comparable_families(MIN_COMPARABLE_FAMILIES_PER_ARM)
         .maybe_not_comparable_reason(not_comparable_reason)
         .maybe_deltas(deltas)
-        .pricing_table_as_of(crate::cost_pricing::PRICING_TABLE_AS_OF)
+        .pricing_table_as_of(boss_cost_pricing::PRICING_TABLE_AS_OF)
         .maybe_estimated_usd_not_comparable_reason(estimated_usd_not_comparable_reason)
         .by_driver(by_driver)
         .notes(report_notes)
@@ -1073,7 +1073,7 @@ fn notes(
         "Revisions per family, review batches and review findings are over every family, merged or not. Revisions per merged PR, post-merge follow-ups and median time to merge (first launch to merge) are over merged families only. Median time to ready (first launch to the first poll that saw the family ready for review: green CI on a head the family published, root in review, no open revision, no block, mergeable PR) is over every family that reached it, merged or not; the review-ready flag is derived on read and never stored, so the ledger re-evaluates it at each PR poll.".into(),
         format!(
             "Estimated cost per merged family is an API-equivalent list-price estimate from the engine pricing table (as of {}), not billing. Each run is priced from its model and four token classes (input, output, cache creation, cache read). A run whose model has no table entry is unpriced, never $0; a family with any unpriced run is left out of the cost mean. The whole-family cost delta is withheld when either arm's unpriced share of measured runs or unpriced share of merged families exceeds {:.0}%; affected-stage per-run cost deltas are gated independently on that stage's own priced/unpriced runs.",
-            crate::cost_pricing::PRICING_TABLE_AS_OF,
+            boss_cost_pricing::PRICING_TABLE_AS_OF,
             cost::MAX_UNPRICED_SHARE_FOR_COST_DELTA * 100.0,
         ),
         "Tokens, output tokens, input tokens, cache-creation tokens and cache-read tokens per merged family average only merged families whose every run, up to the merge, recorded that figure, with excluded counts reported; missing classes and unmeasured runs are never priced as zero. The median and the trimmed mean (highest and lowest 10% of families dropped, rounded down) are over the same families; one runaway family moves the mean but not them. Per-stage means count a family that ran nothing in a stage as zero, so they add up to the mean. Post-merge reviews run after the merge and are not in these figures: read them with `boss cost rows`.".into(),
@@ -1149,9 +1149,7 @@ mod tests {
 
     #[test]
     fn retired_prompt_placement_retries_leave_the_old_comparison() {
-        use crate::feature_flags::{
-            ExperimentArm, ExperimentArmSet, FeatureFlagsStore, TERSE_WORKER_OUTPUT_EXPERIMENT,
-        };
+        use boss_feature_flags::{ExperimentArm, ExperimentArmSet, FeatureFlagsStore, TERSE_WORKER_OUTPUT_EXPERIMENT};
         let tmp = tempfile::TempDir::new().unwrap();
         let flags = FeatureFlagsStore::new(tmp.path().join("flags.toml"));
         flags.load().unwrap();
@@ -1835,7 +1833,7 @@ mod tests {
         );
         assert_eq!(
             outcomes.pricing_table_as_of.as_deref(),
-            Some(crate::cost_pricing::PRICING_TABLE_AS_OF)
+            Some(boss_cost_pricing::PRICING_TABLE_AS_OF)
         );
     }
 
@@ -1882,7 +1880,7 @@ mod tests {
         assert_eq!(deltas.estimated_usd_per_merged_family, Some(-8.0));
         assert_eq!(
             outcomes.pricing_table_as_of.as_deref(),
-            Some(crate::cost_pricing::PRICING_TABLE_AS_OF)
+            Some(boss_cost_pricing::PRICING_TABLE_AS_OF)
         );
     }
 

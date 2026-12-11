@@ -2,7 +2,7 @@
 //! per-`work_runs`-row cost records into the three report shapes the CLI
 //! renders (`TaskCostReport`, `WindowCostReport`, `TopCostReport`).
 //!
-//! Mirrors [`crate::audit_effort`]'s split: the `work` DB layer projects
+//! Mirrors the engine's `audit_effort` split: the `work` DB layer projects
 //! rows into [`CostRunRecord`], and every report is a pure function of
 //! that slice — easy to unit test without a database, and the caller
 //! (`app/cost.rs`) stays a thin fetch-then-build shim.
@@ -28,7 +28,11 @@ use boss_usage_report::{
     input_convention, normalise_run_tokens, price_run_tokens, priceable_run_model, run_caveats,
 };
 
-use crate::cost_pricing;
+use boss_cost_pricing as cost_pricing;
+
+/// Placeholder model Claude stamps on locally synthesized assistant records;
+/// it never priced anything, so it is not an observed model.
+pub const SYNTHETIC_MODEL: &str = "<synthetic>";
 
 pub mod outcomes;
 
@@ -1497,7 +1501,7 @@ mod tests {
         codex.driver = Some("codex".to_owned());
         let mut synthetic = measured(record("run_synth", "exec_synth"), 5, 0, 0, 0);
         synthetic.driver = Some(DRIVER_SLUG_CLAUDE.to_owned());
-        synthetic.model = Some(crate::run_cost::SYNTHETIC_MODEL.to_owned());
+        synthetic.model = Some(SYNTHETIC_MODEL.to_owned());
         let mut unresolved = measured(record("run_unknown", "exec_unknown"), 1, 0, 0, 0);
         unresolved.driver = None;
 
@@ -1552,7 +1556,7 @@ mod tests {
         inferred.execution_model = Some("opus".to_owned());
         let mut synthetic = measured(record("run_synth", "exec_synth"), 5, 0, 0, 0);
         synthetic.driver = Some(DRIVER_SLUG_CLAUDE.to_owned());
-        synthetic.model = Some(crate::run_cost::SYNTHETIC_MODEL.to_owned());
+        synthetic.model = Some(SYNTHETIC_MODEL.to_owned());
         synthetic.execution_model = Some("sonnet".to_owned());
 
         let top = build_top_cost_report(0, i64::MAX, 10, &[inferred, synthetic], false, 0);

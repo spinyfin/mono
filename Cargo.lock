@@ -614,6 +614,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-cost-report"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "boss-cost-pricing",
+ "boss-engine-storage-values",
+ "boss-feature-flags",
+ "boss-protocol",
+ "boss-usage-report",
+ "chrono",
+ "tempfile",
+]
+
+[[package]]
 name = "boss-design-doc-fetcher"
 version = "0.1.0"
 dependencies = [
@@ -1309,6 +1323,7 @@ dependencies = [
  "boss-comment-anchor",
  "boss-conflict-diagnosis",
  "boss-cost-pricing",
+ "boss-cost-report",
  "boss-design-doc-fetcher",
  "boss-deterministic-resolvers",
  "boss-dispatch-events",
