@@ -76,6 +76,8 @@ pub enum IntentRecordKind {
         client_message_id: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<PromptImageRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine_kind: Option<boss_protocol::CoordinatorChatEngineMessageKind>,
     },
     /// A previously queued prompt was dispatched as `session/prompt` carrying
     /// `request_id`.
@@ -186,6 +188,23 @@ impl IntentLog {
         self.append_queued_at(now_ms(), origin, text, client_message_id, images)
     }
 
+    /// Appends a `Queued` engine prompt recording the control-message `kind`
+    /// the app must not render.
+    pub fn append_queued_engine_kind(
+        &mut self,
+        text: impl Into<String>,
+        engine_kind: Option<boss_protocol::CoordinatorChatEngineMessageKind>,
+    ) -> io::Result<IntentRecord> {
+        self.append_queued_inner(
+            now_ms(),
+            PromptOrigin::Engine,
+            text.into(),
+            None,
+            Vec::new(),
+            engine_kind,
+        )
+    }
+
     /// Appends a `Queued` record with an explicit `ts_ms` timestamp.
     pub fn append_queued_at(
         &mut self,
@@ -195,15 +214,28 @@ impl IntentLog {
         client_message_id: Option<String>,
         images: Vec<PromptImageRef>,
     ) -> io::Result<IntentRecord> {
+        self.append_queued_inner(ts_ms, origin, text.into(), client_message_id, images, None)
+    }
+
+    fn append_queued_inner(
+        &mut self,
+        ts_ms: u64,
+        origin: PromptOrigin,
+        text: String,
+        client_message_id: Option<String>,
+        images: Vec<PromptImageRef>,
+        engine_kind: Option<boss_protocol::CoordinatorChatEngineMessageKind>,
+    ) -> io::Result<IntentRecord> {
         let intent_id = self.next_intent_id;
         let record = self.append_kind(
             ts_ms,
             IntentRecordKind::Queued {
                 intent_id,
                 origin,
-                text: text.into(),
+                text,
                 client_message_id,
                 images,
+                engine_kind,
             },
         )?;
         self.next_intent_id = intent_id + 1;

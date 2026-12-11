@@ -1124,7 +1124,8 @@ extension EngineClient {
                 clientMessageId: payload["client_message_id"] as? String,
                 messageId: payload["message_id"] as? String,
                 sender: payload["sender"] as? String,
-                images: parseCoordinatorChatMessageImages(payload["images"])
+                images: parseCoordinatorChatMessageImages(payload["images"]),
+                engineKind: CoordinatorChatEngineMessageKind(wire: payload["engine_kind"] as? String)
             ))
         case "thought":
             guard let text = payload["text"] as? String else { return nil }

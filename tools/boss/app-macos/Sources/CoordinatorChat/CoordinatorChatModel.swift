@@ -138,6 +138,26 @@ struct CoordinatorChatMessageItem: Equatable, Sendable {
     let messageId: String?
     let sender: String?
     var images: [CoordinatorChatMessageImage] = []
+    /// Set by the engine for internal control messages (handoff authorization,
+    /// reset request) that the chat must not render. Absent for every other
+    /// message, including session-authored text that imitates a marker.
+    var engineKind: CoordinatorChatEngineMessageKind? = nil
+}
+
+/// Engine-recorded kind of an internal engine-to-coordinator control message.
+enum CoordinatorChatEngineMessageKind: Equatable, Sendable {
+    case handoffAuthorization
+    case resetRequest
+    case unknown
+
+    init?(wire: String?) {
+        switch wire {
+        case nil: return nil
+        case "handoff_authorization": self = .handoffAuthorization
+        case "reset_request": self = .resetRequest
+        default: self = .unknown
+        }
+    }
 }
 
 /// A collapsed reasoning / thought block produced by the agent.
@@ -595,6 +615,7 @@ final class CoordinatorChatModel: ObservableObject {
         let agentIds = Set(agents.map(\.sessionId))
         let visible = items.filter { item in
             if case .usage = item.kind { return false }
+            if case let .message(message) = item.kind, message.engineKind != nil { return false }
             if let owner = item.owningAgentId, agentIds.contains(owner) { return false }
             return true
         }

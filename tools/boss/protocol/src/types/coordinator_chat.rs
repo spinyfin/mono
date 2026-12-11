@@ -203,6 +203,25 @@ pub struct CoordinatorChatMessageItem {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub images: Vec<CoordinatorChatMessageImage>,
+    /// Set by the engine, from its own record of what it queued, when this
+    /// message is internal engine-to-coordinator plumbing (see
+    /// [`CoordinatorChatEngineMessageKind`]). Never derived from message text,
+    /// so a session-authored message that imitates a marker has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_kind: Option<CoordinatorChatEngineMessageKind>,
+}
+
+/// Kind of engine-originated control message queued for the coordinator.
+///
+/// These carry credentials and ids meant for the coordinator model, not for the
+/// human reading the chat, so the app does not render them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinatorChatEngineMessageKind {
+    /// The `[Boss handoff authorization id=<id>]` delivery.
+    HandoffAuthorization,
+    /// The `[Boss reset request id=<id>]` delivery.
+    ResetRequest,
 }
 
 /// Who produced a conversational message item.

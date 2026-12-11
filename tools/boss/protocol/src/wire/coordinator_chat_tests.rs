@@ -21,6 +21,7 @@ fn sample_item() -> CoordinatorChatItem {
             client_message_id: Some("c1".into()),
             message_id: None,
             sender: None,
+            engine_kind: None,
         }),
     }
 }

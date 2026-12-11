@@ -29,6 +29,8 @@ pub mod service;
 pub mod snapshot;
 
 #[cfg(test)]
+mod engine_kind_tests;
+#[cfg(test)]
 mod intent_tests;
 #[cfg(test)]
 mod queue_tests;
