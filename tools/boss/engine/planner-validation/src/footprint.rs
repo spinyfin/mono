@@ -1,8 +1,13 @@
 //! Deterministic validation of the footprint declared by a design author.
 
+/// Maximum major deliverables a single implementation entry may declare.
+pub const MAX_MAJOR_DELIVERABLES: usize = 3;
+/// Maximum estimated files a single implementation entry may declare. This is
+/// below the repository's enforced 30-file PR limit to leave margin.
+pub const MAX_ESTIMATED_FILES: usize = 25;
 /// Maximum changed lines an entry may estimate, excluding declared
 /// [`GeneratedDeletions`].
-const MAX_CHANGED_LINES: usize = 1_500;
+pub const MAX_CHANGED_LINES: usize = 1_500;
 
 /// Generated lockfiles whose whole-file deletion may be reported separately
 /// from the changed-line estimate. Matched on the path's basename only.
@@ -138,8 +143,11 @@ pub fn parse_task_footprint(body: &str) -> Result<TaskFootprint, String> {
     if deliverables.is_empty() {
         return Err("missing numbered Major deliverables list".to_owned());
     }
-    if deliverables.len() > 3 {
-        return Err(format!("{} major deliverables exceeds limit of 3", deliverables.len()));
+    if deliverables.len() > MAX_MAJOR_DELIVERABLES {
+        return Err(format!(
+            "{} major deliverables exceeds limit of {MAX_MAJOR_DELIVERABLES}",
+            deliverables.len()
+        ));
     }
     if files.is_empty() {
         return Err("missing Likely changed files list".to_owned());
@@ -174,9 +182,9 @@ pub fn parse_task_footprint(body: &str) -> Result<TaskFootprint, String> {
         .map(|generated| validate_generated_deletions(generated, &deleted_paths))
         .transpose()?;
     let (file_count, changed_lines) = estimate.ok_or("missing Estimated size: ~N files / ~M changed lines")?;
-    if file_count > 25 || changed_lines > MAX_CHANGED_LINES {
+    if file_count > MAX_ESTIMATED_FILES || changed_lines > MAX_CHANGED_LINES {
         return Err(format!(
-            "estimated {file_count} files / {changed_lines} changed lines exceeds limit of 25 files / 1,500 changed lines \
+            "estimated {file_count} files / {changed_lines} changed lines exceeds limit of {MAX_ESTIMATED_FILES} files / {MAX_CHANGED_LINES} changed lines \
              (whole-file deletions of generated lockfiles may be declared separately with \
              `Generated deletions: ~K lines (<path>, <path>)`, each path also listed under Likely changed files as `(delete)`)"
         ));

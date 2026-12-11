@@ -1094,6 +1094,14 @@ enum WorkAction {
         #[arg(long)]
         state_root: Option<PathBuf>,
     },
+    /// Show the latest validated project plan for a design task.
+    ProjectPlan {
+        #[arg(value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
+        design_task_id: String,
+        /// Override the Boss state-root directory.
+        #[arg(long)]
+        state_root: Option<PathBuf>,
+    },
     /// Inspect the `worker_proposals` ledger.
     Proposals {
         #[command(subcommand)]
@@ -1463,6 +1471,12 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 state_root,
             },
         } => work_executions::work_executions(cli.json, state_root, &work_item_id),
+        Command::Work {
+            action: WorkAction::ProjectPlan {
+                design_task_id,
+                state_root,
+            },
+        } => proposals::work_project_plan(cli.json, state_root, &design_task_id),
         Command::Work {
             action:
                 WorkAction::Proposals {

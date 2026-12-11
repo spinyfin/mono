@@ -40,7 +40,9 @@
 
 use super::*;
 
-use boss_engine_proposal_validation::{select_idempotency_key, validate_payload};
+use boss_engine_proposal_validation::{
+    ValidatedPayload, select_idempotency_key, validate_payload, validate_project_plan_payload,
+};
 use boss_protocol::{
     ProposalErrorCode, ProposalFieldError, ProposalKind, ProposalSubmissionError, WaitProposalPayload,
 };
@@ -99,6 +101,11 @@ boss_metrics::register_counter!(
     PROPOSAL_SUBMITTED_PR_CREATED,
     "worker_proposals.submitted.pr_created",
     "SubmitProposal accepted a proposal of kind `pr_created`.",
+);
+boss_metrics::register_counter!(
+    PROPOSAL_SUBMITTED_PROJECT_PLAN,
+    "worker_proposals.submitted.project_plan",
+    "SubmitProposal accepted a design worker's validated project plan.",
 );
 boss_metrics::register_counter!(
     PROPOSAL_SUBMITTED_REVIEW_REPORT,
@@ -197,6 +204,7 @@ pub fn register_metrics(registry: &Registry) {
     registry.register_counter(&PROPOSAL_SUBMITTED_FOLLOWUP_TASK);
     registry.register_counter(&PROPOSAL_SUBMITTED_AUTOMATION_OUTCOME);
     registry.register_counter(&PROPOSAL_SUBMITTED_PR_CREATED);
+    registry.register_counter(&PROPOSAL_SUBMITTED_PROJECT_PLAN);
     registry.register_counter(&PROPOSAL_SUBMITTED_REVIEW_GUIDE);
     registry.register_counter(&PROPOSAL_SUBMITTED_REVIEW_REPORT);
     registry.register_counter(&PROPOSAL_SUBMITTED_REVIEW_VERDICT);
@@ -233,6 +241,7 @@ fn record_proposal_submitted(metrics: &Registry, kind: ProposalKind) {
         ProposalKind::FollowupTask => PROPOSAL_SUBMITTED_FOLLOWUP_TASK.inc(metrics),
         ProposalKind::AutomationOutcome => PROPOSAL_SUBMITTED_AUTOMATION_OUTCOME.inc(metrics),
         ProposalKind::PrCreated => PROPOSAL_SUBMITTED_PR_CREATED.inc(metrics),
+        ProposalKind::ProjectPlan => PROPOSAL_SUBMITTED_PROJECT_PLAN.inc(metrics),
         ProposalKind::ReviewGuide => PROPOSAL_SUBMITTED_REVIEW_GUIDE.inc(metrics),
         ProposalKind::ReviewReport => PROPOSAL_SUBMITTED_REVIEW_REPORT.inc(metrics),
         ProposalKind::ReviewVerdict => PROPOSAL_SUBMITTED_REVIEW_VERDICT.inc(metrics),
@@ -451,7 +460,7 @@ pub(super) async fn handle_submit_proposal(ctx: Dispatch, req: FrontendRequest) 
     // counts therefore costs two round trips — acceptable, since an
     // attribution failure means the session itself is misconfigured, which
     // is both rarer and more urgent than a typo'd field.
-    let validated = match validate_payload(kind, &payload) {
+    let validated = match validate_submission_for_execution(&work_db, &caller.execution_id, kind, &payload) {
         Ok(validated) => validated,
         Err(field_errors) => {
             let error = ProposalSubmissionError::validation(field_errors);
@@ -523,6 +532,24 @@ pub(super) async fn handle_submit_proposal(ctx: Dispatch, req: FrontendRequest) 
             accepted.finish(delivery).await;
         }
     }
+}
+
+/// Validate a submission using the common per-kind schema, plus the
+/// engine-owned context a project plan needs. Shared by the socket handler
+/// and the hub's spoke projection so both paths enforce the same contract.
+pub(super) fn validate_submission_for_execution(
+    work_db: &WorkDb,
+    execution_id: &str,
+    kind: ProposalKind,
+    payload: &serde_json::Value,
+) -> Result<ValidatedPayload, Vec<ProposalFieldError>> {
+    if kind != ProposalKind::ProjectPlan {
+        return validate_payload(kind, payload);
+    }
+    let context = work_db
+        .project_plan_validation_context(execution_id)
+        .map_err(|err| vec![ProposalFieldError::new("payload", err.to_string())])?;
+    validate_project_plan_payload(payload, &context, execution_id)
 }
 
 /// How a transport-independent submission ended, short of a refusal.

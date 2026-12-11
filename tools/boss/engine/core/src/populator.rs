@@ -65,10 +65,7 @@ use boss_design_doc_fetcher::{DocFetchOutcome, fetch_design_doc};
 use boss_engine_planner_validation::{ValidationResult, validate};
 use boss_execution_contracts::ExecutionPublisher;
 
-/// Default hard cap on how many tasks one populate may create (design
-/// §"Bounding & guardrails"). A proposal exceeding it is rejected whole —
-/// never truncated. A single constant, tunable without a schema change.
-pub const DEFAULT_MAX_TASKS: usize = 30;
+pub use boss_engine_planner_validation::DEFAULT_MAX_TASKS;
 
 /// `caller` value stamped on `planner_runs` rows this module claims.
 /// Distinguishes trigger-initiated populates from operator / replan callers
