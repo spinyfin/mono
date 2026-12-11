@@ -224,3 +224,255 @@ async fn repaired_publication_requests_reconciliation_at_both_completion_boundar
         assert_eq!(*publisher.pr_reconcile_requests.lock().await, vec![pr.to_owned()]);
     }
 }
+
+#[tokio::test]
+async fn absorbing_findings_revision_is_refused_on_no_contribution_stop_while_pr_still_conflicts() {
+    let workspace = tempdir().unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/3401";
+    let (_dir, db, product, revision, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+    let root = db.get_revision_chain_root_task_id(&revision).unwrap();
+    let attempt = db
+        .insert_conflict_resolution(crate::work::ConflictResolutionInsertInput {
+            product_id: product,
+            work_item_id: root,
+            pr_url: pr.into(),
+            pr_number: 3401,
+            head_branch: "feature".into(),
+            base_branch: "main".into(),
+            base_sha_at_trigger: Some("base-1".into()),
+            head_sha_before: Some("old-head".into()),
+        })
+        .unwrap()
+        .unwrap();
+    db.set_conflict_resolution_revision_task_id(&attempt.id, &revision)
+        .unwrap();
+
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_merge_probe(Arc::new(FixedMergeabilityProbe {
+            mergeability: OpenPrMergeability::Conflict,
+        }))
+        .with_conflict_unknown_backoff(std::time::Duration::ZERO);
+    let execution = db.get_execution(&execution_id).unwrap();
+    let refusal = handler
+        .conflict_revision_stop_refusal(&execution_id, &execution, pr, None)
+        .await;
+    let Some((probe_text, fingerprint)) = refusal else {
+        panic!("absorbing findings revision must get the GitHub-authoritative conflict refusal probe");
+    };
+    assert!(fingerprint.starts_with("conflict_unresolved:"), "{fingerprint}");
+    assert!(probe_text.contains("CONFLICTING"), "{probe_text}");
+}
+
+#[tokio::test]
+async fn absorbing_findings_revision_rejected_when_pushed_head_still_conflicts_and_queue_eviction_advances() {
+    struct ConfigurableProbe {
+        mergeability: OpenPrMergeability,
+        head: &'static str,
+        base: &'static str,
+    }
+
+    #[async_trait]
+    impl MergeProbe for ConfigurableProbe {
+        async fn probe(&self, url: &str) -> anyhow::Result<PrLifecycleProbe> {
+            let status = match self.mergeability {
+                OpenPrMergeability::Clean => boss_observation_contracts::OpenPrStatus::clean(),
+                OpenPrMergeability::Conflict => boss_observation_contracts::OpenPrStatus::conflict_only(),
+                OpenPrMergeability::Unknown => boss_observation_contracts::OpenPrStatus {
+                    mergeability: OpenPrMergeability::Unknown,
+                    ..boss_observation_contracts::OpenPrStatus::clean()
+                },
+            };
+            Ok(PrLifecycleProbe::builder()
+                .url(url.to_owned())
+                .state(PrLifecycleState::Open(status))
+                .head_ref_oid(self.head.to_owned())
+                .base_ref_oid(self.base.to_owned())
+                .labels(Vec::new())
+                .review(boss_observation_contracts::PrReviewState::Unknown)
+                .build())
+        }
+    }
+
+    // Part 1: Absorbing findings revision declares Delivered while GitHub still reports
+    // CONFLICTING — rejected with full rebase instructions.
+    {
+        let workspace = tempdir().unwrap();
+        let pr = "https://github.com/spinyfin/mono/pull/3404";
+        let (_dir, db, product, revision, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+        let root = db.get_revision_chain_root_task_id(&revision).unwrap();
+        let attempt = db
+            .insert_conflict_resolution(crate::work::ConflictResolutionInsertInput {
+                product_id: product,
+                work_item_id: root,
+                pr_url: pr.into(),
+                pr_number: 3404,
+                head_branch: "my-feature".into(),
+                base_branch: "main".into(),
+                base_sha_at_trigger: Some("base-1".into()),
+                head_sha_before: Some("old-head".into()),
+            })
+            .unwrap()
+            .unwrap();
+        db.set_conflict_resolution_revision_task_id(&attempt.id, &revision)
+            .unwrap();
+
+        let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+            .handler
+            .with_branch_verifier(StubBranchVerifier::ok("my-feature"))
+            .with_merge_probe(Arc::new(ConfigurableProbe {
+                mergeability: OpenPrMergeability::Conflict,
+                head: "pushed-still-conflicting",
+                base: "base-2",
+            }))
+            .with_conflict_unknown_backoff(std::time::Duration::ZERO);
+        let outcome = handler
+            .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
+            .await;
+        let StopOutcome::RunDoneDeclaredWithoutDelivery { detail } = outcome else {
+            panic!("expected conflict rejection, got {outcome:?}");
+        };
+        assert!(detail.contains("CONFLICTING"), "{detail}");
+        assert!(detail.contains("workspace local-rebase"), "{detail}");
+        assert!(detail.contains("pr update"), "{detail}");
+        assert!(detail.contains("MERGEABLE"), "{detail}");
+        assert_eq!(db.get_execution(&execution_id).unwrap().status, ExecutionStatus::Failed);
+    }
+
+    // Part 2: Absorbing findings revision linked to a trunk_queue_eviction attempt whose base
+    // advanced without moving the PR head — rejected even though GitHub reports MERGEABLE.
+    {
+        let workspace = tempdir().unwrap();
+        let pr = "https://github.com/spinyfin/mono/pull/3405";
+        let (_dir, db, product, revision, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+        let root = db.get_revision_chain_root_task_id(&revision).unwrap();
+        let attempt = db
+            .insert_conflict_resolution(crate::work::ConflictResolutionInsertInput {
+                product_id: product,
+                work_item_id: root.clone(),
+                pr_url: pr.into(),
+                pr_number: 3405,
+                head_branch: "my-feature".into(),
+                base_branch: "main".into(),
+                base_sha_at_trigger: Some("base-1".into()),
+                head_sha_before: Some("old-head".into()),
+            })
+            .unwrap()
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE conflict_resolutions SET event_source = ?2 WHERE id = ?1",
+                rusqlite::params![attempt.id, crate::work::CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION],
+            )
+            .unwrap();
+        db.set_conflict_resolution_revision_task_id(&attempt.id, &revision)
+            .unwrap();
+        // Simulate a clean mergeability sweep running `retire_stale_pending_conflict_attempts`
+        // while the absorbing revision is still in_review with a restarted queued writer:
+        // the attempt must survive so the completion gate below still enforces head movement.
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&revision])
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO work_executions (id, work_item_id, repo_remote_url, kind, status, created_at)
+                 SELECT 'exec_prior_completed', work_item_id, repo_remote_url, 'revision_implementation', 'completed',
+                        '2026-12-03T00:00:00Z'
+                 FROM work_executions WHERE id = ?1",
+                [&execution_id],
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'ready' WHERE id = ?1",
+                [&execution_id],
+            )
+            .unwrap();
+        assert_eq!(
+            db.retire_stale_pending_conflict_attempts(&root, true).unwrap(),
+            0,
+            "clean sweep must not abandon queue-eviction attempt linked to restarted in_review absorbing revision"
+        );
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'running' WHERE id = ?1",
+                [&execution_id],
+            )
+            .unwrap();
+
+        let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+            .handler
+            .with_branch_verifier(StubBranchVerifier::ok("my-feature"))
+            .with_merge_probe(Arc::new(ConfigurableProbe {
+                mergeability: OpenPrMergeability::Clean,
+                head: "old-head",
+                base: "base-2",
+            }))
+            .with_conflict_unknown_backoff(std::time::Duration::ZERO);
+        let outcome = handler
+            .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
+            .await;
+        let StopOutcome::RunDoneDeclaredWithoutDelivery { detail } = outcome else {
+            panic!("expected queue-eviction unmoved-head rejection, got {outcome:?}");
+        };
+        assert!(detail.contains("evicted this PR at head old-head"), "{detail}");
+        assert!(detail.contains("workspace local-rebase"), "{detail}");
+        assert_eq!(db.get_execution(&execution_id).unwrap().status, ExecutionStatus::Failed);
+    }
+
+    // Part 3: Once the absorbing revision pushes a moved head that GitHub reports Clean,
+    // delivery succeeds.
+    {
+        let workspace = tempdir().unwrap();
+        let pr = "https://github.com/spinyfin/mono/pull/3406";
+        let (_dir, db, product, revision, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+        let root = db.get_revision_chain_root_task_id(&revision).unwrap();
+        let attempt = db
+            .insert_conflict_resolution(crate::work::ConflictResolutionInsertInput {
+                product_id: product,
+                work_item_id: root,
+                pr_url: pr.into(),
+                pr_number: 3406,
+                head_branch: "my-feature".into(),
+                base_branch: "main".into(),
+                base_sha_at_trigger: Some("base-1".into()),
+                head_sha_before: Some("old-head".into()),
+            })
+            .unwrap()
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE conflict_resolutions SET event_source = ?2 WHERE id = ?1",
+                rusqlite::params![attempt.id, crate::work::CONFLICT_EVENT_SOURCE_TRUNK_QUEUE_EVICTION],
+            )
+            .unwrap();
+        db.set_conflict_resolution_revision_task_id(&attempt.id, &revision)
+            .unwrap();
+
+        let verifier = StubBranchVerifier::ok("my-feature");
+        verifier.set_head_oid(Ok("new-rebased-head".into())).await;
+        let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+            .handler
+            .with_branch_verifier(verifier)
+            .with_merge_probe(Arc::new(ConfigurableProbe {
+                mergeability: OpenPrMergeability::Clean,
+                head: "new-rebased-head",
+                base: "base-2",
+            }))
+            .with_conflict_unknown_backoff(std::time::Duration::ZERO);
+        let outcome = handler
+            .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
+            .await;
+        assert_eq!(
+            db.get_execution(&execution_id).unwrap().status,
+            ExecutionStatus::Completed,
+            "expected Completed after moving head to clean commit, got {outcome:?}"
+        );
+    }
+}

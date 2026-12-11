@@ -458,3 +458,38 @@ pub(super) async fn inject_claimed_probe(
         }
     }
 }
+
+/// Queue non-interrupting conflict notices through a weak server handle,
+/// avoiding a ServerState -> CoreSweepHost -> notifier reference cycle.
+pub(super) struct WeakServerStateWorkerNotifier(pub(super) Weak<ServerState>);
+
+#[async_trait]
+impl boss_engine_runtime::conflict_watch::LiveWorkerNotifier for WeakServerStateWorkerNotifier {
+    async fn notify_live_worker(&self, execution_id: &str, text: String) {
+        if let Some(state) = self.0.upgrade() {
+            let probe_id = state.queue_engine_probe(execution_id.to_owned(), text, probes::ProbeOrigin::AutoNudge);
+            if !state.run_can_take_queued_probes(execution_id) {
+                state.abandon_pending_probes_for_terminated_run(execution_id, "worker released during conflict notice");
+                return;
+            }
+            state.deliver_task_update_notice(execution_id, &probe_id).await;
+        }
+    }
+}
+
+/// Enable the transient-recovery sweep to nudge a live idle worker via
+/// the same tmux pane-input path that `bossctl agents send` uses.
+/// `Arc<ServerState>` can then be coerced to `Arc<dyn WorkerNudger>`.
+#[async_trait]
+impl boss_engine_runtime::transient_recovery::WorkerNudger for ServerState {
+    async fn nudge_worker(&self, run_id: &str, text: String) -> Result<(), String> {
+        self.send_input_to_worker(run_id, text)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    async fn broadcast_live_states(&self) {
+        ServerState::broadcast_live_worker_states(self).await;
+    }
+}

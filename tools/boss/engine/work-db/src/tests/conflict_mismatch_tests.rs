@@ -827,3 +827,50 @@ fn a_stored_mismatch_card_without_options_is_repaired_by_the_migration() {
         Some(boss_protocol::ChoiceDisposition::ForceMerge)
     );
 }
+
+#[test]
+fn rewrite_preserves_order_behind_earlier_findings_revision() {
+    let f = fixture();
+    raise_question(&f);
+    let product_id = f.db.get_work_item(&f.chore_id).unwrap().product_id().to_owned();
+    let earlier_findings = insert_revision_row(&f.db, &product_id, &f.chore_id);
+    {
+        let conn = f.db.connect().unwrap();
+        conn.execute("UPDATE tasks SET status = 'active' WHERE id = ?1", [&earlier_findings])
+            .unwrap();
+        deps::insert_edge(&conn, &f.revision_id, &earlier_findings, RELATION_BLOCKS, &now_string()).unwrap();
+    }
+
+    let outcome =
+        f.db.answer_operator_question_with(
+            &f.revision_id,
+            OperatorAnswer::MultipleChoice {
+                value: CONFLICT_MISMATCH_CHOICE_REWRITE.into(),
+            },
+            &open_pr(),
+        )
+        .unwrap();
+    let port_id = outcome.dispatch_work_item_id.expect("port revision id");
+
+    assert_eq!(task_status(&f.db, &port_id), "blocked");
+    assert_eq!(blocked_fields(&f.db, &port_id).0.as_deref(), Some("dependency"));
+    let port_exec = latest_execution(&f, &port_id);
+    assert_eq!(
+        port_exec.1, "waiting_dependency",
+        "port revision must not jump ahead of an earlier findings revision"
+    );
+    let gates = deps::gating_prereqs_for(&f.db.connect().unwrap(), &port_id).unwrap();
+    assert!(gates.contains(&earlier_findings), "{gates:?}");
+
+    {
+        let conn = f.db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'in_review' WHERE id = ?1",
+            [&earlier_findings],
+        )
+        .unwrap();
+    }
+    assert!(f.db.try_unblock_dependency_if_resolved(&port_id).unwrap());
+    assert_eq!(task_status(&f.db, &port_id), "todo");
+    assert_eq!(latest_execution(&f, &port_id).1, "ready");
+}

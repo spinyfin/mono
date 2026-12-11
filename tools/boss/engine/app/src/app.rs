@@ -1772,6 +1772,9 @@ impl ServerState {
             let execution_coordinator = Arc::new(execution_coordinator_inner);
             completion_handler.set_host_adapter_provider(execution_coordinator.host_adapter_provider());
             sweep_host_for_state.set_host_adapter_provider(execution_coordinator.host_adapter_provider());
+            sweep_host_for_state.set_live_worker_notifier(Arc::new(probe_dispatch::WeakServerStateWorkerNotifier(
+                weak_self.clone(),
+            )));
 
             ServerState::builder()
                 .work_db(work_db)
@@ -2252,23 +2255,6 @@ impl ServerState {
 
     fn bump_work_revision(&self) -> u64 {
         self.work_revision.fetch_add(1, Ordering::SeqCst) + 1
-    }
-}
-
-/// Enable the transient-recovery sweep to nudge a live idle worker via
-/// the same tmux pane-input path that `bossctl agents send` uses.
-/// `Arc<ServerState>` can then be coerced to `Arc<dyn WorkerNudger>`.
-#[async_trait]
-impl boss_engine_runtime::transient_recovery::WorkerNudger for ServerState {
-    async fn nudge_worker(&self, run_id: &str, text: String) -> Result<(), String> {
-        self.send_input_to_worker(run_id, text)
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-
-    async fn broadcast_live_states(&self) {
-        ServerState::broadcast_live_worker_states(self).await;
     }
 }
 

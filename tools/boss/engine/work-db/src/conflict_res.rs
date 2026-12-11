@@ -99,7 +99,9 @@ impl WorkDb {
     }
 
     /// A revision that is genuinely running or queued owns resolution for its
-    /// PR even if its attempt ended, whatever its task status (a `blocked`
+    /// PR even if its attempt ended when it is a dedicated conflict revision.
+    /// Absorbing normal revisions own only pending or running attempts.
+    /// This is independent of task status (a `blocked`
     /// task can still own a running execution). A revision whose executions
     /// have all finished does not: counting it would suppress conflict
     /// handling for the PR indefinitely.
@@ -107,8 +109,10 @@ impl WorkDb {
         let revisions: Vec<String> = {
             let conn = self.connect()?;
             let mut stmt = conn.prepare(
-                "SELECT DISTINCT revision_task_id FROM conflict_resolutions
-                 WHERE pr_url = ?1 AND revision_task_id IS NOT NULL",
+                "SELECT DISTINCT cr.revision_task_id FROM conflict_resolutions cr
+                 JOIN tasks t ON t.id = cr.revision_task_id
+                 WHERE cr.pr_url = ?1 AND cr.revision_task_id IS NOT NULL
+                   AND (cr.status IN ('pending', 'running') OR t.created_via LIKE 'merge-conflict:%')",
             )?;
             stmt.query_map(params![pr_url], |row| row.get(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
@@ -119,6 +123,59 @@ impl WorkDb {
             }
         }
         Ok(false)
+    }
+
+    /// Return the earliest live pending or running non-conflict revision on
+    /// `work_item_id`'s PR chain, if any, so merge-conflict detection can hand
+    /// conflict resolution to that revision instead of minting a separate
+    /// `merge-conflict:*` revision.
+    ///
+    /// Running writers (`claimed` / `running` / `waiting_human`) take precedence
+    /// over queued writers; ties break by `created_at ASC, id ASC` (FIFO order).
+    /// Excludes `merge-conflict:*` revisions (already handled by
+    /// [`Self::has_live_conflict_revision_for_pr`]) and unstarted `autostart = 0`
+    /// draft revisions with no queued execution.
+    pub fn absorbable_revision_for_work_item(&self, work_item_id: &str) -> Result<Option<String>> {
+        let conn = self.connect()?;
+        let root_id = crate::chain_helpers::chain_root(&conn, work_item_id)?;
+        let member_ids = crate::chain_helpers::collect_chain_revision_ids(&conn, &root_id)?;
+        let mut candidates: Vec<(bool, String, String)> = Vec::new();
+        for rev_id in member_ids {
+            let Some(task) = query_task(&conn, &rev_id)? else {
+                continue;
+            };
+            if task.created_via.starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX) {
+                continue;
+            }
+            let Some(started) = absorbable_revision_state_on(&conn, &task)? else {
+                continue;
+            };
+            candidates.push((started, task.created_at, rev_id));
+        }
+        candidates.sort_by(|a, b| (!a.0, &a.1, &a.2).cmp(&(!b.0, &b.1, &b.2)));
+        Ok(candidates.into_iter().next().map(|(_, _, id)| id))
+    }
+
+    /// Return the most recent live writer execution id (`claimed` / `running` /
+    /// `waiting_human`) for `work_item_id`, if any. Used when conflict detection
+    /// absorbs a new conflict into an already-running revision so the engine can
+    /// deliver a mid-run rebase notice to that live worker session.
+    pub fn live_writer_execution_id(&self, work_item_id: &str) -> Result<Option<String>> {
+        let conn = self.connect()?;
+        conn.query_row(
+            &format!(
+                "SELECT id FROM work_executions
+                  WHERE work_item_id = ?1
+                    AND {WRITER_EXECUTION_KIND_SQL}
+                    AND status IN ('claimed', 'running', 'waiting_human')
+                  ORDER BY created_at DESC, id DESC
+                  LIMIT 1"
+            ),
+            params![work_item_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     /// Is this conflict-resolution revision genuinely being, or about to be,
@@ -1933,20 +1990,125 @@ pub(crate) fn mark_conflict_resolution_succeeded_at_rung_in_tx(
     Ok(updated)
 }
 
+const WRITER_EXECUTION_KIND_SQL: &str = "kind NOT IN ('pr_review', 'pr_review_guide', 'progression', 'answer_agent')";
+
+/// True when `work_item_id` has a live writer execution (`claimed`/`running`/
+/// `waiting_human`), or has a newly queued writer execution (`queued`/`ready`/
+/// `waiting_dependency`/`dispatch_paused`) on an absorbing revision or a
+/// restarted `in_review` revision (one with a prior `completed` writer).
+/// Used by queue-eviction retirement so a restarted `in_review` absorbing
+/// revision is not retired before its new run completes.
+pub(crate) fn has_active_or_queued_writer_execution_on(
+    conn: &Connection,
+    work_item_id: &str,
+    created_via: &str,
+) -> Result<bool> {
+    let (started, queued, completed): (bool, bool, bool) = conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM work_executions
+                            WHERE work_item_id = ?1 AND {WRITER_EXECUTION_KIND_SQL}
+                              AND status IN ('claimed', 'running', 'waiting_human')),
+                    EXISTS(SELECT 1 FROM work_executions
+                            WHERE work_item_id = ?1 AND {WRITER_EXECUTION_KIND_SQL}
+                              AND status IN ('queued', 'ready', 'waiting_dependency', 'dispatch_paused')),
+                    EXISTS(SELECT 1 FROM work_executions
+                            WHERE work_item_id = ?1 AND {WRITER_EXECUTION_KIND_SQL}
+                              AND status = 'completed')"
+        ),
+        params![work_item_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if started {
+        return Ok(true);
+    }
+    let is_absorbing = !created_via.starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX);
+    Ok(queued && (completed || is_absorbing))
+}
+
+/// Absorption-specific liveness predicate for non-conflict revisions.
+/// Returns `Ok(Some(started))` when `task` can absorb a merge conflict (where
+/// `started` is true for a running writer execution), or `Ok(None)` otherwise.
+fn absorbable_revision_state_on(conn: &Connection, task: &Task) -> Result<Option<bool>> {
+    if task.deleted_at.is_some() {
+        return Ok(None);
+    }
+    let (started, queued, completed, any): (bool, bool, bool, bool) = conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM work_executions
+                            WHERE work_item_id = ?1 AND {WRITER_EXECUTION_KIND_SQL}
+                              AND status IN ('claimed', 'running', 'waiting_human')),
+                    EXISTS(SELECT 1 FROM work_executions
+                            WHERE work_item_id = ?1 AND {WRITER_EXECUTION_KIND_SQL}
+                              AND status IN ('queued', 'ready', 'waiting_dependency')),
+                    EXISTS(SELECT 1 FROM work_executions
+                            WHERE work_item_id = ?1 AND {WRITER_EXECUTION_KIND_SQL}
+                              AND status = 'completed'),
+                    EXISTS(SELECT 1 FROM work_executions
+                            WHERE work_item_id = ?1 AND {WRITER_EXECUTION_KIND_SQL})"
+        ),
+        params![task.id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    if started {
+        return Ok(Some(true));
+    }
+    if task.parked_at.is_some() {
+        return Ok(None);
+    }
+    if task.status == TaskStatus::Blocked {
+        let open_question: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status = 'open')
+                 OR EXISTS(SELECT 1 FROM operator_question_links WHERE work_item_id = ?1 AND status = 'open')",
+            [&task.id],
+            |row| row.get(0),
+        )?;
+        if open_question || (task.blocked_reason.as_deref() == Some("dependency") && queued) {
+            return Ok(Some(false));
+        }
+        return Ok(None);
+    }
+    if task.status == TaskStatus::InReview {
+        return Ok((completed && queued).then_some(false));
+    }
+    if !matches!(task.status, TaskStatus::Todo | TaskStatus::Active) {
+        return Ok(None);
+    }
+    if queued {
+        return Ok(Some(false));
+    }
+    if any || !task.autostart {
+        return Ok(None);
+    }
+    let created: i64 = task.created_at.parse().unwrap_or(0);
+    let now: i64 = now_string().parse().unwrap_or(0);
+    Ok((now - created <= UNDISPATCHED_REVISION_GRACE_SECS).then_some(false))
+}
+
 /// Same liveness rules as [`WorkDb::is_conflict_revision_running_or_queued`],
 /// evaluated on an already-open connection so a caller holding an IMMEDIATE
 /// transaction sees a consistent snapshot.
+///
+/// Dispatches by revision provenance:
+/// - Dedicated `merge-conflict:*` revisions use the merge-conflict liveness
+///   rules (including architectural-mismatch question holds and `waiting_review`
+///   / `parked_at` semantics).
+/// - Non-conflict (absorbing) revisions use [`absorbable_revision_state_on`]
+///   so any revision eligible to absorb a conflict (including a restarted
+///   `in_review` revision or a `blocked:dependency` revision with a queued
+///   writer) stays live across stale-attempt retirement, supersession, and
+///   live-worker checks.
 fn is_conflict_revision_running_or_queued_on(conn: &Connection, revision_task_id: &str) -> Result<bool> {
-    let row: Option<(String, Option<String>, String)> = conn
-        .query_row(
-            "SELECT status, blocked_reason, created_at FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
-            params![revision_task_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    let Some((status, blocked_reason, created_at)) = row else {
+    let Some(task) = query_task(conn, revision_task_id)? else {
         return Ok(false);
     };
+    if task.deleted_at.is_some() {
+        return Ok(false);
+    }
+    if !task.created_via.starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX) {
+        return Ok(absorbable_revision_state_on(conn, &task)?.is_some());
+    }
+    let status = task.status.as_str();
+    let created_at = &task.created_at;
     let (started, queued, any): (bool, bool, bool) = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM work_executions
                         WHERE work_item_id = ?1
@@ -1962,12 +2124,9 @@ fn is_conflict_revision_running_or_queued_on(conn: &Connection, revision_task_id
     if started {
         return Ok(true);
     }
-    // A revision parked on the architectural-mismatch question or an open
-    // operator question is waiting for the repo owner, not dead; and a revision
-    // gated behind a prerequisite (`blocked: dependency`) with a queued/waiting
-    // execution is likewise queued to run once its prerequisite clears.
+    // Revisions awaiting an owner answer or a queued prerequisite remain live.
     if status == "blocked"
-        && ((blocked_reason.as_deref() == Some("dependency") && queued)
+        && ((task.blocked_reason.as_deref() == Some("dependency") && queued)
             || super::conflict_mismatch::conflict_revision_awaits_mismatch_answer(conn, revision_task_id)?
             || conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status = 'open')
@@ -1978,7 +2137,7 @@ fn is_conflict_revision_running_or_queued_on(conn: &Connection, revision_task_id
     {
         return Ok(true);
     }
-    if !matches!(status.as_str(), "todo" | "active") {
+    if !matches!(status, "todo" | "active") {
         return Ok(false);
     }
     if queued {

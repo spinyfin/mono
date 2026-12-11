@@ -970,11 +970,16 @@ fn workspace_failure_candidate(conn: &rusqlite::Connection, attempt_id: &str) ->
                   ORDER BY p.created_at DESC, p.id DESC LIMIT 1)
              JOIN tasks t ON t.id = prior.revision_task_id
              WHERE current.id = ?1
+               AND t.created_via LIKE ?3
                AND t.dispatch_failed_reason IN ('cube_workspace_positioning_failed', 'cube_workspace_lease_failed')
                AND t.dispatch_failed_error IS NOT NULL
                AND t.archived_reason IS NOT ?2
                AND prior.workspace_failure_consumed = 0",
-            params![attempt_id, WORKSPACE_RECOVERED_ARCHIVE_REASON],
+            params![
+                attempt_id,
+                WORKSPACE_RECOVERED_ARCHIVE_REASON,
+                format!("{CREATED_VIA_MERGE_CONFLICT_PREFIX}%")
+            ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?)
@@ -1098,9 +1103,11 @@ impl WorkDb {
         let conn = self.connect()?;
         let id: Option<String> = conn
             .query_row(
-                "SELECT id FROM conflict_resolutions WHERE revision_task_id = ?1
-             ORDER BY created_at DESC, id DESC LIMIT 1",
-                [revision_id],
+                "SELECT cr.id FROM conflict_resolutions cr
+                 JOIN tasks t ON t.id = cr.revision_task_id
+                 WHERE cr.revision_task_id = ?1 AND t.created_via LIKE ?2
+                 ORDER BY cr.created_at DESC, cr.id DESC LIMIT 1",
+                params![revision_id, format!("{CREATED_VIA_MERGE_CONFLICT_PREFIX}%")],
                 |row| row.get(0),
             )
             .optional()?;
