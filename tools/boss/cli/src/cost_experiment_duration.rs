@@ -8,7 +8,7 @@ pub(super) fn lines(report: &ExperimentExecutionOutcomes, tz: &DisplayTz) -> Vec
     let mut lines = vec![String::new(), format!(
         "Execution cohort: {} v{} (as of {})",
         report.basis, report.version, format_epoch(report.report.as_of_epoch_s, tz),
-    ), "  Window: execution first start; independent of PR publication and family exclusions. Driver: each execution's recorded launch.".into(),
+    ), "  Window: execution first start; restricted to arm-consistent enrolled families, then the experiment's affected stage and launch-time predicate. Driver: each execution's recorded launch.".into(),
     "  Family outcomes above use the family's first launch driver. --reached-stage applies only to that family cohort.".into(),
     format!("  Guardrail instrumentation since: {}", report.guardrails_since_epoch_s.map(|t| format_epoch(t, tz)).unwrap_or_else(|| "unknown".into())),
     format!("  Deltas require {} distinct measured families per arm and at least {:.0}% measured / started executions, including ongoing executions in the coverage denominator.", report.min_measured_families, 100.0 * (1.0 - report.max_unmeasured_share))];
@@ -16,6 +16,20 @@ pub(super) fn lines(report: &ExperimentExecutionOutcomes, tz: &DisplayTz) -> Vec
         "  Ongoing execution age: {}",
         format_duration_stat(&report.report.censored_age)
     ));
+    for exclusion in &report.exclusions {
+        let mut counts = Vec::new();
+        if exclusion.families > 0 {
+            counts.push(format!("{} families", exclusion.families));
+        }
+        if exclusion.executions > 0 {
+            counts.push(format!("{} executions", exclusion.executions));
+        }
+        lines.push(format!(
+            "  Cohort exclusion {}: {}",
+            exclusion.reason,
+            counts.join(", ")
+        ));
+    }
     for group in &report.groups {
         let d = &group.duration;
         lines.push(format!(

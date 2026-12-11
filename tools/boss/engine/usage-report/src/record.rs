@@ -233,6 +233,10 @@ pub struct UsageDurationExecutionRecord {
     #[builder(default)]
     pub execution_launch_failed: bool,
     pub owning_task_id: Option<String>,
+    /// Canonical experiment family root (the chain root, or the source PR's
+    /// root for a review guide). Filled by the work-db projection; `None` in
+    /// synthetic records that do not model family membership.
+    pub experiment_family_root: Option<String>,
 }
 
 impl UsageDurationExecutionRecord {
@@ -260,6 +264,10 @@ pub struct UsageDurationRunRecord {
     /// Projected turn-boundary completeness and host-sleep overlap evidence.
     /// `None` when the run predates turn-timing capture.
     pub active_timing: Option<boss_protocol::RunActiveTiming>,
+    /// Launch-time experiment predicate matches from `work_runs.experiment_matches`.
+    /// `None` when the column is absent or unreadable; `Some(vec![])` when the
+    /// launch evaluated predicates and this run matched none of them.
+    pub experiment_matches: Option<Vec<String>>,
 }
 
 /// Everything the rows builder needs for one window.

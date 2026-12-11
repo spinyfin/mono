@@ -553,6 +553,7 @@ fn map_duration_execution_record(row: &Row) -> rusqlite::Result<UsageDurationExe
         experiment_arms: row.get(12)?,
         review_member_role: row.get(13)?,
         owning_task_id: row.get(14)?,
+        experiment_family_root: None,
     })
 }
 
@@ -563,6 +564,10 @@ fn map_duration_run_record(row: &Row) -> rusqlite::Result<UsageDurationRunRecord
         agent_active_ms: row.get(2)?,
         active_time_complete: None,
         active_timing: None,
+        experiment_matches: row
+            .get::<_, Option<String>>(4)?
+            .as_deref()
+            .and_then(|text| execution_launch_config::parse_run_experiment_matches(text).0),
     })
 }
 
@@ -917,7 +922,7 @@ impl WorkDb {
                 Vec::new()
             } else {
                 tx.prepare(
-                    "SELECT wr.execution_id, wr.id, wr.agent_active_ms, wr.host_id
+                    "SELECT wr.execution_id, wr.id, wr.agent_active_ms, wr.host_id, wr.experiment_matches
                      FROM work_runs wr
                      WHERE wr.execution_id IN (SELECT value FROM json_each(?1))
                      ORDER BY wr.id",
@@ -1008,6 +1013,7 @@ impl WorkDb {
                 .map(UsageRunRecord::task_key)
                 .collect();
             work_item_ids.extend(duration_executions.iter().map(UsageDurationExecutionRecord::task_key));
+            work_item_ids.extend(duration_executions.iter().map(|e| e.work_item_id.as_str()));
             work_item_ids.sort_unstable();
             work_item_ids.dedup();
             let roots = chain_helpers::chain_roots(&tx, &work_item_ids)?;
@@ -1035,6 +1041,33 @@ impl WorkDb {
                     map_usage_task_record(row, &roots)
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            // Each execution's canonical experiment family root rides the chain
+            // roots already resolved for the task records. Review guides name a
+            // comparison, not a task, so only those need the family resolver.
+            let mut guide_indices = Vec::new();
+            for (idx, execution) in duration_executions.iter_mut().enumerate() {
+                if execution.execution_kind == boss_protocol::ExecutionKind::PrReviewGuide.as_str() {
+                    guide_indices.push(idx);
+                } else {
+                    let id = execution.work_item_id.as_str();
+                    execution.experiment_family_root = Some(roots.get(id).cloned().unwrap_or_else(|| id.to_owned()));
+                }
+            }
+            if !guide_indices.is_empty() {
+                let inputs: Vec<(boss_protocol::ExecutionKind, &str)> = guide_indices
+                    .iter()
+                    .map(|&idx| {
+                        (
+                            boss_protocol::ExecutionKind::PrReviewGuide,
+                            duration_executions[idx].work_item_id.as_str(),
+                        )
+                    })
+                    .collect();
+                let guide_roots = chain_helpers::experiment_family_roots(&tx, &inputs)?;
+                for (idx, root) in guide_indices.into_iter().zip(guide_roots) {
+                    duration_executions[idx].experiment_family_root = Some(root);
+                }
+            }
             fill_execution_peers(&tx, &mut runs)?;
             fill_review_guide_families(&tx, &mut runs)?;
             crate::provider_credits::attach_usage_record_credits(&tx, &mut runs)?;
