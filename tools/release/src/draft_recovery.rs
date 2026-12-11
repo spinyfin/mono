@@ -1727,16 +1727,16 @@ source = "github-generated"
 
     #[test]
     fn a_new_release_reports_drafts_outside_the_current_version_series() {
-        let mut forge = FakeForge::new().published(4, "c4");
-        for (tag, draft) in [
-            ("demo-v0.9.8", true),
-            ("demo-vunknown", true),
-            ("other-v0.9.8", true),
-            ("demo-v0.8.1", false),
+        let forge = FakeForge::new().published(4, "c4");
+        for (id, tag, draft) in [
+            (98, "demo-v0.9.8", true),
+            (99, "demo-vunknown", true),
+            (100, "other-v0.9.8", true),
+            (101, "demo-v0.8.1", false),
         ] {
-            forge.releases.push(serde_json::json!({
-                "id": 99, "tag_name": tag, "draft": draft, "body": "notes"
-            }));
+            forge
+                .github
+                .add_release(FakeGitHub::release(id, tag, "Demo", draft, "notes"));
         }
         prepare(&forge, &one_job_config(), scheduled()).expect("fresh release");
         let (message, style) = forge.annotation().expect("unresolved drafts reported");

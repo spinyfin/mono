@@ -1151,11 +1151,22 @@ project = "tool/PROJECT.yaml"
 
     type FixtureResponse = std::result::Result<CommandOutput, RunnerError>;
 
+    /// How `FixtureRunner` materializes `gh release download` into the stage dir.
+    #[derive(Clone, Copy)]
+    enum DownloadMaterialize {
+        /// Leave downloads to the response queue (or fail if none is queued).
+        None,
+        /// Write the asset and a matching sidecar digest.
+        Matching,
+    }
+
     struct FixtureRunner {
         responses: RefCell<VecDeque<FixtureResponse>>,
         calls: RefCell<Vec<Command>>,
         sleeps: RefCell<Vec<Duration>>,
         notes_file: RefCell<Option<String>>,
+        downloads: RefCell<Vec<DownloadRequest>>,
+        download: DownloadMaterialize,
     }
 
     impl FixtureRunner {
@@ -1165,7 +1176,14 @@ project = "tool/PROJECT.yaml"
                 calls: RefCell::new(Vec::new()),
                 sleeps: RefCell::new(Vec::new()),
                 notes_file: RefCell::new(None),
+                downloads: RefCell::new(Vec::new()),
+                download: DownloadMaterialize::None,
             }
+        }
+
+        fn with_matching_download(mut self) -> Self {
+            self.download = DownloadMaterialize::Matching;
+            self
         }
     }
 
@@ -1190,7 +1208,19 @@ project = "tool/PROJECT.yaml"
         }
 
         fn download_file(&self, request: &DownloadRequest) -> std::result::Result<(), RunnerError> {
-            panic!("unexpected download of {}", request.url);
+            self.downloads.borrow_mut().push(request.clone());
+            match self.download {
+                DownloadMaterialize::None => {
+                    panic!(
+                        "unexpected download of {}; tests must call with_matching_download()",
+                        request.url
+                    );
+                }
+                DownloadMaterialize::Matching => {
+                    materialize_download(&request.destination);
+                    Ok(())
+                }
+            }
         }
 
         fn sleep(&self, duration: Duration) {
@@ -1199,6 +1229,24 @@ project = "tool/PROJECT.yaml"
 
         fn now(&self) -> std::time::SystemTime {
             UNIX_EPOCH + Duration::from_secs(NOW)
+        }
+    }
+
+    fn materialize_download(destination: &Path) {
+        use sha2::{Digest, Sha256};
+
+        let name = destination
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("destination file name");
+        let bytes = b"downloaded release asset";
+        if let Some(asset) = name.strip_suffix(".sha256") {
+            let mut hasher = Sha256::new();
+            hasher.update(bytes);
+            let checksum = format!("{:x}", hasher.finalize());
+            fs::write(destination, format!("{checksum}  {asset}\n")).expect("write downloaded sidecar");
+        } else {
+            fs::write(destination, bytes).expect("write downloaded asset");
         }
     }
 
@@ -2086,12 +2134,13 @@ source = "github-generated"
         let stage = tempdir().expect("stage");
         for (size, seconds) in [(0, 120), (125_001, 122), (64_600_000, 637)] {
             let asset = ReleaseViewAsset {
+                id: 0,
                 name: "demo-linux".to_owned(),
-                api_url: "https://example.test/asset".to_owned(),
                 url: String::new(),
+                browser_download_url: String::new(),
                 size,
-                id: None,
-                updated_at: None,
+                digest: None,
+                state: "uploaded".to_owned(),
             };
             verify_remote_asset(
                 &runner,
