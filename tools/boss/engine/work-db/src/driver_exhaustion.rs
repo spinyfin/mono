@@ -37,6 +37,10 @@ pub struct DriverExhaustion {
     /// `FailedRun` rows written before this field existed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal_until_epoch_s: Option<i64>,
+    /// Whether the independent refusal deadline is a provider reset. Legacy
+    /// rows infer it only when it matches the known quota reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_reset_reported: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,6 +57,11 @@ impl DriverExhaustion {
     pub(crate) fn active_refusal_until(&self) -> Option<i64> {
         self.refusal_until_epoch_s
             .or_else(|| matches!(self.source, DriverExhaustionSource::FailedRun { .. }).then_some(self.until_epoch_s))
+    }
+
+    fn refusal_reset_is_reported(&self) -> bool {
+        self.refusal_reset_reported
+            .unwrap_or_else(|| self.reset_reported && self.active_refusal_until() == Some(self.until_epoch_s))
     }
 
     pub(crate) fn effective_refusal_message(&self) -> &str {
@@ -255,14 +264,14 @@ pub(crate) fn record_exhaustion(
         return clear_own_probe(conn, driver, execution_id);
     }
     let mut entries = load_exhaustion(conn)?;
-    let refusal_until = signal
-        .reset_epoch_s
-        .unwrap_or_else(|| now.saturating_add(DRIVER_REPROBE_SECS))
-        .max(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
+    // A new real refusal is current evidence even if its reset hint is stale.
+    // Treat that hint as unknown rather than making fresh exhaustion inert.
+    let reset = signal.reset_epoch_s.filter(|reset| *reset > now);
+    let refusal_until = reset.unwrap_or_else(|| now.saturating_add(DRIVER_REPROBE_SECS));
     let active_old = entries.get(driver).filter(|old| old.until_epoch_s > now);
     let first_seen = active_old.and_then(|old| old.first_seen_epoch_s).unwrap_or(now);
     let longer = entries.get(driver).filter(|old| old.until_epoch_s > refusal_until);
-    let reset_reported = longer.map_or(signal.reset_epoch_s.is_some(), |old| old.reset_reported);
+    let reset_reported = longer.map_or(reset.is_some(), |old| old.reset_reported);
     let window_label = longer.and_then(|old| old.window_label.clone());
     let until = longer.map_or(refusal_until, |old| old.until_epoch_s);
     entries.insert(
@@ -276,6 +285,7 @@ pub(crate) fn record_exhaustion(
             .reset_reported(reset_reported)
             .maybe_window_label(window_label)
             .refusal_until_epoch_s(refusal_until)
+            .refusal_reset_reported(reset.is_some())
             .refusal_message(signal.provider_message.clone())
             .first_seen_epoch_s(first_seen)
             .last_seen_epoch_s(now)
@@ -296,14 +306,12 @@ pub(crate) fn record_hard_driver_refusal_in(
     now: i64,
 ) -> Result<i64> {
     let mut entries = load_exhaustion(conn)?;
-    let refusal_until = refusal
-        .reset_epoch_s
-        .unwrap_or_else(|| now.saturating_add(DRIVER_REPROBE_SECS))
-        .max(now.saturating_add(DRIVER_PROBE_HOLD_SECS));
+    let reset = refusal.reset_epoch_s.filter(|reset| *reset > now);
+    let refusal_until = reset.unwrap_or_else(|| now.saturating_add(DRIVER_REPROBE_SECS));
     let active_old = entries.get(driver).filter(|old| old.until_epoch_s > now);
     let first_seen = active_old.and_then(|old| old.first_seen_epoch_s).unwrap_or(now);
     let longer = entries.get(driver).filter(|old| old.until_epoch_s > refusal_until);
-    let reset_reported = longer.map_or(refusal.reset_epoch_s.is_some(), |old| old.reset_reported);
+    let reset_reported = longer.map_or(reset.is_some(), |old| old.reset_reported);
     let window_label = longer.and_then(|old| old.window_label.clone());
     let until = longer.map_or(refusal_until, |old| old.until_epoch_s);
     entries.insert(
@@ -317,6 +325,7 @@ pub(crate) fn record_hard_driver_refusal_in(
             .reset_reported(reset_reported)
             .maybe_window_label(window_label)
             .refusal_until_epoch_s(refusal_until)
+            .refusal_reset_reported(reset.is_some())
             .refusal_message(refusal.reason.clone())
             .first_seen_epoch_s(first_seen)
             .last_seen_epoch_s(now)
@@ -359,6 +368,7 @@ fn reconcile_view(conn: &Connection) -> Result<(BTreeMap<String, DriverExhaustio
     let mut clear = Vec::new();
     for (driver, entry) in entries.iter_mut() {
         if let Some(refusal_until) = entry.refusal_until_epoch_s
+            && !entry.refusal_reset_is_reported()
             && refusal_until <= now
             && let Some(probe_id) = entry.refusal_probe_execution_id.clone()
         {
@@ -384,7 +394,8 @@ fn reconcile_view(conn: &Connection) -> Result<(BTreeMap<String, DriverExhaustio
                 }
             }
         }
-        if entry.until_epoch_s > now {
+        // A known reset is authoritative; preparing a run cannot renew it.
+        if entry.reset_reported || entry.until_epoch_s > now {
             continue;
         }
         let Some(probe_id) = entry.probe_execution_id.as_deref() else {
@@ -576,7 +587,7 @@ pub(crate) fn reserve_review_probe(conn: &Connection, execution_id: &str, driver
     let Some(refusal_until) = entry.active_refusal_until() else {
         return Ok(false);
     };
-    if refusal_until > now {
+    if entry.refusal_reset_is_reported() || refusal_until > now {
         return Ok(false);
     }
     let owner = entry.effective_refusal_probe().map(str::to_owned);
@@ -638,7 +649,7 @@ pub(crate) fn reserve_probe(conn: &Connection, execution_id: &str, driver: &str)
     let Some(entry) = entries.get_mut(driver) else {
         return Ok(false);
     };
-    if entry.until_epoch_s > now {
+    if entry.reset_reported || entry.until_epoch_s > now {
         return Ok(false);
     }
     match entry.probe_execution_id.as_deref() {
@@ -813,6 +824,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         Ok(split) => (Some(split), false),
         Err(_) => (None, true),
     };
+    super::driver_quota_failures::annotate(conn, &mut exclusions)?;
     Ok(DriverAvailability::builder()
         .configured(configured)
         .maybe_effective(effective)
@@ -951,6 +963,7 @@ impl WorkDb {
         let raw: Option<String> = tx
             .query_row("SELECT value FROM metadata WHERE key=?1", [OBSERVATIONS], |r| r.get(0))
             .optional()?;
+        let mut failures = super::driver_quota_failures::load(&tx)?;
         let mut observed: BTreeMap<String, i64> = raw
             .as_deref()
             .map(serde_json::from_str)
@@ -968,6 +981,11 @@ impl WorkDb {
                 continue;
             }
             observed.insert(entry.driver.clone(), entry.observed_at_epoch_s);
+            if matches!(entry.outcome, boss_protocol::DriverQuotaOutcome::Unavailable { .. }) {
+                failures.insert(entry.driver.clone(), entry.clone());
+            } else {
+                failures.remove(&entry.driver);
+            }
             let boss_protocol::DriverQuotaOutcome::Reading(reading) = &entry.outcome else {
                 continue;
             };
@@ -984,6 +1002,7 @@ impl WorkDb {
                 reading.windows.iter().filter(|w| w.applies_to_dispatch),
             );
         }
+        super::driver_quota_failures::store(&tx, &failures)?;
         let changed = before != entries;
         let mut pending = PendingEvents::new();
         if changed {

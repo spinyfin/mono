@@ -788,16 +788,14 @@ fn review_batch_input(cycle_root_id: &str) -> ReviewBatchCreateInput {
 }
 
 #[test]
-fn past_reset_still_holds_the_driver_for_the_minimum_probe_window() {
+fn past_reset_expires_without_a_minimum_probe_window() {
     let (_dir, db) = open_db();
     let conn = db.connect().unwrap();
     let observed = now();
-    record_exhaustion(&conn, "agy", "failed", &quota(Some(observed - 60)), observed).unwrap();
-    let until = load_exhaustion(&conn).unwrap()["agy"].until_epoch_s;
-    assert!(
-        until >= observed + DRIVER_PROBE_HOLD_SECS,
-        "a past reset must still exclude the driver for the probe hold; until={until} observed={observed}"
-    );
+    record_exhaustion(&conn, "agy", "failed", &quota(Some(observed - 60)), observed - 3600).unwrap();
+    assert_eq!(load_exhaustion(&conn).unwrap()["agy"].until_epoch_s, observed - 60);
+    assert!(available_drivers(&conn, &["agy"], None).is_ok());
+    assert!(!reserve_probe(&conn, "next", "agy").unwrap());
 }
 
 #[test]
@@ -2469,5 +2467,59 @@ fn kiro_credit_throttle_holds_pins_and_reroutes_allocated_work() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn fresh_exhaustion_with_a_stale_reset_still_blocks_dispatch() {
+    let (_dir, db) = open_db();
+    let conn = db.connect().unwrap();
+    let observed = now();
+    record_exhaustion(&conn, "agy", "failed", &quota(Some(observed - 60)), observed).unwrap();
+    let entry = &load_exhaustion(&conn).unwrap()["agy"];
+    assert_eq!(entry.until_epoch_s, observed + DRIVER_REPROBE_SECS);
+    assert!(!entry.reset_reported);
+    assert!(
+        available_drivers(&conn, &["agy"], None)
+            .unwrap_err()
+            .is::<DriverAllocationWait>()
+    );
+}
+
+#[test]
+fn short_known_resets_expire_for_run_and_review_refusals() {
+    for hard_refusal in [false, true] {
+        let (_dir, db) = open_db();
+        db.set_review_quota_hold(false).unwrap();
+        let conn = db.connect().unwrap();
+        let reset = now() - 1;
+        let observed = reset - 60;
+        if hard_refusal {
+            record_hard_driver_refusal_in(
+                &conn,
+                "agy",
+                "failed",
+                &boss_engine_driver::HardDriverRefusal {
+                    reason: "quota exhausted".into(),
+                    reset_epoch_s: Some(reset),
+                },
+                observed,
+            )
+            .unwrap();
+        } else {
+            record_exhaustion(&conn, "agy", "failed", &quota(Some(reset)), observed).unwrap();
+        }
+        let entry = &load_exhaustion(&conn).unwrap()["agy"];
+        assert_eq!(entry.until_epoch_s, reset);
+        assert_eq!(entry.active_refusal_until(), Some(reset));
+        assert!(!reserve_probe(&conn, "next", "agy").unwrap());
+        assert!(!reserve_review_probe(&conn, "next-review", "agy").unwrap());
+        assert_eq!(available_drivers(&conn, &["agy"], None).unwrap().available, vec!["agy"]);
+        assert_eq!(
+            available_drivers_for_review_pool(&conn, &["agy"], None)
+                .unwrap()
+                .available,
+            vec!["agy"]
+        );
     }
 }

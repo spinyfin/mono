@@ -80,6 +80,7 @@ pub enum ConditionKind {
     DriverCliAdmissionRefused,
     DriverQuotaExhausted,
     DriverQuotaNearLimit,
+    DriverQuotaProbeFailure,
     DriverCredentialFailure,
     DriverSpawnFailureStreak,
     CiInfrastructureFailure,
@@ -91,6 +92,7 @@ impl ConditionKind {
         match self {
             Self::DriverCliAdmissionRefused => "driver_cli_admission_refused",
             Self::DriverQuotaExhausted => "driver_quota_exhausted",
+            Self::DriverQuotaProbeFailure => "driver_quota_probe_failure",
             Self::DriverQuotaNearLimit => "driver_quota_near_limit",
             Self::DriverCredentialFailure => "driver_credential_failure",
             Self::DriverSpawnFailureStreak => "driver_spawn_failure_streak",

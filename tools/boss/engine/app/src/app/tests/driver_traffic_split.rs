@@ -404,6 +404,28 @@ async fn broadcaster_pushes_exhaustion_expiry_probe_and_clear_to_subscribers() {
     assert_eq!(shown, configured);
     assert_eq!(routing.effective, Some(configured));
 
+    // Unknown resets still reserve a probe when their retry interval expires.
+    let mut unknown_reset = quota_signal(now);
+    unknown_reset.reset_epoch_s = None;
+    state
+        .work_db
+        .record_driver_exhaustion(
+            "agy",
+            "exec_unknown_quota",
+            &unknown_reset,
+            boss_engine_utils::epoch_time::now_epoch_secs(),
+        )
+        .unwrap();
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE metadata SET value=json_set(value, '$.agy.until_epoch_s', ?1) WHERE key='driver_exhaustion'",
+            [boss_engine_utils::epoch_time::now_epoch_secs() - 1],
+        )
+        .unwrap();
+
     // Probe reservation made while claiming dispatch work.
     let product = create_test_product_with_repo(&state.work_db, "Probe", Some("git@example.com:probe/repo.git"));
     let chore = state

@@ -819,6 +819,7 @@ mod driver_cli_admission;
 mod driver_credentials;
 mod driver_exhaustion;
 mod driver_lookup;
+mod driver_quota_failures;
 mod driver_quota_history;
 mod editorial;
 mod effort_escalation_release;
