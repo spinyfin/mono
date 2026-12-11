@@ -379,7 +379,7 @@ fn attach_early_ci_observation(
     Ok(())
 }
 
-pub(crate) fn record_push_in_tx(conn: &Connection, push: &CiRepairPush) -> Result<()> {
+pub(crate) fn record_push_in_tx(conn: &Connection, push: &CiRepairPush, confirmed_push: bool) -> Result<()> {
     let now = now_string();
     let root = chain_helpers::chain_root(conn, &push.work_item_id)?;
     conn.execute(
@@ -399,6 +399,13 @@ pub(crate) fn record_push_in_tx(conn: &Connection, push: &CiRepairPush) -> Resul
             now,
         ],
     )?;
+    let prior: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT exclusion, repair_head FROM ci_repair_outcomes WHERE attempt_id = ?1",
+            [&push.attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
     conn.execute(
         "UPDATE ci_repair_outcomes
             SET ci_result = CASE WHEN ?3 IS NOT NULL AND repair_head IS NOT ?3 THEN NULL ELSE ci_result END,
@@ -423,6 +430,17 @@ pub(crate) fn record_push_in_tx(conn: &Connection, push: &CiRepairPush) -> Resul
             now,
         ],
     )?;
+    // A confirmed push that retires the provisional `no_push` exclusion is
+    // the shared boundary where every recording path restores a refunded
+    // charge. The attempt-state guards inside make this idempotent.
+    if confirmed_push
+        && let Some((prior_exclusion, prior_repair_head)) = prior
+        && prior_exclusion.as_deref() == Some(CiRepairExclusion::NoPush.as_str())
+        && let Some(head) = push.repair_head.as_deref()
+        && prior_repair_head.as_deref() != Some(head)
+    {
+        crate::ci_superseded_budget::restore_charge_in_tx(conn, &push.attempt_id, head)?;
+    }
     attach_early_ci_observation(conn, &push.attempt_id, &root, push.repair_head.as_deref(), &now)?;
     fill_elapsed_if_missing(conn, &push.attempt_id, push.execution_id.as_deref(), &now)?;
     if push.execution_id.is_some() && push.repair_head.is_none() {
@@ -478,6 +496,7 @@ fn record_push_from_execution(
             bandaid: CiRepairBandaid::Unavailable,
             execution_id: Some(execution.id.clone()),
         },
+        !no_push,
     )?;
     if no_push {
         mark_exclusion_with_head_in_tx(conn, &attempt.id, CiRepairExclusion::NoPush, &attempt, repair_head)?;
@@ -752,7 +771,7 @@ impl WorkDb {
     pub fn record_ci_repair_push(&self, push: CiRepairPush) -> Result<CiRepairOutcome> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        record_push_in_tx(&tx, &push)?;
+        record_push_in_tx(&tx, &push, true)?;
         let outcome = read_outcome(&tx, &push.attempt_id)?
             .with_context(|| format!("ci_repair_outcomes row missing after push: {}", push.attempt_id))?;
         tx.commit()?;
