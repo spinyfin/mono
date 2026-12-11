@@ -275,7 +275,7 @@ fn unspecified_kind_retains_origin_project_on_accept_and_forward() {
         };
         let result = db.triage_followup_proposal(&binding, &proposal, action).unwrap();
         let task = load_task(&db, &result.created_task_id.unwrap());
-        assert_eq!(task.kind, TaskKind::Task);
+        assert_eq!(task.kind, TaskKind::ProjectTask);
         assert_eq!(task.project_id, load_task(&db, &origin).project_id);
         assert!(task.project_id.is_some());
         if forward {

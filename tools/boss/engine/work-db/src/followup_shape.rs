@@ -54,7 +54,7 @@ pub(crate) fn normalize(
         shape.estimated_pr_count,
         shape.estimated_file_count,
         shape.single_pr_file_target,
-        member.proposed_work_kind.as_deref().unwrap_or("chore"),
+        member.proposed_work_kind.as_deref().unwrap_or("inherited placement"),
         corrected,
         prs,
         shape.rationale.trim(),
