@@ -144,7 +144,7 @@ async fn queue_commit_failures(owner_repo: &str, commit_sha: &str) -> Vec<Requir
 /// subsequent dequeue node. CI remediation filters to `FAILED_CHECKS`, while
 /// a GitHub-native merge intent must see every reason because a manual or
 /// conflict dequeue is still authoritative evidence that its card left
-/// Merging.
+/// Merging. A `merged` exit is successful, not a rejection.
 pub(crate) fn parse_dequeue_event_nodes(nodes: &[serde_json::Value]) -> Vec<MergeQueueDequeueEvent> {
     let mut events = Vec::new();
     let mut pr_head_oid: Option<String> = None;
@@ -258,6 +258,17 @@ pub(crate) async fn clear_github_merge_intent_on_observed_dequeue(
             .map(|time| time.timestamp())
     });
     for event in ordered_events {
+        // GitHub also emits RemovedFromMergeQueueEvent with reason `merged`
+        // before the lifecycle probe observes the merge (mono#4620). Only
+        // affirmative rejection reasons may retire the submission here.
+        // Leave successful or unresolved exits in Merging for the lifecycle
+        // poll to settle; never turn missing/unknown evidence into an alarm.
+        if !matches!(
+            event.reason.to_ascii_lowercase().as_str(),
+            "failed_checks" | "merge_conflict" | "manual_removal" | "queue_cleared"
+        ) {
+            continue;
+        }
         let Some(head_sha) = event.pr_head_oid.as_deref() else {
             continue;
         };

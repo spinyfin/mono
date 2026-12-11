@@ -12,6 +12,92 @@ fn card(db: &WorkDb, task: &str) -> boss_protocol::Task {
 
 const PR_BASE: &str = "https://github.com/foo/bar/pull";
 
+#[tokio::test]
+async fn successful_or_unresolved_queue_exit_waits_for_lifecycle_without_removal_alarm() {
+    for reason in ["merged", "MERGED", "", "unknown", "new_github_reason"] {
+        let (_dir, db) = open_db();
+        let pr = format!("{PR_BASE}/94");
+        let (product_id, task) = make_chore_in_review(&db, "Queue merge", &pr);
+        let candidate = PendingMergeCheck {
+            work_item_id: task.clone(),
+            product_id,
+            pr_url: pr.clone(),
+        };
+        let publisher = RecordingPublisher::default();
+        db.record_github_merge_intent(
+            crate::work::GithubMergeIntentInsertInput::builder()
+                .work_item_id(task.clone())
+                .pr_url(pr.clone())
+                .head_sha("head-94")
+                .build(),
+            "{}",
+        )
+        .unwrap();
+        db.record_merge_intent(&task, &pr, Some("head-94")).unwrap();
+        for table in ["github_merge_intents", "merge_intents"] {
+            db.connect()
+                .unwrap()
+                .execute(
+                    &format!("UPDATE {table} SET created_at = '100' WHERE work_item_id = ?1"),
+                    [&task],
+                )
+                .unwrap();
+        }
+        let mut probe = PrLifecycleProbe::builder()
+            .url(pr.clone())
+            .state(PrLifecycleState::Open(OpenPrStatus::clean()))
+            .head_ref_oid("head-94")
+            .labels(Vec::new())
+            .review(PrReviewState::Unknown)
+            .build();
+        let events = TEST_DEQUEUE_RUNNER
+            .scope(
+                github(Arc::new(StdMutex::new(Vec::new())), reason),
+                fetch_merge_queue_dequeue_events_batch(std::slice::from_ref(&pr)),
+            )
+            .await;
+        // Queue membership disappears before the lifecycle read reports merged.
+        // Replaying that window must never persist a rejection or end intent.
+        for _ in 0..2 {
+            update_pr_poll_state(&db, &publisher, &candidate, &probe, None, "test").await;
+            clear_github_merge_intent_on_observed_dequeue(&db, &publisher, &candidate, &events).await;
+            let current = card(&db, &task);
+            assert_eq!(current.merge_queue_state.as_deref(), Some("queued"), "{reason}");
+            assert!(current.merge_blocking_state.is_none(), "{reason}");
+            assert!(db.active_merge_intent(&task, &pr).unwrap().is_some(), "{reason}");
+            assert!(
+                db.get_active_github_merge_intent(&task, &pr).unwrap().is_some(),
+                "{reason}"
+            );
+            let stored_reason: Option<String> = db
+                .connect()
+                .unwrap()
+                .query_row(
+                    "SELECT github_dequeue_reason FROM tasks WHERE id = ?1",
+                    [&task],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored_reason, None, "{reason}");
+        }
+        probe.state = PrLifecycleState::Merged;
+        assert!(mark_merged(&db, &publisher, None, &candidate, &probe).await);
+        clear_github_merge_intent_on_observed_dequeue(&db, &publisher, &candidate, &events).await;
+        let current = card(&db, &task);
+        assert!(current.status.is_terminal());
+        assert!(current.merge_blocking_state.is_none());
+        assert!(db.active_merge_intent(&task, &pr).unwrap().is_none());
+        assert!(
+            publisher
+                .events
+                .lock()
+                .await
+                .iter()
+                .all(|(_, _, reason)| reason != "github_merge_intent_dequeued")
+        );
+    }
+}
+
 fn output(success: bool, body: serde_json::Value) -> std::io::Result<std::process::Output> {
     Ok(std::process::Output {
         status: std::process::ExitStatus::from_raw(if success { 0 } else { 256 }),
