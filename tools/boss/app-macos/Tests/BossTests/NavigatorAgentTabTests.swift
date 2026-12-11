@@ -5,17 +5,17 @@ import XCTest
 
 @MainActor
 final class NavigatorAgentTabTests: XCTestCase {
-    private func ref(_ execution: String = "execution") -> TranscriptViewerRef {
+    private func ref(_ execution: String = "exec_local") -> TranscriptViewerRef {
         TranscriptViewerRef(taskId: "root", preselectExecutionId: execution)
     }
 
-    private func activity(_ execution: String = "execution") -> NavigatorActivity {
-        NavigatorActivity(executionId: execution, taskId: "root", runId: "run")
+    private func activity(_ execution: String = "exec_local", runId: String = "run_local") -> NavigatorActivity {
+        NavigatorActivity(executionId: execution, taskId: "root", runId: runId)
     }
 
     private func root(
         section: String, detail: String = "activity", waitKind: String? = nil,
-        activities: [[String: Any]] = [["execution_id": "execution", "task_id": "root", "run_id": "run"]],
+        activities: [[String: Any]] = [["execution_id": "exec_local", "task_id": "root", "run_id": "run_local"]],
         failed: Bool = false
     ) -> WorkTask {
         var task = NavigatorTestFixture.task("root", section: section)
@@ -36,31 +36,39 @@ final class NavigatorAgentTabTests: XCTestCase {
     }
 
     private func model(_ root: WorkTask, worker: WorkerActivity? = nil,
+                       workerExecutionID: String? = nil, hostID: String? = nil,
                        executions: [ExecutionVM] = []) -> ChatViewModel {
         let model = NavigatorTestFixture.model([root])
         model.selectWorkCard("root")
         model.setWorkViewMode(.navigator)
         if let worker {
+            let executionID = workerExecutionID
+                ?? root.navigator?.root?.activities.first?.executionId
+                ?? "exec_local"
             model.applyEventForTest(.workerLiveStatesList(states: [WorkerLiveState(
-                name: "Riker", slotId: 3, runId: "run", model: "claude-opus", shellPid: 0,
+                name: "Riker", slotId: 3, runId: executionID, model: "claude-opus", shellPid: 0,
                 lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil, activity: worker,
-                liveStatus: nil, liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true
+                liveStatus: nil, liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true,
+                hostId: hostID
             )]))
         }
         if !executions.isEmpty { model.executionsByTaskID["root"] = executions }
         return model
     }
 
-    private func execution(status: String, id: String = "last") -> ExecutionVM {
+    private func execution(status: String, id: String = "exec_last") -> ExecutionVM {
         ExecutionVM(id: id, workItemId: "root", kind: "task", status: status, driver: nil, model: nil,
-                    effortLevel: nil, runId: "run-\(id)", startedAt: "1", endedAt: "2",
+                    effortLevel: nil, runId: "run_\(id)", startedAt: "1", endedAt: "2",
                     startedDate: Date(timeIntervalSince1970: 1), endedDate: Date(timeIntervalSince1970: 2))
     }
 
-    private func agent(_ model: ChatViewModel) -> WorkNavigatorAgent {
+    private func agent(
+        _ model: ChatViewModel, workspace: WorkersWorkspaceModel? = nil,
+        connectingTimeout: Duration = NavigatorAgentState.connectingTimeout
+    ) -> WorkNavigatorAgent {
         WorkNavigatorAgent(context: NavigatorDetailContext(
             model: model, root: model.navigatorSelectedTask!, ask: nil, isReadOnly: false
-        ), workspace: nil)
+        ), workspace: workspace, connectingTimeout: connectingTimeout)
     }
 
     // MARK: Default tab
@@ -108,6 +116,40 @@ final class NavigatorAgentTabTests: XCTestCase {
         }
     }
 
+    func testLiveWorkerKeyedByExecutionIDResolvesAndRequestsAttach() throws {
+        let workspace = WorkersWorkspaceModel()
+        var requested: [String] = []
+        workspace.onViewerAttachRequested = { requested.append($0) }
+        let view = agent(model(root(section: "working"), worker: .working), workspace: workspace)
+        XCTAssertEqual(view.state, .live)
+        let selected = try XCTUnwrap(view.mountedRun)
+        XCTAssertNotEqual(selected.executionId, selected.runId,
+                          "The fixture must mirror the engine's separate execution and work-run ids")
+        let slot = WorkNavigatorTerminalSlot(
+            selected: selected, ended: false, isLive: true, isActive: true, workspace: workspace
+        )
+        slot.updateAttachRequest(owner: "agent-test")
+        XCTAssertEqual(requested, [selected.executionId],
+                       "The viewer attach request must use the execution id, not the work-run id")
+    }
+
+    func testRemoteWorkerIsDetectedByExecutionID() {
+        let remoteRoot = root(section: "working", activities: [
+            ["execution_id": "exec_remote", "task_id": "root", "run_id": "run_remote"],
+        ])
+        let remote = model(
+            remoteRoot, worker: .working, workerExecutionID: "exec_remote", hostID: "spoke-1"
+        )
+        let activity = remote.navigatorSelectedActivity(for: remoteRoot)!
+        XCTAssertEqual(agent(remote).remoteHost(for: activity), "spoke-1")
+
+        // The work-run row id names a different record and must not resolve.
+        let keyedByWorkRun = model(
+            remoteRoot, worker: .working, workerExecutionID: "run_remote", hostID: "spoke-1"
+        )
+        XCTAssertNil(agent(keyedByWorkRun).remoteHost(for: activity))
+    }
+
     func testSpawningOnlyOnPositiveEvidence() {
         XCTAssertEqual(agent(model(root(section: "working"), worker: .spawning)).state, .spawning)
         let starting = root(section: "backlog", waitKind: "starting", activities: [])
@@ -122,6 +164,15 @@ final class NavigatorAgentTabTests: XCTestCase {
         inputs.selectedIsListed = true
         XCTAssertEqual(NavigatorAgentState.resolve(inputs), .connecting)
         XCTAssertFalse(NavigatorAgentState.connecting.showsPane)
+
+        inputs.connectingTimedOut = true
+        guard case .unavailable(let reason) = NavigatorAgentState.resolve(inputs) else {
+            return XCTFail("A listed run with no live worker must leave the connecting state")
+        }
+        XCTAssertEqual(reason, NavigatorAgentState.connectingTimeoutReason)
+        XCTAssertTrue(reason.contains("no live worker"))
+        XCTAssertTrue(reason.contains("\(NavigatorAgentState.connectingTimeoutSeconds)"))
+        XCTAssertFalse(NavigatorAgentState.resolve(inputs).showsPane)
 
         inputs.failedWait = true
         inputs.failureSummary = "boom"
@@ -150,7 +201,7 @@ final class NavigatorAgentTabTests: XCTestCase {
         XCTAssertEqual(agent(model(root(section: "working"), worker: .terminated)).state, .ended(transcript: ref()))
         let gone = root(section: "backlog", activities: [])
         let state = agent(model(gone, executions: [execution(status: "completed")])).state
-        XCTAssertEqual(state, .ended(transcript: TranscriptViewerRef(taskId: "root", preselectExecutionId: "last")))
+        XCTAssertEqual(state, .ended(transcript: TranscriptViewerRef(taskId: "root", preselectExecutionId: "exec_last")))
         XCTAssertFalse(state.showsPane)
     }
 
@@ -208,7 +259,7 @@ final class NavigatorAgentTabTests: XCTestCase {
         let withHistory = agent(model(resting, executions: [
             execution(status: "completed"), queued("queued"),
         ])).state
-        XCTAssertEqual(withHistory, .ended(transcript: TranscriptViewerRef(taskId: "root", preselectExecutionId: "last")))
+        XCTAssertEqual(withHistory, .ended(transcript: TranscriptViewerRef(taskId: "root", preselectExecutionId: "exec_last")))
         let preStartFailure = agent(model(resting, executions: [queued("failed", id: "never-ran")])).state
         guard case .failed = preStartFailure else { return XCTFail("\(preStartFailure)") }
     }

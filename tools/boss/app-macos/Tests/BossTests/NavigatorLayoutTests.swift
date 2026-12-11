@@ -61,12 +61,12 @@ final class NavigatorLayoutTests: XCTestCase {
         let slot = WorkNavigatorTerminalSlot(selected: selected, ended: false, isLive: true,
                                             isActive: true, workspace: workspace)
         slot.updateAttachRequest(owner: "layout-test")
-        XCTAssertEqual(requested, ["run"])
+        XCTAssertEqual(requested, ["execution"])
         _ = workspace.attachWorkerPane(EngineAttachRequest(
-            runId: "run", slotId: 1, sessionName: "boss-1-run",
+            runId: "execution", slotId: 1, sessionName: "boss-1-execution",
             tmuxSocketPath: "/state/boss/tmux.sock", summary: nil, taskTitle: nil
         ))
-        let session = try XCTUnwrap(workspace.viewer(forRunId: "run")?.session)
+        let session = try XCTUnwrap(workspace.viewer(forRunId: "execution")?.session)
         XCTAssertEqual(slot.presentation, .unavailable, "A viewer without a host is not a terminal")
         let host = GhosttyTerminalHostView(
             runtime: GhosttyRuntime.shared, session: session, launchSpec: session.launchSpec,
@@ -78,7 +78,7 @@ final class NavigatorLayoutTests: XCTestCase {
         session.hostView = nil
         XCTAssertEqual(slot.presentation, .unavailable)
         _ = workspace.attachWorkerPane(EngineAttachRequest(
-            runId: "run", slotId: 1, sessionName: "boss-1-run",
+            runId: "execution", slotId: 1, sessionName: "boss-1-execution",
             tmuxSocketPath: "invalid", summary: nil, taskTitle: nil
         ))
         XCTAssertEqual(slot.presentation, .attachFailure("the engine supplied an invalid tmux socket path"))
@@ -99,10 +99,10 @@ final class NavigatorLayoutTests: XCTestCase {
     func testSlotShowsTheTerminalWhenAHostAttachesAfterTheFirstRender() throws {
         let workspace = WorkersWorkspaceModel()
         _ = workspace.attachWorkerPane(EngineAttachRequest(
-            runId: "run", slotId: 1, sessionName: "boss-1-run",
+            runId: "execution", slotId: 1, sessionName: "boss-1-execution",
             tmuxSocketPath: "/state/boss/tmux.sock", summary: nil, taskTitle: nil
         ))
-        let session = try XCTUnwrap(workspace.viewer(forRunId: "run")?.session)
+        let session = try XCTUnwrap(workspace.viewer(forRunId: "execution")?.session)
         let selected = NavigatorActivity(executionId: "execution", taskId: "root", runId: "run")
         let hostView = NSHostingView(rootView: WorkNavigatorTerminalSlot(
             selected: selected, ended: false, isLive: true, isActive: true, workspace: workspace

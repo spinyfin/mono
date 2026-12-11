@@ -76,27 +76,27 @@ final class NavigatorActivityTests: XCTestCase {
 
     func testActivityPickerKeepsEndedExecutionAndLiveFlag() {
         let root = activityTask(section: "working", activities: [
-            ["execution_id": "execution", "task_id": "revision", "run_id": "run"],
+            ["execution_id": "exec_local", "task_id": "revision", "run_id": "run_local"],
         ])
         let model = NavigatorTestFixture.model([root])
         model.selectWorkCard("root")
         model.setWorkViewMode(.navigator)
-        XCTAssertEqual(model.navigatorSelectedActivity(for: root)?.runId, "run")
-        model.applyEventForTest(.workerLiveStatesList(states: [liveState(runId: "run", activity: .working)]))
+        XCTAssertEqual(model.navigatorSelectedActivity(for: root)?.runId, "run_local")
+        model.applyEventForTest(.workerLiveStatesList(states: [liveState(runId: "exec_local", activity: .working)]))
         var view = WorkNavigatorAgent(context: context(model), workspace: nil)
         XCTAssertEqual(view.variant, .working)
         XCTAssertTrue(view.isLiveSelected)
         XCTAssertFalse(view.selectedExecutionEnded)
 
         var moved = activityTask(section: "working", activities: [
-            ["execution_id": "execution-2", "task_id": "revision", "run_id": "run-2"],
+            ["execution_id": "exec_next", "task_id": "revision", "run_id": "run_next"],
         ])
         moved.description = root.description
         NavigatorTestFixture.snapshot(model, [moved])
-        model.applyEventForTest(.workerLiveStatesList(states: [liveState(runId: "run-2", slotId: 4, activity: .working)]))
+        model.applyEventForTest(.workerLiveStatesList(states: [liveState(runId: "exec_next", slotId: 4, activity: .working)]))
         view = WorkNavigatorAgent(context: context(model), workspace: nil)
-        XCTAssertEqual(model.navigatorSelectedActivity(for: model.navigatorSelectedTask!)?.executionId, "execution")
-        XCTAssertEqual(model.navigatorSelectedActivity(for: model.navigatorSelectedTask!)?.runId, "run")
+        XCTAssertEqual(model.navigatorSelectedActivity(for: model.navigatorSelectedTask!)?.executionId, "exec_local")
+        XCTAssertEqual(model.navigatorSelectedActivity(for: model.navigatorSelectedTask!)?.runId, "run_local")
         XCTAssertEqual(model.navigatorSelectedActivity(for: model.navigatorSelectedTask!)?.taskId, "revision")
         XCTAssertTrue(view.selectedExecutionEnded)
         XCTAssertFalse(view.isLiveSelected)
@@ -104,14 +104,14 @@ final class NavigatorActivityTests: XCTestCase {
 
     func testDeclaredWaitActivitiesStayLiveAndDoNotEndTheRun() {
         let root = activityTask(section: "working", activities: [
-            ["execution_id": "execution", "task_id": "revision", "run_id": "run"],
+            ["execution_id": "exec_local", "task_id": "revision", "run_id": "run_local"],
         ])
         let liveCases: [WorkerActivity] = [.waitingOnWork, .waitOverdue, .waitingForInput, .idle]
         for activity in liveCases {
             let model = NavigatorTestFixture.model([root])
             model.selectWorkCard("root")
             model.setWorkViewMode(.navigator)
-            model.applyEventForTest(.workerLiveStatesList(states: [liveState(runId: "run", activity: activity)]))
+            model.applyEventForTest(.workerLiveStatesList(states: [liveState(runId: "exec_local", activity: activity)]))
             let view = WorkNavigatorAgent(context: context(model), workspace: nil)
             XCTAssertTrue(view.isLiveSelected, "\(activity) should stay live")
             XCTAssertFalse(view.selectedRunEnded, "\(activity) should not end the run")
@@ -121,7 +121,7 @@ final class NavigatorActivityTests: XCTestCase {
             let model = NavigatorTestFixture.model([root])
             model.selectWorkCard("root")
             model.setWorkViewMode(.navigator)
-            model.applyEventForTest(.workerLiveStatesList(states: [liveState(runId: "run", activity: activity)]))
+            model.applyEventForTest(.workerLiveStatesList(states: [liveState(runId: "exec_local", activity: activity)]))
             let view = WorkNavigatorAgent(context: context(model), workspace: nil)
             XCTAssertFalse(view.isLiveSelected, "\(activity) is not live")
             XCTAssertTrue(view.selectedRunEnded, "\(activity) ends the run")
@@ -484,17 +484,17 @@ final class NavigatorActivityTests: XCTestCase {
 
     func testRemoteRunIsIdentifiedForRemotePane() {
         let root = activityTask(section: "working", activities: [
-            ["execution_id": "execution", "task_id": "root", "run_id": "run"],
+            ["execution_id": "exec_remote", "task_id": "root", "run_id": "run_remote"],
         ])
         let model = NavigatorTestFixture.model([root])
         model.selectWorkCard("root")
         model.setWorkViewMode(.navigator)
-        let remote = liveState(runId: "run", activity: .working, hostId: "spoke-1")
+        let remote = liveState(runId: "exec_remote", activity: .working, hostId: "spoke-1")
         model.applyEventForTest(.workerLiveStatesList(states: [remote]))
         let view = WorkNavigatorAgent(context: context(model), workspace: nil)
         let activity = model.navigatorSelectedActivity(for: root)!
         XCTAssertEqual(view.remoteHost(for: activity), "spoke-1")
-        model.applyEventForTest(.workerLiveStatesList(states: [liveState(runId: "run", activity: .working)]))
+        model.applyEventForTest(.workerLiveStatesList(states: [liveState(runId: "exec_remote", activity: .working)]))
         XCTAssertNil(WorkNavigatorAgent(context: context(model), workspace: nil).remoteHost(for: activity))
     }
 
