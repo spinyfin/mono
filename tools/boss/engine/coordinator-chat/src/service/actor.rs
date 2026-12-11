@@ -65,6 +65,7 @@ pub(super) enum Command {
         reply: oneshot::Sender<Result<u64, ChatError>>,
     },
     QueueEngineTracked {
+        origin: PromptOrigin,
         text: String,
         reply: oneshot::Sender<Result<EnginePromptDelivery, ChatError>>,
     },
@@ -382,11 +383,11 @@ impl Actor {
             Command::QueueEngine { text, reply } => {
                 let _ = reply.send(self.queue_engine(text).await);
             }
-            Command::QueueEngineTracked { text, reply } => {
+            Command::QueueEngineTracked { origin, text, reply } => {
                 // Acceptance is the durable intent append. Reply before
                 // dispatching so a host that stalls the socket write cannot
                 // delay the caller's acceptance (and its lifecycle lock).
-                match self.queue_engine_tracked(text) {
+                match self.queue_engine_tracked(origin, text) {
                     Ok(delivery) => {
                         let _ = reply.send(Ok(delivery));
                         self.dispatch().await;
@@ -521,7 +522,7 @@ impl Actor {
         Ok(intent_id)
     }
 
-    fn queue_engine_tracked(&mut self, text: String) -> Result<EnginePromptDelivery, ChatError> {
+    fn queue_engine_tracked(&mut self, origin: PromptOrigin, text: String) -> Result<EnginePromptDelivery, ChatError> {
         if self.upkeep.frozen_for_upgrade {
             return Err(ChatError::Rejected(
                 "the coordinator is upgrading; please retry in a moment".to_owned(),
@@ -533,7 +534,7 @@ impl Actor {
         let record = self
             .convo
             .intent
-            .append_queued(PromptOrigin::Engine, text, None, Vec::new())
+            .append_queued(origin, text, None, Vec::new())
             .map_err(|error| self.storage_failed(&error))?;
         let intent_id = record.intent_id();
         self.convo.reducer.apply_intent_record(&record);
@@ -554,10 +555,11 @@ impl Actor {
         let in_queued = queue
             .queued()
             .iter()
-            .any(|entry| entry.intent_id == intent_id && entry.origin == PromptOrigin::Engine);
-        let in_dispatched = queue.dispatched_awaiting_wire().iter().any(|entry| {
-            entry.prompt.intent_id == intent_id && entry.prompt.origin == PromptOrigin::Engine && !entry.withdrawn
-        });
+            .any(|entry| entry.intent_id == intent_id && entry.origin.is_engine());
+        let in_dispatched = queue
+            .dispatched_awaiting_wire()
+            .iter()
+            .any(|entry| entry.prompt.intent_id == intent_id && entry.prompt.origin.is_engine() && !entry.withdrawn);
         if !in_queued && !in_dispatched {
             return Ok(EngineWithdrawal::NotPending);
         }
@@ -971,7 +973,7 @@ impl Actor {
                 .queue()
                 .queued()
                 .iter()
-                .filter(|prompt| prompt.origin == PromptOrigin::Engine && filter.is_stale(prompt))
+                .filter(|prompt| prompt.origin.is_engine() && filter.is_stale(prompt))
                 .map(|prompt| prompt.intent_id)
                 .collect();
             for intent_id in stale_ids {

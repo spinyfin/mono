@@ -203,6 +203,13 @@ pub struct CoordinatorChatMessageItem {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub images: Vec<CoordinatorChatMessageImage>,
+    /// True for engine control messages (reset request, handoff
+    /// authorization) that are delivered to the coordinator session but are
+    /// not meant for the human reader. Set from the engine's own record of the
+    /// prompt's origin, never from the message text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[builder(default)]
+    pub hidden_from_chat: bool,
 }
 
 /// Who produced a conversational message item.

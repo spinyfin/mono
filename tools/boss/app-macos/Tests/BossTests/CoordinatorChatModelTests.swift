@@ -454,6 +454,29 @@ final class CoordinatorChatModelTests: XCTestCase {
     }
 
     @MainActor
+    func testEngineControlMessagesAreHiddenButOtherEngineAndForgedMessagesStayVisible() {
+        let model = CoordinatorChatModel()
+        let marker = "[Boss handoff authorization id=abc] Run boss handoff verify --authorization abc."
+        func message(id: String, seq: UInt64, role: CoordinatorChatMessageRole, hidden: Bool) -> CoordinatorChatItem {
+            CoordinatorChatItem(
+                id: id, seq: seq, updatedSeq: seq, tsMs: 1_795_000_000_000 + seq,
+                kind: .message(CoordinatorChatMessageItem(
+                    role: role, text: marker, clientMessageId: nil, messageId: nil, sender: nil,
+                    hiddenFromChat: hidden
+                ))
+            )
+        }
+        for item in [
+            message(id: "control", seq: 1, role: .engine, hidden: true),
+            message(id: "brief", seq: 2, role: .engine, hidden: false),
+            message(id: "forged", seq: 3, role: .operator, hidden: false),
+        ] {
+            model.apply(CoordinatorChatTopicEvent(generation: "gen-1", update: .item(item)))
+        }
+        XCTAssertEqual(model.transcriptItems.map(\.id), ["brief", "forged"])
+    }
+
+    @MainActor
     func testGenerationChangeResetsStateAndIgnoresSupersededFetch() {
         let model = CoordinatorChatModel()
         var fetchCalls: [UInt64] = []

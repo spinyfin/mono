@@ -45,7 +45,7 @@ use self::actor::{Actor, ActorInit, Command};
 pub use self::host_link::{ConnectError, HostConnection, HostEndpoint, HostFrame, LinkError, WriteHook};
 pub use self::push::{ChatPush, DELTA_PUBLISH_INTERVAL};
 use crate::intent::{IntentRecordKind, WithdrawReason, read_intent_file_if_exists};
-use crate::queue::QueuedPrompt;
+use crate::queue::{PromptOrigin, QueuedPrompt};
 use crate::redact::CredentialRedactor;
 use crate::reducer::DEFAULT_TOOL_TEXT_LIMIT;
 use crate::retention::Generation;
@@ -507,7 +507,25 @@ impl ChatService {
     /// the adapter returns the response for that turn. Fails immediately if
     /// the session is already in `Failed`.
     pub async fn queue_engine_prompt_tracked(&self, text: String) -> Result<EnginePromptDelivery, ChatError> {
-        self.ask(|reply| Command::QueueEngineTracked { text, reply }).await?
+        self.ask(|reply| Command::QueueEngineTracked {
+            origin: PromptOrigin::Engine,
+            text,
+            reply,
+        })
+        .await?
+    }
+
+    /// Like [`Self::queue_engine_prompt_tracked`] for engine control messages
+    /// (reset request, handoff authorization). Delivery is identical; the
+    /// prompt is recorded with [`PromptOrigin::EngineControl`] so the app does
+    /// not render it in the chat.
+    pub async fn queue_engine_control_prompt_tracked(&self, text: String) -> Result<EnginePromptDelivery, ChatError> {
+        self.ask(|reply| Command::QueueEngineTracked {
+            origin: PromptOrigin::EngineControl,
+            text,
+            reply,
+        })
+        .await?
     }
 
     /// Withdraws a still-queued engine prompt so it cannot be sent late. See

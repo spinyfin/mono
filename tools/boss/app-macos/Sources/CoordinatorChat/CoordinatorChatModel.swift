@@ -138,6 +138,9 @@ struct CoordinatorChatMessageItem: Equatable, Sendable {
     let messageId: String?
     let sender: String?
     var images: [CoordinatorChatMessageImage] = []
+    /// Engine control message (reset request, handoff authorization) that is
+    /// delivered to the coordinator but not shown in the chat.
+    var hiddenFromChat: Bool = false
 }
 
 /// A collapsed reasoning / thought block produced by the agent.
@@ -595,6 +598,10 @@ final class CoordinatorChatModel: ObservableObject {
         let agentIds = Set(agents.map(\.sessionId))
         let visible = items.filter { item in
             if case .usage = item.kind { return false }
+            // Engine control messages (reset request, handoff authorization)
+            // are plumbing for the coordinator model. The engine flags them
+            // from its own record of the prompt's origin, never from text.
+            if case let .message(message) = item.kind, message.hiddenFromChat { return false }
             if let owner = item.owningAgentId, agentIds.contains(owner) { return false }
             return true
         }
