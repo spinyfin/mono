@@ -269,8 +269,8 @@ pub(super) fn check_cli_admission() -> anyhow::Result<()> {
         host,
     )?;
     environment.provision_home_delegates()?;
-    environment.seed_credentials()?;
-    super::home::probe_agy_models(&environment)
+    super::credentials::admission_result(environment.seed_credentials())?;
+    super::credentials::admission_result(super::home::probe_agy_models(&environment))
 }
 
 fn find_host_agy() -> anyhow::Result<PathBuf> {

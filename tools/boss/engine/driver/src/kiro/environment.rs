@@ -199,7 +199,7 @@ pub fn verify_kas_version_in_log(log: &str) -> Result<Option<(String, String)>, 
             .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_owned))
             .unwrap_or_else(|| line.to_owned());
         let Some(cli_idx) = haystack.find("KiroCLI/") else {
-            return Err(KiroPreflightError::unsupported_version(format!(
+            return Err(KiroPreflightError::unsupported_agent_server_version(format!(
                 "malformed userAgent.gate.decided line (missing KiroCLI/): {}",
                 haystack.trim()
             )));
@@ -210,7 +210,7 @@ pub fn verify_kas_version_in_log(log: &str) -> Result<Option<(String, String)>, 
             .next()
             .unwrap_or("");
         let Some(kas_idx) = after_cli.find("KAS/") else {
-            return Err(KiroPreflightError::unsupported_version(format!(
+            return Err(KiroPreflightError::unsupported_agent_server_version(format!(
                 "malformed userAgent.gate.decided line (missing KAS/): {}",
                 haystack.trim()
             )));
@@ -223,7 +223,7 @@ pub fn verify_kas_version_in_log(log: &str) -> Result<Option<(String, String)>, 
         if !is_compatible_version(cli_ver, ADMITTED_KIRO_CLI_VERSION)
             || !is_compatible_version(kas_ver, ADMITTED_KAS_VERSION)
         {
-            return Err(KiroPreflightError::unsupported_version(format!(
+            return Err(KiroPreflightError::unsupported_agent_server_version(format!(
                 "KiroCLI/{cli_ver} KAS/{kas_ver}"
             )));
         }

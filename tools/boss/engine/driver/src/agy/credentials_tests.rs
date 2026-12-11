@@ -82,8 +82,14 @@ fn owner_exit_codes_name_the_failure_stage_without_secrets() {
         (8, "host credential lock failed or timed out"),
         (1, "credential owner could not refresh or seed private token"),
     ] {
-        let error = owner_failure(std::process::ExitStatus::from_raw(code << 8)).to_string();
-        assert_eq!(error.starts_with(ERROR_PREFIX), matches!(code, 4..=6), "{error}");
+        let error = format!("{:#}", owner_failure(std::process::ExitStatus::from_raw(code << 8)));
+        assert!(error.contains(ERROR_PREFIX), "{error}");
+        let launch_error = owner_failure(std::process::ExitStatus::from_raw(code << 8));
+        assert!(launch_error.is::<crate::DriverCredentialsUnavailable>());
+        assert_eq!(
+            crate::is_definite_cli_refusal(&admission_result(Err(launch_error)).unwrap_err()),
+            !matches!(code, 3 | 7 | 8)
+        );
         assert!(error.contains(needle), "{error}");
         assert!(!error.contains("secret sentinel"), "{error}");
         assert!(!error.contains("refresh_token"), "{error}");
@@ -163,8 +169,10 @@ fn probe_requires_success_and_authentication_without_echoing_output() {
     let authenticated = format!("{AUTHENTICATED} keyring\n");
     verify_probe(success, &authenticated).unwrap();
     let transient = verify_probe(failed, &authenticated).unwrap_err();
-    assert!(!crate::is_definite_cli_refusal(&transient));
-    assert!(transient.to_string().contains("inconclusive"));
+    assert!(transient.is::<crate::DriverCredentialsUnavailable>());
+    assert!(!crate::is_definite_cli_refusal(
+        &admission_result(Err(transient)).unwrap_err()
+    ));
     {
         let error = verify_probe(success, "secret sentinel")
             .unwrap_err()
@@ -222,17 +230,10 @@ fn failed_provisioning_keeps_probe_log_and_fallback_metadata_without_echoing_sec
         let workspace = tmp.path().join("workspace");
         fs::create_dir_all(&workspace).unwrap();
         let error = super::super::home::provision_agy_home(&workspace, "brief", &run).unwrap_err();
-        assert_eq!(error.is::<crate::DriverCredentialsUnavailable>(), status == 0);
-        assert_eq!(crate::is_definite_cli_refusal(&error), status == 0);
+        assert!(error.is::<crate::DriverCredentialsUnavailable>());
+        assert!(crate::is_definite_cli_refusal(&error));
         let error = format!("{error:#}");
-        assert!(
-            error.contains(if status == 0 {
-                ERROR_PREFIX
-            } else {
-                "observation inconclusive"
-            }),
-            "{error}"
-        );
+        assert!(error.contains(ERROR_PREFIX), "{error}");
         assert!(!error.contains("secret sentinel"));
         let control = homes.join(run).join("control");
         assert_eq!(

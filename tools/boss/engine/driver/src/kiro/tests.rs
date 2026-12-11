@@ -861,8 +861,10 @@ fn preflight_classifies_missing_binary_unsupported_version_login_quota_network_a
         let line = format!(
             r#"{{"message":"userAgent.gate.decided {{\"customUserAgent\":\"KiroCLI/{cli_ver} KAS/{kas_ver}\"}}"}}"#
         );
+        let refusal = verify_kas_version_in_log(&line).unwrap_err();
+        assert!(refusal.requires_launch_verification);
         assert_eq!(
-            verify_kas_version_in_log(&line).unwrap_err().kind,
+            refusal.kind,
             KiroPreflightFailureKind::UnsupportedVersion,
             "expected KiroCLI/{cli_ver} KAS/{kas_ver} to be refused"
         );
@@ -1672,6 +1674,12 @@ async fn startup_failures_withhold_brief_through_real_entry_point_and_launcher()
 
         let diag = initial_prompt::startup_failure_diagnostics(&delivery_home).unwrap();
         assert!(diag.contains(expected_substr), "mode={mode} diag={diag}");
+        let launch_refusal = super::classify_error::launch_refusal_from_diagnostics(&diag);
+        assert_eq!(
+            launch_refusal.is_some_and(|error| error.requires_launch_verification),
+            mode.starts_with("kas_") || mode == "wrong_kas",
+            "mode={mode} diag={diag}"
+        );
 
         if mode == "tui_signed_out" {
             assert!(diag.contains("kiro-cli login"), "login remedy missing: {diag}");
@@ -2283,6 +2291,7 @@ fn cli_admission_checks_version_and_login_without_provisioning_a_worker() {
             .find_map(|cause| cause.downcast_ref::<KiroPreflightError>())
             .unwrap();
         assert_eq!(refusal.kind, expected);
+        assert!(crate::is_definite_cli_refusal(&error));
     }
 }
 
@@ -2295,4 +2304,12 @@ fn admission_network_failure_is_inconclusive() {
         KiroPreflightFailureKind::NetworkFailure
     );
     assert!(!crate::is_definite_cli_refusal(&error));
+}
+
+#[test]
+fn admission_missing_binary_is_a_definite_refusal() {
+    let _fixture = KiroTestFixture::with_bin_override(None, true, Some("/nonexistent/kiro-cli"));
+    let error = KiroDriver::default().check_cli_admission().unwrap_err();
+    assert!(error.is::<KiroNotInstalled>());
+    assert!(crate::is_definite_cli_refusal(&error));
 }

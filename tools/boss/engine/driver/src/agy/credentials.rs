@@ -92,13 +92,11 @@ fn owner_failure(status: std::process::ExitStatus) -> anyhow::Error {
         Some(OWNER_LOCK) => "host credential lock failed or timed out",
         _ => "credential owner could not refresh or seed private token",
     };
-    if matches!(
-        status.code(),
-        Some(OWNER_KEYCHAIN_ITEM | OWNER_VALIDATE | OWNER_ALIASED)
-    ) {
-        DriverCredentialsUnavailable::new("agy", format!("{detail} ({status})")).into()
+    let error: anyhow::Error = DriverCredentialsUnavailable::new("agy", format!("{detail} ({status})")).into();
+    if matches!(status.code(), Some(OWNER_VENDOR | OWNER_DIR | OWNER_LOCK)) {
+        error.context(AdmissionInconclusive)
     } else {
-        anyhow::anyhow!("agy credential observation inconclusive: {detail} ({status})")
+        error
     }
 }
 
@@ -128,7 +126,29 @@ pub(super) fn validate_bridge(home: &Path, source: Option<&Path>) -> anyhow::Res
     Ok(())
 }
 
-/// Explicit sign-out responses are refusals; a failed request alone is not.
+/// Marks launch credential failures that do not establish an admission refusal.
+#[derive(Debug)]
+struct AdmissionInconclusive;
+
+impl std::fmt::Display for AdmissionInconclusive {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("credential observation inconclusive")
+    }
+}
+
+/// Only admission checks may downgrade transient observations; launches retain
+/// DriverCredentialsUnavailable in the error chain for the credential hold.
+pub(super) fn admission_result(result: anyhow::Result<()>) -> anyhow::Result<()> {
+    result.map_err(|error| {
+        if error.is::<AdmissionInconclusive>() {
+            anyhow::anyhow!("{error:#}")
+        } else {
+            error
+        }
+    })
+}
+
+/// Explicit sign-out responses are definite refusals even with a nonzero exit.
 pub(super) fn verify_probe_output(output: &std::process::Output, log: &str) -> anyhow::Result<()> {
     let signed_out = [&output.stdout, &output.stderr].iter().any(|bytes| {
         let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
@@ -153,7 +173,11 @@ pub(super) fn verify_probe_output(output: &std::process::Output, log: &str) -> a
 /// The CLI's log is the evidence; never include raw probe output in an error.
 pub(super) fn verify_probe(status: std::process::ExitStatus, log: &str) -> anyhow::Result<()> {
     if !status.success() {
-        bail!("agy models observation inconclusive ({status}); see control/agy-models-probe.log");
+        return Err(anyhow::Error::new(DriverCredentialsUnavailable::new(
+            "agy",
+            format!("agy models failed ({status}); see control/agy-models-probe.log"),
+        ))
+        .context(AdmissionInconclusive));
     }
     if !log.lines().any(|line| line.contains(AUTHENTICATED)) {
         bail!(DriverCredentialsUnavailable::new(

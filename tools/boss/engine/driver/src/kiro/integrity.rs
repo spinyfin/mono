@@ -2184,7 +2184,14 @@ def verify_session_and_logs(manifest: dict) -> tuple[str, str]:
             if (len(cli_tokens) != 1 or len(kas_tokens) != 1
                     or not compatible_version(cli_tokens[0][len("KiroCLI/"):], manifest.get("cli_version_floor"))
                     or not compatible_version(kas_tokens[0][len("KAS/"):], manifest.get("kas_version_floor"))):
-                raise IntegrityError(f"unsupported Kiro/KAS version in kiro.log: {line.strip()}")
+                detail = f"unsupported Kiro/KAS version in kiro.log: {line.strip()}"
+                if (len(kas_tokens) != 1
+                        or not compatible_version(kas_tokens[0][len("KAS/"):], manifest.get("kas_version_floor"))):
+                    detail += "\nBOSS_KIRO_LAUNCH_REFUSAL=" + json.dumps({
+                        "kind": "unsupported_agent_server_version",
+                        "observed": record.get("customUserAgent", ""),
+                    })
+                raise IntegrityError(detail)
             saw_ua = True
     if not saw_ua:
         raise PendingError("waiting for userAgent.gate.decided in kiro.log")
