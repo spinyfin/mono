@@ -782,6 +782,7 @@ mod ci_failure_identity;
 mod ci_merge_rebase;
 mod ci_remediation_insert;
 mod ci_repair_outcomes;
+mod ci_superseded_budget;
 mod comment_thread_entries;
 mod comments;
 mod conflict_deferral;

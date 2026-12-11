@@ -473,6 +473,17 @@ async fn infra_failure_following_ci_fix_attempt_refunds_attempt_even_at_budget_l
         )
         .unwrap();
     }
+    db.record_ci_repair_push(
+        crate::work::CiRepairPush::builder()
+            .attempt_id(attempt.id.clone())
+            .work_item_id(candidate.work_item_id.clone())
+            .revision_task_id(rev.id.clone())
+            .attempt_kind("fix")
+            .original_head("sha-before-fix")
+            .repair_head("sha-after-fix")
+            .build(),
+    )
+    .unwrap();
     db.mark_ci_remediation_abandoned_with_head(&attempt.id, "new_head_sha_inflight", Some("sha-after-fix"))
         .unwrap();
     assert_eq!(db.get_ci_attempts_used(&candidate.work_item_id).unwrap(), 3);
@@ -811,6 +822,17 @@ async fn seed_follow_up_at_budget_limit(
         )
         .unwrap();
     }
+    db.record_ci_repair_push(
+        crate::work::CiRepairPush::builder()
+            .attempt_id(attempt.id.clone())
+            .work_item_id(candidate.work_item_id.clone())
+            .revision_task_id(rev.id.clone())
+            .attempt_kind("fix")
+            .original_head("sha-before-fix")
+            .repair_head(follow_up_sha)
+            .build(),
+    )
+    .unwrap();
     db.mark_ci_remediation_abandoned_with_head(&attempt.id, "new_head_sha_inflight", Some(follow_up_sha))
         .unwrap();
     attempt.id
