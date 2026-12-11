@@ -115,6 +115,74 @@ fn filters_compose_and_preserve_recorded_values_and_task_labels() {
 }
 
 #[test]
+fn driver_effort_filters_and_groups_distinguish_no_knob_from_unknown() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let task = create_active_chore(&db, &product, "driver effort query");
+    let high = execution(&db, &task, "10");
+    let no_knob = execution(&db, &task, "11");
+    let unknown = execution(&db, &task, "12");
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE work_executions SET effort_value = 'high', effort_source = 'effort_level' WHERE id = ?1",
+        [&high],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_executions SET effort_value = NULL, effort_source = 'no_effort_knob' WHERE id = ?1",
+        [&no_knob],
+    )
+    .unwrap();
+    drop(conn);
+
+    let rows = db.query_executions(&ExecutionQuery::default()).unwrap().rows;
+    let row = |id: &str| rows.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(row(&high).effort_value.as_deref(), Some("high"));
+    assert_eq!(row(&high).effort_source.as_deref(), Some("effort_level"));
+    assert_eq!(row(&no_knob).effort_value.as_deref(), Some("none"));
+    assert_eq!(row(&no_knob).effort_source.as_deref(), Some("no_effort_knob"));
+    assert_eq!(row(&unknown).effort_value, None);
+    assert_eq!(row(&unknown).effort_source, None);
+
+    let filtered = db
+        .query_executions(
+            &ExecutionQuery::builder()
+                .effort_value(vec!["none".into()])
+                .effort_source(vec!["no_effort_knob".into()])
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(filtered.rows.iter().map(|row| &row.id).collect::<Vec<_>>(), [&no_knob]);
+    let unset = db
+        .query_executions(&ExecutionQuery::builder().effort_value(vec!["(unset)".into()]).build())
+        .unwrap();
+    assert_eq!(unset.rows.iter().map(|row| &row.id).collect::<Vec<_>>(), [&unknown]);
+
+    let grouped = db
+        .query_executions(
+            &ExecutionQuery::builder()
+                .group_by(vec![Dim::EffortValue, Dim::EffortSource])
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(grouped.groups.len(), 3);
+    for (value, source) in [
+        (Some("high"), Some("effort_level")),
+        (Some("none"), Some("no_effort_knob")),
+        (None, None),
+    ] {
+        assert!(
+            grouped.groups.iter().any(|group| {
+                group.count == 1
+                    && group.keys["effort_value"].as_deref() == value
+                    && group.keys["effort_source"].as_deref() == source
+            }),
+            "missing group {value:?}/{source:?}: {grouped:?}"
+        );
+    }
+}
+
+#[test]
 fn cross_tabs_preserve_nulls_and_count_executions_not_runs() {
     let (_dir, db) = open_db();
     let product = create_product(&db);

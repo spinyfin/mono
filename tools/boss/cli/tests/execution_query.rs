@@ -1,6 +1,7 @@
 //! Exercise clap, RPC, database filtering and both output formats together.
 use anyhow::Result;
 use boss_client::BossClient;
+use boss_engine::work::ExecutionLaunchRecord;
 use boss_protocol::{
     CreateChoreInput, CreateExecutionInput, EffortLevel, ExecutionKind, ExecutionStatus, ReasoningMode,
 };
@@ -13,7 +14,7 @@ async fn execution_query_lists_and_groups_across_products() -> Result<()> {
     let mut client = BossClient::connect_socket(engine.socket_str()).await?;
     let db = engine.db()?;
     let mut ids = Vec::new();
-    for name in ["Query alpha", "Query beta"] {
+    for (index, name) in ["Query alpha", "Query beta"].into_iter().enumerate() {
         let product = create_product(&mut client, name).await?;
         let chore = create_chore_with(
             &mut client,
@@ -32,7 +33,21 @@ async fn execution_query_lists_and_groups_across_products() -> Result<()> {
                 .status(ExecutionStatus::Completed)
                 .build(),
         )?;
-        db.record_execution_launch_config(&execution.id, "codex", "model-x", Some(EffortLevel::Medium))?;
+        let (effort_value, effort_source) = if index == 0 {
+            (Some("high"), "effort_level")
+        } else {
+            (None, "no_effort_knob")
+        };
+        db.record_execution_launch(
+            &ExecutionLaunchRecord::builder()
+                .execution_id(&execution.id)
+                .driver("codex")
+                .model("model-x")
+                .effort_level(EffortLevel::Medium)
+                .maybe_effort_value(effort_value)
+                .effort_source(effort_source)
+                .build(),
+        )?;
         ids.push((execution.id, product.slug, format!("T{}", chore.short_id.unwrap())));
     }
     let rows = run_boss(
@@ -65,6 +80,57 @@ async fn execution_query_lists_and_groups_across_products() -> Result<()> {
         assert_eq!(row["product_slug"], *slug);
         assert_eq!(row["work_item_short_id"], *label);
     }
+    let high = rows["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == ids[0].0.as_str())
+        .unwrap();
+    assert_eq!(high["effort_value"], "high");
+    assert_eq!(high["effort_source"], "effort_level");
+    let no_knob = rows["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == ids[1].0.as_str())
+        .unwrap();
+    assert_eq!(no_knob["effort_value"], "none");
+    assert_eq!(no_knob["effort_source"], "no_effort_knob");
+
+    let filtered = run_boss(
+        engine.socket_str(),
+        &[
+            "execution",
+            "list",
+            "--effort-value",
+            "high",
+            "--effort-source",
+            "effort_level",
+        ],
+    )?;
+    assert_eq!(filtered["rows"].as_array().unwrap().len(), 1, "{filtered}");
+    assert_eq!(filtered["rows"][0]["id"], ids[0].0.as_str());
+    let no_knob = run_boss(engine.socket_str(), &["execution", "list", "--effort-value", "none"])?;
+    assert_eq!(no_knob["rows"].as_array().unwrap().len(), 1, "{no_knob}");
+    assert_eq!(no_knob["rows"][0]["id"], ids[1].0.as_str());
+    let grouped_by_effort = run_boss(
+        engine.socket_str(),
+        &["execution", "list", "--group-by", "effort_value,effort_source"],
+    )?;
+    assert_eq!(
+        grouped_by_effort["group_by"],
+        serde_json::json!(["effort_value", "effort_source"])
+    );
+    for (value, source) in [("high", "effort_level"), ("none", "no_effort_knob")] {
+        assert!(
+            grouped_by_effort["groups"].as_array().unwrap().iter().any(|group| {
+                group["count"] == 1
+                    && group["keys"]["effort_value"] == value
+                    && group["keys"]["effort_source"] == source
+            }),
+            "{grouped_by_effort}"
+        );
+    }
     let grouped = run_boss(
         engine.socket_str(),
         &[
@@ -84,6 +150,10 @@ async fn execution_query_lists_and_groups_across_products() -> Result<()> {
     let human = run_boss_human(engine.socket_str(), &["execution", "list", "--product", &ids[0].1])?;
     assert!(human.contains(&ids[0].2), "{human}");
     assert!(human.contains(&ids[0].1), "{human}");
+    assert!(human.contains("Effort value"), "{human}");
+    assert!(human.contains("high") && human.contains("effort_level"), "{human}");
+    let human = run_boss_human(engine.socket_str(), &["execution", "list"])?;
+    assert!(human.contains("none") && human.contains("no_effort_knob"), "{human}");
     let human = run_boss_human(
         engine.socket_str(),
         &["execution", "list", "--group-by", "driver,reasoning"],

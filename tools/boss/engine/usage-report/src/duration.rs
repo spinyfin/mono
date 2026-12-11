@@ -404,6 +404,8 @@ impl<'a> Sample<'a> {
             execution_kind: Some(self.exec.execution_kind.as_str()),
             execution_status: Some(self.exec.execution_status.as_str()),
             execution_effort: self.exec.execution_effort.as_deref(),
+            execution_effort_value: self.exec.execution_effort_value.as_deref(),
+            execution_effort_source: self.exec.execution_effort_source.as_deref(),
             execution_model: self.exec.execution_model.as_deref(),
             driver: self.launch_slug,
             driver_source: self.driver_source,

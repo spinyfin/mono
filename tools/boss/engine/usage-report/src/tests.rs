@@ -730,6 +730,61 @@ fn dimension_values_count_what_each_value_would_add_ignoring_its_own_filter() {
 }
 
 #[test]
+fn rows_expose_and_group_driver_effort_with_explicit_none_and_unknown() {
+    let mut high = run("r_high", "e_high", "t1", BASE_EPOCH_S);
+    high.execution_effort_value = Some("high".into());
+    high.execution_effort_source = Some("effort_level".into());
+    let mut no_knob = run("r_none", "e_none", "t1", BASE_EPOCH_S);
+    no_knob.execution_effort_source = Some("no_effort_knob".into());
+    let unknown = run("r_unknown", "e_unknown", "t1", BASE_EPOCH_S);
+    let input = records(vec![high, no_knob, unknown], vec![task("t1", "t1", 3)]);
+
+    let report = build(&window(), &input);
+    let execution = |id: &str| {
+        report.tasks[0]
+            .executions
+            .iter()
+            .find(|execution| execution.execution_id == id)
+            .unwrap()
+    };
+    for (id, value, source) in [
+        ("e_high", Some("high"), Some("effort_level")),
+        ("e_none", Some("none"), Some("no_effort_knob")),
+        ("e_unknown", None, None),
+    ] {
+        let execution = execution(id);
+        assert_eq!(execution.effort_value.as_deref(), value);
+        assert_eq!(execution.effort_source.as_deref(), source);
+        assert_eq!(execution.runs[0].effort_value.as_deref(), value);
+        assert_eq!(execution.runs[0].effort_source.as_deref(), source);
+    }
+
+    let mut grouped_query = window();
+    grouped_query.group_by = vec![UsageDimension::EffortValue, UsageDimension::EffortSource];
+    let grouped = build(&grouped_query, &input);
+    let mut groups = grouped
+        .groups
+        .iter()
+        .map(|group| {
+            (
+                group.key[0].value.as_str(),
+                group.subgroups[0].key[1].value.as_str(),
+                group.measurement.runs_total,
+            )
+        })
+        .collect::<Vec<_>>();
+    groups.sort_unstable();
+    assert_eq!(
+        groups,
+        vec![
+            ("(none)", "(none)", 1),
+            ("high", "effort_level", 1),
+            ("none", "no_effort_knob", 1),
+        ]
+    );
+}
+
+#[test]
 fn dimension_values_carry_labels_and_name_an_absent_driver_not_recorded() {
     let report = build(
         &window(),

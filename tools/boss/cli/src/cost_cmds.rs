@@ -775,7 +775,17 @@ fn print_top_cost_report(report: &TopCostReport, tz: &DisplayTz) {
             .sum();
         println!("  Displayed top rows — {}", format_unpriced_share(unpriced, total));
     }
-    let mut headers = vec!["WORK ITEM", "KIND", "DRIVER", "MODEL", "TOKENS", "STARTED", "STATUS"];
+    let mut headers = vec![
+        "WORK ITEM",
+        "KIND",
+        "DRIVER",
+        "MODEL",
+        "EFFORT VALUE",
+        "EFFORT SOURCE",
+        "TOKENS",
+        "STARTED",
+        "STATUS",
+    ];
     if include_usd {
         headers.push("USD (EST)");
     }
@@ -792,6 +802,8 @@ fn print_top_cost_report(report: &TopCostReport, tz: &DisplayTz) {
             row.kind.clone(),
             row.driver.clone().unwrap_or_else(|| "—".to_owned()),
             row.model.clone().unwrap_or_else(|| "—".to_owned()),
+            format_driver_effort(row.effort_value.as_deref()),
+            format_driver_effort_source(row.effort_source.as_deref()),
             format_token_total(row.total_tokens, row.tokens_partial),
             started,
             row.status.clone(),
@@ -1307,6 +1319,8 @@ fn print_usage_tree(
         "READ/SRCH*",
         "POLL/WAIT/CI*",
         "CAVEATS",
+        "EFFORT VALUE",
+        "EFFORT SOURCE",
     ];
     if show_credits {
         headers.push("CREDITS");
@@ -1397,6 +1411,8 @@ fn usage_tree_rows(
             read_search,
             poll_wait_ci,
             String::new(),
+            String::new(),
+            String::new(),
         ];
         if show_credits {
             row.push(credits::format_measurement_credits_cell(&task.direct));
@@ -1449,6 +1465,8 @@ fn usage_tree_rows(
             read_search,
             poll_wait_ci,
             String::new(),
+            format_driver_effort(execution.effort_value.as_deref()),
+            format_driver_effort_source(execution.effort_source.as_deref()),
         ];
         if show_credits {
             row.push(credits::format_measurement_credits_cell(&execution.measurement));
@@ -1473,6 +1491,8 @@ fn usage_tree_rows(
                 String::new(),
                 peak,
                 compacted,
+                String::new(),
+                String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -1513,6 +1533,8 @@ fn usage_tree_rows(
                     read_search,
                     poll_wait_ci,
                     caveats.join(","),
+                    format_driver_effort(run.effort_value.as_deref()),
+                    format_driver_effort_source(run.effort_source.as_deref()),
                 ];
                 if show_credits {
                     row.push(credits::format_run_credits_cell(
@@ -1542,7 +1564,7 @@ fn usage_tree_rows(
             .clone()
             .unwrap_or_else(|| format!("(no task) {}", execution.work_item_id));
         let mut row = vec![heading];
-        row.resize(14 + usize::from(show_credits) + usize::from(usd), String::new());
+        row.resize(16 + usize::from(show_credits) + usize::from(usd), String::new());
         rows.push(row);
         push_execution(&mut rows, execution, "  ", depth, usd, show_credits);
     }
@@ -1862,6 +1884,18 @@ fn print_runs_list_report(report: &RunsListReport, tz: &DisplayTz) {
 
 fn format_optional_tokens(value: Option<i64>) -> String {
     value.map(format_tokens).unwrap_or_else(|| "unknown".into())
+}
+
+/// Report-facing driver-level reasoning effort. `none` means the driver has no
+/// effort knob; `unknown` means the launch value was not recorded.
+fn format_driver_effort(value: Option<&str>) -> String {
+    value.map(str::to_owned).unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// Provenance of the resolved driver effort, with `unknown` for historical
+/// rows that predate launch-effort recording.
+fn format_driver_effort_source(source: Option<&str>) -> String {
+    source.map(str::to_owned).unwrap_or_else(|| "unknown".to_owned())
 }
 
 fn format_token_total(value: i64, partial: bool) -> String {
