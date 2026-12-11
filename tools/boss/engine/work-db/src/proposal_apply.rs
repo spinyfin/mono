@@ -1670,6 +1670,15 @@ fn apply_run_done(
         file_count_pending = record_file_count_observation(tx, &execution.work_item_id, execution_id, spec)?;
     }
 
+    if allowance_kind && payload.outcome == boss_protocol::RunDoneOutcome::Delivered {
+        crate::file_count_allowance::clear_previous_on_delivery(tx, &execution.work_item_id, execution_id)?;
+        crate::board_notifications::stage_task_board_change(&mut file_count_pending, tx, &execution.work_item_id)?;
+        let root_id = crate::chain_helpers::chain_root(tx, &execution.work_item_id)?;
+        if root_id != execution.work_item_id {
+            crate::board_notifications::stage_task_board_change(&mut file_count_pending, tx, &root_id)?;
+        }
+    }
+
     let declared_at = now_string();
     let affected = tx.execute(
         "UPDATE work_executions

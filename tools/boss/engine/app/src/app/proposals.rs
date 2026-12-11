@@ -1123,16 +1123,6 @@ fn run_done_declaration_accepted(
     {
         return false;
     }
-    // The kill switch is authoritative at the finalization gate too: with the
-    // allowance off, an applied declaration follows the pre-allowance
-    // terminal path even if an earlier flag-on acknowledgement left the
-    // marker in its stored payload.
-    if !server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::FILE_COUNT_SMALL_OVERAGE_ALLOWANCE_FLAG)
-    {
-        return true;
-    }
     // A small-overage acknowledgement is applied so the worker receives the
     // recorded allowance and exact bypass directive, but it is deliberately
     // not a terminal declaration: the worker must still push and then declare

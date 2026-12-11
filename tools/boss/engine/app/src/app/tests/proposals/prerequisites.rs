@@ -901,6 +901,29 @@ async fn small_overage_counts_are_allowed_and_recorded_without_a_split() {
             )
             .unwrap();
         assert_eq!(recorded_rows, 1, "the allowance must be durable on the work item");
+        state
+            .feature_flags
+            .set("file_count_small_overage_allowance", false)
+            .unwrap();
+        assert!(
+            crate::app::proposals::Accepted::rederive(&state, &state.work_db, proposal.clone()).is_none(),
+            "restart must not finalize a durable acknowledgement after flag-off"
+        );
+        let (replayed, duplicate) = submitted(
+            call_with_peer(
+                &state,
+                Some(std::process::id() as libc::pid_t),
+                submit_request(
+                    &execution,
+                    ProposalKind::RunDone,
+                    file_count_split_payload_with(files, 30, clunky),
+                ),
+            )
+            .await,
+        );
+        assert!(duplicate);
+        assert_eq!(replayed.id, proposal.id);
+        assert_eq!(state.work_db.execution_run_done_outcome(&execution).unwrap(), None);
         let stored = state
             .work_db
             .list_executions(Some(&task_id))
