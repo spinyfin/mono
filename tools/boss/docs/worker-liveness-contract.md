@@ -356,6 +356,38 @@ The failure this replaces (2026-12-01): a worker was starting on a task whose de
 - **A balanced tool call is not a turn boundary.** `semantic_tool_condition = idle` says no tool is unbalanced; only `semantic_turn_condition = ended` (a driver `Stop`) says the worker is parked. Anything that restores or classifies a slot's activity from durable state must read the turn column, and a Codex worker polling its own background command — with a turn that remains open across blocking and yielded polls — is `Working`, not idle and not stuck.
 - **Don't lengthen a timeout to fix a contradiction.** A longer spawn-ack window narrows the race without closing it, and leaves the system with no answer for the times it still loses.
 
+## Idle workers after recording a PR
+
+Recording a PR is not a completion declaration: workers may continue checking
+CI or editing their branch. Live executions with an applied `pr_created`
+proposal remain in the merge poller's completion recheck set even after the
+task has a bound PR. The completion handler also retains its declaration
+question during the initial silence window, so an idle prompt needs no further
+Stop event to advance the ladder. The durable query restores this coverage
+after an engine restart. Binding replaces the produce-a-PR intent with a
+recurring declaration check; it does not remove all sweep-tracked state.
+An unresolved missing-declaration attention parks the run and removes the
+recurring intent until a later event observes that the attention was resolved.
+
+The existing 20-minute silence window and three asks, at least one minute
+apart, apply to primary implementations. Each ask names `boss propose done`.
+Open turns, running tools, delegated work, declared waits, and operator holds
+continue to protect active workers. After unanswered asks, a primary task or
+chore implementation with its own verified, applied PR proposal closes through
+the normal PR review transition and releases its worker resources. Its PR
+stays bound; `run_undeclared_at` and an attention item distinguish this backstop
+from an explicit declaration. Eligibility is revalidated after asynchronous
+PR reads, before review admission, and before the terminal write. Resumed
+activity, a declared wait or a hold aborts closure and retains the recurring
+check. A failed close parks visibly with attention rather than resetting the
+ask ladder. Runs with only an inherited PR retain the
+existing park behavior, including revisions without contribution evidence.
+
+Previously PR binding removed the execution from PR detection before the
+initial silence window elapsed, and no retained nudge intent replaced it.
+The stale-worker sweep intentionally inspects `Working` workers, so a live
+worker parked at its prompt could remain attached indefinitely.
+
 ## Suspected hung drivers
 
 The engine publishes a separate `hung_since` diagnostic and a “Worker hung”

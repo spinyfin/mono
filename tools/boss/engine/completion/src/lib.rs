@@ -122,6 +122,7 @@ pub mod remote_host;
 pub mod review_admission;
 pub mod review_guide_capture;
 pub mod run_done_backstop;
+mod run_done_close;
 mod run_done_gate;
 pub mod teardown_registry;
 #[cfg(any(test, feature = "test-support"))]

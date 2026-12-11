@@ -530,27 +530,56 @@ impl WorkerCompletionHandler {
         }
     }
 
-    /// Whether `outcome` means [`Self::nudge_or_park`] actually put a probe
-    /// on the run's FIFO. Every suppression/park/debounce outcome returns
-    /// `false`; anything else is the caller's `proceed_outcome`, which is
-    /// only ever returned from the `NudgeDecision::Proceed` arm — the one
-    /// arm that calls `queue_probe`.
-    ///
-    /// Spelled as an exhaustive match rather than a negated list so a new
-    /// suppression outcome added later fails to compile here instead of
-    /// silently being treated as "a probe was queued" and triggering a
-    /// delivery for a probe that does not exist.
+    /// Retain delivery and recurring eligibility checks. An awaiting declaration
+    /// is retained even when no probe was queued: an idle worker emits no new
+    /// Stop, so forgetting its intent would strand the completion ladder.
     fn nudge_queued_a_probe(outcome: &StopOutcome) -> bool {
-        !matches!(
-            outcome,
-            StopOutcome::NudgeDebounced
-                | StopOutcome::NudgeBreakerParked { .. }
-                | StopOutcome::BackgroundChildrenPending { .. }
-                | StopOutcome::BuildWaitPending { .. }
-                | StopOutcome::EscalationPending { .. }
-                | StopOutcome::Held { .. }
-                | StopOutcome::WorkerWaitPending { .. }
-        )
+        match outcome {
+            StopOutcome::AwaitingInput
+            | StopOutcome::AwaitingRunDoneDeclaration { .. }
+            | StopOutcome::StalePr { .. }
+            | StopOutcome::EmptyDiffPr { .. } => true,
+            StopOutcome::RemoteCollectionFailed { .. }
+            | StopOutcome::UnknownExecution
+            | StopOutcome::AlreadyTerminal
+            | StopOutcome::SupersededInWorkspace
+            | StopOutcome::NoWorkspace
+            | StopOutcome::DetectorFailed
+            | StopOutcome::RunningNoStagedPr
+            | StopOutcome::FallbackDisabledByFlag
+            | StopOutcome::PrDetected { .. }
+            | StopOutcome::PrMerged { .. }
+            | StopOutcome::NudgeBreakerParked { .. }
+            | StopOutcome::NudgeDebounced
+            | StopOutcome::EscalationPending { .. }
+            | StopOutcome::BuildWaitPending { .. }
+            | StopOutcome::BackgroundChildrenPending { .. }
+            | StopOutcome::Held { .. }
+            | StopOutcome::WorkerWaitPending { .. }
+            | StopOutcome::SignalAlreadyCleared { .. }
+            | StopOutcome::DeliverableSatisfied { .. }
+            | StopOutcome::RunUndeclaredParked { .. }
+            | StopOutcome::FlakyRetriggered { .. }
+            | StopOutcome::AutomationTriage { .. }
+            | StopOutcome::AnswerAgent { .. }
+            | StopOutcome::Progression
+            | StopOutcome::ReviewGuide { .. }
+            | StopOutcome::ReviewerEnqueued { .. }
+            | StopOutcome::ReviewPassCompleted { .. }
+            | StopOutcome::ReviewPassAwaitingResult
+            | StopOutcome::ReviewPassRevisionCreated { .. }
+            | StopOutcome::NoChangesNeeded { .. }
+            | StopOutcome::DriverTerminalError { .. }
+            | StopOutcome::ProviderLimitRequeued { .. }
+            | StopOutcome::DbError
+            | StopOutcome::DeferredForProbeTurn
+            | StopOutcome::RunDoneDeclaredWithoutDelivery { .. }
+            | StopOutcome::WaitingPrerequisites
+            | StopOutcome::ConflictDeliveryUnverified { .. }
+            | StopOutcome::ForeignPrRefused { .. }
+            | StopOutcome::MergedUnsupportedBaseRefused { .. }
+            | StopOutcome::PrBaseRefused { .. } => false,
+        }
     }
 
     /// Execution ids whose Stop-boundary nudge is currently suppressed by
@@ -573,6 +602,16 @@ impl WorkerCompletionHandler {
             if !execution.status.is_live() {
                 self.background_children_tracker.forget(execution_id);
                 return None;
+            }
+            if self
+                .work_db
+                .execution_run_done_outcome(execution_id)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                self.background_children_tracker.forget(execution_id);
+                return Some(Box::pin(self.recheck_for_pr(execution_id)).await);
             }
             return Some(
                 self.await_run_done_declaration(&execution, intent.bound_pr_url.as_deref()?, false)

@@ -59,15 +59,14 @@
 //!    that knows whether it is finished, and the entire point of the
 //!    declaration is to stop the engine guessing on its behalf.
 //! 4. **Escalates** when the ask goes unanswered. The existing circuit
-//!    breaker bounds the asking and parks the execution for a human. A
-//!    parked run is `waiting_human` with an attention item — never
-//!    `completed`. That is the defined, visible outcome a missing
-//!    declaration must have; it is emphatically not a silent success.
+//!    breaker bounds the asking. A primary implementation that recorded its
+//!    bound PR is closed into the normal review flow with an undeclared-run
+//!    stamp and attention. Other runs park in `waiting_human`: an inherited
+//!    PR cannot prove a revision contributed work.
 //!
-//! Safety property preserved: nothing here reaps a worker. Step 1 is the
-//! explicit guard for "alive and working", and steps 3–4 route through
-//! the declaration-specific arm of `nudge_or_park`, which parks without
-//! entering the generic worker-failure teardown path.
+//! Step 1 protects active workers. Closing a primary PR producer rechecks
+//! its idle boundary and reuses the normal PR transition and teardown guards;
+//! it never synthesizes a worker declaration or closes at PR creation time.
 
 use std::sync::Arc;
 
