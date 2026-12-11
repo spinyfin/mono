@@ -155,8 +155,13 @@ impl WorkDb {
         if !matches!(classify_id(work_item_id), Ok(ItemKind::Comparison)) {
             return work_item_id.to_owned();
         }
-        match self.get_pr_review_guide_comparison_by_id(work_item_id) {
-            Ok(Some(capture)) => capture.root_task_id,
+        // Only the comparison-to-root row is needed here. This runs on every
+        // board snapshot, so it must not load, hash and parse the packet.
+        let root = self
+            .connect()
+            .and_then(|conn| comparison_root_and_head_on(&conn, work_item_id));
+        match root {
+            Ok(Some(root)) => root.root_task_id,
             _ => work_item_id.to_owned(),
         }
     }

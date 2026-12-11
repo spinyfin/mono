@@ -708,8 +708,19 @@ fn owning_work_item_id_maps_comparison_ids_to_the_series_root() {
     else {
         panic!("first capture must persist")
     };
+    let packet_loaded = std::rc::Rc::new(std::cell::Cell::new(false));
+    let hook_flag = packet_loaded.clone();
+    set_before_packet_read_hook(Box::new(move || hook_flag.set(true)));
     assert_eq!(db.owning_work_item_id(&capture.comparison_id), root);
     assert_eq!(db.owning_work_item_id(&root), root);
+    assert!(
+        !packet_loaded.get(),
+        "owning_work_item_id must not load the packet artifact"
+    );
+    assert!(
+        BEFORE_PACKET_READ.with(|slot| slot.borrow_mut().take()).is_some(),
+        "the packet-read hook must still be pending"
+    );
     assert_eq!(
         db.owning_work_item_id("prgc_missing"),
         "prgc_missing",
