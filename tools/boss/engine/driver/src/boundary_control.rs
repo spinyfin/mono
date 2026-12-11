@@ -15,6 +15,11 @@ pub trait BoundaryControl: Send + Sync {
     fn check_health(&self) -> anyhow::Result<()> {
         Ok(())
     }
+    /// Latest native generation, including a settled turn. Deferred completion
+    /// must be discarded when this changes, even if the newer turn also ends.
+    fn completion_generation(&self) -> anyhow::Result<Option<u64>> {
+        Ok(None)
+    }
     /// Completion may observe a settled cancelled generation while the input
     /// fence remains closed until the interrupt caller returns.
     fn completion_ready(&self) -> anyhow::Result<bool> {

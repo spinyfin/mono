@@ -427,6 +427,62 @@ async fn kiro_cancelled_turn_delivers_queued_input_after_boundary_flush_race() {
 }
 
 #[tokio::test]
+async fn kiro_partial_final_row_retries_completion_without_a_queued_probe_once() {
+    use std::io::Write;
+    let (state, dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 3, Some("kiro"));
+    let _runner = tmux_hosted(&state, &run, 3);
+    let fixture = KiroNativeFixture::new(&run, dir.path(), 1);
+    let pause = serde_json::json!({"id":"pause", "payload":{"type":"session_event", "category":"session_pause",
+        "context":{"executionId":"first", "status":"aborted"}}});
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.messages)
+        .unwrap();
+    writeln!(file, "{pause}").unwrap();
+    write!(
+        file,
+        "{}",
+        serde_json::json!({"id":"end", "payload":{"type":"turn_end", "turnId":"first", "stopReason":"cancelled"}})
+    )
+    .unwrap();
+    assert_eq!(state.pending_probe_count(&run), 0);
+    super::super::worker_events::dispatch_worker_event_fanout(&state, &interrupted_stop(&run)).await;
+    assert!(!state.work_db.execution_stop_seen(&run).unwrap());
+    assert!(state.deferred_native_boundaries.lock().unwrap().contains_key(&run));
+    state.retry_native_boundary(&run).await;
+    assert!(!state.work_db.execution_stop_seen(&run).unwrap());
+    writeln!(file).unwrap();
+    state.retry_native_boundary(&run).await;
+    assert!(state.work_db.execution_stop_seen(&run).unwrap());
+    assert!(!state.deferred_native_boundaries.lock().unwrap().contains_key(&run));
+    let sequence = state.next_fanout_seq();
+    state.retry_native_boundary(&run).await;
+    assert_eq!(state.next_fanout_seq(), sequence + 1, "no second fanout");
+}
+
+#[tokio::test]
+async fn kiro_deferred_completion_does_not_apply_to_a_new_native_generation() {
+    use std::io::Write;
+    let (state, dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 3, Some("kiro"));
+    let fixture = KiroNativeFixture::new(&run, dir.path(), 1);
+    fixture.append("turn_end", "first", None);
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.messages)
+        .unwrap();
+    write!(file, "{{").unwrap();
+    super::super::worker_events::dispatch_worker_event_fanout(&state, &interrupted_stop(&run)).await;
+    assert!(state.deferred_native_boundaries.lock().unwrap().contains_key(&run));
+    writeln!(file, "}}").unwrap();
+    fixture.append("turn_start", "next", None);
+    state.retry_native_boundary(&run).await;
+    assert!(!state.work_db.execution_stop_seen(&run).unwrap());
+    assert!(!state.deferred_native_boundaries.lock().unwrap().contains_key(&run));
+}
+
+#[tokio::test]
 async fn kiro_interrupting_probe_writes_only_after_the_native_boundary() {
     let (state, dir) = test_server_state();
     let run = register_working_worker_with_driver(&state, 3, Some("kiro"));

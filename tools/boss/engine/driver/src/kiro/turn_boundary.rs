@@ -14,8 +14,6 @@ pub(super) fn terminal_reason(payload: &Value) -> Option<&str> {
         "turn_end" => payload["stopReason"].as_str(),
         "session_event" if payload["category"] == "session_pause" => match payload["context"]["status"].as_str()? {
             "aborted" => Some("cancelled"),
-            "success" => Some("end_turn"),
-            "failed" => Some("error"),
             _ => None,
         },
         _ => None,
@@ -134,6 +132,22 @@ pub(super) fn record_key(raw: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn non_cancelled_pauses_do_not_settle_a_turn() {
+        for status in ["success", "failed", "waiting"] {
+            let mut ledger = TurnLedger::default();
+            ledger.observe(&json!({"type":"turn_start", "turnId":"turn"})).unwrap();
+            assert!(
+                !ledger
+                    .observe(&json!({"type":"session_event", "category":"session_pause",
+                "context":{"turnId":"turn", "status":status}}))
+                    .unwrap()
+            );
+            assert_eq!(ledger.active.as_deref(), Some("turn"));
+            assert!(!ledger.settled());
+        }
+    }
 
     #[test]
     fn execution_only_completion_cannot_settle_a_reused_execution() {

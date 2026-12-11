@@ -4,7 +4,6 @@
 //! human steering. Closing admission during cancellation rejects native input;
 //! admissions that already passed the hook must acquire a native turn boundary.
 
-use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -27,11 +26,6 @@ pub(super) struct InputAdmission {
     pub deadline_ms: Option<i64>,
     #[serde(default)]
     pub reserved_digest: Option<String>,
-    #[serde(default)]
-    pub rejection: Option<String>,
-    #[serde(default)]
-    #[builder(default)]
-    pub engine_digests: BTreeSet<String>,
 }
 
 pub(super) fn update<T>(control: &Path, f: impl FnOnce(&mut InputAdmission) -> anyhow::Result<T>) -> anyhow::Result<T> {
@@ -77,7 +71,6 @@ pub(super) fn initialize(control: &Path, text: &str) -> anyhow::Result<()> {
         &path,
         &serde_json::to_vec(&InputAdmission {
             permitted: Some(prompt_digest(text)),
-            engine_digests: BTreeSet::from([prompt_digest(text)]),
             ..InputAdmission::default()
         })?,
         0o600,
@@ -92,9 +85,7 @@ pub(super) fn prompt_digest(text: &str) -> String {
 /// Deadlines survive engine restarts; native turn_start completes admission.
 pub(super) fn reserve(state: &mut InputAdmission, text: &str) {
     let digest = prompt_digest(text);
-    state.engine_digests.insert(digest.clone());
     state.permitted = Some(digest.clone());
     state.reserved_digest = Some(digest);
     state.deadline_ms = Some(boss_engine_utils::epoch_time::now_epoch_ms() as i64 + 45_000);
-    state.rejection = None;
 }

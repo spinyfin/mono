@@ -194,6 +194,7 @@ pub fn render_hook_script(
 import json
 import fcntl
 import hashlib
+import re
 import os
 from pathlib import Path
 import subprocess
@@ -297,20 +298,22 @@ def main() -> int:
                     reason = "prompt hook session differs from the bound parent"
                 elif state.get("stopped") or state.get("interrupting"):
                     reason = "prompt admission is closed"
-                elif not engine_input and (
-                    digest in state.get("engine_digests", [])
-                    or received.lstrip().startswith(("[interrupt]", "[nudge]", "[task-update]"))
-                ):
+                elif not engine_input and state["admitted"] == 0:
+                    reason = (
+                        "prompt digest was not admitted at a confirmed turn boundary"
+                        f" (received {{len(received)}} chars, {{digest[:23]}}; admitted {{str(permitted)[:23]}})"
+                    )
+                # Leading bracketed lowercase identifiers are reserved for
+                # engine control messages, including future marker names.
+                # Plain text has no provenance: humans may retype it freely.
+                elif not engine_input and re.match(r"^\s*\[[a-z][a-z0-9-]*\]", received):
                     reason = "prompt digest was not admitted at a confirmed turn boundary"
                 if reason:
                     record_rejection(control, reason)
                     sys.stderr.write(reason + "\n")
                     return 2
                 if engine_input:
-                    state["rejection"] = None
                     state["permitted"] = None
-                    state["engine_digests"] = sorted(set(state.get("engine_digests", [])) | {{digest}})
-                payload["boss_prompt_origin"] = "engine" if engine_input else "human_typed"
                 state["admitted"] += 1
                 write_private_json(path, state)
         except Exception as error:
@@ -2565,10 +2568,8 @@ def main() -> int:
                 digest = "sha256:" + hashlib.sha256(prompt.encode()).hexdigest()
                 state["stopped"] = False
                 state["permitted"] = digest
-                state["engine_digests"] = sorted(set(state.get("engine_digests", [])) | {digest})
                 state["reserved_digest"] = digest
                 state["deadline_ms"] = int(time.time() * 1000) + 45000
-                state["rejection"] = None
                 write_private_json(path, state)
         return 0
     except PendingError as pending:
