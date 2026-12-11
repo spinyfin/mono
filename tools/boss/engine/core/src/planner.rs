@@ -117,17 +117,16 @@ pub const PLANNER_MODEL: &str = UtilityTask::Planner.default_model();
 /// bounded, so we do not spend up at `xhigh`/`max`.
 pub const PLANNER_EFFORT: &str = "high";
 
-/// Output ceiling. A breakdown of up to ~30 tasks — each with a description
-/// plus its `[effort-classification]` line — plus the edge set and notes
-/// fits comfortably here, and staying at/under ~16K keeps the non-streaming
-/// request under the SDK/HTTP timeout envelope.
-pub const PLANNER_MAX_TOKENS: u32 = 16_384;
+/// Output ceiling for 30 detailed task briefs, their graph, and rationale.
+/// The former 16K allowance could cut off the required trailing fields.
+/// Reserve 2K tokens per task plus 4K for graph and top-level metadata.
+pub const PLANNER_MAX_TOKENS: u32 = 30 * 2_048 + 4_096;
 
 /// Wall-clock budget for one planning round trip. A high-effort Opus call
 /// over a full design doc is far slower than the `live_status` one-liner, so
 /// this is generous — but still bounded so a wedged call cannot hang the
 /// caller indefinitely (design "bound … timeout").
-pub const PLANNER_TIMEOUT: Duration = Duration::from_secs(180);
+pub const PLANNER_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Total attempts per Anthropic round trip: the design says "retry once,
 /// then fail safe", i.e. two attempts. Only transient failures (429/5xx/
@@ -201,6 +200,8 @@ pub enum PlannerOutcome {
     /// tool input did not deserialise into [`PlannerOutput`]. Treated as a
     /// validation failure, not a transport error.
     InvalidOutput(String),
+    /// The model exhausted its output budget; never retry as a schema error.
+    Truncated(String),
 }
 
 impl PlannerOutcome {
@@ -212,6 +213,7 @@ impl PlannerOutcome {
             PlannerOutcome::ApiError { .. } => "api_error",
             PlannerOutcome::Transport(_) => "transport_error",
             PlannerOutcome::InvalidOutput(_) => "invalid_output",
+            PlannerOutcome::Truncated(_) => "truncated_output",
         }
     }
 
@@ -232,7 +234,7 @@ impl PlannerOutcome {
                 format!("anthropic returned {status}: {snippet}")
             }
             PlannerOutcome::Transport(err) => err.clone(),
-            PlannerOutcome::InvalidOutput(err) => err.clone(),
+            PlannerOutcome::InvalidOutput(err) | PlannerOutcome::Truncated(err) => err.clone(),
         }
     }
 }
@@ -298,29 +300,53 @@ async fn plan_with_call(call: &UtilityCall, input: &PlannerInput) -> PlannerOutc
             Some(fb) => build_retry_request_body(input, fb, &call.model),
         };
         match claude_client::send_messages_raw(&call.api_key, &body, &config).await {
-            Ok(response) => match planner_output_from_response(&response) {
-                Ok(output) => {
-                    return PlannerOutcome::Success(output);
+            Ok(response) => {
+                let diagnostics = response_diagnostics(&response);
+                tracing::info!(attempt, model = %call.model, %diagnostics, "planner: response received");
+                if response.stop_reason.as_deref() == Some("max_tokens") {
+                    return PlannerOutcome::Truncated(format!("planner output truncated: {diagnostics}"));
                 }
-                Err(msg) => {
-                    if attempt >= PLANNER_VALIDATION_ATTEMPTS {
-                        return PlannerOutcome::InvalidOutput(msg);
+                match planner_output_from_response(&response) {
+                    Ok(output) => {
+                        return PlannerOutcome::Success(output);
                     }
-                    tracing::warn!(
-                        attempt,
-                        max_attempts = PLANNER_VALIDATION_ATTEMPTS,
-                        err = %msg,
-                        "planner: schema-invalid output; retrying with validation feedback",
-                    );
-                    feedback = Some(RetryFeedback::Schema(msg));
+                    Err(msg) => {
+                        let msg = format!("{msg} ({diagnostics})");
+                        if attempt >= PLANNER_VALIDATION_ATTEMPTS {
+                            return PlannerOutcome::InvalidOutput(msg);
+                        }
+                        tracing::warn!(
+                            attempt,
+                            max_attempts = PLANNER_VALIDATION_ATTEMPTS,
+                            err = %msg,
+                            "planner: schema-invalid output; retrying with validation feedback",
+                        );
+                        feedback = Some(RetryFeedback::Schema(msg));
+                    }
                 }
-            },
+            }
             Err(err) => return outcome_from_error(err),
         }
     }
     // Unreachable in practice: the final iteration returns in every branch.
     // Kept as a fail-safe.
     PlannerOutcome::InvalidOutput("exhausted planner validation retries".to_owned())
+}
+
+/// Preserve response metadata in failures as well as successful-call logs.
+fn response_diagnostics(response: &MessagesResponse) -> String {
+    let output_tokens = response
+        .usage
+        .map(|usage| usage.output_tokens.to_string())
+        .unwrap_or_else(|| "unknown".into());
+    let tool_input_bytes = response
+        .tool_use_input(TOOL_NAME)
+        .map(|input| input.to_string().len())
+        .unwrap_or(0);
+    format!(
+        "stop_reason={}, output_tokens={output_tokens}, max_tokens={PLANNER_MAX_TOKENS}, tool_input_bytes={tool_input_bytes}",
+        response.stop_reason.as_deref().unwrap_or("unknown"),
+    )
 }
 
 /// Assemble the Anthropic Messages request body. Public so tests and future
@@ -884,6 +910,10 @@ mod tests {
     use serde_json::json;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    mod output_budget_tests {
+        include!("planner/output_budget_tests.rs");
+    }
 
     /// A [`UtilityCall`] pointing at a `wiremock` server, standing in for what
     /// the engine's provider would resolve for [`UtilityTask::Planner`].

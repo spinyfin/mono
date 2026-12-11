@@ -203,7 +203,7 @@ pub enum PopulateOutcome {
     FetchFailed,
     /// The Planner failed (no API key, API error, transport, or schema-
     /// invalid output) after its own bounded retry.
-    PlannerFailed,
+    PlannerFailed { detail: String },
     /// Tasks were created (staged, `autostart = false`) and graph-wired.
     Staged {
         created: usize,
@@ -230,7 +230,7 @@ impl PopulateOutcome {
             PopulateOutcome::RejectedInvalidBreakdown => "rejected_invalid_breakdown",
             PopulateOutcome::DocMissing => "doc_missing",
             PopulateOutcome::FetchFailed => "fetch_failed",
-            PopulateOutcome::PlannerFailed => "planner_failed",
+            PopulateOutcome::PlannerFailed { .. } => "planner_failed",
             PopulateOutcome::Staged { .. } => "staged",
             PopulateOutcome::Errored => "errored",
         }
@@ -729,7 +729,9 @@ impl Populator {
                 let detail = failure.detail();
                 tracing::warn!(project_id, outcome = failure.tag(), detail, "populator: planner failed");
                 return Ok(PlanAttempt::Terminal {
-                    outcome: PopulateOutcome::PlannerFailed,
+                    outcome: PopulateOutcome::PlannerFailed {
+                        detail: format!("planner {}: {detail}", failure.tag()),
+                    },
                     patch: PlannerRunPatch::builder()
                         .outcome(PLANNER_OUTCOME_PLANNER_FAILED)
                         .result_summary(format!("planner {}: {detail}", failure.tag()))
@@ -911,7 +913,9 @@ impl Populator {
                     publisher,
                 )
                 .await;
-                return Ok(PopulateOutcome::PlannerFailed);
+                return Ok(PopulateOutcome::PlannerFailed {
+                    detail: format!("apply failed: {err:#}"),
+                });
             }
         };
 
@@ -1676,7 +1680,9 @@ mod tests {
             &RecordingPublisher::default(),
         )
         .await;
-        assert_eq!(outcome, PopulateOutcome::PlannerFailed);
+        assert!(
+            matches!(outcome, PopulateOutcome::PlannerFailed { ref detail } if detail.contains("no utility-model credential"))
+        );
         assert_eq!(project_task_count(&db, &product_id, &project_id), 0);
         assert_eq!(open_attention_count(&db, &product_id, &design_id), 1);
     }
@@ -1699,7 +1705,9 @@ mod tests {
             &RecordingPublisher::default(),
         )
         .await;
-        assert_eq!(outcome, PopulateOutcome::PlannerFailed);
+        assert!(
+            matches!(outcome, PopulateOutcome::PlannerFailed { ref detail } if detail.contains("no utility-model credential"))
+        );
 
         // Exactly what `boss attention list` queries: no state filter
         // defaults to the actionable `open` + `partially_answered` set, so

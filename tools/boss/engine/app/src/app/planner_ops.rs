@@ -443,10 +443,7 @@ fn describe_populate_outcome(outcome: &PopulateOutcome) -> (String, String) {
             outcome.tag().to_owned(),
             "Could not fetch the design doc from GitHub after retries.".to_owned(),
         ),
-        PopulateOutcome::PlannerFailed => (
-            outcome.tag().to_owned(),
-            "The planner call failed (no API key, an API error, or invalid structured output).".to_owned(),
-        ),
+        PopulateOutcome::PlannerFailed { detail } => (outcome.tag().to_owned(), detail.clone()),
         PopulateOutcome::Staged {
             created,
             edges,
@@ -622,7 +619,9 @@ mod tests {
             PopulateOutcome::RejectedInvalidBreakdown,
             PopulateOutcome::DocMissing,
             PopulateOutcome::FetchFailed,
-            PopulateOutcome::PlannerFailed,
+            PopulateOutcome::PlannerFailed {
+                detail: "planner error".into(),
+            },
             PopulateOutcome::Staged {
                 created: 1,
                 edges: 0,
@@ -639,6 +638,18 @@ mod tests {
     }
 
     // --- describe_populate_outcome: interpolated values -------------------
+
+    #[test]
+    fn planner_failure_response_preserves_specific_error() {
+        for detail in [
+            "planner truncated_output: planner output truncated: stop_reason=max_tokens, output_tokens=65536",
+            "planner invalid_output: tool input did not match the PlannerOutput schema: missing field `notes`",
+        ] {
+            let (tag, message) = describe_populate_outcome(&PopulateOutcome::PlannerFailed { detail: detail.into() });
+            assert_eq!(tag, "planner_failed");
+            assert_eq!(message, detail);
+        }
+    }
 
     #[test]
     fn describe_pre_seeded_reports_existing_count() {
