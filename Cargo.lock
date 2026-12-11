@@ -624,6 +624,7 @@ dependencies = [
  "boss-protocol",
  "boss-usage-report",
  "chrono",
+ "serde_json",
  "tempfile",
 ]
 
