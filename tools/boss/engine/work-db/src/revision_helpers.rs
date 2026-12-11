@@ -91,16 +91,46 @@ impl WorkDb {
         actor: &str,
         provenance: Option<&str>,
     ) -> Result<Task> {
+        self.create_revision_inner(input, pr_checker, actor, provenance, false)
+    }
+
+    /// Create an automatic pre-merge PR review-finding revision, optionally
+    /// holding an active human merge request (`hold_merge_intent = true`) for
+    /// post-fix significance review when the kill-switch flag is enabled.
+    pub fn create_review_finding_revision(
+        &self,
+        input: CreateRevisionInput,
+        pr_checker: &dyn PrStateChecker,
+        hold_merge_intent: bool,
+    ) -> Result<Task> {
+        self.create_revision_inner(
+            input,
+            pr_checker,
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            None,
+            hold_merge_intent,
+        )
+    }
+
+    fn create_revision_inner(
+        &self,
+        input: CreateRevisionInput,
+        pr_checker: &dyn PrStateChecker,
+        actor: &str,
+        provenance: Option<&str>,
+        hold_merge_intent_for_review_fix: bool,
+    ) -> Result<Task> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut pending = PendingEvents::new();
-        let task = assert_parent_revisable_and_insert_as_actor_with_provenance(
+        let task = assert_parent_revisable_and_insert_inner(
             &mut pending,
             &tx,
             input,
             pr_checker,
             actor,
             provenance,
+            hold_merge_intent_for_review_fix,
         )?;
         commit_and_publish(tx, pending, self.event_bus())?;
         // Best-effort: the revision exists whether or not this is logged.
@@ -208,6 +238,18 @@ pub(crate) fn assert_parent_revisable_and_insert_as_actor_with_provenance(
     actor: &str,
     provenance: Option<&str>,
 ) -> Result<Task> {
+    assert_parent_revisable_and_insert_inner(pending, conn, input, pr_checker, actor, provenance, false)
+}
+
+fn assert_parent_revisable_and_insert_inner(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    input: CreateRevisionInput,
+    pr_checker: &dyn PrStateChecker,
+    actor: &str,
+    provenance: Option<&str>,
+    hold_merge_intent_for_review_fix: bool,
+) -> Result<Task> {
     // A review execution (legacy) or review-verdict proposal (batch) is the
     // idempotency key for materialising its findings. The finalizer / applier
     // normally reaches this function once, but a repeated Stop/reconciliation
@@ -284,6 +326,13 @@ pub(crate) fn assert_parent_revisable_and_insert_as_actor_with_provenance(
     // work item so the UI's direct-child rollup sees the whole chain.
     let now = now_string();
     let depends_on = input.depends_on.clone();
+    crate::merge_intent::prepare_merge_intent_for_review_revision_in_tx(
+        conn,
+        &root_id,
+        &pr_url,
+        input.created_via.as_deref().unwrap_or(""),
+        hold_merge_intent_for_review_fix,
+    )?;
     let new_revision = insert_revision_in_tx(conn, input, &root_id, &root, actor, provenance)?;
 
     // ── 7. Caller-supplied `--depends-on` gate ──────────────────────────────

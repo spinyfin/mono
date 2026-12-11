@@ -112,6 +112,7 @@ fn fixes(ci_fixes: usize, conflict_resolutions: usize) -> MergeIntentRemediation
         fix_owed_age_secs: None,
         ci_fixes,
         conflict_resolutions,
+        review_fix_revisions: 0,
     }
 }
 
@@ -121,6 +122,7 @@ fn direct(remediation: MergeIntentRemediation) -> Facts {
         remediation,
         head_accounted_for: true,
         can_remerge: true,
+        keep_minor_review_fix: false,
     }
 }
 
@@ -130,6 +132,7 @@ fn trunk(remediation: MergeIntentRemediation) -> Facts {
         remediation,
         head_accounted_for: true,
         can_remerge: false,
+        keep_minor_review_fix: false,
     }
 }
 
@@ -184,6 +187,7 @@ fn an_owed_fix_that_is_never_started_returns_to_review() {
         fix_owed_age_secs: Some(FIX_OWED_GIVE_UP_AFTER_SECS),
         ci_fixes: 1,
         conflict_resolutions: 0,
+        review_fix_revisions: 0,
     };
     let end = returned(decide(&intent(Some(APPROVED)), Some(APPROVED), direct(earlier_attempt)));
     assert_eq!(

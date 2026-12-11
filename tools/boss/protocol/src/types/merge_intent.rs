@@ -70,6 +70,12 @@ pub const MERGE_INTENT_DETAIL_WAITING_CI_BUDGET_EXHAUSTED: &str =
 pub const MERGE_INTENT_DETAIL_QUEUE_CI_BUDGET_EXHAUSTED: &str = "Review before merging again: the CI-fix budget is spent, so the merge that failed checks will not be retried automatically.";
 /// The PR head moved with no automatic fix to account for it.
 pub const MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION: &str = "changed_outside_remediation";
+/// Active-intent reason while a human's merge request is held for an automatic
+/// PR review-finding revision pending post-fix significance review.
+pub const MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX: &str = "waiting_for_review_fix";
+/// Card detail prefix recorded when a held human merge request continues
+/// automatically after a minor review-finding fix.
+pub const MERGE_INTENT_CONTINUED_REVIEW_FIX_PREFIX: &str = "Merge continued: the review fix was minor — ";
 /// The attempt ended, the PR is as approved, and nothing is being fixed.
 pub const MERGE_INTENT_REASON_ATTEMPT_ENDED: &str = "attempt_ended";
 /// The engine has re-requested the merge as often as it will for one

@@ -1150,3 +1150,46 @@ fn restore_committed_reports_failure_when_write_is_blocked() {
     committed.insert("Cargo.lock".to_owned(), Some(b"version = 4\n".to_vec()));
     assert!(!super::lockfile::restore_committed(dir.path(), &committed));
 }
+
+#[tokio::test]
+async fn review_fix_lockfile_only_revision_requires_positive_verification() {
+    let fetcher = DualFetcher {
+        metadata: pr_metadata(1),
+        before: json!({"merge_base_commit": {"sha": "main"}, "files": [{
+            "filename": "Cargo.lock", "status": "modified", "additions": 1, "deletions": 1,
+            "patch": "@@ -1 +1 @@\n-old\n+approved"
+        }]}),
+        after: json!({"merge_base_commit": {"sha": "main"}, "files": [{
+            "filename": "Cargo.lock", "status": "modified", "additions": 1, "deletions": 1,
+            "patch": "@@ -1 +1 @@\n-old\n+changed"
+        }]}),
+        diffs: HashMap::new(),
+        diff_requests: Mutex::new(Vec::new()),
+    };
+    let context = ReviewFixContext {
+        finding_files: vec!["Cargo.lock".into()],
+        finding_summaries: vec![],
+    };
+    let reviewer = NoopReviewer::new();
+    for enabled in [false, true] {
+        // No verifier is installed: test both the disabled flag and the
+        // enabled-but-unavailable verifier through the production loader.
+        let live = LiveRepairReview::new().with_lockfile_verification_enabled(move || enabled);
+        let result = match live
+            .comparison_with(
+                &fetcher,
+                "https://github.com/spinyfin/mono/pull/3839",
+                "approved",
+                "repaired",
+            )
+            .await
+        {
+            Ok(comparison) => review_fix::assess_review_fix_comparison(&comparison, &context, &reviewer)
+                .await
+                .unwrap(),
+            Err(error) => from_source_error(error).unwrap(),
+        };
+        assert!(!matches!(result, Decision::Equivalent(_)), "{result:?}");
+    }
+    assert!(reviewer.calls.lock().unwrap().is_empty());
+}

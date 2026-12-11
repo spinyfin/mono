@@ -1173,6 +1173,10 @@ mod floor_tests {
                 Box::new(|c| merge_intent::migrate_rearm(c).unwrap()),
             ),
             (
+                merge_intent::REVIEW_FIX_HOLD_MIGRATION_ID,
+                Box::new(|c| merge_intent::migrate_review_fix_hold(c).unwrap()),
+            ),
+            (
                 "20261209_0251_merge_intent_revision_cause",
                 Box::new(|c| merge_intent::migrate_revision_cause(c).unwrap()),
             ),

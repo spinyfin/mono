@@ -57,6 +57,12 @@ impl ReviewVerdictExperiments {
         })
     }
 
+    fn keep_minor_review_fix(&self) -> bool {
+        self.feature_flags
+            .as_ref()
+            .is_some_and(|flags| flags.is_enabled(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG))
+    }
+
     /// Best-effort: the verdict is already committed, and the comment only carries findings that
     /// were never going to block the PR.
     fn post_below_bar_comment(&self, proposal_id: &str, comment: &crate::work::ReviewVerdictBelowBarComment) {
@@ -115,7 +121,7 @@ pub fn apply_review_verdict_proposal_with(
         None
     };
     let revision_gate_bar = experiments.revision_gate_bar(&inputs.cycle_root_id);
-    let applied = db.apply_observed_review_verdict_proposal_reporting(
+    let applied = db.apply_observed_review_verdict_proposal_reporting_with_options(
         proposal_id,
         pr_checker,
         ReviewVerdictObservation {
@@ -125,6 +131,7 @@ pub fn apply_review_verdict_proposal_with(
             deletions,
             revision_gate_bar,
         },
+        experiments.keep_minor_review_fix(),
     )?;
     if let Some(comment) = &applied.below_bar_comment {
         experiments.post_below_bar_comment(proposal_id, comment);

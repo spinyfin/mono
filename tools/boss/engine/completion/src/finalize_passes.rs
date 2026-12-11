@@ -1655,7 +1655,10 @@ impl WorkerCompletionHandler {
             let title = crate::pr_review::render_revision_title(origin, result.findings.len());
             let created_via = format!("{CREATED_VIA_PR_REVIEW_PREFIX}{}", execution.id);
 
-            match self.work_db.create_revision(
+            let hold_merge_intent = self
+                .feature_flags
+                .is_enabled(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG);
+            match self.work_db.create_review_finding_revision(
                 CreateRevisionInput::builder()
                     .parent_task_id(producing_task_id.clone())
                     .description(instructions)
@@ -1668,6 +1671,7 @@ impl WorkerCompletionHandler {
                     .reasoning(ReasoningMode::Standard)
                     .build(),
                 self.pr_state_checker.as_ref(),
+                hold_merge_intent,
             ) {
                 Ok(revision) => {
                     if let Err(err) = self

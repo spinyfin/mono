@@ -1,10 +1,11 @@
 //! One current merge outcome, rather than a concatenation of historical facts.
 use boss_protocol::{
-    MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED, MERGE_INTENT_REASON_BLOCKED,
-    MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION, MERGE_INTENT_REASON_CHANGES_REQUESTED,
-    MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_PARKED, MERGE_INTENT_REASON_REMERGE_LIMIT,
-    MERGE_INTENT_REASON_REMERGE_REFUSED, MERGE_INTENT_REASON_REMERGE_UNANSWERED,
-    MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, MergeIntent, MergePopoverStatus, Task, TaskRuntime,
+    MERGE_INTENT_CONTINUED_REVIEW_FIX_PREFIX, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_ATTEMPT_ENDED,
+    MERGE_INTENT_REASON_BLOCKED, MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
+    MERGE_INTENT_REASON_CHANGES_REQUESTED, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_PARKED,
+    MERGE_INTENT_REASON_REMERGE_LIMIT, MERGE_INTENT_REASON_REMERGE_REFUSED, MERGE_INTENT_REASON_REMERGE_UNANSWERED,
+    MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX, MergeIntent,
+    MergePopoverStatus, Task, TaskRuntime,
 };
 use std::collections::HashMap;
 
@@ -27,7 +28,15 @@ pub(crate) fn attach(
             if status.repair_review.is_some()
                 && let Some(review) = card.merge_intent.as_ref().and_then(|i| reviews.get(&i.id))
             {
-                status = review_status(review.clone());
+                status = review_status_for_kind(
+                    review.clone(),
+                    card.merge_intent
+                        .as_ref()
+                        .and_then(|intent| intent.detail.as_deref())
+                        .is_some_and(|detail| {
+                            detail.starts_with(crate::merge_intent_continuation::REVIEW_FIX_REVIEW_PREFIX)
+                        }),
+                );
             }
             status
         });
@@ -79,8 +88,16 @@ fn repair_review_status(raw: &str) -> MergePopoverStatus {
 }
 
 fn review_status(review: boss_protocol::MergeRepairReview) -> MergePopoverStatus {
+    review_status_for_kind(review, false)
+}
+
+fn review_status_for_kind(review: boss_protocol::MergeRepairReview, review_fix: bool) -> MergePopoverStatus {
     let inspect = if review.items.is_empty() {
-        "Compare the conflict-fix commits with the approved changes."
+        if review_fix {
+            "Compare the updated commits with the approved changes."
+        } else {
+            "Compare the conflict-fix commits with the approved changes."
+        }
     } else {
         "Inspect the file differences below."
     };
@@ -242,6 +259,10 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
             "attention",
         );
     }
+    let held_for_review_fix = task
+        .merge_intent
+        .as_ref()
+        .is_some_and(|i| i.is_active() && i.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX));
     if task.has_in_progress_revision {
         return if task.in_revision_blocked_only {
             status(
@@ -254,6 +275,12 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
                     "Open the blocked revision and read its question or failure explanation. Resolve that issue so the repair can continue.",
                 ),
                 "attention",
+            )
+        } else if held_for_review_fix {
+            status(
+                "Merge: held for review fix",
+                "Boss is addressing automatic review findings. Your merge request is held and will continue automatically if the fix is minor.",
+                "progress",
             )
         } else {
             status(
@@ -424,12 +451,20 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
     if let Some(intent) = ended_intent {
         return resolve_ended_intent(task, intent, None, "neutral");
     }
+    let continued_review_fix_detail = task
+        .merge_intent
+        .as_ref()
+        .filter(|i| i.is_active())
+        .and_then(|i| i.detail.as_deref())
+        .filter(|d| d.starts_with(MERGE_INTENT_CONTINUED_REVIEW_FIX_PREFIX));
     if queue == Some("queued") {
-        return status(
-            "Merge: in queue",
-            "The pull request is waiting in the merge queue. You do not need to do anything yet.",
-            "progress",
-        );
+        let detail = match continued_review_fix_detail {
+            Some(continued) => format!(
+                "{continued}\nThe pull request is waiting in the merge queue. You do not need to do anything yet."
+            ),
+            None => "The pull request is waiting in the merge queue. You do not need to do anything yet.".to_owned(),
+        };
+        return status("Merge: in queue", &detail, "progress");
     }
     if task.review_required_state.as_deref() == Some("required") {
         return status(
@@ -439,15 +474,35 @@ pub(crate) fn resolve(task: &Task, review_hold: Option<&TaskRuntime>) -> MergePo
         );
     }
     if requested {
+        if let Some(continued) = continued_review_fix_detail {
+            return status(
+                "Merge: continued",
+                &format!("{continued}\nYou do not need to request the merge again."),
+                "progress",
+            );
+        }
         return match task.ai_review_state.as_deref() {
             Some("stale" | "not_reviewed") => status(
                 "Merge: waiting for AI review",
-                "The latest changes still need an AI review before merging. Boss will check whether they are ready; you do not need to request the merge again.",
+                if held_for_review_fix {
+                    "The review fix still needs an AI review before merging. Your merge request is held and will continue automatically if the fix is minor."
+                } else {
+                    "The latest changes still need an AI review before merging. Boss will check whether they are ready; you do not need to request the merge again."
+                },
                 "progress",
             ),
             _ if task.ci_required_state.as_deref() == Some("in_progress") => status(
                 "Merge: waiting for checks",
-                "Required checks are running. The merge will continue when its requirements are met.",
+                if held_for_review_fix {
+                    "Required checks are running after the review fix. Your merge request is held and will continue automatically if the fix is minor."
+                } else {
+                    "Required checks are running. The merge will continue when its requirements are met."
+                },
+                "progress",
+            ),
+            _ if held_for_review_fix => status(
+                "Merge: held for review fix",
+                "Boss is checking whether the review fix is minor before continuing your merge request. You do not need to request the merge again.",
                 "progress",
             ),
             _ => status(
@@ -777,8 +832,27 @@ fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
         review.summary = "The latest changes need your review before merging.".into();
         return review_status(review);
     }
+    if let Some(rest) = text.strip_prefix(crate::merge_intent_continuation::REVIEW_FIX_REVIEW_PREFIX) {
+        let mut fallback = boss_protocol::MergeRepairReview::fallback(rest.trim());
+        fallback.summary = "The review fix needs your review before merging.".into();
+        return review_status_for_kind(fallback, true);
+    }
     if let Some(rest) = text.strip_prefix("Review before merging:") {
         let lower = rest.to_ascii_lowercase();
+        if lower.contains("significance review of the review fix did not finish") {
+            return status(
+                "Merge: review needed",
+                "Automatic significance review of the review fix did not finish, so the updated pull request has not been verified as minor.\nCompare the updated commits with the approved changes, then request the merge again."
+                    .into(),
+            );
+        }
+        if lower.contains("significance review of the review fix failed three times") {
+            return status(
+                "Merge: review needed",
+                "Automatic significance review of the review fix failed after three attempts, so the updated pull request has not been verified as minor.\nCompare the updated commits with the approved changes, then request the merge again."
+                    .into(),
+            );
+        }
         if lower.contains("repair review did not finish") {
             return status(
                 "Merge: review needed",

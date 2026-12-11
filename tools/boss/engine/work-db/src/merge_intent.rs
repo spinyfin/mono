@@ -65,7 +65,7 @@ use boss_protocol::{
     MERGE_INTENT_REASON_MOVED_OUT_OF_REVIEW, MERGE_INTENT_REASON_NEW_REQUEST, MERGE_INTENT_REASON_NO_DECISION,
     MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_PARKED, MERGE_INTENT_REASON_PR_REBOUND,
     MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, MERGE_INTENT_REASON_TASK_DELETED, MERGE_INTENT_REASON_TASK_FINISHED,
-    MERGE_INTENT_SUPERSEDED, MERGE_INTENT_WITHDRAWN, MergeIntent,
+    MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX, MERGE_INTENT_SUPERSEDED, MERGE_INTENT_WITHDRAWN, MergeIntent,
 };
 
 pub(super) const MIGRATION_ID: &str = "20261118_2035_merge_intents";
@@ -216,6 +216,128 @@ pub(super) fn migrate_revision_cause(conn: &Connection) -> Result<()> {
         "DROP TRIGGER IF EXISTS merge_intents_end_on_revision; {trigger}"
     ))?;
     Ok(())
+}
+
+pub(super) const REVIEW_FIX_HOLD_MIGRATION_ID: &str = "20261210_0545_merge_intent_review_fix_hold";
+
+/// Allow a human's active standing merge request that has been explicitly held
+/// (`reason = 'waiting_for_review_fix'`) under the kill-switch flag to survive
+/// automatic pre-merge PR review-finding revision insertion, while keeping
+/// every other revision (including flag-off review revisions, scope-accepted
+/// revisions, post-merge follow-ups, and human-requested revisions) ending the
+/// request immediately.
+pub(super) fn migrate_review_fix_hold(conn: &Connection) -> Result<()> {
+    let original = lasting_revision_trigger();
+    let cause_needle = " Review the result, then merge again.'";
+    let hold_needle = format!("WHERE work_item_id = NEW.parent_task_id AND status = '{MERGE_INTENT_ACTIVE}';");
+    anyhow::ensure!(
+        original.matches(cause_needle).count() == 2,
+        "revision cause SQL changed"
+    );
+    anyhow::ensure!(original.matches(&hold_needle).count() == 1, "revision hold SQL changed");
+    let trigger = original
+        .replace(
+            " Review the result, then merge again.'",
+            " The revision that ended this request was “' || NEW.name || '”. Review the result, then merge again.'",
+        )
+        .replace(
+            &format!("WHERE work_item_id = NEW.parent_task_id AND status = '{MERGE_INTENT_ACTIVE}';"),
+            &format!(
+                "WHERE work_item_id = NEW.parent_task_id AND status = '{MERGE_INTENT_ACTIVE}'
+                  AND NOT (
+                      NEW.created_via LIKE '{CREATED_VIA_PR_REVIEW_PREFIX}%'
+                      AND NEW.created_via NOT LIKE 'pr_review:scope%'
+                      AND NEW.created_via NOT LIKE '{post_merge}%'
+                      AND COALESCE(reason, '') = '{MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX}'
+                  );",
+                post_merge = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
+            ),
+        );
+    conn.execute_batch(&format!(
+        "DROP TRIGGER IF EXISTS merge_intents_end_on_revision; {trigger}"
+    ))?;
+    Ok(())
+}
+
+/// Whether `created_via` names an automatic pre-merge PR review-finding
+/// revision (excluding scope-gate decisions/revisions and post-merge follow-ups).
+pub(crate) fn is_automatic_pr_review_revision_source(created_via: &str) -> bool {
+    let source = created_via.trim();
+    source.starts_with(CREATED_VIA_PR_REVIEW_PREFIX)
+        && !source.starts_with("pr_review:scope")
+        && !source.starts_with(boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX)
+}
+
+/// Prepare any active human merge request on `(root_id, pr_url)` before
+/// inserting a review-finding revision in the same transaction.
+///
+/// - When `hold_enabled` is `true` and the revision is an automatic pre-merge
+///   review-finding revision: holds the active human intent with
+///   `reason = 'waiting_for_review_fix'` so the trigger keeps it active, and
+///   marks any live `github_merge_intents` submission `disarm_pending` so
+///   GitHub auto-merge cannot merge the revision's push before CI, re-review,
+///   and significance review pass.
+/// - When `hold_enabled` is `false` (default / kill switch off): clears any
+///   prior `waiting_for_review_fix` hold reason so the trigger immediately
+///   ends the request with today's behaviour.
+///
+/// Auto-merge-intent consistency: this hold applies strictly to human-requested
+/// merge intents. Once `merge_intents` carries an explicit `origin` column,
+/// `origin = 'automatic'` rows must be excluded here so automatic merge
+/// authorization is always revoked on revision insertion.
+pub(crate) fn prepare_merge_intent_for_review_revision_in_tx(
+    conn: &Connection,
+    root_id: &str,
+    pr_url: &str,
+    created_via: &str,
+    hold_enabled: bool,
+) -> Result<bool> {
+    if !is_automatic_pr_review_revision_source(created_via) {
+        return Ok(false);
+    }
+    let Some(intent) = query_active(conn, root_id, pr_url)? else {
+        return Ok(false);
+    };
+    if !hold_enabled {
+        if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX) {
+            conn.execute(
+                &format!(
+                    "UPDATE merge_intents SET reason = NULL
+                     WHERE id = ?1 AND status = '{MERGE_INTENT_ACTIVE}' AND reason = ?2"
+                ),
+                params![intent.id, MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX],
+            )?;
+        }
+        return Ok(false);
+    }
+    conn.execute(
+        &format!(
+            "UPDATE merge_intents
+             SET reason = ?2,
+                 detail = 'Merge requested: waiting for automatic review fix'
+             WHERE id = ?1 AND status = '{MERGE_INTENT_ACTIVE}'"
+        ),
+        params![intent.id, MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX],
+    )?;
+    let disarmed = conn.execute(
+        "UPDATE github_merge_intents SET status = 'disarm_pending'
+         WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'active'",
+        params![root_id, pr_url],
+    )?;
+    if disarmed > 0 {
+        let detail = serde_json::json!({
+            "source": "review_fix",
+            "status_label": "Merge requested: waiting for automatic review fix",
+            "paused_label": "Merge requested: waiting for automatic review fix",
+        })
+        .to_string();
+        conn.execute(
+            "UPDATE tasks SET merge_queue_state = NULL, merge_queue_detail = ?3
+             WHERE id = ?1 AND pr_url = ?2",
+            params![root_id, pr_url, detail],
+        )?;
+    }
+    Ok(true)
 }
 
 /// A card that leaves review, changes PR, is parked, is asked for changes or
@@ -507,6 +629,8 @@ pub struct MergeIntentRemediation {
     pub ci_fixes: usize,
     /// Conflict resolutions started since the request.
     pub conflict_resolutions: usize,
+    /// Automatic pre-merge PR review-finding revisions created since the request.
+    pub review_fix_revisions: usize,
 }
 
 /// Why a failed-checks dequeue will not mint a CI-fix attempt. The standing
@@ -717,9 +841,14 @@ pub(crate) fn record_merge_intent_in_tx(
 /// ending the revision trigger makes for any other revision, which
 /// [`WorkDb::trace_ended_merge_intents`] logs.
 pub(crate) fn trace_kept_through_fix_revision(conn: &Connection, revision: &Task) -> Result<()> {
-    let is_fix = revision.created_via.starts_with(CREATED_VIA_CI_FIX_PREFIX)
+    let is_repair = revision.created_via.starts_with(CREATED_VIA_CI_FIX_PREFIX)
         || revision.created_via.starts_with(CREATED_VIA_MERGE_CONFLICT_PREFIX);
-    let Some(parent) = revision.parent_task_id.as_deref().filter(|_| is_fix) else {
+    let is_review_fix = is_automatic_pr_review_revision_source(&revision.created_via);
+    let Some(parent) = revision
+        .parent_task_id
+        .as_deref()
+        .filter(|_| is_repair || is_review_fix)
+    else {
         return Ok(());
     };
     let Some(intent) = query_intent(
@@ -730,13 +859,18 @@ pub(crate) fn trace_kept_through_fix_revision(conn: &Connection, revision: &Task
     else {
         return Ok(());
     };
+    let reason = if is_review_fix {
+        "automatic_review_fix_revision"
+    } else {
+        "automatic_fix_revision"
+    };
     tracing::info!(
         work_item_id = %intent.work_item_id,
         pr_url = %intent.pr_url,
         intent_id = %intent.id,
         revision_task_id = %revision.id,
         created_via = %revision.created_via,
-        reason = "automatic_fix_revision",
+        reason,
         "merge intent: request kept; an automatic fix revision started for it",
     );
     Ok(())
@@ -1284,12 +1418,25 @@ impl WorkDb {
              WHERE work_item_id = ?1 AND status NOT IN ('deferred', 'predicted')
                AND CAST(created_at AS INTEGER) >= CAST(?2 AS INTEGER)",
         )?;
+        let review_fix_revisions = count(&format!(
+            "SELECT COUNT(*) FROM tasks
+             WHERE parent_task_id = ?1
+               AND kind = 'revision'
+               AND deleted_at IS NULL
+               AND archived_at IS NULL
+               AND created_via LIKE '{CREATED_VIA_PR_REVIEW_PREFIX}%'
+               AND created_via NOT LIKE 'pr_review:scope%'
+               AND created_via NOT LIKE '{post_merge}%'
+               AND CAST(created_at AS INTEGER) >= CAST(?2 AS INTEGER)",
+            post_merge = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
+        ))?;
         let (fix_owed, fix_owed_age_secs) = fix_owed_on(&conn, intent)?;
         Ok(MergeIntentRemediation {
             fix_owed,
             fix_owed_age_secs,
             ci_fixes,
             conflict_resolutions,
+            review_fix_revisions,
         })
     }
 }
