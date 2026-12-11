@@ -965,7 +965,7 @@ impl ServerState {
         // `tmux send-keys` submits with a separate Return.
         let normalized_text = text.trim_end_matches(['\r', '\n']);
         let (token, waiter) = self.register_delivery_waiter(run_id, normalized_text);
-        let send_result = self.send_pane_text_checked(run_id, slot_id, &text).await;
+        let send_result = self.send_pane_text_checked(run_id, slot_id, text).await;
         if let Err(err) = send_result {
             self.take_delivery_waiter(run_id, token);
             tracing::warn!(?err, run_id, slot_id, "pane injection transport failed");
