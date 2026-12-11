@@ -261,20 +261,14 @@ time.sleep(1.5)
 
 /// Runs the launcher against a stub that paints `menu` (before the paste, or
 /// after it when `after_paste`) and reports whether any input reached it.
-fn launcher_refuses_menu(menu: &str, after_paste: bool, marker: &str) {
-    use crate::AgentDriver;
+fn launcher_refuses_menu(menu: &str, after_paste: bool, marker: &str, driver: &dyn crate::AgentDriver) {
     let temp = tempfile::tempdir().unwrap();
-    // Claude chrome lets the paste happen; the agy dialog markers are what is
-    // under test, and they are what the agy driver exports to the launcher.
+    // Claude chrome lets the paste happen; `driver`'s dialog markers are what
+    // is under test, and they are what that driver exports to the launcher.
     provision(temp.path(), temp.path(), "private sentinel", &crate::ClaudeDriver).unwrap();
     let config_path = temp.path().join("initial-prompt.json");
     let mut config: serde_json::Value = serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
-    config["blocking_dialog_markers"] = serde_json::json!(
-        crate::AgyDriver::default()
-            .pane_monitor_spec()
-            .unwrap()
-            .blocking_dialog_markers
-    );
+    config["blocking_dialog_markers"] = serde_json::json!(driver.pane_monitor_spec().unwrap().blocking_dialog_markers);
     fs::write(&config_path, config.to_string()).unwrap();
     let stub = temp.path().join("driver.py");
     fs::write(
@@ -331,19 +325,28 @@ while True:
 fn launcher_refuses_every_selected_startup_menu_row_before_paste_and_before_return() {
     let cases: serde_json::Value =
         serde_json::from_str(include_str!("../../../../tmux/blocking_dialog_cases.json")).unwrap();
-    let mut checked = 0;
+    let agy = crate::AgyDriver::default();
+    let kiro = crate::KiroDriver::default();
+    let (mut agy_checked, mut kiro_checked) = (0, 0);
     for case in cases.as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
-        if !name.starts_with("agy ") || case["expected_marker"].is_null() {
+        let Some(marker) = case["expected_marker"].as_str() else {
             continue;
-        }
-        let marker = case["expected_marker"].as_str().unwrap();
+        };
+        let (driver, checked): (&dyn crate::AgentDriver, _) = if name.starts_with("agy ") {
+            (&agy, &mut agy_checked)
+        } else if name.starts_with("kiro V3 ") {
+            (&kiro, &mut kiro_checked)
+        } else {
+            continue;
+        };
         for after_paste in [false, true] {
-            launcher_refuses_menu(case["screen"].as_str().unwrap(), after_paste, marker);
+            launcher_refuses_menu(case["screen"].as_str().unwrap(), after_paste, marker, driver);
         }
-        checked += 1;
+        *checked += 1;
     }
-    assert!(checked >= 4, "{checked}");
+    assert!(agy_checked >= 4, "{agy_checked}");
+    assert!(kiro_checked >= 2, "{kiro_checked}");
 }
 
 #[test]

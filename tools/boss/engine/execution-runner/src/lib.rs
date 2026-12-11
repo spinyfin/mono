@@ -92,6 +92,7 @@ pub mod test_exports {
             workspace_path,
             crate::pane_spawn::SpawnConfirmBounds {
                 composer_timeout: Duration::from_millis(40),
+                launcher_timeout: Duration::from_millis(40),
                 turn_timeout: Duration::from_millis(40),
                 prompt: crate::spawn_confirmation::PromptSubmitPolicy {
                     delivery_timeout: Duration::from_millis(20),

@@ -6,12 +6,16 @@
 //! evidence before treating the spawn as successful:
 //!
 //! 1. **Composer readiness** — driver-specific PTY evidence that the CLI
-//!    is actually up (`PaneMonitorSpec` agent markers), or a fresh driver signal.
+//!    is actually up (`PaneMonitorSpec` agent markers), the launcher's own
+//!    record that it saw the composer ([`LauncherStartup::ComposerReady`]), or
+//!    a fresh driver signal.
 //!    The launcher delivers the brief once the composer can accept
 //!    input: the CLI has exec'd and rendered its surface, which is what
 //!    proves the sourced script did not die at `execve()`. A driver hook
 //!    or persisted `transcript_path` is strictly stronger than a scraped
-//!    pane marker, so turn-start evidence also satisfies this wait.
+//!    pane marker, so turn-start evidence also satisfies this wait. The
+//!    launcher bounds the CLI's startup itself, so once it is running the
+//!    wait follows its budget and ends as soon as it records a failure.
 //! 2. **Turn start** — fresh evidence for the **current** run: a driver
 //!    hook / session event (`LiveWorkerStateRegistry::has_driver_signal_for_run`)
 //!    or a `transcript_path` on the current `work_runs` row
@@ -38,21 +42,37 @@ use std::time::Duration;
 use boss_protocol::PaneMonitorSpec;
 
 pub use boss_execution_contracts::{
-    SpawnConfirmationError, composer_not_ready_error, confirm_prompt_accepted_or_reap, prompt_not_delivered_error,
-    prompt_not_submitted_error, remote_prompt_not_submitted_error, spawn_confirmation_error, turn_did_not_start_error,
-    wait_until,
+    SpawnConfirmationError, composer_not_ready_error, confirm_prompt_accepted_or_reap, launcher_not_ready_error,
+    prompt_not_delivered_error, prompt_not_submitted_error, remote_prompt_not_submitted_error,
+    spawn_confirmation_error, turn_did_not_start_error, wait_until,
 };
 
-use crate::driver::initial_prompt::{DELIVERY_BUDGET, DeliveryState};
+use crate::driver::initial_prompt::{DELIVERY_BUDGET, DeliveryState, LauncherStartup, STAGE_TIMEOUT};
 use crate::driver::{AgentDriver, ProgressIngressKind};
 use crate::host::DriverSignals;
 use crate::work::WorkDb;
 
-/// How long spawn may wait for driver-specific PTY evidence that the CLI
-/// is up. Sized well above a healthy driver's first paint (seconds) and
-/// well below `live_worker_state::DRIVER_START_GRACE_SECS` so a
-/// doomed exec is a spawn failure, not a five-minute `Spawning` hang.
+/// How long spawn may wait, from the pane starting, for driver-specific PTY
+/// evidence that the CLI is up or for the launcher to record that it is
+/// running. Sized well above a login shell and `python3` starting (seconds)
+/// and well below `live_worker_state::DRIVER_START_GRACE_SECS` so a doomed
+/// launch is a spawn failure, not a five-minute `Spawning` hang. Once the
+/// launcher is running, [`LAUNCHER_READY_TIMEOUT`] bounds the rest of the wait.
 pub(crate) const COMPOSER_READY_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long spawn waits, from first seeing the launcher running, for it to
+/// record the composer ready or its own failure. The launcher forks the CLI as
+/// soon as it starts and gives it [`STAGE_TIMEOUT`] from that fork before it
+/// fails with the screen the CLI was showing, so the engine outwaits that
+/// budget instead of cutting it short. The extra 15 s covers a launcher
+/// starved of CPU between its deadline and writing the record; a launcher
+/// killed without a record is still failed here.
+///
+/// The CLI's own startup sits inside this wait (Kiro, for one, unpacks its
+/// Node runtime into each run's private runtime directory before it draws a
+/// composer), so a window measured from pane start alone failed CLIs that the
+/// launcher was still correctly waiting for.
+pub(crate) const LAUNCHER_READY_TIMEOUT: Duration = Duration::from_secs(STAGE_TIMEOUT.as_secs() + 15);
 
 /// How long spawn may wait after the driver is up for the first
 /// driver-originated hook / session event, for **hook-callback** drivers
@@ -178,12 +198,14 @@ pub fn current_run_has_turn_start_evidence(
         .is_some_and(|path| !path.is_empty())
 }
 
-/// Run the two spawn-time waits against injected predicates so production
-/// (local pane spawn) and tests share one loop.
+/// Run the two spawn-time waits against injected predicates: pane and hook
+/// evidence only, with no launcher records. Production uses
+/// [`confirm_launched_spawn_started`]; tests that model no launcher use this.
 ///
 /// Phase 1 treats turn-start evidence as readiness: a driver hook is
 /// stronger proof the CLI exec'd than a scraped pane marker, so a spawn
 /// whose turn has already started is not reaped for missing chrome.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn confirm_spawn_started<Ready, ReadyFut, Started, StartedFut>(
     driver_name: &str,
     run_id: &str,
@@ -191,7 +213,7 @@ pub(crate) async fn confirm_spawn_started<Ready, ReadyFut, Started, StartedFut>(
     turn_timeout: Duration,
     poll: Duration,
     composer_ready: Ready,
-    mut turn_started: Started,
+    turn_started: Started,
 ) -> anyhow::Result<()>
 where
     Ready: FnMut() -> ReadyFut,
@@ -199,24 +221,140 @@ where
     Started: FnMut() -> StartedFut,
     StartedFut: std::future::Future<Output = bool>,
 {
-    // Poll signals independently: a stuck tmux capture must not hide a hook.
-    let composer_ready = tokio::select! {
-        biased;
-        started = wait_until(composer_timeout, poll, &mut turn_started) => {
-            if started { return Ok(()); }
-            false
+    confirm_launched_spawn_started(
+        driver_name,
+        run_id,
+        StartWaitBounds {
+            composer: composer_timeout,
+            launcher: Duration::ZERO,
+            turn: turn_timeout,
+            poll,
+        },
+        composer_ready,
+        || LauncherStartup::NotStarted,
+        turn_started,
+    )
+    .await
+}
+
+/// Bounds on the two spawn-time start waits.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StartWaitBounds {
+    /// See [`COMPOSER_READY_TIMEOUT`]: from the start of the wait until driver
+    /// chrome, turn evidence or a running launcher.
+    pub composer: Duration,
+    /// See [`LAUNCHER_READY_TIMEOUT`]: from first seeing the launcher running
+    /// until it records the composer ready or its own failure.
+    pub launcher: Duration,
+    /// After readiness, until turn-start evidence.
+    pub turn: Duration,
+    pub poll: Duration,
+}
+
+/// How the composer wait ended.
+enum ComposerWait {
+    Ready,
+    LauncherFailed,
+    TimedOut,
+}
+
+/// The two spawn-time start waits, with the launcher's records as a third
+/// source of evidence beside the pane and the driver's hooks.
+///
+/// `launcher` reads what this attempt's launcher has recorded. Its readiness
+/// record satisfies the composer wait like driver chrome does. Seeing it
+/// running extends the wait to [`StartWaitBounds::launcher`] from that moment,
+/// because the launcher is then the one timing the CLI's startup. Its failure
+/// ends the wait at once, unless the pane already shows the driver ready, in
+/// which case the later waits report the undelivered brief.
+pub(crate) async fn confirm_launched_spawn_started<Ready, ReadyFut, Launcher, Started, StartedFut>(
+    driver_name: &str,
+    run_id: &str,
+    bounds: StartWaitBounds,
+    mut composer_ready: Ready,
+    mut launcher: Launcher,
+    mut turn_started: Started,
+) -> anyhow::Result<()>
+where
+    Ready: FnMut() -> ReadyFut,
+    ReadyFut: std::future::Future<Output = bool>,
+    Launcher: FnMut() -> LauncherStartup,
+    Started: FnMut() -> StartedFut,
+    StartedFut: std::future::Future<Output = bool>,
+{
+    let started = tokio::time::Instant::now();
+    let elapsed_ms = || started.elapsed().as_millis() as u64;
+    let composer = async {
+        let mut deadline = started + bounds.composer;
+        let mut launcher_seen = false;
+        loop {
+            let progress = launcher();
+            if progress == LauncherStartup::ComposerReady {
+                return ComposerWait::Ready;
+            }
+            // A stalled capture is cut off at the current deadline.
+            if tokio::time::timeout_at(deadline, composer_ready())
+                .await
+                .unwrap_or(false)
+            {
+                return ComposerWait::Ready;
+            }
+            match progress {
+                LauncherStartup::Failed => return ComposerWait::LauncherFailed,
+                LauncherStartup::Running if !launcher_seen => {
+                    launcher_seen = true;
+                    deadline = deadline.max(tokio::time::Instant::now() + bounds.launcher);
+                    tracing::info!(
+                        run_id,
+                        driver = driver_name,
+                        elapsed_ms = elapsed_ms(),
+                        launcher_budget_ms = bounds.launcher.as_millis() as u64,
+                        "launcher running; composer wait now follows the launcher's readiness budget",
+                    );
+                }
+                _ => {}
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return ComposerWait::TimedOut;
+            }
+            tokio::time::sleep(bounds.poll.min(deadline - now)).await;
         }
-        ready = wait_until(composer_timeout, poll, composer_ready) => ready,
     };
-    if !composer_ready {
-        // Recheck evidence at the deadline before classifying a dead exec.
-        if tokio::time::timeout(poll, turn_started()).await.unwrap_or(false) {
-            return Ok(());
+    // Poll signals independently: a stuck tmux capture must not hide a hook.
+    let outcome = {
+        let turn = async {
+            while !turn_started().await {
+                tokio::time::sleep(bounds.poll).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = turn => return Ok(()),
+            outcome = composer => outcome,
         }
-        return Err(composer_not_ready_error(driver_name, run_id, composer_timeout));
+    };
+    match outcome {
+        ComposerWait::Ready => {}
+        ComposerWait::LauncherFailed => {
+            tracing::warn!(
+                run_id,
+                driver = driver_name,
+                elapsed_ms = elapsed_ms(),
+                "composer wait ended: the launcher reported the driver never became ready",
+            );
+            return Err(launcher_not_ready_error(driver_name, run_id, started.elapsed()));
+        }
+        ComposerWait::TimedOut => {
+            // Recheck evidence at the deadline before classifying a dead exec.
+            if tokio::time::timeout(bounds.poll, turn_started()).await.unwrap_or(false) {
+                return Ok(());
+            }
+            return Err(composer_not_ready_error(driver_name, run_id, started.elapsed()));
+        }
     }
-    if !wait_until(turn_timeout, poll, turn_started).await {
-        return Err(turn_did_not_start_error(driver_name, run_id, turn_timeout));
+    if !wait_until(bounds.turn, bounds.poll, turn_started).await {
+        return Err(turn_did_not_start_error(driver_name, run_id, bounds.turn));
     }
     Ok(())
 }
@@ -379,6 +517,9 @@ where
     reap().await;
     Err(turn_did_not_start_error(driver_name, run_id, timeout))
 }
+
+#[cfg(test)]
+mod launcher_startup_tests;
 
 #[cfg(test)]
 mod tests {

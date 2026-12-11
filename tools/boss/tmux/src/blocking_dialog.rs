@@ -99,13 +99,15 @@ fn dialog_contains(visible: &str, marker: &str) -> bool {
 
 /// The selected row of Antigravity's and Kiro's footer-less menus. Antigravity's
 /// trust dialog, `Settings Error` screen and numbered sign-in menu mark the
-/// selected choice with `>`; Kiro's signed-out login prompt (`Yes` / `No`) and
+/// selected choice with `>`; Kiro's signed-out login prompt (`Yes` / `No`),
 /// tool-approval fallback (`Allow once` / `Deny once` / `Create deny rule`)
-/// mark the selected choice with `❯` and likewise carry no `esc to cancel`
-/// footer. Return on the default row would start an unattended browser login or
-/// approve an unmediated tool call. The cursor can rest on any row, so every
-/// row of each menu's full option set is a blocking selection.
-const SELECTION_MENUS: [&[&str]; 5] = [
+/// and kiro-cli 3.x agent-version prompts mark the selected choice with `❯`
+/// and likewise carry no `esc to cancel` footer. Return on the default row
+/// would start an unattended browser login, approve an unmediated tool call, or
+/// make the agent-version choice that belongs to the machine's owner. The
+/// cursor can rest on any row, so every row of each menu's full option set is
+/// a blocking selection.
+const SELECTION_MENUS: [&[&str]; 7] = [
     &["Yes, I trust this folder", "No, exit"],
     &[
         "Exit and fix manually",
@@ -115,6 +117,12 @@ const SELECTION_MENUS: [&[&str]; 5] = [
     &["1. Google OAuth", "2. Use a Google Cloud project"],
     &["Yes", "No"],
     &["Allow once", "Deny once", "Create deny rule"],
+    &[
+        "Continue with V3",
+        "Stay on V2, remind me later",
+        "Stay on V2, don't ask again",
+    ],
+    &["Switch to V3", "Keep V2"],
 ];
 
 fn selection_menu_contains(visible: &str, marker: &str) -> bool {

@@ -215,8 +215,16 @@ def main():
         assert replies == b"\x1b[1;1R\x1b[0n", replies
     os.write(1, b"\x1b[?2004h")
 
-    if MODE == "tui_signed_out":
-        os.write(1, b"  You are not logged in. Login now? \r\n\xe2\x9d\xaf Yes\r\n  No")
+    if MODE in ("tui_signed_out", "tui_v3_launch_prompt"):
+        if MODE == "tui_signed_out":
+            os.write(1, b"  You are not logged in. Login now? \r\n\xe2\x9d\xaf Yes\r\n  No")
+        else:
+            # kiro-cli 3.8.2's agent-version prompt, as it renders before the TUI.
+            os.write(1, b"Kiro CLI 3.0 is here. The new V3 agent brings workflows, simplified permissions,\r\n"
+                        b"cloud sessions, sandbox, specs, and more. Learn more:\r\n"
+                        b"https://kiro.dev/docs/cli/v3/\r\n\r\n"
+                        b"V2 no longer receives new features and will be removed in January.\r\n\r\n"
+                        b"\xe2\x9d\xaf Continue with V3\r\n  Stay on V2, remind me later\r\n  Stay on V2, don't ask again")
         while True:
             r, _, _ = select.select([0], [], [], 0.2)
             if r:
@@ -1530,6 +1538,7 @@ async fn assert_real_entry_point_delivers_brief(mode: &str) {
         .map(|s| s.step)
         .collect();
     for expected_step in [
+        "composer_ready",
         "pre_brief_setup",
         "pre_handshake_verified",
         "handshake_sent",
@@ -1608,6 +1617,7 @@ async fn startup_failures_withhold_brief_through_real_entry_point_and_launcher()
     // Failure 3: UserPromptSubmit hook fails to block check line -> post-handshake check sees turn_start and aborts before brief!
     for (mode, expected_substr) in [
         ("tui_signed_out", "BlockingDialogOnScreen"),
+        ("tui_v3_launch_prompt", "matched marker 'Kiro CLI 3.0 is here.'"),
         ("dump_foreign_hook", "unexpected hook resource"),
         ("skip_prompt_hook", "check line started a model turn"),
         ("kas_below_floor", "unsupported Kiro/KAS version"),
@@ -1686,6 +1696,21 @@ async fn startup_failures_withhold_brief_through_real_entry_point_and_launcher()
             assert!(
                 !runtime.tmp_dir.join("dialog-received-input").exists(),
                 "signed-out login prompt must never receive any keystroke"
+            );
+        }
+        if mode == "tui_v3_launch_prompt" {
+            assert_eq!(
+                initial_prompt::blocking_dialog_marker(&delivery_home).as_deref(),
+                Some(super::V3_LAUNCH_PROMPT_MARKER),
+                "the engine must be able to name the prompt"
+            );
+            assert!(
+                diag.contains("Stay on V2, remind me later"),
+                "the screen is reported: {diag}"
+            );
+            assert!(
+                !runtime.tmp_dir.join("dialog-received-input").exists(),
+                "the agent-version menu must never receive any keystroke"
             );
         }
         let delivered_file = runtime.tmp_dir.join("delivered-prompts.txt");
