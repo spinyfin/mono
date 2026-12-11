@@ -110,6 +110,9 @@ struct WorkCardPopoverView: View {
                 if let mergeIntent = task.mergeIntent {
                     metadataRow("Merge request", value: mergeIntent.popoverText)
                 }
+                if let allowance = task.fileCountAllowance {
+                    metadataRow("File count", value: allowance.summary)
+                }
                 docRow
                 reviewGuideRow
                 if let origin = task.followupOriginDescription {

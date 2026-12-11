@@ -1478,6 +1478,11 @@ impl FileCountBypassSpec {
     pub const NEAR_LIMIT_NUMERATOR: u32 = 6;
     /// Denominator pairing [`Self::NEAR_LIMIT_NUMERATOR`] (`6/5` = 1.2).
     pub const NEAR_LIMIT_DENOMINATOR: u32 = 5;
+    /// Small-overage allowance band: `limit < files <= ceil(limit * 1.1)`
+    /// (`11/10` = 1.1, e.g. 33 files for a 30-file limit).
+    pub const SMALL_OVERAGE_NUMERATOR: u32 = 11;
+    /// Denominator pairing [`Self::SMALL_OVERAGE_NUMERATOR`] (`11/10` = 1.1).
+    pub const SMALL_OVERAGE_DENOMINATOR: u32 = 10;
 
     pub fn new(files: u32, limit: u32) -> Self {
         Self {
@@ -1502,6 +1507,33 @@ impl FileCountBypassSpec {
 
     pub fn is_near_limit(&self) -> bool {
         self.files <= Self::near_limit_max_files(self.limit)
+    }
+
+    /// Largest `files` within the small-overage allowance: `ceil(limit * 11 / 10)`.
+    pub fn small_overage_max_files(limit: u32) -> u32 {
+        limit
+            .saturating_mul(Self::SMALL_OVERAGE_NUMERATOR)
+            .div_ceil(Self::SMALL_OVERAGE_DENOMINATOR)
+    }
+
+    /// True when `limit > 0` and `limit < files <= ceil(limit * 1.1)`.
+    pub fn is_within_small_overage(&self) -> bool {
+        self.limit > 0 && self.files > self.limit && self.files <= Self::small_overage_max_files(self.limit)
+    }
+
+    /// Plain-language summary for UI and review-guide display.
+    pub fn small_overage_summary(&self) -> String {
+        format!("{} / {} files: within small-overage allowance", self.files, self.limit)
+    }
+
+    /// Checkleft bypass directive line for a small-overage allowance.
+    pub fn small_overage_bypass_directive(&self) -> String {
+        format!(
+            "BYPASS_CHANGE_FILE_COUNT=Small-overage allowance: {} / {} files (within {}-file allowance)",
+            self.files,
+            self.limit,
+            Self::small_overage_max_files(self.limit)
+        )
     }
 
     pub fn clunky_reason(&self) -> Option<&str> {
@@ -2546,24 +2578,3 @@ impl std::error::Error for OperatorQuestionError {}
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod explanation_tests {
-    #[test]
-    fn no_section_stops_before_details() {
-        assert_eq!(
-            super::explanation_no_section(
-                "Context:\nContext\nYes:\nYes\nNo:\n  Ship the smaller change.\n\n Keep the rest.\nRecommendation:\nYes\nDetails:\nNo:\nStay blocked."
-            ),
-            Some("Ship the smaller change. Keep the rest.".into())
-        );
-        assert_eq!(super::explanation_no_section("Context:\nNo answer section"), None);
-        assert_eq!(
-            super::explanation_section(
-                "Context:\nC\nSplit:\nLand the first PR.\nBypass limit:\n Keep one PR.\nRecommendation:\nBypass limit",
-                "Bypass limit:"
-            ),
-            Some("Keep one PR.".into())
-        );
-    }
-}

@@ -158,6 +158,12 @@ struct ReviewGuideViewerHeader: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            if let allowance = task.fileCountAllowance {
+                Text(allowance.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("review-guide-file-count-allowance")
+            }
             if let artifact {
                 ForEach(drafts.byVersion.keys.sorted(), id: \.self) { versionId in
                     if versionId != artifact.guideVersionId {
@@ -229,6 +235,9 @@ struct ReviewGuideViewerHeader: View {
         if currentness.showsOpenUpdatedGuide { labels.append("Newer explanation available") }
         if let seriesID = displayedSeriesId, let findings = chatModel.reviewGuideFindingsBySeriesID[seriesID] {
             labels.append(findings.statusText)
+        }
+        if let allowance = task.fileCountAllowance {
+            labels.append(allowance.summary)
         }
         return labels.joined(separator: " · ")
     }

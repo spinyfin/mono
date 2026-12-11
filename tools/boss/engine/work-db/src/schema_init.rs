@@ -1727,6 +1727,10 @@ mod floor_tests {
             super::super::turn_timing::MIGRATION_ID,
             Box::new(|c| super::super::turn_timing::migrate(c).unwrap()),
         ));
+        steps.push((
+            super::super::file_count_allowance::MIGRATION_ID,
+            Box::new(|c| super::super::file_count_allowance::migrate(c).unwrap()),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);

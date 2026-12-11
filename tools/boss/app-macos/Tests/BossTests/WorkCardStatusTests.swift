@@ -2600,4 +2600,67 @@ final class WorkCardStatusTests: XCTestCase {
             snapshot, now: Date().addingTimeInterval(ChatViewModel.queuedStartAIReviewTTL + 1))
         XCTAssertFalse(model.aiReviewStartQueuedTaskIDs.contains("task_cycle"))
     }
+
+    func testWorkFileCountAllowanceParseAndMergeGateDetail() {
+        let parsed = WorkFileCountAllowance.parse([
+            "files": 33,
+            "limit": 30,
+            "execution_id": "exec_abc",
+            "recorded_at": "2026-12-06T17:30:00Z",
+            "summary": "33 / 30 files: within small-overage allowance",
+        ])
+        XCTAssertEqual(
+            parsed,
+            WorkFileCountAllowance(
+                files: 33,
+                limit: 30,
+                executionId: "exec_abc",
+                recordedAt: "2026-12-06T17:30:00Z",
+                summary: "33 / 30 files: within small-overage allowance"
+            )
+        )
+        XCTAssertNil(WorkFileCountAllowance.parse(nil))
+        XCTAssertNil(WorkFileCountAllowance.parse(["files": 33, "limit": 30]))
+        XCTAssertNil(
+            WorkFileCountAllowance.parse([
+                "files": 33,
+                "limit": 30,
+                "execution_id": "exec_abc",
+                "recorded_at": "2026-12-06T17:30:00Z",
+                "summary": "",
+            ])
+        )
+
+        var item = task()
+        item.fileCountAllowance = parsed
+        let merge = status(item, .merge)
+        XCTAssertTrue(
+            merge.detail.contains("33 / 30 files: within small-overage allowance"),
+            "Expected merge detail to include file-count allowance summary, got: \(merge.detail)"
+        )
+        XCTAssertTrue(
+            WorkNavigatorReview.gateExplanation(item).contains("33 / 30 files: within small-overage allowance")
+        )
+    }
+
+    func testEngineMergeStatusIncludesFileCountAllowance() {
+        var card = task()
+        card.mergePopoverStatus = WorkMergePopoverStatus.parse([
+            "summary": "Merge: no conflicts",
+            "detail": "Ready for review.",
+            "tone": "good",
+        ])
+        card.fileCountAllowance = WorkFileCountAllowance(
+            files: 33,
+            limit: 30,
+            executionId: "exec_abc",
+            recordedAt: "2026-12-06T17:30:00Z",
+            summary: "33 / 30 files: within small-overage allowance"
+        )
+        let merge = status(card, .merge)
+        XCTAssertEqual(
+            merge.detail,
+            "Ready for review.\n33 / 30 files: within small-overage allowance"
+        )
+    }
 }

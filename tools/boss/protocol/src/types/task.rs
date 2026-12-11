@@ -94,6 +94,17 @@ pub const MERGE_BLOCKING_KIND_MERGE_PAUSED: &str = "merge_paused";
 /// item for a person.
 pub const BLOCKED_REASON_EXECUTION_RECOVERY_FAILED: &str = "execution_recovery_failed";
 
+/// Recorded small-overage file-count allowance for a work item (and rolled up
+/// to the PR-owning chain root when a revision records one).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileCountAllowance {
+    pub files: u32,
+    pub limit: u32,
+    pub execution_id: String,
+    pub recorded_at: String,
+    pub summary: String,
+}
+
 /// Engine-derived merge-blocking state for a PR card (conflicts, merge-queue
 /// rejection/eviction, or blocked merge intent). Clients render this directly
 /// without re-deriving from raw queue or intent states.
@@ -1459,6 +1470,12 @@ pub struct Task {
     /// Coherent user-facing merge status, derived after all card projections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_popover_status: Option<MergePopoverStatus>,
+
+    /// Latest recorded small-overage file-count allowance for this work item
+    /// (and rolled up to the PR-owning chain root for revisions). Derived
+    /// projection from `work_item_file_count_allowances`, not a stored column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_count_allowance: Option<FileCountAllowance>,
 
     /// Resolved doc-link state for this work item, derived from the
     /// task's own `doc_*` columns. Independent of `kind`: any work item
