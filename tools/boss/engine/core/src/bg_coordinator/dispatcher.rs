@@ -417,6 +417,36 @@ impl BgCoordinatorDispatcher {
             }
         };
 
+        let prepared;
+        let event = if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::DeferredScope {
+            let payload: serde_json::Value = serde_json::from_str(&event.original_payload_json)?;
+            let url = payload["origin_pr_url"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("Deferred scope has no originating PR"))?;
+            let evidence = match boss_github::pr_files::fetch_pr_view_json(
+                url,
+                "url,title,body,headRefOid,additions,deletions,changedFiles,files",
+            )
+            .await
+            {
+                Ok(evidence) => evidence,
+                Err(error) => {
+                    tracing::warn!(event_id = %event.id, %error, "Deferred scope remains held: originating PR evidence unavailable");
+                    self.promote(&event.id).await?;
+                    return Ok(());
+                }
+            };
+            prepared = self.db.attach_deferred_scope_evidence(
+                &GatekeeperBinding {
+                    event_id: event.id.clone(),
+                    spawn_token: session.record.spawn_token.clone(),
+                },
+                &evidence,
+            )?;
+            &prepared
+        } else {
+            event
+        };
         let prompt = compose_turn_prompt(&self.db, event, start_brief.as_deref(), handoff_delta.as_deref())?;
         self.observer.bind(Some(GatekeeperBinding {
             event_id: event.id.clone(),

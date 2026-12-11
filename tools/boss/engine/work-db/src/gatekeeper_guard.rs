@@ -184,6 +184,18 @@ impl WorkDb {
             }
             Err(error) => return Err(error),
         };
+        if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::DeferredScope
+            && kind != GatekeeperActionKind::WriteNotes
+            && (!matches!(
+                kind,
+                GatekeeperActionKind::ResolveEvent | GatekeeperActionKind::RaiseCard
+            ) || detail.get("verdict").is_none())
+        {
+            return Err(refuse(
+                GatekeeperRefusal::Scope,
+                "Deferred scope can only be changed through its recorded triage verdict.",
+            ));
+        }
         let created = {
             let mut statement = tx.prepare("SELECT id, autostart FROM tasks WHERE rowid > ?1")?;
             statement

@@ -1630,6 +1630,9 @@ fn promote_gatekeeper_event_passthrough_in_tx(
                 pending.push(boss_event_bus::Event::PrReconcileRequested { pr_url });
             }
         }
+        GatekeeperTriggerKind::DeferredScope => {
+            // No fail-open release: the durable review hold survives unavailable sessions and timeouts.
+        }
         GatekeeperTriggerKind::FollowupProposals => {
             // The pending proposals remain `open` in the originating task's
             // `followup` attention group for human review.

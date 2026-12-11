@@ -771,7 +771,10 @@ fn scope_disposition_files_a_gated_followup_before_any_answer() {
 
     let filed = followups(&db, &revision);
     assert_eq!(filed.len(), 1);
-    assert!(is_scheduled_followup(&filed[0]), "{filed:?}");
+    assert!(
+        is_tracked_followup(&db.connect().unwrap(), &filed[0]).unwrap(),
+        "{filed:?}"
+    );
     assert!(filed[0].name.contains("Missing stall timeout"), "{}", filed[0].name);
     assert!(filed[0].description.contains("Track the remaining 159 procedures"));
     assert!(

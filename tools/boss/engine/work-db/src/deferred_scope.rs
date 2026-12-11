@@ -14,7 +14,7 @@
 //! by `proposal_apply::apply_deferred_scope`) or recorded as a review finding's
 //! scope disposition. Each declaration is recorded as an engine-owned follow-up
 //! work item, gated on the originating PR merging (see `create_followup_in_tx`),
-//! so the deferred remainder is scheduled without anyone having to notice it.
+//! and held for a recorded background-coordinator verdict before it can run.
 //! A `[deferred-scope]` audit line that defers a review finding names it with
 //! `finding="<id>"`.
 //!
@@ -156,9 +156,9 @@ pub fn render_audit_line(epoch: i64, item: &DeferredScopeItem) -> String {
 }
 
 /// Immediately create an engine-owned follow-up work item in the same product
-/// for a declared deferred scope: autostart enabled, gated on the unfinished
+/// for declared deferred scope: held for triage, gated on the unfinished
 /// originating chain-root item via [`crate::work_dependencies::RELATION_BLOCKS`]
-/// so it starts automatically once the originating PR merges, and stamped with
+/// so START preserves the originating PR merge gate, and stamped with
 /// `deferred-scope:<origin_root_id>:<source_id>:<execution_id>:<provenance_id>` provenance.
 pub(crate) fn create_followup_in_tx(
     conn: &Connection,
@@ -166,6 +166,17 @@ pub(crate) fn create_followup_in_tx(
     execution_id: &str,
     provenance_id: &str,
     marker_line: &str,
+) -> Result<Task> {
+    create_followup_with_triage_in_tx(conn, pending, execution_id, provenance_id, marker_line, true)
+}
+
+fn create_followup_with_triage_in_tx(
+    conn: &Connection,
+    pending: Option<&mut crate::event_publish::PendingEvents>,
+    execution_id: &str,
+    provenance_id: &str,
+    marker_line: &str,
+    triage: bool,
 ) -> Result<Task> {
     let execution =
         crate::query_execution(conn, execution_id)?.with_context(|| format!("unknown execution: {execution_id}"))?;
@@ -250,7 +261,7 @@ pub(crate) fn create_followup_in_tx(
             .product_id(origin_task.product_id.clone())
             .name(name)
             .maybe_description(Some(description))
-            .autostart(origin_task.status != boss_protocol::TaskStatus::Archived)
+            .autostart(!triage && origin_task.status != boss_protocol::TaskStatus::Archived)
             .deferred(false)
             .created_via(created_via)
             .force_duplicate(true)
@@ -264,6 +275,10 @@ pub(crate) fn create_followup_in_tx(
             .depends_on(depends_on)
             .build(),
     )?;
+
+    if triage {
+        crate::deferred_scope_triage::hold_in_tx(conn, &new_task, &root_id, marker_line)?;
+    }
 
     if let Some(pending) = pending {
         crate::stage_task_board_change(pending, conn, &new_task.id)?;
@@ -305,6 +320,15 @@ pub(crate) fn convert_attention_in_tx(
     pending: Option<&mut crate::event_publish::PendingEvents>,
     attention_id: &str,
 ) -> Result<(WorkAttentionItem, Task)> {
+    convert_attention_with_triage_in_tx(conn, pending, attention_id, true)
+}
+
+fn convert_attention_with_triage_in_tx(
+    conn: &Connection,
+    pending: Option<&mut crate::event_publish::PendingEvents>,
+    attention_id: &str,
+    triage: bool,
+) -> Result<(WorkAttentionItem, Task)> {
     let attention = crate::query_attention_item(conn, attention_id)?
         .with_context(|| format!("unknown attention item: {attention_id}"))?;
     if attention.kind != DEFERRED_SCOPE_ATTENTION_KIND {
@@ -329,7 +353,7 @@ pub(crate) fn convert_attention_in_tx(
         .map(|parsed| parsed.marker_line)
         .unwrap_or_else(|| attention.body_markdown.clone());
 
-    let new_task = create_followup_in_tx(conn, pending, execution_id, attention_id, &marker_line)?;
+    let new_task = create_followup_with_triage_in_tx(conn, pending, execution_id, attention_id, &marker_line, triage)?;
 
     let now = crate::now_string();
     conn.execute(
@@ -363,7 +387,8 @@ pub(crate) fn migrate_open_attentions(conn: &Connection) -> Result<()> {
     };
     for id in ids {
         conn.execute_batch("SAVEPOINT migrate_deferred_scope_row")?;
-        match convert_attention_in_tx(conn, None, &id) {
+        // Preserve the shipped migration: it predates the triage schema.
+        match convert_attention_with_triage_in_tx(conn, None, &id, false) {
             Ok(_) => conn.execute_batch("RELEASE migrate_deferred_scope_row")?,
             Err(error) => {
                 conn.execute_batch("ROLLBACK TO migrate_deferred_scope_row; RELEASE migrate_deferred_scope_row")?;

@@ -1878,9 +1878,9 @@ mod tests {
         else {
             panic!("expected deferred_scope proposal to create a follow-up work item");
         };
-        assert!(followup.autostart);
-        assert_eq!(followup.status, boss_protocol::TaskStatus::Blocked);
-        assert_eq!(followup.blocked_reason.as_deref(), Some("dependency"));
+        assert!(!followup.autostart);
+        assert_eq!(followup.status, boss_protocol::TaskStatus::Todo);
+        assert_eq!(followup.blocked_reason, None);
         assert!(followup.name.contains("third data source wiring"));
         assert!(followup.description.contains("needs a new ingestion pipeline"));
 

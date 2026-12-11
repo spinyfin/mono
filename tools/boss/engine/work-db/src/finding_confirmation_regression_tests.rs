@@ -868,7 +868,7 @@ fn mixed_scope_and_rejection_answers_independently_and_records_deferral() {
     let deferred = followups(&db, &task);
     assert_eq!(deferred.len(), 1, "only the accepted scope finding is deferred");
     assert!(deferred[0].name.contains("f_1"));
-    assert!(is_scheduled_followup(&deferred[0]));
+    assert!(is_tracked_followup(&db.connect().unwrap(), &deferred[0]).unwrap());
 }
 
 #[test]
@@ -1208,7 +1208,7 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
     }
 
     // Revision worker files a real `deferred_scope` proposal: immediately creates
-    // an engine-owned follow-up work item (autostart on, gated on parent merging).
+    // an engine-owned follow-up held for triage, retaining its parent merge dependency.
     let deferral_payload = serde_json::to_string(&boss_protocol::DeferredScopeProposalPayload {
         finding: None,
         summary: "Remaining 159 geometry, data, and probability procedures".into(),
@@ -1231,10 +1231,10 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
         .expect("deferred_scope proposal produces a follow-up work item id");
 
     let followup = query_task(&db.connect().unwrap(), &followup_id).unwrap().unwrap();
-    assert!(followup.autostart, "follow-up must have autostart enabled");
+    assert!(!followup.autostart, "follow-up must await triage");
     assert!(!followup.deferred, "follow-up must not be parked as deferred");
-    assert_eq!(followup.status, TaskStatus::Blocked);
-    assert_eq!(followup.blocked_reason.as_deref(), Some("dependency"));
+    assert_eq!(followup.status, TaskStatus::Todo);
+    assert_eq!(followup.blocked_reason, None);
     assert_eq!(followup.kind, TaskKind::Followup);
     assert_eq!(followup.origin_pr_number, Some(274));
     assert_eq!(
@@ -1300,8 +1300,8 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
     assert_eq!(deferral.records[0].work_item_id, followup_id);
     assert!(deferral.gives_up.contains("Leaves out of this PR: C1 (high)"));
     assert!(
-        deferral.confirm_effect.contains("gated on PR merge, autostart on")
-            && deferral.confirm_effect.contains("leaves it scheduled"),
+        deferral.confirm_effect.contains("Backlog, autostart off")
+            && deferral.confirm_effect.contains("leaves it tracked"),
         "unexpected confirm_effect: {}",
         deferral.confirm_effect
     );
@@ -1327,10 +1327,10 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
     assert_eq!(chores_before, chores_after);
 
     let still_gated = query_task(&db.connect().unwrap(), &followup_id).unwrap().unwrap();
-    assert_eq!(still_gated.status, TaskStatus::Blocked);
-    assert!(still_gated.autostart);
+    assert_eq!(still_gated.status, TaskStatus::Todo);
+    assert!(!still_gated.autostart);
 
-    // Once the originating PR merges (`done`), the follow-up unblocks to `todo` automatically.
+    // Merging the originating PR must not release the triage hold.
     db.update_work_item(
         &parent_id,
         boss_protocol::WorkItemPatch {
@@ -1341,7 +1341,7 @@ fn disposition_question_with_recorded_deferral_links_gated_autostart_followup_an
     .unwrap();
     let unblocked = query_task(&db.connect().unwrap(), &followup_id).unwrap().unwrap();
     assert_eq!(unblocked.status, TaskStatus::Todo);
-    assert!(unblocked.autostart);
+    assert!(!unblocked.autostart);
 }
 
 #[test]
@@ -2374,7 +2374,7 @@ fn scope_disposition_requires_owner_confirmation() {
         assert_eq!(deferred.len(), 1);
         if choice == SCOPE_ACCEPT {
             assert!(
-                is_scheduled_followup(&deferred[0]),
+                is_tracked_followup(&db.connect().unwrap(), &deferred[0]).unwrap(),
                 "accepted scope stays scheduled: {deferred:?}"
             );
             assert!(task.description.contains(crate::deferred_scope::DEFERRED_SCOPE_MARKER));
@@ -2604,7 +2604,7 @@ fn two_finding_scope_decision_mixed_and_all_accept_answers() {
 
         let deferred: Vec<Task> = followups(&db, &revision_id)
             .into_iter()
-            .filter(is_scheduled_followup)
+            .filter(|task| is_tracked_followup(&db.connect().unwrap(), task).unwrap())
             .collect();
         assert_eq!(deferred.len(), 1, "only accepted C3 should stay scheduled");
         assert!(deferred[0].name.contains("C3"));
@@ -2662,7 +2662,11 @@ fn two_finding_scope_decision_mixed_and_all_accept_answers() {
         assert_eq!(task.status, TaskStatus::InReview);
         let deferred = followups(&db, &revision_id);
         assert_eq!(deferred.len(), 2, "both accepted findings get a follow-up");
-        assert!(deferred.iter().all(is_scheduled_followup));
+        assert!(
+            deferred
+                .iter()
+                .all(|task| is_tracked_followup(&db.connect().unwrap(), task).unwrap())
+        );
         assert!(deferred.iter().any(|task| task.name.contains("C2")));
         assert!(deferred.iter().any(|task| task.name.contains("C3")));
     }

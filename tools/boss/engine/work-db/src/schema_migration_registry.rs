@@ -452,6 +452,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::work_dependencies::cycle::migrate,
         },
         Migration {
+            id: crate::deferred_scope_triage::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::deferred_scope_triage::migrate,
+        },
+        Migration {
             id: "20261113_0633_dispatch_failure_history".into(),
             legacy_version: None,
             apply: pre_start_failure::migrate_dispatch_failure_history,
