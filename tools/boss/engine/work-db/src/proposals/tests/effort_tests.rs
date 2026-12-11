@@ -424,6 +424,80 @@ fn release_effort_escalation_conflict_and_ci_do_not_mint_unlinked_successors() {
 }
 
 #[test]
+fn auto_apply_effort_escalation_non_implementation_kinds_file_attention_only() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = create_test_chore_manual(&db, product.id, "Remediation target");
+    let effort_before = match db.get_work_item(&chore.id).unwrap() {
+        WorkItem::Chore(task) => task.effort_level,
+        other => panic!("expected chore, got {other:?}"),
+    };
+    for (kind, stamp) in [
+        (ExecutionKind::ConflictResolution, "conflict-esc"),
+        (ExecutionKind::CiRemediation, "ci-esc"),
+        (ExecutionKind::PrReview, "review-esc"),
+    ] {
+        let execution = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(chore.id.clone())
+                    .kind(kind.clone())
+                    .status(ExecutionStatus::Ready)
+                    .build(),
+            )
+            .unwrap();
+        start_run(&db, &execution.id, stamp);
+        let payload_json = serde_json::json!({
+            "requested_level": "large",
+            "reason": "needs more headroom",
+        })
+        .to_string();
+        let outcome = db
+            .submit_worker_proposal_with_apply_flags(
+                SubmitWorkerProposalInput {
+                    execution_id: &execution.id,
+                    work_item_id: &chore.id,
+                    kind: ProposalKind::EffortEscalation,
+                    payload_json: &payload_json,
+                    idempotency_key: stamp,
+                },
+                ProposalApplyFlags {
+                    auto_apply_effort_escalation: true,
+                    ..ProposalApplyFlags::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            outcome.effort_escalation_applied.is_none(),
+            "{kind:?} must not auto-apply an effort escalation"
+        );
+        let WorkItem::Chore(task) = db.get_work_item(&chore.id).unwrap() else {
+            panic!("expected chore");
+        };
+        assert_eq!(
+            task.effort_level, effort_before,
+            "{kind:?} must not rewrite task effort"
+        );
+        let items = db.list_attention_items(&execution.id).unwrap();
+        assert!(
+            items
+                .iter()
+                .any(|i| i.kind == boss_engine_storage_values::attention_kinds::WORKER_ESCALATION_ATTENTION_KIND),
+            "{kind:?} must fall back to a worker_escalation attention: {items:?}"
+        );
+        // The run is not cancelled by a request that was never applied.
+        let still_live = db.list_executions(Some(&chore.id)).unwrap();
+        assert!(
+            still_live.iter().any(|e| e.id == execution.id && e.status.is_live()),
+            "{kind:?} run must stay live"
+        );
+    }
+    let escalations = db.list_effort_escalations_for_product(&chore.product_id, None).unwrap();
+    assert!(escalations.is_empty(), "no effort_escalations audit rows expected");
+}
+
+#[test]
 fn auto_apply_effort_escalation_ingresses_gatekeeper_including_max() {
     let (_dir, db) = open_db();
     let (execution_id, chore_id) = execution_for_new_chore(&db, "Coordinator visibility");
