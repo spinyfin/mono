@@ -439,11 +439,10 @@ pub struct SshHostAdapter {
     /// lookups, effort + model resolution.
     work_db: Arc<WorkDb>,
     /// Engine runtime config, injected for parity with `PaneSpawnRunner`
-    /// and the dispatch-stack DI contract. Not yet read in this PR — the
-    /// remote worker authenticates via the host's own out-of-band claude
-    /// credentials and the model/effort knobs ride the prompt; cross-host
-    /// model routing (PR3) and the live-status surface (PR4) consume it.
-    #[allow(dead_code)]
+    /// and the dispatch-stack DI contract. The spawn path reads
+    /// `work.max_review_embed_diff_lines` from it when building the
+    /// remote spawn options, so remote review prompts embed diffs under
+    /// the same size cap as local ones.
     cfg: Arc<RuntimeConfig>,
     /// Mirrors the local pane spawner's `workers.non_opus_permission_mode`
     /// setting so remote Claude argv has identical permission semantics.
