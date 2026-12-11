@@ -388,6 +388,8 @@ fn taxonomy_denial_fixtures() -> Vec<(&'static str, WorkerTierDenialReason, Opti
 /// Verbs that require the human even for coordinator sessions (`RpcTier::Coordinator`).
 fn coordinator_human_only_fixtures() -> Vec<FrontendRequest> {
     vec![
+        req(json!({"type": "feature_flag_cleanup", "name": "ci_fix_standard_tier"})),
+        req(json!({"type": "set_experiment_state", "name": "ci_fix_standard_tier", "state": "all"})),
         req(json!({"type": "set_feature_flag", "name": "ci_fix_standard_tier", "enabled": false})),
         req(json!({"type": "unset_feature_flag", "name": "ci_fix_standard_tier_ab_split"})),
         req(json!({
@@ -415,7 +417,7 @@ fn every_frontend_request_variant_has_an_explicit_decision_for_both_tiers() {
     let sanctioned: BTreeSet<String> = sanctioned_write_fixtures().iter().map(variant_name).collect();
     let worker_allowed: BTreeSet<String> = progression_allowed.union(&sanctioned).cloned().collect();
     let coordinator_human_only: BTreeSet<String> = coordinator_human_only_fixtures().iter().map(variant_name).collect();
-    assert_eq!(coordinator_human_only.len(), 4);
+    assert_eq!(coordinator_human_only.len(), 6);
     for verb in worker_allowed.iter().chain(coordinator_human_only.iter()) {
         assert!(
             classified.contains(verb),

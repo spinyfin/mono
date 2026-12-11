@@ -1047,6 +1047,5 @@ mod tests {
                 "attention kind {kind} has no lifecycle"
             );
         }
-        }
     }
 }
