@@ -718,6 +718,16 @@ impl ServerState {
         }
     }
 
+    /// The text `run_id`'s driver will actually deliver for `text`. Falls back
+    /// to `text` when no driver can be resolved (the write itself then fails
+    /// closed in `send_pane_text_checked`).
+    pub(super) fn prepared_pane_text(&self, run_id: &str, text: &str) -> String {
+        match self.pane_input_driver(run_id) {
+            Ok(driver) => driver.prepare_pane_text(text).into_owned(),
+            Err(_) => text.to_owned(),
+        }
+    }
+
     /// The only shared text-write primitive. Every caller first resolves a
     /// posture, then reaches this method immediately before it would invoke
     /// `tmux send-keys`. Local workers without a tmux identity fail closed;
@@ -803,14 +813,14 @@ impl ServerState {
         self.leave_pane_modes_before_keys(run_id, &tmux, &session_name)
             .await
             .map_err(PaneSendFailure::Tmux)?;
-        // `send_keys` strips trailing newlines itself and submits
-        // with a separate Return. Prepare the payload once so authorization,
-        // paste, and revocation all use the same composer-stable text.
-        // The settle is the driver's own: a composer that
-        // reads a Return landing right behind typed text as part of a paste
-        // would keep the text and never submit it.
+        // `send_keys` strips trailing newlines itself and submits with a
+        // separate Return. Prepare the payload so authorization, paste, and
+        // revocation all use the same composer-stable text.
         let text = driver.prepare_pane_text(text);
         let text = text.as_ref();
+        // The settle is the driver's own: a composer that reads a Return
+        // landing right behind typed text as part of a paste would keep the
+        // text and never submit it.
         let submit_settle = driver.pane_submit_settle();
         if let Some(control) = driver.boundary_control(run_id) {
             control.authorize_input(text).map_err(PaneSendFailure::Tmux)?;
@@ -945,6 +955,12 @@ impl ServerState {
             return PaneInjectOutcome::NotAcceptingInput { activity };
         }
 
+        // Confirmation evidence (hook waiter, transcript, pane echo) must be
+        // matched against the text the driver actually delivers, not the raw
+        // request. Preparation is idempotent, so `send_pane_text_checked`
+        // preparing it again is harmless.
+        let text = self.prepared_pane_text(run_id, &text);
+        let text = text.as_str();
         // Strip trailing newlines for confirmation matching the way
         // `tmux send-keys` submits with a separate Return.
         let normalized_text = text.trim_end_matches(['\r', '\n']);
@@ -1406,5 +1422,26 @@ mod tests {
 
         tmux_pane(&server_state, run_id, 43, capture_output(true, "   \n"));
         assert!(!server_state.pane_shows_injected_text(run_id, "injected text").await);
+    }
+
+    const RAW_KIRO_TEXT: &str = "Review follow-up\r\n\t\u{1b}[31mFAILED\u{1b}[0m //tools:foo\r\n";
+
+    #[tokio::test]
+    async fn awaiting_turn_text_records_the_prepared_form() {
+        let (server_state, _dir) = test_server_state();
+        let run_id = register_idle_worker_with_driver(&server_state, 49, Some("kiro"));
+        let prepared = server_state.prepared_pane_text(&run_id, RAW_KIRO_TEXT);
+        assert_ne!(prepared, RAW_KIRO_TEXT);
+        let probe = server_state.queue_probe(run_id.clone(), RAW_KIRO_TEXT.to_owned(), false);
+        server_state.try_reserve_probe_for_delivery(&run_id, None, 0).unwrap();
+        server_state.mark_in_flight_probe_awaiting_turn_start(&run_id, &probe, RAW_KIRO_TEXT);
+        let recorded = server_state
+            .pane
+            .in_flight_probes
+            .lock()
+            .unwrap()
+            .get(&run_id)
+            .and_then(|entry| entry.awaiting_turn_text.clone());
+        assert_eq!(recorded.as_deref(), Some(prepared.as_str()));
     }
 }

@@ -779,6 +779,7 @@ impl ServerState {
     /// evidence of a turn. Set before the write goes out, so a turn that
     /// starts while the keys are still being sent is not missed.
     pub(super) fn mark_in_flight_probe_awaiting_turn_start(&self, run_id: &str, probe_id: &str, text: &str) {
+        let prepared = self.prepared_pane_text(run_id, text);
         if let Some(entry) = self
             .pane
             .in_flight_probes
@@ -788,7 +789,9 @@ impl ServerState {
             .filter(|entry| entry.probe_id == probe_id)
         {
             entry.awaiting_turn_start = true;
-            entry.awaiting_turn_text = Some(text.to_owned());
+            // Match against what the driver delivers: the recorded prompt is
+            // the composer-stable form, not the raw probe text.
+            entry.awaiting_turn_text = Some(prepared);
         }
     }
 
