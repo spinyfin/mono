@@ -21,11 +21,11 @@ The contested property is **who decides which driver, model and effort a launch 
 - A broken driver is drained and probed automatically. A driver near its limit is paced automatically. The owner keeps an on/off switch per driver and per-row pins, and no percentages.
 - A new driver or model enters through a trial, declared and switched like an experiment flag, measured against comparable work routed normally, and paused automatically on failure.
 - The router lands in shadow mode. Every pacing and health parameter is chosen from at least seven days of recorded traffic before anything is enforced. Each enforced scope has its own default-off flag; with the flags off, today's path runs unchanged.
-- Cost is compared across drivers in **budget share**: what a run used of its own driver's scarce budget, as a share of that budget, summed per merged family with failed and abandoned work included. Kiro's share comes from the credits it records; a percentage window's share comes from an estimate of the window's size. A recorded plan price turns a share into dollars. API list price stays a measure of how heavy a run is within one driver (section 4).
-- Every budget has an included part and, on some accounts, metered use past it (Claude's extra usage, Kiro's overage). No automatic launch draws on metered use unless the owner turns that on for the driver, and then only for finishing work with nowhere else to run.
+- Cost is reported per driver in **budget share**: what a run used of its own driver's scarce budget, as a share of that budget, summed per merged family with failed and abandoned work included. Kiro's share comes from the credits it records; a percentage window's share comes from an estimate of the window's size. Recorded valuation bases turn per-driver shares into a pooled dollar comparison; without them there is no pooled verdict. API list price stays a measure of how heavy a run is within one driver (section 4).
+- Every budget has an included part and, on some accounts, metered use past it (Claude's extra usage, Kiro's overage). New automatic launches in routed scopes cannot enter an exhausted included budget unless the owner enables metered use for that driver, and then only for finishing work with nowhere else to run. This is an admission rule, not an account-wide billing cap.
 - Resets change what capacity is worth. Capacity that would go unused at a reset admits deferrable work early; deferrable work waits for a near reset instead of paying for metered use.
 - Experiment readouts measure families whose runs span drivers in budget share, and withhold a token verdict when the two arms leave out different shares of their families (section 10).
-- Four invariants (section 8) rule out the failure of 2026-12-04, when one driver's quota notice stalled every pull request review. A fifth keeps metered spend the owner's choice.
+- Four invariants (section 8) rule out the failure of 2026-12-04, when one driver's quota notice stalled every pull request review. A fifth governs admission onto exhausted budgets in routed scopes.
 
 ## Terms
 
@@ -38,10 +38,10 @@ The contested property is **who decides which driver, model and effort a launch 
 - **Allowance.** One quota a provider meters, with one or more windows (five-hour, weekly, billing period). A driver can be bound by more than one allowance: `agy-3p` is held by `agy`'s as well as its own.
 - **Included budget and metered use.** An allowance's included budget is what the plan pays for in a window. Metered use is consumption past it that the provider bills per use, where the account has it enabled: Claude's extra usage and Kiro's overage credits.
 - **Cost window.** The window whose budget the plan price buys: the longest dispatch-governing window of an allowance (weekly for the percentage drivers at the baseline readings, the monthly credit pool for Kiro). Shorter windows constrain pacing only.
-- **Budget share.** What a run consumed of its driver's cost window, as a fraction of that window's included budget. It is the one cost unit compared across drivers (section 4).
+- **Per-driver budget share.** What a run consumed of its driver's cost window, as a fraction of that window's included budget. Shares are comparable within each driver; pooled comparisons require valuation bases and dollars (section 4).
 - **Heaviness.** A run's API-equivalent list price from the engine pricing table. It ranks runs on the same driver against each other and apportions a window's movement among them. It is not what a subscription run costs the owner.
 - **Valuation basis.** A dated, owner-recorded statement of what a plan costs and what it includes (plan, price per month, included budget, metered rate). Dollars are shown only from a valuation basis.
-- **Deferrable work.** Work whose launch can wait for capacity because no open pull request or waiting person depends on it: the background band, and the start band within a bounded hold (section 4).
+- **Deferrable work.** Work whose launch can wait for included capacity: the background and start bands. Both wait until included capacity is available. Finish work may wait briefly for a reset but is not deferrable (section 4).
 - **Candidate.** A driver, model and provider effort that could run a given launch.
 - **Route decision.** The stored record of one decision: inputs, candidates, the verdict on each, and the choice.
 - **Pin.** A driver or model fixed for a row. An _owner pin_ is set by a person (`--driver`, `--model`, a product default). A _pool pin_ is fixed in engine code (reviews on `claude`, the review guide on `codex`).
@@ -56,8 +56,8 @@ The contested property is **who decides which driver, model and effort a launch 
 6. Every decision can be explained afterwards from stored data, in the macOS app as well as the CLI.
 7. Experiment arms stay comparable, including families whose runs span drivers, and a new driver or model can be evaluated on a fixed share of comparable work.
 8. The router can be turned off at runtime, falling back to today's behaviour. No caller surfaces a routing refusal as an error.
-9. Cost is compared across drivers in one unit, budget share, that converts to dollars with a recorded plan price. No driver is treated as free, no driver's runs are dropped to make a comparison clean, and no dollars are invented.
-10. No automatic launch draws on metered use unless the owner has turned that on for its driver.
+9. Cost is reported as budget share per driver, converted to a pooled dollar comparison only with a recorded valuation basis for every contributing driver. No driver is treated as free, no driver's runs are dropped to make a comparison clean, and no dollars are invented.
+10. New automatic launches in routed scopes obey I5; running workers, owner pins and unrouted calls can still draw metered use.
 
 ## Non-goals
 
@@ -98,7 +98,7 @@ These figures are perishable. They describe one week and one evening.
 - The quota samples taken at about 23:07 CST on 2026-12-09 (`boss cost quota`) read: `agy` weekly 95.1% used, with about 67 hours to its reset; `grok` 95.0%; `codex` 78.0%; `claude` 37.0%; `agy-3p` 21.3%. At the same minute `boss execution list --status running --group-by driver` showed `agy` 7, `claude` 10, `codex` 5, `grok` 1. `agy` was running seven workers on the last 5% of a window with nearly three days left.
 - Over the 62 minutes from 22:22 to 23:24 CST, `agy`'s weekly reading rose from 94.4% to 96.4% and `claude`'s from 33% to 39%. One hour is no basis for a parameter. It does show the size of the problem: at that hour's rate `agy` would exhaust its window in under two hours, and `claude` would use its remaining 61% in about ten.
 - Merges arrive in bursts: 82 on one day and 14 the day before, clustered between 09:00 and 02:00 local.
-- `revision_gate_bar` on 2026-12-10. In the readout quoted in the owner's direction, treatment had 8 of 60 merged families left out of cost (13%) and 10 merged families left out of token means, against 4 in control. Re-run at about 23:50 CST: treatment 62 merged families, 9 left out of cost (15%) and 11 left out of token means; control 63 merged, 1 left out of cost and 4 left out of token means. The cost delta was withheld; the token delta, −6,987,156 tokens per merged family, was printed with no condition attached. Over 30 days the treatment arm ran 11 Kiro runs and control none. All 11 recorded credits (169.1 main-portion credits, 1.8% of a 9,326-credit plan pool) and none recorded tokens. By stage they were 7 conflict revisions, 2 filed-work runs, 1 progression-minted revision and 1 review-finding revision.
+- `revision_gate_bar` on 2026-12-10. In the readout quoted in the owner's direction, treatment had 8 of 60 merged families left out of cost (13%) and 10 merged families left out of token means, against 4 in control. Re-run at about 23:50 CST: treatment 62 merged families, 9 left out of cost (15%) and 11 left out of token means; control 63 merged, 1 left out of cost and 4 left out of token means. The cost delta was withheld; the token delta, −6,987,156 tokens per merged family, was printed with no condition attached. Over 30 days the treatment arm ran 11 Kiro runs and control none. All 11 recorded credits (169.1 main-portion credits, 1.8% relative to a 9,326-credit pool total, not current-period usage; billing-period allocation is unknown and conflicts with the 20.28-credit app reading if in the same period) and none recorded tokens. By stage they were 7 conflict revisions, 2 filed-work runs, 1 progression-minted revision and 1 review-finding revision.
 
 ### Findings
 
@@ -376,22 +376,22 @@ This pick is used for start, background and finish work, including when `router_
 
 The included budget is used up when a fresh Kiro reading or its stale projection reaches the plan total, or when a percentage driver's cost window or any dispatch-governing window reads 100%. Whether Claude's report reads 100%, or prints a separate line, while extra usage is active is the first thing the instrumentation records.
 
-A used-up included budget stops automatic launches on that driver unless its metered switch (`route_metered_<driver>`, section 8, default off) is on. This holds whenever `router` is on, not only under `router_pacing`. Turning routing on therefore ends the silent metered use that an account with extra usage allows today. With the switch on, the allowance moves to the `metered` band. It admits only finish work that has no included-budget candidate on any driver, and only when the included budget does not reset within the finish hold. Deferrable work never draws metered use. An owner pin may, as the Kiro rule below already allows, and the record says so. Real provider, credential and CLI holds still win. A worker already running when the budget runs out keeps running and may draw metered use until it finishes; Boss does not stop running work to save money, and pacing and the reserve keep such workers few. Switches exist only for drivers whose metered signal is qualified, `claude` and `kiro` first.
+A used-up included budget stops new automatic launches in routed scopes on that driver unless its metered switch (`route_metered_<driver>`, section 8, default off) is on. This holds whenever `router` is on, not only under `router_pacing`. This applies to split-allocated work under `router`, review members only under `router_reviews`, and fixed roles only under `router_pool_roles`. Legacy pool roles with their flags off, the background coordinator and utility-model calls remain outside this admission rule and can still draw metered use. With the switch on, the allowance moves to the `metered` band. It admits only finish work that has no included-budget candidate on any driver, and only when the included budget does not reset within the finish hold. Deferrable work never draws metered use. An owner pin may, as the Kiro rule below already allows, and the record says so. Real provider, credential and CLI holds still win. A worker already running when the budget runs out keeps running and may draw metered use until it finishes; Boss does not stop running work to save money, and pacing and the reserve keep such workers few. Switches exist only for drivers whose metered signal is qualified, `claude` and `kiro` first.
 
 **Resets: what capacity is worth depends on the time to reset.** Included budget left at a reset is lost, so near a reset with budget left, using it costs nothing. When the budget is gone and its reset is near, waiting costs only time. The router reads remaining quota and time to reset, both already in the probe readings and quota history, in three places.
 
 - **Projected unused share.** For each pacing window, `unused_at_reset = spendable − burn × projected worker-hours until reset`, where projected worker-hours are the running workers' expected remaining hours plus the recorded hours of queued work. Router state and the Capacity tab show it per allowance, so the owner can see capacity that will go unused and decide whether to file more work.
 - **Pull forward.** When every pacing window of an allowance projects more unused share at its reset than one more worker would use before that reset, plus a stated margin, background work is admitted on it even when free capacity does not exceed the queued finish and start work. Start work needs no new rule: it is admitted up to the sustainable figure, which already rises as a reset approaches. Requiring every window prevents a five-hour window about to reset from pulling work forward while the weekly window is short. The router admits only work already queued. It does not move an owner-set automation schedule or create work.
-- **Hold for a near reset.** When a launch has no admissible included-budget candidate, and the binding window of one of its candidates resets within the launch's hold, the launch waits with that reset as its next eligible time (`route_wait`, "waiting for `claude` to reset at 19:00"). Only after the hold may finish work take the `metered` band.
+- **Hold for a near reset.** When finish work has no admissible included-budget candidate, and all binding windows of one of its candidates permit admission at a reset within the finish hold, the launch waits with that reset as its next eligible time (`route_wait`, "waiting for `claude` to reset at 19:00"). Only after the hold may finish work take the `metered` band.
 
-| Work                                                           | Deferrable                                         | Pulled forward when capacity would go unused | Near reset, instead of metered use               |
-| -------------------------------------------------------------- | -------------------------------------------------- | -------------------------------------------- | ------------------------------------------------ |
-| Background (post-merge review, automation triage, progression) | Yes, until the earliest reset among its candidates | Yes                                          | Always waits; never draws metered use            |
-| Start (implementation, investigation, design)                  | Within the start hold                              | Through the sustainable figure               | Waits; never draws metered use                   |
-| Finish                                                         | Only within the finish hold                        | Admitted first already                       | Waits within the finish hold, then metered if on |
-| Rows marked critical                                           | No                                                 | Admitted first already                       | No hold; metered if on                           |
+| Work                                                           | May wait for a near reset                 | Pulled forward when capacity would go unused | Near reset, instead of metered use               |
+| -------------------------------------------------------------- | ----------------------------------------- | -------------------------------------------- | ------------------------------------------------ |
+| Background (post-merge review, automation triage, progression) | Yes, until included capacity is available | Yes                                          | Always waits; never draws metered use            |
+| Start (implementation, investigation, design)                  | Yes, until included capacity is available | Through the sustainable figure               | Waits; never draws metered use                   |
+| Finish                                                         | Yes, within the finish hold               | Admitted first already                       | Waits within the finish hold, then metered if on |
+| Rows marked critical                                           | No                                        | Admitted first already                       | No hold; metered if on                           |
 
-The holds are new parameters: starting hypotheses of 4 hours for start work and 30 minutes for finish work, in shadow only, chosen by calibration (section 9). Pulling work forward is part of pacing and needs `router_pacing`. Holds for a near reset apply whenever routing is on, because they decide whether finish work pays for metered use. Kiro's date-only reset uses the conservative bound described below for pacing, projected unused share and holds alike, so the router never pulls work forward on a guessed early reset. A fresh report that shows the new period ends a hold early.
+Only finish work has a calibrated hold: a starting hypothesis of 30 minutes, in shadow only, chosen by calibration (section 9). Background and start work always wait for included capacity; there is no start-hold parameter. Their next eligible time is the earliest conservative reset at which all binding windows of any capable candidate could admit the launch; if unknown, wait for a fresh sampler reading. An earlier capacity change triggers reconsideration. Pulling work forward is part of pacing and needs `router_pacing`. Holds for a near reset apply whenever routing is on, because they decide whether finish work pays for metered use. Kiro's date-only reset uses the conservative bound described below for pacing, projected unused share and holds alike, so the router never pulls work forward on a guessed early reset. A fresh report that shows the new period ends a hold early.
 
 **Credit-billed drivers: Kiro.** The monthly plan pool is the normal allowance. Reuse `kiro-cli chat --v2 --no-interactive /usage` through [KiroQuotaProbe](../../engine/driver/src/kiro/quota.rs); V3 treats `/usage` as a model prompt and is not a substitute. Extend the existing [parser](../../engine/driver-quota/src/kiro.rs), wire type and history to retain numeric `credits_used` and `credits_total` alongside the provider percentage and reset-date text; never parse the UI label back into data. Compute `spendable_credits = max(0, total − used − reserve_credits)` and `sustainable = spendable_credits / (credit_burn_per_worker_hour × active_hours_until_reset)`. This is the same calculation as the percentage allowances, with credit deltas giving better precision. Separate billing periods; a reset or top-up is not negative burn. Calibrate from the post-ramp traffic, not the seven historical Kiro runs.
 
@@ -407,7 +407,7 @@ If there is no usable current-period balance, no defensible reset horizon, or no
 
 Quota independence is a possible optimization, not an entry gate. To justify removing the Gemini constraint, bracket isolated Sonnet and Opus runs with fresh reads of all four buckets on an otherwise quiet account, record worker-hours and provider lag, include matched idle intervals and repeat across a five-hour reset. Exclude reset-crossing deltas from burn estimates. Graduation from this measurement requires zero attributable Gemini burn within measured resolution across the repeated brackets; if the evidence is noisy or positive, keep both constraints and route normally under them. The [acceptance ledger](antigravity-claude-gpt-acceptance-ledger.md#open-boundaries-and-remaining-caveats) documents why the existing active-account captures cannot establish independence.
 
-**Budget share: one yardstick across drivers.** A run's budget share is what it consumed of its driver's cost window, as a fraction of that window's included budget. Experiments, trials and fit readouts compare cost in it (sections 9 to 11). It is not a routing input. The pick above already favours the allowance with the most capacity per remaining hour, and pricing candidates by budget share would move work by plan price, which is a change of fit without measurement.
+**Budget share: a per-driver yardstick.** A run's budget share is what it consumed of its driver's cost window, as a fraction of that window's included budget. Experiments, trials and fit readouts compare cost in it (sections 9 to 11). It is not a routing input. The pick above already favours the allowance with the most capacity per remaining hour, and pricing candidates by budget share would move work by plan price, which is a change of fit without measurement.
 
 | Driver                           | Cost window                                       | A run's consumption                                    | The window's size                                                     |
 | -------------------------------- | ------------------------------------------------- | ------------------------------------------------------ | --------------------------------------------------------------------- |
@@ -425,17 +425,23 @@ per_point = Σ heaviness of Boss runs on the allowance over qualifying intervals
 - An interval runs between consecutive quota samples. It qualifies when no reset falls inside it, the reading did not step down, and every run active on the allowance during it recorded complete token classes. The summed rise must span the calibrated number of whole-percent steps.
 - A run's heaviness inside an interval comes from a usage checkpoint: at each quota sample the sampler records each running run's cumulative token classes. Today only a run's latest cumulative total is stored (`set_run_cost_snapshot` in `engine/work-db/src/run_rows.rs`). Until checkpoints exist, a run is apportioned across intervals by its active time, and the calibration replay reports the error that adds.
 - Use that Boss does not capture, such as the owner's own sessions, raises the reading with no heaviness and makes `per_point` too small. Intervals with no Boss run on the allowance measure it directly. The fit subtracts their median rate per hour, reports what remains as unattributed beside `per_point`, and never charges it to a family.
-- Both arms of a concurrent experiment are charged with the same `per_point`. An error in `per_point` scales both alike and leaves the direction of the comparison intact. A dollar figure carries the error, and the readout shows `per_point` with its interval count and fit error.
-- The fit covers a trailing period (starting hypothesis: seven days), recomputed daily, per allowance. Claude also reports weekly windows per model group (`windows.rs`). Whether the plan counts each model in proportion to its list price is a hypothesis. Where a group's window moves only with that model's runs, the fit is repeated per model, and per-model sizes replace the single size when they differ by more than the fit error.
+- Both arms of a concurrent experiment are charged with the same `per_point`. A common scale error scales both alike within a driver; different model mixes or driver mixes can still bias the direction, so fit uncertainty accompanies the comparison. A dollar figure carries the error, and the readout shows `per_point` with its interval count and fit error.
+- The fit covers a trailing period (starting hypothesis: seven days), recomputed daily, per allowance. Claude also reports weekly windows per model group (`windows.rs`), but those are separate pacing constraints, not cost denominators. Model-specific coefficients must estimate movement of the same `Current week (all models)` window: fit nonnegative coefficients in Δall-model percentage = Σ coefficient_model × model heaviness, after the outside-use correction, using intervals with an identifiable, full-rank model mix. Single-model intervals also identify that model's coefficient. Report fit uncertainty; if coefficients cannot be identified, retain the pooled fit and disclose its model-mix limitation. Never substitute points of a model-group cap for all-model points without a measured conversion. Both arms use the same time-effective coefficients; a shared pooled-fit error can still bias comparisons that shift model mix.
 - Claude's five-hour session window, which restarts at first use after it ends, is fitted the same way for pacing. It is not a cost window.
 
-A run's budget share is its heaviness divided by the `per_point` in force when it ran, in percent of the cost window. A run that records no tokens has no budget share. Worker-hours times burn is a pacing estimate and is never used as a run's cost. Consumption a run drew as metered use is not a share of the included budget: it is reported on its own line, in credits for Kiro and in heaviness for Claude, and enters dollars at the metered rate.
+A run's budget share is its heaviness divided by the `per_point` in force when it ran, in percent of the cost window. When identifiable model coefficients are in force, use Σ coefficient_model × run heaviness_model instead, still in all-model cost-window percentage points. Split consumption across effective fit intervals; divide percentage points by 100 before multiplying by a window price. A run that records no tokens has no budget share. Worker-hours times burn is a pacing estimate and is never used as a run's cost. Consumption a run drew as metered use is not a share of the included budget: it is reported on its own line, in credits for Kiro and in heaviness for Claude, and enters dollars at the metered rate.
 
-**Kiro's share** is the run's main-portion credits divided by the plan total. Auxiliary and delegated credits are shown beside it and not added until their billing is reconciled. Each billing period, the sum of Boss runs' main credits is compared with the pool's movement; the difference is reported as unattributed and charged to no family. On 2026-12-10 the 11 treatment-arm Kiro runs of `revision_gate_bar` used 169.1 main credits, 1.8% of the 9,326-credit pool.
+**Kiro's share** is the run's main-portion credits divided by the plan total. Auxiliary and delegated credits are shown beside it and not added until their billing is reconciled. Each billing period, the sum of Boss runs' main credits is compared with the pool's movement; the difference is reported as unattributed and charged to no family. The 30-day readout on 2026-12-10 totals 169.1 main credits across 11 treatment-arm Kiro runs: 1.8% relative to the 9,326-credit pool total, not measured current-period usage. Their billing-period allocation was not captured. This already conflicts with the app reading of 20.28 credits used for the period resetting 2027-01-01 (finding 10), if those runs belong to that period. This mismatch is the first reconciliation datum; do not infer period usage or a reconciled share from it. Retain run timestamps and period boundaries and reconcile before treating these historical amounts as measured plan consumption.
 
-**Per accepted outcome.** For an experiment arm, a trial arm or a route, the figure is the summed budget share of every run of every settled family, divided by that set's merged families. Settled means merged or closed without merging. Every run up to the merge or close counts, including failed, retried, cancelled and orphaned runs, so wasted work counts against the arm or route that launched it. Families still open are reported as pending and left out of both sums. Post-merge runs are read separately, as they are today. Shares in different drivers' units are shown per driver; they are added only as dollars.
+**Per accepted outcome.** For an experiment arm, a trial arm or a route, sum spend of settled families and divide by merged families. Settled means merged or closed without merging. Every pre-settlement run counts, including failed, retried and cancelled runs. A zero merged denominator produces no ratio, never zero cost.
+
+An orphaned run is a launched execution without a reachable family root, or detached from its original family by deletion or loss of linkage. Persist its family/arm assignment at launch independently of the task row; retries inherit that assignment even when their driver changes. Charge linked orphans to that original arm and actual run driver. Family-less roles such as answer agents carry their launch route and, if invoked for an enrolled family, its arm; otherwise they appear as unassigned spend by route and driver, never silently disappear or get assigned an invented experiment arm.
+
+Every readout shows pending spend to date by arm and driver for all open families, including stalled or abandoned ones, plus pending family count, oldest age, and orphan/unassigned spend. Keep pending spend outside the settled ratio but withhold the cost verdict if pending spend exceeds 5% of total measured spend in either arm or differs between arms by more than 5 percentage points (pending / settled-plus-pending spend). Apply this per driver and to pooled dollars when available. Unknown pending amounts or unassigned spend in an experiment's launch scope also withhold the verdict until attribution and coverage are resolved. Thus never-settling families cannot make an arm appear cheaper. Post-merge runs are read separately. Shares in different drivers' units are shown per driver and added only as dollars.
 
 **Dollars.** `dollars = budget share × price of the cost window`. The price comes from the driver's valuation basis: the plan's monthly price, prorated for a weekly window by 7 / 30.44. Metered use is priced at the basis's metered rate: Kiro overage at its recorded rate per credit, and Claude extra usage at API list price, recorded as the owner's report and labelled as such until a bill confirms it. That is the one place where heaviness is itself a valuation. Without a valuation basis there are no dollars, and API-equivalent dollars never stand in for one. As the [Kiro design](add-kiro-kiro-cli-as-a-worker-driver.md) already requires, dollars are never derived from credits without a recorded rate and valuation basis. The Kiro retail figures above describe the Pro plan's 1,000 credits. This account's 9,326-credit pool does not match that plan, so they are not its basis.
+
+Before raw samples or checkpoints are pruned at 30 days, persist append-only per-run accounting revisions: included share by driver/cost window, metered quantities and units, coverage/unknown reason, effective interval, fit version and coefficients with uncertainty, source sample/checkpoint references and valuation-basis id. Retain these records and referenced fit/basis versions for as long as executions and experiment reports are retained, with no 30-day expiry. Finalize on completion and before pruning for still-open runs; later data creates a new revision rather than overwriting the old one. A readout records its accounting cutoff and revision ids so an old readout can be replayed after pruning without refitting or repricing. Unknown historical data stays unknown.
 
 A valuation basis is an owner record: dated, append-only, written with `bossctl` and read by the engine. A readout names the basis that priced it, so an old readout stays reproducible after a price change.
 
@@ -615,7 +621,7 @@ Summary columns are kept as long as the execution. Besides the choice and its ba
 - **I2. One driver's failure does not stop a kind of finishing work, unless a capability requires that driver.** For each finish class either another driver can run it or a recorded reduced shape replaces it (the single-reviewer review). The classes that still depend on one driver are listed in the fit table and shown in the Capacity tab: the `ConflictResolution` and `CiRemediation` kinds (capability); the supervisor, post-merge reviewer, review guide, automation triage and answer agent roles until a trial graduates an alternate; and, outside the router, the utility-model calls and the background coordinator.
 - **I3. Owner settings and machine state are separate layers.** After the one-time switch migration from the owner's split (section 12), the engine never writes an owner flag, switch or pin. Machine state (bands, drain state, trial pauses and consumed unknown-reading admissions) lives in its own engine record, under a key of the existing `metadata` table that nothing else writes. An owner setting is read at every decision and wins. Every automatic stop has its own boolean kill switch, read live.
 - **I4. A refusal is a wait, never an error.** The router's only negative result is a wait with a reason and a next eligible time. If the router itself faults, that launch uses the legacy decision, the record says `fallback`, and a condition is raised.
-- **I5. Metered spend is the owner's choice.** No automatic launch is admitted onto a driver whose included budget is used up unless that driver's `route_metered_<driver>` switch is on, and then only finish work with no included-budget candidate, after its hold. Deferrable work never draws metered use. A router fault cannot bypass this: the legacy fallback for a routed scope keeps the budget stop. The one exception is an owner pin, which the record marks.
+- **I5. Admission onto exhausted budgets is opt-in within routed scopes.** No new automatic launch in a scope enabled by `router`, `router_reviews` or `router_pool_roles` is admitted onto a driver whose included budget is used up unless that driver's `route_metered_<driver>` switch is on, and then only finish work with no included-budget candidate, after its hold. Deferrable work never draws metered use. A router fault cannot bypass this: the legacy fallback for a routed scope keeps the budget stop. An owner pin is an exception, which the record marks. Already-running workers, legacy pool roles whose routing flags are off, the background coordinator and utility-model calls can still draw metered use; I5 is not an account-wide billing guarantee.
 
 **The 2026-12-04 failure, part by part.**
 
@@ -640,7 +646,7 @@ Summary columns are kept as long as the execution. Besides the choice and its ba
 | `router_pool_roles`                                                              | off                                                                  | Roles whose driver is fixed in code (supervisor, post-merge reviewer, review guide, automation triage, answer agent) are routed, so they obey bands and can be trialled. Automation-produced tasks are routed by class, not by slot.                                                                                                                                                                                  |
 | `route_driver_<driver>` (six flags; `route_driver_agy_3p` for `agy-3p`)          | initialized once from current positive shares; explicit settings win | The driver is a routed candidate for qualified classes. Kiro's 30% migrates to on. Off: never automatically routed; a pin or an enabled trial still reaches it within capability and allowance constraints.                                                                                                                                                                                                           |
 | one per trial                                                                    | off                                                                  | The trial assigns its share (section 11).                                                                                                                                                                                                                                                                                                                                                                             |
-| `route_metered_<driver>` (`route_metered_claude` and `route_metered_kiro` first) | off                                                                  | Once the driver's included budget is used up, finish work with no included-budget candidate may draw on its metered use after the finish hold (section 4). Off: a used-up included budget stops automatic launches on that driver. A switch exists only for a driver whose metered signal is qualified.                                                                                                               |
+| `route_metered_<driver>` (`route_metered_claude` and `route_metered_kiro` first) | off                                                                  | Once the driver's included budget is used up, finish work with no included-budget candidate may draw on its metered use after the finish hold (section 4). Off: a used-up included budget stops new automatic launches in enabled routed scopes on that driver. A switch exists only for a driver whose metered signal is qualified.                                                                                  |
 
 The scope flags have effect only while `router` is on. Nothing this project ships changes a launch until the owner turns `router` on.
 
@@ -672,20 +678,20 @@ Observational per-driver outcomes are displayed and never used as a routing inpu
 
 **The first calibration chooses; it does not validate.** It needs at least seven days of shadow decisions, covering one full weekly window, because per-window quota history began on 2026-12-09. It produces the parameter values, each with the measurement behind it and the margin applied. The replay then asserts the invariants on the frozen traffic. The replay is model-based: it shows how the mechanism behaves against recorded arrivals and recorded burn, and it cannot show how a provider behaves under a different load. Calibration is a dependency of every enforcing entry in the breakdown, so the gate sits before the phase it governs.
 
-| Parameter                                              | Starting hypothesis (shadow only)                                              | Chosen from                                                                                                                                                                           |
-| ------------------------------------------------------ | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Burn per worker-hour, per allowance                    | The prior in mono#4214 for percentage windows; unknown for Kiro until measured | Percentage or typed plan-credit deltas over worker-hours; separate periods and include both consumers of Gemini quota                                                                 |
-| Reading lag and upper burn estimate                    | One bounded admission while unknown (section 4)                                | Post-ramp Kiro samples and both Antigravity groups; replay stale, failed and unchanged readings without renewing an unmeasured admission                                              |
-| Minimum interval and smoothing for the estimator       | Enough to span several whole-percent steps                                     | Replay error against later readings                                                                                                                                                   |
-| Activity profile                                       | Every hour equally active                                                      | Recorded launches by hour of week                                                                                                                                                     |
-| Reserve percentile and margin                          | 95th percentile of demand, plus 25%                                            | Recorded demand of single-driver and no-alternative finish work                                                                                                                       |
-| Drain threshold K                                      | 2                                                                              | Recorded pre-start failure streaks: the smallest K with no false drain                                                                                                                |
-| Cool-down and its cap                                  | 15 minutes, doubling                                                           | Recorded recovery times                                                                                                                                                               |
-| Wait-age alert, per class                              | None                                                                           | Recorded ready-wait at a high percentile                                                                                                                                              |
-| Trial hard-stop run length                             | None                                                                           | The smallest n for which the recorded baseline failure rate to the power n is below 0.01                                                                                              |
-| Window size `per_point`, per allowance and model group | None: budget share is reported as unmeasured until the first fit               | Ratio fit of heaviness to reading movement over qualifying intervals; trailing length and minimum steps chosen by replay error against later readings, with unattributed use reported |
-| Hold for a near reset, per band                        | Start 4 hours; finish 30 minutes; background until reset                       | Recorded ready-wait by class and recorded reset times; the longest hold whose replay keeps every finish class within its wait-age alert                                               |
-| Pull-forward margin                                    | One worker's expected use before the reset                                     | Replay of projected against actual unused share at each recorded reset                                                                                                                |
+| Parameter                                                       | Starting hypothesis (shadow only)                                                       | Chosen from                                                                                                                                                                           |
+| --------------------------------------------------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Burn per worker-hour, per allowance                             | The prior in mono#4214 for percentage windows; unknown for Kiro until measured          | Percentage or typed plan-credit deltas over worker-hours; separate periods and include both consumers of Gemini quota                                                                 |
+| Reading lag and upper burn estimate                             | One bounded admission while unknown (section 4)                                         | Post-ramp Kiro samples and both Antigravity groups; replay stale, failed and unchanged readings without renewing an unmeasured admission                                              |
+| Minimum interval and smoothing for the estimator                | Enough to span several whole-percent steps                                              | Replay error against later readings                                                                                                                                                   |
+| Activity profile                                                | Every hour equally active                                                               | Recorded launches by hour of week                                                                                                                                                     |
+| Reserve percentile and margin                                   | 95th percentile of demand, plus 25%                                                     | Recorded demand of single-driver and no-alternative finish work                                                                                                                       |
+| Drain threshold K                                               | 2                                                                                       | Recorded pre-start failure streaks: the smallest K with no false drain                                                                                                                |
+| Cool-down and its cap                                           | 15 minutes, doubling                                                                    | Recorded recovery times                                                                                                                                                               |
+| Wait-age alert, per class                                       | None                                                                                    | Recorded ready-wait at a high percentile                                                                                                                                              |
+| Trial hard-stop run length                                      | None                                                                                    | The smallest n for which the recorded baseline failure rate to the power n is below 0.01                                                                                              |
+| Window size `per_point`, per cost window and identifiable model | None: budget share is reported as unmeasured until the first fit                        | Ratio fit of heaviness to reading movement over qualifying intervals; trailing length and minimum steps chosen by replay error against later readings, with unattributed use reported |
+| Hold for a near reset, per band                                 | Finish 30 minutes; start/background wait for included capacity without a hold parameter | Recorded ready-wait by class and recorded reset times; the longest hold whose replay keeps every finish class within its wait-age alert                                               |
+| Pull-forward margin                                             | One worker's expected use before the reset                                              | Replay of projected against actual unused share at each recorded reset                                                                                                                |
 
 ### 10. Experiments stay comparable
 
@@ -697,10 +703,10 @@ The `ci_as_build` readout showed a time-to-merge difference that came from drive
 4. **The readout checks balance as a standing matter.** For each experiment: arm by first-launch driver, and arm by product, with a warning below 0.01, the threshold the sample-ratio check already uses. This would have flagged `ci_as_build` without a hand analysis.
 5. **The readout shows per-driver figures two ways beside the pooled delta.** By first-launch driver, as today, which describes the population. And by the driver that ran each run: each arm's runs, budget share and credits by run driver and stage, and the share of each arm's families with any run on each driver. A difference in driver mix that arises after assignment, such as 11 Kiro runs in treatment against none in control, is then visible without a hand query. The share of families touching each driver is also a balance check with the 0.01 warning. It flags and never withholds: driver mix after assignment can be an effect of the treatment, and the budget-share comparison already counts every driver.
 6. **Turning the router on is a basis change for driver-scoped experiments.** Experiments that enrol by first-launch driver will see that population shift with capacity. Both arms cross the change together, so the comparison inside the experiment stays valid. The pooled figure may mix two populations, which the strata expose. The date each routing flag is turned on is recorded in the outcomes doc.
-7. **Cost is compared in budget share per accepted outcome, over every driver that ran** (section 4). Kiro runs count through their recorded credits and percentage-window runs through the window-size estimate, so no family is left out because its runs span drivers. With a valuation basis for every driver present in an arm, the per-driver shares sum to dollars per merged family. Otherwise the readout shows each driver's share per merged family and names the drivers with no basis. As the cost delta is today, the comparison is withheld when more than 5% of either arm's settled families contain a run whose budget share is unmeasured. API-equivalent dollars remain a labelled heaviness column for token-billed runs, under their existing 5% gate.
+7. **Cost is compared in budget share per accepted outcome, over every driver that ran** (section 4). Kiro runs count through their recorded credits and percentage-window runs through the window-size estimate, so no family is left out because its runs span drivers. With a valuation basis for every driver present in an arm, the per-driver shares sum to dollars per merged family. Otherwise the readout shows per-driver share deltas and names missing bases, with no pooled cost delta or verdict. It never adds percentages across drivers. Withhold the cost comparison when more than 5% of either arm's settled families contain a run with unmeasured budget share; print observed partial totals and missing-family/run shares by cause, never coverage-scale them into a verdict. The recorded week has 738/4,959 runs unmeasured (14.9%), including 638/1,894 Claude runs (33.7%) and all sampled Grok runs; family incompleteness is likely higher, so this gate is expected to withhold initially. Complete Claude transcript/hook token-class capture and Grok completion/retry token capture (finding 4), plus usage checkpoints, are prerequisites for usable fits and cost verdicts on those drivers. The pending-spend guard in section 4 applies independently. API-equivalent dollars remain a labelled heaviness column for token-billed runs, under their existing 5% gate.
 8. **Token figures stay token-only, and unequal exclusion withholds them.** A credit-billed run has no tokens, and a run with no token record has no value. Counting either as zero, or converting credits to tokens, is not allowed, so a family that contains one stays out of token means. What changes is that the exclusion is never silent and never skews a verdict. For each token figure (tokens per merged family with its median, trimmed mean and classes, per-stage tokens, the per-driver strata, and the affected-stage per-run figures), the readout computes each arm's excluded share: merged families for family figures, runs for per-run figures. It splits that share by cause (credit-billed, unmeasured, class not reported). The treatment-minus-control token delta is withheld when the two arms' excluded shares differ by more than 5 percentage points, the same number as the existing cost cap. Within that bound the delta is printed with both arms' shares beside it. The reason names the counts, for example "token delta withheld: treatment leaves out 11 of 62 merged families (18%), control 4 of 63 (6%); at most 5 points apart". At the 15-family comparability gate one family is about 7 points, so a single unequal exclusion withholds the delta. That is intended: at that size one family moves the mean. The bound is a readout threshold, changed by pull request like the cost cap, and not a routing parameter.
-9. **For new keys, enrolment no longer depends on the first driver being token-billed.** The unconditional Kiro exclusion at launch (`ApplicableDrivers::includes`) and at readout (`experiment_enrolment`) existed because a Kiro family had no comparable cost unit (finding 19). Budget share gives it one. Under the router the exclusion would also make enrolment depend on routing, against rule 1, because the first-launch driver then follows capacity. Each registry entry therefore declares its accounting basis. Every key registered before this change is `token_only` and keeps today's rule, because changing who is enrolled mid-run changes the population, and that needs a new key. Keys registered after it are `budget_share`: a Kiro-first family draws a bucket like any other, and its outcomes and budget share count. A driver-scoped experiment still enrols only its declared drivers' first-launch families; that is the treatment's scope, not a measurement exclusion. Families already recorded `not_applicable` have no arm and are not given one afterwards.
-10. **What decides an experiment.** The cost verdict is budget share per accepted outcome, read with the outcome guardrails. Token deltas are evidence of mechanism: they show where a change saves tokens on token-billed drivers, and rule 8 shows them only when the arms are measured alike. Rules 5, 7 and 8 apply to every key, old or new, because they change only how a readout is computed.
+9. **For new keys, enrolment no longer depends on the first driver being token-billed.** The unconditional Kiro exclusion at launch (`ApplicableDrivers::includes`) and at readout (`experiment_enrolment`) existed because a Kiro family had no comparable cost unit (finding 19). Budget share gives it one. Under the router the exclusion would also make enrolment depend on routing, against rule 1, because the first-launch driver then follows capacity. Each registry entry therefore declares its accounting basis. Every key registered before this change is `token_only` and keeps today's rule, because changing who is enrolled mid-run changes the population, and that needs a new key. New declarations must explicitly select `budget_share` (legacy keys are grandfathered by an explicit list, not a time-dependent default): a Kiro-first family draws a bucket like any other, and its outcomes and budget share count. A driver-scoped experiment still enrols only its declared drivers' first-launch families; that is the treatment's scope, not a measurement exclusion. Families already recorded `not_applicable` have no arm and are not given one afterwards.
+10. **What decides an experiment.** The cost verdict is the pooled dollar delta derived from per-driver budget share per accepted outcome, read with outcome guardrails, only when all contributing drivers have valuation bases and both coverage and pending-spend gates pass. Otherwise show per-driver measured deltas and the explicit withholding reason; do not declare a pooled winner. Token deltas are evidence of mechanism: they show where a change saves tokens on token-billed drivers, and rule 8 shows them only when the arms are measured alike. Rules 5, 7 and 8 apply to every key, old or new, because they change only how a readout is computed.
 
 Applied to the `revision_gate_bar` readout in finding 19, rule 8 withholds the token delta (18% against 6%, 11 points apart), rule 5 shows the 11 Kiro runs, and rule 7 counts their 169.1 credits in the treatment arm's budget share.
 
@@ -781,7 +787,7 @@ For the missing strong tier, qualify the existing Opus family through the same r
 | Quota holds                                                                             | The source of the `held` band.                                                                                                                                                                           | Unchanged mechanism. A notice no longer stops anything.                                              |
 | Credential holds and CLI admission (mono#4359, mono#4483)                               | Read as inputs: a driver that either has stopped is not a candidate.                                                                                                                                     | Unchanged mechanisms, each with its own flag.                                                        |
 | Pre-start failure alert                                                                 | Feeds the drain state machine.                                                                                                                                                                           | The alert remains.                                                                                   |
-| Silent metered use (an account with extra usage keeps running past its included budget) | A used-up included budget stops automatic launches on that driver unless its `route_metered_<driver>` switch is on (invariant I5).                                                                       | The legacy path, with `router` off, behaves as today.                                                |
+| Silent metered use (an account with extra usage keeps running past its included budget) | In enabled routed scopes, a used-up included budget stops new automatic launches on that driver unless its `route_metered_<driver>` switch is on (invariant I5).                                         | The legacy path, with `router` off, behaves as today.                                                |
 
 **The owner's remaining controls.** The router flags; one on/off switch per driver; one metered-use switch per driver with a qualified metered signal; per-row and per-product pins; each trial's on/off; and the valuation basis recorded for each plan. There are no percentages, no dollar ceiling and no preference dial (see Non-goals). The provider's own spend limit bounds metered use.
 
@@ -805,7 +811,7 @@ Owner decisions:
 - **Tiers under pressure.** When every candidate for a piece of new work is paced, the work waits at its tier. The alternative, running it a tier lower, is a fit change without measurement. The recommendation is to wait.
 - **One reviewer when only one review driver can launch.** The recommendation is to proceed with one reviewer, because a full stop of reviews blocks all finishing work, and the reduced review is recorded and visible. The alternative is to wait for a second driver.
 - **Which work is background.** Post-merge review, automation triage and progression are the proposal. The queue treats them like new work today.
-- **Automatic metered use.** Each `route_metered_<driver>` switch ships off, so once a driver's included budget is used up its single-driver finish work (the supervisor, `ConflictResolution` and `CiRemediation` on `claude`) waits for the reset. The recommendation is to keep the switches off until metered use is measured per run, and then to turn on `route_metered_claude` if those waits prove longer than the owner will accept. The alternative is to turn it on from the start, which keeps finishing work moving at metered prices with only the provider's own spend limit as a bound.
+- **Automatic metered use.** Each `route_metered_<driver>` switch ships off, so in enabled routed scopes once a driver's included budget is used up its single-driver finish work (the supervisor, `ConflictResolution` and `CiRemediation` on `claude`) waits for the reset. The recommendation is to keep the switches off until metered use is measured per run, and then to turn on `route_metered_claude` if those waits prove longer than the owner will accept. The alternative is to turn it on from the start, which keeps finishing work moving at metered prices with only the provider's own spend limit as a bound.
 
 Risks:
 
@@ -822,16 +828,16 @@ Risks:
 - **Record volume.** About 5,000 executions a week produce at least that many decisions. Change-only recording for repeated waits and the 30-day clearing of snapshots bound it.
 - **Unrouted model use.** The background coordinator session and utility-model calls stay outside the router and depend on one provider each. That exclusion is intentional (Non-goals): this design does not give those calls a capacity-aware resolution seam.
 - **Published capability figures are not evidence about this repository's work.** The DeepSWE v1.1 near-parity claim for `gpt-6.1-sol` (OpenAI, 2026-09-29) and the review cost-per-task figures from Bigger Isn't Always Better (2026) cited in section 3 are hypotheses to test through trials.
-- **Window sizes are estimates, and model weighting is a hypothesis.** `per_point` rests on whole-percent readings, apportioned heaviness until checkpoints exist, and a median correction for use outside Boss. Whether a plan counts models in proportion to their list prices is untested. Both arms share one `per_point`, so an experiment's direction survives an error in it; a dollar figure does not.
+- **Window sizes are estimates, and model weighting is a hypothesis.** `per_point` rests on whole-percent readings, apportioned heaviness until checkpoints exist, and a median correction for use outside Boss. Whether a plan counts models in proportion to their list prices is untested. Both arms share effective fits, but a model-mix or driver-mix change can still bias the comparison; report uncertainty.
 - **Valuation bases go stale.** A plan price is an owner record. A plan change that is not recorded misprices every dollar figure after it, though budget shares stay right. Readouts name the basis they used.
 - **Metered use on Claude is not yet observable per run.** Until the instrumentation lands, metered use is inferred from a 100% reading. A worker running when the budget runs out can draw metered use before the router sees it, bounded by the running count.
-- **Turning routing on changes spend behaviour.** With `router` on and metered switches off, an account with extra usage no longer draws on it for new automatic launches, so single-driver finish work waits for resets that it does not wait for today. That is intended (invariant I5) and visible as `route_wait`.
-- **The token verdict will often be withheld while Kiro's share is high.** Under rule 8 of section 10, an experiment whose arms' token exclusions differ by more than 5 points loses its token delta. Budget share is the cost verdict, so what is lost is evidence of mechanism, not the decision.
+- **Turning routing on changes spend behaviour.** With metered switches off, new automatic launches in enabled routed scopes cannot enter exhausted included budgets, so single-driver finish work waits for resets that it does not wait for today. That is intended (invariant I5) and visible as `route_wait`.
+- **The token verdict will often be withheld while Kiro's share is high.** Under rule 8 of section 10, an experiment whose arms' token exclusions differ by more than 5 points loses its token delta. Budget-share cost verdicts can also be withheld: historical token incompleteness exceeds the 5% coverage gate, pending/unassigned spend can block a comparison, and missing valuation bases prevent a pooled verdict. Complete Claude and Grok token capture and record every contributing driver's basis before expecting a usable pooled decision.
 - **Running experiments keep the old enrolment.** All-driver keys registered before the change still leave Kiro-first families out; enrolling them requires a new key.
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 38 entries (38 in-scope, 0 deferred) — one entry per seam: the pure policy crate in two steps, decision storage, the engine adapter, shadow recording, the protocol verbs and each consumer of them, calibration in two steps, one enforcing flag per scope, reset-aware admission with the metered-use switches, the experiment readout with its token-verdict guard, budget share from instrumentation through enrolment, and trials from declaration to the first declared trial.
+Breakdown size: 42 entries (42 in-scope, 0 deferred) — one entry per seam: the pure policy crate in two steps, decision storage, the engine adapter, shadow recording, the protocol verbs and each consumer of them, calibration in two steps, one enforcing flag per scope, reset-aware admission with the metered-use switches, the experiment readout with its token-verdict guard, budget share from instrumentation through enrolment, and trials from declaration to the first declared trial.
 
 Estimates include tests and build plumbing and stay within 25 files and 1,500 changed lines per entry, under the repository's 30-file limit.
 
@@ -839,12 +845,12 @@ Order and parallelism:
 
 - Independent starting entries: the router crate, route decision storage, typed Kiro credit retention, document outcome capture, balance checks in the experiment readout, and trial declarations.
 - Storage adapter chain (shared `route_view.rs`, `route_enforce.rs` and `worker_spawn.rs`): typed Kiro credit retention, fleet snapshot, declared experiment route effects, shadow routing, per-driver switches, the router flag, launch from the stored route, pacing bands, drain, review members, fixed roles. These land in that order.
-- The token-verdict guard, usage checkpoints, budget-share crate and valuation bases can also start independently. Reset-aware admission follows pacing bands and the Capacity tab and shares `route_enforce.rs` with drain.
+- The token-verdict guard, complete token capture, run budget signals, budget-share crate and valuation bases can also start independently; usable checkpoints follow complete token capture. Reset-aware admission follows pacing bands and the Capacity tab and shares `route_enforce.rs` with drain.
 - Trial assignment needs only the stored route and the trial declarations, so it runs beside pacing and drain and the Antigravity trial does not wait for review routing. It shares `route_enforce.rs` with that chain, where it adds a branch ahead of the weighted pick and leaves admission alone.
 - App chain (shared `TokenUsageWindow.swift` and `TokenUsageWindowStore.swift`): the Routing tab, then the Capacity tab.
-- Readout chain (shared `outcomes.rs` and the experiment views): token-verdict guard, balance checks, budget-share readouts, enrolment by accounting basis, trial readout, document trial readout, trial guardrails. Document outcome capture also precedes document trial readout. Antigravity strong-tier qualification and its trial declaration are separate entries; the declaration requires successful qualification evidence.
+- Readout chain (shared `outcomes.rs` and the experiment views): token-verdict guard, balance checks, durable per-run accounting, outcome gates, CLI/app rendering, enrolment by accounting basis, trial readout, document trial readout, trial guardrails. Document outcome capture also precedes document trial readout. Antigravity strong-tier qualification and its trial declaration are separate entries; the declaration requires successful qualification evidence.
 - The two calibration entries precede every enforcing entry. They need at least seven days of shadow decisions, so shadow routing should land early, and usage checkpoints before fixtures are frozen.
-- Turning a flag on and recording a valuation basis are the owner's action and is not an entry.
+- Turning a flag on and recording a valuation basis are the owner's actions and are not entries.
 
 ### Router crate with work classes and candidates
 
@@ -1084,7 +1090,7 @@ Likely changed files:
 - `tools/boss/engine/work-db/src/route_decisions.rs`
 - `tools/boss/engine/work-db/src/route_view.rs`
 
-Estimated size: ~19 files / ~1,400 changed lines
+Estimated size: ~21 files / ~1,450 changed lines
 
 Effort hint: large
 
@@ -1235,7 +1241,7 @@ Estimated size: ~10 files / ~1,400 changed lines
 
 Effort hint: medium
 
-Dependencies: CLI route commands; Usage checkpoints and run budget signals
+Dependencies: CLI route commands; Usage checkpoint storage and sampler; Run budget signals and skipped quota labels
 
 Scope: in-scope
 
@@ -1402,11 +1408,11 @@ Likely changed files:
 - `tools/boss/docs/dispatch-wait-reasons.md`
 - `tools/boss/docs/router.md`
 
-Estimated size: ~19 files / ~1,400 changed lines
+Estimated size: ~21 files / ~1,450 changed lines
 
 Effort hint: large
 
-Dependencies: Pacing bands; App Capacity tab; Usage checkpoints and run budget signals
+Dependencies: Pacing bands; App Capacity tab; Usage checkpoint storage and sampler; Run budget signals and skipped quota labels
 
 Scope: in-scope
 
@@ -1441,7 +1447,7 @@ Likely changed files:
 - `tools/boss/app-macos/Sources/Models+Engine.swift`
 - `tools/boss/docs/router.md`
 
-Estimated size: ~19 files / ~1,400 changed lines
+Estimated size: ~21 files / ~1,450 changed lines
 
 Effort hint: large
 
@@ -1612,36 +1618,78 @@ Dependencies: none
 
 Scope: in-scope
 
-### Usage checkpoints and run budget signals
+### Complete Claude and Grok token capture
 
-Add the instrumentation that budget share and metered use need (section 4; findings 17 and 18). At each 15-minute quota sample, the existing sampler records each running run's cumulative token classes and Kiro main credits as a usage checkpoint, so a run's heaviness can be split across sampling intervals. Each run records which budget it drew from (`included`, `metered` or `unknown`) and the source of that answer. For Claude, the entry first establishes in an isolated engine run whether a worker's transcript or hook payloads carry Claude Code's rate-limit record, then captures `isUsingOverage`, `overageStatus` and `rateLimitType` per run with the time of the first metered draw. For Kiro, the answer comes from the plan reading in force when each credit record arrived. The Claude `/usage` parser records the labels of the lines it skips, so an extra-usage line becomes visible if the report prints one. Nothing reads checkpoints for routing.
+Resolve finding 4 before relying on percentage-window cost fits. Reuse the existing transcript/hook cost pipeline; capture complete input, output, cache-read and cache-write classes for Claude and Grok completions, failures and retries, retaining unknown rather than zero when absent. Establish the available channels with isolated-engine fixtures and report before/after coverage by driver. Missing provider data remains an explicit limitation that withholds the cost verdict.
 
 Major deliverables:
 
-1. Checkpoint storage with an independent UTC-id migration, written by the existing sampler and pruned with quota history after 30 days, with tests that a replay or restart never duplicates a checkpoint and that an unmeasured run records unknown values, never zeros.
-2. The per-run budget field and its source (provider record, inferred from a 100% reading, or Kiro pool position), with fixture tests from recorded Claude stream lines, including the `rate_limit_event` shape in the admission tests. If no worker channel carries the record, the entry writes that finding into the per-run usage doc and keeps the inferred source.
-3. Skipped `/usage` labels on the quota reading, shown by `boss cost quota`, and the per-run budget shown by `boss cost rows`. This entry shares `protocol/src/types/driver_quota.rs` with the fleet snapshot entry; whichever lands second rebases.
+1. Captured transcript/hook fixtures exercise successful, interrupted and retried runs through the production cost reader.
+2. Coverage reports distinguish absent classes from measured zero and show whether the 5% family gate can pass.
+
+Likely changed files:
+
+- `tools/boss/engine/core/src/run_cost.rs` and cost-reader modules/tests (~8 files)
+- Driver stream parsers and fixtures (~5 files)
+- `tools/boss/docs/run-token-usage.md`
+
+Estimated size: ~14 files / ~1,200 changed lines
+
+Effort hint: large
+
+Dependencies: none
+
+Scope: in-scope
+
+### Usage checkpoint storage and sampler
+
+At each 15-minute quota sample, reuse the existing sampler to store running runs' cumulative token classes and Kiro main credits, with unknown values preserved. Checkpoints support interval attribution and do not change routing.
+
+Major deliverables:
+
+1. Independent UTC-id migration, bootstrap/upgrade and round-trip tests; idempotent sampling through replay and restart.
+2. Wire writes through the existing quota-history sampler. Pruning after 30 days requires durable accounting materialization first; failed materialization retains raw inputs and reports the failure.
 
 Likely changed files:
 
 - `tools/boss/engine/work-db/src/usage_checkpoints.rs` (new)
 - `tools/boss/engine/work-db/src/usage_checkpoints_tests.rs` (new)
-- `tools/boss/engine/work-db/src/schema_migration_registry.rs`
-- `tools/boss/engine/work-db/src/schema_init.rs`
-- `tools/boss/engine/work-db/src/schema_baseline.rs`
-- `tools/boss/engine/work-db/src/lib.rs`
-- `tools/boss/engine/work-db/src/run_rows.rs`
+- `tools/boss/engine/work-db/src/driver_quota_history.rs`
+- Schema registry, init, baseline, upgrade tests and library wiring (~5 files)
 - `tools/boss/engine/app/src/app/engine_meta.rs`
-- `tools/boss/engine/core/src/run_cost.rs`
-- `tools/boss/engine/core/src/run_cost/budget_signal.rs` (new)
-- `tools/boss/engine/driver-quota/src/windows.rs`
-- `tools/boss/engine/driver-quota/src/window_tests.rs`
-- `tools/boss/protocol/src/types/driver_quota.rs`
-- `tools/boss/protocol/src/types/usage_report.rs`
-- `tools/boss/cli/src/cost_reports.rs`
+- `tools/boss/engine/work-db/src/run_rows.rs`
 - `tools/boss/docs/run-token-usage.md`
 
-Estimated size: ~17 files / ~1,300 changed lines
+Estimated size: ~11 files / ~1,000 changed lines
+
+Effort hint: large
+
+Dependencies: Complete Claude and Grok token capture (for usable token-class checkpoints)
+
+Scope: in-scope
+
+### Run budget signals and skipped quota labels
+
+Capture whether a run used included or metered budget and the evidence source. In an isolated engine establish whether Claude transcripts or hooks carry the rate-limit record; capture `isUsingOverage`, `overageStatus`, `rateLimitType` and first metered timestamp where present, otherwise retain explicitly inferred/unknown signals. Kiro uses the plan position when each credit record arrives. Record skipped `/usage` labels so extra-usage lines are visible.
+
+Major deliverables:
+
+1. Per-run budget/source fields and provider fixture tests, preserving inference when the stream lacks a record.
+2. `boss cost quota` renders skipped labels; `boss cost rows` renders budget/source. Wire compatibility and formatter tests cover missing records.
+
+Likely changed files:
+
+- `tools/boss/engine/core/src/run_cost.rs`
+- `tools/boss/engine/core/src/run_cost/budget_signal.rs` (new) and tests (~2 files)
+- `tools/boss/engine/work-db/src/run_rows.rs`
+- Schema migration/bootstrap/upgrade wiring (~5 files)
+- `tools/boss/engine/driver-quota/src/windows.rs` and `window_tests.rs`
+- `tools/boss/protocol/src/types/driver_quota.rs` and `usage_report.rs`
+- `tools/boss/cli/src/cost_quota_cmds.rs`
+- `tools/boss/cli/src/cost_reports.rs` and formatter tests (~2 files)
+- `tools/boss/docs/run-token-usage.md`
+
+Estimated size: ~18 files / ~1,300 changed lines
 
 Effort hint: large
 
@@ -1651,12 +1699,12 @@ Scope: in-scope
 
 ### Budget-share crate
 
-Create the pure crate `tools/boss/engine/budget-share/` (section 4). It fits a percentage window's size `per_point` from quota samples and per-interval heaviness, with the qualifying-interval rules, the correction for use outside Boss and the per-model refit. It computes a run's budget share and metered consumption, Kiro's share from credits and the billing-period reconciliation, the per-accepted-outcome aggregate, and dollars from a valuation basis passed in. It has no storage, clock or network access. It takes heaviness as an input rather than pricing tokens itself. Nothing calls it yet.
+Create the pure crate `tools/boss/engine/budget-share/` (section 4). It fits a percentage window's size `per_point` from quota samples and per-interval heaviness, with the qualifying-interval rules, the correction for use outside Boss and identifiable model coefficients against the same all-model cost denominator; model-group windows remain separate pacing constraints. It computes a run's budget share and metered consumption, Kiro's share from credits and the billing-period reconciliation, the per-accepted-outcome aggregate, and dollars from a valuation basis passed in. It has no storage, clock or network access. It takes heaviness as an input rather than pricing tokens itself. Nothing calls it yet.
 
 Major deliverables:
 
-1. Fit tests over synthetic and recorded sample sequences: whole-percent steps, a step down, a reset inside an interval, an interval with an unmeasured run, quiet intervals that measure outside use, and a model-group window that moves with one model only. A fit with too few qualifying intervals returns unmeasured, never a default size.
-2. Share and aggregate tests: failed, retried and orphaned runs count; open families are pending; shares in different drivers' units are never added; a run with no tokens has no share; Kiro auxiliary credits are reported and not added.
+1. Fit tests over synthetic and recorded sample sequences: whole-percent steps, a step down, a reset inside an interval, an interval with an unmeasured run, quiet intervals that measure outside use, and identifiable single-model/mixed-model all-model-window fits. Independent model-group cap movements must never change the cost denominator; rank-deficient fits retain the disclosed pooled fallback. A fit with too few qualifying intervals returns unmeasured, never a default size.
+2. Share and aggregate tests: failed, retried and orphaned runs count; open-family spend and unassigned orphans trigger the pending-spend guard; shares in different drivers' units are never added; a run with no tokens has no share; Kiro auxiliary credits are reported and not added.
 3. Dollar conversion only with a basis, including weekly proration and a metered rate, with a test that credits never become dollars without one.
 
 Likely changed files:
@@ -1714,53 +1762,98 @@ Dependencies: none
 
 Scope: in-scope
 
-### Budget share in cost reports and experiment readouts
+### Durable per-run budget accounting and adapter
 
-Wire budget share into the cost reports and the experiment readout (section 4; section 10, rule 7). An engine adapter reads quota samples, usage checkpoints, run credits and valuation bases, calls the budget-share crate, and attaches to each run its budget share, its metered consumption and the `per_point` that priced it. The experiment outcomes report adds, per arm, budget share per accepted outcome by driver, a dollar figure when every driver present has a basis, and the 5% unmeasured gate. `boss cost rows` and `boss cost experiment` show them. The Experiments tab shows budget share as the cost figure and keeps API-equivalent dollars as a labelled heaviness column.
+Reuse quota samples, checkpoints, run credits and valuation bases through an engine adapter to the budget-share crate. Persist the accounting records and retained effective fit versions specified in section 4; no report refits historical runs after input pruning.
 
 Major deliverables:
 
-1. Per-run budget share in the usage rows and per-arm figures per accepted outcome in the outcomes report, with tests on a family whose runs span Claude, Kiro and Codex and is never left out, on a family closed without merging whose runs count, and on the unmeasured gate.
-2. CLI and app rendering with formatter tests: per-driver shares, dollars with the basis named, and the unattributed use and fit error behind each `per_point`.
-3. The token experiments and per-run usage docs explain budget share, how to read it, and that it is the cost verdict.
+1. Independent UTC-id migrations with bootstrap/upgrade tests for append-only accounting revisions and fit versions; retain as long as executions/readouts, including unknown coverage reasons, metered quantities and basis references.
+2. Completion and pre-pruning materialization, including open runs; transactional pruning refuses to remove inputs not yet accounted for. Replay after 30-day input removal reproduces the original report revision and does not use a newer fit.
+3. Read adapter exposes the chosen accounting cutoff and revision ids in usage rows. Persist original family/arm attribution at launch independently of task-row lifetime, including family-less role invocations; retries inherit it and unassigned runs remain explicit.
 
 Likely changed files:
 
-- `tools/boss/engine/core/src/cost_report/budget_share.rs` (new)
-- `tools/boss/engine/core/src/cost_report/budget_share_tests.rs` (new)
-- `tools/boss/engine/core/src/cost_report/outcomes/budget.rs` (new)
-- `tools/boss/engine/core/src/cost_report/outcomes.rs` (wiring only)
-- `tools/boss/engine/core/src/cost_report.rs`
-- `tools/boss/engine/core/BUILD.bazel`
-- `tools/boss/engine/core/Cargo.toml`
-- `tools/boss/engine/work-db/src/cost_report_db.rs`
-- `tools/boss/protocol/src/types/cost_report.rs`
+- `tools/boss/engine/work-db/src/budget_accounting.rs` and tests (new, ~3 files)
+- Schema registry/init/baseline/upgrade and library wiring (~5 files)
+- `tools/boss/engine/work-db/src/driver_quota_history.rs`
+- `tools/boss/engine/work-db/src/usage_checkpoints.rs`
+- `tools/boss/engine/core/src/cost_report/budget_share.rs` and tests (new)
+- `tools/boss/engine/core/src/run_cost.rs`
+- `tools/boss/engine/execution-runner/src/runner/worker_spawn.rs` and attribution tests (~2 files)
+- Core/work-db BUILD and manifest wiring, lockfile (~5 files)
 - `tools/boss/protocol/src/types/usage_report.rs`
-- `tools/boss/cli/src/cost_reports.rs`
-- `tools/boss/cli/src/cost_experiment_format.rs`
-- `tools/boss/cli/src/cost_experiment_tests.rs`
-- `tools/boss/app-macos/Sources/TokenUsageExperimentComparison.swift`
-- `tools/boss/app-macos/Sources/TokenUsageCostModels.swift`
-- `tools/boss/app-macos/Tests/BossTests/TokenUsageExperimentTests.swift`
-- `tools/boss/docs/token-experiments.md`
-- `tools/boss/docs/run-token-usage.md`
-- `Cargo.lock`
 
-Estimated size: ~19 files / ~1,500 changed lines
+Estimated size: ~21 files / ~1,450 changed lines
 
 Effort hint: large
 
-Dependencies: Token verdict guard and run-driver strata in experiment outcomes; Usage checkpoints and run budget signals; Budget-share crate; Valuation bases
+Dependencies: Usage checkpoint storage and sampler; Run budget signals and skipped quota labels; Budget-share crate; Valuation bases
+
+Scope: in-scope
+
+### Budget-share outcome aggregation and verdict gates
+
+Aggregate retained run accounting by original family/arm and actual run driver, including failed, retried and orphaned executions. Show settled cost per accepted outcome, pending spend and unassigned spend. Apply coverage and pending-spend gates independently, with no pooled verdict until every contributing driver has a valuation basis.
+
+Major deliverables:
+
+1. Mixed Claude/Kiro/Codex families, closed-without-merge families, zero accepted outcomes and family-less runs exercise attribution without selective exclusion.
+2. Tests cover stalled families, unknown pending spend, differential pending shares, more than 5% incomplete families, missing valuation bases and retained historical revisions; output explicit reasons rather than a cost winner when gated.
+3. Typed per-arm/per-driver deltas, coverage causes, fit uncertainty and basis ids are shared by CLI and app.
+
+Likely changed files:
+
+- `tools/boss/engine/core/src/cost_report/outcomes/budget.rs` and tests (new, ~3 files)
+- `tools/boss/engine/core/src/cost_report/outcomes.rs`
+- `tools/boss/engine/core/src/cost_report.rs`
+- `tools/boss/engine/work-db/src/cost_report_db.rs`
+- `tools/boss/protocol/src/types/cost_report.rs`
+- Core BUILD wiring
+- `tools/boss/docs/token-experiments.md`
+
+Estimated size: ~9 files / ~1,200 changed lines
+
+Effort hint: large
+
+Dependencies: Durable per-run budget accounting and adapter; Token verdict guard and run-driver strata in experiment outcomes
+
+Scope: in-scope
+
+### Budget-share CLI and app rendering
+
+Render the shared accounting aggregate in `boss cost rows`, `boss cost experiment` and the Experiments tab. Keep API-equivalent dollars labelled as heaviness. Show per-driver deltas without adding percentages, basis-priced pooled dollars only when available, coverage and pending-spend withholding reasons, and fit uncertainty. Explain in usage/experiment docs that missing bases or coverage prevents a pooled verdict.
+
+Major deliverables:
+
+1. CLI formatter tests cover mixed drivers, missing bases, incomplete coverage and pending-spend gates.
+2. Swift model/formatter tests cover the same shared report states and old wire payloads.
+3. Update token experiments, per-run usage and CLI docs with examples of withheld and usable verdicts.
+
+Likely changed files:
+
+- `tools/boss/cli/src/cost_reports.rs`
+- `tools/boss/cli/src/cost_experiment_format.rs` and `cost_experiment_tests.rs`
+- `tools/boss/app-macos/Sources/TokenUsageExperimentComparison.swift`
+- `tools/boss/app-macos/Sources/TokenUsageCostModels.swift`
+- `tools/boss/app-macos/Tests/BossTests/TokenUsageExperimentTests.swift`
+- Usage, token-experiment and CLI docs (~3 files)
+
+Estimated size: ~9 files / ~1,000 changed lines
+
+Effort hint: medium
+
+Dependencies: Budget-share outcome aggregation and verdict gates
 
 Scope: in-scope
 
 ### Experiment enrolment by accounting basis
 
-Add an accounting basis to each experiment's registry entry (section 10, rule 9). Every key registered before this entry is `token_only` and keeps today's rule, without editing each flag file. Keys registered after it are `budget_share`. For a `budget_share` key, `ApplicableDrivers::includes` no longer excludes `kiro` at launch, and `experiment_enrolment` no longer classifies a Kiro-first family as not applicable. Driver-scoped keys still enrol only their declared drivers. This entry declares no new experiment and re-keys none.
+Add an accounting basis to each experiment's registry entry (section 10, rule 9). Every key registered before this entry is `token_only` and keeps today's rule, through an explicit grandfather list. New declarations must explicitly set `budget_share`; there is no default that changes with registration time. For a `budget_share` key, `ApplicableDrivers::includes` no longer excludes `kiro` at launch, and `experiment_enrolment` no longer classifies a Kiro-first family as not applicable. Driver-scoped keys still enrol only their declared drivers. This entry declares no new experiment and re-keys none.
 
 Major deliverables:
 
-1. The registry field, with a default that leaves every existing declaration unchanged, and tests under both flag collectors that a `token_only` key still records `not_applicable` for a Kiro-first family while a `budget_share` fixture key draws a bucket.
+1. The registry field, with an explicit grandfather list of legacy keys and required explicit basis on every new declaration (no registration-date-dependent default), and tests under both flag collectors that a `token_only` key still records `not_applicable` for a Kiro-first family while a `budget_share` fixture key draws a bucket.
 2. Launch-time recording and readout classification follow the key's basis, with a test that a family already recorded `not_applicable` is never given an arm.
 3. The token experiments doc and the feature-flags README explain the two bases and that enrolling Kiro-first families in a running experiment needs a new key.
 
@@ -1779,7 +1872,7 @@ Estimated size: ~9 files / ~500 changed lines
 
 Effort hint: medium
 
-Dependencies: Budget share in cost reports and experiment readouts
+Dependencies: Budget-share CLI and app rendering
 
 Scope: in-scope
 
@@ -1877,7 +1970,7 @@ Estimated size: ~14 files / ~1,300 changed lines
 
 Effort hint: large
 
-Dependencies: Balance checks in the experiment readout; Trial assignment and routing; Budget share in cost reports and experiment readouts
+Dependencies: Balance checks in the experiment readout; Trial assignment and routing; Budget-share CLI and app rendering
 
 Scope: in-scope
 
@@ -1978,7 +2071,7 @@ Likely changed files:
 - `tools/boss/app-macos/Sources/TokenUsageExperimentsView.swift`
 - `tools/boss/docs/router.md`
 
-Estimated size: ~19 files / ~1,400 changed lines
+Estimated size: ~21 files / ~1,450 changed lines
 
 Effort hint: large
 
