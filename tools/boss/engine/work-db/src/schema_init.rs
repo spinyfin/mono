@@ -1731,6 +1731,15 @@ mod floor_tests {
             super::super::file_count_allowance::MIGRATION_ID,
             Box::new(|c| super::super::file_count_allowance::migrate(c).unwrap()),
         ));
+        steps.push((
+            "20261212_0118_execution_continuation_admission",
+            Box::new(|c| {
+                c.execute_batch(
+                    "ALTER TABLE work_executions ADD COLUMN continuation_admitted INTEGER NOT NULL DEFAULT 0",
+                )
+                .unwrap();
+            }),
+        ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {
             apply(&expected);

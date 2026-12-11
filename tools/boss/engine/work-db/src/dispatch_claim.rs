@@ -14,11 +14,89 @@ impl std::fmt::Display for PrerequisiteDispatchHold {
 
 impl std::error::Error for PrerequisiteDispatchHold {}
 
+/// The owner withdrew admission while an execution was waiting or provisioning.
+#[derive(Debug, thiserror::Error)]
+#[error("execution is held by its work item's dispatch settings")]
+pub struct WorkItemDispatchHold;
+
+/// Shared by queue selection and the transactional claim/start backstops.
+/// Review and administrative runs have their own lifecycle; the single-shot
+/// autostart flag controls implementation/design admission. A started run can
+/// carry admission into crash recovery until a later pause revokes it. Parking
+/// holds every kind.
+pub(crate) fn work_item_admission_sql(execution: &str, task: &str) -> String {
+    let parked = parking::parked_task_sql(task);
+    format!(
+        "({task}.id IS NULL OR (NOT {parked} AND (
+            {execution}.kind IN ('pr_review', 'pr_review_guide', 'progression', 'answer_agent', 'automation_triage', 'ci_remediation', 'conflict_resolution')
+            OR {task}.autostart = 1
+            OR {execution}.owner_started_at IS NOT NULL
+            OR ({execution}.continuation_admitted = 1 AND {task}.status <> 'todo')
+        )))"
+    )
+}
+
+pub(crate) fn hold_unadmitted_execution(
+    conn: &Connection,
+    pending: &mut PendingEvents,
+    execution_id: &str,
+) -> Result<bool> {
+    if work_item_admits_execution(conn, execution_id)? {
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE work_executions SET status = 'ready' WHERE id = ?1 AND status = 'claimed'",
+        [execution_id],
+    )?;
+    let held = query_execution(conn, execution_id).require("execution", execution_id)?;
+    stage_execution_status_changed(pending, &held);
+    Ok(true)
+}
+
+pub(crate) fn work_item_admits_execution(conn: &Connection, execution_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT {} FROM work_executions e LEFT JOIN tasks t ON t.id = e.work_item_id WHERE e.id = ?1",
+            work_item_admission_sql("e", "t")
+        ),
+        [execution_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// A Backlog move withdraws every pending execution in the same transaction.
+pub(crate) fn cancel_pending_for_backlog(
+    conn: &Connection,
+    pending: &mut PendingEvents,
+    work_item_id: &str,
+) -> Result<()> {
+    let ids = conn
+        .prepare("SELECT id FROM work_executions WHERE work_item_id = ?1 AND status IN ('queued', 'ready', 'waiting_dependency', 'claimed')")?
+        .query_map([work_item_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        executions_runs::cancel_execution_in_tx(
+            conn,
+            pending,
+            &id,
+            CancelExecutionOpts {
+                reason: Some("work item moved to Backlog".to_owned()),
+                queued_only: true,
+                record_failure_reason: false,
+            },
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn claim_execution_in_tx(
     conn: &Connection,
     pending: &mut PendingEvents,
     execution_id: &str,
 ) -> Result<DispatchClaimOutcome> {
+    if hold_unadmitted_execution(conn, pending, execution_id)? {
+        return Ok(DispatchClaimOutcome::Rejected);
+    }
     if demote_gated_execution(conn, pending, execution_id)? {
         return Ok(DispatchClaimOutcome::Rejected);
     }

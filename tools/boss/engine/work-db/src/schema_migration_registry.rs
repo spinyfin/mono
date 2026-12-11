@@ -497,6 +497,19 @@ pub(super) fn all() -> Vec<Migration> {
             apply: execution_bookmarks::migrate_retire_prune_state,
         },
         Migration {
+            id: "20261212_0118_execution_continuation_admission".into(),
+            legacy_version: None,
+            apply: |conn| {
+                if !table_has_column(conn, "work_executions", "continuation_admitted")? {
+                    conn.execute_batch(
+                        "ALTER TABLE work_executions ADD COLUMN continuation_admitted INTEGER NOT NULL DEFAULT 0;
+                         UPDATE work_executions SET continuation_admitted = 1 WHERE started_at IS NOT NULL;",
+                    )?;
+                }
+                Ok(())
+            },
+        },
+        Migration {
             id: progression_candidates::EXECUTION_PROVENANCE_MIGRATION_ID.into(),
             legacy_version: None,
             apply: progression_candidates::migrate_execution_provenance,
