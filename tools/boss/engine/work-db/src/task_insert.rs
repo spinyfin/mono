@@ -104,7 +104,7 @@ pub(crate) fn insert_task_row(
     operation: &str,
 ) -> rusqlite::Result<usize> {
     let basis = attribution.basis(operation);
-    crate::task_status_audit::execute(
+    let inserted = crate::task_status_audit::execute(
         conn,
         &basis,
         attribution.actor,
@@ -137,7 +137,9 @@ pub(crate) fn insert_task_row(
             row.effort_matched_rule,
             row.effort_reasons,
         ],
-    )
+    )?;
+    crate::candidate_tasks::close_candidates_for_task(conn, &row.id, &row.product_id, &row.name, &row.description)?;
+    Ok(inserted)
 }
 
 #[cfg(test)]

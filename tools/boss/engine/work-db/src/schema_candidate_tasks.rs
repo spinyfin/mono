@@ -1,5 +1,7 @@
 use super::*;
 
+pub(crate) const MIGRATION_ID: &str = "20261211_1948_candidate_tasks";
+
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS candidate_tasks (

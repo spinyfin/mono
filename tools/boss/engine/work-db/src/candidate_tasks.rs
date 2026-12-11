@@ -19,6 +19,9 @@ pub struct CandidateTask {
     pub created_at: String,
     pub updated_at: String,
     pub rejected_at: Option<String>,
+    /// Set when automatically closed; independent of owner review and suppression.
+    pub closure_reason: Option<String>,
+    pub duplicate_task_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -56,7 +59,7 @@ pub enum CandidateIntakeOutcome {
 
 const SELECT: &str = "SELECT id, product_id, project_id, name, description, rationale,
     effort, work_kind, state, rejection_reason, accepted_task_id, created_at, updated_at,
-    rejected_at FROM candidate_tasks";
+    rejected_at, closure_reason, duplicate_task_id FROM candidate_tasks";
 
 fn map_candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<CandidateTask> {
     Ok(CandidateTask {
@@ -74,6 +77,8 @@ fn map_candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<CandidateTask> {
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
         rejected_at: row.get(13)?,
+        closure_reason: row.get(14)?,
+        duplicate_task_id: row.get(15)?,
     })
 }
 
@@ -99,6 +104,10 @@ pub fn intake_candidate_in_transaction(
     let origin = query_task(tx, &input.work_item_id)?
         .filter(|task| task.deleted_at.is_none())
         .context("candidate origin must be a live task")?;
+    anyhow::ensure!(
+        query_product(tx, &origin.product_id)?.is_some_and(|product| product.status != "archived"),
+        "candidate product must not be archived"
+    );
     let root_id = chain_root(tx, &origin.id)?;
     let root = query_task(tx, &root_id)?.context("candidate chain root is missing")?;
     let proposed = fingerprint(&input.name, Some(&input.description));
@@ -121,7 +130,7 @@ pub fn intake_candidate_in_transaction(
         }
     }
     let mut candidates = tx.prepare(&format!(
-        "{SELECT} WHERE product_id = ?1 AND (state IN ('unreviewed', 'kept')
+        "{SELECT} WHERE product_id = ?1 AND closure_reason IS NULL AND (state IN ('unreviewed', 'kept')
          OR (state = 'rejected' AND CAST(rejected_at AS INTEGER) >= unixepoch() - 90 * 86400))
          ORDER BY CASE state WHEN 'rejected' THEN 1 ELSE 0 END, created_at, id"
     ))?;
@@ -181,6 +190,37 @@ pub fn intake_candidate_in_transaction(
     })
 }
 
+/// The task writer calls this inside its transaction, using the same matching
+/// rules as intake. Automatic closures never become owner rejections.
+pub(crate) fn close_candidates_for_task(
+    conn: &Connection,
+    task_id: &str,
+    product_id: &str,
+    name: &str,
+    description: &str,
+) -> rusqlite::Result<()> {
+    let proposed = fingerprint(name, Some(description));
+    let mut stmt = conn.prepare(&format!(
+        "{SELECT} WHERE product_id = ?1 AND state IN ('unreviewed', 'kept') AND closure_reason IS NULL"
+    ))?;
+    let candidates = stmt
+        .query_map([product_id], map_candidate)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for candidate in candidates {
+        if proposed
+            .duplicate_of(&fingerprint(&candidate.name, Some(&candidate.description)))
+            .is_some()
+        {
+            conn.execute(
+                "UPDATE candidate_tasks SET closure_reason = 'duplicate_task', duplicate_task_id = ?2,
+                 updated_at = ?3 WHERE id = ?1",
+                params![candidate.id, task_id, now_string()],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Complete acceptance in the same transaction that creates the ordinary task.
 /// The caller owns task creation and origin dependency edges.
 pub fn accept_candidate_in_transaction(
@@ -190,7 +230,9 @@ pub fn accept_candidate_in_transaction(
 ) -> Result<bool> {
     Ok(tx.execute(
         "UPDATE candidate_tasks SET state = 'accepted', accepted_task_id = ?2,
-         updated_at = ?3 WHERE id = ?1 AND state IN ('unreviewed', 'kept')
+         closure_reason = NULL, duplicate_task_id = NULL, updated_at = ?3
+         WHERE id = ?1 AND state IN ('unreviewed', 'kept')
+         AND (closure_reason IS NULL OR (closure_reason = 'duplicate_task' AND duplicate_task_id = ?2))
          AND EXISTS (SELECT 1 FROM tasks WHERE id = ?2
                      AND product_id = candidate_tasks.product_id AND deleted_at IS NULL)",
         params![candidate_id, task_id, now_string()],
@@ -225,8 +267,12 @@ impl WorkDb {
     pub fn candidate_origins(&self, id: &str) -> Result<Vec<CandidateOrigin>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
-            "SELECT source_key, work_item_id, chain_root_id, pr_url, rationale, created_at
-             FROM candidate_origins WHERE candidate_id = ?1 ORDER BY created_at, source_key",
+            "SELECT o.source_key, o.work_item_id, o.chain_root_id,
+                    COALESCE(o.pr_url, origin.pr_url, root.pr_url), o.rationale, o.created_at
+             FROM candidate_origins o
+             LEFT JOIN tasks origin ON origin.id = o.work_item_id
+             LEFT JOIN tasks root ON root.id = o.chain_root_id
+             WHERE o.candidate_id = ?1 ORDER BY o.created_at, o.source_key",
         )?;
         Ok(stmt
             .query_map([id], |row| {
@@ -249,7 +295,7 @@ impl WorkDb {
         Ok(conn.execute(
             "UPDATE candidate_tasks SET state = ?2, rejection_reason = ?3,
              rejected_at = CASE WHEN ?2 = 'rejected' THEN ?4 ELSE NULL END, updated_at = ?4
-             WHERE id = ?1 AND state IN ('unreviewed', 'kept')",
+             WHERE id = ?1 AND state IN ('unreviewed', 'kept') AND closure_reason IS NULL",
             params![
                 id,
                 if keep { "kept" } else { "rejected" },
