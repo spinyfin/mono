@@ -1,29 +1,10 @@
 //! In-memory inputs for the live-worker board snapshot.
 //!
-//! Building `live_worker_board_snapshot` used to re-read four things from the
-//! database on every push: execution identity for adopted slots, owning-work-
-//! item resolution for comparison/comment bindings, the held revisions under
-//! AI review, and experiment attribution for every live worker. Profiling
-//! showed those reads dominated snapshot cost even though the underlying rows
-//! are unchanged between hooks.
-//!
-//! The projection keeps each input in memory and invalidates it from the
-//! engine's own row-write observer: a write to a table an input depends on
-//! bumps that input's epoch, and the next snapshot rebuilds exactly the
-//! invalidated input. There is no TTL and no polling; an unchanged input is
-//! never re-read. This mirrors the work-tree caches' epoch discipline, except
-//! the epoch is bumped by the writer instead of read back from SQLite, so a
-//! steady-state snapshot performs no database statements at all.
-//!
-//! Correctness notes:
-//! - The observer runs on the writing thread before commit. A rolled-back
-//!   write still bumps, which only costs a recompute.
-//! - A refresh records the epoch it started from. A write that lands while
-//!   the read is in flight therefore leaves a stale epoch in the cache and
-//!   forces the next snapshot to retry; it can never publish stale data as
-//!   fresh.
-//! - Caches are pruned to the ids the current snapshot actually needs, so
-//!   the projection stays bounded by live workers.
+//! Retains execution identities, owners, held AI-review revisions and experiment
+//! attribution. Table writes bump dependent epochs before commit; refreshes
+//! retain their starting epoch so concurrent writes force another refresh.
+//! SQLite's data version invalidates all inputs after an independent connection
+//! commits. Caches are bounded by the current snapshot's workers.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,25 +15,21 @@ use boss_work_db::WorkDb;
 
 /// Tables whose writes can change a snapshot input. Registered with the
 /// connection observer so unrelated high-frequency writes (runs, metrics,
-/// telemetry) skip the observer registry entirely.
-const OBSERVED_TABLES: &[&str] = &[
-    "work_executions",
-    "tasks",
-    "work_comments",
-    "projects",
-    "pr_review_guide_source_comparisons",
-    "pr_review_guide_source_series",
-    "pr_review_batches",
-    "pr_review_batch_members",
-    "pr_review_verdicts",
-    "metadata",
-    "worker_launch_evidence",
-    "pr_family_outcomes",
-];
+/// telemetry) skip epoch invalidation.
+macro_rules! input_dependencies {
+    ($($table:literal => [$($input:ident),+]),+ $(,)?) => {
+        const OBSERVED_TABLES: &[&str] = &[$($table),+];
+        impl Epochs {
+            fn observe_table_write(&self, table: &str) {
+                match table {
+                    $($table => { $(self.$input.fetch_add(1, Ordering::AcqRel);)+ }),+
+                    _ => {}
+                }
+            }
+        }
+    };
+}
 
-/// One epoch per snapshot input. The table-to-input mapping lives here so a
-/// new writer of an input is covered automatically by the same-connection
-/// observer rather than by remembering a new call site.
 #[derive(Debug, Default)]
 struct Epochs {
     execution_identity: AtomicU64,
@@ -61,46 +38,25 @@ struct Epochs {
     experiments: AtomicU64,
 }
 
+input_dependencies! {
+    "work_executions" => [execution_identity, owner, ai_review, experiments],
+    "tasks" => [owner, ai_review, experiments],
+    "work_comments" => [owner],
+    "projects" => [owner],
+    "pr_review_guide_source_comparisons" => [owner, experiments],
+    "pr_review_guide_source_series" => [owner, experiments],
+    "pr_review_batches" => [ai_review],
+    "pr_review_batch_members" => [ai_review],
+    "pr_review_verdicts" => [ai_review],
+    "metadata" => [ai_review],
+    "worker_launch_evidence" => [experiments],
+    "pr_family_outcomes" => [experiments],
+}
+
 impl Epochs {
-    fn observe_table_write(&self, table: &str) {
-        let bump = |epoch: &AtomicU64| {
-            epoch.fetch_add(1, Ordering::AcqRel);
-        };
-        match table {
-            // Execution rows feed identity, AI-review liveness, and the
-            // experiment family read (launch state, arms, ownership).
-            "work_executions" => {
-                bump(&self.execution_identity);
-                bump(&self.owner);
-                bump(&self.ai_review);
-                bump(&self.experiments);
-            }
-            // Task rows feed owner resolution, the revision chain walk for
-            // both AI review and experiment families, and PR eligibility.
-            "tasks" => {
-                bump(&self.owner);
-                bump(&self.ai_review);
-                bump(&self.experiments);
-            }
-            // Answer-agent bindings resolve to the comment's work item.
-            "work_comments" => bump(&self.owner),
-            // Comment/doc-owner resolution can walk project doc pointers.
-            "projects" => bump(&self.owner),
-            // Review-guide bindings resolve through the comparison's series
-            // root, which is also an experiment family root.
-            "pr_review_guide_source_comparisons" | "pr_review_guide_source_series" => {
-                bump(&self.owner);
-                bump(&self.experiments);
-            }
-            // Held-review stages and readmission are derived from batches,
-            // their members, verdicts, and the review-skip policy flag.
-            "pr_review_batches" | "pr_review_batch_members" | "pr_review_verdicts" | "metadata" => {
-                bump(&self.ai_review);
-            }
-            // Launch evidence and family outcomes are the remaining
-            // experiment inputs.
-            "worker_launch_evidence" | "pr_family_outcomes" => bump(&self.experiments),
-            _ => {}
+    fn invalidate_all(&self) {
+        for table in OBSERVED_TABLES {
+            self.observe_table_write(table);
         }
     }
 
@@ -135,8 +91,11 @@ pub(super) struct ExecutionIdentity {
     pub(super) kind: ExecutionKind,
 }
 
-#[derive(Default)]
+#[derive(Default, bon::Builder)]
+#[builder(on(String, into))]
 struct ProjectionState {
+    data_version: Option<i64>,
+    experiment_ids: BTreeSet<String>,
     ai_review: Option<Versioned<Arc<Vec<String>>>>,
     experiments: HashMap<String, Versioned<ExecutionExperiments>>,
     execution_identities: HashMap<String, Versioned<Option<ExecutionIdentity>>>,
@@ -162,9 +121,6 @@ pub(super) struct DoingSectionInputs {
 pub(super) struct LiveWorkerBoardProjection {
     epochs: Arc<Epochs>,
     state: Arc<Mutex<ProjectionState>>,
-    // The observer registry holds only a weak reference, so the projection
-    // keeps the callback (and therefore its epochs) alive.
-    observer: Arc<Mutex<Option<Arc<boss_work_db::db_diagnostics::DataChangeObserver>>>>,
 }
 
 impl LiveWorkerBoardProjection {
@@ -175,7 +131,6 @@ impl LiveWorkerBoardProjection {
         let epochs = Arc::clone(&self.epochs);
         let observer: Arc<boss_work_db::db_diagnostics::DataChangeObserver> =
             Arc::new(move |table| epochs.observe_table_write(table));
-        *self.observer.lock().expect("live-worker board observer poisoned") = Some(Arc::clone(&observer));
         boss_work_db::db_diagnostics::observe_tables(OBSERVED_TABLES);
         db.set_data_change_observer(observer)?;
         Ok(())
@@ -184,13 +139,29 @@ impl LiveWorkerBoardProjection {
     /// Build one snapshot's inputs, reading the database only for inputs
     /// whose epoch moved since the previous snapshot.
     pub(super) fn inputs_for(&self, db: &WorkDb, states: &[LiveWorkerState]) -> LiveWorkerBoardInputs {
+        // Serialize freshness checks so an older concurrent check cannot mark
+        // inputs read before an independent commit as fresh.
+        {
+            let mut state = self.state.lock().expect("live-worker board projection poisoned");
+            match db.read_data_version() {
+                Ok(version) => {
+                    if state.data_version != Some(version) {
+                        self.epochs.invalidate_all();
+                        state.data_version = Some(version);
+                    }
+                }
+                Err(err) => {
+                    self.epochs.invalidate_all();
+                    tracing::warn!(?err, "could not check live-worker board freshness");
+                }
+            }
+        }
         let mut identity_ids = HashSet::new();
         let mut experiment_ids = BTreeSet::new();
         for state in states {
             experiment_ids.insert(state.execution_id.as_deref().unwrap_or(&state.run_id).to_owned());
             if !state.activity.is_terminal() && (state.work_item_id.is_none() || state.kind.is_none()) {
-                // Match the classifier's historical fallback key: run_id is
-                // the execution id in the live registry today.
+                // The live registry uses the run id as the execution id for adopted slots.
                 identity_ids.insert(state.run_id.clone());
             }
         }
@@ -207,12 +178,7 @@ impl LiveWorkerBoardProjection {
             else {
                 continue;
             };
-            // Task/project/product ids are their own owner. Every other
-            // shape (comments, review-guide comparisons, future resolvable
-            // ids) goes through the same durable resolver as before.
-            if !(item_id.starts_with("task_") || item_id.starts_with("proj_") || item_id.starts_with("prod_")) {
-                owner_ids.insert(item_id.to_owned());
-            }
+            owner_ids.insert(item_id.to_owned());
         }
         let owners = self.owners(db, &owner_ids);
         let ai_review_revisions = self.ai_review_revisions(db);
@@ -243,7 +209,15 @@ impl LiveWorkerBoardProjection {
             }
         }
         for id in &missing {
-            let identity = db.get_execution(id).ok().map(|execution| ExecutionIdentity {
+            let execution = match db.find_execution(id) {
+                Ok(execution) => execution,
+                Err(err) => {
+                    tracing::warn!(?err, "could not read live execution identity");
+                    result.insert(id.clone(), None);
+                    continue;
+                }
+            };
+            let identity = execution.map(|execution| ExecutionIdentity {
                 work_item_id: execution.work_item_id,
                 kind: execution.kind,
             });
@@ -287,7 +261,14 @@ impl LiveWorkerBoardProjection {
             }
         }
         for id in &missing {
-            let owner = db.owning_work_item_id(id);
+            let owner = match db.try_owning_work_item_id(id) {
+                Ok(owner) => owner,
+                Err(err) => {
+                    tracing::warn!(?err, "could not resolve live worker owner");
+                    result.insert(id.clone(), id.clone());
+                    continue;
+                }
+            };
             let mut state = self.state.lock().expect("live-worker board projection poisoned");
             if state.owners.get(id).is_none_or(|cached| cached.epoch <= epoch) {
                 state.owners.insert(
@@ -324,8 +305,7 @@ impl LiveWorkerBoardProjection {
         let revisions = match db.list_revisions_under_ai_review() {
             Ok(revisions) => Arc::new(revisions),
             Err(err) => {
-                // Do not cache failures: the next snapshot retries, matching
-                // the old read-through behaviour.
+                // Failures are not cached; the next snapshot retries.
                 tracing::warn!(?err, "failed to list revisions under AI review; leaving them Queued");
                 return Arc::new(Vec::new());
             }
@@ -341,7 +321,14 @@ impl LiveWorkerBoardProjection {
     }
 
     fn experiments(&self, db: &WorkDb, ids: &BTreeSet<String>) -> Option<Arc<BTreeMap<String, ExecutionExperiments>>> {
-        let epoch = self.epochs.experiments();
+        let epoch = {
+            let mut state = self.state.lock().expect("live-worker board projection poisoned");
+            if state.experiment_ids != *ids {
+                state.experiment_ids = ids.clone();
+                self.epochs.experiments.fetch_add(1, Ordering::AcqRel);
+            }
+            self.epochs.experiments()
+        };
         let mut result = BTreeMap::new();
         let mut missing = Vec::new();
         {
@@ -356,7 +343,9 @@ impl LiveWorkerBoardProjection {
             }
         }
         if !missing.is_empty() {
-            let id_refs: Vec<&str> = missing.iter().map(String::as_str).collect();
+            // Every family value depends on the complete requested population,
+            // including when a concurrent snapshot pruned only part of the cache.
+            let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
             let fresh = match db.execution_experiments(&id_refs, &super::executions::experiment_applicable_drivers) {
                 Ok(fresh) => fresh,
                 Err(err) => {
@@ -365,7 +354,7 @@ impl LiveWorkerBoardProjection {
                 }
             };
             let mut state = self.state.lock().expect("live-worker board projection poisoned");
-            for id in &missing {
+            for id in ids {
                 let value = fresh.get(id).cloned().unwrap_or_default();
                 if state.experiments.get(id).is_none_or(|cached| cached.epoch <= epoch) {
                     state.experiments.insert(
@@ -387,3 +376,7 @@ impl LiveWorkerBoardProjection {
         Some(Arc::new(result))
     }
 }
+
+#[cfg(test)]
+#[path = "live_worker_board_projection_tests.rs"]
+mod tests;

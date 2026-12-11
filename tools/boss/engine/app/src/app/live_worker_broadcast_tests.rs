@@ -14,13 +14,9 @@ use std::sync::Arc;
 
 const WORKERS: u8 = 32;
 const ROUNDS: usize = 8;
-// Measured with 256 changed hooks across 32 normally routed workers: the
-// uncached input path costs 8 statements per snapshot and 10 per hook
-// (including hook dispatch), while the projection serves every snapshot with
-// zero statements and 2 per hook. Pin both: any new snapshot read requires a
-// visible budget edit, and the per-hook budget catches regressions in the
-// dispatch path.
-const MAX_STATEMENTS_PER_SNAPSHOT: u64 = 0;
+// Each warm snapshot checks SQLite's data version once so commits from other
+// connections are visible. Classification inputs stay in memory between writes.
+const MAX_STATEMENTS_PER_SNAPSHOT: u64 = 1;
 const MAX_STATEMENTS_PER_HOOK: f64 = 2.0;
 const MAX_BUILDS_PER_SECOND: usize = 4;
 
@@ -114,10 +110,7 @@ async fn hook_burst_cost_budget() {
     for round in 0..ROUNDS {
         for run in &runs {
             hook_statements += hook(&state, run, round).await;
-            // The old path rebuilt every input inline on every changed hook.
-            // Measure the identical fresh snapshot against the same database
-            // and workers using a throwaway projection, so its cache starts
-            // cold exactly as the old per-build reads did.
+            // Measure a cold projection to show the uncached input cost.
             let (_, reads) = measure(|| {
                 let uncached = crate::app::live_worker_board_projection::LiveWorkerBoardProjection::default();
                 state.live_worker_board_snapshot_with(&uncached)
@@ -177,7 +170,8 @@ async fn hook_burst_cost_budget() {
             .iter()
             .all(|(_, count)| *count == MAX_STATEMENTS_PER_SNAPSHOT)
     );
-    assert!((statements + hook_statements) as f64 / hooks as f64 <= MAX_STATEMENTS_PER_HOOK);
+    assert!(hook_statements as f64 / hooks as f64 <= MAX_STATEMENTS_PER_HOOK);
+    assert_eq!(statements, ROUNDS as u64 * MAX_STATEMENTS_PER_SNAPSHOT);
 }
 
 #[tokio::test(start_paused = true)]
@@ -287,6 +281,35 @@ fn execution_identity_write_is_reflected_in_the_next_snapshot() {
     state
         .work_db
         .connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET kind = 'pr_review' WHERE id = ?1",
+            [&execution.id],
+        )
+        .unwrap();
+
+    assert_eq!(snapshot_doing(&state)[&chore.id], DoingSection::Reviewing);
+}
+
+/// A separately opened writable connection must invalidate the projection.
+#[test]
+fn independent_execution_write_is_reflected_in_the_next_snapshot() {
+    let (state, _dir) = test_server_state_with_fakes();
+    let product = create_test_product_with_repo(&state.work_db, "identity", Some("git@example.com:id.git"));
+    let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "adopted");
+    let execution = state
+        .work_db
+        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
+        .unwrap();
+    state
+        .live_worker_states
+        .register_spawn(1, &execution.id, "model", 0, None);
+
+    assert_eq!(snapshot_doing(&state)[&chore.id], DoingSection::Coding);
+
+    state
+        .work_db
+        .connect_new()
         .unwrap()
         .execute(
             "UPDATE work_executions SET kind = 'pr_review' WHERE id = ?1",
@@ -493,6 +516,46 @@ fn ai_review_batch_write_is_reflected_in_the_next_snapshot() {
         )
         .unwrap();
     assert!(!snapshot_doing(&state).contains_key(&revision.id));
+
+    // A started failed batch needs readmission until a verdict settles it.
+    db.connect()
+        .unwrap()
+        .execute_batch(
+            "UPDATE pr_review_batch_members SET status = 'reported' WHERE id = 'member1';
+         UPDATE pr_review_batches SET status = 'failed' WHERE id = 'batch1';",
+        )
+        .unwrap();
+    assert_eq!(snapshot_doing(&state)[&revision.id], DoingSection::Reviewing);
+    db.connect().unwrap().execute(
+        "INSERT INTO pr_review_verdicts(id, execution_id, work_item_id, head_sha, gate_outcome, created_at, batch_id)
+         VALUES ('settled', ?1, ?2, 'head', 'clean', '3', 'batch1')",
+        rusqlite::params![implementation.id, root.id]).unwrap();
+    assert!(!snapshot_doing(&state).contains_key(&revision.id));
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE pr_review_verdicts SET gate_outcome = 'stale_head' WHERE id = 'settled'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(snapshot_doing(&state)[&revision.id], DoingSection::Reviewing);
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_head_sha = 'head' WHERE id = ?1", [&root.id])
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO pr_review_verdicts(id, execution_id, work_item_id, head_sha, gate_outcome, created_at)
+         VALUES ('skip', ?1, ?2, 'head', 'skipped_noop', '4')",
+            rusqlite::params![implementation.id, root.id],
+        )
+        .unwrap();
+    assert!(!snapshot_doing(&state).contains_key(&revision.id));
+    db.set_review_skip_settlement(false).unwrap();
+    assert_eq!(snapshot_doing(&state)[&revision.id], DoingSection::Reviewing);
+    db.set_review_skip_settlement(true).unwrap();
+    assert!(!snapshot_doing(&state).contains_key(&revision.id));
 }
 
 #[test]
@@ -593,4 +656,90 @@ fn queued_dispatch_write_is_reflected_in_the_next_snapshot() {
     let (_, _, order) = snapshot_parts(&state);
     assert_eq!(order[&first.id].position, None);
     assert_eq!(order[&second.id].position, Some(0));
+}
+
+#[test]
+fn comment_and_project_owner_writes_move_the_live_card() {
+    let (state, _dir) = test_server_state_with_fakes();
+    let db = &state.work_db;
+    let product = create_test_product(db);
+    let mut roots = Vec::new();
+    for name in ["first", "second"] {
+        let project = db
+            .create_project(
+                boss_protocol::CreateProjectInput::builder()
+                    .product_id(product.id.clone())
+                    .name(name)
+                    .autostart(false)
+                    .build(),
+            )
+            .unwrap();
+        let task: String = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM tasks WHERE project_id = ?1 AND kind = 'design'",
+                [&project.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        roots.push((project.id, task));
+    }
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE projects SET design_doc_repo_remote_url = 'git@example.com:doc.git',
+            design_doc_branch = 'main', design_doc_path = 'design.md' WHERE id = ?1",
+            [&roots[0].0],
+        )
+        .unwrap();
+    let (series, _) = seed_review_guide_series(db, &roots[0].1);
+    db.connect().unwrap().execute(
+        "INSERT INTO work_comments(id, artifact_kind, artifact_id, doc_version, anchor_json, body, author, status, created_at, updated_at)
+         VALUES ('cmt_owner', 'pr_review_guide', ?1, 'v1', '{}', 'question', 'human', 'open', '1', '1')", [&series]).unwrap();
+    state.live_worker_states.register_spawn_with_capabilities(
+        1,
+        "answer",
+        "model",
+        0,
+        Some(boss_protocol::WorkItemBinding {
+            work_item_id: "cmt_owner".into(),
+            work_item_name: "answer".into(),
+            execution_id: "answer".into(),
+        }),
+        true,
+        boss_engine_live_worker_state::LiveSpawnRouting::new("main", ExecutionKind::AnswerAgent.as_str()),
+    );
+    assert!(snapshot_doing(&state).contains_key(&roots[0].1));
+    db.connect().unwrap().execute(
+        "UPDATE work_comments SET artifact_kind = 'pr_doc', artifact_id = 'pr_doc:git@example.com:doc.git:main:design.md' WHERE id = 'cmt_owner'", []).unwrap();
+    assert!(snapshot_doing(&state).contains_key(&roots[0].1));
+    // Change the comment's artifact so its owning card actually moves.
+    let (second_series, _) = boss_engine_runtime::test_support::seed_review_guide_series_for_pr(
+        db,
+        &roots[1].1,
+        "https://github.com/acme/widget/pull/10",
+        "base",
+        "head",
+    );
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_comments SET artifact_kind = 'pr_review_guide', artifact_id = ?1 WHERE id = 'cmt_owner'",
+            [&second_series],
+        )
+        .unwrap();
+    assert!(snapshot_doing(&state).contains_key(&roots[1].1));
+    db.connect().unwrap().execute("UPDATE work_comments SET artifact_kind = 'pr_doc', artifact_id = 'pr_doc:git@example.com:doc.git:main:design.md' WHERE id = 'cmt_owner'", []).unwrap();
+    assert!(snapshot_doing(&state).contains_key(&roots[0].1));
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE projects SET design_doc_path = NULL WHERE id = ?1",
+            [&roots[0].0],
+        )
+        .unwrap();
+    assert!(!snapshot_doing(&state).contains_key(&roots[0].1));
+    db.connect().unwrap().execute("UPDATE projects SET design_doc_repo_remote_url = 'git@example.com:doc.git', design_doc_branch = 'main', design_doc_path = 'design.md' WHERE id = ?1", [&roots[1].0]).unwrap();
+    assert!(snapshot_doing(&state).contains_key(&roots[1].1));
 }

@@ -150,23 +150,24 @@ impl WorkDb {
     /// attention/audit purposes. Unresolved ids and ordinary board ids are
     /// returned unchanged.
     pub fn owning_work_item_id(&self, work_item_id: &str) -> String {
+        self.try_owning_work_item_id(work_item_id)
+            .unwrap_or_else(|_| work_item_id.to_owned())
+    }
+
+    /// Resolve an owner while preserving database failures for retrying callers.
+    pub fn try_owning_work_item_id(&self, work_item_id: &str) -> Result<String> {
         let owner = match classify_id(work_item_id) {
-            // Only read comparison metadata; attention publication must not
-            // load, hash and parse the source packet.
-            Ok(ItemKind::Comparison) => self
-                .connect()
-                .and_then(|conn| comparison_root_and_head_on(&conn, work_item_id))
-                .ok()
-                .flatten()
-                .map(|root| root.root_task_id),
-            Ok(ItemKind::Comment) => self
-                .connect()
-                .and_then(|conn| crate::dispatch_focus::comment_owner_on(&conn, work_item_id))
-                .ok()
-                .flatten(),
+            Ok(ItemKind::Comparison) => {
+                let conn = self.connect()?;
+                comparison_root_and_head_on(&conn, work_item_id)?.map(|root| root.root_task_id)
+            }
+            Ok(ItemKind::Comment) => {
+                let conn = self.connect()?;
+                crate::dispatch_focus::comment_owner_on(&conn, work_item_id)?
+            }
             _ => None,
         };
-        owner.unwrap_or_else(|| work_item_id.to_owned())
+        Ok(owner.unwrap_or_else(|| work_item_id.to_owned()))
     }
 
     /// Persist a packet only when its observation is at least as new as the
