@@ -771,6 +771,7 @@ pub(super) async fn submit_for_caller(
             work_db,
             submission,
             boss_work_db::ProposalApplyFlags {
+                candidate_tasks: server_state.feature_flags.is_enabled("candidate_tasks"),
                 pr_created_proposals_seam: pr_created_proposals_seam_enabled,
                 background_coordinator: background_coordinator_enabled,
                 bg_coordinator_followup_triage: bg_coordinator_followup_triage_enabled,

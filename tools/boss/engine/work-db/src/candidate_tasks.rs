@@ -1,0 +1,293 @@
+//! Shared, transactional intake for optional proposed work. Candidates never dispatch.
+use super::*;
+use boss_engine_automation_dedup::fingerprint;
+
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CandidateTask {
+    pub id: String,
+    pub product_id: String,
+    pub project_id: Option<String>,
+    pub name: String,
+    pub description: String,
+    pub rationale: String,
+    pub effort: Option<String>,
+    pub work_kind: Option<String>,
+    pub state: String,
+    pub rejection_reason: Option<String>,
+    pub accepted_task_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub rejected_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CandidateOrigin {
+    pub source_key: String,
+    pub work_item_id: String,
+    pub chain_root_id: String,
+    pub pr_url: Option<String>,
+    pub rationale: String,
+    pub created_at: String,
+}
+
+/// Source keys must be stable across retries (for example a proposal id).
+/// Product, project, chain and PR are resolved from the origin by the engine.
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CandidateIntake {
+    pub source_key: String,
+    pub work_item_id: String,
+    pub name: String,
+    pub description: String,
+    pub rationale: String,
+    pub effort: Option<String>,
+    pub work_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CandidateIntakeOutcome {
+    Created(String),
+    Merged(String),
+    DuplicateTask(String),
+    PreviouslyRejected(String),
+}
+
+const SELECT: &str = "SELECT id, product_id, project_id, name, description, rationale,
+    effort, work_kind, state, rejection_reason, accepted_task_id, created_at, updated_at,
+    rejected_at FROM candidate_tasks";
+
+fn map_candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<CandidateTask> {
+    Ok(CandidateTask {
+        id: row.get(0)?,
+        product_id: row.get(1)?,
+        project_id: row.get(2)?,
+        name: row.get(3)?,
+        description: row.get(4)?,
+        rationale: row.get(5)?,
+        effort: row.get(6)?,
+        work_kind: row.get(7)?,
+        state: row.get(8)?,
+        rejection_reason: row.get(9)?,
+        accepted_task_id: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+        rejected_at: row.get(13)?,
+    })
+}
+
+/// Call within an immediate transaction so concurrent producers cannot both
+/// pass dedup. Does not create tasks, dependencies, attention groups or executions.
+pub fn intake_candidate_in_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    input: &CandidateIntake,
+) -> Result<CandidateIntakeOutcome> {
+    anyhow::ensure!(!input.rationale.trim().is_empty(), "candidate rationale is required");
+    anyhow::ensure!(!input.name.trim().is_empty(), "candidate name is required");
+    anyhow::ensure!(!input.source_key.trim().is_empty(), "candidate source key is required");
+    if let Some(id) = tx
+        .query_row(
+            "SELECT candidate_id FROM candidate_origins WHERE source_key = ?1",
+            [&input.source_key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Ok(CandidateIntakeOutcome::Merged(id));
+    }
+    let origin = query_task(tx, &input.work_item_id)?
+        .filter(|task| task.deleted_at.is_none())
+        .context("candidate origin must be a live task")?;
+    let root_id = chain_root(tx, &origin.id)?;
+    let root = query_task(tx, &root_id)?.context("candidate chain root is missing")?;
+    let proposed = fingerprint(&input.name, Some(&input.description));
+    let mut tasks = tx.prepare(
+        "SELECT id, name, description FROM tasks WHERE product_id = ?1
+         AND deleted_at IS NULL AND status IN ('todo', 'active', 'blocked', 'in_review')
+         ORDER BY created_at, id",
+    )?;
+    let rows = tasks.query_map([&origin.product_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, name, description) = row?;
+        if proposed.duplicate_of(&fingerprint(&name, Some(&description))).is_some() {
+            return Ok(CandidateIntakeOutcome::DuplicateTask(id));
+        }
+    }
+    let mut candidates = tx.prepare(&format!(
+        "{SELECT} WHERE product_id = ?1 AND (state IN ('unreviewed', 'kept')
+         OR (state = 'rejected' AND CAST(rejected_at AS INTEGER) >= unixepoch() - 90 * 86400))
+         ORDER BY CASE state WHEN 'rejected' THEN 1 ELSE 0 END, created_at, id"
+    ))?;
+    let rows = candidates.query_map([&origin.product_id], map_candidate)?;
+    let mut matched = None;
+    for row in rows {
+        let candidate = row?;
+        if proposed
+            .duplicate_of(&fingerprint(&candidate.name, Some(&candidate.description)))
+            .is_some()
+        {
+            if candidate.state == "rejected" {
+                return Ok(CandidateIntakeOutcome::PreviouslyRejected(candidate.id));
+            }
+            matched = Some(candidate.id);
+            break;
+        }
+    }
+    let now = now_string();
+    let id = matched.clone().unwrap_or_else(|| next_id("cand"));
+    if matched.is_none() {
+        tx.execute(
+            "INSERT INTO candidate_tasks
+             (id, product_id, project_id, name, description, rationale, effort, work_kind, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+            params![
+                id,
+                origin.product_id,
+                origin.project_id,
+                input.name,
+                input.description,
+                input.rationale,
+                input.effort,
+                input.work_kind,
+                now
+            ],
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO candidate_origins
+         (candidate_id, source_key, work_item_id, chain_root_id, pr_url, rationale, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            id,
+            input.source_key,
+            origin.id,
+            root_id,
+            origin.pr_url.or(root.pr_url),
+            input.rationale,
+            now
+        ],
+    )?;
+    Ok(if matched.is_some() {
+        CandidateIntakeOutcome::Merged(id)
+    } else {
+        CandidateIntakeOutcome::Created(id)
+    })
+}
+
+/// Complete acceptance in the same transaction that creates the ordinary task.
+/// The caller owns task creation and origin dependency edges.
+pub fn accept_candidate_in_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    candidate_id: &str,
+    task_id: &str,
+) -> Result<bool> {
+    Ok(tx.execute(
+        "UPDATE candidate_tasks SET state = 'accepted', accepted_task_id = ?2,
+         updated_at = ?3 WHERE id = ?1 AND state IN ('unreviewed', 'kept')
+         AND EXISTS (SELECT 1 FROM tasks WHERE id = ?2
+                     AND product_id = candidate_tasks.product_id AND deleted_at IS NULL)",
+        params![candidate_id, task_id, now_string()],
+    )? > 0)
+}
+
+#[work_db_boundary::instrument]
+impl WorkDb {
+    pub fn intake_candidate(&self, input: &CandidateIntake) -> Result<CandidateIntakeOutcome> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let outcome = intake_candidate_in_transaction(&tx, input)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    pub fn get_candidate(&self, id: &str) -> Result<Option<CandidateTask>> {
+        Ok(self
+            .connect()?
+            .query_row(&format!("{SELECT} WHERE id = ?1"), [id], map_candidate)
+            .optional()?)
+    }
+
+    pub fn list_candidates(&self, product_id: &str) -> Result<Vec<CandidateTask>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(&format!("{SELECT} WHERE product_id = ?1 ORDER BY created_at, id"))?;
+        Ok(stmt
+            .query_map([product_id], map_candidate)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn candidate_origins(&self, id: &str) -> Result<Vec<CandidateOrigin>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT source_key, work_item_id, chain_root_id, pr_url, rationale, created_at
+             FROM candidate_origins WHERE candidate_id = ?1 ORDER BY created_at, source_key",
+        )?;
+        Ok(stmt
+            .query_map([id], |row| {
+                Ok(CandidateOrigin {
+                    source_key: row.get(0)?,
+                    work_item_id: row.get(1)?,
+                    chain_root_id: row.get(2)?,
+                    pr_url: row.get(3)?,
+                    rationale: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Storage operation for future review/owner routing; authorization belongs
+    /// to that routing. Accepted candidates must use the task-creation transaction.
+    pub fn review_candidate(&self, id: &str, keep: bool, reason: Option<&str>) -> Result<bool> {
+        let conn = self.connect()?;
+        Ok(conn.execute(
+            "UPDATE candidate_tasks SET state = ?2, rejection_reason = ?3,
+             rejected_at = CASE WHEN ?2 = 'rejected' THEN ?4 ELSE NULL END, updated_at = ?4
+             WHERE id = ?1 AND state IN ('unreviewed', 'kept')",
+            params![
+                id,
+                if keep { "kept" } else { "rejected" },
+                if keep { None } else { reason },
+                now_string()
+            ],
+        )? > 0)
+    }
+}
+
+pub(crate) fn stage_proposal(
+    tx: &rusqlite::Transaction<'_>,
+    work_item_id: &str,
+    proposal_id: &str,
+    payload_json: &str,
+) -> Result<crate::proposal_apply::ApplyDecision> {
+    use crate::proposal_apply::{ApplyDecision, ApplyOutcome};
+    let payload: boss_protocol::FollowupTaskProposalPayload = serde_json::from_str(payload_json)?;
+    let input = CandidateIntake::builder()
+        .source_key(proposal_id)
+        .work_item_id(work_item_id)
+        .name(payload.proposed_name)
+        .description(payload.proposed_description)
+        .rationale(payload.rationale)
+        .maybe_effort(payload.proposed_effort.map(|effort| effort.as_str().to_owned()))
+        .maybe_work_kind(payload.proposed_work_kind)
+        .build();
+    Ok(match intake_candidate_in_transaction(tx, &input)? {
+        CandidateIntakeOutcome::Created(id) | CandidateIntakeOutcome::Merged(id) => {
+            ApplyDecision::Applied(ApplyOutcome {
+                applied_ref: Some(id),
+                decision_reason: Some("Stored as an unreviewed candidate; no task created".into()),
+                ..Default::default()
+            })
+        }
+        CandidateIntakeOutcome::DuplicateTask(id) => ApplyDecision::Rejected(format!("Duplicate of open task {id}")),
+        CandidateIntakeOutcome::PreviouslyRejected(id) => {
+            ApplyDecision::Rejected(format!("Previously declined candidate {id}"))
+        }
+    })
+}

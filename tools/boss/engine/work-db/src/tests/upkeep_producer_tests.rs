@@ -667,6 +667,10 @@ fn registered_producer_names_are_unique() {
 /// with the reason a parked row needs no exclusion there.
 const NOT_UPKEEP: &[(&str, &str)] = &[
     (
+        "list_candidates",
+        "reads stored proposals without creating tasks or scheduling work",
+    ),
+    (
         "list_dead_post_merge_review_batch_member_candidates",
         "its owning task is `done` (the PR merged), and a done row is never parked",
     ),

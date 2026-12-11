@@ -119,6 +119,7 @@ pub struct AppliedEffortEscalation {
 /// Feature flags threaded from the engine into synchronous proposal apply.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProposalApplyFlags {
+    pub candidate_tasks: bool,
     pub pr_created_proposals_seam: bool,
     pub background_coordinator: bool,
     pub bg_coordinator_followup_triage: bool,
@@ -598,7 +599,7 @@ impl WorkDb {
             // acts on the group. The staged (member, group) is threaded back
             // out to the caller so it can publish `AttentionCreated` once the
             // transaction commits (see `SubmitWorkerProposalOutcome::staged_followup`).
-            let staged_followup = if input.kind == ProposalKind::FollowupTask {
+            let staged_followup = if input.kind == ProposalKind::FollowupTask && !flags.candidate_tasks {
                 Some(proposal_apply::stage_followup_task_in_transaction(
                     &tx,
                     input.work_item_id,
@@ -613,7 +614,14 @@ impl WorkDb {
             // and the `worker_proposals` row it is `applied_ref`-linked from
             // land in the same `INSERT`, so a reader can never observe one
             // without the other.
-            let apply_decision = if input.kind == ProposalKind::ReviewOutcomes {
+            let apply_decision = if input.kind == ProposalKind::FollowupTask && flags.candidate_tasks {
+                Some(crate::candidate_tasks::stage_proposal(
+                    &tx,
+                    input.work_item_id,
+                    &id,
+                    input.payload_json,
+                )?)
+            } else if input.kind == ProposalKind::ReviewOutcomes {
                 Some(super::review_outcomes::accept(
                     &tx,
                     &input,
