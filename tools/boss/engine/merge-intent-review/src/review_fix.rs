@@ -282,11 +282,10 @@ pub(crate) fn classify_deterministic(comparison: &RangeDiff, context: &ReviewFix
         if is_public_api_path(&normalized)
             || (normalized.ends_with(".rs")
                 && file_churn > 0
-                && (!private_body_context(comparison, path)
-                    || code_added
-                        .iter()
-                        .chain(&code_removed)
-                        .any(|line| line.contains("#[serde"))))
+                && code_added
+                    .iter()
+                    .chain(&code_removed)
+                    .any(|line| line.contains("#[serde")))
             || code_added
                 .iter()
                 .chain(&code_removed)
@@ -294,6 +293,15 @@ pub(crate) fn classify_deterministic(comparison: &RangeDiff, context: &ReviewFix
         {
             push_unique(&mut disqualifier_reasons, "changed a public API signature or contract");
             note_file(path, "Modifies a public API signature or wire contract".into());
+        } else if normalized.ends_with(".rs") && file_churn > 0 && !private_body_context(comparison, path) {
+            push_unique(
+                &mut disqualifier_reasons,
+                "could not be proven to stay inside a private Rust function body",
+            );
+            note_file(
+                path,
+                "Could not establish that the Rust edit stays inside a private function body".into(),
+            );
         }
 
         // Hard disqualifier: test removals or newly skipped/ignored tests.
@@ -864,8 +872,36 @@ mod tests {
             else {
                 panic!("public contract edit must require review: {path}");
             };
-            assert!(review.summary.contains("public API"));
+            if before.contains("pub value") || path.contains("/protocol/") {
+                assert!(review.summary.contains("public API"));
+            } else {
+                assert!(review.summary.contains("private Rust function body"));
+                assert!(!review.summary.contains("public API"));
+            }
         }
+    }
+
+    #[test]
+    fn wording_fix_with_import_and_literals_reports_uncertain_context() {
+        let comparison = diff(
+            vec![file(
+                "src/a.rs",
+                "modified",
+                "@@ -1 +1,4 @@\n+use foo::Bar;\n+fn message() {\n+    let msg = \"retry\";\n+}\n",
+            )],
+            vec![file(
+                "src/a.rs",
+                "modified",
+                "@@ -1 +1,4 @@\n+use foo::Bar;\n+fn message() {\n+    let msg = \"retrying\";\n+}\n",
+            )],
+        );
+        let Some(Decision::StructuredNeedsReview(review)) = classify_deterministic(&comparison, &ctx(&["src/a.rs"]))
+        else {
+            panic!("uncertain Rust context must require review");
+        };
+        assert!(review.summary.contains("private Rust function body"));
+        assert!(!review.summary.contains("public API"));
+        assert!(review.primary_concern.contains("private Rust function body"));
     }
 
     #[test]
