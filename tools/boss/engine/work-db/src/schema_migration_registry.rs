@@ -319,6 +319,17 @@ pub(super) fn all() -> Vec<Migration> {
             apply: bg_coordinator::migrate,
         },
         Migration {
+            id: "20261210_0817_board_doc_pointer_index".into(),
+            legacy_version: None,
+            apply: |conn| {
+                conn.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_tasks_board_doc_pointer ON tasks(product_id, id)
+                     WHERE doc_path IS NOT NULL",
+                )?;
+                Ok(())
+            },
+        },
+        Migration {
             id: "20261118_0918_board_runtime_epoch_run_finished".into(),
             legacy_version: None,
             apply: queued_display::migrate,

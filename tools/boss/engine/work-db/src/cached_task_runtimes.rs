@@ -30,11 +30,11 @@ pub(crate) fn collect_task_runtimes_cached(
     mut validity: Option<&mut HashMap<String, (bool, Option<i64>)>>,
 ) -> Result<(Vec<TaskRuntime>, RuntimePassCost)> {
     let started = Instant::now();
-    let epochs = query_runtime_epochs(conn, product_id)?;
-    let items: Vec<(&str, i64)> = tasks
+    let ids: Vec<&str> = tasks.iter().chain(chores).map(|task| task.id.as_str()).collect();
+    let epochs = query_runtime_epochs(conn, &ids)?;
+    let items: Vec<(&str, i64)> = ids
         .iter()
-        .chain(chores)
-        .map(|task| (task.id.as_str(), epochs.get(&task.id).copied().unwrap_or(0)))
+        .map(|id| (*id, epochs.get(*id).copied().unwrap_or(0)))
         .collect();
     let lookup = cache.lookup(product_id, &items, now);
     let hits = lookup.hits.iter().filter(|hit| hit.is_some()).count();
@@ -51,7 +51,6 @@ pub(crate) fn collect_task_runtimes_cached(
         cards: cache_cost.misses,
         ..RuntimePhaseCost::default()
     };
-    let ids: Vec<&str> = items.iter().map(|(id, _)| *id).collect();
     let walked = super::dispatch_helpers::wait_roots_for_board(conn, &ids)?;
     for (((id, epoch), hit), expires_at) in items.iter().zip(lookup.hits).zip(lookup.expiries) {
         let (runtime, cacheable, expires_at) = match hit {
@@ -108,16 +107,14 @@ pub(crate) fn collect_task_runtimes_cached(
     Ok((runtimes, cost))
 }
 
-/// Current `board_runtime_epoch` for every item of `product_id` that has one;
+/// Current `board_runtime_epoch` for every requested card that has one;
 /// an item with no row has never had a runtime input written (epoch 0).
-fn query_runtime_epochs(conn: &Connection, product_id: &str) -> Result<HashMap<String, i64>> {
+fn query_runtime_epochs(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, i64>> {
     let mut stmt = conn.prepare(
-        "SELECT e.work_item_id, e.epoch
-         FROM board_runtime_epoch e
-         JOIN tasks t ON t.id = e.work_item_id
-         WHERE t.product_id = ?1",
+        "SELECT work_item_id, epoch FROM board_runtime_epoch
+         WHERE work_item_id IN (SELECT value FROM json_each(?1))",
     )?;
-    let rows = stmt.query_map([product_id], |row| {
+    let rows = stmt.query_map([serde_json::to_string(ids)?], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
     })?;
     collect_rows(rows).map(|rows| rows.into_iter().collect())

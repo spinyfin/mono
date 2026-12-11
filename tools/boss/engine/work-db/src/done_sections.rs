@@ -181,9 +181,10 @@ fn map_light_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LightRow> {
 }
 
 fn query_light_rows_for_ids(conn: &Connection, product_id: &str, ids_json: &str) -> Result<Vec<LightRow>> {
+    // A product index would reread all collapsed history for a small patch.
     let sql = format!(
         "SELECT {LIGHT_ROW_COLUMNS}
-         FROM tasks
+         FROM tasks INDEXED BY sqlite_autoindex_tasks_1
          WHERE product_id = ?1 AND deleted_at IS NULL AND status != 'archived'
            AND id IN (SELECT value FROM json_each(?2))"
     );

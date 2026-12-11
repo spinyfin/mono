@@ -920,7 +920,12 @@ pub fn attach_task_doc_link_states_for_groups(
 }
 
 fn task_ids_with_doc_pointers(conn: &Connection, product_id: &str) -> Result<HashSet<String>> {
-    let mut stmt = conn.prepare("SELECT id FROM tasks WHERE product_id = ?1 AND doc_path IS NOT NULL")?;
+    // Read only pointer-bearing IDs from the covering partial index, without
+    // loading task descriptions or probing every card on a full board.
+    let mut stmt = conn.prepare(
+        "SELECT id FROM tasks INDEXED BY idx_tasks_board_doc_pointer
+         WHERE product_id = ?1 AND doc_path IS NOT NULL",
+    )?;
     let rows = stmt.query_map(params![product_id], |row| row.get::<_, String>(0))?;
     Ok(collect_rows(rows)?.into_iter().collect())
 }
