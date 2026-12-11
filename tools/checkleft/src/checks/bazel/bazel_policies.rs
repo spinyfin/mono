@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -8,6 +7,7 @@ use serde::Deserialize;
 use tree_sitter::Node;
 
 use crate::check::{Check, ConfiguredCheck, count_applicable, run_per_text_file};
+use crate::checks::config_normalize::{normalize_non_empty_unique_strings, normalize_optional_string};
 use crate::input::{ChangeSet, SourceTree};
 use crate::output::{CheckResult, Finding, Location, Severity};
 
@@ -15,6 +15,8 @@ use super::starlark::{
     ParsedStarlarkFile, SourceLocation, StarlarkFileKind, call_function_name, find_matching_string_literal,
     normalize_callee, parse_starlark_file, source_location, starlark_file_kind,
 };
+
+const CONFIG_CONTEXT: &str = "bazel-policies check config";
 
 #[derive(Debug, Default)]
 pub(crate) struct BazelPoliciesCheck;
@@ -242,7 +244,7 @@ fn parse_config(config: &toml::Value) -> Result<CompiledBazelPoliciesConfig> {
     }
 
     let default_severity = Severity::parse_with_default(parsed.severity.as_deref(), Severity::Error);
-    let default_remediation = normalize_optional_string(parsed.remediation, "remediation")?;
+    let default_remediation = normalize_optional_string(parsed.remediation, "remediation", CONFIG_CONTEXT)?;
 
     let mut rules = Vec::with_capacity(parsed.rules.len());
     for (index, rule) in parsed.rules.into_iter().enumerate() {
@@ -254,10 +256,18 @@ fn parse_config(config: &toml::Value) -> Result<CompiledBazelPoliciesConfig> {
                 remediation,
                 severity,
             } => CompiledRule::ForbiddenRuleCall(CompiledForbiddenRuleCallRule {
-                symbols: normalize_non_empty_unique_strings(symbols, &format!("{field_prefix}.symbols"))?,
-                message: normalize_optional_string(message, &format!("{field_prefix}.message"))?,
-                remediation: normalize_optional_string(remediation, &format!("{field_prefix}.remediation"))?
-                    .or_else(|| default_remediation.clone()),
+                symbols: normalize_non_empty_unique_strings(
+                    symbols,
+                    &format!("{field_prefix}.symbols"),
+                    CONFIG_CONTEXT,
+                )?,
+                message: normalize_optional_string(message, &format!("{field_prefix}.message"), CONFIG_CONTEXT)?,
+                remediation: normalize_optional_string(
+                    remediation,
+                    &format!("{field_prefix}.remediation"),
+                    CONFIG_CONTEXT,
+                )?
+                .or_else(|| default_remediation.clone()),
                 severity: Severity::parse_with_default(severity.as_deref(), default_severity),
             }),
             BazelPolicyRuleConfig::ForbiddenPackageDefaultVisibility {
@@ -266,10 +276,14 @@ fn parse_config(config: &toml::Value) -> Result<CompiledBazelPoliciesConfig> {
                 remediation,
                 severity,
             } => CompiledRule::ForbiddenPackageDefaultVisibility(CompiledForbiddenPackageDefaultVisibilityRule {
-                values: normalize_non_empty_unique_strings(values, &format!("{field_prefix}.values"))?,
-                message: normalize_optional_string(message, &format!("{field_prefix}.message"))?,
-                remediation: normalize_optional_string(remediation, &format!("{field_prefix}.remediation"))?
-                    .or_else(|| default_remediation.clone()),
+                values: normalize_non_empty_unique_strings(values, &format!("{field_prefix}.values"), CONFIG_CONTEXT)?,
+                message: normalize_optional_string(message, &format!("{field_prefix}.message"), CONFIG_CONTEXT)?,
+                remediation: normalize_optional_string(
+                    remediation,
+                    &format!("{field_prefix}.remediation"),
+                    CONFIG_CONTEXT,
+                )?
+                .or_else(|| default_remediation.clone()),
                 severity: Severity::parse_with_default(severity.as_deref(), default_severity),
             }),
             BazelPolicyRuleConfig::RequiredPackageFeature {
@@ -287,11 +301,16 @@ fn parse_config(config: &toml::Value) -> Result<CompiledBazelPoliciesConfig> {
                     when_calling: normalize_non_empty_unique_strings(
                         when_calling,
                         &format!("{field_prefix}.when_calling"),
+                        CONFIG_CONTEXT,
                     )?,
                     feature: feature.to_owned(),
-                    message: normalize_optional_string(message, &format!("{field_prefix}.message"))?,
-                    remediation: normalize_optional_string(remediation, &format!("{field_prefix}.remediation"))?
-                        .or_else(|| default_remediation.clone()),
+                    message: normalize_optional_string(message, &format!("{field_prefix}.message"), CONFIG_CONTEXT)?,
+                    remediation: normalize_optional_string(
+                        remediation,
+                        &format!("{field_prefix}.remediation"),
+                        CONFIG_CONTEXT,
+                    )?
+                    .or_else(|| default_remediation.clone()),
                     severity: Severity::parse_with_default(severity.as_deref(), default_severity),
                 })
             }
@@ -299,36 +318,6 @@ fn parse_config(config: &toml::Value) -> Result<CompiledBazelPoliciesConfig> {
     }
 
     Ok(CompiledBazelPoliciesConfig { rules })
-}
-
-fn normalize_optional_string(value: Option<String>, field_name: &str) -> Result<Option<String>> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        bail!("bazel-policies check config `{field_name}` must not be empty when present");
-    }
-    Ok(Some(trimmed.to_owned()))
-}
-
-fn normalize_non_empty_unique_strings(values: Vec<String>, field_name: &str) -> Result<Vec<String>> {
-    if values.is_empty() {
-        bail!("bazel-policies check config `{field_name}` must contain at least one value");
-    }
-
-    let mut seen = HashSet::new();
-    let mut output = Vec::with_capacity(values.len());
-    for value in values {
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            bail!("bazel-policies check config `{field_name}` must not contain empty values");
-        }
-        if seen.insert(trimmed.to_owned()) {
-            output.push(trimmed.to_owned());
-        }
-    }
-    Ok(output)
 }
 
 fn collect_findings_forbidden_rule_calls(

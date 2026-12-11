@@ -7,8 +7,11 @@ use globset::{Glob, GlobMatcher};
 use serde::Deserialize;
 
 use crate::check::{Check, ConfiguredCheck, count_applicable, run_per_text_file};
+use crate::checks::config_normalize::{normalize_non_empty_unique_strings, normalize_optional_string};
 use crate::input::{ChangeSet, SourceTree};
 use crate::output::{CheckResult, Finding, Location, Severity};
+
+const CONFIG_CONTEXT: &str = "bazelversion-policies check config";
 
 #[derive(Debug, Default)]
 pub(crate) struct BazelversionPoliciesCheck;
@@ -164,7 +167,7 @@ fn parse_config(config: &toml::Value) -> Result<CompiledBazelversionPoliciesConf
     }
 
     let default_severity = Severity::parse_with_default(parsed.severity.as_deref(), Severity::Error);
-    let default_remediation = normalize_optional_string(parsed.remediation, "remediation")?;
+    let default_remediation = normalize_optional_string(parsed.remediation, "remediation", CONFIG_CONTEXT)?;
 
     let mut rules = Vec::with_capacity(parsed.rules.len());
     for (index, rule) in parsed.rules.into_iter().enumerate() {
@@ -177,14 +180,18 @@ fn parse_config(config: &toml::Value) -> Result<CompiledBazelversionPoliciesConf
                 severity,
             } => {
                 let pattern_strings =
-                    normalize_non_empty_unique_strings(patterns, &format!("{field_prefix}.patterns"))?;
+                    normalize_non_empty_unique_strings(patterns, &format!("{field_prefix}.patterns"), CONFIG_CONTEXT)?;
                 let patterns = compile_patterns(&format!("{field_prefix}.patterns"), &pattern_strings)?;
                 CompiledRule::AllowedVersionPatterns(CompiledAllowedVersionPatternsRule {
                     pattern_strings,
                     patterns,
-                    message: normalize_optional_string(message, &format!("{field_prefix}.message"))?,
-                    remediation: normalize_optional_string(remediation, &format!("{field_prefix}.remediation"))?
-                        .or_else(|| default_remediation.clone()),
+                    message: normalize_optional_string(message, &format!("{field_prefix}.message"), CONFIG_CONTEXT)?,
+                    remediation: normalize_optional_string(
+                        remediation,
+                        &format!("{field_prefix}.remediation"),
+                        CONFIG_CONTEXT,
+                    )?
+                    .or_else(|| default_remediation.clone()),
                     severity: Severity::parse_with_default(severity.as_deref(), default_severity),
                 })
             }
@@ -192,36 +199,6 @@ fn parse_config(config: &toml::Value) -> Result<CompiledBazelversionPoliciesConf
     }
 
     Ok(CompiledBazelversionPoliciesConfig { rules })
-}
-
-fn normalize_optional_string(value: Option<String>, field_name: &str) -> Result<Option<String>> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        bail!("bazelversion-policies check config `{field_name}` must not be empty when present");
-    }
-    Ok(Some(trimmed.to_owned()))
-}
-
-fn normalize_non_empty_unique_strings(values: Vec<String>, field_name: &str) -> Result<Vec<String>> {
-    if values.is_empty() {
-        bail!("bazelversion-policies check config `{field_name}` must contain at least one value");
-    }
-
-    let mut seen = std::collections::HashSet::new();
-    let mut output = Vec::with_capacity(values.len());
-    for value in values {
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            bail!("bazelversion-policies check config `{field_name}` must not contain empty values");
-        }
-        if seen.insert(trimmed.to_owned()) {
-            output.push(trimmed.to_owned());
-        }
-    }
-    Ok(output)
 }
 
 fn compile_patterns(field_name: &str, patterns: &[String]) -> Result<Vec<GlobMatcher>> {

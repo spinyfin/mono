@@ -1,5 +1,6 @@
 mod bazel;
 mod code_patterns;
+mod config_normalize;
 mod doc_structure;
 mod forbidden_imports_deps;
 mod frontend_no_legacy_api;
