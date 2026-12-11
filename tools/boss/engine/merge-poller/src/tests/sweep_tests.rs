@@ -1435,7 +1435,9 @@ async fn advanced_pr_head_retires_queue_attempt_and_new_failure_mints_again() {
     // remains pending until the merge poller observes the new PR head.
     let conn = rusqlite::Connection::open(db.path()).unwrap();
     conn.execute(
-        "UPDATE work_executions SET status = 'completed' WHERE work_item_id = ?1",
+        "UPDATE work_executions SET status = 'completed',
+             pr_head_before = 'original-pr-head', pr_head_after = 'new-pr-head'
+         WHERE work_item_id = ?1",
         rusqlite::params![&old_revision],
     )
     .unwrap();

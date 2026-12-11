@@ -1336,11 +1336,12 @@ async fn new_commit_all_inflight_abandons_stale_remediation_and_clears_badge() {
         "CiFailureCleared must be emitted when stale remediation is superseded by a new head",
     );
 
-    // Budget counter is NOT reset — the new run hasn't passed yet.
+    // The superseded revision never acted, so only its reservation is refunded.
+    assert_eq!(retired.consumes_budget, 0);
     assert_eq!(
         db.get_ci_attempts_used(&chore).unwrap(),
-        1,
-        "budget counter must not reset until CI actually passes",
+        0,
+        "a superseded revision without a fix must not consume the budget",
     );
 
     // --- Step 3: same-head-SHA guard still holds — a fix worker's own CI re-run
