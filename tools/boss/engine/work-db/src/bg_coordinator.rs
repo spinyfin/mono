@@ -93,6 +93,19 @@ impl WorkDb {
         self.set_metadata(RECORD, &serde_json::to_string(record)?)
     }
 
+    /// Keep journal-accounted sessions out of transcript accounting even after
+    /// generation retention removes their journals. Mixing facts would double bill.
+    pub fn bg_coordinator_journal_sessions(&self) -> Result<std::collections::HashSet<String>> {
+        let conn = self.connect()?;
+        let mut query = conn.prepare(
+            "SELECT DISTINCT session_id FROM coordinator_usage_slices
+             WHERE kind = 'bg_coordinator' AND source = 'acp_model_usage'",
+        )?;
+        Ok(query
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Marks the stored background coordinator record as retired so the engine
     /// no longer claims ownership of its `spawn_token`, while retaining the
     /// record's token for verified tmux teardown and retry.

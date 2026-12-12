@@ -355,13 +355,51 @@ final class TokenUsageCostFormatterTests: XCTestCase {
             truncated: true
         )
         let notes = TokenUsageFormatter.topRunsNotes(report, estimateRequested: false)
-        XCTAssertEqual(notes.count, 3)
+        XCTAssertEqual(notes.count, 2)
         XCTAssertTrue(notes[0].contains("4 runs"))
         XCTAssertTrue(notes[0].contains("not counted as zero"))
         XCTAssertTrue(notes[0].contains("3 × pr_review_guide"))
-        XCTAssertTrue(notes[1].contains("usage unknown, not ranked"))
-        XCTAssertTrue(notes[1].contains("Coordinator transcript not found"))
-        XCTAssertEqual(notes[2], "Showing the top 100 runs; more measured runs exist in this range.")
+        let warning = UnmeasuredCoordinatorGroup.groups(report).first
+        XCTAssertTrue(warning?.summary.contains("Usage unknown, not ranked") == true)
+        XCTAssertTrue(warning?.summary.contains("transcript not found") == true)
+        XCTAssertEqual(notes[1], "Showing the top 100 runs; more measured runs exist in this range.")
+    }
+
+    func testHundredsOfUnmeasuredSessionsBecomeOneDisclosureWithoutLosingDetailsOrCounts() {
+        let coordinators = (0..<412).map { index in
+            CostUnmeasuredCoordinatorRow(
+                executionId: "bg_coord_sess_spawn:\(index)",
+                label: "Background coordinator session \(index)", status: "completed",
+                reason: "Coordinator transcript not found in /example/\(index)"
+            )
+        }
+        let report = topReport(rows: [topRow()], excluded: 412, coordinators: coordinators)
+        let groups = UnmeasuredCoordinatorGroup.groups(report)
+        XCTAssertEqual(groups.count, 1)
+        XCTAssertEqual(groups[0].summary,
+            "412 background-coordinator sessions unmeasured: transcript not found. Usage unknown, not ranked.")
+        XCTAssertEqual(groups[0].rows, coordinators)
+        XCTAssertTrue(UnmeasuredCoordinatorGroup.detail(groups[0].rows[411]).contains("/example/411"))
+        XCTAssertEqual(TopRunTableRow.rows(report).first?.row, report.rows.first)
+        XCTAssertEqual(report.excludedUnmeasuredCount, 412)
+        XCTAssertEqual(TokenUsageFormatter.topRunsNotes(report, estimateRequested: false).count, 1)
+    }
+
+    func testUnmeasuredGroupsKeepKindsAndMixedReasonsAndHandleEmptyReports() {
+        XCTAssertTrue(UnmeasuredCoordinatorGroup.groups(topReport()).isEmpty)
+        let report = topReport(coordinators: [
+            CostUnmeasuredCoordinatorRow(executionId: "bg_coord_sess_a", label: "Background a",
+                status: "completed", reason: "Driver did not report usage"),
+            CostUnmeasuredCoordinatorRow(executionId: "bg_coord_sess_b", label: "Background b",
+                status: "active", reason: nil),
+            CostUnmeasuredCoordinatorRow(executionId: "coord_sess_c", label: "Coordinator c",
+                status: "active", reason: "Unreadable transcript")
+        ])
+        let groups = UnmeasuredCoordinatorGroup.groups(report)
+        XCTAssertEqual(groups.count, 2)
+        XCTAssertTrue(groups[0].summary.contains("2 background-coordinator sessions unmeasured: multiple capture issues"))
+        XCTAssertTrue(groups[1].summary.contains("1 coordinator session unmeasured"))
+        XCTAssertTrue(UnmeasuredCoordinatorGroup.detail(groups[0].rows[1]).contains("(active)"))
     }
 
     func testSingularExclusionAndPricingGapsOnlyWhenEstimating() {

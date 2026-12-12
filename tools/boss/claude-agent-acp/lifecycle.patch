@@ -121,3 +121,78 @@ diff --git a/src/v1/acp-agent.ts b/src/v1/acp-agent.ts
 +  return { durationMs: message.usage?.duration_ms };
 +}
 +
+diff --git a/src/v1/acp-agent.ts b/src/v1/acp-agent.ts
+--- a/src/v1/acp-agent.ts
++++ b/src/v1/acp-agent.ts
+@@ -5876,7 +5876,7 @@
+               this.sessionIndex.onOwnSessionChanged(params.sessionId);
+               // Send usage_update notification
+-              if (lastAssistantTotalUsage !== null) {
++              {
+                 await sendUpdate({
+                   sessionId: params.sessionId,
+                   update: attachUsageModel({
+                     sessionUpdate: "usage_update",
+@@ -5884,1 +5884,1 @@
+-                    used: lastAssistantTotalUsage,
++                    used: lastAssistantTotalUsage ?? 0,
+@@ -5890,3 +5890,9 @@
+-                    ...(message.origin && {
+-                      _meta: { "_claude/origin": message.origin },
+-                    }),
++                    _meta: {
++                      ...(message.origin && { "_claude/origin": message.origin }),
++                      // Stable per-result increments; absent classes stay unknown.
++                      // Includes autonomous, cancelled and error results.
++                      "dev.spinyfin.boss/modelUsage": {
++                        resultId: message.uuid,
++                        models: bossUsageIncrement(session, message.modelUsage),
++                      },
++                    },
+diff --git a/src/v1/acp-agent.ts b/src/v1/acp-agent.ts
+--- a/src/v1/acp-agent.ts
++++ b/src/v1/acp-agent.ts
+@@ -1,0 +1,43 @@
++/** Preserve unknown classes while deriving stable, independently replayable results. */
++export class BossResultUsage {
++  private previous = new Map<string, Record<string, number>>();
++
++  increment(models: unknown): Record<string, Record<string, number>> | undefined {
++    if (!models || typeof models !== "object") return undefined;
++    const increments: Record<string, Record<string, number>> = {};
++    for (const [model, counters] of Object.entries(models)) {
++      if (!counters || typeof counters !== "object") continue;
++      const reading: Record<string, number> = {};
++      for (const field of [
++        "inputTokens", "outputTokens", "cacheCreationInputTokens", "cacheReadInputTokens",
++      ]) {
++        const value = (counters as Record<string, unknown>)[field];
++        if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
++          reading[field] = value;
++        }
++      }
++      let previous = this.previous.get(model) ?? {};
++      if (Object.entries(reading).some(([field, value]) =>
++        previous[field] !== undefined && value < previous[field])) {
++        previous = {};
++      }
++      increments[model] = Object.fromEntries(
++        Object.entries(reading).map(([field, value]) => [field, value - (previous[field] ?? 0)]),
++      );
++      this.previous.set(model, { ...previous, ...reading });
++    }
++    return increments;
++  }
++}
++
++const bossResultUsage = new WeakMap<object, BossResultUsage>();
++function bossUsageIncrement(session: object, models: unknown) {
++  let usage = bossResultUsage.get(session);
++  if (!usage) {
++    usage = new BossResultUsage();
++    bossResultUsage.set(session, usage);
++  }
++  return usage.increment(models);
++}
++
++
