@@ -8,7 +8,8 @@
 //! inject an in-memory fake instead of touching the real keychain.
 //!
 //! Runtime and GitHub tracker code must stay on the `boss_credential_store`
-//! contract; only native composition roots may name this implementation.
+//! contract; only the app composition root and the Trunk token store
+//! (`boss_trunk_auth`) depend on this native implementation.
 
 pub use boss_credential_store::{CredentialStore, CredentialStoreError};
 

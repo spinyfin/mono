@@ -66,52 +66,6 @@ mod tests {
     use super::*;
 
     use std::fmt;
-    use std::sync::Mutex;
-
-    #[derive(Default)]
-    struct FakeStore(Mutex<Option<String>>);
-
-    impl FakeStore {
-        fn prefilled(value: &str) -> Self {
-            Self(Mutex::new(Some(value.to_owned())))
-        }
-    }
-
-    impl CredentialStore for FakeStore {
-        fn get_raw(&self) -> Result<Option<String>, CredentialStoreError> {
-            Ok(self.0.lock().unwrap().clone())
-        }
-
-        fn set_raw(&self, value: &str) -> Result<(), CredentialStoreError> {
-            *self.0.lock().unwrap() = Some(value.to_owned());
-            Ok(())
-        }
-
-        fn delete_raw(&self) -> Result<(), CredentialStoreError> {
-            *self.0.lock().unwrap() = None;
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn store_round_trips_and_overwrites_value() {
-        let store = FakeStore::default();
-        assert!(store.get_raw().unwrap().is_none());
-
-        store.set_raw("secret_abc").unwrap();
-        assert_eq!(store.get_raw().unwrap().as_deref(), Some("secret_abc"));
-
-        store.set_raw("secret_new").unwrap();
-        assert_eq!(store.get_raw().unwrap().as_deref(), Some("secret_new"));
-    }
-
-    #[test]
-    fn store_delete_removes_value_and_is_idempotent() {
-        let store = FakeStore::prefilled("secret_abc");
-        store.delete_raw().unwrap();
-        assert!(store.get_raw().unwrap().is_none());
-        store.delete_raw().unwrap();
-    }
 
     #[derive(Debug)]
     struct NativeError(&'static str);
