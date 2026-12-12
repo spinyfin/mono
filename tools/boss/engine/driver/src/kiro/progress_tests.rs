@@ -733,7 +733,7 @@ async fn corroborated_credit_refusal_survives_reader_restart_without_a_synthetic
         "• {}\n▸ Credits: turn 1 • session 1 | Time: 1s\n> ask a question or describe a task",
         super::credit_rate_limit::MESSAGE
     );
-    control.prepare_credit_retry(&pane).unwrap();
+    control.prepare_failed_turn_retry(&pane).unwrap();
     super::native_records::forget(&fx.run);
     assert!(control.input_ready().unwrap());
     let next = record("turn_start", "continued");

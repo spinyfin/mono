@@ -365,25 +365,27 @@ pub(super) fn classify_kiro_error(raw: &str) -> WorkerErrorClass {
         return WorkerErrorClass::Permanent;
     }
 
-    if contains_any(
-        &lower,
-        &[
-            "internal server error",
-            "service unavailable",
-            "bad gateway",
-            "gateway timeout",
-            "connection reset",
-            "econnreset",
-            "connection refused",
-            "econnrefused",
-            "no route to host",
-            "network is unreachable",
-            "unexpected eof",
-            "timed out",
-            "serviceunavailableexception",
-            "internalserverexception",
-        ],
-    ) || ["500", "502", "503", "504"].iter().any(|code| has_status(code))
+    if super::turn_failure::is_network_failure(trimmed)
+        || contains_any(
+            &lower,
+            &[
+                "internal server error",
+                "service unavailable",
+                "bad gateway",
+                "gateway timeout",
+                "connection reset",
+                "econnreset",
+                "connection refused",
+                "econnrefused",
+                "no route to host",
+                "network is unreachable",
+                "unexpected eof",
+                "timed out",
+                "serviceunavailableexception",
+                "internalserverexception",
+            ],
+        )
+        || ["500", "502", "503", "504"].iter().any(|code| has_status(code))
     {
         return WorkerErrorClass::Transient;
     }

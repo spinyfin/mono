@@ -1,0 +1,124 @@
+use super::*;
+use crate::driver::kiro::turn_failure::NETWORK_MESSAGE;
+
+fn network_nudger(f: &Fixture, fail: bool) -> KiroNudger {
+    KiroNudger {
+        pane: refusal_pane().replace(MESSAGE, NETWORK_MESSAGE),
+        ..f.nudger(fail)
+    }
+}
+
+#[tokio::test]
+async fn network_error_then_progress_resumes_same_worker_without_holding_kiro() {
+    let f = Fixture::new(&[]).await;
+    let mut nudger = network_nudger(&f, false);
+    assert_eq!(f.pass(&nudger, 0).await.nudged, 0);
+    assert_eq!(f.pass(&nudger, 29).await.nudged, 0);
+    assert_eq!(f.pass(&nudger, 30).await.nudged, 1);
+    assert!(f.db.list_driver_exhaustion().unwrap().is_empty());
+    assert_claim_held(&f.coordinator, &f.exec).await;
+    std::fs::write(&f.transcript, NORMAL_LINE).unwrap();
+    nudger.pane = "Kiro is working".into();
+    f.pass(&nudger, 90).await;
+    nudger.pane = "> ask a question or describe a task".into();
+    assert_eq!(f.pass(&nudger, 900).await.resumed, 0);
+    assert_eq!(*nudger.nudged.lock().await, vec![f.exec.clone()]);
+    assert!(f.reaper.reaped_ids().await.is_empty());
+    assert_eq!(f.db.get_execution(&f.exec).unwrap().status, ExecutionStatus::Running);
+}
+
+#[tokio::test]
+async fn repeated_network_failures_exhaust_in_place_backoff_then_use_transient_requeue() {
+    let f = Fixture::new(&[]).await;
+    let nudger = network_nudger(&f, false);
+    f.pass(&nudger, 0).await;
+    for (attempt, due) in [30, 210, 570].into_iter().enumerate() {
+        assert_eq!(f.pass(&nudger, due - 1).await.nudged, 0);
+        assert_eq!(f.pass(&nudger, due).await.nudged, 1);
+        // Every new turn fails with a distinct native error. Admission and
+        // changing error identities must not reset the persisted attempt count.
+        let rows = format!(
+            "{}\n{}\n",
+            serde_json::json!({"id":format!("start-{attempt}"), "payload":{"type":"turn_start", "turnId":format!("turn-{attempt}")}}),
+            serde_json::json!({"id":format!("error-{attempt}"), "payload":{"type":"error", "message":NETWORK_MESSAGE}})
+        );
+        std::fs::write(&f.transcript, rows).unwrap();
+        assert!(f.reaper.reaped_ids().await.is_empty());
+    }
+    assert_eq!(f.pass(&nudger, 629).await.resumed, 0);
+    assert_eq!(f.pass(&nudger, 630).await.resumed, 1);
+    assert_eq!(nudger.nudged.lock().await.len(), 3);
+    assert_eq!(f.reaper.reaped_ids().await, vec![f.exec.clone()]);
+    assert_eq!(f.db.get_execution(&f.exec).unwrap().status, ExecutionStatus::Orphaned);
+    assert!(f.db.list_driver_exhaustion().unwrap().is_empty());
+    let executions =
+        f.db.list_executions(Some(&f.db.get_execution(&f.exec).unwrap().work_item_id))
+            .unwrap();
+    assert!(
+        executions
+            .iter()
+            .any(|e| e.status == ExecutionStatus::Ready && e.transient_failure_count == 3)
+    );
+}
+
+#[tokio::test]
+async fn delivery_failures_are_bounded_even_without_a_native_transcript_error() {
+    let f = Fixture::new(&[]).await;
+    let nudger = network_nudger(&f, true);
+    for time in [0, 30, 210, 570] {
+        assert_eq!(f.pass(&nudger, time).await.resumed, 0);
+    }
+    assert_eq!(f.pass(&nudger, 630).await.resumed, 1);
+    assert_eq!(nudger.nudged.lock().await.len(), 3);
+}
+
+#[tokio::test]
+async fn admitted_retry_is_not_killed_while_still_working_without_a_new_error() {
+    let f = Fixture::new(&[]).await;
+    let mut nudger = network_nudger(&f, false);
+    f.pass(&nudger, 0).await;
+    f.pass(&nudger, 30).await;
+    std::fs::write(
+        &f.transcript,
+        r#"{"id":"retry","payload":{"type":"turn_start","turnId":"retry"}}"#,
+    )
+    .unwrap();
+    nudger.pane = "Kiro is working".into();
+    assert_eq!(f.pass(&nudger, 900).await.resumed, 0);
+    assert_eq!(nudger.nudged.lock().await.len(), 1);
+    assert!(f.reaper.reaped_ids().await.is_empty());
+    // A second pane-only failure after admission is still part of this outage.
+    nudger.pane = refusal_pane().replace(MESSAGE, NETWORK_MESSAGE);
+    assert_eq!(f.pass(&nudger, 960).await.nudged, 1);
+}
+
+#[tokio::test]
+async fn structured_network_failure_does_not_require_visible_error_text() {
+    let row = serde_json::json!({"id":"network", "payload":{"type":"runError", "data":{"message":NETWORK_MESSAGE}}})
+        .to_string();
+    let f = Fixture::new(&[&row]).await;
+    let mut nudger = network_nudger(&f, false);
+    nudger.pane.clear();
+    f.pass(&nudger, 0).await;
+    assert_eq!(f.pass(&nudger, 30).await.nudged, 1);
+    assert!(f.db.list_driver_exhaustion().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_later_identical_pane_failure_after_recovery_gets_a_fresh_backoff() {
+    let f = Fixture::new(&[]).await;
+    let mut nudger = network_nudger(&f, false);
+    f.pass(&nudger, 0).await;
+    f.pass(&nudger, 30).await;
+    std::fs::write(&f.transcript, NORMAL_LINE).unwrap();
+    nudger.pane = "Kiro is working".into();
+    f.pass(&nudger, 90).await;
+    // No new native turn record: the exact same message/footer reappears
+    // after we observed it disappear and substantive work resumed.
+    nudger.pane = refusal_pane().replace(MESSAGE, NETWORK_MESSAGE);
+    assert_eq!(f.pass(&nudger, 100).await.nudged, 0);
+    assert_eq!(f.pass(&nudger, 129).await.nudged, 0);
+    assert_eq!(f.pass(&nudger, 130).await.nudged, 1);
+    assert_eq!(nudger.nudged.lock().await.len(), 2);
+    assert!(f.reaper.reaped_ids().await.is_empty());
+}
