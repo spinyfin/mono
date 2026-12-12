@@ -18,6 +18,22 @@ final class CoordinatorChatLiveTraceTests: XCTestCase {
             [boundary(seq: 11, origin: .human)], afterSeq: 10))
     }
 
+    func testRefusedSendFailsImmediatelyWithComposerReason() {
+        XCTAssertThrowsError(try BossCoordinatorChatLiveCapture.requireSubmitted(
+            false, turn: 2, reason: "Disconnected from the engine.")) { error in
+            XCTAssertEqual(
+                String(describing: error),
+                "could not send turn 2: Disconnected from the engine.")
+        }
+        XCTAssertThrowsError(try BossCoordinatorChatLiveCapture.requireSubmitted(
+            false, turn: 1, reason: nil)) { error in
+            XCTAssertEqual(
+                String(describing: error),
+                "could not send turn 1: composer refused the send")
+        }
+        XCTAssertNoThrow(try BossCoordinatorChatLiveCapture.requireSubmitted(true, turn: 1, reason: nil))
+    }
+
     func testRecordsIntermediateChatGeometryWithoutMovingTheViewport() throws {
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 900, height: 400))
         let sidebar = NSScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 400))
