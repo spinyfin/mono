@@ -12,10 +12,13 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: FLAG_NAME,
     description: "Route worker questions, bare declared-blocked runs, and live worker_blocked / \
          effort_escalation signals through the unattended background coordinator gatekeeper before \
-         showing human question cards on Kanban Needs Attention. DEFAULT OFF: ships inert until \
-         end-to-end acceptance completes and the flag is enabled. Kill switch: set false to \
+         showing human question cards on Kanban Needs Attention. Deferred-scope follow-ups stay held \
+         in Backlog until this flag is on and the origin has a pull request; a hold with no review \
+         event files one owner attention after the coordinator queue bound. DEFAULT OFF: ships inert \
+         until end-to-end acceptance completes and the flag is enabled. Kill switch: set false to \
          immediately fail open any active pending_gatekeeper questions to open human cards and \
-         restore direct worker-to-human question routing.",
+         restore direct worker-to-human question routing. Fail-open does not release a deferred-scope \
+         hold.",
     category: "coordinator",
     default_enabled: false,
     capability_id: None,

@@ -49,6 +49,10 @@ Both apply the same rule, so the sweep is never doing anything the inline path w
 | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
 | `hung_worker`       | Progress resumed or no hung worker remains for the owner; persisted warnings are reconciled after restart while in-flight executions awaiting adoption remain protected | Live-worker activity sweep, every ten seconds |
 
+## Deferred-scope review stall
+
+`deferred_scope_review_stalled` is `HumanDecision`. The gatekeeper timeout sweep files at most one open item on a held deferred-scope follow-up when coordinator review cannot start or has stopped retrying: the origin finished without a pull request, the hold has had no review event for the coordinator queue bound (15 minutes; typical when `background_coordinator` is off), or review failed eight times in a row. The follow-up stays in Backlog. A later successful review enqueue or verdict resolves the item; see [deferred-scope triage](deferred-scope-triage.md).
+
 ## Run-budget alarm
 
 `run_budget_overrun` (`engine/core/src/run_budget_watch.rs`) is `HumanDecision`, mirroring `envelope_overrun`. The 60-second budget watch reads the tailed cost snapshot on `work_runs` for live runs (gated by `run_budget_alarm`, default on) and files at most one `run_budget_overrun` attention item per execution when total tokens pass 25,000,000 or rounds pass 150. It is an informational signal only and never stops the worker; a later cheap run does not un-spend the overrun, so only human resolution lowers it.

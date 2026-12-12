@@ -41,6 +41,12 @@ Do not mutate the item separately or use another resolution to release it.
 /// Review attempts after which automatic retries stop and one attention is filed.
 const MAX_REVIEW_ATTEMPTS: i64 = 8;
 
+/// How long a held deferred-scope item may sit with no review event before
+/// one owner-visible attention is filed. Matches the coordinator queue bound
+/// so a healthy coordinator with a pull request can enqueue first, while a
+/// flag-off or missing-PR stall is not silent.
+pub const HELD_WITHOUT_REVIEW_SECS: i64 = crate::gatekeeper::GATEKEEPER_QUEUE_BOUND_SECS;
+
 fn add_column_if_missing(conn: &Connection, column: &str, ddl: &str) -> Result<()> {
     let present: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('deferred_scope_reviews') WHERE name = ?1)",
@@ -110,13 +116,25 @@ pub(crate) fn hold_in_tx(conn: &Connection, task: &Task, origin_id: &str, marker
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// File one owner-visible attention for held deferred-scope items that
+    /// cannot be reviewed. Runs even when the background coordinator is off.
+    pub fn file_deferred_scope_review_stalls(&self) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::file_stalled_review_attentions(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Bounded, indexed pending scan. A missing PR or unavailable coordinator
     /// keeps the hold; failed evaluations retry without releasing the work.
+    /// Stall attention is filed first so a held item is never silent.
     pub fn enqueue_deferred_scope_reviews(&self) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // File stalled attention even when the coordinator is off: an origin that
-        // finished without a PR is a dead-end the owner must see.
+        // finished without a PR, or a hold that never got a review event, is a
+        // dead-end the owner must see.
         Self::file_stalled_review_attentions(&tx)?;
         if crate::bg_coordinator::unavailable(&tx)? {
             tx.commit()?;
@@ -128,6 +146,7 @@ impl WorkDb {
         )?;
         let slots = crate::gatekeeper::FOLLOWUP_BACKLOG_MAX_ACTIVE_EVENTS.saturating_sub(active);
         if slots == 0 {
+            tx.commit()?;
             return Ok(());
         }
         let rows = {
@@ -181,19 +200,25 @@ impl WorkDb {
                 "UPDATE deferred_scope_reviews SET event_id = ?2, attempts = attempts + 1 WHERE task_id = ?1",
                 params![id, event.id],
             )?;
+            resolve_attention_kind_in_tx(&tx, &id, DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND)?;
         }
         Self::file_stalled_review_attentions(&tx)?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Items whose reviews failed `MAX_REVIEW_ATTEMPTS` times in a row, or whose
-    /// origin finished without a PR, stop retrying; each gets one owner-visible
-    /// attention and stays held.
+    /// Items whose reviews failed `MAX_REVIEW_ATTEMPTS` times in a row, whose
+    /// origin finished without a PR, or that sat with no review event for
+    /// [`HELD_WITHOUT_REVIEW_SECS`], stop waiting silently; each gets one
+    /// owner-visible attention and stays held.
     fn file_stalled_review_attentions(tx: &rusqlite::Transaction<'_>) -> Result<()> {
         let stalled = {
             let mut stmt = tx.prepare(
-                "SELECT r.task_id, r.attempts, origin.pr_url IS NULL AND origin.status IN ('done', 'archived')
+                "SELECT r.task_id, r.attempts,
+                        origin.pr_url IS NULL AND origin.status IN ('done', 'archived'),
+                        r.event_id IS NULL
+                          AND CAST(t.created_at AS INTEGER)
+                              <= CAST(strftime('%s', 'now') AS INTEGER) - ?3
                  FROM deferred_scope_reviews r
                  JOIN tasks t ON t.id = r.task_id
                  JOIN tasks origin ON origin.id = r.origin_id
@@ -205,21 +230,45 @@ impl WorkDb {
                    AND (
                      (origin.pr_url IS NULL AND origin.status IN ('done', 'archived'))
                      OR (r.attempts >= ?1 AND e.state IN ('passthrough', 'resolved'))
+                     OR (r.event_id IS NULL
+                         AND CAST(t.created_at AS INTEGER)
+                             <= CAST(strftime('%s', 'now') AS INTEGER) - ?3)
                    )",
             )?;
             stmt.query_map(
-                params![MAX_REVIEW_ATTEMPTS, DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?)),
+                params![
+                    MAX_REVIEW_ATTEMPTS,
+                    DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND,
+                    HELD_WITHOUT_REVIEW_SECS
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, bool>(2)?,
+                        r.get::<_, bool>(3)?,
+                    ))
+                },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        for (task_id, attempts, origin_finished_without_pr) in stalled {
+        for (task_id, attempts, origin_finished_without_pr, held_without_review_event) in stalled {
             let (title, body) = if origin_finished_without_pr {
                 (
                     "Deferred-scope origin has no pull request".to_owned(),
                     "The originating item finished without a pull request, so this held follow-up cannot be reviewed. \
                      It stays in Backlog until you decide what to do with it."
                         .to_owned(),
+                )
+            } else if held_without_review_event {
+                (
+                    "Deferred-scope review has not started".to_owned(),
+                    format!(
+                        "This held follow-up has had no coordinator review for {HELD_WITHOUT_REVIEW_SECS} seconds. \
+                         Review runs only when the background coordinator is enabled and the originating item has a \
+                         pull request. The item stays in Backlog until you enable that coordinator, the origin binds \
+                         a pull request, or you decide what to do with it."
+                    ),
                 )
             } else {
                 (
