@@ -133,9 +133,11 @@ impl CommandRunner for FakeTmux {
                 }
                 (true, String::new(), String::new())
             }
-            Some("start-server") | Some("new-session") | Some("detach-client") | Some("if-shell") | Some("set-environment") => {
-                (true, String::new(), String::new())
-            }
+            Some("start-server")
+            | Some("new-session")
+            | Some("detach-client")
+            | Some("if-shell")
+            | Some("set-environment") => (true, String::new(), String::new()),
             Some("send-keys") if self.send_keys_fails => (
                 false,
                 String::new(),
@@ -174,6 +176,7 @@ fn spawn_ctx<'a>(
         working_directory,
         version_probe,
         design_docs: offline_design_docs(),
+        app_pid: None,
         engine_socket_path: None,
         experiment_arms: None,
         backend: CoordinatorBackend::Terminal,

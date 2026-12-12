@@ -6,7 +6,7 @@
 //! identical to a worker session: commit `intended`, create with the token in
 //! the atomic tmux environment, mirror/confirm, then mark `created`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +25,7 @@ pub mod chat_delivery;
 pub mod inbox;
 pub mod reset_handoff;
 pub mod version;
+pub use version::coordinator_working_directory;
 
 mod claude_version;
 mod prompt_nudge;
