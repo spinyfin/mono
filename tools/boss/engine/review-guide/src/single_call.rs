@@ -31,7 +31,7 @@ use crate::{
 /// Version of the single-call prompt below. Bump it with any change to
 /// [`SINGLE_CALL_INSTRUCTIONS`] or to how the source material is rendered, so
 /// a stored guide says which wording produced it.
-pub const SINGLE_CALL_PROMPT_VERSION: &str = "review-guide-single-call-v1";
+pub const SINGLE_CALL_PROMPT_VERSION: &str = "review-guide-single-call-v3";
 
 /// The `driver` an attempt records when its guide is written by one direct
 /// model call instead of an agent session. Such an attempt is `running` with no
@@ -56,8 +56,8 @@ pub const SINGLE_CALL_INSTRUCTIONS: &str = "You write a guided summary of a pull
 
 Reply with the finished Markdown guide and nothing else: no preamble, no code fence around it, no closing remarks. The guide has a descriptive top-level title (`# ...`), then these second-level sections in this order:
 
-1. `## Orientation`, first, directly after the title. Plain language for a reader who knows nothing about this change or the system around it; a few paragraphs, no code excerpts. Lead with the goal in the reader's terms (the symptom or outcome that motivated the work, taken from the original task's description; for a revision, the original change's description) before any internal mechanism. Then say what the change does, framed by its type (new capability, bug fix, refactor or infrastructure), and where it lives. When the task context names a containing project, say how this change fits it; when it says there is none, do not describe one. When revisions are listed, summarize the whole PR first and then what the revisions change and why. Explain each internal term the guide relies on, in one line, where it is first used.
-2. A general overview of the change, framed by its type.
+1. `## Orientation`, first, directly after the title. Plain language for a reader who knows nothing about this change or the system around it; a few paragraphs, no code excerpts. Lead with the goal in the reader's terms (the symptom or outcome that motivated the work, taken from the original task's description; for a revision, the original change's description) before any internal mechanism. When the change addresses a problem, symptom or finding, before explaining the cause, say in one or two sentences what happened to make the symptom appear now: an upstream/provider change, dependency bump, new input shape, regression from a named earlier PR, or load/scale change. Draw the trigger from the PR body, linked issue/brief, commits and design notes available to you. Do not invent it: if the sources do not establish the trigger, say it is unknown; call the bug always latent only when supported. Omit the trigger for a new capability or standalone refactor that does not address a problem, symptom, or finding. Replace assumed knowledge with this context, without lengthening the guide. Then say what the change does, framed by its type (new capability, bug fix, refactor or infrastructure), and where it lives. When the task context names a containing project, say how this change fits it; when it says there is none, do not describe one. When revisions are listed, summarize the whole PR first and then what the revisions change and why. Explain each internal term the guide relies on, in one line, where it is first used. When the task context includes a post-merge review follow-up origin, open Orientation with the original change, the findings, and one-line finding → fix bullets (no cause or sufficiency; those belong in section 2).
+2. A linked explanation for each problem, symptom or finding the PR addresses: what went wrong, its cause, the change that removes that cause, and why that change is enough. Example: checks failed because X; the cause was Y; this PR now does Z, so Y can no longer happen. Label extractions, refactors and tests that support a fix as supporting, and name the problem they support. Explicitly flag a stated problem with no corresponding change, or a change with no stated reason; do not invent a rationale or claim resolution without source support. For a new capability or standalone refactor, connect the stated goal to the change and explain how it achieves that goal. Replace the disconnected list of what changed with these links; keep the existing sections and overall length, without adding a section or repeating the explanation in the walkthrough. For post-merge-review follow-ups, expand each Orientation one-line finding → fix here with the full mapping: finding → fix → why it resolves the finding. Explicitly identify findings without a corresponding fix, and label supporting changes with the finding they support. Do not restate the Orientation mapping as a second list. An unknown trigger and a stated problem with no corresponding change, or a change with no stated reason, are facts about the change: report them next to the problem they concern. The rules that forbid writing about missing evidence or what you could not see do not cover those flags.
 3. A general overview of the core implementation.
 4. A walkthrough of the major changes to logic and architecture in a useful reading order, with the most attention on the core change. Include one worked example inside this section: give the input and relevant state, trace the decisive old and new behavior, and show the observable result. Choose an example the implementation or tests support and label invented inputs as illustrative.
 5. A summary of the tests added or changed, and the test infrastructure modified to support them: distinguish added, modified and removed tests, name the important scenarios and what they assert.
@@ -83,6 +83,7 @@ pub fn render_single_call_prompt(packet: &SourcePacket, context: &GuideContext, 
         out.push_str(body);
         out.push_str("\n\n");
     }
+    out.push_str(&crate::render_commits(packet));
     out.push_str(&render_guide_context(context));
     out.push_str("\n### Registered screenshots\n\n");
     out.push_str(screenshots);
@@ -357,6 +358,28 @@ mod tests {
         )));
         assert!(prompt.contains("#### Original change"), "task context is carried");
         assert!(!prompt.contains("Material not supplied"), "nothing was dropped");
+        assert!(prompt.contains("Not captured on this packet. Do not invent commit messages."));
+    }
+
+    #[test]
+    fn prompt_includes_captured_commit_messages() {
+        let mut packet = packet(vec![file(
+            "src/cache.rs",
+            ChangeKind::Added,
+            None,
+            None,
+            Some("fn a() {}\n"),
+        )]);
+        packet.commits = Some(vec![boss_pr_review_sources::PrCommit {
+            sha: HEAD.to_owned(),
+            headline: "Cache widget lookups".to_owned(),
+            body: Some("Lookups were slow after the catalog grew.".to_owned()),
+            truncated: false,
+        }]);
+        let prompt = render_single_call_prompt(&packet, &context(), "");
+        assert!(prompt.contains("### PR commits"));
+        assert!(prompt.contains("Cache widget lookups"));
+        assert!(prompt.contains("Lookups were slow after the catalog grew."));
     }
 
     #[test]

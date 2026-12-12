@@ -1936,6 +1936,7 @@ mod compose_worker_spawn_tests {
             head_sha: "head".into(),
             files: vec![],
             omissions: vec![],
+            commits: None,
         };
         let crate::work::PrSourceCapturePersistOutcome::Stored(capture) = db
             .persist_pr_review_guide_source_capture(&root, 1, crate::work::PrSourceCaptureTrigger::Creation, &packet)

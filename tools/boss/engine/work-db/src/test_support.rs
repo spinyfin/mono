@@ -437,6 +437,7 @@ mod db_helpers {
             head_sha: head.to_owned(),
             files: Vec::new(),
             omissions: Vec::new(),
+            commits: None,
         }
     }
 

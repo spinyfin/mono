@@ -40,7 +40,8 @@ fn inventory_entry(
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, bon::Builder)]
+#[builder(on(String, into))]
 struct FixtureTransport {
     latest: boss_github::pr_files::PrComparisonMetadata,
     merge_base: String,
@@ -50,6 +51,7 @@ struct FixtureTransport {
         std::result::Result<boss_github::trees::PinnedTree, boss_github::trees::TreeApiError>,
     >,
     blobs: HashMap<(String, String), Vec<u8>>,
+    commits: Vec<boss_github::pr_files::PrCommitInventoryEntry>,
 }
 
 impl SourceTransport for FixtureTransport {
@@ -100,6 +102,14 @@ impl SourceTransport for FixtureTransport {
     async fn fetch_repo_file_bytes(&self, _owner: &str, _repo: &str, path: &str, sha: &str) -> Result<Option<Vec<u8>>> {
         Ok(self.blobs.get(&(sha.to_owned(), path.to_owned())).cloned())
     }
+
+    async fn fetch_complete_pr_commit_inventory(
+        &self,
+        _repository: &str,
+        _number: u64,
+    ) -> Result<Vec<boss_github::pr_files::PrCommitInventoryEntry>> {
+        Ok(self.commits.clone())
+    }
 }
 
 fn tree(
@@ -138,6 +148,7 @@ async fn collector_accepts_a_probe_shaped_base_that_differs_from_rest() {
         inventory: vec![inventory_entry("lib.rs", None, "modified", Some("@@"))],
         trees,
         blobs,
+        commits: Vec::new(),
     };
     let observed = PinnedComparison {
         base_sha: graphql_base.to_owned(),
@@ -220,6 +231,7 @@ async fn collector_covers_add_delete_rename_tree_failure_and_oversize() {
         ],
         trees,
         blobs,
+        commits: Vec::new(),
     };
     let observed = PinnedComparison {
         base_sha: rest_base.to_owned(),
@@ -301,6 +313,7 @@ async fn collector_bails_when_rest_head_moves_mid_collection() {
         inventory: vec![inventory_entry("lib.rs", None, "modified", Some("@@"))],
         trees: HashMap::new(),
         blobs: HashMap::new(),
+        commits: Vec::new(),
     };
     let observed = PinnedComparison {
         base_sha: "base".to_owned(),
@@ -377,6 +390,7 @@ async fn collector_settles_a_not_found_directory_read() {
         ],
         trees,
         blobs,
+        commits: Vec::new(),
     };
     let packet = collect_pinned_source_packet_with_transport(
         "https://github.com/acme/widget/pull/4",
@@ -417,6 +431,7 @@ async fn collector_all_not_found_tree_reads_stay_retryable() {
         inventory: vec![inventory_entry("lib.rs", None, "modified", Some("@@"))],
         trees,
         blobs: HashMap::new(),
+        commits: Vec::new(),
     };
     let packet = collect_pinned_source_packet_with_transport(
         "https://github.com/acme/widget/pull/4",
@@ -462,6 +477,7 @@ async fn contents_none_after_a_tree_blob_leaves_the_packet_incomplete() {
         inventory: vec![inventory_entry("lib.rs", None, "modified", Some("@@"))],
         trees: trees.clone(),
         blobs: blobs.clone(),
+        commits: Vec::new(),
     };
     let first = collect_pinned_source_packet_with_transport(
         "https://github.com/acme/widget/pull/4",
@@ -488,6 +504,7 @@ async fn contents_none_after_a_tree_blob_leaves_the_packet_incomplete() {
         inventory: vec![inventory_entry("lib.rs", None, "modified", Some("@@"))],
         trees,
         blobs,
+        commits: Vec::new(),
     };
     let second = collect_pinned_source_packet_with_transport(
         "https://github.com/acme/widget/pull/4",
@@ -525,6 +542,7 @@ async fn truncated_immutable_directory_settles_the_packet() {
             }),
         )]),
         blobs: HashMap::new(),
+        commits: Vec::new(),
     };
     let packet = collect_pinned_source_packet_with_transport(
         "https://github.com/acme/widget/pull/4",
@@ -546,5 +564,56 @@ async fn truncated_immutable_directory_settles_the_packet() {
             .omissions
             .iter()
             .any(|o| o.reason.contains("directory response was truncated"))
+    );
+}
+
+#[tokio::test]
+async fn collector_captures_commit_headlines_and_bodies() {
+    let rest_base = "rest-base";
+    let head = "head";
+    let merge = "merge-base";
+    let metadata = rest_metadata(rest_base, head, 1);
+    let mut trees = HashMap::new();
+    trees.insert(
+        (merge.to_owned(), String::new()),
+        tree(merge, vec![tree_blob("lib.rs", Some(4))]),
+    );
+    trees.insert(
+        (head.to_owned(), String::new()),
+        tree(head, vec![tree_blob("lib.rs", Some(6))]),
+    );
+    let mut blobs = HashMap::new();
+    blobs.insert((merge.to_owned(), "lib.rs".to_owned()), b"old\n".to_vec());
+    blobs.insert((head.to_owned(), "lib.rs".to_owned()), b"after\n".to_vec());
+    let transport = FixtureTransport {
+        latest: metadata.clone(),
+        merge_base: merge.to_owned(),
+        inventory: vec![inventory_entry("lib.rs", None, "modified", Some("@@"))],
+        trees,
+        blobs,
+        commits: vec![boss_github::pr_files::PrCommitInventoryEntry {
+            sha: "c".repeat(40),
+            message: "Fix retry\n\nRegression from #12 after the timeout landed.".to_owned(),
+        }],
+    };
+    let packet = collect_pinned_source_packet_with_transport(
+        "https://github.com/acme/widget/pull/4",
+        &PinnedComparison {
+            base_sha: rest_base.to_owned(),
+            head_sha: head.to_owned(),
+        },
+        None,
+        metadata,
+        false,
+        &transport,
+    )
+    .await
+    .unwrap();
+    let commits = packet.commits.expect("collector records commits");
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].headline, "Fix retry");
+    assert_eq!(
+        commits[0].body.as_deref(),
+        Some("Regression from #12 after the timeout landed.")
     );
 }

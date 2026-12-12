@@ -47,6 +47,16 @@ pub struct PrFileInventoryEntry {
     pub patch: Option<String>,
 }
 
+/// One commit from GitHub's paginated `pulls/{number}/commits` REST endpoint.
+/// `message` is the raw `commit.message` (headline plus body); the source
+/// packet splits and size-caps it.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct PrCommitInventoryEntry {
+    pub sha: String,
+    pub message: String,
+}
+
 /// Run `gh pr view <pr_url> --json <fields>` and parse stdout as JSON.
 /// `fields` is a comma-separated list, e.g. `"files"` or
 /// `"files,headRefName,baseRefName"` — callers that need more than the
@@ -139,6 +149,29 @@ pub async fn fetch_complete_pr_file_inventory(
     Ok(entries)
 }
 
+/// Fetch every commit on a PR through the paginated REST endpoint. GitHub
+/// returns commits oldest-first and caps the list at 250; callers size-cap
+/// messages themselves. There is no `changed_files`-style expected count on
+/// the PR resource, so completeness is "every page parsed".
+pub async fn fetch_complete_pr_commit_inventory(repository: &str, number: u64) -> Result<Vec<PrCommitInventoryEntry>> {
+    let (owner, repo) = repository
+        .split_once('/')
+        .filter(|(owner, repo)| !owner.is_empty() && !repo.is_empty())
+        .with_context(|| format!("invalid PR repository identity `{repository}`"))?;
+    let endpoint = format!("repos/{owner}/{repo}/pulls/{number}/commits?per_page=100");
+    let output = gh_output(&["api", "--paginate", "--slurp", &endpoint]).await?;
+    if !output.status.success() {
+        bail!(
+            "`gh api --paginate {endpoint}` failed (exit {:?}): {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim(),
+        );
+    }
+    let value: Value = serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("failed to parse paginated `gh api {endpoint}` JSON"))?;
+    parse_paginated_pr_commit_inventory(&value)
+}
+
 /// Strict pure parser for the PR metadata contract used by source capture.
 pub fn parse_pr_comparison_metadata(value: &Value) -> Result<PrComparisonMetadata> {
     let string = |pointer: &str| {
@@ -205,6 +238,39 @@ pub fn parse_paginated_pr_file_inventory(value: &Value) -> Result<Vec<PrFileInve
                 })?,
                 patch: entry.get("patch").and_then(Value::as_str).map(str::to_owned),
             });
+        }
+    }
+    Ok(entries)
+}
+
+/// Parse `gh api --paginate --slurp` output for PR commits. A missing `sha`
+/// or `commit.message` is an error rather than a silently skipped entry.
+pub fn parse_paginated_pr_commit_inventory(value: &Value) -> Result<Vec<PrCommitInventoryEntry>> {
+    let pages = value
+        .as_array()
+        .context("paginated PR commit inventory must be an array of pages")?;
+    let mut entries = Vec::new();
+    for (page_index, page) in pages.iter().enumerate() {
+        let page = page
+            .as_array()
+            .with_context(|| format!("PR commit inventory page {page_index} is not an array"))?;
+        for (entry_index, entry) in page.iter().enumerate() {
+            let sha = entry
+                .get("sha")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .with_context(|| {
+                    format!("PR commit inventory page {page_index} entry {entry_index} is missing `sha`")
+                })?;
+            let message = entry
+                .pointer("/commit/message")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .with_context(|| {
+                    format!("PR commit inventory page {page_index} entry {entry_index} is missing `commit.message`")
+                })?;
+            entries.push(PrCommitInventoryEntry { sha, message });
         }
     }
     Ok(entries)
@@ -308,5 +374,36 @@ mod tests {
     fn paginated_inventory_rejects_missing_file_keys() {
         let pages = serde_json::json!([[{"filename": "a.rs", "status": "modified", "additions": 1}]]);
         assert!(parse_paginated_pr_file_inventory(&pages).is_err());
+    }
+
+    #[test]
+    fn paginated_commits_preserve_headline_and_body() {
+        let pages = serde_json::json!([[
+            {"sha": "abc", "commit": {"message": "Fix retry\n\nRegression from #12."}},
+            {"sha": "def", "commit": {"message": "single line"}}
+        ]]);
+        assert_eq!(
+            parse_paginated_pr_commit_inventory(&pages).unwrap(),
+            vec![
+                PrCommitInventoryEntry {
+                    sha: "abc".to_owned(),
+                    message: "Fix retry\n\nRegression from #12.".to_owned(),
+                },
+                PrCommitInventoryEntry {
+                    sha: "def".to_owned(),
+                    message: "single line".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn paginated_commits_reject_missing_sha_or_message() {
+        let no_sha = serde_json::json!([[{"commit": {"message": "x"}}]]);
+        assert!(parse_paginated_pr_commit_inventory(&no_sha).is_err());
+        let no_message = serde_json::json!([[{"sha": "abc", "commit": {}}]]);
+        assert!(parse_paginated_pr_commit_inventory(&no_message).is_err());
+        let not_pages = serde_json::json!({"sha": "abc"});
+        assert!(parse_paginated_pr_commit_inventory(&not_pages).is_err());
     }
 }
