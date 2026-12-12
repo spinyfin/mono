@@ -591,11 +591,11 @@ mod tests {
 
     #[test]
     fn attach_sets_section_on_tasks_and_chores_alike() {
-        let mut tasks = vec![ready_card()];
+        let mut tasks = [ready_card()];
         let mut blocked = ready_card();
         blocked.id = "t2".to_owned();
         blocked.ci_required_state = Some("fail".to_owned());
-        let mut chores = vec![blocked];
+        let mut chores = [blocked];
         for task in tasks.iter_mut().chain(chores.iter_mut()) {
             attach_review_card(task, task.ci_attempt_budget);
         }
