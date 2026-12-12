@@ -176,13 +176,7 @@ fn bounce_and_explicit_start_clears_record_exact_bases() {
     let (basis, actor) = latest_ledger(&db, &bounced.id, "dispatch_failed_reason");
     assert_eq!(basis, "cube_workspace_lease_failed");
     assert_eq!(actor, "engine");
-    db.request_execution(
-        RequestExecutionInput::builder()
-            .work_item_id(&bounced.id)
-            .explicit_start(true)
-            .build(),
-    )
-    .unwrap();
+    crate::test_support::request_manual_execution(&db, &bounced.id);
     let (basis, actor) = latest_ledger(&db, &bounced.id, "dispatch_failed_reason");
     assert_eq!(basis, "explicit_start_dispatch_failure_clear");
     assert_eq!(actor, "engine");
@@ -195,13 +189,7 @@ fn bounce_and_explicit_start_clears_record_exact_bases() {
     assert_eq!(basis, "nudge_breaker");
     assert_eq!(actor, "engine");
 
-    db.request_execution(
-        RequestExecutionInput::builder()
-            .work_item_id(&failed.id)
-            .explicit_start(true)
-            .build(),
-    )
-    .unwrap();
+    crate::test_support::request_manual_execution(&db, &failed.id);
     let (basis, actor) = latest_ledger(&db, &failed.id, "blocked_reason");
     assert_eq!(basis, "explicit_start_failure_clear");
     assert_eq!(actor, "engine");
@@ -302,13 +290,7 @@ fn explicit_start_clears_record_exact_bases_on_all_five_paths() {
     let bounced = create_test_chore(&db, product.clone(), "Dispatch clear");
     db.bounce_dispatch_failed_to_backlog(&bounced.id, "cube_workspace_lease_failed", "lease failed")
         .unwrap();
-    db.request_execution(
-        RequestExecutionInput::builder()
-            .work_item_id(&bounced.id)
-            .explicit_start(true)
-            .build(),
-    )
-    .unwrap();
+    crate::test_support::request_manual_execution(&db, &bounced.id);
     assert_latest(
         &db,
         &bounced.id,
@@ -321,13 +303,7 @@ fn explicit_start_clears_record_exact_bases_on_all_five_paths() {
     let exec = start_waiting_human(&db, &failed.id);
     db.record_worker_failure_with_basis(&exec.id, "breaker", WorkerFailureBasis::NudgeBreaker)
         .unwrap();
-    db.request_execution(
-        RequestExecutionInput::builder()
-            .work_item_id(&failed.id)
-            .explicit_start(true)
-            .build(),
-    )
-    .unwrap();
+    crate::test_support::request_manual_execution(&db, &failed.id);
     assert_latest(
         &db,
         &failed.id,
@@ -344,13 +320,7 @@ fn explicit_start_clears_record_exact_bases_on_all_five_paths() {
             rusqlite::params![stale_dep.id],
         )
         .unwrap();
-    db.request_execution(
-        RequestExecutionInput::builder()
-            .work_item_id(&stale_dep.id)
-            .explicit_start(true)
-            .build(),
-    )
-    .unwrap();
+    crate::test_support::request_manual_execution(&db, &stale_dep.id);
     assert_latest(
         &db,
         &stale_dep.id,
@@ -396,13 +366,7 @@ fn explicit_start_clears_record_exact_bases_on_all_five_paths() {
             rusqlite::params![revision.id],
         )
         .unwrap();
-    db.request_execution(
-        RequestExecutionInput::builder()
-            .work_item_id(&revision.id)
-            .explicit_start(true)
-            .build(),
-    )
-    .unwrap();
+    crate::test_support::request_manual_execution(&db, &revision.id);
     assert_latest(
         &db,
         &revision.id,
@@ -449,14 +413,7 @@ fn explicit_start_clear_then_fail_does_not_reuse_old_provenance() {
     let exec = start_waiting_human(&db, &chore.id);
     db.record_worker_failure_with_basis(&exec.id, "first", WorkerFailureBasis::DeclaredBlocked)
         .unwrap();
-    let admitted = db
-        .request_execution(
-            RequestExecutionInput::builder()
-                .work_item_id(&chore.id)
-                .explicit_start(true)
-                .build(),
-        )
-        .unwrap();
+    let admitted = crate::test_support::request_manual_execution(&db, &chore.id);
     assert_latest(
         &db,
         &chore.id,

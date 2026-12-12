@@ -1,5 +1,6 @@
 use super::*;
 use boss_engine_runtime::test_support::create_test_product_with_repo;
+use boss_engine_runtime::test_support::request_manual_execution;
 use boss_protocol::CreateChoreInput;
 use boss_work_db::DispatchClaimOutcome;
 
@@ -438,15 +439,7 @@ async fn broadcaster_pushes_exhaustion_expiry_probe_and_clear_to_subscribers() {
                 .build(),
         )
         .unwrap();
-    let execution = state
-        .work_db
-        .request_execution(
-            boss_protocol::RequestExecutionInput::builder()
-                .work_item_id(chore.id.clone())
-                .explicit_start(true)
-                .build(),
-        )
-        .unwrap();
+    let execution = request_manual_execution(&state.work_db, chore.id.clone());
     assert_eq!(
         state.work_db.claim_execution_for_dispatch(&execution.id).unwrap(),
         DispatchClaimOutcome::Won

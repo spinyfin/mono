@@ -10,6 +10,7 @@
 use super::*;
 use crate::app::work_items::{handle_move_work_item_on_board, handle_update_work_item};
 use boss_engine_dispatch::coordinator::DispatchPauseOrigin;
+use boss_engine_runtime::test_support::request_manual_execution;
 use boss_engine_runtime::test_support::{create_test_product_with_repo, release_finished_execution_lease};
 use boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_EXPLICIT_START_QUEUED;
 use boss_protocol::{
@@ -98,14 +99,7 @@ fn seed(state: &Arc<ServerState>) -> Seeded {
     ];
     // The newest attempt was a human-initiated launch of a no-autostart task,
     // so it carries the real explicit-start request.
-    let started = db
-        .request_execution(
-            boss_protocol::RequestExecutionInput::builder()
-                .work_item_id(task.id.clone())
-                .explicit_start(true)
-                .build(),
-        )
-        .expect("request the newest attempt");
+    let started = request_manual_execution(db, task.id.clone());
     db.start_execution_run(&started.id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
         .expect("start the newest attempt");
     db.record_worker_failure(&started.id, "the worker gave up")

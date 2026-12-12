@@ -421,15 +421,7 @@ async fn hosted_persona_comes_from_durable_run_even_after_registry_release() {
     let product = boss_engine_runtime::test_support::create_test_product(&server.work_db);
     let chore =
         boss_engine_runtime::test_support::create_test_chore_manual(&server.work_db, product.id, "hosted persona");
-    let execution = server
-        .work_db
-        .request_execution(
-            boss_protocol::RequestExecutionInput::builder()
-                .work_item_id(chore.id)
-                .explicit_start(true)
-                .build(),
-        )
-        .unwrap();
+    let execution = server.work_request_manual_execution(&db, chore.id);
     let (_, run) = server
         .work_db
         .start_execution_run(

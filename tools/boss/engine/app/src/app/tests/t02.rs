@@ -2,14 +2,6 @@ use super::*;
 
 use boss_engine_runtime::test_support::*;
 
-/// A human-initiated start request, for fixtures whose chore has autostart off.
-fn manual_start(work_item_id: impl Into<String>) -> boss_protocol::RequestExecutionInput {
-    boss_protocol::RequestExecutionInput::builder()
-        .work_item_id(work_item_id)
-        .explicit_start(true)
-        .build()
-}
-
 /// `dispatch_live_worker_state` must persist `transcript_path` on
 /// the matching `work_runs` row even when the in-memory
 /// `WorkerRegistry` has no slot mapping for the run. Without this
@@ -27,10 +19,7 @@ async fn dispatch_persists_transcript_path_even_without_slot_mapping() {
     let (server_state, _dir) = test_server_state();
     let product = create_test_product_with_repo(&server_state.work_db, "p", Some("git@example.com:p.git"));
     let chore = create_test_chore_manual(&server_state.work_db, product.id.clone(), "c");
-    let execution = server_state
-        .work_db
-        .request_execution(manual_start(chore.id.clone()))
-        .unwrap();
+    let execution = request_manual_execution(&server_state.work_db, chore.id.clone());
     let run = server_state
         .work_db
         .create_run(boss_protocol::CreateRunInput {
@@ -95,10 +84,7 @@ async fn dispatch_persists_cost_for_never_finalized_run_and_dedupes_rounds() {
     let (server_state, dir) = test_server_state();
     let product = create_test_product_with_repo(&server_state.work_db, "cost-p", Some("git@example.com:p.git"));
     let chore = create_test_chore_manual(&server_state.work_db, product.id.clone(), "cost capture");
-    let execution = server_state
-        .work_db
-        .request_execution(manual_start(chore.id.clone()))
-        .unwrap();
+    let execution = request_manual_execution(&server_state.work_db, chore.id.clone());
     let run = server_state
         .work_db
         .create_run(boss_protocol::CreateRunInput {
@@ -211,10 +197,7 @@ async fn dispatch_leaves_agent_active_null_without_turn_duration() {
     let (server_state, dir) = test_server_state();
     let product = create_test_product_with_repo(&server_state.work_db, "duration-p", Some("git@example.com:p.git"));
     let chore = create_test_chore_manual(&server_state.work_db, product.id.clone(), "duration absent");
-    let execution = server_state
-        .work_db
-        .request_execution(manual_start(chore.id.clone()))
-        .unwrap();
+    let execution = request_manual_execution(&server_state.work_db, chore.id.clone());
     let run = server_state
         .work_db
         .create_run(boss_protocol::CreateRunInput {
@@ -272,10 +255,7 @@ async fn dispatch_clears_known_cache_ttl_split_when_later_usage_is_unsplit() {
     let (server_state, dir) = test_server_state();
     let product = create_test_product_with_repo(&server_state.work_db, "ttl-p", Some("git@example.com:p.git"));
     let chore = create_test_chore_manual(&server_state.work_db, product.id.clone(), "ttl split");
-    let execution = server_state
-        .work_db
-        .request_execution(manual_start(chore.id.clone()))
-        .unwrap();
+    let execution = request_manual_execution(&server_state.work_db, chore.id.clone());
     let run = server_state
         .work_db
         .create_run(boss_protocol::CreateRunInput {
@@ -381,10 +361,7 @@ async fn transcript_replacement_clears_cost_fields_missing_from_the_new_generati
     let (server_state, dir) = test_server_state();
     let product = create_test_product_with_repo(&server_state.work_db, "rewrite-p", Some("git@example.com:p.git"));
     let chore = create_test_chore_manual(&server_state.work_db, product.id.clone(), "rewrite cost");
-    let execution = server_state
-        .work_db
-        .request_execution(manual_start(chore.id.clone()))
-        .unwrap();
+    let execution = request_manual_execution(&server_state.work_db, chore.id.clone());
     let run = server_state
         .work_db
         .create_run(boss_protocol::CreateRunInput {
@@ -487,10 +464,7 @@ async fn stop_settle_captures_usage_and_duration_appended_after_boundary() {
     let (server_state, dir) = test_server_state();
     let product = create_test_product_with_repo(&server_state.work_db, "settle-p", Some("git@example.com:p.git"));
     let chore = create_test_chore_manual(&server_state.work_db, product.id.clone(), "stop settle");
-    let execution = server_state
-        .work_db
-        .request_execution(manual_start(chore.id.clone()))
-        .unwrap();
+    let execution = request_manual_execution(&server_state.work_db, chore.id.clone());
     let run = server_state
         .work_db
         .create_run(boss_protocol::CreateRunInput {
@@ -580,10 +554,7 @@ async fn dispatch_assigns_virtual_slot_to_remote_worker() {
     let (server_state, _dir) = test_server_state();
     let product = create_test_product_with_repo(&server_state.work_db, "p", Some("git@example.com:p.git"));
     let chore = create_test_chore_manual(&server_state.work_db, product.id.clone(), "remote chore");
-    let execution = server_state
-        .work_db
-        .request_execution(manual_start(chore.id.clone()))
-        .unwrap();
+    let execution = request_manual_execution(&server_state.work_db, chore.id.clone());
     // Start the run on a remote host — this stamps work_runs.host_id =
     // "zakalwe" and leaves the execution non-terminal ("running").
     server_state
@@ -683,10 +654,7 @@ async fn dispatch_assigns_virtual_slot_to_remote_worker() {
         PaneReleaseOutcome::Reaped
     );
     let replacement = create_test_chore_manual(&server_state.work_db, product.id, "replacement remote chore");
-    let next = server_state
-        .work_db
-        .request_execution(manual_start(replacement.id))
-        .unwrap();
+    let next = request_manual_execution(&server_state.work_db, replacement.id);
     server_state
         .work_db
         .start_execution_run_on_host(
@@ -804,7 +772,7 @@ async fn retained_remote_worker_release(completed: bool) {
     db.add_host("zakalwe", "user@zakalwe", 4, &[]).unwrap();
     let product = create_test_product_with_repo(db, "p", Some("git@example.com:p.git"));
     let chore = create_test_chore_manual(db, product.id.clone(), "remote chore");
-    let execution = db.request_execution(manual_start(chore.id.clone())).unwrap();
+    let execution = request_manual_execution(db, chore.id.clone());
     let (_, run) = db
         .start_execution_run_on_host(
             &execution.id,
@@ -937,7 +905,7 @@ async fn retained_remote_worker_release(completed: bool) {
         boss_protocol::placeholder_worker_name(&execution.id)
     );
     let replacement = create_test_chore_manual(db, product.id, "replacement remote chore");
-    let next = db.request_execution(manual_start(replacement.id)).unwrap();
+    let next = request_manual_execution(db, replacement.id);
     db.start_execution_run_on_host(
         &next.id,
         "worker-2",
@@ -994,10 +962,7 @@ async fn dispatch_skips_virtual_slot_for_settled_remote_execution() {
     let (server_state, _dir) = test_server_state();
     let product = create_test_product_with_repo(&server_state.work_db, "p", Some("git@example.com:p.git"));
     let chore = create_test_chore_manual(&server_state.work_db, product.id.clone(), "remote chore");
-    let execution = server_state
-        .work_db
-        .request_execution(manual_start(chore.id.clone()))
-        .unwrap();
+    let execution = request_manual_execution(&server_state.work_db, chore.id.clone());
     server_state
         .work_db
         .start_execution_run_on_host(
@@ -1063,10 +1028,7 @@ async fn dispatch_persists_transcript_path_when_payload_carries_execution_id() {
     let (server_state, _dir) = test_server_state();
     let product = create_test_product_with_repo(&server_state.work_db, "p", Some("git@example.com:p.git"));
     let chore = create_test_chore_manual(&server_state.work_db, product.id.clone(), "c");
-    let execution = server_state
-        .work_db
-        .request_execution(manual_start(chore.id.clone()))
-        .unwrap();
+    let execution = request_manual_execution(&server_state.work_db, chore.id.clone());
     // Drive the real `start_execution_run` path so the run is
     // minted with a `run_*` id — production-shaped. Asserting
     // the namespace prefixes here pins the invariant: if the
@@ -1158,10 +1120,7 @@ async fn dispatch_records_row_missing_when_no_run_exists_for_execution() {
     let (server_state, _dir) = test_server_state();
     let product = create_test_product_with_repo(&server_state.work_db, "p", Some("git@example.com:p.git"));
     let chore = create_test_chore_manual(&server_state.work_db, product.id.clone(), "c");
-    let execution = server_state
-        .work_db
-        .request_execution(manual_start(chore.id.clone()))
-        .unwrap();
+    let execution = request_manual_execution(&server_state.work_db, chore.id.clone());
     // Intentionally skip `start_execution_run` — the execution
     // exists but has no `work_runs` row yet, mirroring the
     // race where a hook arrives before the run is inserted.
@@ -1226,10 +1185,7 @@ async fn dispatch_persists_transcript_path_from_cache_when_payload_omits_it() {
     let (server_state, _dir) = test_server_state();
     let product = create_test_product_with_repo(&server_state.work_db, "p", Some("git@example.com:p.git"));
     let chore = create_test_chore_manual(&server_state.work_db, product.id.clone(), "c");
-    let execution = server_state
-        .work_db
-        .request_execution(manual_start(chore.id.clone()))
-        .unwrap();
+    let execution = request_manual_execution(&server_state.work_db, chore.id.clone());
     let run = server_state
         .work_db
         .create_run(boss_protocol::CreateRunInput {
@@ -1368,10 +1324,7 @@ async fn dispatch_real_post_tool_use_updates_real_trigger_fields() {
     let (server_state, _dir) = test_server_state();
     let product = create_test_product_with_repo(&server_state.work_db, "p", Some("git@example.com:p.git"));
     let chore = create_test_chore_manual(&server_state.work_db, product.id.clone(), "c");
-    let execution = server_state
-        .work_db
-        .request_execution(manual_start(chore.id.clone()))
-        .unwrap();
+    let execution = request_manual_execution(&server_state.work_db, chore.id.clone());
     let run = server_state
         .work_db
         .create_run(boss_protocol::CreateRunInput {
@@ -1480,10 +1433,7 @@ async fn live_status_debug_slot_transcript_path_resolves_after_hook_event() {
     let (server_state, _dir) = test_server_state();
     let product = create_test_product_with_repo(&server_state.work_db, "p", Some("git@example.com:p.git"));
     let chore = create_test_chore_manual(&server_state.work_db, product.id.clone(), "c");
-    let execution = server_state
-        .work_db
-        .request_execution(manual_start(chore.id.clone()))
-        .unwrap();
+    let execution = request_manual_execution(&server_state.work_db, chore.id.clone());
     let (execution, run) = server_state
         .work_db
         .start_execution_run(
@@ -1574,10 +1524,7 @@ async fn transcript_path_resolver_resolves_execution_id_after_hook_persist() {
     let (server_state, _dir) = test_server_state();
     let product = create_test_product_with_repo(&server_state.work_db, "p", Some("git@example.com:p.git"));
     let chore = create_test_chore_manual(&server_state.work_db, product.id.clone(), "c");
-    let execution = server_state
-        .work_db
-        .request_execution(manual_start(chore.id.clone()))
-        .unwrap();
+    let execution = request_manual_execution(&server_state.work_db, chore.id.clone());
     let (execution, run) = server_state
         .work_db
         .start_execution_run(
@@ -1658,10 +1605,7 @@ async fn tail_transcript_resolver_reports_buffering_for_live_run_without_path() 
     let (server_state, _dir) = test_server_state();
     let product = create_test_product_with_repo(&server_state.work_db, "p", Some("git@example.com:p.git"));
     let chore = create_test_chore_manual(&server_state.work_db, product.id.clone(), "c");
-    let execution = server_state
-        .work_db
-        .request_execution(manual_start(chore.id.clone()))
-        .unwrap();
+    let execution = request_manual_execution(&server_state.work_db, chore.id.clone());
     let (execution, _run) = server_state
         .work_db
         .start_execution_run(
@@ -1715,10 +1659,7 @@ async fn tail_transcript_resolver_surfaces_path_via_both_namespaces() {
     let (server_state, _dir) = test_server_state();
     let product = create_test_product_with_repo(&server_state.work_db, "p", Some("git@example.com:p.git"));
     let chore = create_test_chore_manual(&server_state.work_db, product.id.clone(), "c");
-    let execution = server_state
-        .work_db
-        .request_execution(manual_start(chore.id.clone()))
-        .unwrap();
+    let execution = request_manual_execution(&server_state.work_db, chore.id.clone());
     let (execution, run) = server_state
         .work_db
         .start_execution_run(
@@ -2449,9 +2390,7 @@ async fn chore_update_notify_sends_message_to_live_worker() {
 
     // Register a live worker slot for this chore, parked at Idle so
     // the typed-input activity guard allows the chore-update inject.
-    let execution = db
-        .request_execution(manual_start(chore_id.clone()))
-        .expect("active chore needs an execution with a configured driver");
+    let execution = request_manual_execution(db, chore_id.clone());
     let run_id = execution.id;
     let runner = install_live_tmux_delivery(&server_state, &run_id, 4, "boss-4");
     server_state.live_worker_states.register_spawn(
@@ -2529,10 +2468,7 @@ async fn chore_update_notify_sends_message_to_live_worker() {
 fn make_execution_for_test(server_state: &Arc<ServerState>) -> boss_protocol::WorkExecution {
     let product = create_test_product_with_repo(&server_state.work_db, "p", Some("git@example.com:p.git"));
     let chore = create_test_chore_manual(&server_state.work_db, product.id.clone(), "c");
-    server_state
-        .work_db
-        .request_execution(manual_start(chore.id.clone()))
-        .unwrap()
+    request_manual_execution(&server_state.work_db, chore.id.clone())
 }
 
 #[test]
@@ -2836,10 +2772,7 @@ async fn hook_for_terminal_execution_is_counted_not_silently_dropped() {
                 .build(),
         )
         .unwrap();
-    let execution = server_state
-        .work_db
-        .request_execution(manual_start(chore.id.clone()))
-        .unwrap();
+    let execution = request_manual_execution(&server_state.work_db, chore.id.clone());
     // Drive the execution to a terminal state, mirroring the engine
     // having reaped or failed it. No slot is registered for the run, so a
     // subsequent hook lands in the slotless drop path.
@@ -2898,10 +2831,7 @@ async fn hook_for_live_execution_without_slot_is_not_counted_as_reconcile() {
         )
         .unwrap();
     // A fresh (non-terminal) execution, with no slot registered.
-    let execution = server_state
-        .work_db
-        .request_execution(manual_start(chore.id.clone()))
-        .unwrap();
+    let execution = request_manual_execution(&server_state.work_db, chore.id.clone());
 
     let baseline = server_state
         .dispatcher_stats

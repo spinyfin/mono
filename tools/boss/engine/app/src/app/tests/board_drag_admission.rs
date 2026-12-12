@@ -1,4 +1,5 @@
 use super::*;
+use boss_engine_runtime::test_support::request_manual_execution;
 
 /// A full pool queues the start. If the queued start cannot be recorded
 /// either, and neither can the cleanup, the owner is still told the real
@@ -410,15 +411,7 @@ async fn refusal_keeps_single_claim_owner_so_concurrent_drain_cannot_steal_or_lo
 
     // If a concurrent drain already owns a `Claimed` row for another ready
     // execution, rollback on a non-claimed row is a no-op and never touches it.
-    let drain_owned = state
-        .work_db
-        .request_execution(
-            boss_protocol::RequestExecutionInput::builder()
-                .work_item_id(seeded.task.id.clone())
-                .explicit_start(true)
-                .build(),
-        )
-        .expect("create ready execution");
+    let drain_owned = request_manual_execution(&state.work_db, seeded.task.id.clone());
     state
         .work_db
         .claim_execution_for_dispatch(&drain_owned.id)

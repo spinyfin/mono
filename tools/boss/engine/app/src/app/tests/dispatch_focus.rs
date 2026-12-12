@@ -1,3 +1,4 @@
+use boss_engine_runtime::test_support::request_manual_execution;
 // Behaviour tests for `GetDispatchFocus` / `UpdateDispatchFocus`: the focus
 // set edited with `bossctl dispatch focus`, its persistence
 // across an engine restart, and the all-or-nothing handling of bad targets.
@@ -120,15 +121,7 @@ async fn held_count_counts_out_of_scope_rows_once_focus_mode_is_recorded() {
                     .build(),
             )
             .unwrap();
-        let execution = state
-            .work_db
-            .request_execution(
-                boss_protocol::RequestExecutionInput::builder()
-                    .work_item_id(task.id)
-                    .explicit_start(true)
-                    .build(),
-            )
-            .unwrap();
+        let execution = request_manual_execution(&state.work_db, task.id);
         if name == "Outside" {
             outside_exec = Some(execution.id);
         }
@@ -279,15 +272,7 @@ async fn restart_with_focus_seeds_queue_order_without_out_of_scope_rows() {
                     .build(),
             )
             .unwrap();
-        state
-            .work_db
-            .request_execution(
-                boss_protocol::RequestExecutionInput::builder()
-                    .work_item_id(task.id.clone())
-                    .explicit_start(true)
-                    .build(),
-            )
-            .unwrap();
+        request_manual_execution(&state.work_db, task.id.clone());
         ready.push(task.id);
     }
     update(&state, DispatchFocusAction::Set, &[&focused.id]).await;

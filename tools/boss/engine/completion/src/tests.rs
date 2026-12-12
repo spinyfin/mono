@@ -2589,14 +2589,7 @@ async fn merged_design_pr_skips_design_doc_question_reconcile() {
         .expect("project creates a design task");
     // Launch before the PR is bound: an explicit start is refused once the
     // item already has a PR.
-    let execution = db
-        .request_execution(
-            crate::work::RequestExecutionInput::builder()
-                .work_item_id(design.id.clone())
-                .explicit_start(true)
-                .build(),
-        )
-        .unwrap();
+    let execution = crate::test_support::request_manual_execution(&db, design.id.clone());
     assert_eq!(execution.kind, crate::work::ExecutionKind::ProjectDesign);
     let pr_url = "https://github.com/spinyfin/mono/pull/9102";
     db.connect()

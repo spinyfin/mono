@@ -1,4 +1,5 @@
 use super::*;
+use boss_engine_runtime::test_support::request_manual_execution;
 mod blocking_dialog;
 mod frontend_metrics;
 mod guardrail_events;
@@ -429,15 +430,7 @@ fn execution_id_with_driver(server_state: &ServerState, driver: Option<&str>) ->
             )
             .unwrap();
     }
-    let execution = server_state
-        .work_db
-        .request_execution(
-            RequestExecutionInput::builder()
-                .work_item_id(chore.id.clone())
-                .explicit_start(true)
-                .build(),
-        )
-        .unwrap();
+    let execution = request_manual_execution(&server_state.work_db, chore.id.clone());
     // The pane-input boundary reads the *launched* driver
     // (`work_executions.driver`), which production freezes via
     // `record_execution_launch_config` right after the worker's pane
@@ -697,14 +690,7 @@ fn spawned_source_capture_worker(server_state: &ServerState) -> (String, String)
     let db = server_state.work_db.as_ref();
     let product = create_test_product(db);
     let chore = create_test_chore_manual(db, product.id.clone(), "source capture");
-    let execution = db
-        .request_execution(
-            RequestExecutionInput::builder()
-                .work_item_id(chore.id.clone())
-                .explicit_start(true)
-                .build(),
-        )
-        .unwrap();
+    let execution = request_manual_execution(db, chore.id.clone());
     let (_exec, run) = db
         .start_execution_run(&execution.id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
         .unwrap();
