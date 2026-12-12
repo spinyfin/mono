@@ -119,7 +119,7 @@ fn resolve_task_bound_driver(
         .filter(|d| {
             matches!(
                 d.reason,
-                REASON_ALLOCATION | REASON_CAPABILITY | REASON_LEGACY_PERCENTAGE
+                REASON_ALLOCATION | REASON_ALLOCATION_OVERFLOW | REASON_CAPABILITY | REASON_LEGACY_PERCENTAGE
             )
         })
         .and_then(|d| d.driver.clone())

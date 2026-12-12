@@ -87,6 +87,10 @@ pub const DISPATCH_WAIT_REASON_DRIVER_QUOTA: &str = "driver_quota";
 pub const DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION: &str = "driver_cli_admission";
 /// A brief provider throttle keeps the same deterministic driver allocation.
 pub const DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT: &str = "provider_rate_limit";
+/// Kiro is at its adaptive credit-rate concurrency cap and no other eligible
+/// driver can take this row. Distinct from [`DISPATCH_WAIT_REASON_DRIVER_QUOTA`]:
+/// Kiro's share is unchanged and other Kiro work still runs up to the cap.
+pub const DISPATCH_WAIT_REASON_KIRO_CONCURRENCY: &str = "kiro_concurrency";
 /// The row is `ready` behind a `dispatch_not_before` stamped after a
 /// pre-start or transient failure. Distinct from [`DISPATCH_WAIT_REASON_NOT_BEFORE`]
 /// (a scheduled delay that is not a failure).
@@ -201,6 +205,10 @@ pub const DISPATCH_WAIT_REASON_CODES: &[(&str, &str)] = &[
     (
         DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
         "Waiting for provider rate limit",
+    ),
+    (
+        DISPATCH_WAIT_REASON_KIRO_CONCURRENCY,
+        "Waiting for Kiro concurrency headroom",
     ),
     (
         DISPATCH_WAIT_REASON_DISPATCHING,

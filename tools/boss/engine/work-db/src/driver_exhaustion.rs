@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION, DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+    DISPATCH_WAIT_REASON_KIRO_CONCURRENCY, DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
 };
 
 /// Unknown resets are retried after fifteen minutes, never disabled indefinitely.
@@ -108,6 +109,7 @@ pub struct DriverAvailability {
     pub exclusions: Vec<String>,
     #[builder(default)]
     pub blocked: Vec<ActiveDriverBlock>,
+    pub kiro_concurrency: Option<boss_protocol::KiroConcurrencyLimit>,
 }
 
 impl DriverAvailability {
@@ -116,6 +118,7 @@ impl DriverAvailability {
             effective: self.effective,
             exclusions: self.exclusions.clone(),
             all_unavailable: self.all_unavailable,
+            kiro_concurrency: self.kiro_concurrency.clone(),
         }
     }
 }
@@ -131,6 +134,10 @@ pub struct DriverAllocationWait {
     /// provider quota: `None` is a pure quota wait; when it covers every driver
     /// the wait is admission-only; otherwise it is mixed.
     pub admission: Option<CliAdmissionHold>,
+    /// Kiro is at its adaptive credit-rate cap and no other eligible driver
+    /// remains. Distinct from a quota hold: Kiro's share is unchanged.
+    #[builder(default)]
+    pub kiro_concurrency: bool,
 }
 
 /// Drivers held because their CLI refused admission, and why.
@@ -193,7 +200,9 @@ impl DriverAllocationWait {
 
     /// The reason a parked execution carries for this wait.
     pub fn wait_source(&self) -> &'static str {
-        if self.admission.is_some() {
+        if self.kiro_concurrency {
+            DISPATCH_WAIT_REASON_KIRO_CONCURRENCY
+        } else if self.admission.is_some() {
             DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION
         } else {
             DISPATCH_WAIT_REASON_DRIVER_QUOTA
@@ -203,11 +212,14 @@ impl DriverAllocationWait {
     /// An admission-only deadline is a recheck time recomputed on every
     /// evaluation, so persisting it must not follow the clock.
     pub fn deadline_rolls(&self) -> bool {
-        self.admission.is_some() && self.quota_drivers().is_empty()
+        self.kiro_concurrency || (self.admission.is_some() && self.quota_drivers().is_empty())
     }
 }
 impl std::fmt::Display for DriverAllocationWait {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.kiro_concurrency {
+            return write!(f, "Waiting for Kiro concurrency headroom");
+        }
         if self.credentials {
             return write!(
                 f,
@@ -274,10 +286,11 @@ pub(crate) fn record_exhaustion(
     let reset_reported = longer.map_or(reset.is_some(), |old| old.reset_reported);
     let window_label = longer.and_then(|old| old.window_label.clone());
     let until = longer.map_or(refusal_until, |old| old.until_epoch_s);
+    let provider_message = preserved_non_credit_rate_hold(driver, active_old, &signal.provider_message);
     entries.insert(
         driver.to_owned(),
         DriverExhaustion::builder()
-            .provider_message(signal.provider_message.clone())
+            .provider_message(provider_message)
             .until_epoch_s(until)
             .source(DriverExhaustionSource::FailedRun {
                 execution_id: execution_id.to_owned(),
@@ -292,6 +305,21 @@ pub(crate) fn record_exhaustion(
             .build(),
     );
     store(conn, &entries)
+}
+
+/// Keep an active balance/quota `provider_message` so a later credit-rate
+/// refusal cannot make [`super::kiro_concurrency::is_kiro_credit_rate_entry`]
+/// skip that hold, even when the credit-rate retry is the later deadline.
+fn preserved_non_credit_rate_hold(driver: &str, active: Option<&DriverExhaustion>, new_message: &str) -> String {
+    match active {
+        Some(old)
+            if !super::kiro_concurrency::is_kiro_concurrency_hold_text(driver, &old.provider_message)
+                && super::kiro_concurrency::is_kiro_concurrency_hold_text(driver, new_message) =>
+        {
+            old.provider_message.clone()
+        }
+        _ => new_message.to_owned(),
+    }
 }
 
 /// Record a hard spawn/run-time driver refusal (hard rate limit, auth failure,
@@ -314,10 +342,11 @@ pub(crate) fn record_hard_driver_refusal_in(
     let reset_reported = longer.map_or(reset.is_some(), |old| old.reset_reported);
     let window_label = longer.and_then(|old| old.window_label.clone());
     let until = longer.map_or(refusal_until, |old| old.until_epoch_s);
+    let provider_message = preserved_non_credit_rate_hold(driver, active_old, &refusal.reason);
     entries.insert(
         driver.to_owned(),
         DriverExhaustion::builder()
-            .provider_message(refusal.reason.clone())
+            .provider_message(provider_message)
             .until_epoch_s(until)
             .source(DriverExhaustionSource::FailedRun {
                 execution_id: execution_id.to_owned(),
@@ -467,7 +496,11 @@ pub(crate) fn driver_blocking_until(
     probe: Option<&str>,
     now: i64,
 ) -> Option<i64> {
-    active_hold(entries, driver, probe, now).map(|entry| entry.until_epoch_s)
+    let entry = active_hold(entries, driver, probe, now)?;
+    if super::kiro_concurrency::is_kiro_credit_rate_entry(driver, entry) {
+        return None;
+    }
+    Some(entry.until_epoch_s)
 }
 
 fn driver_refusal_blocking_until(
@@ -477,6 +510,9 @@ fn driver_refusal_blocking_until(
     now: i64,
 ) -> Option<i64> {
     let entry = entries.get(driver)?;
+    if super::kiro_concurrency::is_kiro_credit_rate_entry(driver, entry) {
+        return None;
+    }
     let refusal_until = entry.active_refusal_until()?;
     let allowed_by_probe = probe.is_some_and(|id| entry.effective_refusal_probe() == Some(id));
     (!allowed_by_probe && refusal_until > now).then_some(refusal_until)
@@ -756,6 +792,15 @@ pub(crate) fn link_provider_resume(
             Err(err) if err.is::<DriverAllocationWait>() || err.is::<DriverAllocationRefused>() => {}
             Err(err) => return Err(err),
         }
+        if let Some(decision) = super::driver_allocation::get_execution_driver_decision_conn(conn, id)?
+            && decision.driver.as_deref().is_some_and(|allocated| allocated != driver)
+        {
+            conn.execute(
+                "UPDATE work_executions SET dispatch_not_before=NULL, dispatch_not_before_source=NULL,
+                 dispatch_wait_reason=NULL WHERE id=?1 AND dispatch_not_before_source=?2",
+                params![id, DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT],
+            )?;
+        }
     }
     Ok(())
 }
@@ -773,6 +818,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
     for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
         if let Some(entry) = entries.get(driver)
             && entry.until_epoch_s > now
+            && !super::kiro_concurrency::is_kiro_credit_rate_entry(driver, entry)
         {
             blocked.push(
                 ActiveDriverBlock::builder()
@@ -793,6 +839,10 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
             available.push(driver);
             continue;
         };
+        if super::kiro_concurrency::is_kiro_credit_rate_entry(driver, entry) {
+            available.push(driver);
+            continue;
+        }
         let until = boss_engine_utils::iso8601::format_epoch_iso8601(entry.until_epoch_s);
         exclusions.push(if entry.probe_execution_id.is_some() {
             format!("{driver} excluded: quota probe until {until}")
@@ -825,12 +875,14 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         Err(_) => (None, true),
     };
     super::driver_quota_failures::annotate(conn, &mut exclusions)?;
+    let kiro_concurrency = super::kiro_concurrency::status(conn, now)?;
     Ok(DriverAvailability::builder()
         .configured(configured)
         .maybe_effective(effective)
         .all_unavailable(all_unavailable)
         .exclusions(exclusions)
         .blocked(blocked)
+        .maybe_kiro_concurrency(kiro_concurrency)
         .build())
 }
 
@@ -853,6 +905,19 @@ pub(crate) fn park_allocation(conn: &Connection, id: &str, wait: &DriverAllocati
         [id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
+    if current_source.as_deref() == Some(DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT)
+        && let Some(existing) = current_until.as_deref().and_then(|value| value.parse::<i64>().ok())
+        && existing > now
+    {
+        if status == "claimed" {
+            conn.execute(
+                "UPDATE work_executions SET status='ready' WHERE id=?1 AND status='claimed'",
+                [id],
+            )?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
     let mut until = wait.until_epoch_s.to_string();
     if wait.deadline_rolls()
         && current_source.as_deref() == Some(source)
@@ -1110,6 +1175,10 @@ impl WorkDb {
 
     /// Hold dispatch after a live provider refusal without ending its worker.
     /// Unlike balance exhaustion, this also admits short credit-rate limits.
+    ///
+    /// `observe_kiro_concurrency` applies the adaptive cap for a real signal.
+    /// Replays that only refresh the hold (failed in-place resume, then
+    /// requeue) must pass `false` so one stall is not counted twice.
     pub fn record_live_provider_refusal(
         &self,
         driver: &str,
@@ -1117,6 +1186,7 @@ impl WorkDb {
         evidence: &str,
         retry_at: i64,
         now: i64,
+        observe_kiro_concurrency: bool,
     ) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1130,6 +1200,9 @@ impl WorkDb {
             },
             now,
         )?;
+        if observe_kiro_concurrency && super::kiro_concurrency::is_kiro_credit_rate_text(driver, evidence) {
+            super::kiro_concurrency::observe_in(&tx, execution_id, evidence, now)?;
+        }
         let mut pending = PendingEvents::new();
         super::review_batch_quota::reconcile_review_batches_for_quota_in_tx(&tx, self.review_pool_size, &mut pending)?;
         commit_and_publish(tx, pending, self.event_bus())?;
@@ -1148,6 +1221,9 @@ impl WorkDb {
     ) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if super::kiro_concurrency::signals_kiro_concurrency_cap(driver, signal) {
+            super::kiro_concurrency::observe_in(&tx, execution_id, &signal.provider_message, now)?;
+        }
         record_exhaustion(&tx, driver, execution_id, signal, now)?;
         let mut pending = PendingEvents::new();
         super::review_batch_quota::reconcile_review_batches_for_quota_in_tx(&tx, self.review_pool_size, &mut pending)?;
@@ -1190,7 +1266,7 @@ pub(crate) fn refresh_quota_waiters(conn: &Connection, pending: &mut PendingEven
         let mut stmt = conn.prepare(
             "SELECT id FROM work_executions
              WHERE status='ready'
-               AND dispatch_not_before_source IN (?1, ?2)
+               AND dispatch_not_before_source IN (?1, ?2, ?3)
                AND NOT EXISTS (
                    SELECT 1 FROM pr_review_batch_members m
                    JOIN pr_review_batches b ON b.id = m.batch_id
@@ -1202,6 +1278,7 @@ pub(crate) fn refresh_quota_waiters(conn: &Connection, pending: &mut PendingEven
             [
                 DISPATCH_WAIT_REASON_DRIVER_QUOTA,
                 DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION,
+                DISPATCH_WAIT_REASON_KIRO_CONCURRENCY,
             ],
             |r| r.get::<_, String>(0),
         )?

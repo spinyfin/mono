@@ -660,6 +660,27 @@ fn every_waiting_state_yields_a_named_reason() {
         covered.insert(DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION.to_owned());
     }
 
+    // Kiro's adaptive credit-rate cap parks overflow that has nowhere else
+    // to go. The wait is built directly: detection lives in the producer.
+    {
+        let kiro_db = self::db();
+        let product = create_test_product(&kiro_db);
+        let (task, execution) = ready_chore(&kiro_db, &product.id, "kiro concurrency hold");
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let wait = crate::DriverAllocationWait::kiro_concurrency(None, now);
+        kiro_db.park_driver_allocation(&execution.id, &wait).unwrap();
+        let runtime = wait_of(&kiro_db, &product.id, &task.id);
+        assert_eq!(
+            runtime.dispatch_wait_reason.as_deref(),
+            Some(DISPATCH_WAIT_REASON_KIRO_CONCURRENCY)
+        );
+        assert_eq!(
+            runtime.dispatch_wait_label.as_deref(),
+            Some("Waiting for Kiro concurrency headroom")
+        );
+        covered.insert(DISPATCH_WAIT_REASON_KIRO_CONCURRENCY.to_owned());
+    }
+
     // Every reason in the vocabulary is reachable from a state above, so a
     // reason cannot be added without a state that produces it.
     covered.extend(review_states_use_admission_and_current_head_evidence_on_every_surface());
