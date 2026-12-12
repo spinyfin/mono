@@ -522,7 +522,7 @@ fn engine_order_is_priority_then_start_time_and_automation_work_is_excluded() {
         ("early", "medium", "10"),
         ("urgent", "high", "50"),
     ] {
-        let id = create_test_chore_manual(&db, product.clone(), name).id;
+        let id = create_test_chore(&db, product.clone(), name).id;
         update(
             &db,
             &format!("UPDATE tasks SET priority = '{priority}', status = 'active' WHERE id = ?1"),

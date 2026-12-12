@@ -1410,13 +1410,7 @@ fn dispatch_failure_history_keeps_the_error_text_after_the_stamp_is_cleared() {
     assert_eq!(abandonment.failure_error.as_deref(), Some("cube refused the lease"));
     assert_eq!(abandonment.failure_stamp.as_deref(), Some(stamp.as_str()));
 
-    db.request_execution(
-        RequestExecutionInput::builder()
-            .explicit_start(true)
-            .work_item_id(chore.id.clone())
-            .build(),
-    )
-    .unwrap();
+    request_manual_execution(&db, chore.id.clone());
     let task = match db.get_work_item(&chore.id).unwrap() {
         WorkItem::Chore(task) | WorkItem::Task(task) => task,
         other => panic!("expected chore, got {other:?}"),

@@ -10,14 +10,7 @@ fn sql(db: &WorkDb, statement: &str, parameters: impl rusqlite::Params) {
 /// A finished implementation execution of `work_item_id` with a live record and
 /// a preserved tip.
 fn preserved_execution(db: &WorkDb, work_item_id: &str, finished_secs_ago: i64) -> String {
-    let execution = db
-        .request_execution(
-            RequestExecutionInput::builder()
-                .explicit_start(true)
-                .work_item_id(work_item_id)
-                .build(),
-        )
-        .unwrap();
+    let execution = request_manual_execution(db, work_item_id);
     db.start_execution_run(&execution.id, "worker", "mono", "lease", "workspace", "/workspace")
         .unwrap();
     db.record_execution_bookmark(&ExecutionBookmark {

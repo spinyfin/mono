@@ -1,17 +1,10 @@
 use super::*;
-use crate::test_support::{create_test_chore_manual, create_test_product, open_db};
+use crate::test_support::{create_test_chore_manual, create_test_product, open_db, request_manual_execution};
 
 fn start(db: &WorkDb, host: &str) -> (WorkExecution, WorkRun) {
     let product = create_test_product(db);
     let chore = create_test_chore_manual(db, product.id, "persona worker");
-    let execution = db
-        .request_execution(
-            RequestExecutionInput::builder()
-                .explicit_start(true)
-                .work_item_id(chore.id)
-                .build(),
-        )
-        .unwrap();
+    let execution = request_manual_execution(db, chore.id);
     db.start_execution_run_on_host_with_tmux_hosting(
         &execution.id,
         "worker-8",

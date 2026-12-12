@@ -30,14 +30,7 @@ fn abandonment_preserves_only_a_durable_blocked_declaration() {
             if outcome == Some("blocked") { workspace } else { None }
         );
         assert!(db.record_worker_failure(&id, "duplicate").unwrap().is_none());
-        let next = db
-            .request_execution(
-                RequestExecutionInput::builder()
-                    .explicit_start(true)
-                    .work_item_id(task)
-                    .build(),
-            )
-            .unwrap();
+        let next = request_manual_execution(&db, task);
         assert_eq!(next.preferred_workspace_id, prior.preferred_workspace_id);
         assert_eq!(next.allow_dirty, outcome == Some("blocked"));
         assert_eq!(next.prefer_is_soft, outcome == Some("blocked"));
@@ -52,14 +45,7 @@ fn active_reconcile_preserves_park_until_explicit_resume_carries_workspace() {
     db.record_worker_failure(&id, "decision needed").unwrap();
     assert!(!db.reconcile_active_dispatch(|_| false).unwrap().contains(&task));
     assert_eq!(db.latest_execution_for_work_item(&task).unwrap().unwrap().id, id);
-    let next = db
-        .request_execution(
-            RequestExecutionInput::builder()
-                .explicit_start(true)
-                .work_item_id(task)
-                .build(),
-        )
-        .unwrap();
+    let next = request_manual_execution(&db, task);
     assert_ne!(next.id, id);
     assert!(next.preferred_workspace_id.is_some());
     assert!(next.allow_dirty && next.prefer_is_soft);
@@ -96,14 +82,7 @@ fn revision_reconcile_preserves_park_until_explicit_resume_prefers_its_own_works
         .unwrap();
     db.reconcile_product_executions(&product).unwrap();
     assert_eq!(db.latest_execution_for_work_item(&revision).unwrap().unwrap().id, id);
-    let next = db
-        .request_execution(
-            RequestExecutionInput::builder()
-                .explicit_start(true)
-                .work_item_id(revision)
-                .build(),
-        )
-        .unwrap();
+    let next = request_manual_execution(&db, revision);
     assert_ne!(next.id, id);
     assert_eq!(next.preferred_workspace_id.as_deref(), Some("workspace-revision"));
     assert!(next.allow_dirty && next.prefer_is_soft);
@@ -132,14 +111,7 @@ fn recovery_does_not_search_past_a_newer_failed_attempt_or_override_explicit_pin
         .unwrap()
         .execute("UPDATE work_executions SET status = 'failed' WHERE id = ?1", [&next.id])
         .unwrap();
-    let fresh = db
-        .request_execution(
-            RequestExecutionInput::builder()
-                .explicit_start(true)
-                .work_item_id(&task)
-                .build(),
-        )
-        .unwrap();
+    let fresh = request_manual_execution(&db, &task);
     assert!(fresh.preferred_workspace_id.is_none());
     assert!(!fresh.allow_dirty);
 }
