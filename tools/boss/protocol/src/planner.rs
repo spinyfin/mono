@@ -82,10 +82,11 @@ pub struct PlannerInput {
 /// `autostart = false` and require operator release regardless — but it
 /// escalates the attention-item prominence so the operator knows to
 /// scrutinize the plan before releasing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Confidence {
     High,
+    #[default]
     Medium,
     Low,
 }
@@ -97,12 +98,6 @@ impl Confidence {
             Confidence::Medium => "medium",
             Confidence::Low => "low",
         }
-    }
-}
-
-impl Default for Confidence {
-    fn default() -> Self {
-        Self::Medium
     }
 }
 
