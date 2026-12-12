@@ -434,11 +434,6 @@ pub(crate) async fn run_comparison(
         ComparisonKind::Repair => review_prompt(&serialized),
         ComparisonKind::ReviewFix => review_fix::review_fix_prompt(&serialized),
     };
-    let original_prompt = format!(
-        "Files with binary metadata are binary changes and intentionally have no text patch. \
-An unchanged binary blob SHA preserves the approved asset; its lack of text is not a reason \
-to require renewed approval. Consider changed binary blob identities alongside the other changes.\n\n{original_prompt}"
-    );
     let mut prompt = original_prompt.clone();
     let mut last_reply: Option<Reply> = None;
     for attempt in 0..=MALFORMED_REPLY_RETRIES {

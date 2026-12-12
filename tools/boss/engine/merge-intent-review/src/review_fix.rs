@@ -383,8 +383,9 @@ fn structured_rejection(summary: &str, primary_concern: &str, items: Vec<MergeRe
 }
 
 pub(crate) fn review_fix_prompt(serialized: &str) -> String {
+    let binary_policy = crate::prompts::BINARY_POLICY;
     format!(
-        "Decide whether an automatic PR review-finding fix is minor enough to continue a human's \
+        "{binary_policy}Decide whether an automatic PR review-finding fix is minor enough to continue a human's \
 existing merge request without asking them to re-approve.\n\
 The human requested to merge original_pr_change. Automated PR review then raised finding_summaries \
 targeting finding_files, and an automatic revision produced review_fix_result. Each side is the \
