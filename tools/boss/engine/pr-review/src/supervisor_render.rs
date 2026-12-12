@@ -218,8 +218,10 @@ pub fn render_supervisor_initial_prompt(
          4. **`revision_warranted`.** Set to `true` when at least one \
             consolidated finding is `critical`/`high` severity, or any \
             finding is `category: \"regression\"`, `\"duplication\"`, \
-            `\"deferred_scope\"`, or `\"agent_isms\"`, regardless of \
-            severity.\n\
+            `\"deferred_scope\"`, or `\"agent_isms\"`, at medium severity \
+            or above on automatic pre-merge reviews; lower findings are \
+            posted as a comment. Explicit manual and post-merge reviews \
+            use separate gates. Rate severity by real impact.\n\
          5. {scope_gate_guidance}\n\
          \n\
          6. {scope_disposition_guidance}\n\
@@ -414,6 +416,10 @@ mod tests {
         assert!(prompt.contains("scope_reason: \"D\""));
         assert!(prompt.contains("**Required resolution.**"));
         assert!(prompt.contains("`required_resolution`: \"scope_disposition\""));
+        assert!(prompt.contains("medium severity or above on automatic pre-merge reviews"));
+        assert!(prompt.contains("lower findings are posted as a comment"));
+        assert!(prompt.contains("Rate severity by real impact"));
+        assert!(!prompt.contains("regardless of severity"));
         assert!(!prompt.contains("grok"));
         assert!(!prompt.contains("did not report"));
 

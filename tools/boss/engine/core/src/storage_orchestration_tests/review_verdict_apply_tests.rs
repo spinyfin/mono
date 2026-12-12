@@ -2621,14 +2621,14 @@ fn a_low_severity_finding_outside_the_always_on_categories_mints_nothing() {
 }
 
 #[test]
-fn an_explicit_batch_keeps_todays_gate_for_a_low_severity_always_on_finding() {
+fn an_explicit_batch_keeps_the_any_severity_gate_for_a_low_severity_always_on_finding() {
     let outcome = apply_one_finding_in_batch("low", "regression", true);
     assert_eq!(outcome.revisions, 1, "a manual review is untouched by the raised bar");
     assert!(outcome.comments.is_empty());
 }
 
 #[test]
-fn a_post_merge_batch_keeps_todays_gate_for_a_low_severity_always_on_finding() {
+fn a_post_merge_batch_keeps_the_any_severity_gate_for_a_low_severity_always_on_finding() {
     let (dir, db) = open_db();
     let product = create_test_product(&db);
     let root = review_target(&db, &product.id);
@@ -2683,7 +2683,7 @@ fn a_post_merge_batch_keeps_todays_gate_for_a_low_severity_always_on_finding() {
         .iter()
         .filter(|task| task.created_via.starts_with(CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX))
         .count();
-    assert_eq!(followups, 1, "a post-merge follow-up keeps today's gate");
+    assert_eq!(followups, 1, "a post-merge follow-up keeps the any-severity gate");
     assert!(comments.lock().unwrap().is_empty());
 }
 
