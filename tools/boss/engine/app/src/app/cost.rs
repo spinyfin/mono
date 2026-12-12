@@ -467,6 +467,15 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
                 f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0
             }
         });
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let quota_calibration = super::quota_calibration::load_stored(&work_db);
+    let kiro = match super::quota_calibration::kiro_pool(&server_state, &work_db, now).await {
+        Ok(pool) => Some(pool),
+        Err(err) => {
+            tracing::warn!(?err, "experiment outcomes: assembling the Kiro credit pool failed");
+            None
+        }
+    };
     let mut outcomes = boss_engine_runtime::cost_report::outcomes::build_experiment_outcomes_with_options(
         &records,
         &boss_engine_runtime::cost_report::outcomes::ExperimentOutcomesOptions {
@@ -474,7 +483,7 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             guardrail: spec.and_then(|s| s.focus.guardrail),
             qualification_source: spec.map(|s| s.focus.qualification_source),
             expected_treatment_share,
-            observed_at_epoch_s: Some(boss_engine_utils::epoch_time::now_epoch_secs()),
+            observed_at_epoch_s: Some(now),
             experiment: experiment.as_deref(),
             primary_stage: spec.map(|s| s.focus.primary_stage),
             run_predicate_label: run_predicate.map(|p| p.label()),
@@ -483,6 +492,8 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             applicable_drivers,
             since_epoch_s,
             until_epoch_s,
+            quota_calibration: quota_calibration.as_ref(),
+            kiro: kiro.as_ref(),
         },
     );
     if expected_treatment_share.is_some_and(|p| p == 0.0 || p == 1.0) {

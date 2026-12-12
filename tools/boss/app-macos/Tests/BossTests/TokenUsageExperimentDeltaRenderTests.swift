@@ -46,11 +46,11 @@ final class TokenUsageExperimentDeltaRenderTests: XCTestCase {
             onDrillDown: { _, _ in },
             onJumpToOverTime: { _ in }
         )
-        .frame(width: 1180, height: 1350)
+        .frame(width: 1180, height: 1600)
         .background(Color(nsColor: .windowBackgroundColor))
         let host = NSHostingView(rootView: root)
         host.appearance = NSAppearance(named: appearance)
-        host.frame = NSRect(x: 0, y: 0, width: 1180, height: 1350)
+        host.frame = NSRect(x: 0, y: 0, width: 1180, height: 1600)
         host.layoutSubtreeIfNeeded()
         let bounds = host.bounds
         guard let rep = host.bitmapImageRepForCachingDisplay(in: bounds) else {

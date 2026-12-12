@@ -1,7 +1,7 @@
 # Quota weight calibration: estimating how much provider quota the engine's tokens consume
 
 - Date: 2026-12-09
-- Status: calibration, stored fit, scheduled refit, the `boss cost quota-weights` read and the Kiro credit pool are implemented with this note. The experiment readouts and the macOS app view are not; [What the readouts need](#what-the-readouts-need) specifies them.
+- Status: calibration, stored fit, scheduled refit, the `boss cost quota-weights` read, the Kiro credit pool, and the experiment readouts (`boss cost experiment` and the Token Usage experiment view) are implemented with this note. [What the readouts need](#what-the-readouts-need) is the spec those surfaces follow.
 - Evidence baseline: source inspection at `116acd743976` on `main`, which includes the quota history from mono#3943, the per-allowance history from mono#4538 and the Kiro quota probe from mono#4491. No production data was read. Statements about recorded data come from the code that records it, and every assumption is listed under [Assumptions and limits](#assumptions-and-limits).
 
 The figure that matters when judging a token experiment is the share of each provider's subscription quota a merged PR family costs. Providers publish a percentage used, not a price per token class, so the engine fits its own weights: percentage points of one provider allowance per million tokens of each class, per driver. Every weight is an estimate from recorded data. Nothing is hard-coded, and a series the data does not pin down is reported as not calibrated with the reasons.
@@ -114,7 +114,7 @@ Both settings live in the engine's `settings.toml` and are read at engine start.
 
 ## What the readouts need
 
-The experiment readouts (`boss cost experiment` and the app's Token Usage experiment view) are a separate change. They need:
+The experiment readouts (`boss cost experiment` and the app's Token Usage experiment view) consume the stored fit. They need:
 
 1. **Per-driver tokens per merged family.** In the experiment outcomes builder, sum each token class over every run of each merged family, grouped by the driver of the run (not the family's first-launch driver, since a quota pool is charged by whoever ran), and divide by the arm's merged families.
 2. **The estimate.** For each calibrated weekly allowance of a driver: `Σ weight × tokens ÷ 10⁶` per merged family, read from the stored fit. A driver can have several weekly allowances (Claude: all models, and one per model family). They are overlapping measures of the same usage, so each gets its own line under the provider's label and they are never added. The line for the allowance that covers every model leads; which one that is has to come from the provider's report, since the stored series carries the provider's id, label and model group but no such mark. Its standard error from the stored covariance is `√(tᵀ Σ t)`, and the treatment-minus-control delta uses the difference of the two token vectors with the same covariance. This is uncertainty in the weights only; variation between families is separate. The background rate is not part of the estimate.

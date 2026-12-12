@@ -452,6 +452,168 @@ struct ExperimentOutcomeDeltas: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+enum KiroAllowanceSource: String, Codable, Equatable, Hashable, Sendable {
+    case providerReport = "provider_report"
+    case setting
+}
+
+/// Estimated share of one provider weekly allowance per merged family.
+struct QuotaShareLine: Codable, Equatable, Hashable, Sendable {
+    var driver: String
+    var coversAllModels: Bool = false
+    var excludedClasses: [String] = []
+    var activeBlocks: UInt32?
+    var fittedAtEpochS: Int64?
+    var limitId: String?
+    var limitLabel: String?
+    var modelGroup: String?
+    var notCalibratedReason: String?
+    var percentPerMergedFamily: Double?
+    var rSquared: Double?
+    var standardError: Double?
+
+    init(
+        driver: String,
+        coversAllModels: Bool = false,
+        excludedClasses: [String] = [],
+        activeBlocks: UInt32? = nil,
+        fittedAtEpochS: Int64? = nil,
+        limitId: String? = nil,
+        limitLabel: String? = nil,
+        modelGroup: String? = nil,
+        notCalibratedReason: String? = nil,
+        percentPerMergedFamily: Double? = nil,
+        rSquared: Double? = nil,
+        standardError: Double? = nil
+    ) {
+        self.driver = driver
+        self.coversAllModels = coversAllModels
+        self.excludedClasses = excludedClasses
+        self.activeBlocks = activeBlocks
+        self.fittedAtEpochS = fittedAtEpochS
+        self.limitId = limitId
+        self.limitLabel = limitLabel
+        self.modelGroup = modelGroup
+        self.notCalibratedReason = notCalibratedReason
+        self.percentPerMergedFamily = percentPerMergedFamily
+        self.rSquared = rSquared
+        self.standardError = standardError
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        driver = try c.decode(String.self, forKey: .driver)
+        coversAllModels = try c.decodeIfPresent(Bool.self, forKey: .coversAllModels) ?? false
+        excludedClasses = try c.decodeIfPresent([String].self, forKey: .excludedClasses) ?? []
+        activeBlocks = try c.decodeIfPresent(UInt32.self, forKey: .activeBlocks)
+        fittedAtEpochS = try c.decodeIfPresent(Int64.self, forKey: .fittedAtEpochS)
+        limitId = try c.decodeIfPresent(String.self, forKey: .limitId)
+        limitLabel = try c.decodeIfPresent(String.self, forKey: .limitLabel)
+        modelGroup = try c.decodeIfPresent(String.self, forKey: .modelGroup)
+        notCalibratedReason = try c.decodeIfPresent(String.self, forKey: .notCalibratedReason)
+        percentPerMergedFamily = try c.decodeIfPresent(Double.self, forKey: .percentPerMergedFamily)
+        rSquared = try c.decodeIfPresent(Double.self, forKey: .rSquared)
+        standardError = try c.decodeIfPresent(Double.self, forKey: .standardError)
+    }
+}
+
+struct QuotaShareDelta: Codable, Equatable, Hashable, Sendable {
+    var driver: String
+    var coversAllModels: Bool = false
+    var excludedClasses: [String] = []
+    var limitId: String?
+    var limitLabel: String?
+    var modelGroup: String?
+    var notCalibratedReason: String?
+    var percentPerMergedFamily: Double?
+    var standardError: Double?
+
+    init(
+        driver: String,
+        coversAllModels: Bool = false,
+        excludedClasses: [String] = [],
+        limitId: String? = nil,
+        limitLabel: String? = nil,
+        modelGroup: String? = nil,
+        notCalibratedReason: String? = nil,
+        percentPerMergedFamily: Double? = nil,
+        standardError: Double? = nil
+    ) {
+        self.driver = driver
+        self.coversAllModels = coversAllModels
+        self.excludedClasses = excludedClasses
+        self.limitId = limitId
+        self.limitLabel = limitLabel
+        self.modelGroup = modelGroup
+        self.notCalibratedReason = notCalibratedReason
+        self.percentPerMergedFamily = percentPerMergedFamily
+        self.standardError = standardError
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        driver = try c.decode(String.self, forKey: .driver)
+        coversAllModels = try c.decodeIfPresent(Bool.self, forKey: .coversAllModels) ?? false
+        excludedClasses = try c.decodeIfPresent([String].self, forKey: .excludedClasses) ?? []
+        limitId = try c.decodeIfPresent(String.self, forKey: .limitId)
+        limitLabel = try c.decodeIfPresent(String.self, forKey: .limitLabel)
+        modelGroup = try c.decodeIfPresent(String.self, forKey: .modelGroup)
+        notCalibratedReason = try c.decodeIfPresent(String.self, forKey: .notCalibratedReason)
+        percentPerMergedFamily = try c.decodeIfPresent(Double.self, forKey: .percentPerMergedFamily)
+        standardError = try c.decodeIfPresent(Double.self, forKey: .standardError)
+    }
+}
+
+struct KiroQuotaShare: Codable, Equatable, Hashable, Sendable {
+    var lowerBound: Bool = false
+    var allowanceCredits: Double?
+    var allowanceSource: KiroAllowanceSource?
+    var percentPerMergedFamily: Double?
+
+    init(
+        lowerBound: Bool = false,
+        allowanceCredits: Double? = nil,
+        allowanceSource: KiroAllowanceSource? = nil,
+        percentPerMergedFamily: Double? = nil
+    ) {
+        self.lowerBound = lowerBound
+        self.allowanceCredits = allowanceCredits
+        self.allowanceSource = allowanceSource
+        self.percentPerMergedFamily = percentPerMergedFamily
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        lowerBound = try c.decodeIfPresent(Bool.self, forKey: .lowerBound) ?? false
+        allowanceCredits = try c.decodeIfPresent(Double.self, forKey: .allowanceCredits)
+        allowanceSource = try c.decodeIfPresent(KiroAllowanceSource.self, forKey: .allowanceSource)
+        percentPerMergedFamily = try c.decodeIfPresent(Double.self, forKey: .percentPerMergedFamily)
+    }
+}
+
+struct KiroQuotaShareDelta: Codable, Equatable, Hashable, Sendable {
+    var lowerBound: Bool = false
+    var notComparableReason: String?
+    var percentPerMergedFamily: Double?
+
+    init(
+        lowerBound: Bool = false,
+        notComparableReason: String? = nil,
+        percentPerMergedFamily: Double? = nil
+    ) {
+        self.lowerBound = lowerBound
+        self.notComparableReason = notComparableReason
+        self.percentPerMergedFamily = percentPerMergedFamily
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        lowerBound = try c.decodeIfPresent(Bool.self, forKey: .lowerBound) ?? false
+        notComparableReason = try c.decodeIfPresent(String.self, forKey: .notComparableReason)
+        percentPerMergedFamily = try c.decodeIfPresent(Double.self, forKey: .percentPerMergedFamily)
+    }
+}
+
 struct DriverOutcomes: Codable, Equatable, Hashable, Sendable, Identifiable {
     var driver: String
     var outcomes: FamilyOutcomeMetrics
@@ -499,8 +661,33 @@ struct ArmOutcomes: Codable, Equatable, Hashable, Sendable, Identifiable {
     var arm: String
     var outcomes: FamilyOutcomeMetrics
     var byDriver: [DriverOutcomes]
+    var quotaShare: [QuotaShareLine] = []
+    var kiroQuotaShare: KiroQuotaShare? = nil
 
     var id: String { arm }
+
+    init(
+        arm: String,
+        outcomes: FamilyOutcomeMetrics,
+        byDriver: [DriverOutcomes],
+        quotaShare: [QuotaShareLine] = [],
+        kiroQuotaShare: KiroQuotaShare? = nil
+    ) {
+        self.arm = arm
+        self.outcomes = outcomes
+        self.byDriver = byDriver
+        self.quotaShare = quotaShare
+        self.kiroQuotaShare = kiroQuotaShare
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        arm = try c.decode(String.self, forKey: .arm)
+        outcomes = try c.decode(FamilyOutcomeMetrics.self, forKey: .outcomes)
+        byDriver = try c.decodeIfPresent([DriverOutcomes].self, forKey: .byDriver) ?? []
+        quotaShare = try c.decodeIfPresent([QuotaShareLine].self, forKey: .quotaShare) ?? []
+        kiroQuotaShare = try c.decodeIfPresent(KiroQuotaShare.self, forKey: .kiroQuotaShare)
+    }
 }
 
 struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
@@ -525,6 +712,8 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
     var pricingTableAsOf: String?
     var estimatedUsdNotComparableReason: String?
     var byDriver: [DriverComparison] = []
+    var quotaShareDeltas: [QuotaShareDelta] = []
+    var kiroQuotaShareDelta: KiroQuotaShareDelta? = nil
     var notes: [String] = []
 
     init(
@@ -548,6 +737,8 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
         pricingTableAsOf: String? = nil,
         estimatedUsdNotComparableReason: String? = nil,
         byDriver: [DriverComparison] = [],
+        quotaShareDeltas: [QuotaShareDelta] = [],
+        kiroQuotaShareDelta: KiroQuotaShareDelta? = nil,
         notes: [String] = []
     ) {
         self.primaryStage = primaryStage
@@ -570,6 +761,8 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
         self.pricingTableAsOf = pricingTableAsOf
         self.estimatedUsdNotComparableReason = estimatedUsdNotComparableReason
         self.byDriver = byDriver
+        self.quotaShareDeltas = quotaShareDeltas
+        self.kiroQuotaShareDelta = kiroQuotaShareDelta
         self.notes = notes
     }
 
@@ -596,6 +789,8 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
         pricingTableAsOf = try c.decodeIfPresent(String.self, forKey: .pricingTableAsOf)
         estimatedUsdNotComparableReason = try c.decodeIfPresent(String.self, forKey: .estimatedUsdNotComparableReason)
         byDriver = try c.decodeIfPresent([DriverComparison].self, forKey: .byDriver) ?? []
+        quotaShareDeltas = try c.decodeIfPresent([QuotaShareDelta].self, forKey: .quotaShareDeltas) ?? []
+        kiroQuotaShareDelta = try c.decodeIfPresent(KiroQuotaShareDelta.self, forKey: .kiroQuotaShareDelta)
         notes = try c.decodeIfPresent([String].self, forKey: .notes) ?? []
     }
 }

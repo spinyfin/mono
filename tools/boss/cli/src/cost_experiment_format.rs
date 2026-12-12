@@ -2,6 +2,8 @@
 //! then token classes, with unpriced-run notes and treatment-minus-control
 //! deltas.
 
+use boss_protocol::{KiroAllowanceSource, KiroQuotaShare, KiroQuotaShareDelta, QuotaShareDelta, QuotaShareLine};
+
 use super::experiment_health;
 use super::{
     DisplayTz, format_epoch, format_optional_average, format_optional_share, format_tokens,
@@ -122,6 +124,12 @@ pub(super) fn experiment_outcome_lines(
         if let Some(stages) = stage_tokens_line(&arm.outcomes) {
             lines.push(format!("    {stages}"));
         }
+        for line in &arm.quota_share {
+            lines.push(format!("    {}", quota_share_line(line, tz)));
+        }
+        if let Some(kiro) = &arm.kiro_quota_share {
+            lines.push(format!("    {}", kiro_quota_share_line(kiro)));
+        }
         for driver in &arm.by_driver {
             lines.push(format!(
                 "    first launch on {}",
@@ -176,6 +184,12 @@ pub(super) fn experiment_outcome_lines(
             }
         } else if let Some(reason) = &outcomes.not_comparable_reason {
             lines.push(format!("  Not comparable: {reason}."));
+        }
+        for line in &outcomes.quota_share_deltas {
+            lines.push(format!("  {}", quota_share_delta_line(line)));
+        }
+        if let Some(kiro) = &outcomes.kiro_quota_share_delta {
+            lines.push(format!("  {}", kiro_quota_share_delta_line(kiro)));
         }
         for driver in &outcomes.by_driver {
             if driver.comparable
@@ -737,6 +751,154 @@ fn format_optional_pp_delta(value: Option<f64>) -> String {
     match value {
         Some(v) => format!("{:+.1}pp", v * 100.0),
         None => "unknown".to_owned(),
+    }
+}
+
+fn quota_share_line(line: &QuotaShareLine, tz: &DisplayTz) -> String {
+    let mut text = format!(
+        "estimated % of {} weekly quota per merged family{}: {}",
+        line.driver,
+        allowance_suffix(line.limit_label.as_deref()),
+        quota_share_value(
+            line.percent_per_merged_family,
+            line.standard_error,
+            line.not_calibrated_reason.as_deref()
+        )
+    );
+    text.push_str(&excluded_classes_note(&line.excluded_classes));
+    if line.percent_per_merged_family.is_some() {
+        text.push_str("  ");
+        text.push_str(&estimate_tag(
+            line.fitted_at_epoch_s,
+            line.r_squared,
+            line.active_blocks,
+            tz,
+        ));
+    }
+    text
+}
+
+fn quota_share_delta_line(line: &QuotaShareDelta) -> String {
+    let mut text = format!(
+        "estimated % of {} weekly quota per merged family{} (treatment - control): {}",
+        line.driver,
+        allowance_suffix(line.limit_label.as_deref()),
+        quota_share_value(
+            line.percent_per_merged_family,
+            line.standard_error,
+            line.not_calibrated_reason.as_deref()
+        )
+    );
+    text.push_str(&excluded_classes_note(&line.excluded_classes));
+    text
+}
+
+fn kiro_quota_share_line(share: &KiroQuotaShare) -> String {
+    let mut text = format!(
+        "% of Kiro credit allowance per merged family: {}",
+        match share.percent_per_merged_family {
+            Some(percent) => quota_points(percent),
+            None => "allowance not set".to_owned(),
+        }
+    );
+    if let Some(source) = share.allowance_source {
+        text.push_str(match source {
+            KiroAllowanceSource::Setting => "  (from the \"kiro.credit_allowance\" setting)",
+            KiroAllowanceSource::ProviderReport => "  (plan total Kiro reported)",
+        });
+    }
+    if share.lower_bound {
+        text.push_str("  [lower bound]");
+    }
+    text
+}
+
+fn kiro_quota_share_delta_line(delta: &KiroQuotaShareDelta) -> String {
+    let mut text = format!(
+        "% of Kiro credit allowance per merged family (treatment - control): {}",
+        match delta.percent_per_merged_family {
+            Some(percent) => signed_quota_points(percent),
+            None => delta
+                .not_comparable_reason
+                .clone()
+                .unwrap_or_else(|| "allowance not set".to_owned()),
+        }
+    );
+    if delta.lower_bound {
+        text.push_str("  [lower bound]");
+    }
+    text
+}
+
+fn allowance_suffix(label: Option<&str>) -> String {
+    match label {
+        Some(label) if !label.is_empty() => format!(" ({label})"),
+        _ => String::new(),
+    }
+}
+
+fn quota_share_value(percent: Option<f64>, standard_error: Option<f64>, reason: Option<&str>) -> String {
+    match percent {
+        Some(percent) => {
+            let se = standard_error
+                .map(|se| format!(" ± {}", quota_points(se)))
+                .unwrap_or_default();
+            format!("{}{se}", quota_points(percent))
+        }
+        None => match reason {
+            Some(reason) => format!("not calibrated ({reason})"),
+            None => "not calibrated".to_owned(),
+        },
+    }
+}
+
+fn excluded_classes_note(classes: &[String]) -> String {
+    if classes.is_empty() {
+        String::new()
+    } else {
+        format!("; estimate excludes {}", classes.join(", "))
+    }
+}
+
+fn estimate_tag(fitted_at: Option<i64>, r_squared: Option<f64>, active_blocks: Option<u32>, tz: &DisplayTz) -> String {
+    let mut parts = vec!["ESTIMATE".to_owned()];
+    if let Some(fitted_at) = fitted_at {
+        parts.push(format!("fitted {}", format_epoch(fitted_at, tz)));
+    }
+    if let Some(r_squared) = r_squared {
+        parts.push(format!("R² {r_squared:.3}"));
+    }
+    if let Some(active_blocks) = active_blocks {
+        parts.push(format!("{active_blocks} active blocks"));
+    }
+    format!("[{}]", parts.join(", "))
+}
+
+/// Three significant digits without scientific notation, matching
+/// `boss cost quota-weights`.
+fn quota_points(value: f64) -> String {
+    if !value.is_finite() {
+        return "unknown".to_owned();
+    }
+    if value == 0.0 {
+        return "0".to_owned();
+    }
+    let decimals = (2.0 - value.abs().log10().floor()).clamp(0.0, 9.0) as usize;
+    format!("{value:.decimals$}")
+}
+
+fn signed_quota_points(value: f64) -> String {
+    if !value.is_finite() {
+        return "unknown".to_owned();
+    }
+    if value == 0.0 {
+        return "0".to_owned();
+    }
+    let body = quota_points(value.abs());
+    if value > 0.0 {
+        format!("+{body}")
+    } else {
+        format!("-{body}")
     }
 }
 
