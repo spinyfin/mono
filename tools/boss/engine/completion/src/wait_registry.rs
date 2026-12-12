@@ -525,13 +525,13 @@ impl WaitRegistry {
         let Some((_, refundable)) = state.holders.get(&holder_id).copied() else {
             return false;
         };
-        let deadline = state
+        let remaining_deadline = state
             .holders
             .iter()
             .filter(|(id, _)| **id != holder_id)
             .map(|(_, (deadline, _))| *deadline)
-            .max()
-            .unwrap_or(now_epoch_secs);
+            .max();
+        let deadline = remaining_deadline.unwrap_or(now_epoch_secs);
         let refund = if refundable {
             record
                 .expires_at_epoch
@@ -542,14 +542,22 @@ impl WaitRegistry {
         }
         .min(record.granted_secs);
         let granted = record.granted_secs - refund;
+        // Move the durable deadline only while other holders remain. Settling
+        // the last holder with `expires_at == now` would record a false
+        // `wait_expired` event; leave the original deadline so settle cancels
+        // with `reason`. Persist refunded `granted_secs` without shrinking it
+        // to 0 (the column is `CHECK (granted_secs > 0)`).
         if let (Some(db), Some(id)) = (&self.work_db, &record.wait_id)
-            && let Err(err) = db.update_declared_wait_deadline(id, deadline, granted)
+            && (remaining_deadline.is_some() || granted != record.granted_secs)
         {
-            tracing::warn!(execution_id, ?err, "failed to persist released wait deadline");
+            let persist_deadline = remaining_deadline.unwrap_or(record.expires_at_epoch);
+            if let Err(err) = db.update_declared_wait_deadline(id, persist_deadline, granted.max(1)) {
+                tracing::warn!(execution_id, ?err, "failed to persist released wait deadline");
+            }
         }
         state.holders.remove(&holder_id);
         state.total_granted_secs = state.total_granted_secs.saturating_sub(refund);
-        if !state.holders.is_empty() {
+        if remaining_deadline.is_some() {
             record.holders = state.holders.len() as u32;
             record.expires_at_epoch = deadline;
             record.granted_secs = granted;
@@ -1028,6 +1036,62 @@ mod tests {
         assert!(registry.active("exec_a", 1).is_some());
         assert!(registry.release("exec_a", second.holder_id, 1, "second"));
         assert!(registry.active("exec_a", 1).is_none());
+    }
+
+    #[test]
+    fn releasing_the_last_refundable_holder_cancels_the_durable_wait_without_expiring() {
+        let (_dir, db, exec_id) = seed_db_execution();
+        let registry = WaitRegistry::with_work_db(db.clone());
+        let record = registry
+            .share_or_declare_with(
+                DeclareWaitInput::builder()
+                    .execution_id(&exec_id)
+                    .reason("waiting on shared CI results")
+                    .duration_secs(60)
+                    .now_epoch_secs(1_000)
+                    .refund_unused(true)
+                    .build(),
+            )
+            .unwrap();
+        assert!(registry.release(&exec_id, record.holder_id, 1_010, "pr_checks_wait_ended"));
+        assert!(registry.active(&exec_id, 1_010).is_none());
+        assert_eq!(registry.total_granted_secs(&exec_id), 10);
+
+        let waits = db.list_durable_waits_for_execution(&exec_id).unwrap();
+        assert_eq!(waits.len(), 1);
+        assert_eq!(waits[0].state, boss_work_db::DurableWaitState::Cancelled);
+        assert_eq!(waits[0].end_reason.as_deref(), Some("pr_checks_wait_ended"));
+        assert_eq!(waits[0].expires_at, 1_060);
+        assert_eq!(waits[0].granted_secs, 10);
+        assert!(db.list_execution_guardrail_events(&exec_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn releasing_the_last_holder_in_the_same_second_cancels_without_writing_zero_granted() {
+        let (_dir, db, exec_id) = seed_db_execution();
+        let registry = WaitRegistry::with_work_db(db.clone());
+        let record = registry
+            .share_or_declare_with(
+                DeclareWaitInput::builder()
+                    .execution_id(&exec_id)
+                    .reason("waiting on shared CI results")
+                    .duration_secs(60)
+                    .now_epoch_secs(1_000)
+                    .refund_unused(true)
+                    .build(),
+            )
+            .unwrap();
+        assert!(registry.release(&exec_id, record.holder_id, 1_000, "pr_checks_wait_ended"));
+        assert!(registry.active(&exec_id, 1_000).is_none());
+        assert_eq!(registry.total_granted_secs(&exec_id), 0);
+
+        let waits = db.list_durable_waits_for_execution(&exec_id).unwrap();
+        assert_eq!(waits.len(), 1);
+        assert_eq!(waits[0].state, boss_work_db::DurableWaitState::Cancelled);
+        assert_eq!(waits[0].end_reason.as_deref(), Some("pr_checks_wait_ended"));
+        assert_eq!(waits[0].expires_at, 1_060);
+        assert!(waits[0].granted_secs >= 1);
+        assert!(db.list_execution_guardrail_events(&exec_id).unwrap().is_empty());
     }
 
     #[test]
