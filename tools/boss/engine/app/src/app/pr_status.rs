@@ -571,9 +571,6 @@ pub(super) fn announce_from_publication_output(
         return;
     }
     let Some(published) = parse_published_announcement(output) else {
-        for url in candidate_urls {
-            observations.invalidate_head(url);
-        }
         return;
     };
     let url = if let Some(url) = published.pr_url.as_deref() {

@@ -962,7 +962,7 @@ async fn dispatch_live_worker_state_outcome(
             // Direct pushes need not print a URL or a verified SHA. Invalidate
             // the bound PR rather than leaving its old announcement live.
             if boss_engine_completion::pr_url_capture::is_revision_push_command_str(&feed.command)
-                && pr_status::parse_published_head(&feed.output_text).is_none()
+                && pr_status::parse_published_announcement(&feed.output_text).is_none()
                 && let Ok(execution) = server_state.work_db.get_execution(run_id)
                 && let Ok(task) = super::context::own_task(&server_state.work_db, &execution.work_item_id)
             {

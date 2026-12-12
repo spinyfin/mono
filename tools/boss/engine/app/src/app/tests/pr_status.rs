@@ -1746,11 +1746,16 @@ async fn closure_waiters_do_not_consume_writer_wakeups() {
     .expect("all closure listeners and the writer must finish");
 }
 
-#[test]
-fn publication_without_sha_invalidates_the_previous_announcement() {
-    let observations = boss_observation_contracts::ci_observations::CiObservations::default();
-    let url = "https://github.com/foo/bar/pull/1";
-    observations.announce_head(url, CHECKS_HEAD);
-    pr_status::announce_from_publication_output(&observations, "cube pr update", url, &[url.to_owned()]);
-    assert!(observations.announced_head(url).is_none());
+#[tokio::test]
+async fn publication_without_sha_invalidates_only_the_bound_pr() {
+    let fx = PrFixture::new();
+    let observations = &fx.server_state.ci_observations;
+    let unrelated = "https://github.com/foo/bar/pull/999";
+    observations.announce_head(&fx.pr_url, CHECKS_HEAD);
+    observations.announce_head(unrelated, CHECKS_HEAD);
+    let execution = fx.server_state.work_db.get_execution(&fx.execution_id).unwrap();
+    let task = super::super::context::own_task(&fx.server_state.work_db, &fx.task_id).unwrap();
+    pr_status::invalidate_unverified_push(observations, &fx.server_state.work_db, &task, &execution);
+    assert!(observations.announced_head(&fx.pr_url).is_none());
+    assert_eq!(observations.announced_head(unrelated).as_deref(), Some(CHECKS_HEAD));
 }
