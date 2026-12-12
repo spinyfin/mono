@@ -1,6 +1,6 @@
 //! Shared OS-keychain-backed secret storage: macOS Data Protection Keychain
-//! in release builds, a 0600-mode file fallback in ad-hoc dev builds, and a
-//! plain `keyring` backend on other platforms.
+//! when the process has its entitlement, a 0600-mode file fallback otherwise,
+//! and a plain `keyring` backend on other platforms.
 //!
 //! This crate owns *storage* only — callers decide what to store (a raw
 //! token string, a JSON-serialized record, etc.) via [`KeychainStore::get_raw`]
