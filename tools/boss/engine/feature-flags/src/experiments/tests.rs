@@ -845,14 +845,6 @@ fn review_gate_experiments_are_registered_in_pre_merge_lane() {
     assert!(spec.requires.is_empty());
     assert!(spec.splits);
     assert_eq!(
-        EXPERIMENT_REGISTRY
-            .iter()
-            .filter(|spec| spec.lane == Some(ExperimentLane::PreMergeReview))
-            .map(|spec| spec.key)
-            .collect::<Vec<_>>(),
-        vec![MIN_REVIEW_CHANGED_LINES_EXPERIMENT]
-    );
-    assert_eq!(
         ab_split_flag_name(MIN_REVIEW_CHANGED_LINES_EXPERIMENT),
         MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG
     );

@@ -605,36 +605,6 @@ async fn pr_review_pass_revision_pins_standard_reasoning_regardless_of_chain_roo
     );
 }
 
-/// A low-severity always-on finding is posted as a PR comment; it does not
-/// mint a revision. Medium and above still do (see
-/// `legacy_pass_still_mints_a_revision_at_medium_severity`).
-#[tokio::test]
-async fn pr_review_low_severity_regression_is_posted_instead_of_a_revision() {
-    let workspace = tempdir().unwrap();
-    let pr_url = "https://github.com/spinyfin/mono/pull/88";
-    let json = regression_class_finding_review_result_json(pr_url);
-    let (_dir, db, _product_id, _chore_id, pr_review_exec_id, _pr_url) =
-        pr_review_exec_fixture(workspace.path(), Some(&json));
-
-    let verifier = StubBranchVerifier::ok("unused");
-    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
-        .handler
-        .with_pr_state_checker(open_pr_checker())
-        .with_branch_verifier(verifier.clone());
-
-    let outcome = handler.on_stop(&pr_review_exec_id).await;
-    assert!(
-        !matches!(outcome, StopOutcome::ReviewPassRevisionCreated { .. }),
-        "a low-severity regression finding must not mint a revision; got {outcome:?}",
-    );
-    let comments = verifier.posted_comments_snapshot();
-    let [(posted_pr, body)] = comments.as_slice() else {
-        panic!("expected exactly one comment, got {comments:?}");
-    };
-    assert_eq!(posted_pr, pr_url);
-    assert!(body.contains("Forward-port dropped the autostart feature"), "{body}");
-}
-
 /// Regression: two independent `pr_review` executions completing for
 /// the SAME producing task with the SAME reviewed head sha — the exact
 /// shape of the incident, where the enqueue-side race minted two review

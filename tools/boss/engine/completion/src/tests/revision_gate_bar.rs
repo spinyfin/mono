@@ -153,7 +153,7 @@ async fn legacy_pass_still_mints_a_revision_at_medium_severity() {
 }
 
 #[tokio::test]
-async fn legacy_pass_for_an_explicitly_launched_family_keeps_todays_gate() {
+async fn legacy_pass_for_an_explicitly_launched_family_keeps_the_any_severity_gate() {
     let (outcome, comments) = legacy_pass_with_launch("low", "regression", true).await;
     assert!(
         matches!(outcome, StopOutcome::ReviewPassRevisionCreated { .. }),

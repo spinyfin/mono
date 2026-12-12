@@ -90,8 +90,9 @@ pub enum ReviewScope {
 }
 
 /// Severity of a review finding — drives the engine's revision-warrant
-/// decision (design §3: any `critical`/`high`, or any `regression`,
-/// creates a revision regardless of `revision_warranted`).
+/// decision. Automatic pre-merge reviews require medium or above for the four
+/// always-on categories; lower findings are posted as a comment. Explicit manual
+/// and post-merge reviews use separate gates, independent of `revision_warranted`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewFindingSeverity {
@@ -114,6 +115,9 @@ impl ReviewFindingSeverity {
 }
 
 /// What kind of issue a finding represents.
+///
+/// Severity reflects real impact. Explicit manual and post-merge reviews use
+/// separate gates from automatic pre-merge reviews.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewFindingCategory {
@@ -135,15 +139,15 @@ pub enum ReviewFindingCategory {
     /// wiring — endpoints, auth headers, version constants —, serialization
     /// helper, retry/backoff logic, utility module) that reimplements an
     /// equivalent already present elsewhere in the repo, instead of reusing
-    /// or extracting a shared module. Forces a revision regardless of
-    /// assigned severity (see [`passes_severity_gate`]) — the same
+    /// or extracting a shared module. Automatic pre-merge reviews require medium
+    /// or above; lower findings are posted as a comment — the same
     /// treatment as [`Self::Regression`].
     Duplication,
     /// Undeclared deferral (brief asked for scope the diff doesn't deliver
     /// and no `[deferred-scope]` marker covers it), misdeclared deferral
     /// (prose "## Deferred" / "out of scope" language with no matching
-    /// marker), or a malformed `[deferred-scope]` marker. Forces a revision
-    /// regardless of assigned severity (see [`passes_severity_gate`]) — the
+    /// marker), or a malformed `[deferred-scope]` marker. Automatic pre-merge reviews
+    /// require medium or above; lower findings are posted as a comment — the
     /// same treatment as [`Self::Regression`] and [`Self::Duplication`].
     ///
     /// Does NOT apply to a deferred item that is manual, interactive, or
@@ -167,8 +171,8 @@ pub enum ReviewFindingCategory {
     /// **except** historical/narrative context ("previously X, this PR makes
     /// it Y") is expected and exempt in PR descriptions, since that is a
     /// description's normal job; the lineage restriction applies to code
-    /// comments only. Forces a revision regardless of assigned severity (see
-    /// [`passes_severity_gate`]) — the same treatment as [`Self::Regression`],
+    /// comments only. Automatic pre-merge reviews require medium or above; lower
+    /// findings are posted as a comment — the same treatment as [`Self::Regression`],
     /// [`Self::Duplication`], and [`Self::DeferredScope`].
     #[serde(rename = "agent_isms")]
     AgentIsms,
@@ -426,8 +430,8 @@ pub struct ReviewResult {
     /// One-paragraph overall assessment of the PR.
     pub summary: String,
     /// Whether the reviewer believes a revision is warranted. The engine
-    /// additionally gates on its own severity threshold (any critical/high
-    /// or any regression finding forces a revision regardless of this flag).
+    /// additionally applies its own severity threshold for the review context,
+    /// independently of this flag.
     pub revision_warranted: bool,
     /// All findings, ordered by severity (critical first, low last).
     pub findings: Vec<ReviewFinding>,

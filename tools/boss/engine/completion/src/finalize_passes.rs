@@ -1394,7 +1394,7 @@ impl WorkerCompletionHandler {
 
         // Automatic pre-merge reviews mint a revision for an always-on category finding only at
         // medium severity or above. An explicitly launched family (a manual `bossctl review start`)
-        // keeps today's gate, as the batch apply path does for an explicit batch.
+        // keeps the any-severity gate, as the batch apply path does for an explicit batch.
         let explicitly_launched = [producing_task_id.as_str(), cycle_root_id.as_str()]
             .into_iter()
             .any(|id| self.work_db.is_explicitly_launched(id).unwrap_or(false));

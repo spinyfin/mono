@@ -299,7 +299,9 @@ As built the rubric also grew three operator-directed categories beyond
 the original six — **duplication** (reimplementing something the repo
 already has), **deferred scope** (silently dropping promised scope), and
 **agent-isms** (LLM-artifact prose/comments) — all of which force a
-revision regardless of severity (see the severity gate below).
+revision at medium severity or above on automatic pre-merge reviews; lower
+findings are posted as a comment. Severity reflects real impact. Explicit manual
+and post-merge reviews use separate gates (see below).
 
 **Actionability requirement:** every finding must name a file (and line/
 hunk where possible) and state concretely what to change. "Consider
