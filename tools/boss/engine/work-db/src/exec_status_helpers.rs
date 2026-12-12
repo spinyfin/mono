@@ -487,6 +487,31 @@ pub(crate) fn resolve_repo_from_product(kind: &TaskKind, product: &Product) -> O
     product.repo_remote_url.clone()
 }
 
+/// SQL true when `{t}` currently resolves a repo from its row override or
+/// parent product. Matches [`resolve_repo_for_work_item`] except the
+/// investigation `BOSS_USER_DOCS_REPO` env fallback, which SQLite cannot
+/// see. `{t}` is a compile-time table alias, never user input.
+pub(crate) fn work_item_repo_resolves_sql(t: &str) -> String {
+    debug_assert!(
+        t.chars().all(|c| c.is_ascii_alphabetic()),
+        "SQL alias must be a plain identifier, got {t:?}"
+    );
+    format!(
+        "(NULLIF({t}.repo_remote_url, '') IS NOT NULL
+          OR EXISTS (
+              SELECT 1 FROM products p
+              WHERE p.id = {t}.product_id
+                AND (
+                      ({t}.kind IN ('design', 'design_postmortem')
+                       AND NULLIF(p.design_repo, '') IS NOT NULL)
+                   OR ({t}.kind = 'investigation'
+                       AND NULLIF(p.docs_repo, '') IS NOT NULL)
+                   OR NULLIF(p.repo_remote_url, '') IS NOT NULL
+                )
+          ))"
+    )
+}
+
 /// The members of `ids` for which [`resolve_repo_for_work_item`] finds no
 /// repo, read with one statement for the rows plus one per distinct product
 /// that has to be consulted.

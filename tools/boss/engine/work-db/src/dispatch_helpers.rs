@@ -875,12 +875,42 @@ pub(crate) fn query_last_non_abandoned_execution_for_work_item(
     .map_err(Into::into)
 }
 
+fn occupies_main_pool_slot(status: &ExecutionStatus) -> bool {
+    matches!(
+        status,
+        ExecutionStatus::Ready | ExecutionStatus::Claimed | ExecutionStatus::Running | ExecutionStatus::WaitingHuman
+    )
+}
+
+fn occupancy_delta(from: &ExecutionStatus, to: &ExecutionStatus) -> isize {
+    match (occupies_main_pool_slot(from), occupies_main_pool_slot(to)) {
+        (false, true) => 1,
+        (true, false) => -1,
+        _ => 0,
+    }
+}
+
 pub fn reconcile_work_item_execution(
     conn: &Connection,
     result: &mut ExecutionReconcileResult,
     work_item_id: &str,
     kind: ExecutionKind,
     desired_status: ExecutionStatus,
+) -> Result<()> {
+    reconcile_work_item_execution_with_limit(conn, result, work_item_id, kind, desired_status, None)
+}
+
+/// [`reconcile_work_item_execution`] with an explicit interactive-pool
+/// admission limit. `None` reads the persisted cap; the coordinator's
+/// admission pass passes its live cap so a raised cap takes effect without
+/// waiting for the next reconcile.
+pub(crate) fn reconcile_work_item_execution_with_limit(
+    conn: &Connection,
+    result: &mut ExecutionReconcileResult,
+    work_item_id: &str,
+    kind: ExecutionKind,
+    desired_status: ExecutionStatus,
+    admission_limit: Option<usize>,
 ) -> Result<()> {
     // Dispatcher gate (Q8): if the work item has any unmet `blocks`
     // prereq, downgrade its desired execution status to
@@ -939,7 +969,29 @@ pub fn reconcile_work_item_execution(
         );
         return Ok(());
     }
+    // Automatic admission budget. A path that makes many items ready at once
+    // (a startup reconcile, a dependency cascade, a bulk unblock) must not
+    // insert an execution for every overflow item: skip the mint and let the
+    // coordinator's admission pass create the next row as slots free. An
+    // existing reconcilable row (for example waiting_dependency after
+    // gate-clear) is left `queued` with a capacity wait reason rather than
+    // deleted. Explicit starts and the review/automation pools do not pass
+    // through here.
+    let effective_status = if effective_status == ExecutionStatus::Ready
+        && !crate::dispatch_admission::automatic_ready_admission_available(conn, work_item_id, &kind, admission_limit)?
+    {
+        tracing::debug!(
+            work_item_id,
+            "reconcile: interactive admission is at its concurrency cap — not minting an overflow execution",
+        );
+        ExecutionStatus::Queued
+    } else {
+        effective_status
+    };
     let insert_fresh = |result: &mut ExecutionReconcileResult, predecessor: Option<&WorkExecution>| -> Result<()> {
+        if effective_status == ExecutionStatus::Queued {
+            return Ok(());
+        }
         if primary_pr_awaits_review(conn, work_item_id)? {
             return Ok(());
         }
@@ -987,6 +1039,9 @@ pub fn reconcile_work_item_execution(
                 .prefer_is_soft(recovering_merge_cancel)
                 .build(),
         )?;
+        if effective_status == ExecutionStatus::Ready {
+            crate::dispatch_admission::note_main_pool_occupancy_delta(1);
+        }
         result.created.push(created);
         Ok(())
     };
@@ -998,7 +1053,13 @@ pub fn reconcile_work_item_execution(
                 && execution.status != effective_status
                 && let Some(updated) = update_execution_status(conn, &execution.id, effective_status.clone())?
             {
-                result.updated.push(updated);
+                crate::dispatch_admission::note_main_pool_occupancy_delta(occupancy_delta(
+                    &execution.status,
+                    &effective_status,
+                ));
+                result
+                    .updated
+                    .push(crate::dispatch_admission::apply_admission_wait(conn, updated)?);
             } else if execution.kind == ExecutionKind::RevisionImplementation
                 && execution.status.is_terminal()
                 && kind == ExecutionKind::ChoreImplementation
@@ -1068,6 +1129,20 @@ pub fn reconcile_work_item_execution(
     Ok(())
 }
 
+/// SQL true when `{work_item_expr}` already has a non-progression worker
+/// attached or cube setup in flight. `{work_item_expr}` is a compile-time
+/// column or bound parameter (`t.id`, `?1`), never user input.
+pub(crate) fn work_item_has_in_flight_execution_sql(work_item_expr: &str) -> String {
+    format!(
+        "EXISTS(
+             SELECT 1 FROM work_executions
+             WHERE work_item_id = {work_item_expr}
+               AND kind != 'progression'
+               AND status IN ('running', 'waiting_human', 'claimed')
+         )"
+    )
+}
+
 /// True when a worker is already attached or cube setup is in flight for
 /// `work_item_id`. Matches [`query_live_execution_for_work_item`] (`running`,
 /// `waiting_human`) and also treats `claimed` as in-flight, as
@@ -1075,15 +1150,25 @@ pub fn reconcile_work_item_execution(
 /// a duplicate ready row beside the spawn is the same abandon-churn loop.
 fn work_item_has_in_flight_execution(conn: &Connection, work_item_id: &str) -> Result<bool> {
     Ok(conn.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM work_executions
-             WHERE work_item_id = ?1
-               AND kind != 'progression'
-               AND status IN ('running', 'waiting_human', 'claimed')
-         )",
+        &format!("SELECT {}", work_item_has_in_flight_execution_sql("?1")),
         [work_item_id],
         |row| row.get(0),
     )?)
+}
+
+/// SQL true when `{we}` is an abandoned never-started execution (no run
+/// row). Shared with dispatch admission so a cap-full undefer is picked up
+/// when a slot frees. `{we}` is a compile-time table alias, never user input.
+pub(crate) fn abandoned_never_started_sql(we: &str) -> String {
+    debug_assert!(
+        we.chars().all(|c| c.is_ascii_alphabetic()),
+        "SQL alias must be a plain identifier, got {we:?}"
+    );
+    format!(
+        "{we}.status = 'abandoned'
+         AND {we}.started_at IS NULL
+         AND NOT EXISTS (SELECT 1 FROM work_runs wr WHERE wr.execution_id = {we}.id)"
+    )
 }
 
 /// True when this execution was withdrawn before a worker ever started:
@@ -1101,14 +1186,67 @@ fn work_item_has_in_flight_execution(conn: &Connection, work_item_id: &str) -> R
 /// that actually started, or that sits beneath a live/claimed sibling, is
 /// still not reminted.
 pub(crate) fn abandoned_never_started(conn: &Connection, execution: &WorkExecution) -> Result<bool> {
-    if execution.status != ExecutionStatus::Abandoned || execution.started_at.is_some() {
-        return Ok(false);
-    }
+    let predicate = abandoned_never_started_sql("we");
     Ok(conn.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM work_runs WHERE execution_id = ?1)",
+        &format!("SELECT EXISTS(SELECT 1 FROM work_executions we WHERE we.id = ?1 AND {predicate})"),
         params![execution.id],
         |row| row.get(0),
     )?)
+}
+
+const TERMINAL_EXECUTION_STATUSES_SQL: &str = "'completed', 'failed', 'abandoned', 'cancelled', 'orphaned'";
+
+/// SQL true when `{we}` is a terminal row whose item still has open
+/// `repo_unresolved` attention and now resolves a repo — the reconcile
+/// continuation arm. `{we}` and `{t}` are compile-time aliases.
+fn answered_repo_unresolved_continuation_sql(we: &str, t: &str) -> String {
+    debug_assert!(
+        we.chars().all(|c| c.is_ascii_alphabetic()),
+        "SQL alias must be a plain identifier, got {we:?}"
+    );
+    debug_assert!(
+        t.chars().all(|c| c.is_ascii_alphabetic()),
+        "SQL alias must be a plain identifier, got {t:?}"
+    );
+    let kind = boss_engine_storage_values::attention_kinds::REPO_UNRESOLVED_ATTENTION_KIND;
+    let repo = work_item_repo_resolves_sql(t);
+    format!(
+        "{we}.status IN ({terminal})
+         AND EXISTS (SELECT 1 FROM work_attention_items attn
+                     WHERE attn.work_item_id = {t}.id
+                       AND attn.kind = '{kind}'
+                       AND attn.status = 'open')
+         AND {repo}",
+        terminal = TERMINAL_EXECUTION_STATUSES_SQL,
+        kind = kind,
+        repo = repo,
+        we = we,
+        t = t,
+    )
+}
+
+/// SQL true when latest main-pool row `{we}` for task `{t}` is a terminal
+/// the reconciler remints as absent: a never-started park cancel, a
+/// never-started abandon, or an answered `repo_unresolved` continuation.
+/// Failed and orphaned rows outside those arms stay with the orphan
+/// sweep. Aliases are compile-time identifiers.
+pub(crate) fn mintable_overflow_terminal_sql(we: &str, t: &str) -> String {
+    debug_assert!(
+        we.chars().all(|c| c.is_ascii_alphabetic()),
+        "SQL alias must be a plain identifier, got {we:?}"
+    );
+    debug_assert!(
+        t.chars().all(|c| c.is_ascii_alphabetic()),
+        "SQL alias must be a plain identifier, got {t:?}"
+    );
+    let cancelled = crate::parking_reconcile::cancelled_by_park_sql(we);
+    let abandoned = abandoned_never_started_sql(we);
+    let continuation = answered_repo_unresolved_continuation_sql(we, t);
+    let in_flight = work_item_has_in_flight_execution_sql(&format!("{t}.id"));
+    format!(
+        "(({cancelled})
+          OR (NOT ({in_flight}) AND (({abandoned}) OR ({continuation}))))"
+    )
 }
 
 /// Look up the chain root's task for a revision (the first non-revision
@@ -1407,6 +1545,18 @@ pub fn reconcile_revision_execution(
     result: &mut ExecutionReconcileResult,
     task: &Task,
 ) -> Result<()> {
+    reconcile_revision_execution_with_limit(pending, conn, result, task, None)
+}
+
+/// [`reconcile_revision_execution`] with an explicit interactive-pool
+/// admission limit (see [`reconcile_work_item_execution_with_limit`]).
+pub(crate) fn reconcile_revision_execution_with_limit(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    result: &mut ExecutionReconcileResult,
+    task: &Task,
+    admission_limit: Option<usize>,
+) -> Result<()> {
     if task.blocked_reason.as_deref() == Some("question_dismissed") || positioning_hold_active(conn, &task.id)? {
         return Ok(());
     }
@@ -1644,6 +1794,25 @@ pub fn reconcile_revision_execution(
     if revision_implementation_completed(conn, &task.id)? {
         return Ok(());
     }
+    // Same interactive-admission budget as `reconcile_work_item_execution`:
+    // overflow revisions are not minted; the coordinator's admission pass
+    // creates them as slots free. An existing reconcilable row is left
+    // `queued` with a capacity wait reason.
+    let effective_status = if effective_status == ExecutionStatus::Ready
+        && !crate::dispatch_admission::automatic_ready_admission_available(
+            conn,
+            &task.id,
+            &ExecutionKind::RevisionImplementation,
+            admission_limit,
+        )? {
+        tracing::debug!(
+            task_id = %task.id,
+            "reconcile_revision: interactive admission is at its concurrency cap — not minting an overflow execution",
+        );
+        ExecutionStatus::Queued
+    } else {
+        effective_status
+    };
     match query_latest_execution_for_work_item(conn, &task.id)? {
         Some(existing)
             if existing.kind == ExecutionKind::RevisionImplementation
@@ -1653,6 +1822,7 @@ pub fn reconcile_revision_execution(
             let Some(updated) = update_execution_status(conn, &existing.id, effective_status)? else {
                 return Ok(());
             };
+            let updated = crate::dispatch_admission::apply_admission_wait(conn, updated)?;
             // Back-fill pr_url if missing: the execution may have been created by
             // reconcile_active_dispatch before the parent chore opened its PR (a
             // race that leaves pr_url = NULL, causing --resume-pr to be skipped
@@ -1748,7 +1918,11 @@ pub fn reconcile_revision_execution(
                 );
                 return Ok(());
             }
-            // No matching execution yet (or previous is terminal) — create one.
+            // No matching execution yet (or previous is terminal) — create one,
+            // unless the interactive cap is holding this mint as overflow.
+            if effective_status == ExecutionStatus::Queued {
+                return Ok(());
+            }
             let Some(repo_remote_url) = resolve_repo_for_work_item(conn, &task.id)? else {
                 let label = repo_unresolved_kind_label(conn, &task.id)?;
                 record_repo_unresolved_attention(conn, &task.id, label)?;
@@ -2453,7 +2627,13 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
                     decision = decision,
                     "{}", message,
                 );
-                let next_status = if existing.status == ExecutionStatus::WaitingDependency {
+                // Waiting-dependency rows promote once their gate is clear.
+                // Queued rows are a capacity hold: only an explicit or forced
+                // start may jump the admission budget. Automatic callers
+                // (orphan sweep, startup reconcile) leave them queued.
+                let next_status = if existing.status == ExecutionStatus::WaitingDependency
+                    || (existing.status == ExecutionStatus::Queued && (explicit_start || force))
+                {
                     ExecutionStatus::Ready
                 } else {
                     existing.status.clone()
@@ -2464,7 +2644,10 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
                     "UPDATE work_executions
                      SET status = ?2,
                          priority = ?3,
-                         preferred_workspace_id = ?4
+                         preferred_workspace_id = ?4,
+                         dispatch_wait_reason = CASE WHEN ?2 = 'ready' THEN NULL ELSE dispatch_wait_reason END,
+                         dispatch_wait_since = CASE WHEN ?2 = 'ready' THEN NULL ELSE dispatch_wait_since END,
+                         dispatch_wait_blocker_id = CASE WHEN ?2 = 'ready' THEN NULL ELSE dispatch_wait_blocker_id END
                      WHERE id = ?1",
                     params![existing.id, next_status.as_str(), next_priority, next_preferred],
                 )?;

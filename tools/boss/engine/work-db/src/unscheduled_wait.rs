@@ -31,11 +31,12 @@ use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_AWAITING_REVIEW, DISPATCH_WAIT_REASON_CONFLICT_DEFERRED, DISPATCH_WAIT_REASON_DEFERRED,
     DISPATCH_WAIT_REASON_DELIBERATE_PARK, DISPATCH_WAIT_REASON_DISPATCH_FAILED, DISPATCH_WAIT_REASON_DISPATCH_PAUSED,
     DISPATCH_WAIT_REASON_FOCUS_MODE, DISPATCH_WAIT_REASON_HUMAN_DRIVEN, DISPATCH_WAIT_REASON_HUMAN_REVIEW,
-    DISPATCH_WAIT_REASON_PARKED, DISPATCH_WAIT_REASON_PR_OPEN, DISPATCH_WAIT_REASON_RECOVERY_ATTENTION,
-    DISPATCH_WAIT_REASON_REPO_UNRESOLVED, DISPATCH_WAIT_REASON_REVIEW_BATCH, DISPATCH_WAIT_REASON_REVIEW_COMPLETE,
-    DISPATCH_WAIT_REASON_REVIEW_RESERVATION, DISPATCH_WAIT_REASON_REVISION_PENDING, DISPATCH_WAIT_REASON_RUN_ENDED,
-    DISPATCH_WAIT_REASON_UNCLASSIFIED, DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED, ReviewHeadReview,
-    review_head_wait_label, review_reservation_wait_label,
+    DISPATCH_WAIT_REASON_INTERACTIVE_CAP, DISPATCH_WAIT_REASON_PARKED, DISPATCH_WAIT_REASON_PR_OPEN,
+    DISPATCH_WAIT_REASON_RECOVERY_ATTENTION, DISPATCH_WAIT_REASON_REPO_UNRESOLVED, DISPATCH_WAIT_REASON_REVIEW_BATCH,
+    DISPATCH_WAIT_REASON_REVIEW_COMPLETE, DISPATCH_WAIT_REASON_REVIEW_RESERVATION,
+    DISPATCH_WAIT_REASON_REVISION_PENDING, DISPATCH_WAIT_REASON_RUN_ENDED, DISPATCH_WAIT_REASON_UNCLASSIFIED,
+    DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED, ReviewHeadReview, review_head_wait_label,
+    review_reservation_wait_label,
 };
 
 /// An item to classify: its row and the status of its most recent execution.
@@ -704,6 +705,7 @@ fn classify_queued(
         .map(|card| card.task.id.as_str())
         .collect();
     let remintable = abandoned_never_started_among(conn, &abandoned)?;
+    let cap_full = !crate::dispatch_admission::interactive_admission_slots_available(conn)?;
     let (mut revisions, mut unowned) = (Vec::new(), Vec::new());
     for card in cards {
         let task = card.task;
@@ -749,6 +751,8 @@ fn classify_queued(
                     DISPATCH_WAIT_REASON_AWAITING_PARENT_PR
                 } else if remintable.contains(&task.id) {
                     DISPATCH_WAIT_REASON_AWAITING_DISPATCH
+                } else if mint_held_by_cap(cap_full, task) {
+                    DISPATCH_WAIT_REASON_INTERACTIVE_CAP
                 } else {
                     DISPATCH_WAIT_REASON_UNCLASSIFIED
                 },
@@ -766,6 +770,8 @@ fn classify_queued(
                     DISPATCH_WAIT_REASON_REPO_UNRESOLVED
                 } else if remintable.contains(&task.id) {
                     DISPATCH_WAIT_REASON_AWAITING_DISPATCH
+                } else if mint_held_by_cap(cap_full, task) {
+                    DISPATCH_WAIT_REASON_INTERACTIVE_CAP
                 } else {
                     DISPATCH_WAIT_REASON_UNCLASSIFIED
                 },
@@ -773,6 +779,11 @@ fn classify_queued(
         }
     }
     Ok(())
+}
+
+/// Cap-full leftover cards that automatic reconcile would skip minting.
+fn mint_held_by_cap(cap_full: bool, task: &Task) -> bool {
+    cap_full && task.source_automation_id.is_none() && task.priority != crate::critical_priority::PRIORITY_CRITICAL
 }
 
 /// An `active` item with no run pending or live. The orphan sweep is what

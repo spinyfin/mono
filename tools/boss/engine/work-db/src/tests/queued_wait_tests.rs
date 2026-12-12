@@ -143,6 +143,21 @@ fn every_waiting_state_yields_a_named_reason() {
         DISPATCH_WAIT_REASON_AWAITING_DISPATCH,
     ));
 
+    // A `queued` row is off the scheduler's walk because the mint budget is
+    // full; name the interactive-cap wait even without a stamped sentence.
+    let queued = create_test_chore(&db, pid, "queued because the mint budget is full");
+    pending(
+        &db,
+        &queued.id,
+        ExecutionKind::ChoreImplementation,
+        ExecutionStatus::Queued,
+    );
+    covered.insert(assert_named(
+        "queued with no hold",
+        &wait_of(&db, pid, &queued.id),
+        DISPATCH_WAIT_REASON_INTERACTIVE_CAP,
+    ));
+
     // Every hold the scheduler records under a code.
     for hold in [
         DISPATCH_WAIT_REASON_POOL_EXHAUSTED,
@@ -779,18 +794,8 @@ fn a_wait_nothing_explains_is_unclassified_and_never_given_a_default() {
         wait_of(&db, pid, &stranded.id),
     );
 
-    // Nothing in the engine walks a `queued` row.
-    let queued = create_test_chore(&db, pid, "legacy queued status");
-    pending(
-        &db,
-        &queued.id,
-        ExecutionKind::ChoreImplementation,
-        ExecutionStatus::Queued,
-    );
-    unclassified("queued with no hold", wait_of(&db, pid, &queued.id));
-
-    // The board queues this card, yet no execution exists and nothing the
-    // reconciler checks would have withheld one.
+    // A `queued` row is a named capacity wait (`every_waiting_state` covers
+    // it). The board still queues a card with no execution and no refusal.
     let unminted = create_test_chore(&db, pid, "queued on the board, nothing minted");
     unclassified("no execution and no refusal", wait_of(&db, pid, &unminted.id));
 
@@ -820,7 +825,6 @@ fn a_wait_nothing_explains_is_unclassified_and_never_given_a_default() {
         .collect();
     let expected: BTreeSet<(String, String)> = [
         (stranded.id.clone(), DISPATCH_WAIT_REASON_UNCLASSIFIED),
-        (queued.id.clone(), DISPATCH_WAIT_REASON_UNCLASSIFIED),
         (unminted.id.clone(), DISPATCH_WAIT_REASON_UNCLASSIFIED),
         (coded.id.clone(), DISPATCH_WAIT_REASON_UNCLASSIFIED),
         (fresh.id.clone(), DISPATCH_WAIT_REASON_AWAITING_DISPATCH),

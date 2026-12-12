@@ -2770,13 +2770,14 @@ pub(crate) fn orphan_active_candidates_sql(scoped: bool) -> String {
     // cap was reached, this work item must NOT be blindly
     // re-dispatched — it is flagged for a human. Resolving the
     // attention item makes it a candidate again.
-    // Both live statuses are excluded. `running` and `waiting_human`
-    // are the same fact — a worker the engine dispatched and has not
-    // concluded — differing only in whether its agent is currently
-    // blocked on a person; a worker in either one may have released
-    // its worker-pool slot without being dead. Excluding them prevents
-    // the sweep from reading an unclaimed slot as "dead worker" and
-    // abandoning a valid in-flight execution.
+    // Live and pre-run occupying statuses are excluded. `queued` is a
+    // capacity hold waiting for admission, not an orphan. `running` and
+    // `waiting_human` are the same fact — a worker the engine dispatched
+    // and has not concluded — differing only in whether its agent is
+    // currently blocked on a person; a worker in either one may have
+    // released its worker-pool slot without being dead. Excluding them
+    // prevents the sweep from reading an unclaimed slot as "dead worker"
+    // and abandoning a valid in-flight execution.
     //
     // Deciding that a live row is actually dead is NOT this sweep's
     // job and never was: `dead_pane_sweep`, `husk_pane_sweep`,
@@ -2806,7 +2807,7 @@ pub(crate) fn orphan_active_candidates_sql(scoped: bool) -> String {
            AND NOT EXISTS (
                SELECT 1 FROM work_executions we
                WHERE we.work_item_id = t.id
-                 AND we.status IN ('ready', 'claimed', 'running', 'waiting_human')
+                 AND we.status IN ('queued', 'ready', 'claimed', 'running', 'waiting_human')
            )
            AND NOT EXISTS (
                SELECT 1 FROM work_attention_items a
