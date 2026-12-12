@@ -590,6 +590,7 @@ async fn process_state(
             now_epoch_secs,
             outcome,
             occupancy,
+            false,
         )
         .await;
         return;

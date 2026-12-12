@@ -11,6 +11,7 @@ pub(super) async fn requeue(
     now_epoch_secs: i64,
     outcome: &mut TransientRecoveryOutcome,
     occupancy: Option<&dyn WorkspaceOccupancy>,
+    already_observed: bool,
 ) {
     let execution_id = &execution.id;
     let RecoveryContext {
@@ -36,7 +37,12 @@ pub(super) async fn requeue(
         "Requeued after {driver_name} provider limit: {}",
         crate::driver::format_quota_terminal_detail(driver_name, signal)
     );
-    match work_db.requeue_provider_limit(execution_id, driver_name, signal, now_epoch_secs, &reason) {
+    let requeue = if already_observed {
+        work_db.requeue_provider_limit_already_observed(execution_id, driver_name, signal, now_epoch_secs, &reason)
+    } else {
+        work_db.requeue_provider_limit(execution_id, driver_name, signal, now_epoch_secs, &reason)
+    };
+    match requeue {
         Ok(ProviderLimitRequeue::Requeued(_)) => {
             outcome.resumed += 1;
             dispatch_events

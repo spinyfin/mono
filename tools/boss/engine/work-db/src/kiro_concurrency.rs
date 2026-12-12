@@ -20,6 +20,7 @@
 //! still waits until the provider retry/reset (or a default backoff)
 //! before that successor may launch.
 
+use boss_engine_driver::AgentDriver;
 use boss_protocol::{DRIVER_SLUG_KIRO, DriverTrafficSplit, KiroConcurrencyLimit};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -41,17 +42,13 @@ pub const DEFAULT_DECREASE_STEP: u32 = 1;
 pub const RECHECK_SECS: i64 = 60;
 const LAST_SIGNAL_MAX_BYTES: usize = 512;
 
-fn default_decrease_step() -> u32 {
-    DEFAULT_DECREASE_STEP
-}
-
 const LIVE_KIRO_STATUSES: &str = "'claimed','running','waiting_human'";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct KiroConcurrencyConfig {
     pub quiet_interval_secs: i64,
     pub increase_step: u32,
-    #[serde(default = "default_decrease_step")]
     pub decrease_step: u32,
 }
 
@@ -238,9 +235,9 @@ fn load_recovered(conn: &Connection, now: i64) -> Result<Option<StoredLimit>> {
     Ok(recovered)
 }
 
-/// Whether the *active until hold* is a Kiro credit-rate / 429 hold rather
-/// than balance/quota exhaustion. Allocation must not fully exclude Kiro
-/// for those holds, but a longer quota/balance `provider_message` still
+/// Whether the *active until hold* is a Kiro credit-rate hold rather than
+/// balance/quota exhaustion. Allocation must not fully exclude Kiro for
+/// those holds, but a still-active quota/balance `provider_message` still
 /// blocks. Refusal text alone does not flip the row.
 pub(crate) fn is_kiro_credit_rate_entry(driver: &str, entry: &super::driver_exhaustion::DriverExhaustion) -> bool {
     is_kiro_concurrency_hold_text(driver, &entry.provider_message)
@@ -250,21 +247,25 @@ pub(crate) fn is_kiro_credit_rate_text(driver: &str, text: &str) -> bool {
     driver == DRIVER_SLUG_KIRO && boss_engine_driver::kiro::credit_rate_limit::is_credit_rate_limit(text)
 }
 
-fn is_kiro_http_429(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("http 429") || lower.contains("code 429") || lower.contains("status 429")
-}
-
 pub(crate) fn is_kiro_concurrency_hold_text(driver: &str, text: &str) -> bool {
-    is_kiro_credit_rate_text(driver, text) || (driver == DRIVER_SLUG_KIRO && is_kiro_http_429(text))
+    if driver != DRIVER_SLUG_KIRO {
+        return false;
+    }
+    if boss_engine_driver::kiro::credit_rate_limit::is_credit_rate_limit(text) {
+        return true;
+    }
+    matches!(
+        boss_engine_driver::KiroDriver::default().extract_provider_limit(text, 0),
+        Some(signal) if signal.kind == boss_engine_driver::ProviderLimitKind::RateLimit
+    )
 }
 
-/// Mid-session credit-rate text, a Kiro HTTP 429, or `CREDIT_CONSUMPTION_RATE_EXCEEDED`.
+/// Mid-session credit-rate text, a Kiro `RateLimit` signal, or
+/// `CREDIT_CONSUMPTION_RATE_EXCEEDED`. A `QuotaExhausted` signal that is
+/// not a credit-rate message is a quota hold even when it mentions 429.
 pub(crate) fn signals_kiro_concurrency_cap(driver: &str, signal: &boss_engine_driver::ProviderLimitSignal) -> bool {
-    driver == DRIVER_SLUG_KIRO
-        && (boss_engine_driver::kiro::credit_rate_limit::is_credit_rate_limit(&signal.provider_message)
-            || signal.kind == boss_engine_driver::ProviderLimitKind::RateLimit
-            || is_kiro_http_429(&signal.provider_message))
+    is_kiro_concurrency_hold_text(driver, &signal.provider_message)
+        || (driver == DRIVER_SLUG_KIRO && signal.kind == boss_engine_driver::ProviderLimitKind::RateLimit)
 }
 
 /// Successor launch time for a throttled Kiro attempt: provider retry/reset,
@@ -361,24 +362,6 @@ pub(crate) fn wait_for_headroom(split: Option<DriverTrafficSplit>, now: i64) -> 
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    /// Standalone wrapper around [`observe_in`]. Production paths call
-    /// `observe_in` inside the transaction that already holds the signal
-    /// (live refusal, exhaustion, or provider-limit requeue).
-    pub fn observe_kiro_credit_rate_limit(
-        &self,
-        execution_id: &str,
-        evidence: &str,
-        now: i64,
-    ) -> Result<KiroConcurrencyLimit> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let status = observe_in(&tx, execution_id, evidence, now)?;
-        let mut pending = PendingEvents::new();
-        super::driver_exhaustion::refresh_quota_waiters(&tx, &mut pending)?;
-        commit_and_publish(tx, pending, self.event_bus())?;
-        Ok(status)
-    }
-
     pub fn kiro_concurrency_status(&self) -> Result<Option<KiroConcurrencyLimit>> {
         let conn = self.connect()?;
         status(&conn, boss_engine_utils::epoch_time::now_epoch_secs())
@@ -432,6 +415,23 @@ mod aimd_tests {
         assert_eq!(stepped.next_increase_epoch_s, 1120);
         let lifted = recover(start, 1000 + 60 * 6, &config);
         assert!(lifted.is_none());
+    }
+
+    #[test]
+    fn partial_config_json_uses_defaults_for_omitted_fields() {
+        let quiet: KiroConcurrencyConfig = serde_json::from_str(r#"{"quiet_interval_secs":1800}"#).unwrap();
+        assert_eq!(
+            quiet,
+            KiroConcurrencyConfig {
+                quiet_interval_secs: 1800,
+                increase_step: DEFAULT_INCREASE_STEP,
+                decrease_step: DEFAULT_DECREASE_STEP,
+            }
+        );
+        let step: KiroConcurrencyConfig = serde_json::from_str(r#"{"decrease_step":2}"#).unwrap();
+        assert_eq!(step.decrease_step, 2);
+        assert_eq!(step.quiet_interval_secs, DEFAULT_QUIET_INTERVAL_SECS);
+        assert_eq!(step.increase_step, DEFAULT_INCREASE_STEP);
     }
 }
 

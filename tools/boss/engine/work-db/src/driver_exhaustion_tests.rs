@@ -2577,6 +2577,107 @@ fn kiro_credit_rate_refusal_does_not_hide_a_longer_balance_hold() {
 }
 
 #[test]
+fn kiro_quota_wording_with_http_429_still_blocks_allocation() {
+    let (_dir, db) = open_db();
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit {
+        kiro: 100,
+        ..boss_protocol::DriverTrafficSplit::new(0, 0, 0, 0)
+    })
+    .unwrap();
+    let observed = now();
+    let until = observed + 3600;
+    {
+        let conn = db.connect().unwrap();
+        record_exhaustion(
+            &conn,
+            "kiro",
+            "failed",
+            &ProviderLimitSignal {
+                kind: ProviderLimitKind::QuotaExhausted,
+                provider_message: "HTTP 429 quota exhausted".into(),
+                reset_epoch_s: Some(until),
+                retry_after_secs: None,
+            },
+            observed,
+        )
+        .unwrap();
+    }
+    assert_driver_held(&db, "kiro", until);
+    let availability = db.driver_availability().unwrap();
+    assert!(availability.blocked.iter().any(|block| block.driver == "kiro"));
+}
+
+#[test]
+fn kiro_monthly_limit_with_status_429_still_blocks_allocation() {
+    let (_dir, db) = open_db();
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit {
+        kiro: 100,
+        ..boss_protocol::DriverTrafficSplit::new(0, 0, 0, 0)
+    })
+    .unwrap();
+    let observed = now();
+    let until = observed + 2 * 3600;
+    {
+        let conn = db.connect().unwrap();
+        record_exhaustion(
+            &conn,
+            "kiro",
+            "failed",
+            &ProviderLimitSignal {
+                kind: ProviderLimitKind::QuotaExhausted,
+                provider_message: "request failed with status 429; monthly limit reached".into(),
+                reset_epoch_s: Some(until),
+                retry_after_secs: None,
+            },
+            observed,
+        )
+        .unwrap();
+    }
+    assert_driver_held(&db, "kiro", until);
+}
+
+#[test]
+fn shorter_balance_hold_survives_a_longer_credit_rate_refusal() {
+    let (_dir, db) = open_db();
+    db.set_driver_traffic_split(boss_protocol::DriverTrafficSplit {
+        kiro: 100,
+        ..boss_protocol::DriverTrafficSplit::new(0, 0, 0, 0)
+    })
+    .unwrap();
+    let observed = now();
+    {
+        let conn = db.connect().unwrap();
+        record_exhaustion(
+            &conn,
+            "kiro",
+            "failed",
+            &ProviderLimitSignal {
+                kind: ProviderLimitKind::QuotaExhausted,
+                provider_message: "insufficient credits".into(),
+                reset_epoch_s: None,
+                retry_after_secs: None,
+            },
+            observed,
+        )
+        .unwrap();
+    }
+    let balance_until = observed + DRIVER_REPROBE_SECS;
+    assert_driver_held(&db, "kiro", balance_until);
+    db.record_live_provider_refusal(
+        "kiro",
+        "live-worker",
+        boss_engine_driver::kiro::credit_rate_limit::MESSAGE,
+        observed + 3600,
+        observed,
+        true,
+    )
+    .unwrap();
+    let entry = &db.list_driver_exhaustion().unwrap()["kiro"];
+    assert!(entry.provider_message.contains("insufficient credits"));
+    assert_driver_held(&db, "kiro", observed + 3600);
+}
+
+#[test]
 fn fresh_exhaustion_with_a_stale_reset_still_blocks_dispatch() {
     let (_dir, db) = open_db();
     let conn = db.connect().unwrap();

@@ -3,7 +3,8 @@ use super::*;
 use std::collections::BTreeMap;
 
 use boss_engine_storage_values::dispatch_wait::{
-    DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION, DISPATCH_WAIT_REASON_DRIVER_QUOTA, DISPATCH_WAIT_REASON_KIRO_CONCURRENCY,
+    DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION, DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+    DISPATCH_WAIT_REASON_KIRO_CONCURRENCY, DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
 };
 
 /// Unknown resets are retried after fifteen minutes, never disabled indefinitely.
@@ -285,7 +286,7 @@ pub(crate) fn record_exhaustion(
     let reset_reported = longer.map_or(reset.is_some(), |old| old.reset_reported);
     let window_label = longer.and_then(|old| old.window_label.clone());
     let until = longer.map_or(refusal_until, |old| old.until_epoch_s);
-    let provider_message = preserved_non_credit_rate_hold(driver, longer, &signal.provider_message);
+    let provider_message = preserved_non_credit_rate_hold(driver, active_old, &signal.provider_message);
     entries.insert(
         driver.to_owned(),
         DriverExhaustion::builder()
@@ -306,11 +307,11 @@ pub(crate) fn record_exhaustion(
     store(conn, &entries)
 }
 
-/// Keep a longer balance/quota `provider_message` so a later credit-rate
+/// Keep an active balance/quota `provider_message` so a later credit-rate
 /// refusal cannot make [`super::kiro_concurrency::is_kiro_credit_rate_entry`]
-/// skip that hold.
-fn preserved_non_credit_rate_hold(driver: &str, longer: Option<&DriverExhaustion>, new_message: &str) -> String {
-    match longer {
+/// skip that hold, even when the credit-rate retry is the later deadline.
+fn preserved_non_credit_rate_hold(driver: &str, active: Option<&DriverExhaustion>, new_message: &str) -> String {
+    match active {
         Some(old)
             if !super::kiro_concurrency::is_kiro_concurrency_hold_text(driver, &old.provider_message)
                 && super::kiro_concurrency::is_kiro_concurrency_hold_text(driver, new_message) =>
@@ -341,7 +342,7 @@ pub(crate) fn record_hard_driver_refusal_in(
     let reset_reported = longer.map_or(reset.is_some(), |old| old.reset_reported);
     let window_label = longer.and_then(|old| old.window_label.clone());
     let until = longer.map_or(refusal_until, |old| old.until_epoch_s);
-    let provider_message = preserved_non_credit_rate_hold(driver, longer, &refusal.reason);
+    let provider_message = preserved_non_credit_rate_hold(driver, active_old, &refusal.reason);
     entries.insert(
         driver.to_owned(),
         DriverExhaustion::builder()
@@ -791,6 +792,15 @@ pub(crate) fn link_provider_resume(
             Err(err) if err.is::<DriverAllocationWait>() || err.is::<DriverAllocationRefused>() => {}
             Err(err) => return Err(err),
         }
+        if let Some(decision) = super::driver_allocation::get_execution_driver_decision_conn(conn, id)?
+            && decision.driver.as_deref().is_some_and(|allocated| allocated != driver)
+        {
+            conn.execute(
+                "UPDATE work_executions SET dispatch_not_before=NULL, dispatch_not_before_source=NULL,
+                 dispatch_wait_reason=NULL WHERE id=?1 AND dispatch_not_before_source=?2",
+                params![id, DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT],
+            )?;
+        }
     }
     Ok(())
 }
@@ -895,6 +905,19 @@ pub(crate) fn park_allocation(conn: &Connection, id: &str, wait: &DriverAllocati
         [id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
+    if current_source.as_deref() == Some(DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT)
+        && let Some(existing) = current_until.as_deref().and_then(|value| value.parse::<i64>().ok())
+        && existing > now
+    {
+        if status == "claimed" {
+            conn.execute(
+                "UPDATE work_executions SET status='ready' WHERE id=?1 AND status='claimed'",
+                [id],
+            )?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
     let mut until = wait.until_epoch_s.to_string();
     if wait.deadline_rolls()
         && current_source.as_deref() == Some(source)
