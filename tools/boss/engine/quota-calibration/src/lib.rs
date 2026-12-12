@@ -298,6 +298,7 @@ fn calibrate_series(driver: &str, intervals: &[&DriverQuotaHistoryInterval]) -> 
             .maybe_limit_id(allowance.limit_id.clone())
             .maybe_limit_label(allowance.limit_label.clone())
             .maybe_model_group(allowance.model_group.clone())
+            .is_summary(allowance.is_summary)
             .status(QuotaCalibrationStatus::NotCalibrated)
             .reasons(reasons)
             .weights(
@@ -464,6 +465,7 @@ fn calibrate_series(driver: &str, intervals: &[&DriverQuotaHistoryInterval]) -> 
         .maybe_limit_id(allowance.limit_id.clone())
         .maybe_limit_label(allowance.limit_label.clone())
         .maybe_model_group(allowance.model_group.clone())
+        .is_summary(allowance.is_summary)
         .status(if calibrated {
             QuotaCalibrationStatus::Calibrated
         } else {

@@ -957,6 +957,92 @@ fn quota_share_lines_print_each_allowance_and_never_a_total() {
 }
 
 #[test]
+fn quota_share_lines_name_model_groups_and_disambiguate_colliding_labels() {
+    let claude_all = boss_protocol::QuotaShareLine::builder()
+        .driver("claude")
+        .covers_all_models(true)
+        .limit_id("weekly:all")
+        .limit_label("Current week (all models)")
+        .model_group("all models")
+        .percent_per_merged_family(1.0)
+        .build();
+    let claude_sonnet = boss_protocol::QuotaShareLine::builder()
+        .driver("claude")
+        .limit_id("weekly:sonnet")
+        .limit_label("Current week (Sonnet)")
+        .model_group("Sonnet")
+        .percent_per_merged_family(2.0)
+        .build();
+    let codex_primary = boss_protocol::QuotaShareLine::builder()
+        .driver("codex")
+        .limit_id("codex:primary")
+        .limit_label("secondary")
+        .model_group("codex")
+        .percent_per_merged_family(0.5)
+        .build();
+    let codex_spark = boss_protocol::QuotaShareLine::builder()
+        .driver("codex")
+        .limit_id("codex-spark:secondary")
+        .limit_label("secondary")
+        .model_group("codex-spark")
+        .percent_per_merged_family(0.25)
+        .build();
+    let report = boss_protocol::ExperimentOutcomesReport {
+        master_switch_on: true,
+        experiments: vec![],
+        outcomes: boss_protocol::ExperimentOutcomes::builder()
+            .experiment("quota_labels")
+            .arms(vec![
+                quota_arm(
+                    "treatment",
+                    vec![claude_all, claude_sonnet, codex_primary, codex_spark],
+                    None,
+                ),
+                quota_arm("control", Vec::new(), None),
+            ])
+            .comparable(true)
+            .min_comparable_families(15)
+            .quota_share_deltas(vec![
+                boss_protocol::QuotaShareDelta::builder()
+                    .driver("codex")
+                    .limit_id("codex:primary")
+                    .limit_label("secondary")
+                    .model_group("codex")
+                    .percent_per_merged_family(0.25)
+                    .build(),
+            ])
+            .build(),
+    };
+    let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    assert!(
+        text.contains("estimated % of claude weekly quota per merged family (Current week (all models)): 1.00"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("model group: all models"),
+        "the all-models allowance must not be labelled as model-scoped:\n{text}"
+    );
+    assert!(
+        text.contains(
+            "estimated % of claude weekly quota per merged family (Current week (Sonnet)) \
+             [model group: Sonnet; weights average over the driver's model mix]: 2.00"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("estimated % of codex weekly quota per merged family (codex:primary) "),
+        "colliding labels must fall back to the limit id:\n{text}"
+    );
+    assert!(
+        text.contains(
+            "(codex:primary) [model group: codex; weights average over the driver's model mix] \
+             (treatment - control): 0.250"
+        ),
+        "the delta must carry the same model-group scope:\n{text}"
+    );
+}
+
+#[test]
 fn quota_share_lines_print_not_calibrated_and_kiro_states() {
     let refused = boss_protocol::QuotaShareLine::builder()
         .driver("claude")

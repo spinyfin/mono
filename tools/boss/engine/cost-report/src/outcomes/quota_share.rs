@@ -81,13 +81,14 @@ pub(super) fn deltas(
         let c = control.per_family(&driver);
         let delta_tokens = std::array::from_fn(|i| t[i] - c[i]);
         let series = weekly_series(calibration, &driver, limit_id.as_deref());
-        deltas.push(line_from_series(
-            &driver,
-            series,
-            calibration,
-            calibration.and_then(|report| report.fitted_at_epoch_s),
-            delta_tokens,
-        ));
+        let fitted_at = calibration.and_then(|report| report.fitted_at_epoch_s);
+        let treatment_line = line_from_series(&driver, series, calibration, fitted_at, t);
+        let control_line = line_from_series(&driver, series, calibration, fitted_at, c);
+        let mut line = line_from_series(&driver, series, calibration, fitted_at, delta_tokens);
+        if let Some(reason) = delta_refusal(&treatment, &control, &treatment_line, &control_line) {
+            line = without_estimate(line, reason);
+        }
+        deltas.push(line);
     }
     deltas.sort_by(|a, b| {
         driver_order(&a.driver)
@@ -99,6 +100,39 @@ pub(super) fn deltas(
         deltas.into_iter().map(into_delta).collect(),
         kiro_delta(&treatment, &control, kiro),
     )
+}
+
+fn delta_refusal(
+    treatment: &ArmUsage,
+    control: &ArmUsage,
+    treatment_line: &QuotaShareLine,
+    control_line: &QuotaShareLine,
+) -> Option<String> {
+    match (treatment.merged_families, control.merged_families) {
+        (0, 0) => return Some("both arms have no merged families".to_owned()),
+        (0, _) => return Some("the treatment arm has no merged families".to_owned()),
+        (_, 0) => return Some("the control arm has no merged families".to_owned()),
+        _ => {}
+    }
+    match (
+        treatment_line.not_calibrated_reason.as_deref(),
+        control_line.not_calibrated_reason.as_deref(),
+    ) {
+        (None, None) => None,
+        (Some(treatment), Some(control)) if treatment == control => Some(treatment.to_owned()),
+        (Some(treatment), Some(control)) => Some(format!("treatment: {treatment}; control: {control}")),
+        (Some(treatment), None) => Some(format!("treatment: {treatment}")),
+        (None, Some(control)) => Some(format!("control: {control}")),
+    }
+}
+
+/// A delta must not carry a number when either arm's own line had to refuse
+/// one, even if the signed token difference would pass the fit's checks.
+fn without_estimate(mut line: QuotaShareLine, reason: String) -> QuotaShareLine {
+    line.percent_per_merged_family = None;
+    line.standard_error = None;
+    line.not_calibrated_reason = Some(reason);
+    line
 }
 
 fn usage(merged: &[&FamilyOutcomeRecord]) -> ArmUsage {
@@ -147,27 +181,16 @@ fn accumulate_run(usage: &mut ArmUsage, run: &CostRunRecord) {
 
 fn share_lines(usage: &ArmUsage, calibration: Option<&QuotaCalibrationReport>) -> Vec<QuotaShareLine> {
     let fitted_at = calibration.and_then(|report| report.fitted_at_epoch_s);
-    let mut drivers: BTreeSet<String> = usage.tokens.keys().cloned().collect();
-    if let Some(report) = calibration {
-        for series in &report.series {
-            if series.window == DriverQuotaWindow::Weekly && series.limit_id.is_some() {
-                drivers.insert(series.driver.clone());
-            }
-        }
-    }
-    // Only drivers that actually ran in this arm, plus those with a weekly
-    // series when they ran. Drivers with no tokens in the arm stay out.
-    drivers.retain(|driver| usage.tokens.contains_key(driver));
     let mut lines = Vec::new();
-    for driver in drivers {
-        let weekly = weekly_series_for_driver(calibration, &driver);
-        let tokens = usage.per_family(&driver);
+    for driver in usage.tokens.keys() {
+        let weekly = weekly_series_for_driver(calibration, driver);
+        let tokens = usage.per_family(driver);
         if weekly.is_empty() {
-            lines.push(uncalibrated_driver_line(&driver, calibration, fitted_at));
+            lines.push(uncalibrated_driver_line(driver, calibration, fitted_at));
             continue;
         }
         for series in weekly {
-            lines.push(line_from_series(&driver, Some(series), calibration, fitted_at, tokens));
+            lines.push(line_from_series(driver, Some(series), calibration, fitted_at, tokens));
         }
     }
     lines.sort_by(|a, b| {
@@ -193,13 +216,13 @@ fn weekly_series_for_driver<'a>(
             series.driver == driver && series.window == DriverQuotaWindow::Weekly && series.limit_id.is_some()
         })
         .collect();
-    // Lead with the series the provider did not scope to a model group.
-    // Do not match labels such as "all models": Claude stores that as
-    // Some("all models"), which is still a named group.
+    // Lead with the allowance the provider selected as the reading's summary:
+    // for Claude that is the all-models week, for Codex the whole-plan
+    // allowance. The mark was recorded by the provider parser, so it does
+    // not depend on label wording or on the absence of a model group.
     series.sort_by(|a, b| {
-        a.model_group
-            .is_some()
-            .cmp(&b.model_group.is_some())
+        b.is_summary
+            .cmp(&a.is_summary)
             .then_with(|| a.limit_id.cmp(&b.limit_id))
     });
     series
@@ -253,7 +276,7 @@ fn line_from_series(
     let Some(series) = series else {
         return uncalibrated_driver_line(driver, calibration, fitted_at);
     };
-    let covers_all_models = series.model_group.is_none();
+    let covers_all_models = series.is_summary;
     let builder = QuotaShareLine::builder()
         .driver(driver)
         .covers_all_models(covers_all_models)
@@ -268,7 +291,7 @@ fn line_from_series(
         let reason = series
             .reasons
             .first()
-            .map(|reason| format!("{}: {}", refusal_kind_label(reason.kind), reason.detail))
+            .map(|reason| format!("{}: {}", reason.kind.label(), reason.detail))
             .unwrap_or_else(|| "not calibrated".to_owned());
         return builder.not_calibrated_reason(reason).build();
     }
@@ -311,6 +334,12 @@ fn estimate(series: &boss_protocol::QuotaSeriesCalibration, tokens_per_family: [
     let mut weights = [0.0; 4];
     for (index, class) in QuotaTokenClass::ALL.iter().enumerate() {
         let Some(weight) = series.weights.iter().find(|weight| weight.class == *class) else {
+            if tokens_per_family[index] > 0.0 {
+                return Estimate::NotCalibrated {
+                    reason: format!("{} has no stored weight", class.as_str()),
+                    excluded_classes: excluded,
+                };
+            }
             continue;
         };
         match weight.status {
@@ -418,13 +447,64 @@ fn kiro_delta(treatment: &ArmUsage, control: &ArmUsage, kiro: Option<&KiroCredit
     if treatment.kiro_runs == 0 && control.kiro_runs == 0 {
         return None;
     }
+    match (treatment.merged_families, control.merged_families) {
+        (0, 0) => {
+            return Some(
+                KiroQuotaShareDelta::builder()
+                    .not_comparable_reason("both arms have no merged families".to_owned())
+                    .build(),
+            );
+        }
+        (0, _) => {
+            return Some(
+                KiroQuotaShareDelta::builder()
+                    .not_comparable_reason("the treatment arm has no merged families".to_owned())
+                    .build(),
+            );
+        }
+        (_, 0) => {
+            return Some(
+                KiroQuotaShareDelta::builder()
+                    .not_comparable_reason("the control arm has no merged families".to_owned())
+                    .build(),
+            );
+        }
+        _ => {}
+    }
+    // A difference of two credit floors is not itself a floor: when the
+    // control is incomplete the difference is an upper bound, and when both
+    // are incomplete it has no direction. Keep the per-arm lower bounds, but
+    // withhold the delta rather than label a number with the wrong bound.
+    match (treatment.kiro_missing_main, control.kiro_missing_main) {
+        (true, true) => {
+            return Some(
+                KiroQuotaShareDelta::builder()
+                    .not_comparable_reason("both arms have Kiro runs without recorded main credits".to_owned())
+                    .build(),
+            );
+        }
+        (true, false) => {
+            return Some(
+                KiroQuotaShareDelta::builder()
+                    .not_comparable_reason("the treatment arm has Kiro runs without recorded main credits".to_owned())
+                    .build(),
+            );
+        }
+        (false, true) => {
+            return Some(
+                KiroQuotaShareDelta::builder()
+                    .not_comparable_reason("the control arm has Kiro runs without recorded main credits".to_owned())
+                    .build(),
+            );
+        }
+        (false, false) => {}
+    }
     let Some(credits) = kiro
         .and_then(|pool| pool.allowance_credits)
         .filter(|credits| *credits > 0.0 && credits.is_finite())
     else {
         return Some(
             KiroQuotaShareDelta::builder()
-                .lower_bound(treatment.kiro_missing_main || control.kiro_missing_main)
                 .not_comparable_reason("allowance not set".to_owned())
                 .build(),
         );
@@ -432,7 +512,6 @@ fn kiro_delta(treatment: &ArmUsage, control: &ArmUsage, kiro: Option<&KiroCredit
     let percent = (treatment.kiro_main_per_family() - control.kiro_main_per_family()) / credits * 100.0;
     Some(
         KiroQuotaShareDelta::builder()
-            .lower_bound(treatment.kiro_missing_main || control.kiro_missing_main)
             .percent_per_merged_family(percent)
             .build(),
     )
@@ -442,21 +521,6 @@ fn driver_order(driver: &str) -> (usize, &str) {
     match DRIVER_QUOTA_ORDER.iter().position(|slug| *slug == driver) {
         Some(index) => (index, driver),
         None => (DRIVER_QUOTA_ORDER.len(), driver),
-    }
-}
-
-fn refusal_kind_label(kind: boss_protocol::QuotaRefusalKind) -> &'static str {
-    use boss_protocol::QuotaRefusalKind::*;
-    match kind {
-        NoUsableIntervals => "no usable intervals",
-        NoBossTokens => "no engine tokens",
-        TooFewSamples => "too few samples",
-        TooLittleMovement => "too little movement",
-        ReadingsTooCoarse => "readings too coarse",
-        NotCumulative => "quota not cumulative",
-        PoorFit => "poor fit",
-        Contaminated => "too much outside usage",
-        ClassesNotSeparable => "classes not separable",
     }
 }
 
@@ -558,6 +622,7 @@ mod tests {
         limit_id: &str,
         limit_label: &str,
         model_group: Option<&str>,
+        is_summary: bool,
         weights: Vec<QuotaClassWeight>,
         covariance: Option<QuotaWeightCovariance>,
     ) -> QuotaSeriesCalibration {
@@ -567,6 +632,7 @@ mod tests {
             .limit_id(limit_id)
             .limit_label(limit_label)
             .maybe_model_group(model_group.map(str::to_owned))
+            .is_summary(is_summary)
             .status(QuotaCalibrationStatus::Calibrated)
             .weights(weights)
             .maybe_covariance(covariance)
@@ -631,7 +697,8 @@ mod tests {
             "claude",
             "weekly:all",
             "Current week (all models)",
-            None,
+            Some("all models"),
+            true,
             weights,
             Some(covariance),
         )]);
@@ -661,7 +728,8 @@ mod tests {
             "claude",
             "weekly:all",
             "Current week (all models)",
-            None,
+            Some("all models"),
+            true,
             all_weights([1.0, 1.0, 1.0, 1.0]),
             None,
         );
@@ -670,6 +738,7 @@ mod tests {
             "weekly:sonnet",
             "Current week (Sonnet)",
             Some("Sonnet"),
+            false,
             all_weights([2.0, 2.0, 2.0, 2.0]),
             None,
         );
@@ -696,7 +765,8 @@ mod tests {
             "claude",
             "weekly:all",
             "Current week (all models)",
-            None,
+            Some("all models"),
+            true,
             all_weights([1.0, 1.0, 1.0, 1.0]),
             None,
         );
@@ -713,7 +783,8 @@ mod tests {
             "codex",
             "codex:primary",
             "primary",
-            None,
+            Some("codex"),
+            true,
             vec![
                 identified(QuotaTokenClass::Input, 1.0),
                 identified(QuotaTokenClass::Output, 1.0),
@@ -838,7 +909,8 @@ mod tests {
             "claude",
             "weekly:all",
             "Current week (all models)",
-            None,
+            Some("all models"),
+            true,
             all_weights([1.0, 0.0, 0.0, 0.0]),
             None,
         );
@@ -846,7 +918,8 @@ mod tests {
             "agy",
             "agy:week",
             "Gemini Models week",
-            None,
+            Some("Gemini Models"),
+            true,
             all_weights([3.0, 0.0, 0.0, 0.0]),
             None,
         );
@@ -854,7 +927,8 @@ mod tests {
             "agy-3p",
             "agy-3p:week",
             "3p week",
-            None,
+            Some("3p"),
+            true,
             all_weights([5.0, 0.0, 0.0, 0.0]),
             None,
         );
@@ -889,7 +963,8 @@ mod tests {
             "claude",
             "weekly:all",
             "Current week (all models)",
-            None,
+            Some("all models"),
+            true,
             vec![
                 identified(QuotaTokenClass::Input, 1.0),
                 identified(QuotaTokenClass::Output, 2.0),
@@ -914,12 +989,187 @@ mod tests {
     }
 
     #[test]
+    fn delta_refuses_when_either_arm_has_tokens_the_fit_does_not_support() {
+        let calibration = report(vec![weekly(
+            "claude",
+            "weekly:all",
+            "Current week (all models)",
+            Some("all models"),
+            true,
+            vec![
+                identified(QuotaTokenClass::Input, 1.0),
+                identified(QuotaTokenClass::Output, 1.0),
+                class_status(QuotaTokenClass::CacheCreation, QuotaClassWeightStatus::NoTokens),
+                identified(QuotaTokenClass::CacheRead, 1.0),
+            ],
+            None,
+        )]);
+        let treatment = [family("t", vec![run("t", "claude", 1_000_000, 0, Some(0), 0)])];
+        let control = [family("c", vec![run("c", "claude", 1_000_000, 0, Some(50_000), 0)])];
+        let (delta_lines, _) = deltas(
+            treatment.iter().collect(),
+            control.iter().collect(),
+            Some(&calibration),
+            None,
+        );
+        assert_eq!(delta_lines.len(), 1);
+        assert!(delta_lines[0].percent_per_merged_family.is_none(), "{delta_lines:#?}");
+        assert!(delta_lines[0].standard_error.is_none(), "{delta_lines:#?}");
+        let reason = delta_lines[0].not_calibrated_reason.as_deref().unwrap();
+        assert!(
+            reason.contains("control") && reason.contains("cache_creation"),
+            "{reason}"
+        );
+
+        let both = [family("b", vec![run("b", "claude", 1_000_000, 0, Some(50_000), 0)])];
+        let (delta_lines, _) = deltas(both.iter().collect(), both.iter().collect(), Some(&calibration), None);
+        assert_eq!(delta_lines.len(), 1);
+        assert!(delta_lines[0].percent_per_merged_family.is_none(), "{delta_lines:#?}");
+        assert!(delta_lines[0].standard_error.is_none(), "{delta_lines:#?}");
+        assert!(
+            delta_lines[0]
+                .not_calibrated_reason
+                .as_deref()
+                .unwrap()
+                .contains("cache_creation"),
+            "{delta_lines:#?}"
+        );
+    }
+
+    #[test]
+    fn deltas_require_merged_families_in_both_arms_but_not_driver_tokens() {
+        let calibration = report(vec![weekly(
+            "claude",
+            "weekly:all",
+            "Current week (all models)",
+            Some("all models"),
+            true,
+            all_weights([1.0, 0.0, 0.0, 0.0]),
+            None,
+        )]);
+        let treatment = [family("t", vec![run("t", "claude", 1_000_000, 0, Some(0), 0)])];
+        let empty: Vec<FamilyOutcomeRecord> = Vec::new();
+        let (delta_lines, _) = deltas(
+            treatment.iter().collect(),
+            empty.iter().collect(),
+            Some(&calibration),
+            None,
+        );
+        let claude = delta_lines.iter().find(|line| line.driver == "claude").unwrap();
+        assert!(claude.percent_per_merged_family.is_none(), "{claude:?}");
+        assert!(claude.standard_error.is_none(), "{claude:?}");
+        assert_eq!(
+            claude.not_calibrated_reason.as_deref(),
+            Some("the control arm has no merged families")
+        );
+
+        // A driver absent from a nonempty cohort spent zero, which is a
+        // measured usage rather than a missing denominator.
+        let control = [family("c", vec![run("c", "codex", 1_000_000, 0, Some(0), 0)])];
+        let (delta_lines, _) = deltas(
+            treatment.iter().collect(),
+            control.iter().collect(),
+            Some(&calibration),
+            None,
+        );
+        let claude = delta_lines.iter().find(|line| line.driver == "claude").unwrap();
+        assert_eq!(claude.percent_per_merged_family, Some(1.0), "{claude:?}");
+        assert!(claude.not_calibrated_reason.is_none(), "{claude:?}");
+    }
+
+    #[test]
+    fn kiro_delta_with_missing_credits_is_not_a_lower_bound() {
+        let pool = KiroCreditPool::builder()
+            .allowance_credits(1_000.0)
+            .allowance_source(KiroAllowanceSource::ProviderReport)
+            .billing_period_days(30)
+            .since_epoch_s(0)
+            .until_epoch_s(1)
+            .build();
+        let complete = [family("a", vec![kiro_run("a", Some(10.0))])];
+        let missing = [family("b", vec![kiro_run("b", None)])];
+        let delta = kiro_delta(
+            &usage(&complete.iter().collect::<Vec<_>>()),
+            &usage(&missing.iter().collect::<Vec<_>>()),
+            Some(&pool),
+        )
+        .unwrap();
+        assert!(delta.percent_per_merged_family.is_none(), "{delta:?}");
+        assert!(!delta.lower_bound, "{delta:?}");
+        assert!(
+            delta.not_comparable_reason.as_deref().unwrap().contains("control"),
+            "{delta:?}"
+        );
+
+        let delta = kiro_delta(
+            &usage(&missing.iter().collect::<Vec<_>>()),
+            &usage(&missing.iter().collect::<Vec<_>>()),
+            Some(&pool),
+        )
+        .unwrap();
+        assert!(delta.percent_per_merged_family.is_none(), "{delta:?}");
+        assert!(!delta.lower_bound, "{delta:?}");
+
+        // No Kiro runs in a nonempty arm is zero usage, not a missing bound.
+        let non_kiro = [family("c", vec![run("c", "claude", 1_000_000, 0, Some(0), 0)])];
+        let delta = kiro_delta(
+            &usage(&complete.iter().collect::<Vec<_>>()),
+            &usage(&non_kiro.iter().collect::<Vec<_>>()),
+            Some(&pool),
+        )
+        .unwrap();
+        assert_eq!(delta.percent_per_merged_family, Some(1.0), "{delta:?}");
+        assert!(!delta.lower_bound, "{delta:?}");
+
+        // An arm with no merged families has no denominator at all.
+        let empty: Vec<FamilyOutcomeRecord> = Vec::new();
+        let delta = kiro_delta(
+            &usage(&complete.iter().collect::<Vec<_>>()),
+            &usage(&empty.iter().collect::<Vec<_>>()),
+            Some(&pool),
+        )
+        .unwrap();
+        assert!(delta.percent_per_merged_family.is_none(), "{delta:?}");
+        assert_eq!(
+            delta.not_comparable_reason.as_deref(),
+            Some("the control arm has no merged families")
+        );
+    }
+
+    #[test]
+    fn a_class_with_no_stored_weight_is_not_silently_dropped() {
+        let calibration = report(vec![weekly(
+            "claude",
+            "weekly:all",
+            "Current week (all models)",
+            Some("all models"),
+            true,
+            vec![
+                identified(QuotaTokenClass::Input, 1.0),
+                identified(QuotaTokenClass::Output, 1.0),
+                identified(QuotaTokenClass::CacheRead, 1.0),
+            ],
+            None,
+        )]);
+        let families = [family("a", vec![run("a", "claude", 1_000_000, 0, Some(50_000), 0)])];
+        let (lines, _) = for_arm(families.iter().collect(), Some(&calibration), None);
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(lines[0].percent_per_merged_family.is_none(), "{lines:#?}");
+        assert!(lines[0].standard_error.is_none(), "{lines:#?}");
+        assert_eq!(
+            lines[0].not_calibrated_reason.as_deref(),
+            Some("cache_creation has no stored weight")
+        );
+    }
+
+    #[test]
     fn grouping_follows_the_run_driver_not_the_first_launch() {
         let calibration = report(vec![weekly(
             "codex",
             "codex:primary",
             "primary",
-            None,
+            Some("codex"),
+            true,
             all_weights([1.0, 0.0, 0.0, 0.0]),
             None,
         )]);

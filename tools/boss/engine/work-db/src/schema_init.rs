@@ -1394,12 +1394,16 @@ mod floor_tests {
                 Box::new(|c| super::super::quota_token_captures::migrate_usage_updated_at(c).unwrap()),
             ),
             (
+                super::super::driver_quota_history::WINDOWS_MIGRATION_ID,
+                Box::new(|c| super::super::driver_quota_history::migrate_windows(c).unwrap()),
+            ),
+            (
                 super::super::driver_quota_history::MIGRATION_ID,
                 Box::new(|c| super::super::driver_quota_history::migrate(c).unwrap()),
             ),
             (
-                super::super::driver_quota_history::WINDOWS_MIGRATION_ID,
-                Box::new(|c| super::super::driver_quota_history::migrate_windows(c).unwrap()),
+                super::super::driver_quota_history::SUMMARY_MIGRATION_ID,
+                Box::new(|c| super::super::driver_quota_history::migrate_window_summary(c).unwrap()),
             ),
             (
                 "20261118_1200_execution_force_launched",

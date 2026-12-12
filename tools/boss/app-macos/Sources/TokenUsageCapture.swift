@@ -305,7 +305,7 @@ enum TokenUsageCapture {
                         : ExperimentComparisonBuilder.previewSnapshotForDeltaColors(),
                     loading: false,
                     connected: true,
-                    initialSplitByDriver: false,
+                    initialSplitByDriver: true,
                     onDrillDown: { _, _ in },
                     onJumpToOverTime: { _ in }
                 )

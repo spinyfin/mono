@@ -1328,6 +1328,53 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertEqual(unset[0].delta?.annotation, "allowance not set")
     }
 
+    func testQuotaShareRowsDisambiguateCollidingLabelsAndShowModelGroups() {
+        let treatment = ArmOutcomes(
+            arm: "treatment",
+            outcomes: FamilyOutcomeMetrics.empty,
+            byDriver: [],
+            quotaShare: [
+                QuotaShareLine(
+                    driver: "codex",
+                    limitId: "codex:primary",
+                    limitLabel: "secondary",
+                    modelGroup: "codex",
+                    percentPerMergedFamily: 0.5
+                ),
+                QuotaShareLine(
+                    driver: "codex",
+                    limitId: "codex-spark:secondary",
+                    limitLabel: "secondary",
+                    modelGroup: "codex-spark",
+                    percentPerMergedFamily: 0.25
+                ),
+            ]
+        )
+        let rows = ExperimentComparisonBuilder.buildQuotaShareRows(
+            treatment: treatment,
+            control: nil,
+            deltas: [
+                QuotaShareDelta(
+                    driver: "codex",
+                    limitId: "codex:primary",
+                    limitLabel: "secondary",
+                    modelGroup: "codex",
+                    percentPerMergedFamily: 0.25
+                )
+            ],
+            kiroDelta: nil
+        )
+        XCTAssertEqual(rows.map(\.id), [
+            "quota-codex-codex:primary",
+            "quota-codex-codex-spark:secondary",
+        ])
+        XCTAssertTrue(rows[0].metric.contains("(codex:primary)"), rows[0].metric)
+        XCTAssertTrue(rows[0].metric.contains("model group: codex;"), rows[0].metric)
+        XCTAssertTrue(rows[1].metric.contains("(codex-spark:secondary)"), rows[1].metric)
+        XCTAssertTrue(rows[1].metric.contains("model group: codex-spark;"), rows[1].metric)
+        XCTAssertEqual(rows[0].delta?.annotation?.contains("model group: codex"), true)
+    }
+
     func testCaptureScenesParseExperimentScenes() {
         XCTAssertEqual(
             TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage-scene=experiments"]),

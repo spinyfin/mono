@@ -110,6 +110,25 @@ pub enum QuotaRefusalKind {
     ClassesNotSeparable,
 }
 
+impl QuotaRefusalKind {
+    /// One short phrase for a readout. Both the stored report and the
+    /// experiment readouts use this wording so the same refusal reads the
+    /// same on every surface.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoUsableIntervals => "no usable intervals",
+            Self::NoBossTokens => "no engine tokens",
+            Self::TooFewSamples => "too few samples",
+            Self::TooLittleMovement => "too little quota movement",
+            Self::ReadingsTooCoarse => "readings too coarse",
+            Self::NotCumulative => "quota not cumulative",
+            Self::PoorFit => "poor fit",
+            Self::Contaminated => "too much usage outside Boss",
+            Self::ClassesNotSeparable => "token classes not separable",
+        }
+    }
+}
+
 /// One reason a series is not calibrated, with the numbers behind it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaCalibrationRefusal {
@@ -305,6 +324,14 @@ pub struct QuotaSeriesCalibration {
     /// that only some models draw on they are an average over that mix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_group: Option<String>,
+    /// True when this allowance was the provider parser's summary window for
+    /// the reading, which for Claude and Codex is the whole-plan allowance.
+    /// The readout uses this provider-derived mark to lead with the
+    /// all-models allowance; it never infers the mark from the label or from
+    /// a missing model group.
+    #[serde(default)]
+    #[builder(default)]
+    pub is_summary: bool,
     pub status: QuotaCalibrationStatus,
     /// Why the series is not calibrated; empty when it is.
     #[serde(default)]

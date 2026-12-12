@@ -69,6 +69,16 @@ impl<'a> WindowPoint<'a> {
             Self::Summary(_) => None,
         }
     }
+
+    fn is_summary(self) -> bool {
+        match self {
+            Self::Limit(limit) => limit.is_summary,
+            // Legacy summary-only snapshots are the driver's headline
+            // figure, so they keep the all-models behaviour they had before
+            // per-window limits were stored.
+            Self::Summary(_) => true,
+        }
+    }
 }
 
 /// Pair consecutive successful quota readings per driver and allowance window,
@@ -143,6 +153,7 @@ pub fn build_quota_history(
                         .maybe_limit_id(point.limit_id())
                         .maybe_limit_label(point.limit_label())
                         .maybe_model_group(point.model_group())
+                        .is_summary(point.is_summary())
                         .tokens_unknown(tokens_unknown)
                         .crossed_reset(crossed_reset(start_point, point, sample.observed_at_epoch_s))
                         .by_model(finish_buckets(by_model))

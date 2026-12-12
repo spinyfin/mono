@@ -2,6 +2,8 @@
 //! then token classes, with unpriced-run notes and treatment-minus-control
 //! deltas.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use boss_protocol::{KiroAllowanceSource, KiroQuotaShare, KiroQuotaShareDelta, QuotaShareDelta, QuotaShareLine};
 
 use super::experiment_health;
@@ -100,6 +102,7 @@ pub(super) fn experiment_outcome_lines(
     if let Some(health) = &outcomes.health {
         lines.extend(experiment_health::lines(health, tz));
     }
+    let colliding_labels = colliding_allowance_labels(outcomes);
     for arm in &outcomes.arms {
         lines.push(format!(
             "  {}",
@@ -125,7 +128,7 @@ pub(super) fn experiment_outcome_lines(
             lines.push(format!("    {stages}"));
         }
         for line in &arm.quota_share {
-            lines.push(format!("    {}", quota_share_line(line, tz)));
+            lines.push(format!("    {}", quota_share_line(line, tz, &colliding_labels)));
         }
         if let Some(kiro) = &arm.kiro_quota_share {
             lines.push(format!("    {}", kiro_quota_share_line(kiro)));
@@ -186,7 +189,7 @@ pub(super) fn experiment_outcome_lines(
             lines.push(format!("  Not comparable: {reason}."));
         }
         for line in &outcomes.quota_share_deltas {
-            lines.push(format!("  {}", quota_share_delta_line(line)));
+            lines.push(format!("  {}", quota_share_delta_line(line, &colliding_labels)));
         }
         if let Some(kiro) = &outcomes.kiro_quota_share_delta {
             lines.push(format!("  {}", kiro_quota_share_delta_line(kiro)));
@@ -754,11 +757,16 @@ fn format_optional_pp_delta(value: Option<f64>) -> String {
     }
 }
 
-fn quota_share_line(line: &QuotaShareLine, tz: &DisplayTz) -> String {
+fn quota_share_line(line: &QuotaShareLine, tz: &DisplayTz, colliding_labels: &BTreeSet<(String, String)>) -> String {
     let mut text = format!(
-        "estimated % of {} weekly quota per merged family{}: {}",
+        "estimated % of {} weekly quota per merged family{}{}: {}",
         line.driver,
-        allowance_suffix(line.limit_label.as_deref()),
+        allowance_suffix(
+            line.limit_label.as_deref(),
+            line.limit_id.as_deref(),
+            label_collides(&line.driver, line.limit_label.as_deref(), colliding_labels),
+        ),
+        model_scope_note(line.covers_all_models, line.model_group.as_deref()),
         quota_share_value(
             line.percent_per_merged_family,
             line.standard_error,
@@ -778,11 +786,16 @@ fn quota_share_line(line: &QuotaShareLine, tz: &DisplayTz) -> String {
     text
 }
 
-fn quota_share_delta_line(line: &QuotaShareDelta) -> String {
+fn quota_share_delta_line(line: &QuotaShareDelta, colliding_labels: &BTreeSet<(String, String)>) -> String {
     let mut text = format!(
-        "estimated % of {} weekly quota per merged family{} (treatment - control): {}",
+        "estimated % of {} weekly quota per merged family{}{} (treatment - control): {}",
         line.driver,
-        allowance_suffix(line.limit_label.as_deref()),
+        allowance_suffix(
+            line.limit_label.as_deref(),
+            line.limit_id.as_deref(),
+            label_collides(&line.driver, line.limit_label.as_deref(), colliding_labels),
+        ),
+        model_scope_note(line.covers_all_models, line.model_group.as_deref()),
         quota_share_value(
             line.percent_per_merged_family,
             line.standard_error,
@@ -830,11 +843,58 @@ fn kiro_quota_share_delta_line(delta: &KiroQuotaShareDelta) -> String {
     text
 }
 
-fn allowance_suffix(label: Option<&str>) -> String {
-    match label {
-        Some(label) if !label.is_empty() => format!(" ({label})"),
-        _ => String::new(),
+fn allowance_suffix(label: Option<&str>, limit_id: Option<&str>, collides: bool) -> String {
+    let label = label.filter(|label| !label.is_empty());
+    if collides && let Some(limit_id) = limit_id.filter(|limit_id| !limit_id.is_empty()) {
+        return format!(" ({limit_id})");
     }
+    match label {
+        Some(label) => format!(" ({label})"),
+        None => String::new(),
+    }
+}
+
+/// A non-all-models allowance is scoped to one model group, and its weights
+/// are an average over the driver's model mix, so it must say so.
+fn model_scope_note(covers_all_models: bool, model_group: Option<&str>) -> String {
+    if covers_all_models {
+        return String::new();
+    }
+    match model_group.filter(|group| !group.is_empty()) {
+        Some(group) => format!(" [model group: {group}; weights average over the driver's model mix]"),
+        None => String::new(),
+    }
+}
+
+fn label_collides(driver: &str, label: Option<&str>, colliding: &BTreeSet<(String, String)>) -> bool {
+    label.is_some_and(|label| colliding.contains(&(driver.to_owned(), label.to_owned())))
+}
+
+/// Labels shared by distinct allowances of one driver. The provider's label
+/// alone is then ambiguous, so the readout falls back to the limit id.
+fn colliding_allowance_labels(outcomes: &boss_protocol::ExperimentOutcomes) -> BTreeSet<(String, String)> {
+    let mut ids_by_label: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut record = |driver: &str, label: Option<&str>, limit_id: Option<&str>| {
+        if let Some(label) = label.filter(|label| !label.is_empty())
+            && let Some(limit_id) = limit_id.filter(|limit_id| !limit_id.is_empty())
+        {
+            ids_by_label
+                .entry((driver.to_owned(), label.to_owned()))
+                .or_default()
+                .insert(limit_id.to_owned());
+        }
+    };
+    for line in outcomes.arms.iter().flat_map(|arm| &arm.quota_share) {
+        record(&line.driver, line.limit_label.as_deref(), line.limit_id.as_deref());
+    }
+    for delta in &outcomes.quota_share_deltas {
+        record(&delta.driver, delta.limit_label.as_deref(), delta.limit_id.as_deref());
+    }
+    ids_by_label
+        .into_iter()
+        .filter(|(_, limit_ids)| limit_ids.len() > 1)
+        .map(|(key, _)| key)
+        .collect()
 }
 
 fn quota_share_value(percent: Option<f64>, standard_error: Option<f64>, reason: Option<&str>) -> String {
@@ -877,14 +937,7 @@ fn estimate_tag(fitted_at: Option<i64>, r_squared: Option<f64>, active_blocks: O
 /// Three significant digits without scientific notation, matching
 /// `boss cost quota-weights`.
 fn quota_points(value: f64) -> String {
-    if !value.is_finite() {
-        return "unknown".to_owned();
-    }
-    if value == 0.0 {
-        return "0".to_owned();
-    }
-    let decimals = (2.0 - value.abs().log10().floor()).clamp(0.0, 9.0) as usize;
-    format!("{value:.decimals$}")
+    super::quota_weights::significant(value)
 }
 
 fn signed_quota_points(value: f64) -> String {

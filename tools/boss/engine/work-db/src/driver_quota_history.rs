@@ -23,6 +23,10 @@ pub(super) const MIGRATION_ID: &str = "20261127_2052_driver_quota_snapshots";
 /// Ledger id of the migration that creates `driver_quota_snapshot_windows`.
 pub(super) const WINDOWS_MIGRATION_ID: &str = "20261210_0240_driver_quota_snapshot_windows";
 
+/// Ledger id of the migration that records the provider-selected summary
+/// window on each stored allowance.
+pub(super) const SUMMARY_MIGRATION_ID: &str = "20261212_0236_driver_quota_window_summary";
+
 /// How long retained snapshots are kept. The background sampler prunes
 /// older rows on every tick, including when the sample flag is off, so
 /// app-driven probes cannot grow the table without bound.
@@ -79,6 +83,19 @@ pub(super) fn migrate_windows(conn: &Connection) -> Result<()> {
              PRIMARY KEY (sample_id, ordinal)
          ) WITHOUT ROWID;",
     )?;
+    Ok(())
+}
+
+/// Idempotent: existing snapshots gain the column with every stored window
+/// left unmarked; only readings taken after this migration carry the
+/// provider-selected summary window.
+pub(super) fn migrate_window_summary(conn: &Connection) -> Result<()> {
+    if !crate::schema_init::table_has_column(conn, "driver_quota_snapshot_windows", "is_summary")? {
+        conn.execute_batch(
+            "ALTER TABLE driver_quota_snapshot_windows
+             ADD COLUMN is_summary INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
     Ok(())
 }
 
@@ -228,8 +245,9 @@ impl WorkDb {
             let mut stmt = conn.prepare_cached(
                 "INSERT INTO driver_quota_snapshot_windows (
                      sample_id, ordinal, limit_id, label, model_group, applies_to_dispatch,
-                     used_percent, window_kind, window_minutes, resets_at_epoch_s, resets_at_text, source
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                     used_percent, window_kind, window_minutes, resets_at_epoch_s, resets_at_text, source,
+                     is_summary
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )?;
             for (ordinal, limit) in reading.windows.iter().enumerate() {
                 let (kind, minutes) = window_columns(limit.window);
@@ -246,6 +264,7 @@ impl WorkDb {
                     limit.resets_at_epoch_s,
                     limit.resets_at_text,
                     limit.source,
+                    i64::from(limit.is_summary),
                 ])?;
             }
         }
@@ -298,7 +317,7 @@ impl WorkDb {
             let mut stmt = tx.prepare_cached(
                 "SELECT w.sample_id, w.limit_id, w.label, w.model_group, w.applies_to_dispatch,
                         w.used_percent, w.window_kind, w.window_minutes,
-                        w.resets_at_epoch_s, w.resets_at_text, w.source
+                        w.resets_at_epoch_s, w.resets_at_text, w.source, w.is_summary
                  FROM driver_quota_snapshots s
                  JOIN driver_quota_snapshot_windows w ON w.sample_id = s.id
                  WHERE s.observed_at_epoch_s >= ?1 AND s.observed_at_epoch_s <= ?2
@@ -320,6 +339,7 @@ impl WorkDb {
                         resets_at_epoch_s: row.get(8)?,
                         resets_at_text: row.get(9)?,
                         source: row.get(10)?,
+                        is_summary: row.get::<_, i64>(11)? != 0,
                         // History stores each allowance's percentage only.
                         // A provider's absolute plan figures are not kept
                         // per reading, so a stored reading reads back
@@ -526,6 +546,18 @@ mod tests {
         db.driver_quota_insert(&entry).unwrap();
         let back = db.driver_quota_samples_in_range(1_000, 1_000).unwrap();
         assert_eq!(back, vec![entry]);
+        let DriverQuotaOutcome::Reading(reading) = &back[0].outcome else {
+            panic!("expected reading")
+        };
+        assert_eq!(
+            reading
+                .windows
+                .iter()
+                .map(|window| window.is_summary)
+                .collect::<Vec<_>>(),
+            vec![false, true, false],
+            "the provider-selected summary window must survive storage"
+        );
 
         assert_eq!(db.driver_quota_prune(1_001).unwrap(), 1);
         let remaining_windows: i64 = db
