@@ -80,10 +80,11 @@ enum WorkBoardGroupKey: String {
 /// `classify_review_section`); this type only names the sections and their
 /// headers.
 enum ReviewSection: String, CaseIterable {
-    /// Owner review or a decision is required; other failures remain visible.
-    case review
     /// Nothing left for an agent to do; only review / merge remains.
+    /// Includes merge-intent "Review before merging" cards.
     case ready
+    /// An unanswered operator question; the worker cannot continue until answered.
+    case review
     /// A revision is running or queued on the PR.
     case inRevision = "in_revision"
     /// An AI review is queued or running, or reported findings no revision

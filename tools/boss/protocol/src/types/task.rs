@@ -806,11 +806,10 @@ pub struct Task {
 
     pub description: String,
     /// `true` when any descendant revision task in the chain can still change
-    /// the PR (`TaskStatus::can_still_change_pr`: `todo`, `active` or
-    /// `blocked`) — the same definition the merge-when-ready gate uses, so a
-    /// card shows the badge exactly when merging would warn. Derived
-    /// projection, not stored. Only meaningful on chain-root tasks that carry
-    /// a `pr_url`.
+    /// the PR (`todo`, `active` or `blocked`), or has a queued/dispatched/live
+    /// revision writer despite retaining its published `in_review` status.
+    /// Read-only reviews do not count. Derived projection, not stored. Only
+    /// meaningful on chain-root tasks that carry a `pr_url`.
     #[serde(default, skip_serializing_if = "is_false")]
     #[builder(default)]
     pub has_in_progress_revision: bool,
@@ -820,8 +819,8 @@ pub struct Task {
     pub merge_revision_work: Option<String>,
 
     /// `true` when `has_in_progress_revision` is set and every open
-    /// descendant revision is `blocked` (none is `todo` or `active`). Lets the
-    /// card render the badge as "blocked" rather than as running work.
+    /// descendant revision is `blocked`, with no queued/dispatched/live writer.
+    /// Lets the card render the badge as "blocked" rather than as running work.
     /// Derived projection, not stored; always `false` when
     /// `has_in_progress_revision` is `false`.
     #[serde(default, skip_serializing_if = "is_false")]
