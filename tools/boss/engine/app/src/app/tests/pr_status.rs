@@ -1219,7 +1219,7 @@ async fn checks_wait_returns_fail_for_required_ci() {
 #[tokio::test]
 async fn superseded_head_never_satisfies_a_wait() {
     let fx = PrFixture::new();
-    let _keep = fx.server_state.ci_observations.subscribe(&fx.pr_url);
+    let interest = fx.server_state.ci_observations.subscribe(&fx.pr_url);
     fx.server_state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD);
     publish_for(
         &fx.server_state,
@@ -1242,18 +1242,33 @@ async fn superseded_head_never_satisfies_a_wait() {
     wait_until_declared(&fx.server_state, &fx.execution_id).await;
     tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
     assert!(!waiter.is_finished(), "a wait must not complete on a superseded head");
-    let stale = fx.server_state.ci_observations.claim(&fx.pr_url);
-    if let Some(fetch) = stale {
-        assert!(
-            !fetch.publish(&Ok(settled_probe(
-                &fx.pr_url,
-                CHECKS_HEAD,
-                OpenPrCiStatus::Clean,
-                vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::Pass, true)],
-            ))),
-            "a fetch for a superseded head must not land"
-        );
-    }
+    let fetch = fx
+        .server_state
+        .ci_observations
+        .claim(&fx.pr_url)
+        .expect("new announcement is due");
+    assert!(
+        fetch.publish(&Ok(settled_probe(
+            &fx.pr_url,
+            CHECKS_HEAD,
+            OpenPrCiStatus::Clean,
+            vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::Pass, true)],
+        ))),
+        "a mismatched head must still reach lifecycle handling"
+    );
+    assert_eq!(
+        interest.current(CHECKS_HEAD),
+        boss_observation_contracts::ci_observations::CiReading::Pending
+    );
+    assert_eq!(
+        interest.current(CHECKS_HEAD_NEW),
+        boss_observation_contracts::ci_observations::CiReading::Pending
+    );
+    tokio::task::yield_now().await;
+    assert!(
+        !waiter.is_finished(),
+        "mismatched lifecycle publication must not settle CI"
+    );
     // A mismatched publish backs the cadence off; re-announce so the new
     // head is claimable immediately, as a later push would be.
     fx.server_state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD);
