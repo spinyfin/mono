@@ -18,7 +18,7 @@ CAST(e.resolved_at AS INTEGER) < CAST(strftime('%s', 'now') AS INTEGER) \
 
 /// Seconds to wait after `attempts` completed tries before another enqueue.
 pub(crate) fn backoff_secs(attempts: i64) -> i64 {
-    let exp = attempts.saturating_sub(1).max(0).min(30) as u32;
+    let exp = attempts.saturating_sub(1).clamp(0, 30) as u32;
     60i64
         .saturating_mul(1i64.checked_shl(exp).unwrap_or(i64::MAX))
         .min(3600)

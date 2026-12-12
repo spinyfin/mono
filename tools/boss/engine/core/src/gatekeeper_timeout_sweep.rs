@@ -261,20 +261,19 @@ impl GatekeeperTimeoutSweep {
         } else {
             self.enqueue_followup_backlog(now_epoch, &reconciliation.promoted);
         }
-        if !self.is_candidate_review_active() {
-            if let Ok(candidate_promoted) = self.work_db.promote_active_candidate_review_events_unavailable()
-                && !candidate_promoted.is_empty()
-            {
-                let promoted_ids: std::collections::HashSet<&str> =
-                    candidate_promoted.iter().map(|s| s.event_id.as_str()).collect();
-                reconciliation
-                    .surviving_queued
-                    .retain(|e| !promoted_ids.contains(e.id.as_str()));
-                reconciliation
-                    .surviving_evaluating
-                    .retain(|e| !promoted_ids.contains(e.id.as_str()));
-                reconciliation.promoted.extend(candidate_promoted);
-            }
+        if !self.is_candidate_review_active()
+            && let Ok(candidate_promoted) = self.work_db.promote_active_candidate_review_events_unavailable()
+            && !candidate_promoted.is_empty()
+        {
+            let promoted_ids: std::collections::HashSet<&str> =
+                candidate_promoted.iter().map(|s| s.event_id.as_str()).collect();
+            reconciliation
+                .surviving_queued
+                .retain(|e| !promoted_ids.contains(e.id.as_str()));
+            reconciliation
+                .surviving_evaluating
+                .retain(|e| !promoted_ids.contains(e.id.as_str()));
+            reconciliation.promoted.extend(candidate_promoted);
         }
         disabled_promoted.append(&mut reconciliation.promoted);
         reconciliation.promoted = disabled_promoted;
