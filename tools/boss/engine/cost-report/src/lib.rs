@@ -581,6 +581,8 @@ fn effort_source_label(record: &CostRunRecord) -> String {
 
 mod quota_history;
 pub use quota_history::build_quota_history;
+mod quota_series;
+pub use quota_series::build_quota_usage_buckets;
 
 fn finish_buckets(map: BTreeMap<String, RunFold>) -> Vec<CostBucket> {
     let mut buckets: Vec<CostBucket> = map

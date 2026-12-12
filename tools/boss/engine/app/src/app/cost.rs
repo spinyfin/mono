@@ -738,7 +738,18 @@ pub(super) async fn handle_get_token_usage_series(ctx: Dispatch, req: FrontendRe
         Ok(records) => records,
         Err(err) => return send_work_error(&sink, &request_id, &err),
     };
-    let report = build_usage_series_report(&query, &records, estimate_usd.then_some(&RateTableUsdEstimator));
+    let mut report = build_usage_series_report(&query, &records, estimate_usd.then_some(&RateTableUsdEstimator));
+    match super::engine_meta::load_quota_history(&work_db, Some(since_epoch_s), Some(until_epoch_s)).await {
+        Ok(Some(history)) => {
+            report.quota_buckets = boss_engine_runtime::cost_report::build_quota_usage_buckets(
+                &history,
+                report.bucket_width,
+                (boss_work_db::DRIVER_QUOTA_SAMPLE_INTERVAL.as_secs() * 2) as i64,
+            );
+        }
+        Ok(None) => {}
+        Err(err) => return send_work_error(&sink, &request_id, &err),
+    }
     send_response(&sink, &request_id, FrontendEvent::TokenUsageSeries { report });
 }
 

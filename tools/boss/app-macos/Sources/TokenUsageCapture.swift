@@ -209,7 +209,7 @@ enum TokenUsageCapture {
             )
             captureWindow.title = "Token Usage [agent capture]"
             captureWindow.appearance = appearance
-            var report = agy3pFixtureReport()
+            var report = quotaFixtureReport()
             if CommandLine.arguments.contains("--capture-local-days") {
                 report.timeZone = TimeZone.current.identifier
                 let start = UsageSeriesGeometry.plotDate(
@@ -413,6 +413,14 @@ enum TokenUsageCapture {
                 }
             }
         }
+    }
+
+    nonisolated private static func quotaFixtureReport() -> TokenUsageSeriesReport {
+        let prefix = "--capture-quota-history="
+        guard let argument = CommandLine.arguments.first(where: { $0.hasPrefix(prefix) }) else {
+            return agy3pFixtureReport()
+        }
+        return TokenUsageQuotaCapture.report(agy3pFixtureReport(), state: String(argument.dropFirst(prefix.count)))
     }
 
     /// Host the PR Family Outcomes table with a fixture snapshot so delta

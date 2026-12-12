@@ -1953,6 +1953,11 @@ pub struct TokenUsageSeriesReport {
     /// `None` means UTC days: the request named no zone, or an older engine replied.
     #[serde(default)]
     pub time_zone: Option<String>,
+    /// Account-wide quota and driver-wide token observations. Deliberately
+    /// independent of task/model/experiment filters applied to usage cards.
+    #[serde(default)]
+    #[builder(default)]
+    pub quota_buckets: Vec<super::DriverQuotaUsageBucket>,
     #[serde(default)]
     #[builder(default)]
     pub observed_experiments: Vec<UsageObservedExperiment>,

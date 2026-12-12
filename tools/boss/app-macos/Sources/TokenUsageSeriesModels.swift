@@ -125,11 +125,12 @@ struct TokenUsageSeriesReport: Codable, Equatable, Hashable, Sendable {
     /// Replies from an older engine omit it, which reads as none observed.
     var observedExperiments: [UsageObservedExperiment] = []
     var timeZone: String? = nil
+    var quotaBuckets: [UsageQuotaBucket] = []
 
     private enum CodingKeys: String, CodingKey {
         case bucketSecs, bucketWidth, captureStartEpochS, coverage, generatedAtEpochS
         case sinceEpochS, spansCaptureBoundary, untilEpochS, buckets, groups
-        case pricingGaps, groupBy, observedExperiments, timeZone
+        case pricingGaps, groupBy, observedExperiments, timeZone, quotaBuckets
     }
 
     static func parse(_ value: Any) -> TokenUsageSeriesReport? {
@@ -167,6 +168,7 @@ extension TokenUsageSeriesReport {
         pricingGaps = try c.decode([String].self, forKey: .pricingGaps)
         groupBy = try c.decodeIfPresent(UsageDimension.self, forKey: .groupBy)
         observedExperiments = try c.decodeIfPresent([UsageObservedExperiment].self, forKey: .observedExperiments) ?? []
+        quotaBuckets = try c.decodeIfPresent([UsageQuotaBucket].self, forKey: .quotaBuckets) ?? []
     }
 }
 

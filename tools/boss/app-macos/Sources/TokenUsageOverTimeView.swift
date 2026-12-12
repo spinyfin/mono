@@ -109,6 +109,9 @@ struct TokenUsageOverTimeView: View {
                         if report.spansCaptureBoundary {
                             captureBanner(report)
                         }
+                        UsageChartGrid {
+                            TokenUsageQuotaView(report: report)
+                        }
                         if mapper.isEmpty {
                             Text("No runs, executions or completed tasks in this range.")
                                 .font(.callout)
