@@ -87,8 +87,17 @@ impl OpenTools {
                 session_id,
                 tool_name,
                 tool_input,
-                ..
+                tool_response,
             } => {
+                if tool_response.get("terminal_hook").and_then(serde_json::Value::as_str) == Some("PostToolBatch") {
+                    let agent = tool_input.get("_boss_hook_agent_id");
+                    self.calls.retain(|call| {
+                        call.session != *session_id
+                            || call.input.get("_boss_hook_agent_id") != agent
+                            || seq.zip(call.seq).is_some_and(|(end, start)| start > end)
+                    });
+                    return;
+                }
                 // A delayed result cannot close a call the worker started after
                 // emitting it. Identity-bearing results still match by id: that
                 // is the same call, reordered.
@@ -177,6 +186,53 @@ mod tests {
             },
             &tool(name, post),
             Some(id),
+        );
+    }
+
+    #[test]
+    fn denied_call_batch_closes_only_the_emitting_agents_calls() {
+        let mut tools = OpenTools::default();
+        let normalize = |name: &str, agent: &str| {
+            boss_protocol::normalize_hook_event(&serde_json::json!({
+                "session_id": "session", "hook_event_name": name,
+                "agent_id": agent, "tool_name": "Bash", "tool_input": {}
+            }))
+            .unwrap()
+        };
+        tools.apply(&normalize("PreToolUse", "main"), Some("denied"), Some(1));
+        tools.apply(&normalize("PreToolUse", "child"), Some("child-call"), Some(2));
+        tools.apply(&normalize("PreToolUse", "main"), Some("allowed"), Some(3));
+        tools.apply(&normalize("PostToolUse", "main"), Some("allowed"), Some(4));
+        tools.apply(&normalize("PostToolBatch", "main"), None, Some(5));
+        assert_eq!(tools.calls.len(), 1);
+        assert_eq!(tools.calls[0].id.as_deref(), Some("child-call"));
+        tools.apply(&normalize("PostToolBatch", "child"), None, Some(6));
+        assert_eq!(tools.condition(), None);
+
+        let reg = LiveWorkerStateRegistry::new();
+        reg.register_spawn(1, "run", "claude", 42, None);
+        reg.apply_tool_hook_event(
+            1,
+            HookOrigin::default(),
+            &normalize("PreToolUse", "main"),
+            Some("denied"),
+        );
+        reg.apply_tool_hook_event(
+            1,
+            HookOrigin::default(),
+            &normalize("PreToolUse", "main"),
+            Some("allowed"),
+        );
+        reg.apply_tool_hook_event(
+            1,
+            HookOrigin::default(),
+            &normalize("PostToolUse", "main"),
+            Some("allowed"),
+        );
+        reg.apply_tool_hook_event(1, HookOrigin::default(), &normalize("PostToolBatch", "main"), None);
+        assert_eq!(
+            reg.semantic_progress_for_slot(1).unwrap().tool_condition,
+            SemanticToolCondition::Idle
         );
     }
 

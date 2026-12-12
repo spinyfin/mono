@@ -219,6 +219,8 @@ const CLAUDE_HOOK_EVENTS: &[&str] = &[
     "PreToolUse",
     "PostToolUse",
     "PostToolUseFailure",
+    "PermissionDenied",
+    "PostToolBatch",
     "Stop",
     "Notification",
     "SessionEnd",

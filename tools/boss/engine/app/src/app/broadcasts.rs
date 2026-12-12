@@ -106,6 +106,16 @@ impl ServerState {
             .into_iter()
             .filter_map(|state| Some((state.run_id, (state.work_item_id?, state.hung_since))))
             .collect();
+        for (run, (_, since)) in &current {
+            if since.is_none() {
+                self.drain_pending_probes_matching(
+                    run,
+                    ProbeDeliveryState::Dropped,
+                    "suppressed: worker resumed or is covered by a wait/hold",
+                    |probe| matches!(probe.origin, super::probes::ProbeOrigin::HungWait),
+                );
+            }
+        }
         let mut changed = *previous != current;
         let mut persisted = true;
         // Persisted warnings outlive this cache. Protect executions still awaiting

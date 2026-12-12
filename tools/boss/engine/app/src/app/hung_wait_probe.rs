@@ -104,6 +104,41 @@ mod tests {
     use boss_engine_runtime::test_support::{create_active_chore, create_product};
 
     #[tokio::test]
+    async fn recovered_worker_withdraws_only_queued_hang_questions() {
+        let (state, _dir) = test_server_state();
+        let product = create_product(&state.work_db);
+        let item = create_active_chore(&state.work_db, &product, "resumed worker");
+        state.live_worker_states.register_spawn(
+            1,
+            "run",
+            "grok",
+            0,
+            Some(boss_protocol::WorkItemBinding {
+                work_item_id: item,
+                work_item_name: "resumed worker".into(),
+                execution_id: "run".into(),
+            }),
+        );
+        let hung = state.queue_engine_probe("run".into(), "suspected hang".into(), ProbeOrigin::HungWait);
+        let requested = state.queue_engine_probe("run".into(), "requested question".into(), ProbeOrigin::Requested);
+        state.refresh_worker_liveness().await.unwrap();
+        assert_eq!(state.probe_record(&hung).unwrap().state, ProbeDeliveryState::Dropped);
+        assert!(
+            state
+                .probe_record(&hung)
+                .unwrap()
+                .detail
+                .unwrap()
+                .contains("suppressed")
+        );
+        assert_eq!(
+            state.probe_record(&requested).unwrap().state,
+            ProbeDeliveryState::Queued
+        );
+        assert_eq!(state.pending_probe_count("run"), 1);
+    }
+
+    #[tokio::test]
     async fn hung_verdict_records_one_non_interrupting_probe_and_its_suppression_reason() {
         let (state, _dir) = test_server_state();
         let product = create_product(&state.work_db);

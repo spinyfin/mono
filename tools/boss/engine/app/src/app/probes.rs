@@ -2128,7 +2128,7 @@ impl ServerState {
         self.drain_pending_probes_matching(run_id, state, detail, |_| true)
     }
 
-    fn drain_pending_probes_matching(
+    pub(super) fn drain_pending_probes_matching(
         &self,
         run_id: &str,
         state: ProbeDeliveryState,

@@ -157,12 +157,18 @@ pub fn normalize_hook_event(raw: &serde_json::Value) -> Result<WorkerEvent, Norm
         "PreToolUse" => WorkerEvent::PreToolUse {
             session_id,
             tool_name: string_or_empty(obj.get("tool_name")),
-            tool_input: obj.get("tool_input").cloned().unwrap_or(serde_json::Value::Null),
+            tool_input: scoped_tool_input(obj),
+        },
+        "PostToolBatch" => WorkerEvent::PostToolUse {
+            session_id,
+            tool_name: String::new(),
+            tool_input: scoped_tool_input(obj),
+            tool_response: serde_json::json!({"terminal_hook": "PostToolBatch"}),
         },
         "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" => WorkerEvent::PostToolUse {
             session_id,
             tool_name: string_or_empty(obj.get("tool_name")),
-            tool_input: obj.get("tool_input").cloned().unwrap_or(serde_json::Value::Null),
+            tool_input: scoped_tool_input(obj),
             tool_response: if event_name == "PostToolUse" {
                 obj.get("tool_response").cloned().unwrap_or(serde_json::Value::Null)
             } else {
@@ -184,6 +190,19 @@ pub fn normalize_hook_event(raw: &serde_json::Value) -> Result<WorkerEvent, Norm
         },
         other => return Err(NormalizeError::UnknownEvent(other.to_owned())),
     })
+}
+
+// Retain native agent identity for batch reconciliation without changing the
+// public tool event shape. The reserved key is used only for hook correlation.
+fn scoped_tool_input(obj: &serde_json::Map<String, serde_json::Value>) -> serde_json::Value {
+    let mut input = obj.get("tool_input").cloned().unwrap_or(serde_json::Value::Null);
+    if let Some(agent) = obj.get("agent_id").and_then(serde_json::Value::as_str) {
+        if !input.is_object() {
+            input = serde_json::json!({});
+        }
+        input["_boss_hook_agent_id"] = agent.into();
+    }
+    input
 }
 
 /// Pulls the session-identity string out of a raw hook payload.
