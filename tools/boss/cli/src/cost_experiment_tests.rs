@@ -51,7 +51,7 @@ fn experiment_duration_table_labels_actual_drivers_coverage_and_old_instrumentat
         .collect();
     report.outcomes.execution_durations = Some(
         ExperimentExecutionOutcomes::builder()
-            .basis("execution_first_start/actual_execution_driver")
+            .basis("execution_first_start/family_enrolled_affected_stage/actual_execution_driver")
             .version(1)
             .comparisons(vec![])
             .groups(groups)

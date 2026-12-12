@@ -144,8 +144,8 @@ fn execution_durations_keep_actual_driver_and_unpublished_executions_separate_fr
     assert_eq!(arm(&family_report, "treatment").outcomes.families, 1);
     assert_eq!(arm(&family_report, "treatment").by_driver[0].driver, "claude");
     assert_eq!(arm(&family_report, "control").outcomes.families, 0);
-    let records = db
-        .usage_duration_records_for_window(100, 101, true, None, None)
+    let (records, _) = db
+        .usage_duration_records_for_window(100, 101, true, None, None, &[])
         .unwrap();
     assert!(
         records.runs.is_empty(),
@@ -184,6 +184,7 @@ fn execution_durations_keep_actual_driver_and_unpublished_executions_separate_fr
             experiment: "alpha",
             focus: None,
             family_enrolments: &enrolments,
+            off_stage_executions: 0,
         },
     );
     let codex = report
@@ -249,20 +250,55 @@ fn duration_outcomes_for(
 ) -> boss_protocol::ExperimentExecutionOutcomes {
     use crate::cost_report::duration_outcomes::{ExperimentExecutionCohort, build_experiment_execution_outcomes};
     use boss_usage_report::UsageRowsQuery;
-    let records = db
-        .usage_duration_records_for_window(since, until, true, None, None)
+    let include_matches = focus.as_ref().is_some_and(|focus| focus.run_predicate.is_some());
+    let family_records = db.family_outcome_records(Some(experiment), None, None).unwrap();
+    let family_roots: Vec<&str> = family_records
+        .iter()
+        .map(|family| family.family_root.as_str())
+        .collect();
+    let (records, off_stage_executions) = db
+        .usage_duration_records_for_window(
+            since,
+            until,
+            include_matches,
+            Some(experiment),
+            focus.as_ref().map(|focus| focus.primary_stage),
+            &family_roots,
+        )
         .unwrap();
     let ids: Vec<_> = records
         .duration_executions
         .iter()
         .map(|e| e.execution_id.clone())
         .collect();
-    let roots: Vec<&str> = records
-        .duration_executions
+    let mut family_enrolments: Vec<_> = family_records
         .iter()
-        .filter_map(|e| e.experiment_family_root.as_deref())
+        .map(|family| boss_engine_storage_values::FamilyEnrolmentRecord {
+            family_root: family.family_root.clone(),
+            first_driver: family.first_driver.clone(),
+            launch_arms: family.launch_arms.clone(),
+        })
         .collect();
-    let enrolments = db.experiment_family_enrolment_records(experiment, &roots).unwrap();
+    let uncovered: Vec<String> = {
+        let covered: std::collections::HashSet<&str> = family_enrolments
+            .iter()
+            .map(|family| family.family_root.as_str())
+            .collect();
+        records
+            .duration_executions
+            .iter()
+            .filter_map(|execution| execution.experiment_family_root.as_deref())
+            .filter(|root| !covered.contains(root))
+            .map(str::to_owned)
+            .collect()
+    };
+    if !uncovered.is_empty() {
+        let uncovered_refs: Vec<&str> = uncovered.iter().map(String::as_str).collect();
+        family_enrolments.extend(
+            db.experiment_family_enrolment_records(experiment, &uncovered_refs)
+                .unwrap(),
+        );
+    }
     let q = UsageRowsQuery::builder()
         .experiment(experiment)
         .since_epoch_s(since)
@@ -279,7 +315,8 @@ fn duration_outcomes_for(
         ExperimentExecutionCohort {
             experiment,
             focus,
-            family_enrolments: &enrolments,
+            family_enrolments: &family_enrolments,
+            off_stage_executions,
         },
     )
 }
@@ -366,8 +403,8 @@ fn execution_durations_select_matching_ci_fix_revisions_and_drop_non_matching_on
         .find(|exclusion| exclusion.reason == "execution_outside_affected_stage")
         .expect("root chore is outside the affected stage");
     assert_eq!(outside_stage.executions, 1);
-    let records = db
-        .usage_duration_records_for_window(100, 101, true, None, None)
+    let (records, _) = db
+        .usage_duration_records_for_window(100, 101, true, None, None, &[])
         .unwrap();
     let matching_run = records
         .duration_runs
@@ -381,6 +418,53 @@ fn execution_durations_select_matching_ci_fix_revisions_and_drop_non_matching_on
         .find(|run| run.execution_id == non_matching_id)
         .unwrap();
     assert_eq!(non_matching_run.experiment_matches.as_deref(), Some(&[][..]));
+}
+
+#[test]
+fn enrolled_family_executions_without_the_recorded_key_stay_in_the_duration_cohort() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let f = family(&db, &product, "recovered later", "claude", TREATED);
+    stamp_execution(&db, &f.first, 100, Some(140), "chore_implementation");
+    let revision = create_test_chore(&db, &product, "later recovered");
+    raw(&db)
+        .execute(
+            "UPDATE tasks SET kind='revision', parent_task_id=?2 WHERE id=?1",
+            params![revision.id, f.root.id],
+        )
+        .unwrap();
+    let recovered = create_ready_chore_execution(&db, &revision.id);
+    stamp_execution(&db, &recovered, 100, Some(160), "chore_implementation");
+    raw(&db)
+        .execute(
+            "UPDATE work_executions SET experiment_arms = NULL, driver = 'claude' WHERE id = ?1",
+            params![recovered.id],
+        )
+        .unwrap();
+    let report = duration_outcomes_for(&db, "alpha", 100, 101, None);
+    let treatment: u32 = report
+        .groups
+        .iter()
+        .filter(|group| group.duration.experiment_arm == "treatment")
+        .map(|group| group.duration.wall.coverage.measured)
+        .sum();
+    assert_eq!(
+        (report.report.wall.coverage.measured, treatment),
+        (2, 2),
+        "groups={:?} exclusions={:?}",
+        report
+            .groups
+            .iter()
+            .map(|group| (
+                group.duration.driver.clone(),
+                group.duration.pipeline_stage.clone(),
+                group.duration.execution_kind.clone(),
+                group.duration.experiment_arm.clone(),
+                group.duration.wall.coverage.measured,
+            ))
+            .collect::<Vec<_>>(),
+        report.exclusions
+    );
 }
 
 #[test]
