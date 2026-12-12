@@ -21,8 +21,9 @@ const PATH_RESTORE: &str = "case \"$PATH\" in\n\
     *) export PATH=\"$BOSS_WORKER_TOOL_PATH:$PATH\" ;;\n\
     esac\n";
 
-/// Re-run the PATH restore before each subsequent command. Bash DEBUG fires
-/// before the command; zsh needs `DEBUG_BEFORE_CMD` for the same timing.
+/// Bash DEBUG fires before each simple command. zsh fires per sublist, so
+/// use its after-command mode to restore PATH immediately after a snapshot
+/// assignment, before returning from `source snapshot && tool`.
 /// Single-quoted so `$PATH` expands when the trap fires, not when it is set.
 const PATH_DEBUG_TRAP: &str = "trap 'case \"$PATH\" in\n\
     \"$BOSS_WORKER_TOOL_PATH\"|\"$BOSS_WORKER_TOOL_PATH\":*) ;;\n\
@@ -267,6 +268,7 @@ fn toml_declares_tool(text: &str, name: &str) -> bool {
 /// startup files prevents path_helper and user profiles from undoing the seal.
 /// The DEBUG trap repeats the PATH restore after a later snapshot `export PATH`.
 pub fn write_shell_environment(bin_dir: &Path) -> io::Result<PathBuf> {
+    crate::rust_tools::write_refusals(bin_dir)?;
     let dir = environment_dir(bin_dir);
     std::fs::create_dir_all(&dir)?;
     let registration = format!(
@@ -281,7 +283,7 @@ pub fn write_shell_environment(bin_dir: &Path) -> io::Result<PathBuf> {
     write_launcher(
         &dir,
         ".zshenv",
-        &format!("{PATH_RESTORE}{registration}unsetopt RCS GLOBAL_RCS\nsetopt DEBUG_BEFORE_CMD\n{PATH_DEBUG_TRAP}"),
+        &format!("{PATH_RESTORE}{registration}unsetopt RCS GLOBAL_RCS DEBUG_BEFORE_CMD\n{PATH_DEBUG_TRAP}"),
     )?;
     Ok(dir)
 }

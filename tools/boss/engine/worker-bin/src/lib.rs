@@ -60,6 +60,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod environment;
+pub mod rust_tools;
 
 /// Basename of the launcher the engine writes for workers.
 const BOSS_LAUNCHER_NAME: &str = "boss";
@@ -153,6 +154,7 @@ const CUBE_CLI_RUNFILES_REL: &str = "tools/cube/cube";
 /// `boss` and `cube` are always thin execs of the bundled CLIs.
 /// `checkleft` is written only when the workspace `REPOBIN.toml` declares it,
 /// and then dispatches through the engine-owned repobin (see [`environment`]).
+/// Bare Rust tools are refusing launchers, never host rustup proxies.
 /// A repo that does not declare checkleft keeps PATH behaviour for the bare
 /// word. No entry exposes the Boss-tier `bossctl` control surface.
 ///
@@ -162,8 +164,11 @@ const CUBE_CLI_RUNFILES_REL: &str = "tools/cube/cube";
 /// `$BOSS_BIN_DIR` — a whole bundle directory — cannot express that
 /// distinction; a launcher dir can, and this constant is what the test
 /// suite pins it to.
-pub fn launcher_names() -> &'static [&'static str] {
-    &[BOSS_LAUNCHER_NAME, CUBE_LAUNCHER_NAME, CHECKLEFT_LAUNCHER_NAME]
+pub fn launcher_names() -> Vec<&'static str> {
+    [BOSS_LAUNCHER_NAME, CUBE_LAUNCHER_NAME, CHECKLEFT_LAUNCHER_NAME]
+        .into_iter()
+        .chain(rust_tools::BARE_RUST_TOOLS.iter().copied())
+        .collect()
 }
 
 /// Path / env inputs shared by every engine-binary resolution.
@@ -1238,7 +1243,11 @@ mod tests {
             .collect();
         entries.sort();
         assert_eq!(entries, vec!["boss".to_owned()]);
-        assert_eq!(launcher_names(), ["boss", "cube", "checkleft"]);
+        environment::write_shell_environment(&dir).expect("write environment");
+        for entry in std::fs::read_dir(&dir).expect("readdir") {
+            let name = entry.unwrap().file_name();
+            assert!(launcher_names().contains(&name.to_str().unwrap()));
+        }
         assert!(
             !launcher_names().contains(&"bossctl"),
             "bossctl is Boss-tier and must stay off the worker PATH"

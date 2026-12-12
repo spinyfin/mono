@@ -458,7 +458,12 @@ pub const BOSS_LAUNCH_GUARD_COMMAND: &str = python_command_guard!(
     "            matched=joined[:120]\n",
     "            break\n",
     "    if base in ('bazel','bazelisk') and len(rest)>1 and rest[1]=='run':\n",
+    // Explicit hermetic tool targets take source paths as arguments. Keep
+    // conservative matching for other run forms, including `run -- target`.
     "        joined=' '.join(rest)\n",
+    "        run_args=rest[2:]\n",
+    "        while run_args and run_args[0].startswith('--') and '=' in run_args[0]: run_args=run_args[1:]\n",
+    "        if run_args and re.fullmatch('@rules_rust//tools/upstream_wrapper:(rustfmt|cargo|rustc)',run_args[0]) and '--' in run_args: joined=' '.join(rest[:rest.index('--')])\n",
     "        if 'tools/boss/app-macos' in joined:\n",
     "            sock=vars.get('BOSS_SOCKET_PATH')\n",
     "            auto=vars.get('BOSS_ENGINE_AUTOSTART')\n",
@@ -571,6 +576,10 @@ pub const BOSS_LAUNCH_GUARD_COMMAND: &str = python_command_guard!(
     "    guard_handoff(rest)\n",
     "    if not rest: continue\n",
     "    orig=rest[0]\n",
+    "    if orig in ('rustfmt','rustc','cargo','rustup'):\n",
+    "        _block(orig+': '+ '",
+    boss_engine_worker_bin::rust_tool_refusal_message!(),
+    "')\n",
     "    if orig in (DOL+'BOSS_BIN', DOL+'{BOSS_BIN}', DOL+'CUBE_BIN', DOL+'{CUBE_BIN}', DOL+'CHECKLEFT_BIN', DOL+'{CHECKLEFT_BIN}'):\n",
     "        key=orig.strip(DOL+'{}')\n",
     "        target=vars.get(key) or os.environ.get(key) or ''\n",
