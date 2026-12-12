@@ -374,8 +374,10 @@ pub struct CiFetch {
 }
 
 impl CiFetch {
-    /// Invalidated CI claims cannot veto lifecycle observations. A mismatched
-    /// head suppresses CI briefly while GitHub catches up with a publication.
+    /// Returns false only when this claim was invalidated and the probe is
+    /// nonterminal; the caller then drops the result. Terminal lifecycle
+    /// observations survive invalidation. A mismatched head suppresses CI
+    /// briefly while GitHub catches up with a publication.
     pub fn publish(self, result: &Result<PrLifecycleProbe, String>) -> bool {
         let mut state = self.service.state.lock().unwrap();
         let terminal = result.as_ref().is_ok_and(|probe| {

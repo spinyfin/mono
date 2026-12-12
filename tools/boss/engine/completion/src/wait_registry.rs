@@ -535,8 +535,8 @@ impl WaitRegistry {
         let _declaration_guard = declaration_lock
             .lock()
             .expect("WaitRegistry declaration mutex poisoned");
-        // Serialize writers per execution, while readers see the new hold
-        // during persistence. Restore the old state if persistence fails.
+        // Serialize writers per execution. Release in memory even if persistence
+        // fails: a dropped holder cannot retry and must not keep the wait alive.
         let Some(mut state) = self
             .inner
             .lock()
@@ -546,7 +546,6 @@ impl WaitRegistry {
         else {
             return false;
         };
-        let previous = state.clone();
         let Some(record) = state.active.as_mut() else {
             return false;
         };
@@ -600,12 +599,7 @@ impl WaitRegistry {
             Ok(())
         })();
         if let Err(err) = persisted {
-            self.inner
-                .lock()
-                .expect("WaitRegistry mutex poisoned")
-                .insert(execution_id.to_owned(), previous);
             tracing::warn!(execution_id, ?err, "failed to persist released wait");
-            return false;
         }
         true
     }
@@ -737,7 +731,7 @@ mod tests {
     }
 
     #[test]
-    fn cancel_clears_the_active_wait_without_wiping_budget() {
+    fn release_of_last_holder_clears_the_wait_without_wiping_budget() {
         let registry = WaitRegistry::new();
         let record = registry.declare("exec_a", "ci".into(), None, 60, 0).unwrap();
         assert!(registry.release("exec_a", record.holder_id, 10, "pr_checks_wait_ended"));
@@ -745,7 +739,7 @@ mod tests {
         assert_eq!(registry.total_granted_secs("exec_a"), 60);
         assert!(
             !registry.release("exec_a", record.holder_id, 11, "pr_checks_wait_ended"),
-            "a second cancel of the same generation is a no-op"
+            "releasing the same holder twice is a no-op"
         );
         registry
             .declare("exec_a", "again".into(), None, WAIT_MAX_DURATION_SECS, 20)
@@ -1134,7 +1128,7 @@ mod tests {
         assert!(matches!(err, WaitDeclareError::CapExhausted { .. }));
     }
     #[test]
-    fn failed_persistence_preserves_holders_deadline_and_budget() {
+    fn failed_extension_preserves_state_but_failed_release_drops_holder() {
         let (_dir, db, exec_id) = seed_db_execution();
         let registry = WaitRegistry::with_work_db(db.clone());
         let record = registry.declare(&exec_id, "job".into(), None, 60, 1_000).unwrap();
@@ -1151,18 +1145,41 @@ mod tests {
                 .build(),
         );
         assert!(matches!(result, Err(WaitDeclareError::Persistence(_))));
-        assert!(!registry.release(&exec_id, record.holder_id, 1_010, "done"));
         let active = registry.active(&exec_id, 1_010).unwrap();
         assert_eq!(active.expires_at_epoch, 1_060);
         assert_eq!(active.holders, 1);
         assert_eq!(registry.total_granted_secs(&exec_id), 60);
-        db.connect()
-            .unwrap()
-            .execute_batch("DROP TRIGGER reject_wait_update")
-            .unwrap();
         assert!(registry.release(&exec_id, record.holder_id, 1_010, "done"));
         assert!(registry.active(&exec_id, 1_010).is_none());
+        assert!(!registry.release(&exec_id, record.holder_id, 1_010, "done"));
     }
+    #[test]
+    fn failed_release_writes_still_refund_unused_time() {
+        for update_columns in ["", " OF state"] {
+            let (_dir, db, exec_id) = seed_db_execution();
+            let registry = WaitRegistry::with_work_db(db.clone());
+            let holder = registry
+                .share_or_declare_with(
+                    DeclareWaitInput::builder()
+                        .execution_id(&exec_id)
+                        .reason("CI")
+                        .duration_secs(60)
+                        .now_epoch_secs(1_000)
+                        .refund_unused(true)
+                        .build(),
+                )
+                .unwrap();
+            // Fail either the initial deadline write or the subsequent settlement.
+            db.connect().unwrap().execute_batch(&format!(
+                "CREATE TRIGGER reject_release BEFORE UPDATE{update_columns} ON execution_declared_waits BEGIN SELECT RAISE(ABORT, 'injected release failure'); END;"
+            )).unwrap();
+            assert!(registry.release(&exec_id, holder.holder_id, 1_010, "done"));
+            assert!(registry.active(&exec_id, 1_010).is_none());
+            assert_eq!(registry.total_granted_secs(&exec_id), 10);
+            assert!(!registry.release(&exec_id, holder.holder_id, 1_010, "done"));
+        }
+    }
+
     #[test]
     fn wait_writes_leave_the_global_registry_available_to_readers() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

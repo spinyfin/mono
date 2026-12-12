@@ -178,7 +178,8 @@ pub fn is_revision_push_command_str(command: &str) -> bool {
     if names_cube_pr(command, "update") || names_cube_pr(command, "ensure") || names_cube_pr(command, "push") {
         return true;
     }
-    command.contains("git push") && !command.contains("--dry-run")
+    let command = peel_shell_c_payload(command).unwrap_or(command);
+    boss_engine_gh_invocation::is_git_push(command)
 }
 
 /// Whether `command` invokes `cube pr <verb>`, including every `$CUBE_BIN`
@@ -1422,6 +1423,22 @@ mod tests {
         assert!(!is_revision_push_command(&json!({
             "command": "cube pr create --branch boss/exec_abc123_01 --title 'my feature'"
         })));
+    }
+
+    #[test]
+    fn searches_and_commit_messages_are_not_pushes() {
+        for command in [
+            r#"rg "git push" tools/"#,
+            "grep -n 'git push' file",
+            r#"jj describe -m "git push fix""#,
+            "jj describe -m 'jj git push fix'",
+            "echo git push origin branch",
+        ] {
+            assert!(!is_revision_push_command_str(command), "{command}");
+            assert!(!is_pr_url_finalization_command_str(command), "{command}");
+        }
+        assert!(is_revision_push_command_str("bash -lc 'git push origin branch'"));
+        assert!(is_revision_push_command_str("echo ready && jj git push -b branch"));
     }
 
     #[test]
