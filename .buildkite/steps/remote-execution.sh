@@ -3,18 +3,17 @@
 # remote workers or on the agent that runs the step.
 #
 # Sourced by ci-env.sh (and by its test); defines functions only, no side
-# effects. On failure a function prints a `[ci-env] error:` line on stderr and
-# returns non-zero.
+# effects. Decision failures set CI_REMOTE_EXECUTION_REASON and return non-zero;
+# ci-env.sh owns the error log and annotation.
 #
 # Why: a CI agent that builds on its own cores competes with everything else
 # on that host, including the remote workers that share the hardware. Sending
 # the actions to the workers leaves the agent as a thin Bazel client and lets
 # the scheduler place the work.
 #
-# A step executes remotely only when all of these hold. A step that has not
-# opted in, a platform with no workers, or an agent whose environment names
-# no endpoint, builds on the agent with the disk cache from .ci.bazelrc:
-# those are host or step configuration, not a fallback from a failed probe.
+# A step that has not opted in builds on the agent with the disk cache from
+# .ci.bazelrc. Once opted in, all remaining conditions are required: missing
+# workers, a missing or malformed endpoint, or an exhausted probe fail the step.
 #
 #   1. The step opted in by setting CI_REMOTE_EXECUTION_ALLOWED=1 before
 #      sourcing ci-env.sh. Opt-in, not opt-out, because a step's bazel command
@@ -31,8 +30,7 @@
 #      That is host configuration (the Buildkite agent's environment hook), not
 #      repo configuration: every open branch carries its own copy of the repo's
 #      CI files, so an endpoint written there would have to be rebased into
-#      each of them when it moved, and removing the variable from an agent is
-#      the way to take that agent back to local builds without a merge.
+#      each of them when it moved. Removing the variable fails opted-in steps.
 #   4. The endpoint accepts a TCP connection and, asked for its status page,
 #      answers. The probe is retried with backoff for
 #      CI_REMOTE_PROBE_RETRY_WINDOW_SECS (default 180s) so a routine hub
@@ -67,8 +65,9 @@ CI_REMOTE_PROBE_TIMEOUT_SECS=5
 
 # How long the start-of-step probe keeps retrying when the endpoint is
 # unreachable, silent, or answering 503. A NativeLink hub restart is
-# typically well under a minute; 180s rides one through and still fails a
-# step that would otherwise spend an hour building on the agent.
+# typically well under a minute; 180s rides one through while failing a hub
+# that stays down within minutes instead of holding the agent for the whole
+# step timeout.
 CI_REMOTE_PROBE_RETRY_WINDOW_SECS="${CI_REMOTE_PROBE_RETRY_WINDOW_SECS:-180}"
 CI_REMOTE_PROBE_RETRY_INITIAL_SECS="${CI_REMOTE_PROBE_RETRY_INITIAL_SECS:-5}"
 CI_REMOTE_PROBE_RETRY_MAX_SECS="${CI_REMOTE_PROBE_RETRY_MAX_SECS:-30}"
@@ -96,10 +95,6 @@ CI_REMOTE_WATCHDOG_INTERVAL_SECS="${CI_REMOTE_WATCHDOG_INTERVAL_SECS:-15}"
 # shellcheck source=../../tools/remote-execution/remote-status.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../tools/remote-execution/remote-status.sh"
 
-_ci_remote_err() {
-  echo "[ci-env] error: $*" >&2
-}
-
 _ci_remote_os() {
   printf '%s\n' "${CI_REMOTE_WATCHDOG_OS:-$(uname -s | tr '[:upper:]' '[:lower:]')}"
 }
@@ -117,14 +112,16 @@ _ci_remote_sleep() {
 # ci_remote_endpoint_host_port <endpoint>
 #
 # Prints "<host> <port>" for an endpoint of the form grpc://<host>:<port> or
-# grpcs://<host>:<port>. The value is not echoed in the error: it is host
+# grpcs://<host>:<port>, also setting CI_REMOTE_ENDPOINT_HOST_PORT. On failure,
+# sets CI_REMOTE_EXECUTION_REASON without echoing the endpoint: it is host
 # configuration and CI logs are public.
 ci_remote_endpoint_host_port() {
   local out
   if ! out="$(remote_status_endpoint_host_port "$1")"; then
-    _ci_remote_err "CI_BAZEL_REMOTE_EXECUTOR must have the form grpc://<host>:<port> or grpcs://<host>:<port>"
+    CI_REMOTE_EXECUTION_REASON="CI_BAZEL_REMOTE_EXECUTOR must have the form grpc://<host>:<port> or grpcs://<host>:<port>"
     return 1
   fi
+  CI_REMOTE_ENDPOINT_HOST_PORT="$out"
   printf '%s\n' "$out"
 }
 
@@ -204,7 +201,7 @@ ci_remote_wait_until_ready() {
     now="$(_ci_remote_now)"
     remaining=$((deadline - now))
     if ((remaining <= 0)); then
-      CI_REMOTE_EXECUTION_REASON="${last_reason} after a ${window}s retry window, so this step fails rather than building on the agent"
+      CI_REMOTE_EXECUTION_REASON="${last_reason} after a ${window}s retry window"
       return 1
     fi
     if ((backoff > remaining)); then
@@ -466,8 +463,8 @@ ci_remote_failure_reason() {
 #                                  its outputs from disk afterwards; empty when
 #                                  off. See ci-env.sh.
 #
-# Returns non-zero for a malformed endpoint, and for an opted-in step whose
-# endpoint stays unreachable, silent, or unhealthy after the retry window.
+# Returns non-zero for an opted-in step without workers or a valid endpoint,
+# or whose endpoint stays unreachable, silent, or unhealthy after the retry window.
 # ci-env.sh then fails the step. It never returns success with remote off
 # because a probe failed.
 ci_remote_execution_decide() {
@@ -494,20 +491,18 @@ ci_remote_execution_decide() {
       ;;
     *)
       CI_REMOTE_EXECUTION_REASON="there are no remote workers for ${os_type}/${arch:-unknown}"
-      return 0
+      return 1
       ;;
   esac
   if [[ -z "$endpoint" ]]; then
     CI_REMOTE_EXECUTION_REASON="this agent does not set CI_BAZEL_REMOTE_EXECUTOR"
-    return 0
-  fi
-  if ! host_port="$(ci_remote_endpoint_host_port "$endpoint")"; then
-    CI_REMOTE_EXECUTION_REASON="CI_BAZEL_REMOTE_EXECUTOR must have the form grpc://<host>:<port> or grpcs://<host>:<port>"
     return 1
   fi
-  CI_REMOTE_ENDPOINT_HOST_PORT="$host_port"
+  if ! ci_remote_endpoint_host_port "$endpoint" > /dev/null; then
+    return 1
+  fi
+  host_port="$CI_REMOTE_ENDPOINT_HOST_PORT"
   if ! ci_remote_wait_until_ready "$os_type" "${host_port% *}" "${host_port##* }" "$endpoint"; then
-    _ci_remote_err "${CI_REMOTE_EXECUTION_REASON}"
     return 1
   fi
   http_status="${CI_REMOTE_PROBE_LAST_STATUS}"

@@ -102,6 +102,7 @@ sh_test(
     size = "small",
     srcs = ["remote_execution_test.sh"],
     data = [
+        "//:.bazelrc",
         "//:.ci.bazelrc",
         "//.buildkite/steps:ci-env.sh",
         "//.buildkite/steps:remote-execution.sh",

@@ -54,24 +54,22 @@ expect_host_port "executor.test 443" "grpcs://executor.test:443"
 expect_host_port "100.64.0.7 50051" "grpc://100.64.0.7:50051"
 expect_host_port "::1 50051" "grpc://[::1]:50051"
 
-# expect_malformed <endpoint>: fails, prints nothing on stdout, and reports the
-# error without repeating the value (CI logs are public; the endpoint is host
+# expect_malformed <endpoint>: fails, prints nothing on stdout, and sets the
+# reason without repeating the value (CI logs are public; the endpoint is host
 # configuration).
 expect_malformed() {
-  local stdout stderr_file
-  stderr_file="$(mktemp "${TEST_TMPDIR:?}/stderr.XXXXXX")"
-  if stdout="$(ci_remote_endpoint_host_port "$1" 2> "$stderr_file")"; then
-    fail "endpoint '$1': expected failure, succeeded with '${stdout}'"
+  local stdout
+  if ci_remote_endpoint_host_port "$1" > "${TEST_TMPDIR}/endpoint-output"; then
+    fail "endpoint '$1': expected failure"
     return
   fi
-  if [[ -n "$stdout" ]]; then
-    fail "endpoint '$1': a failing call must print nothing on stdout, printed '${stdout}'"
+  stdout="$(cat "${TEST_TMPDIR}/endpoint-output")"
+  expect_equal "" "$stdout" "malformed endpoint stdout"
+  if [[ "$CI_REMOTE_EXECUTION_REASON" != *"CI_BAZEL_REMOTE_EXECUTOR must have the form"* ]]; then
+    fail "endpoint '$1': missing configuration reason"
   fi
-  if ! grep -q "\[ci-env\] error: CI_BAZEL_REMOTE_EXECUTOR must have the form" "$stderr_file"; then
-    fail "endpoint '$1': unexpected stderr: $(cat "$stderr_file")"
-  fi
-  if [[ -n "$1" ]] && grep -qF -- "$1" "$stderr_file"; then
-    fail "endpoint '$1': the error repeats the endpoint: $(cat "$stderr_file")"
+  if [[ -n "$1" && "$CI_REMOTE_EXECUTION_REASON" == *"$1"* ]]; then
+    fail "endpoint '$1': the reason repeats the endpoint"
   fi
 }
 
@@ -155,8 +153,7 @@ decide() {
 }
 
 # expect_local <description>: off, no flags of any kind. Used for a step
-# that was never going to execute remotely (not opted in, no workers, no
-# endpoint), not for a failed probe.
+# that has not opted in.
 expect_local() {
   expect_equal "off" "$CI_REMOTE_EXECUTION" "$1: CI_REMOTE_EXECUTION"
   expect_equal "" "$CI_REMOTE_BAZEL_FLAGS" "$1: CI_REMOTE_BAZEL_FLAGS"
@@ -167,17 +164,13 @@ expect_local() {
 }
 
 # expect_unavailable <description> <reason substring>: decide returned
-# non-zero, no flags, and the reason names the probe result and that the
-# step fails rather than building on the agent.
+# non-zero, no flags, and a reason describing the configuration or probe failure.
 expect_unavailable() {
   expect_equal "off" "$CI_REMOTE_EXECUTION" "$1: CI_REMOTE_EXECUTION"
   expect_equal "" "$CI_REMOTE_BAZEL_FLAGS" "$1: CI_REMOTE_BAZEL_FLAGS"
   expect_equal "" "$CI_BAZEL_VERIFY_ONLY_FLAGS" "$1: CI_BAZEL_VERIFY_ONLY_FLAGS"
   if [[ "$CI_REMOTE_EXECUTION_REASON" != *"$2"* ]]; then
     fail "$1: expected a reason containing '$2', got '${CI_REMOTE_EXECUTION_REASON}'"
-  fi
-  if [[ "$CI_REMOTE_EXECUTION_REASON" != *"fails rather than building on the agent"* ]]; then
-    fail "$1: the reason does not say the step fails: ${CI_REMOTE_EXECUTION_REASON}"
   fi
 }
 
@@ -199,28 +192,31 @@ expect_local "allowed unset"
 decide darwin true "$endpoint" 0 || fail "allowed=true: decide failed"
 expect_local "allowed=true"
 
-# A platform with no workers builds on the agent whatever its environment
-# says, and the endpoint is not probed: Linux on anything but x86-64, another
-# OS, and a caller that passes no architecture.
-decide linux 1 "$endpoint" 0 aarch64 || fail "linux/aarch64: decide failed"
-expect_local "linux/aarch64"
-expect_equal "" "$(cat "$nc_calls")" "linux/aarch64: endpoint probed"
-decide freebsd 1 "$endpoint" 0 x86_64 || fail "freebsd: decide failed"
-expect_local "freebsd"
-: > "$nc_calls"
+# Opted-in steps require workers and an endpoint; no probe is made when
+# the configuration is missing or the platform is unsupported.
+for platform in "linux aarch64" "freebsd x86_64" "linux unknown"; do
+  os="${platform% *}"
+  arch="${platform#* }"
+  if decide "$os" 1 "$endpoint" 0 "$arch"; then
+    fail "$platform: decide succeeded"
+  fi
+  expect_unavailable "$platform" "no remote workers"
+  expect_equal "" "$(cat "$nc_calls")" "$platform: endpoint probed"
+done
 CI_REMOTE_EXECUTION_ALLOWED=1
-CI_BAZEL_REMOTE_EXECUTOR="$endpoint"
-ci_remote_execution_decide linux || fail "linux, no arch: decide failed"
-expect_local "linux, no arch"
-expect_equal "" "$(cat "$nc_calls")" "linux, no arch: endpoint probed"
-
-# A Mac whose environment names no endpoint.
-decide darwin 1 "" 0 || fail "no endpoint: decide failed"
-expect_local "no endpoint"
+if ci_remote_execution_decide linux; then
+  fail "linux, no arch: decide succeeded"
+fi
+expect_unavailable "linux, no arch" "no remote workers"
+if decide darwin 1 "" 0; then
+  fail "no endpoint: decide succeeded"
+fi
+expect_unavailable "no endpoint" "does not set CI_BAZEL_REMOTE_EXECUTOR"
 unset CI_BAZEL_REMOTE_EXECUTOR
-CI_REMOTE_EXECUTION_ALLOWED=1
-ci_remote_execution_decide darwin arm64 || fail "endpoint unset: decide failed"
-expect_local "endpoint unset"
+if ci_remote_execution_decide darwin arm64; then
+  fail "endpoint unset: decide succeeded"
+fi
+expect_unavailable "endpoint unset" "does not set CI_BAZEL_REMOTE_EXECUTOR"
 
 # All four conditions hold.
 decide darwin 1 "$endpoint" 0 || fail "remote: decide failed"
@@ -337,8 +333,10 @@ if decide linux 1 "$endpoint" 1; then
 fi
 expect_unavailable "linux unreachable" "did not accept a connection"
 
-decide linux 1 "" 0 || fail "linux, no endpoint: decide failed"
-expect_local "linux, no endpoint"
+if decide linux 1 "" 0; then
+  fail "linux, no endpoint: decide succeeded"
+fi
+expect_unavailable "linux, no endpoint" "does not set CI_BAZEL_REMOTE_EXECUTOR"
 
 decide linux 0 "$endpoint" 0 || fail "linux, not opted in: decide failed"
 expect_local "linux, not opted in"
@@ -348,8 +346,7 @@ expect_equal "" "$(cat "$nc_calls")" "linux, not opted in: endpoint probed"
 if decide darwin 1 "executor.test:50051" 0; then
   fail "malformed endpoint: decide succeeded"
 fi
-expect_equal "off" "$CI_REMOTE_EXECUTION" "malformed endpoint: CI_REMOTE_EXECUTION"
-expect_equal "" "$CI_REMOTE_BAZEL_FLAGS" "malformed endpoint: CI_REMOTE_BAZEL_FLAGS"
+expect_unavailable "malformed endpoint" "CI_BAZEL_REMOTE_EXECUTOR must have the form"
 
 # ---------------------------------------------------------------------------
 # Retry window: an unreachable or unhealthy executor is retried with backoff
@@ -780,6 +777,75 @@ if grep -vE '^[[:space:]]*#' "$real_rc" | grep -Fq -- '--remote_local_fallback';
   fail ".ci.bazelrc must not pass --remote_local_fallback"
 fi
 
+# Reject a local strategy only when it follows remote in the same list.
+# Single-strategy local actions remain intentional exceptions.
+strategy_has_local_fallback() {
+  awk '
+    /^[[:space:]]*#/ { next }
+    {
+      for (i = 2; i <= NF; i++) {
+        if ($i ~ /^#/) break
+        if ($i !~ /^--(strategy|spawn_strategy)=/) continue
+        value = $i
+        sub(/^--(strategy|spawn_strategy)=/, "", value)
+        sub(/^[^=]*=/, "", value)
+        count = split(value, strategies, ",")
+        remote = 0
+        for (j = 1; j <= count; j++) {
+          if (remote && strategies[j] ~ /^(local|sandboxed|standalone|linux-sandbox|processwrapper-sandbox|worker|dynamic)$/)
+            found = 1
+          if (strategies[j] == "remote") remote = 1
+        }
+      }
+    }
+    END { exit !found }
+  '
+}
+
+# Exercise the predicate with every forbidden successor, both flag forms,
+# comments, remote-only execution, and the actual explicitly local rules.
+for strategy in local sandboxed standalone linux-sandbox processwrapper-sandbox worker dynamic; do
+  for flag in --strategy=TestRunner= --spawn_strategy=; do
+    if ! printf '%s\n' "build:ci ${flag}remote,${strategy}" | strategy_has_local_fallback; then
+      fail "strategy audit missed remote,${strategy} in ${flag}"
+    fi
+  done
+done
+for line in \
+  "build:macos --strategy=TestRunner=local" \
+  "test:linux --strategy=TestRunner=linux-sandbox" \
+  "test:remote-tests --strategy=TestRunner=remote" \
+  "# build:ci --spawn_strategy=remote,local"; do
+  if printf '%s\n' "$line" | strategy_has_local_fallback; then
+    fail "strategy audit rejected an intentional rule: $line"
+  fi
+done
+if strategy_has_local_fallback < "$real_rc"; then
+  fail ".ci.bazelrc lists a local strategy after remote"
+fi
+# Unconditional rules and these configs are reachable from CI. Developer
+# configs are deliberately outside the CI policy.
+ci_rules="$(awk '
+  /^[[:space:]]*#/ { next }
+  {
+    split($1, selector, ":")
+    config = selector[2]
+    if (config == "" || config == "ci" || config ~ /^ci-/ ||
+        config == "macos" || config == "linux" || config == "remote-tests")
+      print
+  }
+' "${workspace}/.bazelrc")"
+if printf '%s\n' "$ci_rules" | strategy_has_local_fallback; then
+  fail ".bazelrc CI configs list a local strategy after remote"
+fi
+for line in \
+  "build:macos --strategy=TestRunner=local" \
+  "test:linux --strategy=TestRunner=linux-sandbox"; do
+  if ! printf '%s\n' "$ci_rules" | grep -qxF -- "$line"; then
+    fail "strategy audit must cover the explicit local rule: $line"
+  fi
+done
+
 # ci-env.sh fails the step when decide fails; it has no local-fallback path.
 env_sh="${workspace}/.buildkite/steps/ci-env.sh"
 if grep -q 'CI_REMOTE_EXECUTION_FELL_BACK' "$env_sh" "$lib"; then
@@ -788,8 +854,8 @@ fi
 if grep -q 'built on its agent' "$env_sh"; then
   fail "ci-env.sh must not annotate a local fallback"
 fi
-if ! grep -q 'does not build on the agent' "$env_sh"; then
-  fail "ci-env.sh must say the step does not build on the agent when remote execution is unavailable"
+if ! grep -q 'could not use remote execution:' "$env_sh"; then
+  fail "ci-env.sh must annotate configuration and availability failures neutrally"
 fi
 # macOS agents run these scripts with /bin/bash 3.2, which treats a single
 # quote in a ${var:-default} word as starting a quoted string and fails to

@@ -48,17 +48,16 @@ fi
 # its environment names an endpoint, and the endpoint answers after a bounded
 # retry), what executes remotely on each platform, and the reasons are in
 # remote-execution.sh, tested by //.buildkite/steps/tests. A step that has
-# not opted in, or whose agent is not configured for remote execution, runs
-# on the agent. An opted-in step whose executor stays unreachable fails
-# here: it never builds on the agent.
+# not opted in runs on the agent. An opted-in step with missing or invalid
+# remote configuration, or an executor that stays unreachable, fails here.
 # shellcheck source=remote-execution.sh
 source "$(dirname "${BASH_SOURCE[0]}")/remote-execution.sh"
 if ! ci_remote_execution_decide "$OS_TYPE" "$(uname -m)"; then
   echo "^^^ +++"
-  echo "[ci-env] error: ${CI_REMOTE_EXECUTION_REASON:-could not decide where this step should execute}. This step does not build on the agent." >&2
+  echo "[ci-env] error: ${CI_REMOTE_EXECUTION_REASON:-could not decide where this step should execute}" >&2
   if command -v buildkite-agent > /dev/null 2>&1; then
     buildkite-agent annotate --style error --context "ci-remote-execution-failed-${BUILDKITE_JOB_ID:-step}" \
-      "${BUILDKITE_LABEL:-A step} failed because remote execution is unavailable: ${CI_REMOTE_EXECUTION_REASON:-the remote executor could not be used}. The step does not build on the agent." || true
+      "${BUILDKITE_LABEL:-A step} could not use remote execution: ${CI_REMOTE_EXECUTION_REASON:-the remote executor could not be used}" || true
   fi
   exit 1
 fi
