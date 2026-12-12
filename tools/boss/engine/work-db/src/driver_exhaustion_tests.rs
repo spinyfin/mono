@@ -2524,3 +2524,28 @@ fn short_known_resets_expire_for_run_and_review_refusals() {
         );
     }
 }
+
+#[test]
+fn clearing_live_refusal_requires_ownership_and_restores_quota_hold() {
+    let (_dir, db) = open_db();
+    let observed = now();
+    db.record_quota_snapshot(
+        &quota_snapshot(observed, &[(100.0, Some(observed + 1000), true)]),
+        observed,
+    )
+    .unwrap();
+    let prior = db.list_driver_exhaustion().unwrap()["agy"].clone();
+    db.record_live_provider_refusal("agy", "owner", "live credit refusal", observed + 300, observed)
+        .unwrap();
+    db.clear_live_provider_refusal("agy", "another-execution").unwrap();
+    assert!(
+        db.list_driver_exhaustion().unwrap()["agy"]
+            .effective_refusal_message()
+            .contains("live credit refusal")
+    );
+    db.clear_live_provider_refusal("agy", "owner").unwrap();
+    let restored = &db.list_driver_exhaustion().unwrap()["agy"];
+    assert_eq!(restored.source, DriverExhaustionSource::QuotaRead);
+    assert_eq!(restored.until_epoch_s, prior.until_epoch_s);
+    assert_eq!(restored.provider_message, prior.provider_message);
+}

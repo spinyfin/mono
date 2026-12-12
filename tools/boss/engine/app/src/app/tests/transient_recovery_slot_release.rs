@@ -110,6 +110,7 @@ async fn run_recovery(server: &Arc<ServerState>) -> boss_engine_runtime::transie
     let sink = Arc::new(RecordingDispatchEventSink::new());
     let policy = RecoveryPolicy::default();
     let hosts = server.execution_coordinator.host_adapter_provider();
+    let throttle = std::sync::Mutex::new(boss_engine_runtime::transient_recovery::CreditRecoveryThrottle::default());
     let cx = RecoveryContext {
         work_db: server.work_db.as_ref(),
         live_states: &server.live_worker_states,
@@ -120,6 +121,7 @@ async fn run_recovery(server: &Arc<ServerState>) -> boss_engine_runtime::transie
         reaper: server.as_ref(),
         cube_client: server.cube_client.as_ref(),
         host_adapters: hosts.as_ref(),
+        throttle: &throttle,
     };
     run_one_pass(
         &cx,

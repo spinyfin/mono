@@ -186,9 +186,10 @@ impl KiroProgress {
         if self.state.seen.contains(&key) {
             return Ok(vec![]);
         }
-        self.state.ledger.apply_credit_refusals(&self.state.run_id)?;
+        if matches!(kind, "turn_start" | "turn_end") {
+            self.state.ledger.apply_credit_refusals(&self.state.run_id)?;
+        }
         let new_boundary = self.state.ledger.observe(payload)?;
-        self.state.ledger.apply_credit_refusals(&self.state.run_id)?;
         self.state.seen.push_back(key);
         if self.state.seen.len() > 512 {
             self.state.seen.pop_front();

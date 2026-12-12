@@ -6,6 +6,7 @@ struct KiroNudger {
     fail: bool,
     nudged: tokio::sync::Mutex<Vec<String>>,
     captures: std::sync::atomic::AtomicUsize,
+    interrupts: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
@@ -21,6 +22,11 @@ impl WorkerNudger for KiroNudger {
         } else {
             Ok(())
         }
+    }
+
+    async fn interrupt_credit_worker(&self, _: &str) -> Result<(), String> {
+        self.interrupts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
 }
 
@@ -41,6 +47,7 @@ struct Fixture {
     transcript: String,
     reaper: RecordingReaper,
     clock: i64,
+    throttle: std::sync::Mutex<crate::transient_recovery::CreditRecoveryThrottle>,
 }
 
 impl Fixture {
@@ -73,6 +80,7 @@ impl Fixture {
             transcript,
             reaper: RecordingReaper::new(),
             clock: now(),
+            throttle: Default::default(),
         }
     }
 
@@ -88,6 +96,7 @@ impl Fixture {
             reaper: &self.reaper,
             cube_client: &RecordingCube::default(),
             host_adapters: &StubHosts(None),
+            throttle: &self.throttle,
         };
         // A fresh in-memory set each time also exercises engine-restart recovery.
         run_one_pass(&cx, &mut HashSet::new(), self.clock + seconds).await
@@ -99,6 +108,7 @@ impl Fixture {
             fail,
             nudged: Default::default(),
             captures: Default::default(),
+            interrupts: Default::default(),
         }
     }
 }
@@ -181,6 +191,7 @@ async fn ordinary_idle_does_not_hold_or_resume() {
         fail: false,
         nudged: Default::default(),
         captures: Default::default(),
+        interrupts: Default::default(),
     };
     let result = f.pass(&nudger, 0).await;
     assert_eq!(result.nudged, 0);
@@ -198,6 +209,7 @@ async fn native_error_is_preferred_and_needs_no_pane_text() {
         fail: false,
         nudged: Default::default(),
         captures: Default::default(),
+        interrupts: Default::default(),
     };
     f.pass(&nudger, 0).await;
     assert_eq!(f.db.list_driver_exhaustion().unwrap()["kiro"].provider_message, MESSAGE);
@@ -235,10 +247,7 @@ async fn native_progress_does_not_rediscover_the_same_error_from_pane_history() 
     assert_eq!(f.pass(&nudger, 360).await.nudged, 0);
     assert_eq!(f.pass(&nudger, 900).await.resumed, 0);
     assert_eq!(nudger.nudged.lock().await.len(), 1);
-    assert_eq!(
-        f.db.list_driver_exhaustion().unwrap()["kiro"].until_epoch_s,
-        f.clock + 300
-    );
+    assert!(f.db.list_driver_exhaustion().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -341,17 +350,44 @@ async fn working_pane_capture_is_throttled_between_sweeps() {
             prompt: "work".into(),
         },
     );
-    let nudger = f.nudger(false);
+    let nudger = KiroNudger {
+        pane: "Kiro is working · 32m".into(),
+        ..f.nudger(false)
+    };
     f.pass(&nudger, 0).await;
     f.pass(&nudger, 1).await;
     assert_eq!(nudger.captures.load(std::sync::atomic::Ordering::SeqCst), 1);
     f.pass(&nudger, 60).await;
+    assert_eq!(nudger.captures.load(std::sync::atomic::Ordering::SeqCst), 1);
+    f.pass(&nudger, 300).await;
     assert_eq!(nudger.captures.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
-#[tokio::test]
-async fn silent_structured_retry_loop_holds_working_kiro_then_requeues_after_backoff() {
-    let row = r#"{"id":"open","payload":{"type":"turn_start","turnId":"silent-turn"}}"#;
+fn silent_retry_log(home: &std::path::Path, rows: &str) -> std::path::PathBuf {
+    let log_dir = home.join("logs/20261211T000000-1");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log = log_dir.join("kiro.log");
+    std::fs::write(&log, rows).unwrap();
+    log
+}
+
+fn silent_retry_rows(at: &str) -> String {
+    let error = serde_json::json!({
+        "turnId": "silent-turn",
+        "timestamp": at,
+        "message": r#"q.create_response.http_error {"statusCode":429,"reason":"CREDIT_CONSUMPTION_RATE_EXCEEDED"}"#
+    });
+    let hint = serde_json::json!({
+        "turnId": "silent-turn",
+        "timestamp": at,
+        "message": r#"q-client-retry.retry-after-hint.applied {"rawHintMs":3600000}"#
+    });
+    format!("{error}\n{error}\n{hint}\n")
+}
+
+async fn silent_working_fixture() -> Fixture {
+    let row =
+        r#"{"id":"open","payload":{"type":"turn_start","turnId":"silent-turn","timestamp":"2026-12-11T09:00:00Z"}}"#;
     let f = Fixture::new(&[row]).await;
     let state = f.live.snapshot().into_iter().next().unwrap();
     f.live.apply_event(
@@ -361,34 +397,121 @@ async fn silent_structured_retry_loop_holds_working_kiro_then_requeues_after_bac
             prompt: "work".into(),
         },
     );
+    f
+}
+
+#[tokio::test]
+async fn silent_structured_retry_loop_holds_working_kiro_then_resumes_in_place() {
+    let f = silent_working_fixture().await;
     let home = crate::driver::kiro::kiro_home_for_run(&f.exec).unwrap();
-    let log_dir = home.join("logs/20261211T000000-1");
-    std::fs::create_dir_all(&log_dir).unwrap();
-    let log = log_dir.join("kiro.log");
-    let error =
-        serde_json::json!({"turnId":"silent-turn", "message":r#"q.create_response.http_error {"statusCode":429}"#});
-    let hint = serde_json::json!({"turnId":"silent-turn", "message":r#"q-client-retry.retry-after-hint.applied {"rawHintMs":3600000}"#});
+    let one = serde_json::json!({
+        "turnId": "silent-turn",
+        "timestamp": "2026-12-11T09:14:52Z",
+        "message": r#"q.create_response.http_error {"statusCode":429,"reason":"CREDIT_CONSUMPTION_RATE_EXCEEDED"}"#
+    })
+    .to_string();
+    let log = silent_retry_log(&home, &format!("{one}\n"));
+    let nudger = KiroNudger {
+        pane: "Kiro is working · 32m".into(),
+        ..f.nudger(false)
+    };
+    f.pass(&nudger, 0).await;
+    assert!(f.db.list_driver_exhaustion().unwrap().is_empty());
+    std::fs::write(&log, silent_retry_rows("2026-12-11T09:14:52Z")).unwrap();
+    f.pass(&nudger, 60).await;
+    assert!(f.db.list_driver_exhaustion().unwrap().is_empty());
+    f.pass(&nudger, 300).await;
+    assert_eq!(
+        f.db.list_driver_exhaustion().unwrap()["kiro"].until_epoch_s,
+        f.clock + 3900
+    );
+    f.pass(&nudger, 3600).await;
+    assert_eq!(
+        f.db.list_driver_exhaustion().unwrap()["kiro"].until_epoch_s,
+        f.clock + 3900
+    );
+    std::fs::write(&log, silent_retry_rows("2026-12-11T09:20:00Z")).unwrap();
+    assert_eq!(f.pass(&nudger, 3900).await.nudged, 1);
+    assert_eq!(nudger.interrupts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(f.reaper.reaped_ids().await.is_empty());
+    assert_eq!(f.db.get_execution(&f.exec).unwrap().status, ExecutionStatus::Running);
+}
+
+#[tokio::test]
+async fn silent_retry_loop_requeues_when_in_place_resume_fails() {
+    let f = silent_working_fixture().await;
+    let home = crate::driver::kiro::kiro_home_for_run(&f.exec).unwrap();
+    let log = silent_retry_log(&home, &silent_retry_rows("2026-12-11T09:14:52Z"));
     let nudger = KiroNudger {
         pane: "Kiro is working · 32m".into(),
         ..f.nudger(true)
     };
-    std::fs::write(&log, format!("{error}\n")).unwrap();
-    f.pass(&nudger, 0).await;
-    assert!(f.db.list_driver_exhaustion().unwrap().is_empty());
-    std::fs::write(&log, format!("{error}\n{error}\n{hint}\n")).unwrap();
-    f.pass(&nudger, 60).await;
-    assert_eq!(
-        f.db.list_driver_exhaustion().unwrap()["kiro"].until_epoch_s,
-        f.clock + 3660
-    );
-    // Further retries in this open turn must not slide the recovery deadline.
-    f.pass(&nudger, 3600).await;
-    assert_eq!(
-        f.db.list_driver_exhaustion().unwrap()["kiro"].until_epoch_s,
-        f.clock + 3660
-    );
-    assert_eq!(f.pass(&nudger, 3660).await.resumed, 1);
+    f.pass(&nudger, 300).await;
+    std::fs::write(&log, silent_retry_rows("2026-12-11T09:20:00Z")).unwrap();
+    assert_eq!(f.pass(&nudger, 3900).await.resumed, 1);
     assert_eq!(f.reaper.reaped_ids().await, vec![f.exec.clone()]);
     assert_eq!(f.db.get_execution(&f.exec).unwrap().transient_failure_count, 2);
-    std::fs::remove_file(log).unwrap();
 }
+
+#[tokio::test]
+async fn silent_retry_loop_skips_reap_when_deadline_has_no_newer_429() {
+    let f = silent_working_fixture().await;
+    let home = crate::driver::kiro::kiro_home_for_run(&f.exec).unwrap();
+    let log = silent_retry_log(&home, &silent_retry_rows("2026-12-11T09:14:52Z"));
+    let nudger = KiroNudger {
+        pane: "Kiro is working · 32m".into(),
+        ..f.nudger(true)
+    };
+    f.pass(&nudger, 300).await;
+    assert!(f.db.list_driver_exhaustion().unwrap().contains_key("kiro"));
+    std::fs::write(&log, silent_retry_rows("2026-12-11T09:14:52Z")).unwrap();
+    assert_eq!(f.pass(&nudger, 3900).await.resumed, 0);
+    assert!(f.reaper.reaped_ids().await.is_empty());
+    assert_eq!(f.db.get_execution(&f.exec).unwrap().status, ExecutionStatus::Running);
+}
+
+#[tokio::test]
+async fn ordinary_http_429_with_long_hint_does_not_hold_dispatch() {
+    let f = silent_working_fixture().await;
+    let home = crate::driver::kiro::kiro_home_for_run(&f.exec).unwrap();
+    let error = serde_json::json!({
+        "turnId": "silent-turn", "timestamp": "2026-12-11T09:14:52Z",
+        "message": r#"q.create_response.http_error {"statusCode":429,"retryAfterHintMs":3600000}"#
+    });
+    silent_retry_log(&home, &format!("{error}\n{error}\n"));
+    let nudger = KiroNudger {
+        pane: "Kiro is working".into(),
+        ..f.nudger(false)
+    };
+    f.pass(&nudger, 0).await;
+    assert!(f.db.list_driver_exhaustion().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_pane_refusal_after_later_progress_starts_a_new_backoff() {
+    let f = Fixture::new(&[]).await;
+    let nudger = f.nudger(false);
+    f.pass(&nudger, 0).await;
+    f.pass(&nudger, 300).await;
+    std::fs::write(
+        &f.transcript,
+        r#"{"id":"next-turn","payload":{"type":"turn_start","turnId":"next"}}"#,
+    )
+    .unwrap();
+    assert_eq!(f.pass(&nudger, 360).await.nudged, 0);
+    let healthy = KiroNudger {
+        pane: "> ask a question or describe a task".into(),
+        ..f.nudger(false)
+    };
+    f.pass(&healthy, 380).await;
+    assert_eq!(f.pass(&nudger, 400).await.resumed, 0);
+    assert_eq!(
+        f.db.list_driver_exhaustion().unwrap()["kiro"].until_epoch_s,
+        f.clock + 700
+    );
+    assert_eq!(f.pass(&nudger, 699).await.nudged, 0);
+    assert_eq!(f.pass(&nudger, 700).await.nudged, 1);
+}
+
+#[path = "kiro_credit_regression_tests.rs"]
+mod regressions;

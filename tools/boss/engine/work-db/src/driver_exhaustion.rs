@@ -1120,6 +1120,10 @@ impl WorkDb {
     ) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let quota_message = load_exhaustion(&tx)?
+            .get(driver)
+            .filter(|entry| entry.window_label.is_some() && entry.until_epoch_s > retry_at)
+            .map(|entry| entry.provider_message.clone());
         record_hard_driver_refusal_in(
             &tx,
             driver,
@@ -1130,7 +1134,38 @@ impl WorkDb {
             },
             now,
         )?;
+        if let Some(message) = quota_message {
+            // The independent refusal_message carries the live diagnostic;
+            // retain the quota diagnostic for when this worker recovers.
+            let mut entries = load_exhaustion(&tx)?;
+            if let Some(entry) = entries.get_mut(driver) {
+                entry.provider_message = message;
+            }
+            store(&tx, &entries)?;
+        }
         let mut pending = PendingEvents::new();
+        super::review_batch_quota::reconcile_review_batches_for_quota_in_tx(&tx, self.review_pool_size, &mut pending)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(())
+    }
+
+    /// Drop a live refusal recorded for `execution_id` after that worker recovered in place.
+    pub fn clear_live_provider_refusal(&self, driver: &str, execution_id: &str) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut entries = load_exhaustion(&tx)?;
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let owned = entries.get(driver).is_some_and(|entry| {
+            matches!(
+                &entry.source,
+                DriverExhaustionSource::FailedRun { execution_id: owner } if owner == execution_id
+            ) || entry.refusal_probe_execution_id.as_deref() == Some(execution_id)
+        });
+        if owned && clear_entry_refusal(&mut entries, driver, now) {
+            store(&tx, &entries)?;
+        }
+        let mut pending = PendingEvents::new();
+        refresh_quota_waiters(&tx, &mut pending)?;
         super::review_batch_quota::reconcile_review_batches_for_quota_in_tx(&tx, self.review_pool_size, &mut pending)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(())
