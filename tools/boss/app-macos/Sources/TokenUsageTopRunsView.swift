@@ -37,23 +37,27 @@ struct TokenUsageTopRunsView: View {
     let roots: [TokenUsageTableNode]
     let spansCaptureBoundary: Bool
     var selectFirstOnLoad = false
+    var expandWarningsOnLoad = false
 
     @State private var selection: Set<String> = []
 
     var body: some View {
         VStack(spacing: 0) {
             if let report {
-                if report.rows.isEmpty && report.creditRows.isEmpty {
-                    emptyRanking(report)
-                } else {
-                    HSplitView {
-                        rankingTables(report)
-                        if selectedRow(report) != nil || selectedCreditRow(report) != nil {
-                            selectedInspector(report)
-                                .frame(minWidth: 280, idealWidth: 320, maxWidth: 420)
+                Group {
+                    if report.rows.isEmpty && report.creditRows.isEmpty {
+                        emptyRanking(report)
+                    } else {
+                        HSplitView {
+                            rankingTables(report)
+                            if selectedRow(report) != nil || selectedCreditRow(report) != nil {
+                                selectedInspector(report)
+                                    .frame(minWidth: 280, idealWidth: 320, maxWidth: 420)
+                            }
                         }
                     }
                 }
+                .frame(minHeight: 160, maxHeight: .infinity)
                 Divider()
                 footer(report)
             } else {
@@ -362,6 +366,9 @@ struct TokenUsageTopRunsView: View {
                 Text(note)
                     .font(.caption)
                     .foregroundStyle(.orange)
+            }
+            ForEach(UnmeasuredCoordinatorGroup.groups(report)) { group in
+                TokenUsageUnmeasuredWarning(group: group, initiallyExpanded: expandWarningsOnLoad)
             }
             if let mixed = TokenUsageFormatter.topRunsMixedConventionNote(report) {
                 Text(mixed)

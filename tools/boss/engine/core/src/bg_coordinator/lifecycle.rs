@@ -168,6 +168,14 @@ impl Host {
         let settings = environment::provision(&self.paths, &effort)?;
         let preflight = chat_backend::run_preflight(Some(&self.chat)).await?;
         chat_backend::ensure_private_socket_dir(&self.paths.host_socket)?;
+        if let Some(previous) = self.db.bg_coordinator_record()? {
+            // Recovery can reach launch without a live Session to retire. Stop
+            // its writer and capture the preserved journal before pruning it.
+            if let Some(token) = self.tmux.show_environment(SESSION, "BOSS_SPAWN_TOKEN").await? {
+                self.tmux.kill_session_verified(SESSION, &token).await?;
+            }
+            crate::coordinator_usage::acp::persist_retired(&self.db, &self.paths, &previous).await?;
+        }
         let generation = chat_backend::create_generation(self.paths.generations.clone())?;
         let mut record = BgCoordinatorRecord::builder()
             .spawn_token(crate::engine_control::generate_token())
@@ -180,6 +188,7 @@ impl Host {
         // Persist intent before tmux creation so an interrupted setup can be
         // identified and safely killed on the next pass.
         self.db.save_bg_coordinator_record(&record)?;
+        crate::coordinator_usage::acp::write_owner(generation.dir(), &record)?;
         let mut environment = BTreeMap::from([
             ("BOSS_SPAWN_TOKEN".into(), record.spawn_token.clone()),
             ("BOSS_SOCKET_PATH".into(), self.engine_socket.display().to_string()),
@@ -284,6 +293,9 @@ impl Host {
                 }
                 Err(error) => return Err(error.into()),
             }
+            // The host is stopped: persist its final journal before a replacement
+            // generation can trigger retention. Failure leaves the journal for retry.
+            crate::coordinator_usage::acp::persist_retired(&self.db, &self.paths, &record).await?;
         } else if let Some(actual) = self.tmux.show_environment(SESSION, "BOSS_SPAWN_TOKEN").await? {
             self.tmux.kill_session_verified(SESSION, &actual).await?;
         }

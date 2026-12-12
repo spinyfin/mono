@@ -11,8 +11,24 @@ import {
 } from "./context-window.js";
 import { AcpToolCallRenderer } from "./tool-calls/renderer.js";
 import { ToolCallFieldTracker } from "./tool-calls/field-tracker.js";
-import { ClaudeAcpAgent, taskNotificationDuration } from "./v1/acp-agent.js";
+import { BossResultUsage, ClaudeAcpAgent, taskNotificationDuration } from "./v1/acp-agent.js";
 import { makeLiveFixture } from "./session-fixture.js";
+
+// Missing classes must not reset a cumulative baseline or manufacture zero spend.
+{
+  const usage = new BossResultUsage();
+  assert.deepEqual(usage.increment({ opus: { inputTokens: 100, outputTokens: 10 } }), {
+    opus: { inputTokens: 100, outputTokens: 10 },
+  });
+  assert.deepEqual(usage.increment({ opus: { outputTokens: 15 } }), { opus: { outputTokens: 5 } });
+  assert.deepEqual(usage.increment({ opus: { inputTokens: 150, outputTokens: 20 } }), {
+    opus: { inputTokens: 50, outputTokens: 5 },
+  });
+  assert.deepEqual(usage.increment({ opus: { inputTokens: 25, outputTokens: 10 } }), {
+    opus: { inputTokens: 25, outputTokens: 10 },
+  });
+  assert.equal(usage.increment(undefined), undefined);
+}
 
 const renderer = AcpToolCallRenderer.for({
   _meta: { jetbrains: { air: { version: 1, nativeSubagentSessions: true } } },
@@ -966,7 +982,7 @@ console.log("PASS: SDK duration mapping and emitted lifecycle sequences match re
     stop_reason: "end_turn",
     total_cost_usd: 0,
     usage: { input_tokens: 1, output_tokens: 1 },
-    modelUsage: {},
+    modelUsage: { "claude-opus-4-6": { inputTokens: 123, outputTokens: 45 } },
   });
   const runUserPrompt = async (text: string) => {
     const promptPromise = f.agent.prompt({
@@ -1000,6 +1016,25 @@ console.log("PASS: SDK duration mapping and emitted lifecycle sequences match re
 
   // Case 1: Transcript-only notification before a user prompt is discarded when the prompt activates.
   await runUserPrompt("first");
+  const reportedUsage = () =>
+    f.updates
+      .map(
+        (event) =>
+          event.update._meta?.["dev.spinyfin.boss/modelUsage"] as
+            | { resultId: string; models: Record<string, unknown> }
+            | undefined,
+      )
+      .filter((usage) => usage !== undefined);
+  assert.deepEqual(reportedUsage().at(-1)?.models, resultFrame().modelUsage);
+  const noAssistantUsage = f.updates
+    .map((e) => e.update)
+    .find((u) => u._meta?.["dev.spinyfin.boss/modelUsage"] !== undefined);
+  assert.equal(
+    noAssistantUsage?._meta?.["dev.spinyfin.boss/contextKnown"],
+    false,
+    "a result without an assistant reports spend without inventing a context reading",
+  );
+  assert.equal(typeof reportedUsage().at(-1)?.resultId, "string");
   await send({
     type: "system",
     subtype: "task_notification",
@@ -1008,7 +1043,15 @@ console.log("PASS: SDK duration mapping and emitted lifecycle sequences match re
     summary: "stale summary from transcript-only wake",
   });
   await send({ type: "system", subtype: "session_state_changed", state: "idle" });
+  f.sessionRecord.contextUsedTokens = 321;
   await runUserPrompt("second");
+  const preservedContext = f.usageUpdates().at(-1);
+  assert.equal(
+    preservedContext?.used,
+    321,
+    "a result without an assistant preserves the session's last known context",
+  );
+  assert.equal(preservedContext?._meta?.["dev.spinyfin.boss/contextKnown"], true);
   await send({ type: "system", subtype: "session_state_changed", state: "idle" });
   await send({ type: "system", subtype: "status", status: "requesting" });
   assert.equal(autonomousSpawns().length, 1);
@@ -1016,7 +1059,21 @@ console.log("PASS: SDK duration mapping and emitted lifecycle sequences match re
     autonomousSpawns().at(-1)?.description,
     "Claude Code started a turn without a prompt.",
   );
-  await send({ ...resultFrame(), origin: { kind: "task-notification" } });
+  await send({
+    ...resultFrame(),
+    origin: { kind: "task-notification" },
+    modelUsage: { "claude-opus-4-6": { inputTokens: 223, outputTokens: 75 } },
+  });
+  assert.equal(
+    reportedUsage().length,
+    3,
+    "both prompt results and the autonomous result report usage",
+  );
+  assert.deepEqual(
+    reportedUsage().at(-1)?.models,
+    { "claude-opus-4-6": { inputTokens: 100, outputTokens: 30 } },
+    "autonomous increments include spend without normalizing absent cache counters to zero",
+  );
   await send({ type: "system", subtype: "session_state_changed", state: "idle" });
 
   // Case 2: Transcript-only notification followed by an un-owed idle is discarded when the cycle ends.
