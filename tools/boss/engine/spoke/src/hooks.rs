@@ -90,6 +90,7 @@ pub async fn ingest(journal: &SharedJournal, execution: &ExecutionRecord, bytes:
         let event = driver.normalize_progress_event(&raw)?;
         let mut wire = worker_event::to_wire(&event);
         wire.from_subagent = subagent;
+        wire.tool_call_id = boss_engine_driver::hook_tool_call_id(&raw);
         let mut observations = Vec::new();
         if let Some(boss_protocol_spoke::v1::worker_event::Event::Stop(stop)) = &mut wire.event
             && !subagent

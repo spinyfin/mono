@@ -64,14 +64,16 @@ const ADAPTER_FILENAME: &str = "boss-grok-hook-adapter.py";
 
 /// Every Grok hook lifecycle event Boss wires to the `boss-event` forwarder.
 /// Matches the documented/observed event set (design §"The event / progress
-/// stream") and mirrors Claude's own lifecycle event list. Nine names are
-/// wired: the seven that map onto a `WorkerEvent` plus `StopFailure` and
-/// `StopCancelled`, which the progress normalizer forwards as `Notification`.
+/// stream") and mirrors Claude's own lifecycle event list. Failed and denied
+/// calls (`PostToolUseFailure`, `PermissionDenied`) close the matching open
+/// call; `StopFailure` and `StopCancelled` still forward as `Notification`.
 const GROK_HOOK_EVENTS: &[&str] = &[
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
     "PostToolUse",
+    "PostToolUseFailure",
+    "PermissionDenied",
     "Stop",
     "StopFailure",
     "StopCancelled",
@@ -236,10 +238,13 @@ pub fn write_hooks(
         .as_array_mut()
         .expect("PreToolUse hook entry is always inserted as a JSON array");
     for guard in guards {
+        // Canonicalise first, then wrap the inner guard so a denial still
+        // forwards a terminal call without changing the adapter prefix the
+        // hook runner invokes.
         let wrapped_command = format!(
             "{adapter} {guard}",
             adapter = shell_quote(&adapter_path.display().to_string()),
-            guard = shell_quote(&guard.command),
+            guard = shell_quote(&crate::guard_with_call_completion(&guard.command, obs_config)),
         );
         let mut hook = json!({
             "type": "command",
@@ -778,8 +783,18 @@ mod tests {
         let guard_1 = pre_tool_use[1]["hooks"][0]["command"].as_str().unwrap();
         assert!(guard_1.starts_with(&shell_quote(&adapter_path.display().to_string())));
         assert!(guard_1.contains("BOSS_DATA_DIR="));
+        assert!(
+            guard_1.contains("PostToolUseFailure"),
+            "a denied guard must still close its open call: {guard_1}"
+        );
         let guard_2 = pre_tool_use[2]["hooks"][0]["command"].as_str().unwrap();
         assert!(guard_2.contains("python3 -c"));
+        for event in ["PostToolUseFailure", "PermissionDenied"] {
+            assert!(
+                hooks_doc["hooks"][event].as_array().is_some_and(|a| !a.is_empty()),
+                "missing forwarder wiring for {event}: {hooks_doc:#}"
+            );
+        }
     }
 
     #[test]

@@ -16,8 +16,8 @@ boss-engine-utils = { path = "../utils" }
 boss-execution-contracts = { path = "../execution-contracts" }
 boss-protocol = { path = "../../protocol" }
 boss-work-db = { path = "../work-db" }
+serde_json = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 boss-work-db = { path = "../work-db", features = ["test-support"] }
-serde_json = { workspace = true }

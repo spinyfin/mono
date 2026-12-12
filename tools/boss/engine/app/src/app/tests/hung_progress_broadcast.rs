@@ -40,7 +40,7 @@ async fn check_resumed_progress(
         pre_tool_use(&execution).event,
         if silent_tool_condition == SemanticToolCondition::Yielded {
             WorkerEvent::ToolPoll {
-                session_id: "codex-session".into(),
+                session_id: SESSION.into(),
                 awaiting_model: true,
             }
         } else {
@@ -113,7 +113,7 @@ async fn check_resumed_progress(
         &state,
         &hook(
             WorkerEvent::ModelProgress {
-                session_id: "codex-session".into(),
+                session_id: SESSION.into(),
             },
             &execution,
         ),
@@ -133,7 +133,7 @@ async fn check_resumed_progress(
 async fn long_tool_poll_publishes_recovery_without_a_tool_boundary() {
     check_resumed_progress(
         WorkerEvent::ToolPoll {
-            session_id: "codex-session".into(),
+            session_id: SESSION.into(),
             awaiting_model: false,
         },
         SemanticToolCondition::Yielded,
@@ -146,7 +146,7 @@ async fn long_tool_poll_publishes_recovery_without_a_tool_boundary() {
 async fn fresh_yield_publishes_recovery_while_command_remains_running() {
     check_resumed_progress(
         WorkerEvent::ToolPoll {
-            session_id: "codex-session".into(),
+            session_id: SESSION.into(),
             awaiting_model: true,
         },
         SemanticToolCondition::Yielded,
@@ -169,7 +169,7 @@ async fn repeated_tool_completion_publishes_recovery_without_changing_activity()
 async fn model_output_publishes_recovery_without_changing_activity() {
     check_resumed_progress(
         WorkerEvent::ModelProgress {
-            session_id: "codex-session".into(),
+            session_id: SESSION.into(),
         },
         SemanticToolCondition::Idle,
         SemanticToolCondition::Idle,
