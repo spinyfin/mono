@@ -18,6 +18,8 @@ struct Recovery {
     resume_at: Option<i64>,
     progress: String,
     recovered: bool,
+    #[serde(default)]
+    requeue_at: Option<i64>,
 }
 
 fn progress(lines: &[Value]) -> String {
@@ -57,11 +59,19 @@ pub(super) async fn recover(
     };
     let watermark = progress(&inspection.lines);
     let key = format!("kiro_credit_recovery.{}", execution.id);
-    let mut recovery: Option<Recovery> = cx
-        .work_db
-        .get_metadata(&key)?
-        .map(|raw| serde_json::from_str(&raw))
-        .transpose()?;
+    let mut recovery: Option<Recovery> =
+        cx.work_db
+            .get_metadata(&key)?
+            .and_then(|raw| match serde_json::from_str(&raw) {
+                Ok(recovery) => Some(recovery),
+                Err(error) => {
+                    tracing::warn!(execution_id = execution.id, %error, "discarding corrupt Kiro recovery state");
+                    None
+                }
+            });
+    if recovery.is_none() {
+        cx.work_db.delete_metadata(&key)?;
+    }
     // Structured, flagged provider errors take precedence. Pane matching is
     // only a fallback when the native tail supplies no error at all.
     let evidence = match inspection.trailing_error.as_deref() {
@@ -87,6 +97,7 @@ pub(super) async fn recover(
             Some((error.to_owned(), identity))
         }
         Some(_) => None,
+        None if !should_inspect(state.activity) && !capture_due(&execution.id, now) => None,
         None => cx
             .nudger
             .capture_worker(&execution.id)
@@ -151,6 +162,8 @@ pub(super) async fn recover(
     }
     let Some(mut recovery) = recovery else { return Ok(false) };
     if recovery.recovered {
+        // Keep the observation while this execution is live so stale pane
+        // history cannot arm it again; settlement/teardown deletes the key.
         return Ok(inspection.trailing_error.as_deref().is_none_or(is_credit_rate_limit));
     }
     if now < recovery.retry_at {
@@ -163,7 +176,7 @@ pub(super) async fn recover(
     } else {
         recovery.resume_at = Some(now);
         cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
-        match cx.nudger.nudge_worker(&execution.id,
+        match cx.nudger.resume_credit_worker(&execution.id,
             "The Kiro credit-rate backoff has elapsed. Continue your unfinished task in this session, retrying the interrupted step.".into()).await {
             Ok(()) => {
                 outcome.nudged += 1;
@@ -173,14 +186,40 @@ pub(super) async fn recover(
             Err(error) => tracing::warn!(execution_id = execution.id, %error, "Kiro in-place resume failed; requeueing provider limit"),
         }
     }
-    cx.work_db
-        .record_live_provider_refusal("kiro", &execution.id, &recovery.evidence, now + BACKOFF_SECS, now)?;
+    if recovery.requeue_at.is_none() {
+        recovery.requeue_at = Some(now);
+        cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
+        cx.work_db
+            .record_live_provider_refusal("kiro", &execution.id, &recovery.evidence, now + BACKOFF_SECS, now)?;
+    }
     let signal = ProviderLimitSignal {
         kind: ProviderLimitKind::RateLimit,
         provider_message: recovery.evidence,
-        reset_epoch_s: None,
-        retry_after_secs: Some(BACKOFF_SECS as u64),
+        reset_epoch_s: recovery.requeue_at.map(|started| started + BACKOFF_SECS),
+        retry_after_secs: None,
     };
     super::provider_requeue::requeue(cx, execution, "kiro", &signal, now, outcome, occupancy).await;
+    if cx.work_db.get_execution(&execution.id)?.status.is_terminal() {
+        cx.work_db.delete_metadata(&key)?;
+    }
     Ok(true)
+}
+
+// The missing-Stop fallback must sample Working panes, but never capture them
+// on every sweep. Restarting the engine may take one additional sample.
+fn capture_due(id: &str, now: i64) -> bool {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<String, i64>>> =
+        std::sync::OnceLock::new();
+    let mut last = LAST
+        .get_or_init(Default::default)
+        .lock()
+        .expect("capture throttle poisoned");
+    if last.get(id).is_some_and(|previous| now < previous + 60) {
+        return false;
+    }
+    if last.len() >= 128 && !last.contains_key(id) {
+        last.pop_first();
+    }
+    last.insert(id.to_owned(), now);
+    true
 }

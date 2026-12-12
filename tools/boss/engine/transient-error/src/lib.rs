@@ -480,6 +480,20 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn string_messages_distinguish_errors_from_assistant_progress() {
+        // Kiro native errors normalize to flagged system rows.
+        let error = json!({"type":"system", "isApiErrorMessage":true, "message":"rate limit exceeded"});
+        let assistant = json!({"type":"assistant", "message":"Continuing the interrupted step"});
+        assert_eq!(
+            extract_flagged_worker_error(std::slice::from_ref(&error)),
+            Some("rate limit exceeded".into())
+        );
+        assert!(!is_progress_entry(&error));
+        assert!(is_progress_entry(&assistant));
+        assert_eq!(extract_flagged_worker_error(&[error, assistant]), None);
+    }
+
     // ─── classify_claude_error ────────────────────────────────────────
 
     #[test]

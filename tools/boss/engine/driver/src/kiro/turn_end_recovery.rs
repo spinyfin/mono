@@ -47,6 +47,44 @@ impl BoundaryControl for KiroControl {
         KiroBinding(self.0.clone()).verify_boundary()
     }
 
+    fn prepare_credit_retry(&self, pane: &str) -> anyhow::Result<()> {
+        ensure!(
+            super::credit_rate_limit::from_pane(pane).is_some(),
+            "Kiro credit retry requires refusal and idle prompt"
+        );
+        let control = home::control_dir_for_run(&self.0)?;
+        pending_input::inspect(&control, |state| {
+            ensure!(
+                !state.stopped && !state.interrupting && state.permitted.is_none(),
+                "Kiro admission fence is closed"
+            );
+            KiroBinding(self.0.clone()).verify_boundary()?;
+            let active = native_records::read(&self.0, |records, complete| {
+                ensure!(
+                    complete && !records.pending_user && records.ledger.turns.len() as u64 == state.admitted,
+                    "Kiro credit retry has pending admission or incomplete native records"
+                );
+                Ok(records.ledger.active.clone())
+            })?;
+            if let Some(active) = active {
+                let path = control.join("credit-refused-turns.json");
+                home::check_private_entry(&path)?;
+                let mut refused: std::collections::BTreeSet<String> = match std::fs::read(&path) {
+                    Ok(bytes) => serde_json::from_slice(&bytes)?,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+                    Err(error) => return Err(error.into()),
+                };
+                refused.insert(active);
+                boss_engine_utils::atomic_blob::write_blob_atomic_with_mode(
+                    &path,
+                    &serde_json::to_vec(&refused)?,
+                    0o600,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     fn input_ready(&self) -> anyhow::Result<bool> {
         let control = home::control_dir_for_run(&self.0)?;
         pending_input::inspect(&control, |state| {

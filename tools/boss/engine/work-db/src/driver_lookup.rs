@@ -531,12 +531,10 @@ impl WorkDb {
     /// has been allocated, or spawn has not yet written the launch tuple.
     pub fn launched_driver_slug(&self, execution_id: &str) -> Result<Option<String>> {
         let conn = self.connect()?;
-        Ok(query_execution(&conn, execution_id)?.and_then(|execution| {
-            if execution.model.as_deref().is_none_or(str::is_empty) {
-                return None;
-            }
-            execution.driver.filter(|driver| !driver.is_empty())
-        }))
+        Ok(conn.query_row(
+            "SELECT driver FROM work_executions WHERE id = ?1 AND model IS NOT NULL AND model != '' AND driver != ''",
+            [execution_id], |row| row.get::<_, Option<String>>(0),
+        ).optional()?.flatten())
     }
 
     /// `products.default_driver` for the product owning the document

@@ -174,6 +174,11 @@ const ERROR_CLIP_BYTES: usize = 240;
 pub trait WorkerNudger: Send + Sync {
     async fn nudge_worker(&self, run_id: &str, text: String) -> Result<(), String>;
 
+    /// Resume a corroborated credit refusal through the driver's admission control.
+    async fn resume_credit_worker(&self, run_id: &str, text: String) -> Result<(), String> {
+        self.nudge_worker(run_id, text).await
+    }
+
     /// Read the current visible pane for drivers whose interactive failures
     /// are not always written to their native transcript.
     async fn capture_worker(&self, _run_id: &str) -> Result<String, String> {
@@ -465,6 +470,19 @@ async fn process_state(
     let grace_cutoff = now_epoch_secs - RECOVERY_GRACE_SECS;
 
     let execution_id = state.run_id.clone();
+    // Working workers on other drivers retain the original early-return and
+    // grace accounting. Resolve only the small driver binding first.
+    if !should_inspect(state.activity)
+        && work_db
+            .launched_driver_slug(&execution_id)
+            .ok()
+            .flatten()
+            .or_else(|| work_db.get_execution_driver_slug(&execution_id).ok().flatten())
+            .as_deref()
+            != Some("kiro")
+    {
+        return;
+    }
     let execution = match work_db.get_execution(&execution_id) {
         Ok(e) => e,
         Err(err) => {
@@ -475,6 +493,9 @@ async fn process_state(
     // Terminal executions are settled (completion path / dead-PID
     // sweep / a prior recovery pass handled them).
     if execution.status.is_terminal() {
+        if let Err(error) = work_db.delete_metadata(&format!("kiro_credit_recovery.{execution_id}")) {
+            tracing::warn!(execution_id, %error, "could not clean settled Kiro recovery");
+        }
         return;
     }
 

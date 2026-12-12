@@ -2250,6 +2250,14 @@ impl ServerState {
         self.run_cost_capture.forget(run_id);
         self.agy_background_tasks.forget(run_id);
         self.wait_registry.forget(run_id);
+        if self
+            .work_db
+            .get_execution(run_id)
+            .is_ok_and(|execution| execution.status.is_terminal())
+            && let Err(error) = self.work_db.delete_metadata(&format!("kiro_credit_recovery.{run_id}"))
+        {
+            tracing::warn!(run_id, %error, "could not clean settled Kiro recovery");
+        }
     }
 
     pub(super) fn next_fanout_seq(&self) -> u64 {
@@ -2279,6 +2287,15 @@ impl boss_engine_runtime::transient_recovery::WorkerNudger for ServerState {
             .await
             .map(|_| ())
             .map_err(|e| e.to_string())
+    }
+
+    async fn resume_credit_worker(&self, run_id: &str, text: String) -> Result<(), String> {
+        let pane = self.capture_worker(run_id).await?;
+        let control = self
+            .boundary_control_for_run(run_id)
+            .ok_or("no native boundary control")?;
+        control.prepare_credit_retry(&pane).map_err(|error| error.to_string())?;
+        self.nudge_worker(run_id, text).await
     }
 
     async fn capture_worker(&self, run_id: &str) -> Result<String, String> {

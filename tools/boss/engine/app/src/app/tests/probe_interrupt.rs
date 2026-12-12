@@ -21,6 +21,8 @@
 
 use super::*;
 
+mod credit_recovery;
+
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;

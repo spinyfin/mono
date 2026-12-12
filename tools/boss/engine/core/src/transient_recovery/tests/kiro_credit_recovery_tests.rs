@@ -5,11 +5,13 @@ struct KiroNudger {
     pane: String,
     fail: bool,
     nudged: tokio::sync::Mutex<Vec<String>>,
+    captures: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
 impl WorkerNudger for KiroNudger {
     async fn capture_worker(&self, _: &str) -> Result<String, String> {
+        self.captures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self.pane.clone())
     }
     async fn nudge_worker(&self, id: &str, _: String) -> Result<(), String> {
@@ -96,6 +98,7 @@ impl Fixture {
             pane: refusal_pane(),
             fail,
             nudged: Default::default(),
+            captures: Default::default(),
         }
     }
 }
@@ -177,6 +180,7 @@ async fn ordinary_idle_does_not_hold_or_resume() {
         pane: "> ask a question or describe a task".into(),
         fail: false,
         nudged: Default::default(),
+        captures: Default::default(),
     };
     let result = f.pass(&nudger, 0).await;
     assert_eq!(result.nudged, 0);
@@ -193,6 +197,7 @@ async fn native_error_is_preferred_and_needs_no_pane_text() {
         pane: String::new(),
         fail: false,
         nudged: Default::default(),
+        captures: Default::default(),
     };
     f.pass(&nudger, 0).await;
     assert_eq!(f.db.list_driver_exhaustion().unwrap()["kiro"].provider_message, MESSAGE);
@@ -252,4 +257,94 @@ async fn a_new_native_refusal_with_the_same_message_starts_a_new_backoff() {
     );
     assert_eq!(f.pass(&nudger, 659).await.nudged, 0);
     assert_eq!(f.pass(&nudger, 660).await.nudged, 1);
+}
+
+#[tokio::test]
+async fn corrupt_state_is_discarded_and_recovery_can_resume() {
+    let f = Fixture::new(&[]).await;
+    let key = format!("kiro_credit_recovery.{}", f.exec);
+    f.db.set_metadata(&key, "{broken").unwrap();
+    let nudger = f.nudger(false);
+    f.pass(&nudger, 0).await;
+    assert_eq!(f.pass(&nudger, 300).await.nudged, 1);
+    assert!(serde_json::from_str::<serde_json::Value>(&f.db.get_metadata(&key).unwrap().unwrap()).is_ok());
+}
+
+#[tokio::test]
+async fn requeue_retries_do_not_extend_the_refusal_hold_and_clean_up_after_reap() {
+    let mut f = Fixture::new(&[]).await;
+    f.reaper = RecordingReaper::reporting(PaneReleaseOutcome::NoLiveWorker);
+    let nudger = f.nudger(true);
+    f.pass(&nudger, 0).await;
+    f.pass(&nudger, 300).await;
+    f.pass(&nudger, 400).await;
+    assert_eq!(
+        f.db.list_driver_exhaustion().unwrap()["kiro"].until_epoch_s,
+        f.clock + 600
+    );
+    f.reaper = RecordingReaper::new();
+    assert_eq!(f.pass(&nudger, 500).await.resumed, 1);
+    assert!(
+        f.db.get_metadata(&format!("kiro_credit_recovery.{}", f.exec))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn native_credit_spelling_and_provider_backoff_determine_retry_time() {
+    let message = "credit_consumption_rate_exceeded retryAfterHintMs: 900000";
+    let row = serde_json::json!({"id":"provider-refusal", "payload":{"type":"error", "message":message}}).to_string();
+    let f = Fixture::new(&[&row]).await;
+    let nudger = f.nudger(false);
+    f.pass(&nudger, 0).await;
+    assert_eq!(
+        f.db.list_driver_exhaustion().unwrap()["kiro"].until_epoch_s,
+        f.clock + 900
+    );
+    assert_eq!(f.pass(&nudger, 899).await.nudged, 0);
+    assert_eq!(f.pass(&nudger, 900).await.nudged, 1);
+}
+
+#[tokio::test]
+async fn working_non_kiro_retains_early_return_and_grace_accounting() {
+    let f = Fixture::new(&[]).await;
+    let execution = f.db.get_execution(&f.exec).unwrap();
+    f.db.update_work_item(
+        &execution.work_item_id,
+        crate::work::WorkItemPatch {
+            driver: Some("claude".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    f.db.force_started_at_for_test(&f.exec, f.clock).unwrap();
+    let state = f.live.snapshot().into_iter().next().unwrap();
+    f.live.apply_event(
+        state.slot_id,
+        &WorkerEvent::UserPromptSubmit {
+            session_id: "s".into(),
+            prompt: "work".into(),
+        },
+    );
+    assert_eq!(f.pass(&f.nudger(false), 0).await.grace_skipped, 0);
+}
+
+#[tokio::test]
+async fn working_pane_capture_is_throttled_between_sweeps() {
+    let f = Fixture::new(&[]).await;
+    let state = f.live.snapshot().into_iter().next().unwrap();
+    f.live.apply_event(
+        state.slot_id,
+        &WorkerEvent::UserPromptSubmit {
+            session_id: "s".into(),
+            prompt: "work".into(),
+        },
+    );
+    let nudger = f.nudger(false);
+    f.pass(&nudger, 0).await;
+    f.pass(&nudger, 1).await;
+    assert_eq!(nudger.captures.load(std::sync::atomic::Ordering::SeqCst), 1);
+    f.pass(&nudger, 60).await;
+    assert_eq!(nudger.captures.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
