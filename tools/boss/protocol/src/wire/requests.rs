@@ -685,6 +685,9 @@ remaining_requests! {
     /// this flag holds. Replies with [`FrontendEvent::AutomationStateResult`].
     GetAutomationState,
 
+    /// Read-only Boothby snapshot. Replies with [`FrontendEvent::BoothbyState`].
+    GetBoothbyState,
+
     /// Read-only: snapshot a work item's CI attempt budget — the
     /// `tasks.ci_attempt_budget` override, the product's default, the
     /// effective value the engine uses, and the live
@@ -1362,6 +1365,13 @@ remaining_requests! {
     /// `created_at DESC`. Replies with [`FrontendEvent::AutomationTasksList`].
     ListAutomationTasks {
         automation_id: String,
+    },
+
+    /// Pass history, newest first (`limit` defaults to 50). Replies with
+    /// [`FrontendEvent::BoothbyPassesList`].
+    ListBoothbyPasses {
+        #[serde(default)]
+        limit: Option<i64>,
     },
 
     ListChores {
