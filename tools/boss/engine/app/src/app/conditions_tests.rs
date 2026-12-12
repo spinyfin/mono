@@ -723,15 +723,20 @@ async fn live_kiro_credit_rate_refusal_is_visible_as_a_driver_condition() {
         .iter()
         .find(|c| c.scope == ConditionScope::Driver("kiro".into()))
         .unwrap();
-    assert_eq!(condition.kind, ConditionKind::DriverQuotaExhausted);
+    assert_eq!(condition.kind, ConditionKind::KiroConcurrencyLimited);
     assert!(condition.evidence.contains(evidence));
+    assert!(condition.evidence.contains("limited to"));
+    let availability = state.work_db.driver_availability().unwrap();
     assert!(
-        state
-            .work_db
-            .driver_availability()
-            .unwrap()
+        availability
             .exclusions
             .iter()
-            .any(|line| line.starts_with("kiro excluded:"))
+            .all(|line| !line.starts_with("kiro excluded: quota")),
+        "{:?}",
+        availability.exclusions
     );
+    let cap = availability
+        .kiro_concurrency
+        .expect("Kiro cap after a credit-rate signal");
+    assert_eq!(cap.limit, 1);
 }

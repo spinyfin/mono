@@ -90,7 +90,7 @@
 //! an allocated row is actually routed to its driver rather than the
 //! recorded decision being an inert audit trail.
 
-use boss_protocol::DriverTrafficSplit;
+use boss_protocol::{DRIVER_SLUG_KIRO, DriverTrafficSplit};
 use sha2::{Digest, Sha256};
 
 use super::*;
@@ -137,6 +137,9 @@ pub const REASON_DEFAULT: &str = "default";
 pub const REASON_ALLOCATION_FAILED: &str = "allocation_failed";
 /// Availability hold, distinct from an invalid allocation configuration.
 pub const REASON_ALLOCATION_WAIT: &str = "allocation_wait";
+/// The split picked Kiro but the adaptive credit-rate cap was full, so the
+/// row was placed among the remaining eligible drivers.
+pub const REASON_ALLOCATION_OVERFLOW: &str = "allocation_overflow";
 
 /// Why allocation refused to choose a driver: no eligible driver holds a
 /// share, the persisted split is unreadable, or the work item's kind is not
@@ -257,6 +260,15 @@ impl DriverDecision {
             model: None,
             driver: Some(driver.to_owned()),
             reason: REASON_ALLOCATION,
+            split_at_decision: Some(split),
+        }
+    }
+
+    fn allocation_overflow(driver: &'static str, split: DriverTrafficSplit) -> Self {
+        Self {
+            model: None,
+            driver: Some(driver.to_owned()),
+            reason: REASON_ALLOCATION_OVERFLOW,
             split_at_decision: Some(split),
         }
     }
@@ -457,6 +469,7 @@ pub(crate) fn driver_decision_from_columns(
     let reason = match reason_raw.as_str() {
         REASON_EXPLICIT => REASON_EXPLICIT,
         REASON_ALLOCATION => REASON_ALLOCATION,
+        REASON_ALLOCATION_OVERFLOW => REASON_ALLOCATION_OVERFLOW,
         REASON_CAPABILITY => REASON_CAPABILITY,
         REASON_POOL => REASON_POOL,
         REASON_LEGACY_PERCENTAGE => REASON_LEGACY_PERCENTAGE,
@@ -639,7 +652,14 @@ pub(crate) fn decide_execution_driver_for_probe(
         let requested = member.requested_driver;
         let exhausted =
             super::driver_exhaustion::available_drivers_for_review_pool(conn, &[requested.as_str()], probe)?.exhausted;
-        return Ok(ProbeDriverRouting::new(DriverDecision::pool(requested), exhausted));
+        return enforce_kiro_limit(
+            conn,
+            work_item_id,
+            None,
+            &[],
+            probe,
+            ProbeDriverRouting::new(DriverDecision::pool(requested), exhausted),
+        );
     }
     // Guides have a fixed Codex profile, including when their comparison id
     // has no task row. Revalidate that driver instead of clearing its hold
@@ -655,10 +675,14 @@ pub(crate) fn decide_execution_driver_for_probe(
         } else {
             super::driver_exhaustion::available_drivers(conn, &[pool_driver], probe)?
         };
-        return Ok(ProbeDriverRouting::new(
-            DriverDecision::pool(pool_driver),
-            available.exhausted,
-        ));
+        return enforce_kiro_limit(
+            conn,
+            work_item_id,
+            None,
+            &[],
+            probe,
+            ProbeDriverRouting::new(DriverDecision::pool(pool_driver), available.exhausted),
+        );
     }
     let row = conn
         .query_row(
@@ -720,7 +744,14 @@ pub(crate) fn decide_execution_driver_for_probe(
         );
         if pin_honourable {
             let exhausted = super::driver_exhaustion::available_drivers(conn, &[driver.as_str()], probe)?.exhausted;
-            return Ok(ProbeDriverRouting::new(DriverDecision::explicit(driver), exhausted));
+            return enforce_kiro_limit(
+                conn,
+                work_item_id,
+                task_kind.as_ref().ok(),
+                &[],
+                probe,
+                ProbeDriverRouting::new(DriverDecision::explicit(driver), exhausted),
+            );
         }
         tracing::info!(
             work_item_id = %work_item_id,
@@ -754,7 +785,14 @@ pub(crate) fn decide_execution_driver_for_probe(
         && eligible.contains(driver)
     {
         let exhausted = super::driver_exhaustion::available_drivers(conn, &[*driver], probe)?.exhausted;
-        return Ok(ProbeDriverRouting::new(DriverDecision::capability(driver), exhausted));
+        return enforce_kiro_limit(
+            conn,
+            work_item_id,
+            Some(&task_kind),
+            &[],
+            probe,
+            ProbeDriverRouting::new(DriverDecision::capability(driver), exhausted),
+        );
     }
     let split = load_driver_traffic_split_conn(conn)?;
     let funded: Vec<_> = eligible
@@ -785,10 +823,59 @@ pub(crate) fn decide_execution_driver_for_probe(
         };
         allocation_refused_with_split(message, split)
     })?;
-    Ok(ProbeDriverRouting::new(
-        DriverDecision::allocated(driver, split),
-        exhausted_drivers,
-    ))
+    enforce_kiro_limit(
+        conn,
+        work_item_id,
+        Some(&task_kind),
+        &eligible,
+        probe,
+        ProbeDriverRouting::new(DriverDecision::allocated(driver, split), exhausted_drivers),
+    )
+}
+
+/// When allocation (or a pin) chose Kiro and the adaptive cap is full,
+/// overflow onto remaining eligible drivers or hold. Pins and sole-capability
+/// choices cannot overflow.
+fn enforce_kiro_limit(
+    conn: &Connection,
+    work_item_id: &str,
+    task_kind: Option<&TaskKind>,
+    overflow_eligible: &[&'static str],
+    probe: Option<&str>,
+    routing: ProbeDriverRouting,
+) -> Result<ProbeDriverRouting> {
+    let Some(driver) = routing.decision.driver.as_deref() else {
+        return Ok(routing);
+    };
+    if driver != DRIVER_SLUG_KIRO {
+        return Ok(routing);
+    }
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let Some(_status) = super::kiro_concurrency::at_limit(conn, probe, now)? else {
+        return Ok(routing);
+    };
+    if routing.decision.reason == REASON_ALLOCATION {
+        let remaining: Vec<&'static str> = overflow_eligible
+            .iter()
+            .copied()
+            .filter(|candidate| *candidate != DRIVER_SLUG_KIRO)
+            .collect();
+        if let Some(kind) = task_kind
+            && let Ok(overflow) = allocate_among(
+                routing.decision.split_at_decision.unwrap_or_default(),
+                work_item_id,
+                kind,
+                &remaining,
+            )
+        {
+            let split = routing.decision.split_at_decision.unwrap_or_default();
+            return Ok(ProbeDriverRouting::new(
+                DriverDecision::allocation_overflow(overflow, split),
+                routing.exhausted_drivers,
+            ));
+        }
+    }
+    Err(super::kiro_concurrency::wait_for_headroom(routing.decision.split_at_decision, now).into())
 }
 
 /// Place `work_item_id` on `split`'s bucket line restricted to `eligible`,
@@ -932,6 +1019,9 @@ pub(crate) fn record_execution_driver_decision(
                 }
             }
             snapshot["exclusions"] = serde_json::to_value(exclusions)?;
+            if decision.reason == REASON_ALLOCATION_OVERFLOW {
+                snapshot["kiro_overflow"] = serde_json::json!(true);
+            }
             Ok(serde_json::to_string(&snapshot)?)
         })
         .transpose()?;

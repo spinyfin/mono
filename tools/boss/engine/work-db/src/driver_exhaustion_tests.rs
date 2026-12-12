@@ -2435,10 +2435,14 @@ fn kiro_credit_throttle_holds_pins_and_reroutes_allocated_work() {
             let exhaustion = db.list_driver_exhaustion().unwrap();
             assert_eq!(exhaustion["kiro"].until_epoch_s, until);
             assert_eq!(exhaustion["kiro"].reset_reported, !hint.is_empty());
-            assert_driver_held(&db, "kiro", until);
+            assert_driver_available(&db, "kiro");
             let availability = db.driver_availability().unwrap();
-            assert_eq!(availability.effective.unwrap().kiro, 0);
-            assert!(availability.blocked.iter().any(|block| block.driver == "kiro"));
+            assert_eq!(availability.effective.unwrap().kiro, 50);
+            assert!(availability.blocked.iter().all(|block| block.driver != "kiro"));
+            let cap = availability
+                .kiro_concurrency
+                .expect("credit-rate applies the adaptive cap");
+            assert_eq!(cap.limit, 1);
             assert!(
                 db.get_execution(&exec.id)
                     .unwrap()
@@ -2447,26 +2451,25 @@ fn kiro_credit_throttle_holds_pins_and_reroutes_allocated_work() {
                     .starts_with("HTTP 429")
             );
             assert_eq!(resumed.transient_failure_count, exec.transient_failure_count);
+            let successor_driver = db
+                .get_execution_driver_decision(&resumed.id)
+                .unwrap()
+                .unwrap()
+                .driver
+                .as_deref()
+                .map(str::to_owned);
             if pinned {
-                assert_eq!(resumed.dispatch_not_before.as_deref(), Some(until.to_string().as_str()));
-                assert_eq!(
-                    db.claim_execution_for_dispatch(&resumed.id).unwrap(),
-                    DispatchClaimOutcome::Rejected
-                );
+                assert_eq!(successor_driver.as_deref(), Some("kiro"));
             } else {
-                assert_eq!(
-                    db.get_execution_driver_decision(&resumed.id)
-                        .unwrap()
-                        .unwrap()
-                        .driver
-                        .as_deref(),
-                    Some("codex")
-                );
-                assert_eq!(
-                    db.claim_execution_for_dispatch(&resumed.id).unwrap(),
-                    DispatchClaimOutcome::Won
+                assert!(
+                    matches!(successor_driver.as_deref(), Some("kiro") | Some("codex")),
+                    "{successor_driver:?}"
                 );
             }
+            assert_eq!(
+                db.claim_execution_for_dispatch(&resumed.id).unwrap(),
+                DispatchClaimOutcome::Won
+            );
         }
     }
 }

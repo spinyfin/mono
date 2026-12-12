@@ -45,6 +45,21 @@ pub const DRIVER_LABEL_AGY_3P: &str = "Antigravity (Claude)";
 /// `EngineHealthIssue.kind` for one exhausted or probe-held driver.
 pub const DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND: &str = "driver_quota_exhausted";
 
+/// Live Kiro-only credit-rate concurrency cap. Absent when Kiro is unlimited.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KiroConcurrencyLimit {
+    /// Maximum concurrent Kiro executions the router will newly admit.
+    pub limit: u32,
+    /// Live Kiro claimed/running/waiting_human occupancy at this snapshot.
+    pub occupancy: u32,
+    /// Unix epoch seconds of the last credit-rate signal that lowered the cap.
+    pub last_signal_epoch_s: i64,
+    /// Unix epoch seconds when the cap next steps up if no signal arrives.
+    pub next_increase_epoch_s: i64,
+    /// Provider text from that last signal, clipped for display.
+    pub last_signal: String,
+}
+
 /// Additive routing snapshot on [`crate::FrontendEvent::DriverTrafficSplitResult`].
 /// Missing on older payloads; defaults keep those decoding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -61,6 +76,10 @@ pub struct DriverEffectiveRouting {
     /// True when no funded driver remains allocatable.
     #[serde(default, skip_serializing_if = "crate::types::common::is_false")]
     pub all_unavailable: bool,
+    /// Present only while the Kiro credit-rate cap is active. Does not
+    /// change configured shares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kiro_concurrency: Option<KiroConcurrencyLimit>,
 }
 
 /// Default proxy base URL compiled into the Grok CLI.
