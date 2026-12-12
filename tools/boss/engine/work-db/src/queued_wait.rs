@@ -503,7 +503,7 @@ fn collect_dispatch_failures(conn: &Connection, execution: &WorkExecution) -> Re
 /// in `(ordinal, created_at, id)` order, where only the first one that still
 /// accepts an execution is `ready`. A task that is already `active`, or that
 /// does not accept an execution itself, is not held by the chain.
-fn project_order_head(conn: &Connection, task: &Task) -> Result<Option<String>> {
+pub(crate) fn project_order_head(conn: &Connection, task: &Task) -> Result<Option<String>> {
     if !matches!(task.kind, TaskKind::ProjectTask | TaskKind::Design)
         || task.status == TaskStatus::Active
         || !task_accepts_execution(task)

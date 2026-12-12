@@ -1004,19 +1004,10 @@ impl WorkDb {
         // sweep mints oldest-stuck first, and `created_at` then `id` keep that
         // order), not by the class of the item it is bound to: it competes only
         // with other progression runs, for the progression pool's own slots.
-        let class_case = format!(
-            "CASE \
-               WHEN we.kind = 'progression' THEN 5 \
-               WHEN t.kind = 'revision' AND t.created_via GLOB '{merge_conflict}*' THEN 1 \
-               WHEN t.kind = 'revision' AND t.created_via GLOB '{ci_fix}*' THEN 2 \
-               WHEN t.kind = 'revision' AND t.created_via GLOB '{pr_review}*' THEN 3 \
-               WHEN t.kind = 'revision' THEN 4 \
-               ELSE 5 \
-             END",
-            merge_conflict = CREATED_VIA_MERGE_CONFLICT_PREFIX,
-            ci_fix = CREATED_VIA_CI_FIX_PREFIX,
-            pr_review = CREATED_VIA_PR_REVIEW_PREFIX,
-        );
+        // `dispatch_queue_order_sql` carries that rule, the dispatch classes
+        // and the critical-priority exemption; `admit_queued_executions` uses
+        // the same string so promoting a queued row cannot reorder the queue.
+        let order = super::dispatch_class::dispatch_queue_order_sql("we", "t");
         let sql = format!(
             "SELECT {EXECUTION_COLUMNS} \
              FROM work_executions we \
@@ -1029,10 +1020,7 @@ impl WorkDb {
                    JOIN pr_review_batches b ON b.id = m.batch_id \
                    WHERE m.execution_id = we.id AND b.quota_parked_reason IS NOT NULL \
                ) \
-             ORDER BY CASE WHEN t.priority = '{critical}' AND we.kind <> 'progression' THEN 0 ELSE 1 END ASC, \
-                      CASE WHEN t.priority = '{critical}' AND we.kind <> 'progression' THEN we.created_at END ASC, \
-                      {class_case} ASC, we.priority DESC, we.created_at ASC, we.id ASC",
-            critical = super::critical_priority::PRIORITY_CRITICAL,
+             ORDER BY {order}",
             EXECUTION_COLUMNS = EXECUTION_COLUMNS,
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -1461,7 +1449,7 @@ impl WorkDb {
         let mut result = ExecutionReconcileResult::default();
         let mut pending = PendingEvents::new();
 
-        reconcile_tasks(&tx, &mut pending, &mut result, tasks)?;
+        reconcile_tasks(&tx, &mut pending, &mut result, tasks, None)?;
 
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(result)
@@ -2689,6 +2677,7 @@ pub(crate) fn reconcile_tasks(
     pending: &mut PendingEvents,
     result: &mut ExecutionReconcileResult,
     tasks: Vec<Task>,
+    admission_limit: Option<usize>,
 ) -> Result<()> {
     // Per-row repo resolution lives inside
     // `reconcile_work_item_execution` now — the product default
@@ -2711,12 +2700,13 @@ pub(crate) fn reconcile_tasks(
         match task.kind {
             TaskKind::Chore | TaskKind::Followup => {
                 if task_accepts_execution(&task) {
-                    reconcile_work_item_execution(
+                    reconcile_work_item_execution_with_limit(
                         tx,
                         result,
                         &task.id,
                         ExecutionKind::ChoreImplementation,
                         ExecutionStatus::Ready,
+                        admission_limit,
                     )?;
                 }
             }
@@ -2724,12 +2714,13 @@ pub(crate) fn reconcile_tasks(
             // dependency chain) — each produces one standalone doc PR.
             TaskKind::Investigation => {
                 if task_accepts_execution(&task) {
-                    reconcile_work_item_execution(
+                    reconcile_work_item_execution_with_limit(
                         tx,
                         result,
                         &task.id,
                         ExecutionKind::InvestigationImplementation,
                         ExecutionStatus::Ready,
+                        admission_limit,
                     )?;
                 }
             }
@@ -2739,12 +2730,13 @@ pub(crate) fn reconcile_tasks(
             // there is never a chain to serialize against.
             TaskKind::DesignPostmortem => {
                 if task_accepts_execution(&task) {
-                    reconcile_work_item_execution(
+                    reconcile_work_item_execution_with_limit(
                         tx,
                         result,
                         &task.id,
                         ExecutionKind::ProjectDesign,
                         ExecutionStatus::Ready,
+                        admission_limit,
                     )?;
                 }
             }
@@ -2756,7 +2748,7 @@ pub(crate) fn reconcile_tasks(
             // is auto-blocked here rather than dispatched.
             TaskKind::Revision => {
                 if task_accepts_execution(&task) {
-                    reconcile_revision_execution(pending, tx, result, &task)?;
+                    reconcile_revision_execution_with_limit(pending, tx, result, &task, admission_limit)?;
                 }
             }
             TaskKind::ProjectTask | TaskKind::Design => {
@@ -2826,7 +2818,14 @@ pub(crate) fn reconcile_tasks(
                 | TaskKind::Revision
                 | TaskKind::Task => ExecutionKind::TaskImplementation,
             };
-            reconcile_work_item_execution(tx, result, &task.id, execution_kind, desired_status)?;
+            reconcile_work_item_execution_with_limit(
+                tx,
+                result,
+                &task.id,
+                execution_kind,
+                desired_status,
+                admission_limit,
+            )?;
         }
     }
 

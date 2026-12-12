@@ -882,6 +882,21 @@ pub fn reconcile_work_item_execution(
     kind: ExecutionKind,
     desired_status: ExecutionStatus,
 ) -> Result<()> {
+    reconcile_work_item_execution_with_limit(conn, result, work_item_id, kind, desired_status, None)
+}
+
+/// [`reconcile_work_item_execution`] with an explicit interactive-pool
+/// admission limit. `None` reads the persisted cap; the coordinator's
+/// admission pass passes its live cap so a raised cap takes effect without
+/// waiting for the next reconcile.
+pub(crate) fn reconcile_work_item_execution_with_limit(
+    conn: &Connection,
+    result: &mut ExecutionReconcileResult,
+    work_item_id: &str,
+    kind: ExecutionKind,
+    desired_status: ExecutionStatus,
+    admission_limit: Option<usize>,
+) -> Result<()> {
     // Dispatcher gate (Q8): if the work item has any unmet `blocks`
     // prereq, downgrade its desired execution status to
     // `waiting_dependency` regardless of what the caller asked for.
@@ -939,6 +954,23 @@ pub fn reconcile_work_item_execution(
         );
         return Ok(());
     }
+    // Automatic admission budget. A path that makes many items ready at once
+    // (a startup reconcile, a dependency cascade, a bulk unblock) must not
+    // materialize `ready` executions for all of them: leave the overflow
+    // `queued` and let the coordinator's normal dispatch-admission pass
+    // promote rows as interactive slots free. Explicit starts and the
+    // review/automation pools do not pass through here.
+    let effective_status = if effective_status == ExecutionStatus::Ready
+        && !crate::dispatch_admission::automatic_ready_admission_available(conn, work_item_id, &kind, admission_limit)?
+    {
+        tracing::debug!(
+            work_item_id,
+            "reconcile: interactive admission is at its concurrency cap — queueing the execution",
+        );
+        ExecutionStatus::Queued
+    } else {
+        effective_status
+    };
     let insert_fresh = |result: &mut ExecutionReconcileResult, predecessor: Option<&WorkExecution>| -> Result<()> {
         if primary_pr_awaits_review(conn, work_item_id)? {
             return Ok(());
@@ -1407,6 +1439,18 @@ pub fn reconcile_revision_execution(
     result: &mut ExecutionReconcileResult,
     task: &Task,
 ) -> Result<()> {
+    reconcile_revision_execution_with_limit(pending, conn, result, task, None)
+}
+
+/// [`reconcile_revision_execution`] with an explicit interactive-pool
+/// admission limit (see [`reconcile_work_item_execution_with_limit`]).
+pub(crate) fn reconcile_revision_execution_with_limit(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    result: &mut ExecutionReconcileResult,
+    task: &Task,
+    admission_limit: Option<usize>,
+) -> Result<()> {
     if task.blocked_reason.as_deref() == Some("question_dismissed") || positioning_hold_active(conn, &task.id)? {
         return Ok(());
     }
@@ -1644,6 +1688,24 @@ pub fn reconcile_revision_execution(
     if revision_implementation_completed(conn, &task.id)? {
         return Ok(());
     }
+    // Same interactive-admission budget as `reconcile_work_item_execution`:
+    // overflow revisions wait `queued` for the coordinator's admission pass
+    // instead of all becoming `ready` at once.
+    let effective_status = if effective_status == ExecutionStatus::Ready
+        && !crate::dispatch_admission::automatic_ready_admission_available(
+            conn,
+            &task.id,
+            &ExecutionKind::RevisionImplementation,
+            admission_limit,
+        )? {
+        tracing::debug!(
+            task_id = %task.id,
+            "reconcile_revision: interactive admission is at its concurrency cap — queueing the execution",
+        );
+        ExecutionStatus::Queued
+    } else {
+        effective_status
+    };
     match query_latest_execution_for_work_item(conn, &task.id)? {
         Some(existing)
             if existing.kind == ExecutionKind::RevisionImplementation

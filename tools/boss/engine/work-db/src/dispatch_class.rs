@@ -87,6 +87,47 @@ impl DispatchClass {
     }
 }
 
+/// SQL mirror of [`DispatchClass::classify`] for a `work_executions we`
+/// joined to its `tasks t` row. Shared by [`WorkDb::list_ready_executions`]
+/// and the queued-admission pass so both select work in the same order.
+pub(crate) fn dispatch_class_order_sql(we_alias: &str, task_alias: &str) -> String {
+    debug_assert!(
+        we_alias.chars().all(|c| c.is_ascii_alphabetic()) && task_alias.chars().all(|c| c.is_ascii_alphabetic()),
+        "SQL aliases must be plain identifiers, got {we_alias:?} / {task_alias:?}"
+    );
+    format!(
+        "CASE \
+           WHEN {we}.kind = 'progression' THEN 5 \
+           WHEN {t}.kind = 'revision' AND {t}.created_via GLOB '{merge_conflict}*' THEN 1 \
+           WHEN {t}.kind = 'revision' AND {t}.created_via GLOB '{ci_fix}*' THEN 2 \
+           WHEN {t}.kind = 'revision' AND {t}.created_via GLOB '{pr_review}*' THEN 3 \
+           WHEN {t}.kind = 'revision' THEN 4 \
+           ELSE 5 \
+         END",
+        we = we_alias,
+        t = task_alias,
+        merge_conflict = CREATED_VIA_MERGE_CONFLICT_PREFIX,
+        ci_fix = CREATED_VIA_CI_FIX_PREFIX,
+        pr_review = CREATED_VIA_PR_REVIEW_PREFIX,
+    )
+}
+
+/// Full ready-queue ordering: critical work first, then dispatch class,
+/// execution priority, FIFO. Kept identical for `list_ready_executions` and
+/// `admit_queued_executions` so promoting a queued row cannot reorder the
+/// queue relative to rows already in it.
+pub(crate) fn dispatch_queue_order_sql(we_alias: &str, task_alias: &str) -> String {
+    format!(
+        "CASE WHEN {t}.priority = '{critical}' AND {we}.kind <> 'progression' THEN 0 ELSE 1 END ASC, \
+         CASE WHEN {t}.priority = '{critical}' AND {we}.kind <> 'progression' THEN {we}.created_at END ASC, \
+         {class} ASC, {we}.priority DESC, {we}.created_at ASC, {we}.id ASC",
+        we = we_alias,
+        t = task_alias,
+        critical = super::critical_priority::PRIORITY_CRITICAL,
+        class = dispatch_class_order_sql(we_alias, task_alias),
+    )
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Look up the [`DispatchClass`] for `work_item_id`, for dispatch-trace

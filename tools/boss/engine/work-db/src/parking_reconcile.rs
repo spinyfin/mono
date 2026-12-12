@@ -271,7 +271,7 @@ impl WorkDb {
         };
         let mut result = ExecutionReconcileResult::default();
         let mut pending = PendingEvents::new();
-        reconcile_tasks(&tx, &mut pending, &mut result, tasks)?;
+        reconcile_tasks(&tx, &mut pending, &mut result, tasks, None)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(result)
     }

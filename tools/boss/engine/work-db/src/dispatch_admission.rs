@@ -9,6 +9,116 @@
 
 use super::*;
 
+/// Default interactive-pool concurrency cap. Shared with
+/// `boss_engine_dispatch::coordinator::MAX_CONCURRENT_INTERACTIVE_WORKERS` so
+/// automatic execution minting and the dispatcher agree on the bound: a
+/// reconcile pass may only put this many main-pool executions into `ready`;
+/// the rest wait as `queued` until the dispatcher's normal admission frees a
+/// slot. The live cap is settable via `bossctl dispatch concurrency --set N`
+/// and persisted in `metadata`.
+pub const DEFAULT_DISPATCH_CONCURRENCY_LIMIT: usize = 8;
+
+/// Metadata key for the interactive-pool concurrency cap. The app writes it
+/// on `SetDispatchConcurrency`; `admit_queued_executions` reads it on the
+/// automatic paths that do not have the coordinator's live value.
+pub const METADATA_KEY_DISPATCH_CONCURRENCY_LIMIT: &str = "dispatch_concurrency_limit";
+
+/// Read the persisted interactive-pool concurrency cap. Missing, zero, or
+/// unparseable values fall back to [`DEFAULT_DISPATCH_CONCURRENCY_LIMIT`],
+/// matching the coordinator's own seed value.
+pub(crate) fn dispatch_concurrency_limit(conn: &Connection) -> Result<usize> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            params![METADATA_KEY_DISPATCH_CONCURRENCY_LIMIT],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(stored
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&limit| limit > 0)
+        .unwrap_or(DEFAULT_DISPATCH_CONCURRENCY_LIMIT))
+}
+
+/// Whether an automatic reconcile may move `work_item_id`'s execution to
+/// `ready` now, or must leave it `queued` for normal dispatch admission.
+///
+/// This is the mint-side half of the interactive concurrency cap. It applies
+/// only to main-pool executions; review, automation, and progression runs
+/// have their own pools and admission paths. An execution that is already
+/// admitted (`ready`, `claimed`, `running`, `waiting_human`) is never
+/// demoted by the budget, and critical work keeps its cap exemption.
+pub(crate) fn automatic_ready_admission_available(
+    conn: &Connection,
+    work_item_id: &str,
+    kind: &ExecutionKind,
+    limit: Option<usize>,
+) -> Result<bool> {
+    if matches!(
+        kind,
+        ExecutionKind::PrReview
+            | ExecutionKind::PrReviewGuide
+            | ExecutionKind::Progression
+            | ExecutionKind::AutomationTriage
+    ) {
+        return Ok(true);
+    }
+    let task_row: Option<(Option<String>, String)> = conn
+        .query_row(
+            "SELECT source_automation_id, priority FROM tasks WHERE id = ?1",
+            params![work_item_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((source_automation_id, priority)) = task_row else {
+        // Non-task work (e.g. an answer agent bound to a comment) has no
+        // interactive-pool budget decision to make here.
+        return Ok(true);
+    };
+    if source_automation_id.is_some() {
+        return Ok(true);
+    }
+    if priority == super::critical_priority::PRIORITY_CRITICAL {
+        return Ok(true);
+    }
+    if let Some(existing) = query_latest_execution_for_work_item(conn, work_item_id)?
+        && existing.kind == *kind
+        && matches!(
+            existing.status,
+            ExecutionStatus::Ready
+                | ExecutionStatus::Claimed
+                | ExecutionStatus::Running
+                | ExecutionStatus::WaitingHuman
+        )
+    {
+        return Ok(true);
+    }
+    let limit = match limit {
+        Some(limit) => limit,
+        None => dispatch_concurrency_limit(conn)?,
+    };
+    Ok(admitted_main_pool_count(conn)? < limit)
+}
+
+/// Count the main-pool executions that currently consume interactive
+/// dispatch capacity: admitted queue rows plus live workers. Review,
+/// automation, and progression executions are excluded because they have
+/// their own pools; non-task work is included (answer agents run on the main
+/// pool too).
+fn admitted_main_pool_count(conn: &Connection) -> Result<usize> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) \
+         FROM work_executions we \
+         LEFT JOIN tasks t ON t.id = we.work_item_id \
+         WHERE we.status IN ('ready', 'claimed', 'running', 'waiting_human') \
+           AND we.kind NOT IN ('pr_review', 'pr_review_guide', 'progression', 'automation_triage') \
+           AND (t.id IS NULL OR t.source_automation_id IS NULL)",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(usize::try_from(count).unwrap_or(usize::MAX))
+}
+
 /// Everything [`WorkDb`] alone can answer about whether `work_item_id`
 /// would currently dispatch, independent of the dispatch pause and the
 /// interactive concurrency cap (both live only on `ExecutionCoordinator`).
@@ -330,6 +440,119 @@ impl WorkDb {
     pub fn dispatch_admission_facts(&self, work_item_id: &str) -> Result<DispatchAdmissionFacts> {
         let conn = self.connect()?;
         dispatch_admission_facts_on(&conn, work_item_id)
+    }
+}
+
+impl WorkDb {
+    /// Read the persisted interactive-pool concurrency cap (see
+    /// [`dispatch_concurrency_limit`]). The app uses this to seed the
+    /// coordinator at startup; automatic reconcile uses the same read.
+    pub fn dispatch_concurrency_limit(&self) -> Result<usize> {
+        let conn = self.connect()?;
+        dispatch_concurrency_limit(&conn)
+    }
+
+    /// Promote queued automatic executions into the `ready` queue up to
+    /// `limit` admitted main-pool executions, in normal dispatch order, and
+    /// return how many rows became ready.
+    ///
+    /// Automatic reconcile leaves an execution `queued` when minting it would
+    /// exceed the interactive concurrency cap. This is the release half: the
+    /// coordinator calls it on every drain pass with its live cap, so a slot
+    /// freed by a completed run admits the next queued row, and a raised cap
+    /// admits the backlog immediately. Each candidate goes back through the
+    /// ordinary per-item reconcile, which re-checks dependencies, parks,
+    /// deferrals, and the cap; the global `limit` is enforced by the running
+    /// admitted count, so the pass cannot over-admit.
+    pub fn admit_queued_executions(&self, limit: usize) -> Result<usize> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let order = crate::dispatch_class::dispatch_queue_order_sql("we", "t");
+        let candidates: Vec<String> = {
+            let sql = format!(
+                "SELECT we.work_item_id \
+                 FROM work_executions we \
+                 JOIN tasks t ON t.id = we.work_item_id \
+                 WHERE we.status = 'queued' \
+                   AND we.kind IN ( \
+                       'chore_implementation', 'investigation_implementation', \
+                       'project_design', 'task_implementation', 'revision_implementation' \
+                   ) \
+                   AND t.deleted_at IS NULL \
+                   AND t.deferred = 0 \
+                   AND t.human_driven = 0 \
+                   AND t.parked_at IS NULL \
+                   AND t.status IN ('todo', 'blocked', 'active') \
+                   AND (t.autostart = 1 OR t.status = 'active') \
+                   AND t.source_automation_id IS NULL \
+                   AND t.kind IN ( \
+                       'chore', 'task', 'followup', 'investigation', 'design_postmortem', \
+                       'revision', 'project_task', 'design' \
+                   ) \
+                   AND (t.kind NOT IN ('project_task', 'design') OR t.project_id IS NOT NULL) \
+                 ORDER BY {order}"
+            );
+            let mut stmt = tx.prepare(&sql)?;
+            stmt.query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut pending = PendingEvents::new();
+        let mut result = ExecutionReconcileResult::default();
+        for work_item_id in candidates {
+            let Some(task) = query_task(&tx, &work_item_id)? else {
+                continue;
+            };
+            // Mirror the ordinary product reconcile's own gate: a queued row
+            // must not admit a task the automatic paths would skip.
+            if !task_accepts_execution(&task) {
+                continue;
+            }
+            // Dispatch order puts every critical row first, and critical work
+            // is exempt from the cap. Once the cap is full, no later
+            // non-critical row can be promoted, so stop scanning the backlog.
+            if task.priority != crate::critical_priority::PRIORITY_CRITICAL && admitted_main_pool_count(&tx)? >= limit {
+                break;
+            }
+            let kind = execution_kind_for_work_item(&tx, &work_item_id)?;
+            if kind == ExecutionKind::RevisionImplementation {
+                crate::dispatch_helpers::reconcile_revision_execution_with_limit(
+                    &mut pending,
+                    &tx,
+                    &mut result,
+                    &task,
+                    Some(limit),
+                )?;
+            } else {
+                // Project ordinal order is not in the `blocks` graph: the
+                // ordinary reconcile holds every project task but the first
+                // incomplete one at `waiting_dependency`. Reproduce that
+                // verdict here so admission can never jump the queue.
+                let desired_status = if matches!(task.kind, TaskKind::ProjectTask | TaskKind::Design)
+                    && task.status != TaskStatus::Active
+                    && crate::queued_wait::project_order_head(&tx, &task)?.is_some()
+                {
+                    ExecutionStatus::WaitingDependency
+                } else {
+                    ExecutionStatus::Ready
+                };
+                crate::dispatch_helpers::reconcile_work_item_execution_with_limit(
+                    &tx,
+                    &mut result,
+                    &work_item_id,
+                    kind,
+                    desired_status,
+                    Some(limit),
+                )?;
+            }
+        }
+        let promoted = result
+            .created
+            .iter()
+            .chain(result.updated.iter())
+            .filter(|execution| execution.status == ExecutionStatus::Ready)
+            .count();
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(promoted)
     }
 }
 
@@ -923,6 +1146,150 @@ mod owner_park_admission_tests {
         assert!(
             reason.contains(&format!("because project {project_id} is parked")),
             "{reason}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod automatic_admission_tests {
+    use crate::test_support::{create_test_chore, create_test_product, open_db};
+    use boss_protocol::{CreateProjectInput, CreateTaskInput, ExecutionKind, ExecutionStatus, WorkItemPatch};
+
+    fn set_concurrency_limit(db: &crate::WorkDb, limit: usize) {
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO metadata (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![
+                    crate::dispatch_admission::METADATA_KEY_DISPATCH_CONCURRENCY_LIMIT,
+                    limit.to_string()
+                ],
+            )
+            .unwrap();
+    }
+
+    fn execution_statuses(db: &crate::WorkDb, work_item_id: &str) -> Vec<ExecutionStatus> {
+        db.list_executions(Some(work_item_id))
+            .unwrap()
+            .into_iter()
+            .map(|execution| execution.status)
+            .collect()
+    }
+
+    fn count_status(statuses: &[Vec<ExecutionStatus>], wanted: ExecutionStatus) -> usize {
+        statuses.iter().flatten().filter(|status| **status == wanted).count()
+    }
+
+    #[test]
+    fn automatic_reconcile_queues_beyond_the_cap_and_admits_as_slots_free() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        set_concurrency_limit(&db, 2);
+        let chores: Vec<_> = (0..5)
+            .map(|index| create_test_chore(&db, &product.id, format!("chore {index}")))
+            .collect();
+
+        db.reconcile_product_executions(&product.id).unwrap();
+        let statuses: Vec<_> = chores.iter().map(|chore| execution_statuses(&db, &chore.id)).collect();
+        assert_eq!(count_status(&statuses, ExecutionStatus::Ready), 2);
+        assert_eq!(count_status(&statuses, ExecutionStatus::Queued), 3);
+
+        // A pass with no free slot leaves the overflow queued.
+        assert_eq!(db.admit_queued_executions(2).unwrap(), 0);
+        let statuses: Vec<_> = chores.iter().map(|chore| execution_statuses(&db, &chore.id)).collect();
+        assert_eq!(count_status(&statuses, ExecutionStatus::Ready), 2);
+        assert_eq!(count_status(&statuses, ExecutionStatus::Queued), 3);
+
+        // Freeing one slot admits exactly one queued row on the next pass.
+        let ready_execution = chores
+            .iter()
+            .find_map(|chore| {
+                db.list_executions(Some(&chore.id))
+                    .unwrap()
+                    .into_iter()
+                    .find(|execution| execution.status == ExecutionStatus::Ready)
+            })
+            .expect("a ready execution");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'cancelled' WHERE id = ?1",
+                [&ready_execution.id],
+            )
+            .unwrap();
+        assert_eq!(db.admit_queued_executions(2).unwrap(), 1);
+        let statuses: Vec<_> = chores.iter().map(|chore| execution_statuses(&db, &chore.id)).collect();
+        assert_eq!(count_status(&statuses, ExecutionStatus::Ready), 2);
+        assert_eq!(count_status(&statuses, ExecutionStatus::Queued), 2);
+        assert_eq!(count_status(&statuses, ExecutionStatus::Cancelled), 1);
+    }
+
+    #[test]
+    fn admission_does_not_jump_a_projects_ordinal_order() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let project = db
+            .create_project(
+                CreateProjectInput::builder()
+                    .product_id(&product.id)
+                    .name("Sequenced project")
+                    .no_design_task(true)
+                    .build(),
+            )
+            .unwrap();
+        let first = db
+            .create_task(
+                CreateTaskInput::builder()
+                    .product_id(&product.id)
+                    .project_id(&project.id)
+                    .name("First")
+                    .autostart(true)
+                    .build(),
+            )
+            .unwrap();
+        let second = db
+            .create_task(
+                CreateTaskInput::builder()
+                    .product_id(&product.id)
+                    .project_id(&project.id)
+                    .name("Second")
+                    .autostart(true)
+                    .build(),
+            )
+            .unwrap();
+        db.reconcile_product_executions(&product.id).unwrap();
+        assert_eq!(execution_statuses(&db, &first.id), vec![ExecutionStatus::Ready]);
+        assert_eq!(
+            execution_statuses(&db, &second.id),
+            vec![ExecutionStatus::WaitingDependency]
+        );
+
+        // Simulate a cap having parked the later task's row as `queued`.
+        // Admission must restore the ordinal verdict, not jump the queue.
+        let second_execution = db.list_executions(Some(&second.id)).unwrap().remove(0);
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'queued' WHERE id = ?1",
+                [&second_execution.id],
+            )
+            .unwrap();
+        db.admit_queued_executions(8).unwrap();
+        assert_eq!(
+            execution_statuses(&db, &second.id),
+            vec![ExecutionStatus::WaitingDependency]
+        );
+        assert_eq!(execution_statuses(&db, &first.id), vec![ExecutionStatus::Ready]);
+
+        // Once the first task is done, the next pass admits the second.
+        db.update_work_item(&first.id, WorkItemPatch::builder().status("done").build())
+            .unwrap();
+        db.reconcile_product_executions(&product.id).unwrap();
+        assert_eq!(execution_statuses(&db, &second.id), vec![ExecutionStatus::Ready]);
+        assert_eq!(
+            db.list_executions(Some(&second.id)).unwrap()[0].kind,
+            ExecutionKind::TaskImplementation
         );
     }
 }

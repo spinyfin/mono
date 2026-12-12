@@ -1056,6 +1056,7 @@ pub use critical_priority::{
 pub use decision_terminal::DecisionAuditContext;
 pub use dep_helpers::*;
 pub use dispatch::{BoardExecutionPreparation, BoardExecutionRollback, ReviewBatchDispatchFailure};
+pub use dispatch_admission::{DEFAULT_DISPATCH_CONCURRENCY_LIMIT, METADATA_KEY_DISPATCH_CONCURRENCY_LIMIT};
 pub use dispatch_claim::PrerequisiteDispatchHold;
 pub use dispatch_class::DispatchClass;
 pub use dispatch_helpers::*;
