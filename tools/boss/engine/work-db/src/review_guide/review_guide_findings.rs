@@ -1,6 +1,6 @@
 //! Live review findings, kept separate from immutable guide versions.
 
-use super::*;
+use crate::*;
 use boss_protocol::{OpenMergeRevision, ReviewGuideFindings};
 
 #[work_db_boundary::instrument]
@@ -104,7 +104,7 @@ fn query_findings(conn: &Connection, root_id: &str, pr_url: &str) -> Result<Opti
             _ => false,
         };
         let status = if deleted_at.is_some() { None } else { status.as_deref() };
-        let outcomes = super::review_outcomes::outcomes_on_pr(conn, &verdict_id, pr_url)?;
+        let outcomes = crate::review_outcomes::outcomes_on_pr(conn, &verdict_id, pr_url)?;
         for (severity, title, finding_id) in findings {
             if let Some(finding_id) = finding_id {
                 let outcome = outcomes.iter().find(|outcome| outcome.finding_id == finding_id);
@@ -144,7 +144,7 @@ fn query_findings(conn: &Connection, root_id: &str, pr_url: &str) -> Result<Opti
             }
         }
     }
-    let update = super::review_guide_jobs::guide_updates::status(conn, root_id, pr_url)?;
+    let update = crate::review_guide_jobs::guide_updates::status(conn, root_id, pr_url)?;
     let mut findings = (!text.lines.is_empty() || !text.rejected.is_empty()).then(|| text.finish());
     if let Some(update) = update {
         if let Some(findings) = &mut findings {
@@ -258,7 +258,7 @@ impl FindingsText {
 }
 
 /// Informational disposition ledger; never included in revision instructions.
-pub(super) fn rejected_finding_lines(verdict: &boss_pr_review::SupervisorVerdict) -> Vec<String> {
+pub(crate) fn rejected_finding_lines(verdict: &boss_pr_review::SupervisorVerdict) -> Vec<String> {
     verdict
         .rejected
         .iter()

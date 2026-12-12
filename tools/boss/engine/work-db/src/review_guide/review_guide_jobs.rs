@@ -2,7 +2,7 @@
 //! (`ExecutionKind::PrReviewGuide`), and the transactional publication fence
 //! that advances the series' readable pointer.
 //!
-//! [`super::review_guide_sources`] owns the immutable source-packet series
+//! [`crate::review_guide_sources`] owns the immutable source-packet series
 //! and comparison identity, including `selected_comparison_id` — the series'
 //! current desired comparison. This module owns everything downstream of
 //! that: one durable attempt per generation try, one immutable version per
@@ -15,8 +15,8 @@
 use anyhow::ensure;
 use sha2::{Digest, Sha256};
 
-use super::query_ensure::RequireRow;
-use super::*;
+use crate::query_ensure::RequireRow;
+use crate::*;
 
 pub(crate) const TERMINAL_OBSERVATIONS_MIGRATION_ID: &str = "20261123_1622_review_guide_terminal_observations";
 
@@ -333,7 +333,7 @@ impl WorkDb {
             if let Some(execution_id) = &attempt.execution_id {
                 let execution = query_execution(&tx, execution_id).require("execution", execution_id)?;
                 if !execution.status.is_terminal() {
-                    super::executions_runs::cancel_execution_in_tx(
+                    crate::executions_runs::cancel_execution_in_tx(
                         &tx,
                         &mut pending,
                         execution_id,
@@ -1154,14 +1154,14 @@ impl WorkDb {
 
     /// Whether a selected guide still needs admission after a pre-start failure.
     pub fn dispatch_failed_review_guide_is_owed(&self, root_id: &str) -> Result<bool> {
-        let owed = super::review_recovery_eligibility::owed_pre_start_failed_guide_sql("?1", "");
+        let owed = crate::review_recovery_eligibility::owed_pre_start_failed_guide_sql("?1", "");
         Ok(self
             .connect()?
             .query_row(&format!("SELECT {owed}"), [root_id], |row| row.get(0))?)
     }
 
     /// Same-build recovery after the dispatch sweep's cooldown and churn gates.
-    pub(super) fn retry_dispatch_failed_review_guide(
+    pub(crate) fn retry_dispatch_failed_review_guide(
         &self,
         root_id: &str,
         checker: &dyn PrStateChecker,
@@ -1652,7 +1652,7 @@ fn mark_series_generating(tx: &Connection, attempt_id: &str, now: &str) -> Resul
 /// transaction. Commits nothing: a caller that must publish atomically with
 /// other writes commits only on [`PublishReviewGuideOutcome::Published`] and
 /// drops the transaction otherwise.
-pub(super) fn publish_pr_review_guide_version_in_tx(
+pub(crate) fn publish_pr_review_guide_version_in_tx(
     tx: &Connection,
     attempt_id: &str,
     markdown: &str,
@@ -1718,7 +1718,7 @@ pub(super) fn publish_pr_review_guide_version_in_tx(
 
 /// Retire failed pre-start attempts after PR closure without changing their
 /// pre-start history; superseded attempts cannot be retried or readopted.
-pub(super) fn retire_pre_start_failed_guide_attempts_in(conn: &Connection, root_task_id: &str) -> Result<usize> {
+pub(crate) fn retire_pre_start_failed_guide_attempts_in(conn: &Connection, root_task_id: &str) -> Result<usize> {
     Ok(conn.execute(
         "UPDATE pr_review_guide_attempts SET status = 'superseded'
          WHERE failed_pre_start = 1 AND status = 'failed'
@@ -1747,7 +1747,7 @@ pub(super) fn retire_pre_start_failed_guide_attempts_in(conn: &Connection, root_
 /// series has moved on stands as recorded.
 ///
 /// Returns the reopened attempt id.
-pub(super) fn reopen_review_guide_attempt_for_readoption(
+pub(crate) fn reopen_review_guide_attempt_for_readoption(
     tx: &Connection,
     execution_id: &str,
     now: &str,

@@ -2,12 +2,12 @@
 //! closed.
 //!
 //! Before review-guide submissions refused before storing anything
-//! ([`super::proposals`] returns [`boss_protocol::ProposalErrorCode::NotAccepted`]
+//! ([`crate::proposals`] returns [`boss_protocol::ProposalErrorCode::NotAccepted`]
 //! for them now), a guide submitted for an execution whose attempt had been
 //! closed by an inferred death — the orphan reap or the startup reconcile
 //! acting on an `orphaned` row whose worker was in fact still running — was
 //! stored as a `rejected` proposal with
-//! [`super::review_guide_submission::NO_RUNNING_ATTEMPT_REASON`] and then
+//! [`crate::review_guide_submission::NO_RUNNING_ATTEMPT_REASON`] and then
 //! replayed as that same rejection on every retry. The finished guide sat in
 //! `worker_proposals.payload_json` with nothing left to bind it to.
 //!
@@ -22,12 +22,12 @@
 //! re-adoption already reopened it, confirmed running) only when its
 //! comparison is still the series' selected one and nothing else has been
 //! published or started for the series
-//! ([`super::review_guide_jobs::reopen_review_guide_attempt_for_readoption`]).
+//! ([`crate::review_guide_jobs::reopen_review_guide_attempt_for_readoption`]).
 //! A body that no longer validates (or whose workspace is gone) never reaches
 //! this module; it is logged and left untouched, and that PR's guide must be
 //! regenerated manually.
 
-use super::*;
+use crate::*;
 use boss_protocol::ProposalDecider;
 
 /// `worker_proposals.decision_reason` written when a recovered submission
@@ -79,7 +79,7 @@ impl WorkDb {
                )
              ORDER BY p.execution_id, p.created_at DESC, p.id DESC",
         )?;
-        let rows = stmt.query_map([super::review_guide_submission::NO_RUNNING_ATTEMPT_REASON], |row| {
+        let rows = stmt.query_map([crate::review_guide_submission::NO_RUNNING_ATTEMPT_REASON], |row| {
             Ok(OrphanedGuideSubmission {
                 proposal_id: row.get(0)?,
                 execution_id: row.get(1)?,
@@ -117,7 +117,7 @@ impl WorkDb {
         let now = now_string();
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let reopened = super::review_guide_jobs::reopen_review_guide_attempt_for_readoption(
+        let reopened = crate::review_guide_jobs::reopen_review_guide_attempt_for_readoption(
             &tx,
             &submission.execution_id,
             &now,
@@ -145,7 +145,7 @@ impl WorkDb {
         if adopted != 1 {
             return Ok(None);
         }
-        match super::review_guide_jobs::publish_pr_review_guide_version_in_tx(
+        match crate::review_guide_jobs::publish_pr_review_guide_version_in_tx(
             &tx,
             &submission.attempt_id,
             markdown,

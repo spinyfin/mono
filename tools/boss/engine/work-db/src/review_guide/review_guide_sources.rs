@@ -10,8 +10,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::query_ensure::RequireRow;
-use super::*;
+use crate::query_ensure::RequireRow;
+use crate::*;
 use boss_pr_review_sources::SourcePacket;
 
 const PACKET_ARTIFACT_DIR: &str = "review-guide-sources";
@@ -753,7 +753,7 @@ impl WorkDb {
         Ok(())
     }
 
-    pub(super) fn artifact_root(&self) -> Result<PathBuf> {
+    pub(crate) fn artifact_root(&self) -> Result<PathBuf> {
         self.path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -1050,19 +1050,19 @@ fn map_capture(row: &Row<'_>, artifact_root: &Path) -> rusqlite::Result<PrReview
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
-    pub(super) static BEFORE_PACKET_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static BEFORE_PACKET_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Install a one-shot hook that runs inside the next packet-artifact read on
 /// this thread, so a test outside storage can hold an artifact validation open
 /// while it drives other work.
 #[cfg(any(test, feature = "test-support"))]
-pub(super) fn set_before_packet_read_hook(hook: Box<dyn FnOnce()>) {
+pub(crate) fn set_before_packet_read_hook(hook: Box<dyn FnOnce()>) {
     BEFORE_PACKET_READ.with(|slot| *slot.borrow_mut() = Some(hook));
 }
 
 #[derive(Debug)]
-pub(super) enum LoadPacketError {
+pub(crate) enum LoadPacketError {
     Missing { path: Option<String> },
     Corrupt { path: String, detail: String },
     Io { path: PathBuf, source: io::Error },
@@ -1096,7 +1096,7 @@ impl std::error::Error for LoadPacketError {
     }
 }
 
-pub(super) fn load_packet(
+pub(crate) fn load_packet(
     artifact_root: &Path,
     packet_path: Option<&str>,
     expected_hash: &str,
