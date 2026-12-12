@@ -80,6 +80,8 @@ enum WorkBoardGroupKey: String {
 /// `classify_review_section`); this type only names the sections and their
 /// headers.
 enum ReviewSection: String, CaseIterable {
+    /// Owner review or a decision is required; other failures remain visible.
+    case review
     /// Nothing left for an agent to do; only review / merge remains.
     case ready
     /// A revision is running or queued on the PR.
@@ -90,12 +92,12 @@ enum ReviewSection: String, CaseIterable {
     /// Open PR that is not ready yet and has nothing wrong: required CI is
     /// still running or unpolled, or mergeability is unknown.
     case pending
-    /// Needs a human or a fix: blocked work item, failing CI, merge
-    /// conflict, or only blocked revisions.
+    /// A named obstacle other than owner review; the engine supplies its remedy.
     case blocked
 
     var title: String {
         switch self {
+        case .review: return "Review"
         case .ready: return "Ready"
         case .inRevision: return "In Revision"
         case .aiReview: return "AI Review"

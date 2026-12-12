@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Boss
 
@@ -26,6 +27,40 @@ final class ReviewSectionsTests: XCTestCase {
             sections.map { $0.items.map(\.id) },
             [["ready"], ["revision"], ["ai"], ["pending"], ["blocked"]]
         )
+    }
+
+    func testReviewReasonsRenderWithoutOpeningAWindow() throws {
+        for previous in [true, false] {
+            let host = NSHostingView(rootView: BossReviewSectionCapture.view(previousProjection: previous))
+            host.appearance = NSAppearance(named: .aqua)
+            host.frame = NSRect(x: 0, y: 0, width: 988, height: 850)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(host.fittingSize.height, 0)
+            XCTAssertNil(host.window)
+            let image = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: image)
+            let png = try XCTUnwrap(image.representation(using: .png, properties: [:]))
+            if let output = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"] {
+                let name = previous ? "review-sections-before.png" : "review-sections-after.png"
+                try png.write(to: URL(fileURLWithPath: output).appendingPathComponent(name))
+            }
+        }
+    }
+
+    func testOwnerReviewUsesEngineSectionEvenWhenChecksFail() {
+        let model = makeModel()
+        var card = makeReviewItem(id: "owner-review", section: .review)
+        card.ciRequiredState = "fail"
+        card.reviewBlockedReason = "Review the conflict fix before merging\nCI failing on mac-app-build — retry or fix"
+        model.choresByProductID = ["prod_test": [card]]
+        let sections = model.workSections(in: .review)
+        XCTAssertEqual(sections.map(\.title), ["Review"])
+        let snapshot = WorkCardSnapshot.build(task: card, context: WorkCardSnapshotContext(
+            column: .review, blockedBy: "A cached dependency title"
+        ))
+        let title = WorkBoardCardTitleRowSlice(snapshot: snapshot)
+        XCTAssertEqual(title.blockedBy, card.reviewBlockedReason)
+        XCTAssertNil(title.blockedByPrefix)
     }
 
     func testEmptySectionsAreHidden() {
@@ -264,7 +299,7 @@ final class ReviewSectionsTests: XCTestCase {
 
     func testReviewSectionWireValuesParse() {
         XCTAssertEqual(
-            ["ready", "in_revision", "ai_review", "pending", "blocked"].compactMap(ReviewSection.init(rawValue:)),
+            ReviewSection.allCases.compactMap { ReviewSection(rawValue: $0.rawValue) },
             ReviewSection.allCases
         )
         XCTAssertNil(ReviewSection(rawValue: "something_new"))

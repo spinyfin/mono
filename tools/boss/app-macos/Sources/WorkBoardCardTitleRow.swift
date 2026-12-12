@@ -30,7 +30,10 @@ struct WorkBoardCardTitleRowSlice: Equatable {
         self.showsBlockedLock = snapshot.showsBlockedLock
         self.name = snapshot.name
         self.kind = snapshot.kind
-        if snapshot.status == "blocked",
+        if let reason = snapshot.reviewBlockedReason, !reason.isEmpty {
+            self.blockedBy = reason
+            self.blockedByPrefix = nil
+        } else if snapshot.status == "blocked",
            let summary = snapshot.blockedStatusSummary,
            !summary.summary.isEmpty {
             // Engine-owned sentence (title, PR, state). Prefer it over the
@@ -42,11 +45,6 @@ struct WorkBoardCardTitleRowSlice: Equatable {
             self.blockedBy = blockedBy
             self.blockedByPrefix = snapshot.status == "blocked"
                 ? "Blocked by" : "Waiting on:"
-        } else if let reason = snapshot.reviewBlockedReason, !reason.isEmpty {
-            // The engine's blocked-PR diagnosis: rendered verbatim, the
-            // engine already phrased it ("Needs you: …" / "CI retrying: …").
-            self.blockedBy = reason
-            self.blockedByPrefix = nil
         } else {
             self.blockedBy = nil
             self.blockedByPrefix = nil
@@ -90,7 +88,7 @@ struct WorkBoardCardTitleRow: View, @MainActor Equatable {
                         Text(line)
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                             .help(line)
                     }
                 }

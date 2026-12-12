@@ -1422,7 +1422,7 @@ pub struct Task {
     /// stored DB column), resolved after `ready_for_review`,
     /// `conflict_resolution_deferred`, `has_in_progress_revision` and
     /// `ai_review_state` because it reads all of them. Each card lands in
-    /// exactly one section by first match, in the order blocked, in revision,
+    /// exactly one section by first match, in the order owner review, named block, in revision,
     /// AI review, ready, pending — see `classify_review_section` in the engine
     /// for the rule and why it is in that order.
     ///
@@ -1446,13 +1446,10 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_updated_at: Option<String>,
 
-    /// Why this Review-lane card is not progressing, in one human-readable
-    /// sentence ("CI retrying: HTTP 504 in checks (1/2)", "Needs you: merge
-    /// conflict with main; automatic resolution is disabled"). Written by the
-    /// engine's blocked-PR sweep from the facts it diagnosed, including every
-    /// remediation it attempted; the client renders the text and never
-    /// derives its own. `None` when the sweep found nothing blocking or
-    /// stalling the card, or has not yet examined it.
+    /// Visible Review-card action and blocking facts, computed with the section.
+    /// Owner review requests precede any concurrent CI or revision failures.
+    /// Every Blocked section has a nonempty reason explaining what clears it;
+    /// clients render the full text without reconstructing it from badges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_blocked_reason: Option<String>,
 

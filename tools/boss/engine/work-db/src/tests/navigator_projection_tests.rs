@@ -1028,8 +1028,8 @@ fn navigator_ready_shares_the_kanban_ready_predicate() {
     assert_eq!(row(&model, &revising).section, NavigatorSection::Backlog);
     assert_eq!(projection(&model, &revision).root_task_id, revising);
 
-    // Kanban Ready does not look at open questions; Navigator Ready does.
-    assert_eq!(card(&model, &asked).review_section, Some(ReviewSection::Ready));
+    // Owner decisions belong in Review, while Navigator keeps its question attention.
+    assert_eq!(card(&model, &asked).review_section, Some(ReviewSection::Review));
     assert_eq!(row(&model, &asked).section, NavigatorSection::NeedsAttention);
     assert_eq!(
         actions(&model, &asked),

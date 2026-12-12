@@ -24,53 +24,9 @@ use super::{
 /// parent's card as an inline revision line. Its own `in_review` status
 /// describes that fold, not a place on the board.
 ///
-/// Each card lands in exactly one section — the first rule that matches, in
-/// this order:
-///
-/// 1. **Blocked** — needs a human or a fix before it can progress: the work
-///    item is blocked (`status = blocked` or a `blocked_reason`), a required
-///    CI check failed, a merge-queue rejection
-///    (`MergeBlockingState::blocks_review_progress`: `queue_rejected`,
-///    `queue_rejected_ci`, `queue_rejected_conflict`), or every open revision
-///    is itself blocked (nothing is running). A merge conflict on an `in_review`
-///    PR (`pr_mergeable_state == "conflicting"` without `status = blocked` /
-///    `blocked_reason`), a resolving-conflict label, and an ended merge request
-///    (`needs_review`, `lapsed`, `invalidated`) do not land here: pressing
-///    merge handles conflicts, so those remain labels on an otherwise
-///    Ready/In Revision/AI Review/Pending card.
-/// 2. **In Revision** — a revision is running or queued on the PR
-///    (`has_in_progress_revision`, the orange "in revision" badge).
-/// 3. **AI Review** — an AI review is queued or running. Completed
-///    findings and an unreviewed head do not imply a live review. Human
-///    disposition decisions use operator questions and Needs Attention.
-/// 4. **Ready** — `ready_for_review`, the engine-computed flag, or a
-///    conflicting PR (`pr_mergeable_state == "conflicting"`) that is otherwise
-///    ready (open PR in review, no block, no in-progress revision, required CI
-///    green), once the higher-priority states are excluded. `review_not_required`
-///    and clean verdicts can be Ready; `not_reviewed` cannot, because a review
-///    is still due.
-/// 5. **Pending** — everything else: an open PR whose required CI is still
-///    running or not yet polled, whose mergeability is unknown, or that has
-///    no PR bound yet. Nothing is wrong and nobody needs to act; the card is
-///    just not ready. It gets its own section rather than being forced into
-///    Blocked (which would claim a problem that does not exist) or Ready
-///    (which would claim it can be merged now).
-///
-/// Blocked outranks In Revision because a revision does not make a failing
-/// check or a conflict any less blocking: until the revision lands and the
-/// facts clear, the PR cannot merge, and the failure is the more
-/// important thing to see. In Revision outranks AI Review because a card with
-/// a revision running is not waiting on the reviewer, and AI Review outranks
-/// Ready because a clean-CI PR with a review still in flight is not yet
-/// safe to merge. Completed findings and unreviewed heads stay Pending until
-/// remediation or review admission progresses —
-/// `ready_for_review` deliberately knows nothing about the AI review, so the
-/// ordering here is what keeps such a card out of Ready.
-///
-/// Reads `ready_for_review`, `conflict_resolution_deferred`,
-/// `has_in_progress_revision`, `in_revision_blocked_only` and
-/// `ai_review_state`, so it must run after every one of them has been
-/// attached.
+/// Owner decisions take precedence over named blocks, then running revisions,
+/// AI review, readiness and pending work. A card cannot be Blocked without a
+/// visible reason. Run after revision, CI, merge and status projections.
 pub fn classify_review_section(task: &Task) -> Option<ReviewSection> {
     if task.kind == TaskKind::Revision {
         return None;
@@ -87,15 +43,10 @@ pub fn classify_review_section(task: &Task) -> Option<ReviewSection> {
         return None;
     }
 
-    let blocked = task.status == TaskStatus::Blocked
-        || task.blocked_reason.is_some()
-        || task.ci_required_state.as_deref() == Some("fail")
-        || task
-            .merge_blocking_state
-            .as_ref()
-            .is_some_and(|s| s.blocks_review_progress())
-        || (task.has_in_progress_revision && task.in_revision_blocked_only);
-    if blocked {
+    if super::review_section_reason::owner_action(task).is_some() {
+        return Some(ReviewSection::Review);
+    }
+    if super::review_section_reason::blocking_reason(task, task.ci_attempt_budget).is_some() {
         return Some(ReviewSection::Blocked);
     }
     if task.has_in_progress_revision {
@@ -148,10 +99,25 @@ fn is_conflicting_ready(task: &Task) -> bool {
 
 /// Set `review_section` on every task and chore. Called by `get_work_tree`
 /// and by the single-row projection path after the attaches it reads.
-pub(crate) fn attach_review_section(tasks: &mut [Task], chores: &mut [Task]) {
+pub(crate) fn attach_review_section(conn: &Connection, tasks: &mut [Task], chores: &mut [Task]) {
+    let budgets = super::review_section_reason::product_ci_budgets(conn, tasks, chores).unwrap_or_else(|error| {
+        tracing::warn!(?error, "Review card CI budget lookup failed");
+        Default::default()
+    });
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
-        task.review_section = classify_review_section(task);
+        let budget = task
+            .ci_attempt_budget
+            .or_else(|| budgets.get(&task.product_id).copied())
+            .map(super::blocking::clamp_ci_budget);
+        attach_review_card(task, budget);
     }
+}
+
+fn attach_review_card(task: &mut Task, ci_budget: Option<i64>) {
+    task.review_section = classify_review_section(task);
+    task.review_blocked_reason = task
+        .review_section
+        .and_then(|_| super::review_section_reason::card_reason(task, ci_budget));
 }
 
 /// Set `pr_updated_at` on every Review-lane card from `tasks.pr_updated_at`
@@ -372,7 +338,7 @@ mod tests {
     }
 
     #[test]
-    fn needs_review_merge_blocked_label_stays_ready() {
+    fn needs_review_merge_blocked_label_requests_owner_review() {
         use boss_protocol::{
             MERGE_BLOCKING_KIND_MERGE_BLOCKED, MERGE_INTENT_NEEDS_REVIEW, MERGE_INTENT_REASON_NO_DECISION,
             MergeBlockingState, MergeIntent,
@@ -398,7 +364,7 @@ mod tests {
             next_step: None,
             popover_title: None,
         }));
-        assert_eq!(classify_review_section(&t), Some(ReviewSection::Ready));
+        assert_eq!(classify_review_section(&t), Some(ReviewSection::Review));
     }
 
     fn queue_rejected_conflict_state() -> Box<boss_protocol::MergeBlockingState> {
@@ -625,13 +591,113 @@ mod tests {
 
     #[test]
     fn attach_sets_section_on_tasks_and_chores_alike() {
-        let mut tasks = vec![ready_card()];
+        let mut tasks = [ready_card()];
         let mut blocked = ready_card();
         blocked.id = "t2".to_owned();
         blocked.ci_required_state = Some("fail".to_owned());
-        let mut chores = vec![blocked];
-        attach_review_section(&mut tasks, &mut chores);
+        let mut chores = [blocked];
+        for task in tasks.iter_mut().chain(chores.iter_mut()) {
+            attach_review_card(task, task.ci_attempt_budget);
+        }
         assert_eq!(tasks[0].review_section, Some(ReviewSection::Ready));
         assert_eq!(chores[0].review_section, Some(ReviewSection::Blocked));
+        assert_eq!(
+            chores[0].review_blocked_reason.as_deref(),
+            Some("Required CI failing — retry or fix the failing checks")
+        );
+    }
+
+    #[test]
+    fn owner_review_wins_over_failed_ci_and_preserves_both_facts() {
+        let mut task = with_ai_state(ready_card(), "not_reviewed");
+        task.ready_for_review = false;
+        task.merge_intent = Some(
+            boss_protocol::MergeIntent::builder()
+                .id("intent")
+                .work_item_id(&task.id)
+                .pr_url(task.pr_url.as_ref().unwrap())
+                .status(boss_protocol::MERGE_INTENT_NEEDS_REVIEW)
+                .detail("Review the conflict fix before merging")
+                .requested_at("1")
+                .build(),
+        );
+        for failing in [false, true] {
+            task.ci_required_state = Some(if failing { "fail" } else { "success" }.into());
+            task.ci_required_detail = Some(
+                r#"[{"name":"mac-app-build","conclusion":"FAILURE"},{"name":"lint","conclusion":"SUCCESS"}]"#.into(),
+            );
+            task.ci_attempt_budget = Some(3);
+            task.ci_attempts_used = 3;
+            let budget = task.ci_attempt_budget;
+            attach_review_card(&mut task, budget);
+            assert_eq!(task.review_section, Some(ReviewSection::Review));
+            let reason = task.review_blocked_reason.as_deref().unwrap();
+            assert!(reason.starts_with("Review the conflict fix before merging"));
+            assert_eq!(
+                reason.contains("CI failing on mac-app-build — CI-fix budget used; grant another attempt or fix"),
+                failing
+            );
+            assert!(!reason.contains("lint"));
+        }
+    }
+
+    #[test]
+    fn blocked_causes_publish_actions_and_unknown_causes_do_not_block() {
+        for (cause, action) in [
+            ("merge_conflict", "resolve the conflict"),
+            ("ci_failure", "retry or fix"),
+            ("ci_failure_exhausted", "grant another attempt or fix"),
+            ("review_feedback", "address the feedback"),
+            ("dependency", "complete the prerequisite"),
+        ] {
+            let mut task = ready_card();
+            task.blocked_reason = Some(cause.into());
+            let budget = task.ci_attempt_budget;
+            attach_review_card(&mut task, budget);
+            assert_eq!(task.review_section, Some(ReviewSection::Blocked));
+            assert!(task.review_blocked_reason.as_deref().unwrap().contains(action));
+        }
+        let mut task = ready_card();
+        task.blocked_reason = Some("unrecognized_code".into());
+        task.blocked_status_summary = Some(Box::new(
+            boss_protocol::StatusReasonSummary::builder()
+                .tone("attention")
+                .summary("Blocked: reason unknown")
+                .reason_unknown(true)
+                .build(),
+        ));
+        task.ready_for_review = false;
+        let budget = task.ci_attempt_budget;
+        attach_review_card(&mut task, budget);
+        assert_eq!(task.review_section, Some(ReviewSection::Pending));
+        assert_eq!(task.review_blocked_reason, None);
+        let mut rejection = queue_rejected_conflict_state();
+        rejection.status_line = "  ".into();
+        task.merge_blocking_state = Some(rejection);
+        attach_review_card(&mut task, None);
+        assert_eq!(task.review_section, Some(ReviewSection::Pending));
+        assert_eq!(task.review_blocked_reason, None);
+    }
+
+    #[test]
+    fn queue_and_revision_blocks_publish_their_remedy() {
+        let mut task = in_revision(ready_card());
+        task.in_revision_blocked_only = true;
+        task.merge_blocking_state = Some(queue_rejected_conflict_state());
+        let budget = task.ci_attempt_budget;
+        attach_review_card(&mut task, budget);
+        let reason = task.review_blocked_reason.as_deref().unwrap();
+        assert_eq!(task.review_section, Some(ReviewSection::Blocked));
+        assert!(reason.contains("Merge queue rejected due to a merge conflict"));
+        assert!(reason.contains("then merge again"));
+        assert!(reason.contains("All open revisions are blocked — unblock the revision"));
+        task.has_in_progress_revision = false;
+        task.merge_blocking_state = None;
+        let budget = task.ci_attempt_budget;
+        attach_review_card(&mut task, budget);
+        assert_eq!(
+            task.review_blocked_reason, None,
+            "clearing blockers clears their visible reason"
+        );
     }
 }

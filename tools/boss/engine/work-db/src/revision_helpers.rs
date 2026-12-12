@@ -1831,7 +1831,7 @@ fn attach_task_projections_with_merge_presentation(
         crate::merge_conflict_merging::project(conn, &mut tasks, &mut chores);
     }
     // Reads `ai_review_state`, so it must follow attach_ai_review_state.
-    attach_review_section(&mut tasks, &mut chores);
+    attach_review_section(conn, &mut tasks, &mut chores);
     crate::merge_popover::attach(conn, &mut tasks, &mut chores, &rev_runtime_index);
     if let Err(err) = attach_pr_updated_at(conn, &mut tasks, &mut chores) {
         tracing::warn!(?err, task_id = %task.id, "attach_task_derived_projections: pr_updated_at failed; ignoring");
@@ -1885,6 +1885,7 @@ fn copy_derived_projection_fields(dst: &mut Task, src: &Task) {
     dst.ai_review_findings_revision_id = src.ai_review_findings_revision_id.clone();
     dst.ready_for_review = src.ready_for_review;
     dst.review_section = src.review_section;
+    dst.review_blocked_reason = src.review_blocked_reason.clone();
     dst.review_guide_lifecycle = src.review_guide_lifecycle.clone();
     dst.review_guide_readable_version_id = src.review_guide_readable_version_id.clone();
     dst.review_guide_selected_comparison_id = src.review_guide_selected_comparison_id.clone();

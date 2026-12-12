@@ -1,0 +1,142 @@
+//! Visible reasons for Review grouping, derived from the same facts as placement.
+
+use boss_protocol::{MERGE_INTENT_NEEDS_REVIEW, Task, TaskStatus};
+
+fn nonempty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+pub(super) fn owner_action(task: &Task) -> Option<String> {
+    if let Some(question) = &task.operator_question {
+        return Some(format!("Answer to continue: {}", question.text));
+    }
+    let intent = task.merge_intent.as_ref()?;
+    if intent.status != MERGE_INTENT_NEEDS_REVIEW {
+        return None;
+    }
+    Some(
+        nonempty(intent.detail.as_deref())
+            .unwrap_or("Review the change before merging")
+            .to_owned(),
+    )
+}
+
+/// A reason is evidence of a block; a bare status or unknown code is not.
+pub(super) fn blocking_reason(task: &Task, ci_budget: Option<i64>) -> Option<String> {
+    let mut reasons = Vec::new();
+    if task.ci_required_state.as_deref() == Some("fail") {
+        let checks = task
+            .ci_required_detail
+            .as_deref()
+            .and_then(|detail| serde_json::from_str::<Vec<serde_json::Value>>(detail).ok())
+            .unwrap_or_default();
+        let names: Vec<&str> = checks
+            .iter()
+            .filter(|check| {
+                check["conclusion"]
+                    .as_str()
+                    .is_some_and(boss_github::is_failure_conclusion)
+            })
+            .filter_map(|check| nonempty(check["name"].as_str()))
+            .collect();
+        let subject = if names.is_empty() {
+            "Required CI failing".to_owned()
+        } else {
+            format!("CI failing on {}", names.join(", "))
+        };
+        let exhausted = task.blocked_reason.as_deref() == Some("ci_failure_exhausted")
+            || task
+                .merge_intent
+                .as_ref()
+                .is_some_and(|intent| intent.is_ci_budget_exhausted())
+            || ci_budget.is_some_and(|budget| task.ci_attempts_used >= budget);
+        let action = if task.has_in_progress_ci_fix_revision {
+            "CI repair running; waiting for passing checks"
+        } else if exhausted {
+            "CI-fix budget used; grant another attempt or fix"
+        } else {
+            "retry or fix the failing checks"
+        };
+        reasons.push(format!("{subject} — {action}"));
+    }
+    if let Some(state) = task
+        .merge_blocking_state
+        .as_ref()
+        .filter(|state| state.blocks_review_progress())
+        && let Some(reason) = nonempty(Some(&state.status_line))
+    {
+        let action = nonempty(state.next_step.as_deref()).unwrap_or("Resolve the queue rejection, then merge again.");
+        reasons.push(format!("{reason} — {action}"));
+    }
+    if task.has_in_progress_revision && task.in_revision_blocked_only {
+        let summary = task
+            .in_progress_revision_status
+            .as_ref()
+            .filter(|summary| !summary.reason_unknown)
+            .and_then(|summary| nonempty(Some(&summary.summary)));
+        reasons.push(format!(
+            "{} — unblock the revision to continue",
+            summary.unwrap_or("All open revisions are blocked")
+        ));
+    }
+    if task.status == TaskStatus::Blocked || task.blocked_reason.is_some() {
+        // The status projection enriches dependency and worker failures with
+        // concrete titles and details. Never turn its unknown sentinel into a block.
+        let summary = task
+            .blocked_status_summary
+            .as_ref()
+            .filter(|summary| !summary.reason_unknown)
+            .and_then(|summary| nonempty(Some(&summary.summary)));
+        let reason = match task.blocked_reason.as_deref() {
+            Some("ci_failure" | "ci_failure_exhausted") if !reasons.is_empty() => None,
+            Some("ci_failure") => Some("CI failure — retry or fix the failing checks"),
+            Some("ci_failure_exhausted") => {
+                Some("CI-fix budget used — grant another attempt or fix the failing checks")
+            }
+            Some("merge_conflict") => Some("Merge conflict — resolve the conflict, then merge again"),
+            Some("review_feedback") => Some("Reviewer requested changes — address the feedback, then request review"),
+            Some("dependency") => Some("Waiting on dependency — complete the prerequisite to continue"),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            reasons.push(summary.map_or_else(|| reason.to_owned(), |summary| format!("{summary} — {reason}")));
+        } else if reasons.is_empty()
+            && let Some(summary) = summary.or_else(|| nonempty(task.blocked_detail.as_deref()))
+        {
+            reasons.push(format!("{summary} — resolve this block, then resume"));
+        }
+    }
+    (!reasons.is_empty()).then(|| reasons.join("\n"))
+}
+
+pub(super) fn card_reason(task: &Task, ci_budget: Option<i64>) -> Option<String> {
+    match (owner_action(task), blocking_reason(task, ci_budget)) {
+        (Some(action), Some(block)) => Some(format!("{action}\n{block}")),
+        (action, block) => action.or(block),
+    }
+}
+
+/// One budget read for the affected products; never query once per card.
+pub(super) fn product_ci_budgets(
+    conn: &super::Connection,
+    tasks: &[Task],
+    chores: &[Task],
+) -> super::Result<std::collections::HashMap<String, i64>> {
+    let ids: std::collections::HashSet<&str> = tasks
+        .iter()
+        .chain(chores)
+        .filter(|task| task.ci_required_state.as_deref() == Some("fail"))
+        .map(|task| task.product_id.as_str())
+        .collect();
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut statement = conn.prepare(
+        "SELECT id, COALESCE(ci_attempt_budget, ?2) FROM products WHERE id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let rows = statement.query_map(
+        rusqlite::params![serde_json::to_string(&ids)?, super::blocking::CI_BUDGET_DEFAULT],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
