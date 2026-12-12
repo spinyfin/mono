@@ -117,6 +117,13 @@ fn validate_set(assignment: &Assignment, payload: &ReviewOutcomesProposalPayload
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// Only assigned remediation needs publication recovery before outcome
+    /// validation. Ordinary workers must retain the no-assignment refusal.
+    pub fn review_remediation_needs_pr(&self, execution_id: &str) -> Result<bool> {
+        Ok(assignment(&*self.connect()?, execution_id)?
+            .is_some_and(|assigned| assigned.pr_url.as_deref().is_none_or(str::is_empty)))
+    }
+
     /// The verifier must check membership against the live remediation PR.
     /// No DB connection is held while it performs network or process work.
     pub fn submit_review_outcomes(

@@ -414,3 +414,48 @@ fn default_idempotency_key_does_not_replay_a_stale_pr_binding() {
         .expect_err("stale idempotency key must not replay");
     assert!(replay.message.contains("stale outcome set"), "{}", replay.message);
 }
+
+#[tokio::test]
+async fn a_followup_can_report_fixed_findings_after_publication_without_finishing_first() {
+    let (_dir, db) = open_db();
+    let (origin, task, execution) = fixture(&db, false);
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET pr_url = 'https://github.com/example/repo/pull/41' WHERE id = ?1",
+            [&origin],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tasks SET kind = 'followup', pr_url = NULL WHERE id = ?1",
+            [&task],
+        )
+        .unwrap();
+        conn.execute("UPDATE products SET repo_remote_url = 'https://github.com/example/repo' WHERE id = (SELECT product_id FROM tasks WHERE id = ?1)", [&task]).unwrap();
+        conn.execute(
+            "UPDATE work_executions SET repo_remote_url = 'https://github.com/example/repo' WHERE id = ?1",
+            [&execution],
+        )
+        .unwrap();
+    }
+    assert!(db.review_remediation_needs_pr(&execution).unwrap());
+    assert!(
+        submit(&db, &task, &execution, fixed(), true)
+            .unwrap_err()
+            .message
+            .contains("publish the remediation PR")
+    );
+    let checker =
+        Arc::new(FakePrStateChecker::always(PrOpenState::Open).with_head_ref_name(format!("boss/{execution}")));
+    let proof = db.verify_published_pr(&task, PR, false, checker).await.unwrap();
+    db.bind_published_pr(&proof).unwrap();
+    assert!(!db.review_remediation_needs_pr(&execution).unwrap());
+    assert_eq!(
+        submit(&db, &task, &execution, fixed(), true).unwrap().proposal.state,
+        ProposalState::Applied
+    );
+    assert_eq!(
+        done(&db, &task, &execution, RunDoneOutcome::Delivered),
+        ProposalState::Applied
+    );
+}

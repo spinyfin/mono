@@ -862,3 +862,81 @@ async fn pr_created_proposal_for_revision_falls_through_when_the_contribution_ga
         other => panic!("expected revision task, got {other:?}"),
     }
 }
+
+/// A follow-up must bind before it can report fixed review findings; run_done
+/// itself requires those outcomes, so completion cannot supply the first link.
+#[tokio::test]
+async fn followup_publication_binds_before_outcomes_even_when_the_hook_was_missed() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product, task, execution) = fixture(workspace.path());
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET kind = 'followup', origin_pr_number = 9 WHERE id = ?1",
+            [&task],
+        )
+        .unwrap();
+    let url = "https://github.com/spinyfin/mono/pull/500";
+    let detector = StubPrDetector::ok(Some(url));
+    let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector.clone());
+    let handler = handler.with_pr_state_checker(Arc::new(
+        crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open)
+            .with_head_ref_name(format!("boss/{execution}")),
+    ));
+    handler.bind_published_pr_before_outcomes(&execution).await.unwrap();
+    let (WorkItem::Task(task) | WorkItem::Chore(task)) = db.get_work_item(&task).unwrap() else {
+        panic!("expected follow-up")
+    };
+    assert_eq!(task.pr_url.as_deref(), Some(url));
+    assert_eq!(task.status, TaskStatus::Active);
+    assert!(db.get_execution(&execution).unwrap().status.is_live());
+    assert_eq!(detector.call_count(), 1);
+    handler.bind_published_pr_before_outcomes(&execution).await.unwrap();
+    assert_eq!(detector.call_count(), 1, "already-bound retries need no lookup");
+}
+
+/// Publish-time binding must not hide a primary run from missed-Stop recovery,
+/// even when a restart loses the staged URL and no proposal was submitted.
+#[tokio::test]
+async fn publication_binding_without_stop_remains_recoverable_after_restart() {
+    for capture_hook in [true, false] {
+        let workspace = tempdir().unwrap();
+        let (_dir, db, _product, chore, execution) = if capture_hook {
+            fixture_running(workspace.path())
+        } else {
+            fixture(workspace.path())
+        };
+        let url = "https://github.com/spinyfin/mono/pull/500";
+        let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(Some(url)));
+        let handler = handler.with_pr_state_checker(Arc::new(
+            crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open)
+                .with_head_ref_name(format!("boss/{execution}")),
+        ));
+        if capture_hook {
+            let staged = Arc::new(crate::pr_url_capture::StagedPrUrlCache::new());
+            staged.record_command_observation(&execution, url, true);
+            let handler = handler
+                .with_staged_pr_urls(staged)
+                .with_branch_verifier(StubBranchVerifier::ok(&format!("boss/{execution}")));
+            handler.verify_staged_pr_url_after_capture(&execution, true).await;
+        } else {
+            handler.bind_published_pr_before_outcomes(&execution).await.unwrap();
+        }
+        let WorkItem::Chore(task) = db.get_work_item(&chore).unwrap() else {
+            panic!("expected chore");
+        };
+        assert_eq!(task.pr_url.as_deref(), Some(url));
+        assert_eq!(task.status, TaskStatus::Active);
+        assert!(db.get_execution(&execution).unwrap().status.is_live());
+        assert!(db.list_executions_pending_pr_detection().unwrap().contains(&execution));
+
+        // No Stop, declaration, seam flags, or retained in-memory evidence.
+        let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(Some(url)));
+        assert!(matches!(
+            handler.recheck_for_pr(&execution).await,
+            StopOutcome::ReviewerEnqueued { pr_url } if pr_url == url
+        ));
+        assert!(!db.get_execution(&execution).unwrap().status.is_live());
+        assert!(!db.list_executions_pending_pr_detection().unwrap().contains(&execution));
+    }
+}

@@ -75,6 +75,16 @@ process or an instruction to press Rebuild. For other failures, if the failure i
 not infrastructure-classified (or retry is refused or rate-limited), do not
 retry; escalate to the human.
 
+For a missing PR link, use `boss task bind-pr <item-id> <PR URL>` before
+raising an owner card. With `bg_coordinator_pr_binding` enabled, the engine
+accepts only an open PR in the item's repository whose exact
+`boss/<execution id>` head belongs to that same item, within the active event.
+It refuses arbitrary branches, other items or repositories, closed PRs, and
+replacement of an existing different link. Never select a PR by name or title.
+After a successful bind, verify the item's PR link and resolve the event so the
+worker can submit review outcomes. If binding is refused, keep the blocker
+visible and forward the decision to the owner; do not suppress it unbound.
+
 For `followup_proposals` events (batches of worker follow-up proposals staged on
 an originating work item), triage every open proposal in the batch before
 closing the event:

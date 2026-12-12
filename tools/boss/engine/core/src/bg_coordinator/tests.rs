@@ -219,6 +219,12 @@ with tempfile.TemporaryDirectory() as directory:
     def bash(command):
         return permitted({'tool_name': 'Bash', 'tool_input': {'command': command}}, root)
     assert bash('boss task show example')
+    assert bash('boss task bind-pr task_1 https://github.com/a/b/pull/9')
+    assert bash('boss chore bind-pr task_1 https://github.com/a/b/pull/9')
+    assert not bash('boss task bind-pr task_1 https://github.com/a/b/pull/9 --socket /tmp/other.sock')
+    assert not bash('boss chore bind-pr task_1 https://github.com/a/b/pull/9 --socket /tmp/other.sock')
+    assert not bash('boss task bind-pr task_1 https://github.com/a/b/pull/9 --output /tmp/out.txt')
+    assert not bash('boss task bind-pr task_1 https://github.com/a/b/pull/9 --redeliver')
     assert bash('boss gatekeeper bug search gk_1')
     assert bash('boss gatekeeper bug duplicate gk_1 task_existing --reason "Same defect"')
     assert bash('boss gatekeeper bug file gk_1 --report-file ' + str(root / 'scratch/bug.json'))

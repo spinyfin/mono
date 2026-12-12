@@ -2334,10 +2334,10 @@ fn status_check_constraint_rejects_out_of_enum_values_on_both_tables() {
     let _ = std::fs::remove_file(path);
 }
 
-/// An applied PR proposal keeps only its own live, active producer in the
-/// sweep after binding; proposal existence alone is insufficient.
+/// For a resumed PR with a pre-run head, an applied PR proposal keeps only
+/// its own live, active producer in the sweep; proposal existence alone is insufficient.
 #[test]
-fn bound_pr_detection_requires_own_applied_proposal_and_active_task() {
+fn resumed_bound_pr_detection_requires_own_applied_proposal_and_active_task() {
     let (_dir, path) = disk_db_path("bound-pr-sweep");
     let db = WorkDb::open(path).unwrap();
     let product = create_test_product(&db);
@@ -2347,6 +2347,8 @@ fn bound_pr_detection_requires_own_applied_proposal_and_active_task() {
         .unwrap();
     let (execution, _) = db
         .start_execution_run(&ready.id, "agent", "repo", "lease", "ws", "/workspaces/ws")
+        .unwrap();
+    db.set_execution_pr_head_before(&execution.id, "existing-pr-head")
         .unwrap();
     let other = db
         .create_execution(

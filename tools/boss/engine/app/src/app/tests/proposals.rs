@@ -30,6 +30,7 @@ mod agy_review_loop;
 mod gated_answer;
 mod gatekeeper_supersession;
 mod review_guide_loop;
+mod review_outcomes;
 
 fn operator_question_payload() -> Value {
     json!({"outcome":"blocked", "summary":"The scope needs authorization", "question":{

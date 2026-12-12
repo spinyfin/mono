@@ -289,12 +289,58 @@ impl WorkerCompletionHandler {
             states.set_pr_url_for_run(execution_id, Some(verified_url.clone()));
         }
         if finalization_armed {
+            // Publication must bind before review outcomes: outcomes need the
+            // remediation PR, and run_done cannot proceed without outcomes.
+            if execution.kind != ExecutionKind::RevisionImplementation
+                && let Err(err) = self.bind_published_pr_url(&execution.work_item_id, &verified_url).await
+            {
+                tracing::warn!(execution_id, ?err, "publication PR binding failed; retained for retry");
+            }
             self.reconcile_review_guide_source_for_execution(
                 execution_id,
                 &verified_url,
                 crate::work::PrSourceCaptureTrigger::Creation,
             );
         }
+    }
+
+    async fn bind_published_pr_url(&self, task_id: &str, url: &str) -> Result<()> {
+        let proof = self
+            .work_db
+            .verify_published_pr(task_id, url, false, self.pr_state_checker.clone())
+            .await?;
+        self.work_db.bind_published_pr(&proof)?;
+        Ok(())
+    }
+
+    /// Recover publication before outcome validation, including after a missed
+    /// hook or engine restart. This binds evidence only; the worker stays live.
+    pub async fn bind_published_pr_before_outcomes(&self, execution_id: &str) -> Result<()> {
+        let execution = self.work_db.get_execution(execution_id)?;
+        if execution.kind == ExecutionKind::RevisionImplementation || self.resolve_bound_pr_url(&execution).is_some() {
+            return Ok(());
+        }
+        self.stage_pr_url_from_artifact(&execution);
+        if let Some(url) = self
+            .verified_staged_pr_url(execution_id, &execution, "review outcomes publication")
+            .await
+        {
+            return self.bind_published_pr_url(&execution.work_item_id, &url).await;
+        }
+        // An outcome submission can precede hook delivery, and a restart can
+        // lose the cache. Recover only through recorded execution branches.
+        for branch in self.work_item_branches(&execution) {
+            if let PrStatus::Fresh { url } = tokio::time::timeout(
+                crate::work::PR_QUERY_TIMEOUT,
+                self.pr_detector.detect_pr(&execution.repo_remote_url, &branch),
+            )
+            .await
+            .context("Publication lookup timed out")??
+            {
+                return self.bind_published_pr_url(&execution.work_item_id, &url).await;
+            }
+        }
+        Ok(())
     }
 
     /// Best-effort: resolve the PR head the given staged URL is about to be
