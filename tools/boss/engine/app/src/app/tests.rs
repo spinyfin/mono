@@ -410,8 +410,6 @@ pub(super) fn register_spawning_worker_with_driver(
 /// (`None` leaves it unset so the engine default, `claude`, applies), and
 /// return the execution id.
 fn execution_id_with_driver(server_state: &ServerState, driver: Option<&str>) -> String {
-    use boss_protocol::RequestExecutionInput;
-
     let product = boss_engine_runtime::test_support::create_test_product_with_repo(
         &server_state.work_db,
         "probe-posture-product",
@@ -679,7 +677,6 @@ use boss_engine_runtime::test_support::{
     counting_source_collector, create_test_chore_manual, create_test_product, finish_run_worker_pane_alive,
     source_capture_packet, wait_for_source_capture,
 };
-use boss_protocol::RequestExecutionInput;
 use boss_protocol::WorkerEvent;
 use boss_work_db::PrSourceCaptureTrigger;
 
