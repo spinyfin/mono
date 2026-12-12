@@ -90,9 +90,9 @@ final class AutomationPauseToolbarRenderTests: XCTestCase {
             ("bell-3", AnyView(NotificationsToolbarButton(model: badgedBellModel))),
             ("bell-99+", AnyView(NotificationsToolbarButton(model: cappedBellModel))),
             ("bgwork-99+", AnyView(BackgroundWorkToolbarButton(model: bgWorkModel))),
-            ("gatekeeper-3", AnyView(GatekeeperDigestToolbarButton(model: gkHealthyModel, now: Self.referenceNow))),
-            ("gatekeeper-99+", AnyView(GatekeeperDigestToolbarButton(model: gkCappedModel, now: Self.referenceNow))),
-            ("gatekeeper-unhealthy", AnyView(GatekeeperDigestToolbarButton(model: gkUnhealthyModel, now: Self.referenceNow))),
+            ("gatekeeper-3", AnyView(GatekeeperDigestTitlebarButton(model: gkHealthyModel, now: Self.referenceNow))),
+            ("gatekeeper-100", AnyView(GatekeeperDigestTitlebarButton(model: gkCappedModel, now: Self.referenceNow))),
+            ("gatekeeper-unhealthy", AnyView(GatekeeperDigestTitlebarButton(model: gkUnhealthyModel, now: Self.referenceNow))),
         ]
 
         var widths: [String: CGFloat] = [:]
@@ -126,9 +126,9 @@ final class AutomationPauseToolbarRenderTests: XCTestCase {
         let badgedBell99 = NotificationsToolbarButton(model: makeNotificationModel(openCount: 100))
         let bgWork1 = BackgroundWorkToolbarButton(model: makeBackgroundWorkModel(count: 1))
         let bgWork99 = BackgroundWorkToolbarButton(model: makeBackgroundWorkModel(count: 100))
-        let gk3 = GatekeeperDigestToolbarButton(model: makeGatekeeperModel(eventCount: 3, isUnhealthy: false), now: Self.referenceNow)
-        let gk99 = GatekeeperDigestToolbarButton(model: makeGatekeeperModel(eventCount: 100, isUnhealthy: false), now: Self.referenceNow)
-        let gkUnhealthy = GatekeeperDigestToolbarButton(model: makeGatekeeperModel(eventCount: 0, isUnhealthy: true), now: Self.referenceNow)
+        let gk3 = GatekeeperDigestTitlebarButton(model: makeGatekeeperModel(eventCount: 3, isUnhealthy: false), now: Self.referenceNow)
+        let gk99 = GatekeeperDigestTitlebarButton(model: makeGatekeeperModel(eventCount: 100, isUnhealthy: false), now: Self.referenceNow)
+        let gkUnhealthy = GatekeeperDigestTitlebarButton(model: makeGatekeeperModel(eventCount: 0, isUnhealthy: true), now: Self.referenceNow)
 
         let cases: [(name: String, view: AnyView, expectBadge: Bool, badgeColor: BadgeColorFamily, checkLeadingGlyph: Bool)] = [
             ("notifications-unbadged", AnyView(unbadgedBell), false, .red, false),
@@ -137,7 +137,7 @@ final class AutomationPauseToolbarRenderTests: XCTestCase {
             ("bgwork-1", AnyView(bgWork1), true, .anyAccent, true),
             ("bgwork-99+", AnyView(bgWork99), true, .anyAccent, true),
             ("gatekeeper-3", AnyView(gk3), true, .anyAccent, true),
-            ("gatekeeper-99+", AnyView(gk99), true, .anyAccent, true),
+            ("gatekeeper-100", AnyView(gk99), true, .anyAccent, true),
             ("gatekeeper-unhealthy-!", AnyView(gkUnhealthy), true, .orange, true),
         ]
 

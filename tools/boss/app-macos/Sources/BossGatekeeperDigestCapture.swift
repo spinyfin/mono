@@ -15,10 +15,10 @@ import SwiftUI
 /// Scenes: `window` (default, full window with expanded before/after event),
 /// `window-collapsed` (full window with every event card collapsed),
 /// `popover` (titlebar button + summary popover), `degraded` (orange
-/// degraded-passthrough titlebar button + popover), `toolbar-before`
-/// (reconstruction of the previous window top-bar placement),
+/// degraded-passthrough titlebar button + popover),
 /// `titlebar-pending` (coordinator titlebar with a non-zero owner-pending
-/// badge), and `titlebar-clear` (titlebar with resolved activity only, no badge).
+/// badge), `titlebar-clear` (resolved activity only), and `titlebar-states`
+/// (expanded and collapsed panes with zero, single, multiple, large, and unhealthy counts).
 @MainActor
 enum BossGatekeeperDigestCapture {
     enum Scene: String {
@@ -26,9 +26,9 @@ enum BossGatekeeperDigestCapture {
         case windowCollapsed = "window-collapsed"
         case popover
         case degraded
-        case toolbarBefore = "toolbar-before"
         case titlebarPending = "titlebar-pending"
         case titlebarClear = "titlebar-clear"
+        case titlebarStates = "titlebar-states"
     }
 
     private static var window: NSWindow?
@@ -94,9 +94,9 @@ enum BossGatekeeperDigestCapture {
                     model: model,
                     now: now
                 ))
-            case .toolbarBefore:
-                rect = NSRect(x: 0, y: 0, width: 720, height: 120)
-                rootView = AnyView(toolbarBeforeScene(model: model, now: now))
+            case .titlebarStates:
+                rect = NSRect(x: 0, y: 0, width: 620, height: 800)
+                rootView = AnyView(titlebarStatesScene(now: now))
             case .titlebarPending, .titlebarClear:
                 rect = NSRect(x: 0, y: 0, width: 460, height: 200)
                 rootView = AnyView(titlebarScene(
@@ -154,35 +154,42 @@ enum BossGatekeeperDigestCapture {
         .background(Color(nsColor: .underPageBackgroundColor))
     }
 
-    /// Reconstruction of the previous window top-bar placement, using the live
-    /// shield button next to the other primary-action toolbar controls.
-    private static func toolbarBeforeScene(model: ChatViewModel, now: Date) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Previous window top bar")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            HStack(spacing: 10) {
-                Label("New", systemImage: "plus")
-                    .labelStyle(.iconOnly)
-                    .foregroundStyle(.primary)
-                Spacer(minLength: 8)
-                AutomationPauseToolbarButton(model: model)
-                NotificationsToolbarButton(model: model)
-                BackgroundWorkToolbarButton(model: model)
-                GatekeeperDigestToolbarButton(model: model, now: now)
+    private static func titlebarStatesScene(now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            ForEach([0, 1, 2, 105], id: \.self) { count in
+                HStack(alignment: .top, spacing: 20) {
+                    VStack(alignment: .leading) {
+                        Text("Healthy, \(count) pending")
+                        CoordinatorPaneTitlebar(model: stateModel(count: count, unhealthy: false, now: now),
+                            isCollapsed: false, now: now, onToggleCollapsed: {})
+                            .frame(width: 380)
+                    }
+                    CoordinatorPaneTitlebar(model: stateModel(count: count, unhealthy: false, now: now),
+                        isCollapsed: true, now: now, onToggleCollapsed: {})
+                        .frame(width: 88)
+                }
             }
-            .padding(.horizontal, 12)
-            .frame(height: 40)
-            .background(.bar)
-            .overlay(alignment: .bottom) {
-                Rectangle()
-                    .fill(Color(nsColor: .separatorColor).opacity(0.6))
-                    .frame(height: 0.5)
+            HStack(alignment: .top, spacing: 20) {
+                VStack(alignment: .leading) {
+                    Text("Unhealthy, 0 pending")
+                    CoordinatorPaneTitlebar(model: stateModel(count: 0, unhealthy: true, now: now),
+                        isCollapsed: false, now: now, onToggleCollapsed: {})
+                        .frame(width: 380)
+                }
+                CoordinatorPaneTitlebar(model: stateModel(count: 0, unhealthy: true, now: now),
+                    isCollapsed: true, now: now, onToggleCollapsed: {})
+                    .frame(width: 88)
             }
         }
         .padding(20)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private static func stateModel(count: Int, unhealthy: Bool, now: Date) -> ChatViewModel {
+        let model = makeFixtureModel(scene: unhealthy ? .degraded : .titlebarClear, now: now)
+        model.gatekeeperDigest = GatekeeperDigest(events: [], notes: "", ownerPendingCount: count)
+        return model
     }
 
     private static func titlebarScene(caption: String, model: ChatViewModel, now: Date) -> some View {
@@ -594,14 +601,11 @@ enum BossGatekeeperDigestCapture {
 
         let ownerPendingCount: Int
         switch scene {
-        case .toolbarBefore:
-            // Previous badge counted every event in the rolling 24h window.
-            ownerPendingCount = events.count
         case .titlebarClear:
             ownerPendingCount = 0
         case .degraded:
             ownerPendingCount = 1
-        case .window, .windowCollapsed, .popover, .titlebarPending:
+        case .window, .windowCollapsed, .popover, .titlebarPending, .titlebarStates:
             ownerPendingCount = 2
         }
         model.gatekeeperDigest = GatekeeperDigest(

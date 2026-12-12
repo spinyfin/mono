@@ -262,7 +262,7 @@ _NAVIGATOR_PERFORMANCE_SHARD_SRCS = [
 
 macos_unit_test(
     name = "BossTestsNavigatorPerformance",
-    size = "medium",
+    size = "small",
     env = XCODE_TEST_ENV,
     infoplists = _BOSS_TESTS_INFOPLISTS,
     minimum_os_version = "15.0",

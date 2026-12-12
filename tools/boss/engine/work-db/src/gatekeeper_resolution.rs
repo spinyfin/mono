@@ -22,6 +22,7 @@ pub struct FollowupTriageOutcome {
 ///
 /// Includes:
 /// - gatekeeper events still `queued` or `evaluating`
+/// - fail-open owner artifacts while their task, attention, or proposal remains open
 /// - open operator questions the coordinator forwarded, raised, or failed
 ///   open onto the board (`operator_questions.gatekeeper_event_id` set)
 ///
@@ -42,7 +43,7 @@ fn owner_pending_count(conn: &Connection, product_id: Option<&str>, work_item_id
          ) + (
             SELECT COUNT(*) FROM operator_questions q
              INNER JOIN gatekeeper_events e ON e.id = q.gatekeeper_event_id
-             WHERE q.status = 'open'
+             WHERE (q.status = 'open' OR (e.state = 'passthrough' AND q.status = 'pending_gatekeeper'))
                AND e.state NOT IN ('queued', 'evaluating')
                AND (?1 IS NULL OR e.product_id = ?1)
                AND (?2 IS NULL
@@ -52,6 +53,37 @@ fn owner_pending_count(conn: &Connection, product_id: Option<&str>, work_item_id
                         SELECT 1 FROM gatekeeper_actions a
                         WHERE a.gatekeeper_event_id = e.id AND a.target_id = ?2
                     ))
+         ) + (
+            SELECT COUNT(*) FROM gatekeeper_events e
+             JOIN tasks t ON t.id = e.work_item_id
+             WHERE e.state = 'passthrough'
+               AND (?1 IS NULL OR e.product_id = ?1)
+               AND (?2 IS NULL OR e.work_item_id = ?2 OR EXISTS (
+                   SELECT 1 FROM gatekeeper_actions a
+                   WHERE a.gatekeeper_event_id = e.id AND a.target_id = ?2))
+               AND NOT EXISTS (SELECT 1 FROM operator_questions q
+                   WHERE q.gatekeeper_event_id = e.id AND q.status IN ('open', 'pending_gatekeeper'))
+               AND (
+                   (e.trigger_kind = 'followup_proposals' AND EXISTS (
+                       SELECT 1 FROM attention_groups g JOIN attentions a ON a.group_id = g.id
+                       WHERE g.id = json_extract(e.original_payload_json, '$.group_id')
+                         AND g.state NOT IN ('actioned', 'dismissed') AND a.answer_state = 'open'))
+                   OR (e.trigger_kind IN ('live_blocked', 'effort_escalation') AND EXISTS (
+                       SELECT 1 FROM work_attention_items a WHERE a.execution_id = e.execution_id
+                         AND a.status = 'open' AND a.kind = CASE e.trigger_kind
+                             WHEN 'live_blocked' THEN 'worker_blocked' ELSE 'worker_escalation' END))
+                   OR (e.trigger_kind = 'declared_blocked' AND t.deleted_at IS NULL AND t.status = 'blocked'
+                       AND t.blocked_reason = 'worker_failed')
+                   OR (e.trigger_kind IN ('operator_question', 'unparkable_question') AND EXISTS (
+                       SELECT 1 FROM attention_groups g JOIN attentions a ON a.group_id = g.id
+                       WHERE g.grouping_key = 'worker_question|' || e.execution_id || '|' || e.operator_question_id
+                         AND g.state NOT IN ('actioned', 'dismissed') AND a.answer_state = 'open'))
+                   OR (e.trigger_kind = 'deferred_scope' AND EXISTS (
+                       SELECT 1 FROM deferred_scope_reviews r JOIN work_attention_items a ON a.work_item_id = r.task_id
+                       WHERE r.event_id = e.id AND r.verdict IS NULL
+                         AND t.deleted_at IS NULL AND t.status NOT IN ('done', 'archived')
+                         AND a.kind = 'deferred_scope_review_stalled' AND a.status = 'open'))
+               )
          )",
         params![product_id, work_item_id],
         |row| row.get(0),

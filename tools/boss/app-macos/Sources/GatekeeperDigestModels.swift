@@ -436,7 +436,7 @@ enum GatekeeperTimeWindow: String, CaseIterable, Identifiable, Equatable, Hashab
     }
 }
 
-/// Disposition filter pills shared between the toolbar popover and full window.
+/// Disposition filter pills shared between the titlebar popover and full window.
 enum GatekeeperDigestFilter: String, CaseIterable, Identifiable, Equatable, Hashable, Sendable {
     case all
     case answered
@@ -575,7 +575,7 @@ struct GatekeeperDigestSummary: Equatable, Sendable {
     }
 }
 
-/// Pure chrome rules for the toolbar button, popover, and window filtering.
+/// Pure chrome rules for the titlebar button, popover, and window filtering.
 /// Tested directly without a SwiftUI host (mirrors `BackgroundWorkToolbarChrome`).
 enum GatekeeperDigestChrome {
     /// Popover shows the most recent rows in the 24h window; full history lives
@@ -588,14 +588,10 @@ enum GatekeeperDigestChrome {
         summary24h.bypassed > 0 || isUnhealthy
     }
 
-    /// Compact numeric badge of items still waiting on the owner. No badge
-    /// (not `"0"`) when the count is zero; `"!"` when the coordinator is
-    /// unhealthy with nothing pending.
-    static func badgeText(ownerPendingCount: Int, isUnhealthy: Bool) -> String? {
-        if let numeric = BackgroundWorkToolbarChrome.badgeText(count: ownerPendingCount) {
-            return numeric
-        }
-        return isUnhealthy ? "!" : nil
+    /// Exact count of items still waiting on the owner. Coordinator health
+    /// remains visible through the shield, tooltip, and popover at zero.
+    static func badgeText(ownerPendingCount: Int) -> String? {
+        ownerPendingCount > 0 ? String(ownerPendingCount) : nil
     }
 
     /// Spoken label and tooltip copy for the titlebar button.
