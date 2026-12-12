@@ -11,6 +11,7 @@ a report when the panel never appears. The caller still validates the text.
 import errno
 import fcntl
 import importlib.util
+import json
 import os
 import pty
 import select
@@ -24,27 +25,12 @@ from pathlib import Path
 # Wide enough that the usage panel does not wrap its Credits line.
 ROWS = 42
 COLS = 140
-# Kiro's composer placeholder, the same readiness marker the driver launcher
-# and the qualified terminal probes wait for. Bracketed paste alone can be
-# enabled while the TUI is still initializing.
-COMPOSER_MARKER = "ask a question or describe a task"
-# The driver launcher refuses to paste while any of these is still on screen.
-STARTING_MARKERS = (
-    "Launching...",
-    "• Initializing...",
-    "Initializing · type to queue a message",
-)
-# Never type into a sign-in or approval dialog.
-BLOCKING_MARKERS = (
-    "You are not logged in. Login now?",
-    "requires approval",
-)
-# If a future TUI changes its placeholder, still try once its terminal is raw
-# and startup has gone quiet rather than never probing.
-STARTUP_GRACE = 15.0
-# Bound the whole interaction; the Rust caller has its own shorter process
-# deadline, so this is the graceful path.
+# Bound the whole interaction. The Rust caller's process deadline
+# (PTY_PROBE_TIMEOUT) is slightly longer, so this graceful path can still
+# report the last screen.
 DEADLINE = 40.0
+# Distinct from ordinary failures: the caller must disable future probes.
+MODEL_TURN_EXIT = 3
 # Mode transitions can span reads; keep enough history to compare the last
 # enable with the last disable, as the worker launcher does.
 MODE_TAIL_BYTES = 65536
@@ -60,7 +46,10 @@ def load_launcher():
 
 
 def main():
-    argv = sys.argv[1:]
+    config = json.loads(Path(sys.argv[1]).read_text())
+    argv = sys.argv[2:]
+    markers = {key: [s.encode() for s in config[key]] for key in
+               ("ready", "starting", "blocking", "busy")}
     if not argv:
         return 2
     launcher = load_launcher()
@@ -69,8 +58,7 @@ def main():
     pid, lifeline = launcher.spawn_supervised(argv, master, slave)
     view = launcher.TerminalTail(height=ROWS, width=COLS)
     started = time.monotonic()
-    deadline = started + DEADLINE
-    last_output = started
+    deadline = started + config.get("deadline_seconds", DEADLINE)
     mode_tail = b""
     paste_mode = False
     ready_since = None
@@ -84,17 +72,22 @@ def main():
         while time.monotonic() < deadline:
             now = time.monotonic()
             screen = view.text().decode("utf-8", "replace")
+            try:
+                launcher.check_blocking_dialog(view, markers["blocking"])
+            except launcher.BlockingDialogOnScreen:
+                return 1
+            # Also refuse incomplete dialogs before their menu/footer renders.
+            if any(marker in view.text() for marker in markers["blocking"]):
+                return 1
+            if stage != "ready" and any(marker in view.text() for marker in markers["busy"]):
+                return MODEL_TURN_EXIT
             if stage == "ready":
                 try:
                     raw = not termios.tcgetattr(master)[3] & termios.ICANON
                 except OSError:
                     raw = False
-                composer_ready = (
-                    raw
-                    and paste_mode
-                    and COMPOSER_MARKER in screen
-                    and not any(marker in screen for marker in STARTING_MARKERS)
-                )
+                composer_ready = launcher.ready_for_prompt(
+                    view, raw, paste_mode, markers["ready"], markers["starting"])
                 if composer_ready:
                     if ready_since is None:
                         ready_since = now
@@ -104,21 +97,9 @@ def main():
                     ready = now - ready_since >= 0.2
                 else:
                     ready_since = None
-                    # Fallback for a TUI whose placeholder or paste mode
-                    # changed. Only type into a raw terminal that has gone
-                    # quiet after startup.
-                    ready = (
-                        raw
-                        and now - started >= STARTUP_GRACE
-                        and now - last_output >= 1.0
-                        and not any(marker in screen for marker in STARTING_MARKERS)
-                        and not any(marker in screen for marker in BLOCKING_MARKERS)
-                    )
+                    ready = False
                 if ready:
-                    if paste_mode:
-                        pending += b"\x1b[200~/usage\x1b[201~"
-                    else:
-                        pending += b"/usage"
+                    pending += b"\x1b[200~/usage\x1b[201~"
                     stage = "pasted"
                     pasted_at = now
             elif stage == "pasted" and now - pasted_at >= 0.5:
@@ -136,6 +117,14 @@ def main():
                     return 0
             else:
                 usage_seen_at = None
+            if pending:
+                try:
+                    written = os.write(master, pending)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    break
+                del pending[:written]
             try:
                 readable, _, _ = select.select([master], [], [], 0.05)
             except InterruptedError:
@@ -150,7 +139,6 @@ def main():
                 if not output:
                     break
                 view.feed(output)
-                last_output = time.monotonic()
                 mode_tail = (mode_tail + output)[-MODE_TAIL_BYTES:]
                 enable = mode_tail.rfind(b"\x1b[?2004h")
                 disable = mode_tail.rfind(b"\x1b[?2004l")
@@ -161,14 +149,6 @@ def main():
                     pending += launcher.REPLIES[query[1]]
                     consumed = query.end()
                 query_buffer = query_buffer[consumed:][-32:]
-            if pending:
-                try:
-                    written = os.write(master, pending)
-                except OSError as error:
-                    if error.errno != errno.EIO:
-                        raise
-                    break
-                del pending[:written]
             try:
                 ended, _ = os.waitpid(pid, os.WNOHANG)
             except ChildProcessError:

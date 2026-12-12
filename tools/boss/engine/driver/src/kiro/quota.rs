@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use crate::AgentDriver;
 use boss_engine_driver_quota::DriverQuotaProbe;
 use boss_protocol::{DriverQuotaFailureKind, DriverQuotaOutcome};
 
@@ -38,7 +39,11 @@ impl DriverQuotaProbe for KiroQuotaProbe {
     async fn probe(&self) -> DriverQuotaOutcome {
         match tokio::task::spawn_blocking(usage).await {
             Ok(Ok(output)) => boss_engine_driver_quota::kiro::parse_usage(&output),
-            Ok(Err(kind)) => unavailable(kind),
+            Ok(Err(UsageFailure::Quota(kind))) => unavailable(kind),
+            Ok(Err(UsageFailure::ModelTurn)) => DriverQuotaOutcome::Unavailable {
+                kind: DriverQuotaFailureKind::ProbeFailed,
+                reason: "Kiro /usage started a model turn; credit probing disabled until quota-probe/model-turn-disabled is removed after verifying the CLI".into(),
+            },
             Err(_) => unavailable(DriverQuotaFailureKind::ProbeFailed),
         }
     }
@@ -56,10 +61,29 @@ fn unavailable(kind: DriverQuotaFailureKind) -> DriverQuotaOutcome {
     }
 }
 
-fn usage() -> Result<String, DriverQuotaFailureKind> {
+#[derive(Debug, PartialEq)]
+enum UsageFailure {
+    Quota(DriverQuotaFailureKind),
+    ModelTurn,
+}
+
+impl From<DriverQuotaFailureKind> for UsageFailure {
+    fn from(kind: DriverQuotaFailureKind) -> Self {
+        Self::Quota(kind)
+    }
+}
+
+fn usage() -> Result<String, UsageFailure> {
     let root = kiro_homes_root().join("quota-probe");
     crate::runtime_location::outside_checkout(&root).map_err(|_| DriverQuotaFailureKind::ProbeFailed)?;
     private_dir(&root).map_err(|_| DriverQuotaFailureKind::ProbeFailed)?;
+    if root
+        .join("model-turn-disabled")
+        .try_exists()
+        .map_err(|_| DriverQuotaFailureKind::ProbeFailed)?
+    {
+        return Err(UsageFailure::ModelTurn);
+    }
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -95,7 +119,20 @@ fn usage() -> Result<String, DriverQuotaFailureKind> {
     .map_err(|_| DriverQuotaFailureKind::ProbeFailed)?;
     validate_credential_bridge(&scratch.path().join("process-home"), auth.as_deref())
         .map_err(|_| DriverQuotaFailureKind::NotAuthenticated)?;
-    run_usage(command)
+    guarded_usage(&root, command)
+}
+
+fn guarded_usage(root: &Path, command: Command) -> Result<String, UsageFailure> {
+    let disabled = root.join("model-turn-disabled");
+    if disabled.try_exists().map_err(|_| DriverQuotaFailureKind::ProbeFailed)? {
+        return Err(UsageFailure::ModelTurn);
+    }
+    let result = run_usage(command);
+    if result == Err(UsageFailure::ModelTurn) {
+        crate::initial_prompt::write_private(&disabled, b"/usage started a model turn; verify CLI before removing")
+            .map_err(|_| DriverQuotaFailureKind::ProbeFailed)?;
+    }
+    result
 }
 
 fn private_dir(path: &Path) -> std::io::Result<()> {
@@ -133,9 +170,8 @@ fn prepare_command(scratch: &Path, models: &Path, auth: Option<&Path>, binary: &
     let probe = write_probe_script(scratch)?;
     let mut command = probe_command(&probe, binary);
     command.current_dir(scratch.join("workspace")).stdin(Stdio::null());
-    // The child inherits this allow-listed environment. TERM stays
-    // xterm-256color: the V3 TUI cannot render on the `dumb` terminal the
-    // headless V2 probe used.
+    // The child inherits this allow-listed environment, including
+    // TERM=xterm-256color; the V3 TUI does not render on a `dumb` terminal.
     environment.apply_allowlisted_to_command(&mut command);
     Ok(command)
 }
@@ -145,6 +181,20 @@ fn write_probe_script(scratch: &Path) -> anyhow::Result<PathBuf> {
     let probe = scratch.join("quota_pty.py");
     crate::initial_prompt::write_private(&launcher, crate::initial_prompt::LAUNCHER.as_bytes())?;
     crate::initial_prompt::write_private(&probe, PTY_PROBE_SCRIPT.as_bytes())?;
+    let driver = super::KiroDriver::default();
+    let spec = driver.pane_monitor_spec().expect("Kiro terminal markers");
+    let ready: Vec<_> = spec
+        .agent_markers
+        .iter()
+        .filter(|marker| !spec.busy_markers.contains(marker))
+        .collect();
+    let config = serde_json::json!({
+        "ready": ready,
+        "starting": driver.launcher_starting_markers(),
+        "blocking": spec.blocking_dialog_markers,
+        "busy": spec.busy_markers,
+    });
+    crate::initial_prompt::write_private(&scratch.join("quota-pty.json"), &serde_json::to_vec(&config)?)?;
     Ok(probe)
 }
 
@@ -153,14 +203,18 @@ fn probe_command(probe: &Path, binary: &Path) -> Command {
     command
         .arg("-I")
         .arg(probe)
+        .arg(probe.with_file_name("quota-pty.json"))
         .arg(binary)
         .args(["chat", "--v3", "--trust-workspace", "--trust-tools="]);
     command
 }
 
-fn run_usage(mut command: Command) -> Result<String, DriverQuotaFailureKind> {
+fn run_usage(mut command: Command) -> Result<String, UsageFailure> {
     let output = super::environment::run_kiro_bounded(&mut command, PTY_PROBE_TIMEOUT)
         .map_err(|_| DriverQuotaFailureKind::ProbeFailed)?;
+    if output.status.code() == Some(3) {
+        return Err(UsageFailure::ModelTurn);
+    }
     if !output.status.success() {
         let text = format!(
             "{}\n{}",
@@ -168,24 +222,23 @@ fn run_usage(mut command: Command) -> Result<String, DriverQuotaFailureKind> {
             String::from_utf8_lossy(&output.stderr)
         )
         .to_ascii_lowercase();
-        return Err(
-            if [
-                "not logged in",
-                "not signed in",
-                "kiro-cli login",
-                "authentication",
-                "unauthorized",
-            ]
-            .iter()
-            .any(|marker| text.contains(marker))
-            {
-                DriverQuotaFailureKind::NotAuthenticated
-            } else {
-                DriverQuotaFailureKind::ProbeFailed
-            },
-        );
+        return Err(if [
+            "not logged in",
+            "not signed in",
+            "kiro-cli login",
+            "authentication",
+            "unauthorized",
+        ]
+        .iter()
+        .any(|marker| text.contains(marker))
+        {
+            DriverQuotaFailureKind::NotAuthenticated
+        } else {
+            DriverQuotaFailureKind::ProbeFailed
+        }
+        .into());
     }
-    String::from_utf8(output.stdout).map_err(|_| DriverQuotaFailureKind::Unparseable)
+    String::from_utf8(output.stdout).map_err(|_| UsageFailure::Quota(DriverQuotaFailureKind::Unparseable))
 }
 
 #[cfg(test)]
@@ -203,6 +256,7 @@ mod tests {
             [
                 std::ffi::OsStr::new("-I"),
                 scratch.path().join("quota_pty.py").as_os_str(),
+                scratch.path().join("quota-pty.json").as_os_str(),
                 std::ffi::OsStr::new("/fixture/kiro-cli"),
                 std::ffi::OsStr::new("chat"),
                 std::ffi::OsStr::new("--v3"),
@@ -243,8 +297,12 @@ mod tests {
             let mut command = Command::new("/bin/sh");
             command.args(["-c", "printf '%s' \"$1\" >&2; exit 1", "fixture", message]);
             let kind = run_usage(command).unwrap_err();
-            assert_eq!(kind, expected);
-            assert!(!serde_json::to_string(&unavailable(kind)).unwrap().contains("secret"));
+            assert_eq!(kind, UsageFailure::Quota(expected));
+            assert!(
+                !serde_json::to_string(&unavailable(expected))
+                    .unwrap()
+                    .contains("secret")
+            );
         }
     }
 
@@ -282,6 +340,88 @@ mod tests {
         assert_eq!(reading.used_percent, 27.9);
         assert_eq!(reading.resets_at_text.as_deref(), Some("2027-01-01"));
         assert_eq!(reading.windows[0].label, "Plan credits (2597.52 of 9326)");
+    }
+
+    #[test]
+    fn pty_probe_refuses_login_and_approval_dialogs_without_typing() {
+        for dialog in ["You are not logged in. Login now?", "requires approval"] {
+            let (scratch, command) = fake_probe(
+                &format!("os.write(1, b'ask a question or describe a task\\r\\n' + {dialog:?}.encode())\n"),
+                false,
+            );
+            assert_eq!(
+                run_usage(command),
+                Err(UsageFailure::Quota(if dialog.contains("logged in") {
+                    DriverQuotaFailureKind::NotAuthenticated
+                } else {
+                    DriverQuotaFailureKind::ProbeFailed
+                }))
+            );
+            assert_eq!(std::fs::read(scratch.path().join("received")).unwrap(), b"");
+        }
+    }
+
+    #[test]
+    fn unrecognized_screen_times_out_without_typing() {
+        let (scratch, command) = fake_probe("os.write(1, b'Unknown screen')\n", false);
+        assert_eq!(
+            run_usage(command),
+            Err(UsageFailure::Quota(DriverQuotaFailureKind::ProbeFailed))
+        );
+        assert_eq!(std::fs::read(scratch.path().join("received")).unwrap(), b"");
+    }
+
+    #[test]
+    fn model_turn_stops_the_probe_and_disables_subsequent_samples() {
+        let (scratch, command) = fake_probe("", true);
+        assert_eq!(guarded_usage(scratch.path(), command), Err(UsageFailure::ModelTurn));
+        let received = std::fs::read(scratch.path().join("received")).unwrap();
+        assert!(received.windows(6).any(|part| part == b"/usage"));
+        let command = Command::new("/must-not-be-started");
+        assert_eq!(guarded_usage(scratch.path(), command), Err(UsageFailure::ModelTurn));
+    }
+
+    fn fake_probe(screen: &str, model_turn: bool) -> (tempfile::TempDir, Command) {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = tempfile::tempdir().unwrap();
+        let probe = write_probe_script(scratch.path()).unwrap();
+        let config_path = scratch.path().join("quota-pty.json");
+        let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        config["deadline_seconds"] = serde_json::json!(2.0);
+        std::fs::write(config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let fake = scratch.path().join("fake-kiro");
+        let initial = if model_turn {
+            "os.write(1, b'ask a question or describe a task')"
+        } else {
+            ""
+        };
+        std::fs::write(
+            &fake,
+            format!(
+                r#"#!/usr/bin/env python3
+import os, tty, time
+tty.setraw(0)
+open("received", "wb").close()
+os.write(1, b"\x1b[?2004h")
+{initial}
+{screen}
+with open("received", "wb", buffering=0) as record:
+    received = b""
+    while True:
+        chunk = os.read(0, 1024)
+        record.write(chunk)
+        received += chunk
+        if b"\r" in received:
+            os.write(1, b"\r\nKiro is working")
+            time.sleep(30)
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut command = probe_command(&probe, &fake);
+        command.current_dir(scratch.path()).stdin(Stdio::null());
+        (scratch, command)
     }
 
     const FAKE_V3_TUI: &str = r#"#!/usr/bin/env python3
