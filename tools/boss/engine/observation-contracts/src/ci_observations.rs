@@ -222,6 +222,24 @@ impl CiObservations {
         }
     }
 
+    /// A push without a verified SHA must not leave old checks authoritative.
+    pub fn invalidate_head(&self, pr_url: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.latest_heads.remove(pr_url);
+        state.generation += 1;
+        let generation = state.generation;
+        if let Some(entry) = state.entries.get_mut(pr_url) {
+            entry.generation = generation;
+            entry.head = None;
+            entry.observed = None;
+            entry.in_flight = false;
+            entry.terminal = false;
+            entry.due = Instant::now();
+            entry.updates.send_replace(CiReading::Pending);
+        }
+        self.wake.notify_one();
+    }
+
     /// Latest push SHA announced for `pr_url`, if any. Independent of whether
     /// an interest currently exists.
     pub fn announced_head(&self, pr_url: &str) -> Option<String> {
@@ -341,19 +359,6 @@ impl CiInterest {
         }
     }
 
-    /// Freshness-checked latest reading without requiring an announced head.
-    /// Used only after this interest has observed a post-subscribe publish.
-    pub fn latest(&self) -> CiReading {
-        let state = self.service.state.lock().unwrap();
-        let Some(entry) = state.entries.get(&self.pr_url) else {
-            return CiReading::Pending;
-        };
-        if entry.observed.is_some_and(|at| at.elapsed() >= CI_FRESHNESS) {
-            return CiReading::Stale;
-        }
-        entry.updates.borrow().clone()
-    }
-
     /// Notification only: always use `current` to validate head and freshness.
     pub async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
         self.receiver.changed().await
@@ -369,33 +374,56 @@ pub struct CiFetch {
 }
 
 impl CiFetch {
-    /// Returns false when invalidated, including an old-head response arriving
-    /// after a newer announcement. Such a response must not reach lifecycle writes.
+    /// Invalidated CI claims cannot veto lifecycle observations. A mismatched
+    /// head suppresses CI briefly while GitHub catches up with a publication.
     pub fn publish(self, result: &Result<PrLifecycleProbe, String>) -> bool {
         let mut state = self.service.state.lock().unwrap();
-        if state
-            .entries
-            .get(&self.pr_url)
-            .is_none_or(|entry| entry.generation != self.generation)
-        {
-            return false;
-        }
         let terminal = result.as_ref().is_ok_and(|probe| {
             matches!(
                 probe.state,
                 crate::PrLifecycleState::Merged | crate::PrLifecycleState::ClosedUnmerged
             )
         });
-        let Some(entry) = state.entries.get_mut(&self.pr_url) else {
-            return false;
-        };
+        if state
+            .entries
+            .get(&self.pr_url)
+            .is_none_or(|entry| entry.generation != self.generation)
+        {
+            return terminal;
+        }
+        let grace = state
+            .latest_heads
+            .get(&self.pr_url)
+            .is_some_and(|head| head.at.elapsed() < Duration::from_secs(90));
         let head = result.as_ref().ok().and_then(|p| p.head_ref_oid.clone());
-        if entry.head.is_some() && head.is_some() && entry.head != head {
-            // The expected head may be newer than GitHub's eventually consistent
-            // response. Keep it authoritative until a matching response arrives.
+        let mismatch = state
+            .entries
+            .get(&self.pr_url)
+            .is_some_and(|entry| entry.head.is_some() && head.is_some() && entry.head != head);
+        if mismatch
+            && (!grace || terminal)
+            && let Some(sha) = &head
+        {
+            state.latest_heads.insert(
+                self.pr_url.clone(),
+                LatestHead {
+                    sha: sha.clone(),
+                    at: Instant::now(),
+                },
+            );
+        }
+        let Some(entry) = state.entries.get_mut(&self.pr_url) else {
+            return terminal;
+        };
+        if mismatch && grace && !terminal {
             entry.in_flight = false;
+            entry.observed = None;
+            entry.updates.send_replace(CiReading::Pending);
             entry.due = Instant::now() + MIN_CI_INTERVAL;
-            return false;
+            return true;
+        }
+        if mismatch {
+            entry.head = head.clone();
         }
         entry.terminal = terminal;
         let result = result.as_ref().map_err(Clone::clone).and_then(|p| {
@@ -544,5 +572,81 @@ mod tests {
         drop(interest);
         service.interested_urls();
         assert!(service.announced_head(url).is_none());
+    }
+    fn moved_probe(url: &str, head: &str, state: crate::PrLifecycleState) -> PrLifecycleProbe {
+        PrLifecycleProbe::builder()
+            .url(url)
+            .state(state)
+            .labels(Vec::new())
+            .review(crate::PrReviewState::Unknown)
+            .head_ref_oid(head)
+            .build()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn external_head_move_recovers_after_grace_then_merges() {
+        let service = CiObservations::default();
+        let url = "https://github.com/foo/bar/pull/1";
+        service.announce_head(url, "published");
+        let interest = service.subscribe(url);
+        let moved = moved_probe(
+            url,
+            "external",
+            crate::PrLifecycleState::Open(crate::OpenPrStatus::clean()),
+        );
+        assert!(service.claim(url).unwrap().publish(&Ok(moved.clone())));
+        assert_eq!(interest.current("published"), CiReading::Pending);
+        tokio::time::advance(Duration::from_secs(90)).await;
+        assert!(service.claim(url).unwrap().publish(&Ok(moved)));
+        assert_eq!(service.announced_head(url).as_deref(), Some("external"));
+        assert!(matches!(interest.current("external"), CiReading::Observed(_)));
+        tokio::time::advance(MIN_CI_INTERVAL).await;
+        assert!(
+            service
+                .claim(url)
+                .unwrap()
+                .publish(&Ok(moved_probe(url, "merged", crate::PrLifecycleState::Merged)))
+        );
+        assert_eq!(service.announced_head(url).as_deref(), Some("merged"));
+        drop(interest);
+        service.interested_urls();
+        assert!(service.announced_head(url).is_none());
+    }
+
+    #[test]
+    fn terminal_results_survive_head_and_generation_changes() {
+        for state in [crate::PrLifecycleState::Merged, crate::PrLifecycleState::ClosedUnmerged] {
+            let service = CiObservations::default();
+            let url = "https://github.com/foo/bar/pull/1";
+            service.announce_head(url, "old");
+            let _interest = service.subscribe(url);
+            let claim = service.claim(url).unwrap();
+            service.announce_head(url, "new");
+            assert!(claim.publish(&Ok(moved_probe(url, "external", state.clone()))));
+            assert!(
+                service
+                    .claim(url)
+                    .unwrap()
+                    .publish(&Ok(moved_probe(url, "external", state)))
+            );
+            assert_eq!(service.announced_head(url).as_deref(), Some("external"));
+        }
+    }
+
+    #[test]
+    fn unverified_push_clears_head_and_invalidates_in_flight_ci() {
+        let service = CiObservations::default();
+        let url = "https://github.com/foo/bar/pull/1";
+        service.announce_head(url, "old");
+        let interest = service.subscribe(url);
+        let claim = service.claim(url).unwrap();
+        service.invalidate_head(url);
+        assert!(!claim.publish(&Ok(moved_probe(
+            url,
+            "old",
+            crate::PrLifecycleState::Open(crate::OpenPrStatus::clean())
+        ))));
+        assert!(service.announced_head(url).is_none());
+        assert_eq!(interest.current("old"), CiReading::Pending);
     }
 }

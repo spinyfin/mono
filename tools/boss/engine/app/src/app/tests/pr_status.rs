@@ -1745,3 +1745,12 @@ async fn closure_waiters_do_not_consume_writer_wakeups() {
     .await
     .expect("all closure listeners and the writer must finish");
 }
+
+#[test]
+fn publication_without_sha_invalidates_the_previous_announcement() {
+    let observations = boss_observation_contracts::ci_observations::CiObservations::default();
+    let url = "https://github.com/foo/bar/pull/1";
+    observations.announce_head(url, CHECKS_HEAD);
+    pr_status::announce_from_publication_output(&observations, "cube pr update", url, &[url.to_owned()]);
+    assert!(observations.announced_head(url).is_none());
+}

@@ -571,6 +571,9 @@ pub(super) fn announce_from_publication_output(
         return;
     }
     let Some(published) = parse_published_announcement(output) else {
+        for url in candidate_urls {
+            observations.invalidate_head(url);
+        }
         return;
     };
     let url = if let Some(url) = published.pr_url.as_deref() {
@@ -582,6 +585,17 @@ pub(super) fn announce_from_publication_output(
     };
     if let Some(url) = url {
         observations.announce_head(url, &published.sha);
+    }
+}
+
+pub(super) fn invalidate_unverified_push(
+    observations: &boss_observation_contracts::ci_observations::CiObservations,
+    work_db: &WorkDb,
+    task: &Task,
+    execution: &boss_work_db::WorkExecution,
+) {
+    if let Some(url) = resolve_effective_pr(work_db, task, execution).pr_url {
+        observations.invalidate_head(&url);
     }
 }
 

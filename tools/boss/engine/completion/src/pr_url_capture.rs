@@ -172,14 +172,13 @@ impl StagedRevisionPushCache {
 ///   via a `PreToolUse` hook, so this is the command a compliant revision
 ///   worker's Bash tool call actually shows; the push itself happens inside
 ///   the `cube` subprocess and is invisible to the hook stream.
-/// - `jj git push …` (excluding `--dry-run`) — kept for defence-in-depth /
-///   older worker prompts that still push directly. Plain `git push` is
-///   intentionally excluded — the worker fleet uses `jj` exclusively.
+/// - `jj git push …` or `git push …` (excluding `--dry-run`) — kept for
+///   defence-in-depth when older worker prompts still push directly.
 pub fn is_revision_push_command_str(command: &str) -> bool {
     if names_cube_pr(command, "update") || names_cube_pr(command, "ensure") || names_cube_pr(command, "push") {
         return true;
     }
-    command.contains("jj git push") && !command.contains("--dry-run")
+    command.contains("git push") && !command.contains("--dry-run")
 }
 
 /// Whether `command` invokes `cube pr <verb>`, including every `$CUBE_BIN`
@@ -1400,6 +1399,8 @@ mod tests {
 
     #[test]
     fn jj_git_push_is_still_a_revision_push_command() {
+        assert!(is_revision_push_command_str("git push origin feature"));
+        assert!(!is_revision_push_command_str("git push --dry-run origin feature"));
         // Defence-in-depth for any worker prompt that still pushes directly.
         assert!(is_revision_push_command(&json!({
             "command": "GIT_DIR=.jj/repo/store/git jj git push -b boss/exec_abc123_01"

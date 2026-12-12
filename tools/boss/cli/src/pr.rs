@@ -123,19 +123,39 @@ async fn run_pr_checks_command(ctx: &RunContext, args: PrChecksArgs) -> Result<(
     };
     let wait = args.wait || timeout_secs.is_some();
     let mut client = connect_for_work(ctx).await?;
-    let response = client
+    // PostToolUse runs only after a compound shell command exits. Check the
+    // local pushed tip before waiting so publish-and-wait cannot use old CI.
+    let pushed_head = workspace_pushed_head().await?;
+    let mut response = client
         .send_request(&FrontendRequest::GetPrChecks {
-            run_id,
-            wait,
-            timeout_secs,
+            run_id: run_id.clone(),
+            wait: wait && pushed_head.is_none(),
+            timeout_secs: if pushed_head.is_none() { timeout_secs } else { None },
         })
         .await
         .map_err(|err| {
             CliError::engine_unavailable(format!("boss pr checks lost the engine connection mid-request: {err}"))
         })?;
 
+    if let (Some(pushed), FrontendEvent::PrChecksResult { checks }) = (&pushed_head, &response) {
+        require_pushed_head(checks, pushed)?;
+        if wait {
+            response = client
+                .send_request(&FrontendRequest::GetPrChecks {
+                    run_id,
+                    wait,
+                    timeout_secs,
+                })
+                .await
+                .map_err(|err| CliError::engine_unavailable(err.to_string()))?;
+        }
+    }
+
     match response {
         FrontendEvent::PrChecksResult { checks } => {
+            if let Some(pushed) = &pushed_head {
+                require_pushed_head(&checks, pushed)?;
+            }
             print_entity(ctx, &checks, || print_pr_checks_human(&checks))?;
             match checks.outcome {
                 PrChecksOutcome::Pass => Ok(()),
@@ -159,6 +179,42 @@ async fn run_pr_checks_command(ctx: &RunContext, args: PrChecksArgs) -> Result<(
         }
         other => Err(unexpected_event("pr checks", &other)),
     }
+}
+
+async fn workspace_pushed_head() -> Result<Option<String>, CliError> {
+    let cwd = std::env::current_dir().map_err(|err| CliError::application(err.to_string()))?;
+    if !cwd.ancestors().any(|path| path.join(".jj").is_dir()) {
+        return Ok(None);
+    }
+    let output = tokio::process::Command::new("jj")
+        .args([
+            "log",
+            "--no-graph",
+            "-r",
+            "latest(remote_bookmarks() & ::@)",
+            "-T",
+            "commit_id",
+        ])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|err| CliError::application(format!("cannot inspect pushed workspace head: {err}")))?;
+    let head = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() || head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CliError::application(
+            "cannot verify the pushed workspace head; publish with cube before checking CI",
+        ));
+    }
+    Ok(Some(head))
+}
+
+fn require_pushed_head(checks: &PrChecksView, pushed: &str) -> Result<(), CliError> {
+    if checks.head_sha.as_deref() != Some(pushed) {
+        return Err(CliError::application(
+            "CI has not observed the workspace's pushed head. Run publication and boss pr checks in separate tool calls so the publication announcement can finish.",
+        ));
+    }
+    Ok(())
 }
 
 fn print_pr_checks_human(checks: &PrChecksView) {
@@ -233,5 +289,26 @@ fn print_pr_body_human(body: &PrBodyView) {
              if you need to confirm this is not a fetch-failure case, fall back to `gh pr view \
              --json body`)"
         ),
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+
+    #[test]
+    fn publish_then_wait_refuses_previous_heads_pass() {
+        let previous = PrChecksView::builder()
+            .outcome(PrChecksOutcome::Pass)
+            .head_sha("old")
+            .build();
+        assert!(require_pushed_head(&previous, "new").is_err());
+        let unknown = PrChecksView::builder().outcome(PrChecksOutcome::NoData).build();
+        assert!(require_pushed_head(&unknown, "new").is_err());
+        let current = PrChecksView::builder()
+            .outcome(PrChecksOutcome::Pass)
+            .head_sha("new")
+            .build();
+        assert!(require_pushed_head(&current, "new").is_ok());
     }
 }
