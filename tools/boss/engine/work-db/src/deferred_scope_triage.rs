@@ -4,7 +4,9 @@ use super::*;
 pub(crate) use crate::review_retry::MAX_REVIEW_ATTEMPTS;
 use crate::review_retry::{QUESTION_KIND_WORKER, REVIEW_RETRY_BACKOFF_ELAPSED_SQL, insert_open_yes_no_question};
 use boss_engine_storage_values::attention_kinds::DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND;
-use boss_protocol::{DeferredScopeVerdict as Verdict, GatekeeperEvent, GatekeeperEventState, GatekeeperTriggerKind};
+use boss_protocol::{
+    DeferredScopeVerdict as Verdict, GatekeeperEvent, GatekeeperEventState, GatekeeperOutcome, GatekeeperTriggerKind,
+};
 
 pub(crate) const MIGRATION_ID: &str = "20261211_2100_deferred_scope_triage";
 
@@ -17,6 +19,8 @@ does not establish what was delivered. Choose exactly one verdict:
 - START: clear, small, worker-executable fixes, and critical work such as a real
   bug, correctness or data-safety gap, or a deadline like a dependency removal.
   This enables autostart while preserving the originating PR merge dependency.
+  Do not START a follow-up to a PR that closed without merging without checking
+  that the work still applies.
 - KEEP: coherent, worker-executable later work that is not urgent. It stays in
   Backlog with autostart off for the owner to schedule.
 - REJECT: contradicts the originating PR's own conclusion; is already done;
@@ -45,6 +49,15 @@ Do not mutate the item separately or use another resolution to release it.
 /// so a healthy coordinator with a pull request can enqueue first, while a
 /// flag-off or missing-PR stall is not silent.
 pub const HELD_WITHOUT_REVIEW_SECS: i64 = crate::gatekeeper::GATEKEEPER_QUEUE_BOUND_SECS;
+
+/// Passthroughs that do not count toward the review cap: GitHub or coordinator
+/// unavailability, and queued-deadline timeouts that never started evaluating.
+fn uncounted_passthrough_sql(alias: &str) -> String {
+    format!(
+        "({alias}.disposition = 'passthrough_unavailable'
+          OR ({alias}.disposition = 'passthrough_timeout' AND {alias}.started_at IS NULL))"
+    )
+}
 
 fn add_column_if_missing(conn: &Connection, column: &str, ddl: &str) -> Result<()> {
     let present: bool = conn.query_row(
@@ -131,9 +144,11 @@ impl WorkDb {
     pub fn enqueue_deferred_scope_reviews(&self) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // File stalled attention even when the coordinator is off: an origin that
-        // finished without a PR, or a hold that never got a review event, is a
-        // dead-end the owner must see.
+        Self::recover_stranded_raise_reviews(&tx)?;
+        Self::recover_review_attempts(&tx)?;
+        // File stalled attention even when the coordinator is off or every
+        // review slot is busy: an origin that finished without a PR, or a hold
+        // that never got a review event, is a dead-end the owner must see.
         Self::file_stalled_review_attentions(&tx)?;
         if crate::bg_coordinator::unavailable(&tx)? {
             tx.commit()?;
@@ -173,6 +188,7 @@ impl WorkDb {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
         };
+        let uncounted = uncounted_passthrough_sql("prev");
         for (id, origin_id, marker, pr_url) in rows {
             let task = query_task(&tx, &id)?.context("deferred scope disappeared")?;
             let now = now_string();
@@ -194,24 +210,111 @@ impl WorkDb {
                 .created_at(now)
                 .build();
             crate::gatekeeper::insert_gatekeeper_event_row(&tx, &event)?;
+            // Unavailable and queued-deadline passthroughs do not consume the
+            // cap; only a prior evaluation failure increments attempts.
             tx.execute(
-                "UPDATE deferred_scope_reviews SET event_id = ?2, attempts = attempts + 1 WHERE task_id = ?1",
+                &format!(
+                    "UPDATE deferred_scope_reviews SET event_id = ?2,
+                     attempts = CASE WHEN EXISTS (
+                         SELECT 1 FROM gatekeeper_events prev
+                         WHERE prev.id = deferred_scope_reviews.event_id AND {uncounted}
+                     ) THEN attempts ELSE attempts + 1 END
+                     WHERE task_id = ?1"
+                ),
                 params![id, event.id],
             )?;
             resolve_attention_kind_in_tx(&tx, &id, DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND)?;
         }
-        Self::file_stalled_review_attentions(&tx)?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Items whose reviews failed `MAX_REVIEW_ATTEMPTS` times in a row, whose
-    /// origin finished without a PR, or that sat with no review event for
-    /// [`HELD_WITHOUT_REVIEW_SECS`], stop waiting silently; each gets one
-    /// owner-visible attention and stays held.
-    fn file_stalled_review_attentions(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-        let stalled = {
+    /// A RAISE whose owner question was withdrawn (the card left Blocked)
+    /// would otherwise stay held forever: verdict RAISE, no open question,
+    /// enqueue skipped, start refused. Clear the verdict so the coordinator
+    /// reviews it again.
+    fn recover_stranded_raise_reviews(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+        let stranded: Vec<String> = {
             let mut stmt = tx.prepare(
+                "SELECT r.task_id FROM deferred_scope_reviews r
+                 WHERE r.verdict = 'RAISE' AND r.owner_decision IS NULL
+                   AND NOT EXISTS (
+                     SELECT 1 FROM operator_questions q
+                     WHERE q.gatekeeper_event_id = r.event_id
+                       AND q.work_item_id = r.task_id
+                       AND q.status IN ('open', 'pending_gatekeeper')
+                   )",
+            )?;
+            stmt.query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for task_id in stranded {
+            tx.execute(
+                "UPDATE deferred_scope_reviews
+                 SET verdict = NULL, reason = NULL, decided_at = NULL, attempts = 0, event_id = NULL
+                 WHERE task_id = ?1",
+                [&task_id],
+            )?;
+            crate::task_status_audit::execute(
+                tx,
+                "deferred_scope_raise_withdrawn",
+                "engine",
+                "UPDATE tasks SET
+                   status = CASE WHEN status = 'blocked' AND blocked_reason = 'awaiting_operator_answer'
+                                 THEN 'todo' ELSE status END,
+                   blocked_detail = CASE WHEN blocked_reason = 'awaiting_operator_answer' THEN NULL ELSE blocked_detail END,
+                   blocked_reason = CASE WHEN blocked_reason = 'awaiting_operator_answer' THEN NULL ELSE blocked_reason END
+                 WHERE id = ?1",
+                [&task_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Re-open reviews whose attempt cap was burned by uncounted passthroughs,
+    /// or whose stall attention the owner resolved, so the next pass can enqueue.
+    fn recover_review_attempts(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+        let uncounted = uncounted_passthrough_sql("e");
+        let recovered: Vec<String> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT r.task_id FROM deferred_scope_reviews r
+                 LEFT JOIN gatekeeper_events e ON e.id = r.event_id
+                 WHERE r.verdict IS NULL AND r.attempts >= ?1
+                   AND (
+                     {uncounted}
+                     OR (
+                       EXISTS (SELECT 1 FROM work_attention_items a
+                           WHERE a.work_item_id = r.task_id AND a.kind = ?2 AND a.status = 'resolved')
+                       AND NOT EXISTS (SELECT 1 FROM work_attention_items a
+                           WHERE a.work_item_id = r.task_id AND a.kind = ?2 AND a.status = 'open')
+                     )
+                   )"
+            ))?;
+            stmt.query_map(
+                params![MAX_REVIEW_ATTEMPTS, DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND],
+                |r| r.get(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for task_id in recovered {
+            tx.execute(
+                "UPDATE deferred_scope_reviews SET attempts = 0, event_id = NULL WHERE task_id = ?1",
+                [&task_id],
+            )?;
+            resolve_attention_kind_in_tx(tx, &task_id, DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND)?;
+        }
+        Ok(())
+    }
+
+    /// Items whose reviews failed `MAX_REVIEW_ATTEMPTS` counted evaluations,
+    /// whose origin finished without a PR, or that sat with no review event
+    /// for [`HELD_WITHOUT_REVIEW_SECS`], stop waiting silently; each gets one
+    /// owner-visible attention and stays held. Resolving that attention resets
+    /// attempts so the coordinator can review the item again.
+    fn file_stalled_review_attentions(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+        let uncounted = uncounted_passthrough_sql("e");
+        let stalled = {
+            let mut stmt = tx.prepare(&format!(
                 "SELECT r.task_id, r.attempts,
                         origin.pr_url IS NULL AND origin.status IN ('done', 'archived'),
                         r.event_id IS NULL
@@ -227,12 +330,13 @@ impl WorkDb {
                        WHERE a.work_item_id = r.task_id AND a.kind = ?2 AND a.status = 'open')
                    AND (
                      (origin.pr_url IS NULL AND origin.status IN ('done', 'archived'))
-                     OR (r.attempts >= ?1 AND e.state IN ('passthrough', 'resolved'))
+                     OR (r.attempts >= ?1 AND e.state IN ('passthrough', 'resolved')
+                         AND NOT {uncounted})
                      OR (r.event_id IS NULL
                          AND CAST(t.created_at AS INTEGER)
                              <= CAST(strftime('%s', 'now') AS INTEGER) - ?3)
-                   )",
-            )?;
+                   )"
+            ))?;
             stmt.query_map(
                 params![
                     MAX_REVIEW_ATTEMPTS,
@@ -272,9 +376,9 @@ impl WorkDb {
                 (
                     "Deferred-scope review keeps failing".to_owned(),
                     format!(
-                        "The coordinator review of this held follow-up failed {attempts} times in a row, most often \
-                         because the originating PR could not be read. Automatic retries have stopped and the item \
-                         stays in Backlog until its originating PR reference is fixed or you decide what to do with it."
+                        "The coordinator review of this held follow-up failed {attempts} times in a row after it was \
+                         evaluated. Automatic retries have stopped. Resolve this attention to retry the review, or \
+                         archive the item if it should not run."
                     ),
                 )
             };
@@ -370,6 +474,7 @@ pub(crate) fn resolve_in_tx(
     pending: &mut PendingEvents,
     event: &GatekeeperEvent,
     summary: &str,
+    outcome: Option<&GatekeeperOutcome>,
     resolution: &boss_protocol::GatekeeperResolution,
 ) -> Result<(boss_protocol::GatekeeperActionKind, String, serde_json::Value)> {
     use boss_protocol::{GatekeeperActionKind as Action, GatekeeperResolution, OperatorAnswerType};
@@ -392,9 +497,13 @@ pub(crate) fn resolve_in_tx(
         |r| r.get(0),
     )?;
     let now = now_string();
+    let reason = outcome
+        .map(|o| o.reason.trim())
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| summary.trim());
     tx.execute(
         "UPDATE deferred_scope_reviews SET verdict = ?2, reason = ?3, decided_at = ?4 WHERE task_id = ?1",
-        params![event.work_item_id, verdict.as_str(), summary.trim(), now],
+        params![event.work_item_id, verdict.as_str(), reason, now],
     )?;
     let mut question_id = None;
     resolve_attention_kind_in_tx(tx, &event.work_item_id, DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND)?;
@@ -431,8 +540,10 @@ pub(crate) fn resolve_in_tx(
     }
     let decision = format!("{}: {}", verdict.as_str(), summary.trim());
     let audit = format!(
-        "\n\n[deferred-scope verdict] {} · item {}",
-        decision, event.work_item_id
+        "\n\n[deferred-scope verdict] {}: {} · item {}",
+        verdict.as_str(),
+        reason,
+        event.work_item_id
     );
     tx.execute(
         "UPDATE tasks SET description = description || ?2, updated_at = ?3 WHERE id = ?1",
@@ -462,7 +573,12 @@ pub(crate) fn resolve_in_tx(
             Action::ResolveEvent
         },
         event.work_item_id.clone(),
-        serde_json::json!({"verdict": verdict, "summary": summary.trim(), "question_id": question_id}),
+        serde_json::json!({
+            "verdict": verdict,
+            "summary": summary.trim(),
+            "question_id": question_id,
+            "outcome": outcome,
+        }),
     ))
 }
 

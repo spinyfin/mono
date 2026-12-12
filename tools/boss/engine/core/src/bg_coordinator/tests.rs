@@ -88,6 +88,18 @@ async fn deferred_scope_evidence_fetch_failure_promotes_and_keeps_the_item_held(
     session.service.shutdown().await;
 }
 
+#[test]
+fn deferred_scope_origin_pr_fields_include_merge_state() {
+    for field in ["state", "mergedAt", "closed"] {
+        assert!(
+            dispatcher::DEFERRED_SCOPE_ORIGIN_PR_FIELDS
+                .split(',')
+                .any(|f| f == field),
+            "{field} missing from originating PR evidence"
+        );
+    }
+}
+
 #[tokio::test]
 async fn dispatcher_cancels_a_hung_withdrawn_turn_and_reports_escalation() {
     let f = Fixture::new();
