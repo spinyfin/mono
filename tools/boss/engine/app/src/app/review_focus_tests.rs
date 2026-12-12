@@ -83,9 +83,7 @@ async fn explicit_review_start_dispatches_every_member_outside_focus() {
     triggered(request(&state, 42, None, Ok(metadata("head"))).await);
     let executions = state.work_db.list_executions(Some(&root)).unwrap();
     assert_eq!(executions.len(), 2);
-    // Review start already kicked the scheduler. A second overlapping drain
-    // can miss a per-repo lease permit and leave a reviewer Ready with
-    // "Waiting for a workspace" until this wait times out.
+    // Review start kicks the scheduler; wait for it to dispatch both reviewers.
     for execution in executions {
         wait_running(&state, &execution.id).await;
     }
@@ -290,9 +288,7 @@ async fn never_admitted_review_recovery_command_starts_both_reviewers() {
         .filter(|execution| execution.kind == ExecutionKind::PrReview)
         .collect();
     assert_eq!(executions.len(), 2);
-    // Review start already kicked the scheduler. Drive dispatch through that
-    // one drain path: a second overlapping drain can miss a per-repo lease
-    // permit and leave a reviewer Ready with "Waiting for a workspace".
+    // Review start kicks the scheduler; wait for it to dispatch both reviewers.
     for execution in executions {
         wait_running(&state, &execution.id).await;
     }

@@ -954,7 +954,6 @@ impl ExecutionCoordinator {
     /// automation run at once. See [`crate::dispatch_spillover`] for the
     /// policy and its rationale.
     pub(crate) async fn drain_ready_queue(self: &Arc<Self>) -> DrainOutcome {
-        let _drain = self.drain_lock.lock().await;
         if let Some(reason) = self.dispatch_preflight_block_reason() {
             // A probe still in flight is the expected first seconds of every
             // boot, not a failure; a failed runtime preflight is.
@@ -2452,20 +2451,14 @@ impl ExecutionCoordinator {
         }
         match self
             .repo_lease_limiter
-            .begin_attempt(&execution.repo_remote_url, &execution.id)
+            .try_begin(&execution.repo_remote_url, &execution.id)
         {
             // The kick is attached only in `dispatch_claimed_execution`,
             // once a slot is claimed. A permit dropped here without a
             // claimed slot must not kick: that would re-enter the drain for
             // rows that cannot dispatch.
-            super::lease_limiter::LeaseBegin::Started(guard) => Some(Some(guard)),
-            // Another drain (or the in-flight spawn) already holds this
-            // execution's permit. Leave the row ready without a workspace
-            // wait: the holder owns dispatch, and marking a wait here can
-            // strand the row if that holder then drops the permit without
-            // kicking.
-            super::lease_limiter::LeaseBegin::AlreadyHeld => None,
-            super::lease_limiter::LeaseBegin::BoundSat => {
+            Some(guard) => Some(Some(guard)),
+            None => {
                 tracing::info!(
                     execution_id = %execution.id,
                     work_item_id = %execution.work_item_id,

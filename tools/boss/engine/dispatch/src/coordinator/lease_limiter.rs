@@ -33,8 +33,7 @@ struct Held {
 
 struct RepoState {
     in_flight: usize,
-    /// Set when a begin misses because this repo is at the bound, or
-    /// because another drain already holds this execution's permit.
+    /// Set when `try_begin` misses because this repo is at the bound.
     /// Cleared by the release that frees a permit, so the scheduler is
     /// only re-kicked when some row actually waited.
     denied: bool,
@@ -75,16 +74,6 @@ impl Inner {
     }
 }
 
-/// Outcome of [`RepoLeaseLimiter::begin_attempt`].
-pub(super) enum LeaseBegin {
-    Started(LeaseAttemptGuard),
-    /// This execution already holds a permit. Not a bound miss: another drain
-    /// or the in-flight spawn owns dispatch. Recording a workspace wait here
-    /// strands the row if that holder then drops the permit without kicking.
-    AlreadyHeld,
-    BoundSat,
-}
-
 /// Counts in-flight lease attempts per repo origin URL.
 #[derive(Clone)]
 pub struct RepoLeaseLimiter {
@@ -116,28 +105,12 @@ impl RepoLeaseLimiter {
     }
 
     /// Try to start one more in-flight attempt for `repo` on behalf of
-    /// `execution_id`. `None` means the bound is already sat or this
-    /// execution already holds a permit; the caller must not claim a
-    /// worker slot. Drain uses [`Self::begin_attempt`] so it can tell
-    /// those two misses apart.
+    /// `execution_id`. `None` means the bound is already sat; the caller
+    /// must not claim a worker slot.
     pub fn try_begin(&self, repo: &str, execution_id: &str) -> Option<LeaseAttemptGuard> {
-        match self.begin_attempt(repo, execution_id) {
-            LeaseBegin::Started(guard) => Some(guard),
-            LeaseBegin::AlreadyHeld | LeaseBegin::BoundSat => None,
-        }
-    }
-
-    /// Distinct miss reasons for the drain: an already-held permit is not a
-    /// workspace wait, because the holder is already dispatching this row.
-    pub(super) fn begin_attempt(&self, repo: &str, execution_id: &str) -> LeaseBegin {
         let mut state = self.inner.state.lock().expect("repo lease limiter lock poisoned");
-        if let Some(held_repo) = state.held.get(execution_id).map(|held| held.repo.clone()) {
-            // Mark denied so the holder's release (the dispatched lease
-            // completing) re-kicks the scheduler for this row.
-            if let Some(entry) = state.repos.get_mut(&held_repo) {
-                entry.denied = true;
-            }
-            return LeaseBegin::AlreadyHeld;
+        if state.held.contains_key(execution_id) {
+            return None;
         }
         let entry = state.repos.entry(repo.to_owned()).or_insert(RepoState {
             in_flight: 0,
@@ -145,7 +118,7 @@ impl RepoLeaseLimiter {
         });
         if entry.in_flight >= self.inner.max {
             entry.denied = true;
-            return LeaseBegin::BoundSat;
+            return None;
         }
         entry.in_flight += 1;
         state.next_token += 1;
@@ -157,7 +130,7 @@ impl RepoLeaseLimiter {
                 token,
             },
         );
-        LeaseBegin::Started(LeaseAttemptGuard {
+        Some(LeaseAttemptGuard {
             inner: Arc::clone(&self.inner),
             execution_id: execution_id.to_owned(),
             token,
@@ -171,7 +144,7 @@ impl RepoLeaseLimiter {
             let released = self.inner.released.notified();
             tokio::pin!(released);
             released.as_mut().enable();
-            if let LeaseBegin::Started(guard) = self.begin_attempt(repo, execution_id) {
+            if let Some(guard) = self.try_begin(repo, execution_id) {
                 return guard;
             }
             released.await;
@@ -197,7 +170,7 @@ impl RepoLeaseLimiter {
             .unwrap_or(0)
     }
 
-    /// Whether a begin missed for `repo` while a permit was held.
+    /// Whether a row was denied a permit for `repo` while the bound was sat.
     #[cfg(any(test, feature = "test-support"))]
     pub fn denied(&self, repo: &str) -> bool {
         self.inner
@@ -287,23 +260,6 @@ mod tests {
         assert!(limiter.denied("origin"));
         assert!(limiter.release("exec-b"), "a denied row must be reported");
         assert!(!limiter.denied("origin"));
-        drop(b);
-    }
-
-    #[test]
-    fn already_held_is_not_a_bound_miss_but_still_marks_denied() {
-        let limiter = RepoLeaseLimiter::new(2);
-        let a = limiter.try_begin("origin", "exec-a").expect("first");
-        assert!(matches!(
-            limiter.begin_attempt("origin", "exec-a"),
-            super::LeaseBegin::AlreadyHeld
-        ));
-        assert!(
-            limiter.denied("origin"),
-            "the overlapping miss must be reported so a later release re-drains"
-        );
-        let b = limiter.try_begin("origin", "exec-b").expect("bound is not sat");
-        drop(a);
         drop(b);
     }
 
