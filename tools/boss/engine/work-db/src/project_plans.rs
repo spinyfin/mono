@@ -1,10 +1,7 @@
 //! Latest validated project plan for a design task.
 //!
-//! A `project_plan` worker proposal is the durable submission envelope; this
-//! table is the indexed, replaceable "current plan" projection that the
-//! merge-time planner will read as its source of truth. Both rows are written
-//! in the same submission transaction, so the latest valid plan and its
-//! PR-head binding cannot be observed independently.
+//! The indexed, replaceable current plan for a design task and its durable
+//! proposal envelope are written in the same submission transaction.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -37,11 +34,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Resolve the engine-owned context for a design-task execution.
-///
-/// Rejects any execution whose work item is not a project-scoped design task,
-/// so a project-plan proposal cannot be filed against a chore, revision, or
-/// implementation task.
+/// Resolve a design execution or a revision of a design task.
 pub(super) fn validation_context_for_execution(
     conn: &Connection,
     execution_id: &str,
@@ -50,7 +43,8 @@ pub(super) fn validation_context_for_execution(
         .query_row(
             "SELECT t.id, t.kind, t.project_id, t.pr_url, t.pr_head_sha
              FROM work_executions we
-             JOIN tasks t ON t.id = we.work_item_id
+             JOIN tasks owner ON owner.id = we.work_item_id
+             JOIN tasks t ON t.id = CASE WHEN owner.kind = 'revision' THEN owner.parent_task_id ELSE owner.id END
              WHERE we.id = ?1",
             [execution_id],
             |row| {
@@ -93,10 +87,15 @@ pub(super) fn validation_context_for_execution(
     let existing_ids: std::collections::HashSet<&str> = existing_tasks.iter().map(|task| task.id.as_str()).collect();
     let mut prerequisites: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     let mut stmt = conn.prepare(
-        "SELECT d.dependent_id, d.prerequisite_id
-         FROM work_item_dependencies d
-         JOIN tasks t ON t.id = d.dependent_id
-         WHERE t.project_id = ?1 AND t.deleted_at IS NULL AND d.relation = 'blocks'",
+        "WITH RECURSIVE reachable(dependent_id, prerequisite_id) AS (
+             SELECT t.id, d.prerequisite_id FROM tasks t
+             JOIN work_item_dependencies d ON d.dependent_id = t.id
+             WHERE t.project_id = ?1 AND t.deleted_at IS NULL AND d.relation = 'blocks'
+             UNION
+             SELECT r.dependent_id, d.prerequisite_id FROM reachable r
+             JOIN work_item_dependencies d ON d.dependent_id = r.prerequisite_id
+             WHERE d.relation = 'blocks'
+         ) SELECT dependent_id, prerequisite_id FROM reachable",
     )?;
     let rows = stmt.query_map([&project_id], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -230,7 +229,9 @@ pub(super) fn apply_project_plan(
          SET state = 'superseded', decided_by = 'policy',
              decision_reason = 'replaced by a newer valid project plan',
              decided_at = ?3
-         WHERE work_item_id = ?1 AND kind = 'project_plan'
+         WHERE kind = 'project_plan' AND id IN (
+             SELECT proposal_id FROM project_plan_proposals WHERE design_task_id = ?1
+         )
            AND state = 'applied' AND id != ?2",
         params![context.design_task_id, proposal_id, now],
     )?;
@@ -289,6 +290,7 @@ mod tests {
                 likely_changed_files: vec!["src/lib.rs".to_owned()],
                 estimated_changed_files: 1,
                 estimated_changed_lines: 100,
+                generated_deletions: None,
                 effort: EffortLevel::Small,
                 reasoning: "One reviewable unit.".to_owned(),
                 description: "Implement it.".to_owned(),
@@ -298,7 +300,7 @@ mod tests {
             edges: vec![],
             merge_order_hints: vec![],
             confidence: Default::default(),
-            notes: String::new(),
+            notes: "One bounded unit per entry.".to_owned(),
         }
     }
 
@@ -472,5 +474,102 @@ mod tests {
         });
         let proposal = submit(&db, &design_task_id, &execution_id, &with_edge, "plan-1");
         assert_eq!(proposal.state, ProposalState::Applied);
+    }
+    #[test]
+    fn repeated_replacements_can_restore_an_earlier_plan_without_spending_the_cap() {
+        let (_dir, db, design, execution) = fixture();
+        for index in 0..12 {
+            let title = if index % 2 == 0 { "A" } else { "B" };
+            let proposal = submit(&db, &design, &execution, &plan(title), &format!("plan-{index}"));
+            assert_eq!(proposal.state, ProposalState::Applied);
+            assert_eq!(
+                db.project_plan_for_design_task(&design).unwrap().unwrap().plan,
+                plan(title)
+            );
+        }
+    }
+
+    #[test]
+    fn design_revision_uses_the_design_identity_and_supersedes_its_plan() {
+        let (_dir, db, design, execution) = fixture();
+        let first = submit(&db, &design, &execution, &plan("Original"), "original");
+        let revision = db
+            .create_task(
+                boss_protocol::CreateTaskInput::builder()
+                    .product_id(task(&db, &design).product_id)
+                    .name("Revise design")
+                    .kind(TaskKind::Revision)
+                    .parent_task_id(design.clone())
+                    .build(),
+            )
+            .unwrap();
+        let revision_execution = db
+            .create_execution(
+                crate::CreateExecutionInput::builder()
+                    .work_item_id(revision.id)
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .status(ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap();
+        let context = db.project_plan_validation_context(&revision_execution.id).unwrap();
+        assert_eq!(context.design_task_id, design);
+        assert_eq!(context.pr_head_sha.as_deref(), Some("head-1"));
+        let updated = submit(&db, &design, &revision_execution.id, &plan("Updated"), "updated");
+        assert_eq!(updated.state, ProposalState::Applied);
+        assert_eq!(
+            db.find_worker_proposal(&first.id).unwrap().unwrap().state,
+            ProposalState::Superseded
+        );
+    }
+
+    #[test]
+    fn cycle_through_another_project_is_rejected_at_submission() {
+        let (_dir, db, design, execution) = fixture();
+        let owner = task(&db, &design);
+        let other = db
+            .create_project(CreateProjectInput {
+                product_id: owner.product_id.clone(),
+                name: "Other".into(),
+                description: None,
+                goal: None,
+                autostart: false,
+                no_design_task: true,
+                design_reasoning_effort_xhigh: false,
+            })
+            .unwrap();
+        let make_task = |name: &str, project: String| {
+            db.create_task(
+                boss_protocol::CreateTaskInput::builder()
+                    .product_id(owner.product_id.clone())
+                    .project_id(project)
+                    .name(name)
+                    .build(),
+            )
+            .unwrap()
+        };
+        let e = make_task("E", owner.project_id.clone().unwrap());
+        let f = make_task("F", owner.project_id.unwrap());
+        let x = make_task("X", other.id);
+        let conn = db.connect().unwrap();
+        for (dependent, prerequisite) in [(&e.id, &x.id), (&x.id, &f.id)] {
+            conn.execute("INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, relation) VALUES (?1, ?2, 'blocks')", params![dependent, prerequisite]).unwrap();
+        }
+        drop(conn);
+        let mut cyclic = plan("N");
+        cyclic.edges = vec![
+            ProposedEdge {
+                dependent: "N".into(),
+                prerequisite: e.id,
+            },
+            ProposedEdge {
+                dependent: f.id,
+                prerequisite: "N".into(),
+            },
+        ];
+        let rejected = submit(&db, &design, &execution, &cyclic, "cycle");
+        assert_eq!(rejected.state, ProposalState::Rejected);
+        assert!(rejected.decision_reason.unwrap().contains("dependency cycle"));
+        assert!(db.project_plan_for_design_task(&design).unwrap().is_none());
     }
 }

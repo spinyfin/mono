@@ -352,6 +352,8 @@ pub(crate) struct UnblockArgs {
 #[derive(Debug, Clone, Args)]
 pub(crate) struct ProjectPlanArgs {
     /// JSON file containing the implementation entries and dependency edges.
+    /// Replacements supersede the current plan; superseded plans do not spend
+    /// the per-execution proposal budget (8 active proposals per kind).
     #[arg(long, value_name = "PATH")]
     file: PathBuf,
 
@@ -1708,7 +1710,8 @@ async fn run_propose_submit(ctx: &RunContext, command: ProposeCommand) -> Result
             if matches!(
                 kind,
                 ProposalKind::ReviewGuide | ProposalKind::RunDone | ProposalKind::ProjectPlan
-            ) && proposal.state == ProposalState::Rejected =>
+            ) && (proposal.state == ProposalState::Rejected
+                || (kind == ProposalKind::ProjectPlan && proposal.state == ProposalState::Superseded)) =>
         {
             Err(CliError::application(
                 proposal

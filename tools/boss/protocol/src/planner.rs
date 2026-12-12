@@ -105,12 +105,7 @@ impl Confidence {
 // Worker-submitted project plans
 // ---------------------------------------------------------------------------
 
-/// One implementation entry submitted by a design worker.
-///
-/// This is deliberately close to [`ProposedTask`] (the planner output shape)
-/// while carrying the author-declared footprint and rationale the planner
-/// previously inferred from design-doc prose. `title` is the canonical entry
-/// name; `handle`, when present, is an additional proposal-local edge alias.
+/// One implementation entry with its declared footprint and rationale.
 #[derive(bon::Builder, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[builder(on(String, into))]
 #[serde(deny_unknown_fields)]
@@ -127,6 +122,8 @@ pub struct ProjectPlanEntry {
     pub estimated_changed_files: usize,
     #[serde(alias = "estimated_lines")]
     pub estimated_changed_lines: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_deletions: Option<ProjectPlanGeneratedDeletions>,
     pub effort: EffortLevel,
     pub reasoning: String,
     pub description: String,
@@ -137,6 +134,14 @@ pub struct ProjectPlanEntry {
     #[serde(default)]
     #[builder(default)]
     pub deferred: bool,
+}
+
+/// Whole-file generated lockfile deletions, excluded from the changed-line estimate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectPlanGeneratedDeletions {
+    pub lines: usize,
+    pub paths: Vec<String>,
 }
 
 impl ProjectPlanEntry {
@@ -157,6 +162,13 @@ impl ProjectPlanEntry {
             "Estimated size: ~{} files / ~{} changed lines",
             self.estimated_changed_files, self.estimated_changed_lines
         ));
+        if let Some(generated) = &self.generated_deletions {
+            out.push_str(&format!(
+                "\nGenerated deletions: ~{} lines ({})",
+                generated.lines,
+                generated.paths.join(", ")
+            ));
+        }
         out
     }
 
@@ -174,29 +186,60 @@ fn render_file_entry(raw: &str) -> String {
         return raw.to_owned();
     }
     if let Some((path, annotation)) = raw.split_once(" (") {
-        return format!("`{path}` ({annotation})");
+        return format!("`{path}` ({annotation}");
     }
     format!("`{raw}`")
 }
 
-/// A design worker's complete implementation proposal for a project.
-///
-/// The engine validates and stores this JSON; the design document's
-/// human-readable breakdown is rendered from the same value. The merge-time
-/// planner will consume the stored proposal directly rather than re-parsing
-/// prose.
+/// A validated implementation proposal stored for a project design.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectPlan {
     pub entries: Vec<ProjectPlanEntry>,
     #[serde(default)]
+    #[serde(deserialize_with = "strict_plan_edges")]
     pub edges: Vec<ProposedEdge>,
     #[serde(default)]
+    #[serde(deserialize_with = "strict_plan_hints")]
     pub merge_order_hints: Vec<ProposedMergeOrderHint>,
     #[serde(default)]
     pub confidence: Confidence,
     #[serde(default)]
     pub notes: String,
+}
+
+fn strict_plan_edges<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ProposedEdge>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Edge {
+        dependent: String,
+        prerequisite: String,
+    }
+    Ok(Vec::<Edge>::deserialize(d)?
+        .into_iter()
+        .map(|e| ProposedEdge {
+            dependent: e.dependent,
+            prerequisite: e.prerequisite,
+        })
+        .collect())
+}
+
+fn strict_plan_hints<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ProposedMergeOrderHint>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Hint {
+        task_a: String,
+        task_b: String,
+        reason: String,
+    }
+    Ok(Vec::<Hint>::deserialize(d)?
+        .into_iter()
+        .map(|h| ProposedMergeOrderHint {
+            task_a: h.task_a,
+            task_b: h.task_b,
+            reason: h.reason,
+        })
+        .collect())
 }
 
 impl ProjectPlan {
@@ -208,8 +251,11 @@ impl ProjectPlan {
     pub fn render_markdown(&self) -> String {
         let mut out = String::from("## Proposed implementation task breakdown\n\n");
         out.push_str(&format!(
-            "Breakdown size: {} entries (generated from the validated project plan).\n\n",
-            self.entries.len()
+            "Breakdown size: {} entries ({} in-scope, {} deferred) — {}\n\n",
+            self.entries.len(),
+            self.entries.iter().filter(|entry| !entry.deferred).count(),
+            self.entries.iter().filter(|entry| entry.deferred).count(),
+            self.notes.trim()
         ));
         if !self.notes.trim().is_empty() {
             out.push_str(self.notes.trim());
@@ -383,7 +429,6 @@ pub struct ProposedTask {
 /// Semantics: `prerequisite` must land before `dependent` can start.
 /// Mirrors the `blocks` relation in `add_dependency`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProposedEdge {
     /// Handle of the task that is gated (must wait for the prerequisite).
     pub dependent: String,
@@ -405,7 +450,6 @@ pub struct ProposedEdge {
 /// overlap.
 #[derive(bon::Builder, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[builder(on(String, into))]
-#[serde(deny_unknown_fields)]
 pub struct ProposedMergeOrderHint {
     /// Handle of one of the two overlapping tasks.
     pub task_a: String,
@@ -986,6 +1030,7 @@ mod tests {
                     likely_changed_files: vec!["src/schema.rs".into(), "src/migrations/*.rs (~2 files)".into()],
                     estimated_changed_files: 3,
                     estimated_changed_lines: 250,
+                    generated_deletions: None,
                     effort: EffortLevel::Small,
                     reasoning: "Storage lands first.".into(),
                     description: "Persist the plan.".into(),
@@ -1000,6 +1045,7 @@ mod tests {
                     likely_changed_files: vec!["src/cli.rs".into()],
                     estimated_changed_files: 1,
                     estimated_changed_lines: 100,
+                    generated_deletions: None,
                     effort: EffortLevel::Trivial,
                     reasoning: "The CLI is the worker-facing seam.".into(),
                     description: "Add the verb.".into(),
@@ -1029,5 +1075,14 @@ mod tests {
         assert!(rendered.contains("Dependencies: Add storage"));
         assert!(rendered.contains("Dependencies involving existing tasks:"));
         assert!(rendered.contains("task_existing depends on Wire the CLI"));
+    }
+    #[test]
+    fn llm_edges_and_hints_remain_lenient() {
+        let edge: ProposedEdge =
+            serde_json::from_value(json!({"dependent":"a", "prerequisite":"b", "reason":"storage first"})).unwrap();
+        assert_eq!(edge.prerequisite, "b");
+        let hint: ProposedMergeOrderHint =
+            serde_json::from_value(json!({"task_a":"a", "task_b":"b", "reason":"overlap", "extra":true})).unwrap();
+        assert_eq!(hint.reason, "overlap");
     }
 }
