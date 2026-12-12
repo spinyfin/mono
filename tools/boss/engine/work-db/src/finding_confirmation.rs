@@ -842,7 +842,6 @@ fn build_scope_decision_question(
                 .build()
         })
         .collect();
-    let work = decision_work(owed, titles);
     let pr = pr_label(
         subject
             .as_ref()
@@ -850,9 +849,16 @@ fn build_scope_decision_question(
             .and_then(|n| n.try_into().ok()),
     );
     let text = if rejection_count == 0 {
-        format!("Ship {pr} without this work: {work}?")
+        format!(
+            "Ship {pr} without {}?",
+            if owed.len() == 1 {
+                "this finding"
+            } else {
+                "these findings"
+            }
+        )
     } else {
-        format!("Proceed on {pr} without these changes: {work}?")
+        format!("Proceed on {pr} without these changes?")
     };
     let explanation = if rejection_count == 0 {
         "The revision proposes leaving the listed review findings out of this PR. \
@@ -2247,6 +2253,10 @@ pub(crate) fn resolve_scope_decision_question(
     if let OperatorAnswerType::PerItemChoice { items, .. } = &question.answer_type {
         let (owed, titles) = owed_rejections(conn, work_item_id)?;
         let mut resolved = question.clone();
+        if has_scope(&owed) {
+            resolved.text =
+                build_scope_decision_question(&owed, &titles, resolve_question_subject(conn, work_item_id)?).text;
+        }
         let mut resolved_items = items.clone();
         for item in &mut resolved_items {
             let rows: Vec<_> = owed
@@ -2279,7 +2289,8 @@ pub(crate) fn resolve_scope_decision_question(
                 untracked_findings,
                 claimed_tracking: staged || rows.iter().any(|r| claims_deferral_tracked(&r.evidence)),
                 required_by_original_brief: detect_required_by_original_brief(conn, work_item_id, &rows, &titles)?,
-                gives_up: build_gives_up_summary(&rows, &titles),
+                // The finding row already names the work being left out.
+                gives_up: String::new(),
                 confirm_effect,
                 reject_effect,
                 archived_task_ids: Vec::new(),
@@ -2435,6 +2446,7 @@ pub(crate) fn refresh_scope_task_question(conn: &Connection, task: &mut Task) ->
                 explanation: view.explanation.clone(),
             },
         )?;
+        view.text = question.text;
         view.answer_type = question.answer_type;
         view.explanation = question.explanation;
     }
@@ -2461,6 +2473,7 @@ pub(crate) fn refresh_scope_question_record(
                 answer_type: record.question.answer_type.clone(),
             },
         )?;
+        record.question.text = resolved.text;
         record.question.answer_type = resolved.answer_type;
         record.question.explanation = resolved.explanation;
     }
