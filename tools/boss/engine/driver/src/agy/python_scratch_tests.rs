@@ -55,10 +55,15 @@ fn deny(fx: &Fixture, command: &str) {
 
 /// Python source uses double quotes only, so the `-c` form is the body
 /// unchanged inside single quotes.
-fn both_forms(fx: &Fixture, body: &str) {
+fn both_forms_commands(body: &str) -> [String; 2] {
     assert!(!body.contains('\''), "{body}");
-    deny(fx, &format!("python3 -c '{body}'"));
-    deny(fx, &format!("python3 - <<'PY'\n{body}\nPY"));
+    [format!("python3 -c '{body}'"), format!("python3 - <<'PY'\n{body}\nPY")]
+}
+
+fn both_forms(fx: &Fixture, body: &str) {
+    for command in both_forms_commands(body) {
+        deny(fx, &command);
+    }
 }
 
 #[test]
@@ -96,9 +101,7 @@ fn a_body_that_moves_a_prepared_link_into_scratch_is_denied() {
             format!("import tarfile; tarfile.open(\"/tmp/x.tar\").extractall(\"{s}\")"),
         ] {
             let body = format!("{mover}; {read}");
-            assert!(!body.contains('\''), "{body}");
-            commands.push(format!("python3 -c '{body}'"));
-            commands.push(format!("python3 - <<'PY'\n{body}\nPY"));
+            commands.extend(both_forms_commands(&body));
             // Two bodies in one command: neither is trusted with scratch.
             if mover.contains("os.rename(") || mover.contains("m(") {
                 commands.push(format!("python3 -c '{mover}'; python3 -c '{read}'"));

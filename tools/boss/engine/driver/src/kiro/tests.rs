@@ -1610,8 +1610,8 @@ async fn assert_real_entry_point_delivers_brief(mode: &str) {
     );
 }
 
-// Each scenario keeps a private fixture but is independently schedulable by
-// Bazel; one serial case previously ran every real-launcher startup failure.
+// Each scenario keeps a private fixture and is a separate test so Bazel can
+// distribute them across shards.
 mod startup_failures {
     use super::*;
 
@@ -1675,14 +1675,16 @@ async fn assert_startup_failure(mode: &str, expected_substr: &str) {
             .build(),
     );
     if mode == "missing_chat_log" {
-        // This stand-in never creates the log: exercise the real launcher's
-        // timeout path without waiting the production 30s readiness window.
+        // This stand-in never creates the log. Shorten the shared launcher
+        // deadline (composer-ready, setup, pre-check, and chat-log wait) so
+        // the timeout path is exercised without the production 30s window.
+        // 5s leaves headroom for earlier stages on a loaded executor.
         // All other startup scenarios retain the production timeout.
         let launcher = driver.delivery_home(&fx.workspace, &run_id).join("initial-prompt.py");
         let source = fs::read_to_string(&launcher).unwrap();
         let default_timeout = "readiness_timeout=30,";
         assert_eq!(source.matches(default_timeout).count(), 1);
-        fs::write(&launcher, source.replace(default_timeout, "readiness_timeout=2,")).unwrap();
+        fs::write(&launcher, source.replace(default_timeout, "readiness_timeout=5,")).unwrap();
     }
     let output = execute_spawn_plan(&plan, &fx.workspace, &[]);
     assert_eq!(

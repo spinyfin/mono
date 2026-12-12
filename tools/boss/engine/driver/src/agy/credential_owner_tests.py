@@ -385,9 +385,9 @@ stored = json.loads(target.read_bytes())
 stored["generation"] = stored.get("generation", 0) + 1
 target.write_text(json.dumps(stored))
 '''
-        # Advance only the queued owner's lock clock. The real flock must
-        # contend for 22 simulated seconds (past the old 20s lock deadline),
-        # without holding a CI shard idle for that entire interval.
+        # Advance only the queued owner's lock clock. The queued owner must
+        # tolerate a wait longer than 20s (22 simulated seconds, within
+        # LOCK_WAIT_S) without the test sleeping that long.
         queued_seed = SEED_SETUP + """
 import socket, types
 scope = seed.__globals__
