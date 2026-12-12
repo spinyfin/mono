@@ -3,7 +3,7 @@
 //! before journalling, so replay never depends on earlier journal records.
 use super::*;
 use crate::work::bg_coordinator::BgCoordinatorRecord;
-use boss_engine_coordinator_chat::{Direction, WireRecord};
+use boss_engine_coordinator_chat::{Direction, WireRecord, reducer::is_compaction_tool_call};
 
 const OWNER_FILE: &str = "usage-owner.json";
 const SOURCE: &str = "acp_model_usage";
@@ -274,12 +274,7 @@ impl Capture {
             && update.pointer("/_meta/boss/agentSessionId").is_none()
             && let Some(id) = update["toolCallId"].as_str()
         {
-            if update.pointer("/_meta/jetbrains/air/contextCompaction").is_some()
-                || update["name"]
-                    .as_str()
-                    .or_else(|| update.pointer("/_meta/claudeCode/toolName").and_then(Value::as_str))
-                    .is_some_and(|name| name.eq_ignore_ascii_case("compact"))
-            {
+            if is_compaction_tool_call(update) {
                 self.compaction_calls.insert(id.to_owned());
             }
             let key = format!("compaction:{id}");
@@ -359,25 +354,12 @@ impl Capture {
             .bucket_start_epoch_s(hour_bucket(ts))
             .first_event_at(ts)
             .last_event_at(ts)
-            .compactions(0)
             .build()
     }
 
     fn snapshot(&self, active: bool, events: Option<&[BgResolvedGatekeeperEvent]>) -> CoordinatorSessionSnapshot {
         let status = if active { "active" } else { "completed" };
         let mut facts = self.facts.clone();
-        for fact in facts.values_mut() {
-            fact.status = status.to_owned();
-            fact.inbound_turns = events.map(|_| 0);
-        }
-        if let Some(events) = events {
-            for event in events {
-                let mut fact = self.slice(event.resolved_at_epoch_s);
-                fact.status = status.to_owned();
-                fact.inbound_turns = Some(1);
-                facts.insert(format!("gatekeeper:{}", event.event_id), fact);
-            }
-        }
         let gap = self
             .gap
             .clone()
@@ -429,6 +411,25 @@ impl Capture {
                 slice.usage_unavailable = Some(reason.to_owned());
             }
             facts.insert("usage-status".into(), slice);
+        }
+        if let Some(events) = events {
+            for event in events {
+                let mut fact = self.slice(event.resolved_at_epoch_s);
+                fact.status = status.to_owned();
+                fact.inbound_turns = Some(1);
+                facts.insert(format!("gatekeeper:{}", event.event_id), fact);
+            }
+        }
+        for fact in facts.values_mut() {
+            fact.status = status.to_owned();
+            fact.inbound_turns = fact.inbound_turns.or(events.map(|_| 0));
+            if fact.compactions.is_none()
+                && self.journal_present
+                && !self.journal_incomplete
+                && snapshot.capture_gap.is_none()
+            {
+                fact.compactions = Some(0);
+            }
         }
         snapshot.facts = Some(facts);
         snapshot

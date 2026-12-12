@@ -255,7 +255,7 @@ async fn context_and_resolution_facts_survive_retirement_and_restart_without_usa
     db.upsert_coordinator_session_usage(&restarted.snapshot(false, Some(&[])))
         .unwrap();
     let rows = db.usage_records_for_window(0, i64::MAX).unwrap().runs;
-    assert_eq!(rows.iter().filter_map(|r| r.inbound_turns).sum::<i64>(), 1);
+    assert_eq!(rows.iter().map(|r| r.inbound_turns).sum::<Option<i64>>(), Some(1));
     assert!(rows.iter().any(|r| r.usage_unavailable.is_some()));
     assert!(rows.iter().all(|r| r.input_tokens.is_none()));
 
@@ -339,4 +339,58 @@ async fn intact_idle_launches_are_zero_but_incomplete_or_corrupt_journals_are_un
     let mut corrupt = Capture::new(temp.path(), owner());
     corrupt.poll().await;
     assert!(corrupt.snapshot(false, None).capture_gap.is_some());
+}
+
+#[tokio::test]
+async fn isolated_launch_hour_keeps_known_inbound_totals() {
+    for measured in [false, true] {
+        let (_db_dir, db) = crate::test_support::open_db();
+        let temp = tempfile::tempdir().unwrap();
+        append(temp.path(), 7201, json!({"result":{"sessionId":"claude-session"}}));
+        if measured {
+            append(temp.path(), 7202, result("later", json!({"opus":counters(100)})));
+        }
+        let mut capture = Capture::new(temp.path(), owner());
+        capture.poll().await;
+        db.upsert_coordinator_session_usage(&capture.snapshot(false, Some(&[])))
+            .unwrap();
+        let records = db.usage_records_for_window(0, i64::MAX).unwrap();
+        assert!(records.runs.iter().any(|r| r.run_created_at_epoch_s == 3600));
+        assert!(records.runs.iter().all(|r| r.inbound_turns == Some(0)));
+        let query = boss_usage_report::UsageRowsQuery::builder()
+            .since_epoch_s(0)
+            .until_epoch_s(10800)
+            .generated_at_epoch_s(10800)
+            .capture_start_epoch_s(0)
+            .retention_max_age_secs(86400)
+            .build();
+        let report = boss_usage_report::build_usage_rows_report(&query, &records, None);
+        assert_eq!(report.bg_coordinator_context.unwrap().inbound_turns, Some(0));
+        let session = &report.taskless[0];
+        assert_eq!(session.coordinator_context.as_ref().unwrap().inbound_turns, Some(0));
+        assert!(session.coordinator_days.iter().all(|day| day.inbound_turns == Some(0)));
+    }
+}
+
+#[tokio::test]
+async fn missing_torn_and_gapped_journals_do_not_claim_zero_compactions() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut capture = Capture::new(temp.path(), owner());
+    capture.poll().await;
+    assert_eq!(
+        capture.snapshot(false, Some(&[])).facts.unwrap()["usage-status"].compactions,
+        None
+    );
+    std::fs::write(temp.path().join("wire.jsonl"), "{\"seq\":").unwrap();
+    capture.poll().await;
+    assert_eq!(
+        capture.snapshot(false, Some(&[])).facts.unwrap()["usage-status"].compactions,
+        None
+    );
+    std::fs::write(temp.path().join("wire.jsonl"), "{}\n").unwrap();
+    capture.poll().await;
+    assert_eq!(
+        capture.snapshot(false, Some(&[])).facts.unwrap()["usage-status"].compactions,
+        None
+    );
 }

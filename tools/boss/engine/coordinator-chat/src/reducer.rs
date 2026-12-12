@@ -1213,7 +1213,7 @@ impl ConversationReducer {
         // Spike finding: compaction arrives as a tool call carrying
         // `_meta.jetbrains.air.contextCompaction` (or `toolName: "compact"`),
         // not as one of the schema's compaction update kinds.
-        if is_compaction_tool_call(tool_name.as_deref(), meta)
+        if is_compaction_tool_call(raw_update)
             && parent_tool_call_id.is_none()
             && raw_update.pointer("/_meta/boss/agentSessionId").is_none()
         {
@@ -1393,7 +1393,7 @@ impl ConversationReducer {
         if parent_tool_call_id.is_none() && raw_update.pointer("/_meta/boss/agentSessionId").is_none() {
             self.flush_streams(record.seq, delta);
         }
-        if is_compaction_tool_call(tool_name.as_deref(), meta)
+        if is_compaction_tool_call(raw_update)
             && parent_tool_call_id.is_none()
             && raw_update.pointer("/_meta/boss/agentSessionId").is_none()
         {
@@ -1962,9 +1962,13 @@ fn extract_tool_output(content: &[ToolCallContent], raw_output: Option<&Value>) 
     Some(text)
 }
 
-fn is_compaction_tool_call(tool_name: Option<&str>, meta: &Value) -> bool {
-    meta.pointer("/jetbrains/air/contextCompaction").is_some()
-        || tool_name.is_some_and(|name| name.eq_ignore_ascii_case("compact"))
+/// Recognizes adapter compaction calls and orphan updates using their raw metadata.
+pub fn is_compaction_tool_call(update: &Value) -> bool {
+    update.pointer("/_meta/jetbrains/air/contextCompaction").is_some()
+        || update["name"]
+            .as_str()
+            .or_else(|| update.pointer("/_meta/claudeCode/toolName").and_then(Value::as_str))
+            .is_some_and(|name| name.eq_ignore_ascii_case("compact"))
 }
 
 fn build_compaction_notice(
