@@ -33,7 +33,8 @@
 //! repobin shim wins — and materializes a tiny per-workspace launcher
 //! directory containing pinned `boss` and `cube` launchers, plus a repository
 //! `checkleft` launcher when the workspace's `REPOBIN.toml` declares that
-//! tool (see [`environment`]).
+//! tool (see [`environment`]), and refusing launchers for bare Rust tools when
+//! the workspace uses a Bazel Rust toolchain (see [`rust_tools`]).
 //!
 //! Two properties are load-bearing:
 //!
@@ -122,6 +123,13 @@ pub const CUBE_BIN_ENV: &str = "CUBE_BIN";
 /// entry that a driver shell may reorder.
 pub const CHECKLEFT_BIN_ENV: &str = "CHECKLEFT_BIN";
 
+/// Env var set to `1` when this workspace uses a Bazel Rust toolchain, so
+/// the launch guard refuses bare rustfmt/rustc/cargo/rustup the same way
+/// the refusing launchers do. Unset in Cargo-only repositories so host
+/// cargo remains usable. Mirrors [`CHECKLEFT_BIN_ENV`] gating
+/// `WATCH_CHECKLEFT`.
+pub const REFUSE_BARE_RUST_ENV: &str = "BOSS_REFUSE_BARE_RUST";
+
 /// Shell token workers are taught to run instead of a PATH-resolved `boss`.
 pub const WORKER_BOSS_INVOCATION: &str = r#""$BOSS_BIN""#;
 
@@ -154,7 +162,8 @@ const CUBE_CLI_RUNFILES_REL: &str = "tools/cube/cube";
 /// `boss` and `cube` are always thin execs of the bundled CLIs.
 /// `checkleft` is written only when the workspace `REPOBIN.toml` declares it,
 /// and then dispatches through the engine-owned repobin (see [`environment`]).
-/// Bare Rust tools are refusing launchers, never host rustup proxies.
+/// Bare Rust tools are refusing launchers only when the workspace uses a
+/// Bazel Rust toolchain (see [`rust_tools::sync_refusals`]).
 /// A repo that does not declare checkleft keeps PATH behaviour for the bare
 /// word. No entry exposes the Boss-tier `bossctl` control surface.
 ///

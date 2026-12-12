@@ -264,6 +264,25 @@ fn apply_checkleft_bin_env(env: &mut Vec<EnvVar>, workspace_path: &Path) {
     }
 }
 
+/// Export `BOSS_REFUSE_BARE_RUST=1` when the workspace uses a Bazel Rust
+/// toolchain and the refusing launchers were actually written. The launch
+/// guard derives `WATCH_BARE_RUST` from this variable, matching how
+/// `CHECKLEFT_BIN` gates `WATCH_CHECKLEFT`. Cargo-only repositories leave
+/// it unset so host `cargo` / `rustc` / `rustfmt` keep working.
+fn apply_bare_rust_refusal_env(env: &mut Vec<EnvVar>, workspace_path: &Path) {
+    let worker_bin_dir = env
+        .iter()
+        .find(|e| e.key == boss_engine_worker_bin::WORKER_BIN_DIR_ENV)
+        .map(|e| e.value.clone());
+    let Some(worker_bin_dir) = worker_bin_dir.filter(|dir| !dir.is_empty()) else {
+        return;
+    };
+    let rustfmt = Path::new(&worker_bin_dir).join("rustfmt");
+    if boss_engine_worker_bin::rust_tools::workspace_uses_bazel_rust_toolchain(workspace_path) && rustfmt.is_file() {
+        set_env_var(env, boss_engine_worker_bin::REFUSE_BARE_RUST_ENV, "1".to_owned());
+    }
+}
+
 fn apply_boss_bin_dir_to_worker_env(env: &mut Vec<EnvVar>, boss_bin_dir: Option<&str>) {
     let Some(boss_bin_dir) = boss_bin_dir.filter(|d| !d.is_empty()) else {
         return;
@@ -885,6 +904,7 @@ async fn start_worker_armed<S: WorkerSpawner + ?Sized>(
     // engine's own CLI without searching PATH.
     apply_worker_tool_env(&mut env, std::env::var("BOSS_BIN_DIR").ok().as_deref());
     apply_checkleft_bin_env(&mut env, &input.workspace_path);
+    apply_bare_rust_refusal_env(&mut env, &input.workspace_path);
 
     let slot_id = input.slot_id;
     let tmux_host = &input.tmux_host;
@@ -1119,6 +1139,70 @@ mod checkleft_bin_env_tests {
         assert!(
             !env.iter().any(|e| e.key == boss_engine_worker_bin::CHECKLEFT_BIN_ENV),
             "must not export CHECKLEFT_BIN when the launcher file was never written",
+        );
+    }
+}
+
+#[cfg(test)]
+mod bare_rust_refusal_env_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn env_with_worker_bin(dir: &Path) -> Vec<EnvVar> {
+        vec![EnvVar {
+            key: boss_engine_worker_bin::WORKER_BIN_DIR_ENV.to_owned(),
+            value: dir.display().to_string(),
+        }]
+    }
+
+    #[test]
+    fn cargo_only_workspace_does_not_export_refuse_bare_rust() {
+        let workspace = TempDir::new().unwrap();
+        let worker_bin = TempDir::new().unwrap();
+        let mut env = env_with_worker_bin(worker_bin.path());
+        apply_bare_rust_refusal_env(&mut env, workspace.path());
+        assert!(
+            !env.iter()
+                .any(|e| e.key == boss_engine_worker_bin::REFUSE_BARE_RUST_ENV),
+            "a repository without rules_rust must keep host cargo",
+        );
+    }
+
+    #[test]
+    fn bazel_rust_workspace_exports_refuse_bare_rust_when_launcher_exists() {
+        let workspace = TempDir::new().unwrap();
+        std::fs::write(
+            workspace.path().join("MODULE.bazel"),
+            "bazel_dep(name = \"rules_rs\", version = \"0.2.5\")\n",
+        )
+        .unwrap();
+        let worker_bin = TempDir::new().unwrap();
+        std::fs::write(worker_bin.path().join("rustfmt"), b"#!/bin/sh\n").unwrap();
+        let mut env = env_with_worker_bin(worker_bin.path());
+        apply_bare_rust_refusal_env(&mut env, workspace.path());
+        assert_eq!(
+            env.iter()
+                .find(|e| e.key == boss_engine_worker_bin::REFUSE_BARE_RUST_ENV)
+                .map(|e| e.value.as_str()),
+            Some("1"),
+        );
+    }
+
+    #[test]
+    fn bazel_rust_workspace_without_a_written_launcher_is_not_exported() {
+        let workspace = TempDir::new().unwrap();
+        std::fs::write(
+            workspace.path().join("MODULE.bazel"),
+            "bazel_dep(name = \"rules_rs\", version = \"0.2.5\")\n",
+        )
+        .unwrap();
+        let worker_bin = TempDir::new().unwrap();
+        let mut env = env_with_worker_bin(worker_bin.path());
+        apply_bare_rust_refusal_env(&mut env, workspace.path());
+        assert!(
+            !env.iter()
+                .any(|e| e.key == boss_engine_worker_bin::REFUSE_BARE_RUST_ENV),
+            "must not export BOSS_REFUSE_BARE_RUST when the launcher file was never written",
         );
     }
 }

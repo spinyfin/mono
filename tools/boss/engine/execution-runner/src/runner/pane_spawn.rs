@@ -928,8 +928,11 @@ pub(crate) use super::spawn_launch_limits::{check_arg_max_budget, local_arg_max}
 /// When the workspace root's `REPOBIN.toml` declares `checkleft` as a tool
 /// or pin, the directory also holds a `checkleft` launcher that `exec`s the
 /// engine-bundled repobin. Otherwise a leftover `checkleft` from a previous
-/// spawn is removed. A sibling `<dir>.environment` directory (`bash-env`,
-/// `.zshenv`) is written for [`boss_engine_worker_bin::environment::shell_environment_clause`].
+/// spawn is removed. When the workspace's Bazel module declares `rules_rust`
+/// or `rules_rs`, refusing launchers for bare `rustfmt`/`rustc`/`cargo`/
+/// `rustup` are written; Cargo-only repositories keep host cargo. A sibling
+/// `<dir>.environment` directory (`bash-env`, `.zshenv`) is written for
+/// [`boss_engine_worker_bin::environment::shell_environment_clause`].
 ///
 /// `bossctl` is deliberately absent: this directory is prepended to the
 /// worker's `PATH`, and the Boss-tier control surface stays Boss-tier.
@@ -1044,6 +1047,7 @@ pub(crate) fn ensure_worker_bin_dir_for_engine(
                 host_home.as_deref(),
             )
         })
+        .and_then(|_| boss_engine_worker_bin::rust_tools::sync_refusals(&dir, workspace_path))
         .and_then(|_| boss_engine_worker_bin::environment::write_shell_environment(&dir))
     {
         Ok(_) => {

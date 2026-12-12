@@ -268,7 +268,6 @@ fn toml_declares_tool(text: &str, name: &str) -> bool {
 /// startup files prevents path_helper and user profiles from undoing the seal.
 /// The DEBUG trap repeats the PATH restore after a later snapshot `export PATH`.
 pub fn write_shell_environment(bin_dir: &Path) -> io::Result<PathBuf> {
-    crate::rust_tools::write_refusals(bin_dir)?;
     let dir = environment_dir(bin_dir);
     std::fs::create_dir_all(&dir)?;
     let registration = format!(

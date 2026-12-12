@@ -388,7 +388,7 @@ pub const BOSS_LAUNCH_GUARD_COMMAND: &str = python_command_guard!(
     // whether a group came from before or after a delimiter, and whether it
     // spans one line or several -- `vars` carries across both.
     "vars={}\n",
-    "for k in ('BOSS_BIN','CUBE_BIN','CHECKLEFT_BIN','BOSS_BIN_DIR','BOSS_WORKER_BIN_DIR'):\n",
+    "for k in ('BOSS_BIN','CUBE_BIN','CHECKLEFT_BIN','BOSS_BIN_DIR','BOSS_WORKER_BIN_DIR','BOSS_REFUSE_BARE_RUST'):\n",
     "    v=os.environ.get(k)\n",
     "    if v:\n",
     "        vars[k]=v\n",
@@ -458,12 +458,14 @@ pub const BOSS_LAUNCH_GUARD_COMMAND: &str = python_command_guard!(
     "            matched=joined[:120]\n",
     "            break\n",
     "    if base in ('bazel','bazelisk') and len(rest)>1 and rest[1]=='run':\n",
-    // Explicit hermetic tool targets take source paths as arguments. Keep
-    // conservative matching for other run forms, including `run -- target`.
+    // rustfmt/rustc wrappers take source paths after `--`; those paths can
+    // sit under tools/boss/engine without launching the engine. cargo can
+    // `run` a binary, so keep scanning the full argv. Locate the wrapper
+    // label anywhere in the argv so space-separated Bazel flags do not
+    // hide it.
     "        joined=' '.join(rest)\n",
-    "        run_args=rest[2:]\n",
-    "        while run_args and run_args[0].startswith('--') and '=' in run_args[0]: run_args=run_args[1:]\n",
-    "        if run_args and re.fullmatch('@rules_rust//tools/upstream_wrapper:(rustfmt|cargo|rustc)',run_args[0]) and '--' in run_args: joined=' '.join(rest[:rest.index('--')])\n",
+    "        wrapper=next((t for t in rest if re.fullmatch('@rules_rust//tools/upstream_wrapper:(rustfmt|rustc)',t)),None)\n",
+    "        if wrapper and '--' in rest: joined=' '.join(rest[:rest.index('--')])\n",
     "        if 'tools/boss/app-macos' in joined:\n",
     "            sock=vars.get('BOSS_SOCKET_PATH')\n",
     "            auto=vars.get('BOSS_ENGINE_AUTOSTART')\n",
@@ -506,6 +508,7 @@ pub const BOSS_LAUNCH_GUARD_COMMAND: &str = python_command_guard!(
     // launcher. Repositories that do not declare it in REPOBIN.toml retain
     // their existing PATH-based checkleft behaviour.
     "WATCH_CHECKLEFT=bool(vars.get('CHECKLEFT_BIN') or os.environ.get('CHECKLEFT_BIN'))\n",
+    "WATCH_BARE_RUST=bool(vars.get('BOSS_REFUSE_BARE_RUST') or os.environ.get('BOSS_REFUSE_BARE_RUST'))\n",
     "REPOBIN='repobin'\n",
     "DOL=chr(36)\n",
     "def which(name):\n",
@@ -576,7 +579,7 @@ pub const BOSS_LAUNCH_GUARD_COMMAND: &str = python_command_guard!(
     "    guard_handoff(rest)\n",
     "    if not rest: continue\n",
     "    orig=rest[0]\n",
-    "    if orig in ('rustfmt','rustc','cargo','rustup'):\n",
+    "    if WATCH_BARE_RUST and orig in ('rustfmt','rustc','cargo','rustup'):\n",
     "        _block(orig+': '+ '",
     boss_engine_worker_bin::rust_tool_refusal_message!(),
     "')\n",
