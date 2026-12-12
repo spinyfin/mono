@@ -1408,6 +1408,18 @@ fn tag_cases() -> Vec<TagCase> {
             expected_tag: "pr_body_result",
         },
         TagCase {
+            label: "PrChecksResult",
+            event: FrontendEvent::PrChecksResult {
+                checks: PrChecksView::builder()
+                    .outcome(crate::PrChecksOutcome::Pass)
+                    .pr_url("https://github.com/example/repo/pull/1")
+                    .head_sha("abc123")
+                    .observed_at("1747000000")
+                    .build(),
+            },
+            expected_tag: "pr_checks_result",
+        },
+        TagCase {
             label: "ConflictRulesResult",
             event: FrontendEvent::ConflictRulesResult {
                 rules: ConflictRulesView::default(),
@@ -2435,6 +2447,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::ProposalsList { .. }
         | FrontendEvent::WorkerContextResult { .. }
         | FrontendEvent::PrStatusResult { .. }
+        | FrontendEvent::PrChecksResult { .. }
         | FrontendEvent::PrBodyResult { .. }
         | FrontendEvent::ConflictRulesResult { .. }
         | FrontendEvent::CoordinatorChatResult { .. }

@@ -2410,6 +2410,7 @@ pub(crate) async fn resolve_ids_filter(
                     let message = format!("--ids: could not resolve {selector}: {err}");
                     return Err(match err {
                         CliError::Usage(_) => CliError::usage(message),
+                        CliError::Failed(_) => CliError::failed(message),
                         CliError::NotFound(_) => CliError::not_found(message),
                         CliError::Conflict(_) => CliError::conflict(message),
                         CliError::EngineUnavailable(_) => CliError::engine_unavailable(message),

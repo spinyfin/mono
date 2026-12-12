@@ -176,7 +176,7 @@ impl StagedRevisionPushCache {
 ///   older worker prompts that still push directly. Plain `git push` is
 ///   intentionally excluded — the worker fleet uses `jj` exclusively.
 pub fn is_revision_push_command_str(command: &str) -> bool {
-    if names_cube_pr(command, "update") || names_cube_pr(command, "ensure") {
+    if names_cube_pr(command, "update") || names_cube_pr(command, "ensure") || names_cube_pr(command, "push") {
         return true;
     }
     command.contains("jj git push") && !command.contains("--dry-run")
@@ -304,7 +304,11 @@ pub fn is_pr_url_binding_command_str(command: &str) -> bool {
     // purposes. They are not `gh` invocations, so the shared classifier
     // doesn't see them; check them directly. `.contains` also covers the
     // Codex `/bin/zsh -lc 'cube pr …'` envelope without peeling.
-    if names_cube_pr(command, "create") || names_cube_pr(command, "update") || names_cube_pr(command, "ensure") {
+    if names_cube_pr(command, "create")
+        || names_cube_pr(command, "update")
+        || names_cube_pr(command, "ensure")
+        || names_cube_pr(command, "push")
+    {
         return true;
     }
     // Peel shell `-c`/`-lc` wrappers before classify: quote-stripping inside
@@ -1107,6 +1111,7 @@ mod tests {
             "cube pr create --branch boss/exec_x",
             "cube pr update --branch boss/exec_x",
             "cube pr ensure --branch boss/exec_x",
+            "cube pr push --branch boss/exec_x",
             "jj git push --bookmark boss/exec_x",
         ] {
             assert!(
@@ -1121,6 +1126,7 @@ mod tests {
             "cube pr create --branch boss/exec_x",
             "cube pr update --branch boss/exec_x",
             "cube pr ensure --branch boss/exec_x",
+            "cube pr push --branch boss/exec_x",
         ] {
             assert!(is_pr_url_binding_command_str(command), "{command} must bind its URL");
         }

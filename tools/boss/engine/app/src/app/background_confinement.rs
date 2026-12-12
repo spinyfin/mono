@@ -169,6 +169,11 @@ fn background_read(request: &FrontendRequest) -> bool {
             | R::GetExecution { .. }
             | R::GetConflictRules { .. }
             | R::GetPrBody { .. }
+            | R::GetPrChecks {
+                wait: false,
+                timeout_secs: None,
+                ..
+            }
             | R::GetProductDesignDoc { .. }
             | R::GetRun { .. }
             | R::GetWorkItem { .. }
