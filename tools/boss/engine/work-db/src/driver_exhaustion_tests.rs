@@ -2540,7 +2540,7 @@ fn clearing_live_refusal_requires_ownership_and_restores_quota_hold() {
     db.clear_live_provider_refusal("agy", "another-execution").unwrap();
     assert!(
         db.list_driver_exhaustion().unwrap()["agy"]
-            .provider_message
+            .effective_refusal_message()
             .contains("live credit refusal")
     );
     db.clear_live_provider_refusal("agy", "owner").unwrap();
