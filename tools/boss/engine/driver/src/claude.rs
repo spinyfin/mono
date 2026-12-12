@@ -208,8 +208,9 @@ static CLAUDE_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
     },
 };
 
-/// The seven Claude hook events wired to the `boss-event` forwarder for
-/// rich-tier ProgressObservation, in lifecycle order. Output key order is
+/// Claude hook events wired to the `boss-event` forwarder for rich-tier
+/// ProgressObservation, in lifecycle order. `PostToolUseFailure` closes a
+/// call the provider started but never completed. Output key order is
 /// independent of this list (the settings file serialises a sorted map); the
 /// order here is purely for readers.
 const CLAUDE_HOOK_EVENTS: &[&str] = &[
@@ -217,6 +218,7 @@ const CLAUDE_HOOK_EVENTS: &[&str] = &[
     "UserPromptSubmit",
     "PreToolUse",
     "PostToolUse",
+    "PostToolUseFailure",
     "Stop",
     "Notification",
     "SessionEnd",
@@ -1818,6 +1820,7 @@ mod tests {
             "UserPromptSubmit",
             "PreToolUse",
             "PostToolUse",
+            "PostToolUseFailure",
             "Stop",
             "Notification",
             "SessionEnd",

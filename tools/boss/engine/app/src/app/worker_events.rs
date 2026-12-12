@@ -516,9 +516,12 @@ pub(super) fn dispatch_codex_guard_trace_on_notification(
 /// mutex is released. The registry mutex is deliberately not held across the
 /// DB write: DB-connection holders call `is_run_live`.
 /// The reducer owns ingress ordering and the subagent rules, so a refused
-/// (stale) event or an ownership mismatch stamps the time alone. An accepted
-/// event writes what the reducer settled on. Without a reducer outcome,
-/// main-session signals are used; subagent tools only stamp liveness.
+/// stale event that did not repair aggregate state, or an ownership mismatch,
+/// stamps the time alone. A late boundary that repairs the registry's
+/// checkpoint is persisted as that checkpoint (callers remap `repaired` onto
+/// [`ApplyEventOutcome::Applied`]). An accepted event writes what the reducer
+/// settled on. Without a reducer outcome, main-session signals are used;
+/// subagent tools only stamp liveness.
 fn persist_semantic_progress(
     server_state: &Arc<ServerState>,
     run_id: &str,
@@ -847,7 +850,15 @@ async fn dispatch_live_worker_state_outcome(
         &incoming.event,
         incoming.tool_call_id.as_deref(),
     );
-    persist_applied_semantic_progress(server_state, run_id, slot_id, incoming, &applied.outcome);
+    // A late boundary can repair the aggregate condition without advancing
+    // event order. Persist that aggregate under the same capture/write lock
+    // as an accepted boundary, rather than only refreshing its timestamp.
+    let persistence_outcome = if applied.repaired {
+        ApplyEventOutcome::Applied { changed: true }
+    } else {
+        applied.outcome
+    };
+    persist_applied_semantic_progress(server_state, run_id, slot_id, incoming, &persistence_outcome);
     if applied.outcome == ApplyEventOutcome::ObservedDead {
         return false;
     }

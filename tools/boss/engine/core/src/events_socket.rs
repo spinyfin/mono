@@ -177,6 +177,18 @@ impl IncomingHookEvent {
         transcript_path: Option<String>,
         peer_pid: Option<libc::pid_t>,
     ) -> Self {
+        Self::resolve_call(driver, event, run_id, transcript_path, peer_pid, None)
+    }
+
+    /// Resolve a call with its provider identity before ingress fan-out.
+    pub fn resolve_call(
+        driver: &dyn AgentDriver,
+        event: WorkerEvent,
+        run_id: Option<String>,
+        transcript_path: Option<String>,
+        peer_pid: Option<libc::pid_t>,
+        tool_call_id: Option<String>,
+    ) -> Self {
         let driver_resolution = DriverHookResolution {
             preceding_events: Vec::new(),
             turn_boundary: driver.turn_boundary(&event),
@@ -189,19 +201,17 @@ impl IncomingHookEvent {
             },
             skip_cached_transcript: false,
         };
-        Self {
-            connection: HookConnection {
+        Self::builder()
+            .connection(HookConnection {
                 peer_pid,
-                ingress_seq: None,
-                from_subagent: false,
-                observed_at_ms: None,
-            },
-            run_id,
-            transcript_path,
-            event,
-            tool_call_id: None,
-            driver_resolution,
-        }
+                ..HookConnection::default()
+            })
+            .maybe_run_id(run_id)
+            .maybe_transcript_path(transcript_path)
+            .event(event)
+            .maybe_tool_call_id(tool_call_id)
+            .driver_resolution(driver_resolution)
+            .build()
     }
 
     /// Expand a normalized hook batch in emission order. Internal notifications
@@ -727,12 +737,19 @@ fn decode_incoming_event(
     {
         return Err(NormalizeError::Malformed("hook batch prefixes must be notifications".into()).into());
     }
-    let mut incoming = IncomingHookEvent::resolve(driver.as_ref(), event, run_id, transcript_path, peer_pid_value)
-        .with_subagent_origin(from_subagent);
-    incoming.tool_call_id = session.as_ref().map_or_else(
+    let tool_call_id = session.as_ref().map_or_else(
         || crate::driver::hook_tool_call_id(&raw),
         |session| session.tool_call_id(&raw),
     );
+    let mut incoming = IncomingHookEvent::resolve_call(
+        driver.as_ref(),
+        event,
+        run_id,
+        transcript_path,
+        peer_pid_value,
+        tool_call_id,
+    )
+    .with_subagent_origin(from_subagent);
     incoming.driver_resolution.preceding_events = events;
     Ok(Some(incoming))
 }

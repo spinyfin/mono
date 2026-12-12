@@ -46,11 +46,20 @@ impl ServerState {
             "queued: non-interrupting wait declaration probe",
         )
         .await;
+        let state = Arc::clone(self);
+        let run = run.to_owned();
+        let item = item.to_owned();
+        tokio::spawn(async move {
+            state.dispatch_hung_probe(&run, &item, &probe_id).await;
+        });
+    }
+
+    async fn dispatch_hung_probe(self: &Arc<Self>, run: &str, item: &str, probe_id: &str) {
         let outcome = dispatch_probe_now(self, run).await;
         // Another queued probe can win this dispatch. Report this probe's own
         // receipt record, never attribute the other message's write to it.
         let record = self
-            .probe_record(&probe_id)
+            .probe_record(probe_id)
             .expect("queued probe has a lifecycle record");
         let status = if record.state.is_undeliverable() || outcome == ProbeDispatchOutcome::RequeuedAfterFailure {
             Outcome::Error
@@ -67,8 +76,7 @@ impl ServerState {
                 .as_deref()
                 .unwrap_or("queued input is not confirmed receipt; see probe-status for delivery evidence"),
         );
-        self.record_hung_probe(run, item, Some(&probe_id), status, &reason)
-            .await;
+        self.record_hung_probe(run, item, Some(probe_id), status, &reason).await;
     }
 
     async fn record_hung_probe(&self, run: &str, item: &str, probe_id: Option<&str>, outcome: Outcome, reason: &str) {
@@ -87,6 +95,8 @@ impl ServerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
     use crate::app::tests::test_server_state;
     use boss_engine_live_worker_state::semantic_progress::{
         SemanticProgressCheckpoint, SemanticToolCondition, SemanticTurnCondition,
@@ -128,6 +138,10 @@ mod tests {
             1,
             "a continuous hung episode probes only once"
         );
+        // Restart loses the snapshot but retains the warning in the DB.
+        state.hung_workers.lock().unwrap().clear();
+        state.refresh_worker_liveness().await.unwrap();
+        assert_eq!(state.pending_probe_count("run"), 1);
         let probe = state.pop_pending_probe("run").unwrap();
         assert!(probe.text.contains("propose wait"));
         assert!(!probe.interrupt);
@@ -135,11 +149,22 @@ mod tests {
             state.probe_record(&probe.probe_id).unwrap().state,
             ProbeDeliveryState::Queued
         );
-        let events = boss_dispatch_reader::read_current(&state.dispatch_event_root)
-            .unwrap()
-            .events;
-        assert!(events.iter().any(|event| event.details["action"] == "hung_wait_probe"
-            && event.details["probe_id"] == probe.probe_id
-            && event.details["reason"].as_str().unwrap().contains("NoSlotMapping")));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let events = boss_dispatch_reader::read_current(&state.dispatch_event_root)
+                    .unwrap()
+                    .events;
+                if events.iter().any(|event| {
+                    event.details["action"] == "hung_wait_probe"
+                        && event.details["probe_id"] == probe.probe_id
+                        && event.details["reason"].as_str().unwrap().contains("NoSlotMapping")
+                }) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }
