@@ -12,9 +12,11 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum ReviewSection {
     /// Nothing is left for an agent to do; only review / merge remains.
-    /// Separate from owner decisions that may coexist with failing checks.
+    /// Includes merge-intent `needs_review` ("Review before merging") cards;
+    /// owner-action text and CI facts stay on the card.
     Ready,
-    /// The owner has a review or decision to make, even if CI also fails.
+    /// An unanswered operator question; the worker cannot continue until the
+    /// owner answers. Merge-intent review-before-merging cards sit in Ready.
     Review,
     /// A revision is running or queued on the PR (the orange "in revision"
     /// badge).

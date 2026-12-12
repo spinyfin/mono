@@ -74,11 +74,14 @@ final class NavigatorKanbanOrderTests: XCTestCase {
         revising.hasInProgressRevision = true
         revising.mergeIntent = WorkMergeIntent(status: "needs_review", detail: "Review the conflict fix before merging")
         revising.reviewBlockedReason = "Review the conflict fix before merging"
-        let review = Self.makeTask(id: "owner", name: "Owner review", status: "in_review",
-                                   navigatorSection: "needs_attention", sortKey: "2", reviewSection: .review)
+        let review = Self.makeTask(id: "owner", name: "Owner question", status: "in_review",
+                                   navigatorSection: "needs_attention", sortKey: "2", reviewSection: .review,
+                                   askedAt: "2026-12-09T10:00:00Z")
         let model = NavigatorTestFixture.model([revising, review, ready])
         let sections = model.workSections(in: .review)
+        XCTAssertEqual(sections.map(\.title), ["Ready", "Review", "In Revision"])
         XCTAssertEqual(sections.first?.items.map(\.id), [ready.id])
+        XCTAssertEqual(sections.first { $0.title == "Review" }?.items.map(\.id), [review.id])
         XCTAssertEqual(sections.first { $0.title == "In Revision" }?.items.map(\.id), [revising.id])
         XCTAssertEqual(model.navigatorSections.first { $0.section == .ready }?.rows.map(\.id),
                        sections.flatMap { $0.items.map(\.id) })

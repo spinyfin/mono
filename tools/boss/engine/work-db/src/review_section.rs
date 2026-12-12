@@ -25,8 +25,11 @@ use super::{
 /// describes that fold, not a place on the board.
 ///
 /// Running or queued revisions take precedence over owner decisions and named
-/// blocks, then AI review, readiness and pending work. A card cannot be Blocked
-/// without a visible reason. Run after revision, CI, merge and status projections.
+/// blocks. Merge-intent `needs_review` ("Review before merging") is Ready, with
+/// the owner-action text and any CI facts still on the card. Unanswered
+/// operator questions keep the Review subgroup. Then named blocks, AI review,
+/// readiness and pending work. A card cannot be Blocked without a visible
+/// reason. Run after revision, CI, merge and status projections.
 pub fn classify_review_section(task: &Task) -> Option<ReviewSection> {
     if task.kind == TaskKind::Revision {
         return None;
@@ -46,8 +49,11 @@ pub fn classify_review_section(task: &Task) -> Option<ReviewSection> {
     if task.has_in_progress_revision && !task.in_revision_blocked_only {
         return Some(ReviewSection::InRevision);
     }
-    if super::review_section_reason::owner_action(task).is_some() {
+    if task.operator_question.is_some() {
         return Some(ReviewSection::Review);
+    }
+    if super::review_section_reason::owner_action(task).is_some() {
+        return Some(ReviewSection::Ready);
     }
     if super::review_section_reason::blocking_reason(task, task.ci_attempt_budget).is_some() {
         return Some(ReviewSection::Blocked);
@@ -367,7 +373,37 @@ mod tests {
             next_step: None,
             popover_title: None,
         }));
-        assert_eq!(classify_review_section(&t), Some(ReviewSection::Review));
+        assert_eq!(classify_review_section(&t), Some(ReviewSection::Ready));
+    }
+
+    fn with_operator_question(mut t: Task) -> Task {
+        t.operator_question = Some(
+            boss_protocol::OperatorQuestionView::builder()
+                .id("oq1")
+                .text("Proceed with the split?")
+                .answer_type(boss_protocol::OperatorAnswerType::YesNo)
+                .explanation("Need a decision.")
+                .asked_at("1")
+                .execution_id("exec1")
+                .build(),
+        );
+        t
+    }
+
+    #[test]
+    fn unanswered_operator_question_stays_in_review() {
+        assert_eq!(
+            classify_review_section(&with_operator_question(ready_card())),
+            Some(ReviewSection::Review)
+        );
+    }
+
+    #[test]
+    fn live_revision_outranks_operator_question() {
+        assert_eq!(
+            classify_review_section(&with_operator_question(in_revision(ready_card()))),
+            Some(ReviewSection::InRevision)
+        );
     }
 
     fn queue_rejected_conflict_state() -> Box<boss_protocol::MergeBlockingState> {
@@ -611,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn owner_review_wins_over_failed_ci_and_preserves_both_facts() {
+    fn needs_review_stays_ready_over_failed_ci_and_preserves_both_facts() {
         let mut task = with_ai_state(ready_card(), "not_reviewed");
         task.ready_for_review = false;
         task.merge_intent = Some(
@@ -633,7 +669,7 @@ mod tests {
             task.ci_attempts_used = 3;
             let budget = task.ci_attempt_budget;
             attach_review_card(&mut task, budget);
-            assert_eq!(task.review_section, Some(ReviewSection::Review));
+            assert_eq!(task.review_section, Some(ReviewSection::Ready));
             let reason = task.review_blocked_reason.as_deref().unwrap();
             assert!(reason.starts_with("Review the conflict fix before merging"));
             assert_eq!(
@@ -648,7 +684,7 @@ mod tests {
             assert_eq!(task.review_blocked_reason, reason);
             task.has_in_progress_revision = false;
             attach_review_card(&mut task, budget);
-            assert_eq!(task.review_section, Some(ReviewSection::Review));
+            assert_eq!(task.review_section, Some(ReviewSection::Ready));
         }
     }
 

@@ -81,8 +81,9 @@ enum WorkBoardGroupKey: String {
 /// headers.
 enum ReviewSection: String, CaseIterable {
     /// Nothing left for an agent to do; only review / merge remains.
+    /// Includes merge-intent "Review before merging" cards.
     case ready
-    /// Owner review or a decision is required; other failures remain visible.
+    /// An unanswered operator question; the worker cannot continue until answered.
     case review
     /// A revision is running or queued on the PR.
     case inRevision = "in_revision"

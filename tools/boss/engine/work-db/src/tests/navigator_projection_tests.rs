@@ -1028,7 +1028,7 @@ fn navigator_ready_shares_the_kanban_ready_predicate() {
     assert_eq!(row(&model, &revising).section, NavigatorSection::Backlog);
     assert_eq!(projection(&model, &revision).root_task_id, revising);
 
-    // Owner decisions belong in Review, while Navigator keeps its question attention.
+    // Unanswered operator questions stay in Review; Navigator keeps question attention.
     assert_eq!(card(&model, &asked).review_section, Some(ReviewSection::Review));
     assert_eq!(row(&model, &asked).section, NavigatorSection::NeedsAttention);
     assert_eq!(
@@ -1080,7 +1080,7 @@ fn revision_writer_outranks_owner_review_until_it_finishes() {
     update(&db, "UPDATE tasks SET status = 'in_review' WHERE id = ?1", &revision);
     let mut model = None;
     step(&db, &product, &mut model);
-    assert_eq!(card(&model, &root).review_section, Some(ReviewSection::Review));
+    assert_eq!(card(&model, &root).review_section, Some(ReviewSection::Ready));
 
     let execution = exec(&db, &revision, ExecutionKind::RevisionImplementation, "queued", None);
     for status in ["queued", "ready", "claimed", "running"] {
@@ -1115,14 +1115,14 @@ fn revision_writer_outranks_owner_review_until_it_finishes() {
     set_run(&db, &execution, "exited");
     update(&db, "UPDATE tasks SET status = 'in_review' WHERE id = ?1", &revision);
     step(&db, &product, &mut model);
-    assert_eq!(card(&model, &root).review_section, Some(ReviewSection::Review));
+    assert_eq!(card(&model, &root).review_section, Some(ReviewSection::Ready));
     assert!(actions(&model, &root).contains(&(NavigatorHumanAction::Review, root.clone())));
 
     // Automated review is not a revision writer and must not steal the subgroup.
     exec(&db, &revision, ExecutionKind::PrReview, "running", Some("running"));
     update(&db, "UPDATE tasks SET status = 'in_review' WHERE id = ?1", &revision);
     step(&db, &product, &mut model);
-    assert_eq!(card(&model, &root).review_section, Some(ReviewSection::Review));
+    assert_eq!(card(&model, &root).review_section, Some(ReviewSection::Ready));
 }
 
 /// Kanban Ready includes a deferred-conflict PR that is otherwise reviewable

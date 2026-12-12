@@ -8,12 +8,13 @@ enum BossReviewSectionCapture {
 
     static func fixtures(previousProjection: Bool = false) -> [WorkTask] {
         let examples: [(String, ReviewSection, String?)] = [
-            ("Conflict fix awaits owner review", .review, "Review the conflict fix before merging"),
-            ("Owner review and failing CI", .review, "Review the conflict fix before merging\nCI failing on mac-app-build — CI-fix budget used; grant another attempt or fix"),
+            ("Conflict fix awaits owner review", .ready, "Review the conflict fix before merging"),
+            ("Owner review and failing CI", .ready, "Review the conflict fix before merging\nCI failing on mac-app-build — CI-fix budget used; grant another attempt or fix"),
             ("CI failed", .blocked, "CI failing on mac-app-build — CI-fix budget used; grant another attempt or fix"),
             ("Merge queue rejected the change", .blocked, "Merge queue rejected due to a merge conflict — resolve the conflict, then merge again"),
             ("Revision cannot continue", .blocked, "All open revisions are blocked — unblock the revision to continue"),
             ("Waiting without a known blocker", .pending, nil),
+            ("Worker needs a decision", .review, "Answer to continue: Proceed with the split?"),
         ]
         return examples.enumerated().map { index, example in
             var task = WorkTask(
@@ -24,9 +25,9 @@ enum BossReviewSectionCapture {
             )
             // Previous projections placed review-only in Pending and every
             // other example in Blocked, without a visible card explanation.
-            task.reviewSection = previousProjection ? (index == 0 ? .pending : .blocked) : example.1
+            task.reviewSection = previousProjection && index < 2 ? .review : example.1
             task.reviewSectionReported = true
-            task.reviewBlockedReason = previousProjection ? nil : example.2
+            task.reviewBlockedReason = example.2
             task.ciRequiredState = index == 1 || index == 2 ? "fail" : "success"
             if index == 1 || index == 2 {
                 task.ciRequiredDetail = #"[{"name":"mac-app-build","conclusion":"FAILURE"}]"#
@@ -35,6 +36,12 @@ enum BossReviewSectionCapture {
             task.aiReviewState = "not_reviewed"
             if index < 2 {
                 task.mergeIntent = WorkMergeIntent(status: "needs_review", detail: "Review the conflict fix before merging")
+            }
+            if index == 6 {
+                task.operatorQuestion = OperatorQuestion(
+                    id: "oq_split", text: "Proceed with the split?", answerType: .yesNo,
+                    explanation: "Need a decision.", askedAt: "1", executionID: "exec_split"
+                )
             }
             if index == 2 { task.blockedReason = "ci_failure_exhausted" }
             if index == 3 {
@@ -73,7 +80,7 @@ enum BossReviewSectionCapture {
             Spacer(minLength: 0)
         }
         .padding(24)
-        .frame(width: 988, height: 850, alignment: .topLeading)
+        .frame(width: 1280, height: 850, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
@@ -106,7 +113,7 @@ enum BossReviewSectionCapture {
         var owner = fixtures()[0]
         owner.name = "Conflict fix needs owner review"
         owner.hasInProgressRevision = phase == "Revision running"
-        owner.reviewSection = owner.hasInProgressRevision ? .inRevision : .review
+        owner.reviewSection = owner.hasInProgressRevision ? .inRevision : .ready
         var ready = fixtures()[5]
         ready.name = "Ready to merge"
         ready.reviewSection = .ready
@@ -122,7 +129,7 @@ enum BossReviewSectionCapture {
 
     static func start(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
-        let captureWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 988, height: 850),
+        let captureWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 850),
                                      styleMask: [.titled], backing: .buffered, defer: false)
         captureWindow.contentView = NSHostingView(rootView: view())
         window = captureWindow
