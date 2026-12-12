@@ -513,7 +513,7 @@ async fn handoff_show_and_task_show_surface_background_activity_and_notes() -> R
             [&chore.id],
         )?;
         conn.execute(
-            "INSERT INTO metadata (key, value) VALUES ('bg_coordinator.notes', '- Shared test fixture needs refresh')
+            "INSERT INTO metadata (key, value) VALUES ('bg_coordinator.notes', '- gk_cli_1: Shared test fixture needs refresh')
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [],
         )?;
@@ -525,7 +525,7 @@ async fn handoff_show_and_task_show_surface_background_activity_and_notes() -> R
     assert_eq!(handoff_json["background_activity"]["authored_by"], "bg_coordinator");
     let notes = handoff_json["background_activity"]["notes"].as_str().unwrap();
     let (scratchpad, outcomes) = notes.split_once("\n\n## Engine-recorded event outcomes\n").unwrap();
-    assert_eq!(scratchpad, "- Shared test fixture needs refresh");
+    assert_eq!(scratchpad, "- gk_cli_1: Shared test fixture needs refresh");
     assert!(
         outcomes.ends_with(&format!("- gk_cli_1 ({}): re_briefed\n", chore.id)),
         "{notes}"

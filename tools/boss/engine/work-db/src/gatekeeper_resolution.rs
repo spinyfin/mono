@@ -428,7 +428,7 @@ pub const MAX_GATEKEEPER_NOTES_BYTES: usize = 8 * 1024;
 impl WorkDb {
     pub fn gatekeeper_notes(&self) -> Result<String> {
         let conn = self.connect()?;
-        crate::gatekeeper_notes::render(&conn)
+        crate::gatekeeper_notes::render(&conn, None, None)
     }
 
     /// Mirror `bg_coordinator_resume_answers` into the transactional read
@@ -506,7 +506,7 @@ impl WorkDb {
                     row.get::<_, String>(0)
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let notes = crate::gatekeeper_notes::render(&conn)?;
+            let notes = crate::gatekeeper_notes::render(&conn, product_id, work_item_id)?;
             let owner_pending_count = owner_pending_count(&conn, product_id, work_item_id)?;
             (ids, notes, owner_pending_count)
         };
@@ -532,14 +532,7 @@ impl WorkDb {
         if !credential_ok {
             return Err(refuse(Refusal::Scope, "Notes require the current session credential."));
         }
-        if body.contains(crate::gatekeeper_notes::OUTCOMES_HEADER)
-            || body.contains("## Engine annotations on model-authored notes")
-        {
-            return Err(refuse(
-                Refusal::Scope,
-                "Write only the model-authored scratchpad; engine outcomes and annotations are read-only.",
-            ));
-        }
+        let body = crate::gatekeeper_notes::scratchpad(body);
         if body.len() > MAX_GATEKEEPER_NOTES_BYTES {
             return Err(refuse(Refusal::Scope, "Notes are at most 8 KiB."));
         }
