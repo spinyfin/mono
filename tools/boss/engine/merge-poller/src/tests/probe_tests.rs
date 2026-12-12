@@ -1036,6 +1036,10 @@ fn combined_state_lookup_propagates_rate_limit_and_swallows_other_errors() {
         None
     );
     assert_eq!(
+        combined_state_lookup_outcome(Err(crate::probe_budget::PROBE_DEADLINE_EXHAUSTED.to_owned())).unwrap(),
+        None
+    );
+    assert_eq!(
         combined_state_lookup_outcome(Ok(Some("pending".into())))
             .unwrap()
             .as_deref(),

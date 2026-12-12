@@ -117,16 +117,13 @@ async fn combined_status_deadline_preserves_completed_siblings_and_trace() {
     };
     let results = bounded.probe_batch(&urls()[..2]).await;
     assert!(results[&urls()[0]].is_ok());
-    let open = results[&urls()[1]]
-        .as_ref()
-        .expect("a deadline on commit-status lookup must not drop mergeability, review, or labels");
-    assert!(matches!(
-        open.state,
-        PrLifecycleState::Open(OpenPrStatus {
-            ci: OpenPrCiStatus::Clean,
-            ..
-        })
-    ));
+    assert!(results[&urls()[1]].is_err());
+    assert!(
+        results[&urls()[1]]
+            .as_ref()
+            .unwrap_err()
+            .contains("probe deadline exhausted")
+    );
     let timing = state.trace.timings();
     let combined = &timing.probe_work["probe_combined_status"];
     assert_eq!(combined.attempted, 1);
@@ -180,20 +177,14 @@ async fn successful_batches_preserve_terminal_tail_and_rotate_deferred_status_ca
             PrLifecycleState::Merged
         ));
         assert!(results[&urls()[3]].is_ok(), "populated rollup survives deadline");
-        assert!(
-            results[&urls()[0]].is_ok(),
-            "a deadline on commit-status lookup must not drop the rest of the probe"
-        );
-        assert!(
-            results[&urls()[1]].is_ok(),
-            "a deadline on commit-status lookup must not drop the rest of the probe"
-        );
+        assert!(results[&urls()[0]].is_err());
+        assert!(results[&urls()[1]].is_err());
         let next = state.probe_order.lock().unwrap().order(&urls());
         assert_eq!(next[0], urls()[2], "known terminal stays first");
         assert_eq!(
             next[1],
             urls()[if pass % 2 == 0 { 1 } else { 0 }],
-            "unstarted status call leads open work even when the rest of the probe succeeded"
+            "unstarted status call leads open work"
         );
     }
     assert_eq!(
@@ -204,6 +195,34 @@ async fn successful_batches_preserve_terminal_tail_and_rotate_deferred_status_ca
             "repos/foo/bar/commits/head-1/status",
         ]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn combined_status_transport_failure_keeps_probe_ok() {
+    let probe = probe_with(Arc::new(|args| {
+        Box::pin(async move {
+            if args.get(1).is_some_and(|arg| arg == "graphql") {
+                return output(
+                    true,
+                    serde_json::json!({"data": {"repo0": {
+                        "pr0": {"state":"OPEN", "headRefOid":"head", "commits":{"nodes":[{"commit":{"oid":"head"}}]}}
+                    }}}),
+                );
+            }
+            Err(std::io::Error::other("connection reset"))
+        })
+    }));
+    let state = PassState::default();
+    let bounded = PassProbe {
+        inner: &probe,
+        state: &state,
+        pass_end: None,
+    };
+    let results = bounded.probe_batch(&urls()[..1]).await;
+    let open = results[&urls()[0]]
+        .as_ref()
+        .expect("a transport failure on commit-status lookup must not drop mergeability, review, or labels");
+    assert!(matches!(open.state, PrLifecycleState::Open(_)));
 }
 
 #[tokio::test]

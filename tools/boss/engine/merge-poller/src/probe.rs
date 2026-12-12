@@ -445,7 +445,7 @@ impl CommandMergeProbe {
                                 continue;
                             }
                             if tokio::time::Instant::now() >= deadline {
-                                let msg = "probe deadline exhausted; retrying next pass".to_owned();
+                                let msg = crate::probe_budget::PROBE_DEADLINE_EXHAUSTED.to_owned();
                                 out.extend(chunk.iter().map(|url| (url.clone(), Err(msg.clone()))));
                                 continue;
                             }
@@ -756,6 +756,10 @@ impl CommandMergeProbe {
                 }
                 Err(err) if crate::poll_metrics::is_rate_limit_error(&err) => {
                     out.insert(url.clone(), Err(err));
+                }
+                Err(err) if crate::probe_budget::is_deadline_error(&err) => {
+                    out.insert(url.clone(), Err(err));
+                    continue;
                 }
                 Err(err) => {
                     // Keep mergeability, review, and labels. Do not stamp
@@ -1088,10 +1092,12 @@ impl CommandMergeProbe {
     /// `failure` / `error`) from GitHub's REST endpoint and returns it as
     /// a lowercase string. Returns `Ok(None)` when the rollup is non-empty
     /// (the caller should rely on rollup data in that case) or when the
-    /// commit has zero recorded statuses. Transport and HTTP failures are
-    /// returned as `Err`; callers keep only rate-limit errors and treat
-    /// every other failure as absent combined state so mergeability and
-    /// review still land.
+    /// commit has zero recorded statuses. Transport, HTTP, rate-limit, and
+    /// probe-deadline failures are returned as `Err`. The batched caller
+    /// keeps rate-limit and deadline errors and treats transport/HTTP
+    /// failures as absent combined state so mergeability and review still
+    /// land. The CLI path ([`combined_state_lookup_outcome`]) still treats
+    /// every non-rate-limit failure as absent combined state.
     ///
     /// This is the one sub-signal in the probe fetched over REST rather
     /// than GraphQL, so it's the one that can use a conditional request:
@@ -1119,7 +1125,7 @@ impl CommandMergeProbe {
             return Ok(None);
         };
         if tokio::time::Instant::now() >= deadline {
-            return Err("probe deadline exhausted; retrying next pass".to_owned());
+            return Err(crate::probe_budget::PROBE_DEADLINE_EXHAUSTED.to_owned());
         }
 
         let cached_etag = self

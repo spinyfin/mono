@@ -276,11 +276,20 @@ impl Drop for Measurement {
     }
 }
 
+/// Returned by [`bounded`] when the pass budget is already gone or the
+/// future does not finish in time. Batched commit-status lookup treats
+/// this as `Err` so an empty rollup is not classified as Clean.
+pub(crate) const PROBE_DEADLINE_EXHAUSTED: &str = "probe deadline exhausted; retrying next pass";
+
+pub(crate) fn is_deadline_error(err: &str) -> bool {
+    err.contains(PROBE_DEADLINE_EXHAUSTED)
+}
+
 pub(crate) async fn bounded<T>(deadline: Instant, work: impl Future<Output = T>) -> std::result::Result<T, String> {
     if Instant::now() >= deadline {
-        return Err("probe deadline exhausted; retrying next pass".to_owned());
+        return Err(PROBE_DEADLINE_EXHAUSTED.to_owned());
     }
     tokio::time::timeout_at(deadline, work)
         .await
-        .map_err(|_| "probe deadline exhausted; retrying next pass".to_owned())
+        .map_err(|_| PROBE_DEADLINE_EXHAUSTED.to_owned())
 }
