@@ -460,15 +460,42 @@ enum BossCardStatusCapture {
         ]
     }
 
+    /// Real popovers fed the engine's legacy or capability-verified queue URL projection.
+    private static func queueCapabilityFixtures(legacy: Bool) -> [(String, WorkCardSnapshot)] {
+        [("spinyfin/mono", true), ("brianduff/isse", false)].map { repo, hasQueue in
+            var task = WorkTask(
+                id: repo, productID: "fixture", projectID: "project", kind: "chore",
+                name: "Merge requested", description: "", status: "in_review", priority: "medium", ordinal: 0,
+                prURL: "https://github.com/\(repo)/pull/291", deletedAt: nil,
+                createdAt: "2026-12-12T12:00:00Z", updatedAt: "2026-12-12T12:00:00Z"
+            )
+            task.ciRequiredState = "success"
+            task.prMergeableState = "mergeable"
+            task.aiReviewState = "reviewed_all_clear"
+            task.reviewRequiredState = "approved"
+            task.mergeIntent = WorkMergeIntent(status: "active")
+            if legacy || hasQueue {
+                task.mergeQueueDetail = #"{"source":"github","queue_url":"https://github.com/\#(repo)/queue/main"}"#
+            }
+            return ("\(repo) — \(hasQueue ? "merge queue enabled" : "no merge queue")",
+                    WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(
+                        column: .review, projectName: repo, showsMergeWhenReady: true
+                    )))
+        }
+    }
+
     static func startMergePopover(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let blockerState = CommandLine.arguments.first { $0.hasPrefix("--capture-ended-blocker=") }
             .map { String($0.dropFirst("--capture-ended-blocker=".count)) }
-        let items = mergePopoverFixtures().filter { heading, _ in
+        let capabilityState = CommandLine.arguments.first { $0.hasPrefix("--capture-queue-capability=") }
+            .map { String($0.dropFirst("--capture-queue-capability=".count)) }
+        let fixtures = capabilityState.map { queueCapabilityFixtures(legacy: $0 == "before") } ?? mergePopoverFixtures()
+        let items = fixtures.filter { heading, _ in
             guard let blockerState else { return true }
             return heading == (blockerState == "resolved" ? "Blocker resolved" : "Blocker still present")
         }
-        let captureHeight: CGFloat = blockerState == nil ? 3800 : 430
+        let captureHeight: CGFloat = capabilityState != nil ? 620 : blockerState == nil ? 3800 : 430
         let mergeActions = WorkMergeActionHandlers(startReview: {}, requestMerge: {})
         let view = VStack(alignment: .leading, spacing: 18) {
             Text("Kanban card & Merge status popover review states").font(.title2.bold())
@@ -491,7 +518,7 @@ enum BossCardStatusCapture {
                                 )
                         )
                         .padding(.top, 20)
-                    if index == 6 || mergeStatus.mergeAction == .requestMerge {
+                    if capabilityState == nil && (index == 6 || mergeStatus.mergeAction == .requestMerge) {
                         WorkCardStatusPopoverContent(
                             status: mergeStatus, detailsExpanded: true,
                             mergeActions: mergeActions, confirmingMergeRequest: true

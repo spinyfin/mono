@@ -560,6 +560,7 @@ pub fn probe_with_queue_fields(
         .state(PrLifecycleState::Open(OpenPrStatus::clean()))
         .labels(Vec::new())
         .review(PrReviewState::Unknown)
+        .github_merge_queue_available(true)
         .in_merge_queue(in_merge_queue)
         .maybe_merge_queue_entry_state(merge_queue_entry_state.map(str::to_owned))
         .maybe_merge_queue_position(merge_queue_position)
@@ -707,3 +708,7 @@ mod unmergeable_reaction_tests;
 
 #[cfg(test)]
 mod probe_budget_tests;
+
+#[cfg(test)]
+#[path = "tests/queue_capability_tests.rs"]
+mod queue_capability_tests;

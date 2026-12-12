@@ -49,6 +49,9 @@ pub struct PrLifecycleProbe {
     /// conflict-resolution attempt row (`base_branch` column); `None`
     /// when GitHub didn't report it.
     pub base_ref_name: Option<String>,
+    /// Whether GitHub reports a merge queue for this repository and base branch.
+    /// Unknown on lookup failure; auto-merge alone does not establish queue support.
+    pub github_merge_queue_available: Option<bool>,
     /// Refusal from checking the observed base against GitHub's default branch.
     /// Production probes always check, including when metadata is missing.
     pub base_branch_error: Option<String>,

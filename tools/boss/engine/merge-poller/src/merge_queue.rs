@@ -639,6 +639,13 @@ pub(crate) fn trunk_merge_queue_url_from_details_url(details_url: &str) -> Optio
     Some(trimmed.to_owned())
 }
 
+/// A queue URL is evidence-backed; auto-merge can also be enabled without a queue.
+pub fn verified_github_merge_queue_url(probe: &PrLifecycleProbe) -> Option<String> {
+    (probe.in_merge_queue || probe.github_merge_queue_available == Some(true))
+        .then(|| github_merge_queue_url(&probe.url, probe.base_ref_name.as_deref()))
+        .flatten()
+}
+
 /// Build the `merge_queue_detail` JSON blob (`{"position", "state",
 /// "enqueued_at", "section_order"}`) from a probe's merge-queue and
 /// auto-merge sub-state. Returns `None` when the probe is in neither state
@@ -665,7 +672,7 @@ pub(crate) fn merge_queue_detail_json(probe: &PrLifecycleProbe) -> Option<String
     } else {
         return None;
     };
-    let queue_url = github_merge_queue_url(&probe.url, probe.base_ref_name.as_deref());
+    let queue_url = verified_github_merge_queue_url(probe);
     serde_json::to_string(&serde_json::json!({
         "source": "github",
         "position": probe.merge_queue_position,
@@ -840,7 +847,7 @@ pub(crate) async fn attach_github_queue_url(
     publisher: &dyn ExecutionPublisher,
     product_id: &str,
     work_item_id: &str,
-    queue_url: &str,
+    queue_url: Option<&str>,
 ) {
     let Ok(Some(raw)) = work_db.get_task_merge_queue_detail(work_item_id) else {
         return;
@@ -854,13 +861,13 @@ pub(crate) async fn attach_github_queue_url(
         None | Some("github") => {}
         Some(_) => return,
     }
-    if obj.get("queue_url").and_then(|v| v.as_str()) == Some(queue_url)
+    if obj.get("queue_url").and_then(|v| v.as_str()) == queue_url
         && obj.get("source").and_then(|v| v.as_str()) == Some("github")
     {
         return;
     }
     obj.insert("source".to_owned(), serde_json::Value::String("github".to_owned()));
-    obj.insert("queue_url".to_owned(), serde_json::Value::String(queue_url.to_owned()));
+    obj.insert("queue_url".to_owned(), serde_json::json!(queue_url));
     let Ok(updated) = serde_json::to_string(&obj) else {
         return;
     };
