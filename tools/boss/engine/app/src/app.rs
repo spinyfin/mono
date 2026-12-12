@@ -1457,6 +1457,9 @@ impl ServerState {
             feature_flags.is_enabled(boss_work_db::DRIVER_CREDENTIAL_AVAILABILITY_FLAG),
         )?;
         work_db.set_review_skip_settlement(feature_flags.is_enabled("review_skip_settlement"))?;
+        work_db.set_bg_coordinator_resume_answers(
+            feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_RESUME_ANSWERS_FLAG),
+        )?;
         publisher_impl.set_feature_flags(feature_flags.clone());
         let feature_flags_for_handler = feature_flags.clone();
         let feature_flags_for_state = feature_flags.clone();

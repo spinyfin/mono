@@ -310,6 +310,121 @@ async fn owner_dispositions_and_file_count_approvals_remain_human_only_while_eva
     }
 }
 
+fn verbs_exhausted_card() -> Value {
+    json!({
+        "kind": "multiple_choice",
+        "choices": ["Rebase and fix findings", "Hold this work", "Drop this review pass"],
+        "options": [
+            {"label": "Rebase and fix findings", "disposition": "resume"},
+            {"label": "Hold this work", "disposition": "park"},
+            {"label": "Drop this review pass", "disposition": "archive"}
+        ]
+    })
+}
+
+fn enable_resume_answers(state: &ServerState) {
+    state
+        .feature_flags
+        .set(boss_feature_flags::BG_COORDINATOR_RESUME_ANSWERS_FLAG, true)
+        .unwrap();
+    state.work_db.set_bg_coordinator_resume_answers(true).unwrap();
+}
+
+#[tokio::test]
+async fn resume_answers_stay_forwarded_while_the_flag_is_off() {
+    let (state, _dir, item) = fixture();
+    question(&state, &item, verbs_exhausted_card());
+    let before = snapshot(&state);
+    let reply = request(
+        &state,
+        resolution(
+            json!({"outcome": "answer", "answer": {"kind": "multiple_choice", "value": "Rebase and fix findings"}}),
+        ),
+    )
+    .await;
+    assert_eq!(reply["reason"], "human_only", "{reply}");
+    assert_eq!(snapshot(&state), before);
+}
+
+#[tokio::test]
+async fn resume_type_answer_is_accepted_and_the_work_re_dispatches() {
+    let (state, _dir, item) = fixture();
+    enable_resume_answers(&state);
+    question(&state, &item, verbs_exhausted_card());
+    let asking = state
+        .work_db
+        .get_gatekeeper_event("gk_test")
+        .unwrap()
+        .unwrap()
+        .execution_id;
+    // Verbs-exhausted cards are raised by a progression run. Resume must
+    // re-dispatch an ordinary worker instead of restoring the stuck
+    // progression state.
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET kind = 'progression' WHERE id = ?1",
+            [&asking],
+        )
+        .unwrap();
+    let reply = request(
+        &state,
+        resolution(
+            json!({"outcome": "answer", "answer": {"kind": "multiple_choice", "value": "Rebase and fix findings"}}),
+        ),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_event", "{reply}");
+    assert_eq!(reply["detail"]["event"]["disposition"], "answered", "{reply}");
+    let stored = state.work_db.list_operator_questions(&item.id).unwrap();
+    assert_eq!(stored[0].status, boss_protocol::OperatorQuestionStatus::Answered);
+    let WorkItem::Chore(updated) = state.work_db.get_work_item(&item.id).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(updated.status, boss_protocol::TaskStatus::Todo);
+    assert!(updated.autostart);
+    let execs = state.work_db.list_executions(Some(&item.id)).unwrap();
+    assert!(
+        execs
+            .iter()
+            .any(|execution| { execution.id != asking && !execution.status.is_terminal() }),
+        "resume-type answer must queue a continuation: {execs:?}"
+    );
+}
+
+#[tokio::test]
+async fn park_archive_and_discard_answers_stay_human_only_with_the_flag_on() {
+    for (answer_type, choice) in [
+        (verbs_exhausted_card(), "Hold this work"),
+        (verbs_exhausted_card(), "Drop this review pass"),
+        (
+            json!({
+                "kind": "multiple_choice",
+                "choices": ["Keep going", "Drop this revision"],
+                "options": [
+                    {"label": "Keep going", "disposition": "resume"},
+                    {"label": "Drop this revision", "disposition": "archive_revision", "target": "task_discard"}
+                ]
+            }),
+            "Drop this revision",
+        ),
+    ] {
+        let (state, _dir, item) = fixture();
+        enable_resume_answers(&state);
+        question(&state, &item, answer_type);
+        let before = snapshot(&state);
+        let reply = request(
+            &state,
+            resolution(json!({"outcome": "answer", "answer": {"kind": "multiple_choice", "value": choice}})),
+        )
+        .await;
+        assert_eq!(reply["reason"], "human_only", "{choice}: {reply}");
+        assert_eq!(snapshot(&state), before, "{choice}");
+    }
+}
+
 #[tokio::test]
 async fn notes_require_session_secret_and_digest_never_returns_it() {
     let (state, _dir, _) = fixture();

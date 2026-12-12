@@ -1241,7 +1241,7 @@ pub(super) fn apply_item_answer_in_tx(
                 &block,
                 RestartOptions::new(ctx.now, suppress_start)
                     .with_background_admission(ctx.background_admission)
-                    .with_resume_by_disposition(resume_by_disposition && !suppress_start),
+                    .with_resume_by_disposition(resume_by_disposition),
                 attribution,
             )?;
             effect.minted_execution = restart.minted;

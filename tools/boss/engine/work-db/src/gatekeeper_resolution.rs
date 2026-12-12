@@ -2,10 +2,54 @@
 use super::*;
 use crate::gatekeeper_guard::{ACTOR, GatekeeperBinding, check_autostart, refuse, scoped_task};
 use boss_protocol::{
-    Attention, AttentionGroup, GatekeeperActionKind as Kind, GatekeeperDigest, GatekeeperDisposition as Disposition,
-    GatekeeperEventDetail, GatekeeperFollowupAction, GatekeeperRefusal as Refusal, GatekeeperResolution,
-    GatekeeperTriggerKind, OperatorAnswer, OperatorAnswerType, OperatorQuestion, OperatorQuestionStatus,
+    Attention, AttentionGroup, ChoiceDisposition, ChoiceDispositionEffect, GatekeeperActionKind as Kind,
+    GatekeeperDigest, GatekeeperDisposition as Disposition, GatekeeperEventDetail, GatekeeperFollowupAction,
+    GatekeeperRefusal as Refusal, GatekeeperResolution, GatekeeperTriggerKind, OperatorAnswer, OperatorAnswerType,
+    OperatorQuestion, OperatorQuestionStatus,
 };
+
+/// Metadata / feature-flag key mirrored from `bg_coordinator_resume_answers`.
+pub const BG_COORDINATOR_RESUME_ANSWERS_FLAG: &str = "bg_coordinator_resume_answers";
+
+fn resume_answers_enabled(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [BG_COORDINATOR_RESUME_ANSWERS_FLAG],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() == Some("true"))
+}
+
+/// Whether a background-coordinator `--answer` on this card is still
+/// human-only because of owner dispositions.
+///
+/// With `bg_coordinator_resume_answers` off, any card that *offers* a
+/// non-resume option is refused (the behaviour introduced in mono#4252).
+/// With the flag on, only the *chosen* option's effect class matters:
+/// resume-type answers (rebase and fix, retry, continue) are allowed;
+/// park, archive, and discard stay refused.
+fn owner_disposition_requires_human(
+    conn: &Connection,
+    answer_type: &OperatorAnswerType,
+    answer: &OperatorAnswer,
+) -> Result<bool> {
+    let OperatorAnswerType::MultipleChoice { options, .. } = answer_type else {
+        return Ok(false);
+    };
+    if !resume_answers_enabled(conn)? {
+        return Ok(options
+            .iter()
+            .any(|option| option.disposition != ChoiceDisposition::Resume));
+    }
+    Ok(match answer {
+        OperatorAnswer::MultipleChoice { value } => answer_type
+            .choice_disposition(value)
+            .is_some_and(|disposition| disposition.effect() == ChoiceDispositionEffect::OwnerOnly),
+        _ => false,
+    })
+}
 
 /// Result of one background-coordinator follow-up triage action (`accept`,
 /// `reject`, or `forward`) so the RPC handler can publish live attention-group
@@ -270,6 +314,18 @@ pub const MAX_GATEKEEPER_NOTES_BYTES: usize = 8 * 1024;
 impl WorkDb {
     pub fn gatekeeper_notes(&self) -> Result<String> {
         Ok(self.get_metadata(BG_COORDINATOR_NOTES_KEY)?.unwrap_or_default())
+    }
+
+    /// Mirror `bg_coordinator_resume_answers` into the transactional read
+    /// model. Missing metadata keeps the flag off (current forwarding behaviour).
+    pub fn set_bg_coordinator_resume_answers(&self, enabled: bool) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![BG_COORDINATOR_RESUME_ANSWERS_FLAG, enabled.to_string()],
+        )?;
+        Ok(())
     }
 
     pub fn gatekeeper_event_detail(&self, event_id: &str) -> Result<GatekeeperEventDetail> {
@@ -915,7 +971,7 @@ impl WorkDb {
                     });
                     if answer_type.file_count_bypass().is_some() || record.complete_item_on_yes
                         || (matches!(answer_type, OperatorAnswerType::PerItemChoice { .. }) && !scope_card)
-                        || matches!(answer_type, OperatorAnswerType::MultipleChoice { options, .. } if options.iter().any(|o| o.disposition != boss_protocol::ChoiceDisposition::Resume)) {
+                        || owner_disposition_requires_human(tx, answer_type, &answer)? {
                         return Err(refuse(Refusal::HumanOnly, "Bypasses and owner dispositions require the human."));
                     }
                     if let Some(proposal) = event.proposal_id.as_deref()
