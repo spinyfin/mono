@@ -710,9 +710,12 @@ async fn background_notes_and_actions_surface_in_interactive_reads_without_touch
             !reply.to_string().contains("bg-gen-secret"),
             "notes credential must never leak in reads: {reply}"
         );
-        assert_eq!(
-            reply["payload"]["digest"]["notes"],
-            "- Two workers hit missing Bazel rule in shared_lib"
+        let notes = reply["payload"]["digest"]["notes"].as_str().unwrap();
+        let (scratchpad, outcomes) = notes.split_once("\n\n## Engine-recorded event outcomes\n").unwrap();
+        assert_eq!(scratchpad, "- Two workers hit missing Bazel rule in shared_lib");
+        assert!(
+            outcomes.ends_with(&format!("- gk_sync ({}): answered\n", asking.id)),
+            "{notes}"
         );
     }
     // Global, asking item, and created prerequisite all see gk_sync; unrelated item does not.

@@ -269,7 +269,8 @@ pub const MAX_GATEKEEPER_NOTES_BYTES: usize = 8 * 1024;
 
 impl WorkDb {
     pub fn gatekeeper_notes(&self) -> Result<String> {
-        Ok(self.get_metadata(BG_COORDINATOR_NOTES_KEY)?.unwrap_or_default())
+        let conn = self.connect()?;
+        crate::gatekeeper_notes::render(&conn)
     }
 
     pub fn gatekeeper_event_detail(&self, event_id: &str) -> Result<GatekeeperEventDetail> {
@@ -335,14 +336,7 @@ impl WorkDb {
                     row.get::<_, String>(0)
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let notes = conn
-                .query_row(
-                    "SELECT value FROM metadata WHERE key = ?1",
-                    [BG_COORDINATOR_NOTES_KEY],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .unwrap_or_default();
+            let notes = crate::gatekeeper_notes::render(&conn)?;
             (ids, notes)
         };
         let events = ids
@@ -366,6 +360,14 @@ impl WorkDb {
         if !credential_ok {
             return Err(refuse(Refusal::Scope, "Notes require the current session credential."));
         }
+        if body.contains(crate::gatekeeper_notes::OUTCOMES_HEADER)
+            || body.contains("## Engine annotations on model-authored notes")
+        {
+            return Err(refuse(
+                Refusal::Scope,
+                "Write only the model-authored scratchpad; engine outcomes and annotations are read-only.",
+            ));
+        }
         if body.len() > MAX_GATEKEEPER_NOTES_BYTES {
             return Err(refuse(Refusal::Scope, "Notes are at most 8 KiB."));
         }
@@ -376,6 +378,7 @@ impl WorkDb {
                     "CI judgement turns allow only their single resolution action.",
                 ));
             }
+            crate::gatekeeper_notes::record_sources(tx, &event.id, body)?;
             tx.execute(
                 "INSERT INTO metadata (key, value) VALUES (?1, ?2)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",

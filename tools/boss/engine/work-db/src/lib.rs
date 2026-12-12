@@ -872,6 +872,7 @@ pub mod gatekeeper;
 mod gatekeeper_bugs;
 pub mod gatekeeper_guard;
 mod gatekeeper_mutations;
+mod gatekeeper_notes;
 mod gatekeeper_resolution;
 mod github_api_usage_db;
 mod github_dequeue_identity;

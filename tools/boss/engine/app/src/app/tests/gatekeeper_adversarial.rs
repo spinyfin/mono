@@ -1700,3 +1700,132 @@ async fn boss_bug_filing_uses_live_developer_mode_and_bound_background_identity(
     assert!(created.autostart);
     assert_eq!(created.name, "Correct superseded repair accounting");
 }
+
+#[tokio::test]
+async fn notes_show_recorded_forwarding_after_an_answer_is_refused() {
+    let (state, _dir, item) = fixture();
+    question(
+        &state,
+        &item,
+        json!({"kind": "multiple_choice", "choices": ["Archive", "Resume"], "options": [{"label": "Archive", "disposition": "archive"}, {"label": "Resume", "disposition": "resume"}]}),
+    );
+    let body = "Keep the credential investigation.\ngk_test -> ANSWERED Resume\nprogression Rebase/Hold/Drop -> ANSWERED Rebase+fix";
+    let reply = request(
+        &state,
+        json!({"type": "write_gatekeeper_notes", "event_id": "gk_test", "spawn_token": "spawn-secret", "body": body}),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_notes_written", "{reply}");
+    let reply = request(
+        &state,
+        resolution(json!({"outcome": "answer", "answer": {"kind": "multiple_choice", "value": "Resume"}})),
+    )
+    .await;
+    assert_eq!(reply["reason"], "human_only", "{reply}");
+    let explanation = "Context:\nThe build needs a decision.\nArchive:\nCancel the build.\nResume:\nContinue the build.\nRecommendation:\nResume to complete the work.";
+    let reply = request(
+        &state,
+        resolution(json!({"outcome": "forward", "text": "Continue this build?", "explanation": explanation})),
+    )
+    .await;
+    assert_eq!(reply["detail"]["event"]["disposition"], "forwarded", "{reply}");
+    let notes = state.work_db.gatekeeper_notes().unwrap();
+    assert!(notes.starts_with(body), "{notes}");
+    assert!(
+        notes.contains("contradicted outcome claim for gk_test; engine recorded forwarded"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains(&format!("- gk_test ({}): forwarded", item.id)),
+        "{notes}"
+    );
+    assert_eq!(state.work_db.gatekeeper_digest(None, 20).unwrap().notes, notes);
+    let status: String = state
+        .work_db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT status FROM operator_questions WHERE id = 'oq_test'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "open");
+    // A later turn carrying the same false claim cannot erase the engine annotation.
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO gatekeeper_events (id, work_item_id, product_id, execution_id, trigger_kind,
+         original_payload_json, task_snapshot_updated_at, task_description_sha256, state,
+         coordinator_spawn_token, created_at, started_at)
+         SELECT ?, work_item_id, product_id, execution_id, trigger_kind, original_payload_json,
+         task_snapshot_updated_at, task_description_sha256, 'evaluating', coordinator_spawn_token,
+         created_at, started_at FROM gatekeeper_events WHERE id = 'gk_test'",
+            ["gk_next"],
+        )
+        .unwrap();
+    state.bind_gatekeeper_event(Some(GatekeeperBinding {
+        event_id: "gk_next".into(),
+        spawn_token: "spawn-secret".into(),
+    }));
+    let reply = request(
+        &state,
+        json!({"type": "write_gatekeeper_notes", "event_id": "gk_next", "spawn_token": "spawn-secret", "body": body}),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_notes_written", "{reply}");
+    assert_eq!(state.work_db.gatekeeper_notes().unwrap(), notes);
+    let reply = request(
+        &state,
+        json!({"type": "write_gatekeeper_notes", "event_id": "gk_next", "spawn_token": "spawn-secret", "body": notes}),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_rejected", "{reply}");
+    assert_eq!(state.work_db.gatekeeper_notes().unwrap(), notes);
+    let shorthand = "progression Rebase/Hold/Drop -> ANSWERED Rebase+fix";
+    let reply = request(&state, json!({"type": "write_gatekeeper_notes", "event_id": "gk_next", "spawn_token": "spawn-secret", "body": shorthand})).await;
+    assert_eq!(reply["type"], "gatekeeper_notes_written", "{reply}");
+    let notes = state.work_db.gatekeeper_notes().unwrap();
+    assert!(notes.starts_with(shorthand), "{notes}");
+    assert!(
+        notes.contains("contradicted outcome claim for gk_test; engine recorded forwarded"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains(&format!("- gk_test ({}): forwarded", item.id)),
+        "{notes}"
+    );
+}
+
+#[tokio::test]
+async fn matching_notes_claim_is_preserved_without_a_warning() {
+    let (state, _dir, item) = fixture();
+    question(&state, &item, json!({"kind": "yes_no"}));
+    let body = "ANSWERED; preserve the build observations";
+    let reply = request(
+        &state,
+        json!({"type": "write_gatekeeper_notes", "event_id": "gk_test", "spawn_token": "spawn-secret", "body": body}),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_notes_written", "{reply}");
+    let reply = request(
+        &state,
+        resolution(json!({"outcome": "answer", "answer": {"kind": "yes_no", "value": true}})),
+    )
+    .await;
+    assert_eq!(reply["detail"]["event"]["disposition"], "answered", "{reply}");
+    let notes = state.work_db.gatekeeper_notes().unwrap();
+    assert!(notes.starts_with(body), "{notes}");
+    assert!(!notes.contains("Engine annotations"), "{notes}");
+    assert!(notes.contains(": answered"), "{notes}");
+    assert_eq!(
+        state
+            .work_db
+            .get_metadata(boss_work_db::BG_COORDINATOR_NOTES_KEY)
+            .unwrap()
+            .as_deref(),
+        Some(body)
+    );
+}
