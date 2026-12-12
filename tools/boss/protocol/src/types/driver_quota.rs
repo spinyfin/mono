@@ -102,13 +102,14 @@ pub struct DriverQuotaLimit {
     pub id: String,
     pub label: String,
     pub model_group: Option<String>,
-    /// True for the window the provider parser selected as this reading's
-    /// summary. For providers that report a whole-plan weekly allowance this
-    /// is the allowance that covers every model; it is a provider-derived
-    /// mark, never inferred from the label or from a missing model group.
+    /// Compatibility headline selected by the parser, independent of model scope.
     #[serde(default)]
     #[builder(default)]
     pub is_summary: bool,
+    /// Provider-derived mark that this allowance covers all models for the driver.
+    #[serde(default)]
+    #[builder(default)]
+    pub covers_all_models: bool,
     /// False for a group that Boss does not dispatch through this driver.
     pub applies_to_dispatch: bool,
     pub used_percent: f64,
@@ -313,12 +314,10 @@ pub struct DriverQuotaHistoryInterval {
     /// Optional model group from [`DriverQuotaLimit::model_group`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_group: Option<String>,
-    /// True when the underlying allowance was the provider parser's summary
-    /// window for the reading. Carries the provider-derived all-models mark
-    /// through history into the stored calibration.
+    /// Provider-derived all-models mark carried from the stored allowance.
     #[serde(default)]
     #[builder(default)]
-    pub is_summary: bool,
+    pub covers_all_models: bool,
     /// The provider window reset between the two readings; no delta is meaningful.
     #[serde(default)]
     #[builder(default)]

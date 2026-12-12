@@ -43,6 +43,7 @@ pub(crate) fn claude(report: &str, now: i64) -> DriverQuotaOutcome {
                 .id(label)
                 .label(label)
                 .maybe_model_group(group.map(str::to_owned))
+                .covers_all_models(group.is_some_and(|g| g.eq_ignore_ascii_case("all models")))
                 // Only the default Sonnet/Opus table gates driver-wide routing.
                 .applies_to_dispatch(group.is_none_or(|g| {
                     let group = g.to_ascii_lowercase();
@@ -140,6 +141,7 @@ fn codex_windows(
             .label(slot)
             .maybe_model_group(group_label.map(str::to_owned))
             .applies_to_dispatch(applies)
+            .covers_all_models(applies)
             .used_percent(used)
             .window(DriverQuotaWindow::from_minutes(minutes))
             .maybe_resets_at_epoch_s(reset)
@@ -169,6 +171,7 @@ fn codex_windows(
             .label("Individual spending limit")
             .maybe_model_group(group_label.map(str::to_owned))
             .applies_to_dispatch(applies)
+            .covers_all_models(applies)
             .used_percent(100.0 - remaining)
             .window(DriverQuotaWindow::Other { minutes: 0 })
             .resets_at_epoch_s(reset)
@@ -218,11 +221,40 @@ mod tests {
             vec![false, true, false, false],
             "the all-models week is the provider-selected summary"
         );
+        assert!(reading.windows[1].covers_all_models);
+        assert!(!reading.windows[2].covers_all_models);
         assert!(
             !reading
                 .windows
                 .iter()
                 .any(|w| w.applies_to_dispatch && w.exhausted_at(100))
+        );
+    }
+
+    #[test]
+    fn codex_weekly_plan_scope_is_independent_of_summary() {
+        let DriverQuotaOutcome::Reading(reading) = codex(&serde_json::json!({
+            "rateLimits": {
+                "primary": {"usedPercent": 5, "windowDurationMins": 300},
+                "secondary": {"usedPercent": 10, "windowDurationMins": 10080}
+            },
+            "rateLimitsByLimitId": {
+                "other": {"secondary": {"usedPercent": 20, "windowDurationMins": 10080}}
+            }
+        })) else {
+            panic!("expected reading")
+        };
+        let weekly = reading.windows.iter().find(|w| w.id == "codex:secondary").unwrap();
+        assert_eq!(weekly.window, DriverQuotaWindow::Weekly);
+        assert!(weekly.covers_all_models);
+        assert!(!weekly.is_summary);
+        assert!(
+            !reading
+                .windows
+                .iter()
+                .find(|w| w.id == "other:secondary")
+                .unwrap()
+                .covers_all_models
         );
     }
 
@@ -261,7 +293,7 @@ mod tests {
             assert_eq!(
                 reading.windows.iter().map(|w| w.is_summary).collect::<Vec<_>>(),
                 vec![true, false],
-                "the parser's summary window carries the all-models mark"
+                "the first window remains the compatibility summary"
             );
             assert!(
                 !reading

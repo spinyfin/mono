@@ -1154,7 +1154,7 @@ pub struct QuotaShareLine {
     /// Driver slug of the runs this line measures, not the family's first
     /// launch driver: a quota pool is charged by whoever ran.
     pub driver: String,
-    /// True when the provider did not scope this allowance to a model group.
+    /// Provider-derived all-models mark carried from the stored series.
     #[serde(default)]
     #[builder(default)]
     pub covers_all_models: bool,
@@ -1237,9 +1237,6 @@ pub struct KiroQuotaShare {
 /// Treatment-minus-control of the Kiro credit share.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 pub struct KiroQuotaShareDelta {
-    #[serde(default)]
-    #[builder(default)]
-    pub lower_bound: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_comparable_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

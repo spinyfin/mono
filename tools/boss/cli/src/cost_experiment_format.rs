@@ -827,7 +827,7 @@ fn kiro_quota_share_line(share: &KiroQuotaShare) -> String {
 }
 
 fn kiro_quota_share_delta_line(delta: &KiroQuotaShareDelta) -> String {
-    let mut text = format!(
+    format!(
         "% of Kiro credit allowance per merged family (treatment - control): {}",
         match delta.percent_per_merged_family {
             Some(percent) => signed_quota_points(percent),
@@ -836,11 +836,7 @@ fn kiro_quota_share_delta_line(delta: &KiroQuotaShareDelta) -> String {
                 .clone()
                 .unwrap_or_else(|| "allowance not set".to_owned()),
         }
-    );
-    if delta.lower_bound {
-        text.push_str("  [lower bound]");
-    }
-    text
+    )
 }
 
 fn allowance_suffix(label: Option<&str>, limit_id: Option<&str>, collides: bool) -> String {

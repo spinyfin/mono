@@ -592,23 +592,19 @@ struct KiroQuotaShare: Codable, Equatable, Hashable, Sendable {
 }
 
 struct KiroQuotaShareDelta: Codable, Equatable, Hashable, Sendable {
-    var lowerBound: Bool = false
     var notComparableReason: String?
     var percentPerMergedFamily: Double?
 
     init(
-        lowerBound: Bool = false,
         notComparableReason: String? = nil,
         percentPerMergedFamily: Double? = nil
     ) {
-        self.lowerBound = lowerBound
         self.notComparableReason = notComparableReason
         self.percentPerMergedFamily = percentPerMergedFamily
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        lowerBound = try c.decodeIfPresent(Bool.self, forKey: .lowerBound) ?? false
         notComparableReason = try c.decodeIfPresent(String.self, forKey: .notComparableReason)
         percentPerMergedFamily = try c.decodeIfPresent(Double.self, forKey: .percentPerMergedFamily)
     }

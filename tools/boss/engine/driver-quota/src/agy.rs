@@ -77,6 +77,7 @@ pub fn parse_usage_json(stdout: &str) -> DriverQuotaOutcome {
                     .applies_to_dispatch(id.starts_with("gemini-"))
                     .used_percent((1.0 - remaining) * 100.0)
                     .window(window)
+                    .covers_all_models(window == DriverQuotaWindow::Weekly)
                     .maybe_resets_at_epoch_s(reset)
                     .source("agy --print /usage")
                     .build(),
@@ -301,11 +302,14 @@ mod tests {
         };
         assert_eq!(agy.windows.len(), 2);
         assert_eq!(agy.windows[0].id, "gemini-weekly");
+        assert!(agy.windows[0].covers_all_models);
         assert!(agy.windows.iter().all(|w| w.applies_to_dispatch));
         assert!((agy.used_percent - 0.84230303764343).abs() < 0.000001);
         assert_eq!(third_party.windows.len(), 2);
         assert_eq!(third_party.windows[0].id, "3p-weekly");
         assert_eq!(third_party.windows[1].id, "3p-5h");
+        assert!(third_party.windows[0].covers_all_models);
+        assert!(!third_party.windows[1].covers_all_models);
         assert!(third_party.windows.iter().all(|w| w.applies_to_dispatch));
         assert_eq!(third_party.used_percent, 0.0);
         assert_eq!(third_party.window, DriverQuotaWindow::Weekly);

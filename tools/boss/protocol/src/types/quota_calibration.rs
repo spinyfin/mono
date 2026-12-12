@@ -324,14 +324,13 @@ pub struct QuotaSeriesCalibration {
     /// that only some models draw on they are an average over that mix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_group: Option<String>,
-    /// True when this allowance was the provider parser's summary window for
-    /// the reading, which for Claude and Codex is the whole-plan allowance.
+    /// Provider-derived all-models mark carried from the stored allowance.
     /// The readout uses this provider-derived mark to lead with the
     /// all-models allowance; it never infers the mark from the label or from
     /// a missing model group.
     #[serde(default)]
     #[builder(default)]
-    pub is_summary: bool,
+    pub covers_all_models: bool,
     pub status: QuotaCalibrationStatus,
     /// Why the series is not calibrated; empty when it is.
     #[serde(default)]
@@ -395,6 +394,13 @@ pub struct KiroPlanReport {
     /// The date the plan resets, as Kiro printed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_on: Option<String>,
+}
+
+/// Resolved Kiro plan allowance, independent of measured usage.
+#[derive(Debug, Clone, Copy, PartialEq, bon::Builder)]
+pub struct KiroAllowance {
+    pub allowance_credits: Option<f64>,
+    pub allowance_source: Option<KiroAllowanceSource>,
 }
 
 /// Kiro's quota pool. Kiro bills credits against a plan allowance, so its
