@@ -359,7 +359,9 @@ struct GatekeeperDigestEventCard: View {
                     .help(AutomationTime.absolute(detail.event.createdAt) ?? detail.event.createdAt)
             }
 
-            GatekeeperOutcomeView(summary: headlineText, actionDetails: detail.actions.map(\.detailJSON))
+            if !isExpanded || detail.event.decisionSummary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+                GatekeeperOutcomeView(summary: headlineText, actionDetails: detail.actions.map(\.detailJSON))
+            }
 
             HStack(alignment: .center, spacing: 8) {
                 if !detail.headlineActionChips.isEmpty {
@@ -499,7 +501,7 @@ struct GatekeeperBeforeAfterInspector: View {
             VStack(alignment: .leading, spacing: 8) {
                 if let summary = detail.event.decisionSummary,
                    !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    GatekeeperOutcomeView(summary: summary, actionDetails: detail.actions.map(\.detailJSON))
+                    GatekeeperOutcomeView(summary: summary, actionDetails: detail.actions.map(\.detailJSON), legacyFont: .callout.weight(.medium))
                 }
 
                 if detail.actions.isEmpty {
@@ -615,12 +617,14 @@ struct GatekeeperCoordinatorNotesMarkdown: View {
 private struct GatekeeperOutcomeView: View {
     let summary: String
     let actionDetails: [String]
+    var legacyFont: Font = .body
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(GatekeeperOutcomePresentation.sections(summary, actionDetails: actionDetails).enumerated()), id: \.offset) { _, section in
                 if section.label.isEmpty {
                     Text(section.text)
+                        .font(legacyFont)
                         .textSelection(.enabled)
                 } else {
                     VStack(alignment: .leading, spacing: 3) {

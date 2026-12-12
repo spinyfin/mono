@@ -677,7 +677,7 @@ impl WorkDb {
         if serde_json::to_vec(outcome)?.len() > 8192 {
             return Err(refuse(Refusal::InvalidResolution, "Outcome must be at most 8 KiB."));
         }
-        self.resolve_gatekeeper_outcome(binding, &outcome.decision, Some(outcome), resolution)
+        self.resolve_gatekeeper_outcome(binding, &outcome.summary(), Some(outcome), resolution)
     }
 
     pub fn resolve_gatekeeper_event(
