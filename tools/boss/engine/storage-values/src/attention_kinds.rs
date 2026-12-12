@@ -193,6 +193,15 @@ declare_attention_kinds! {
          decision (spin up a followup, or accept the gap) with its own verb, \
          `resolve_deferred_scope_attention`.";
 
+    /// `work_attention_items.kind` filed once when the coordinator review of a
+    /// held deferred-scope item has failed repeatedly (for example the
+    /// originating PR is unreachable) and automatic retries have stopped. The
+    /// item stays held in Backlog.
+    DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND = "deferred_scope_review_stalled",
+        ClearedBy::HumanDecision,
+        "Automatic review retries for this held item are exhausted, so only a person can restore the \
+         originating PR reference or release the item. The item remains held until then.";
+
     DESIGN_DOC_POINTER_CONFLICT_ATTENTION_KIND = "design_doc_pointer_conflict",
         ClearedBy::HumanDecision,
         "The approved document pointer differs from the project pointer. A human must choose which document to use; a later run cannot settle that choice.";
@@ -545,15 +554,6 @@ declare_attention_kinds! {
          resolves it for the whole chain in the transition that ends the row, since no review of \
          that PR is still to be admitted. A later unrelated run start does not mean a review slot \
          opened.";
-
-    /// `work_attention_items.kind` filed once when the coordinator review of a
-    /// held deferred-scope item has failed repeatedly (for example the
-    /// originating PR is unreachable) and automatic retries have stopped. The
-    /// item stays held in Backlog.
-    DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND = "deferred_scope_review_stalled",
-        ClearedBy::HumanDecision,
-        "Automatic review retries for this held item are exhausted, so only a person can restore the \
-         originating PR reference or release the item. The item remains held until then.";
 
     /// `work_attention_items.kind` filed when a non-terminal review batch is
     /// reaped because its cycle root is gone or its members have been inert
