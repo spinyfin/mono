@@ -88,7 +88,7 @@ Keep (or, if the previous guide has no `## Orientation`, add) `## Orientation` a
         #[test]
         fn update_template_is_versioned_and_pinned() {
             assert_eq!(UPDATE_PROMPT_VERSION, "review-guide-update-v6");
-            assert_eq!(crate::PROMPT_VERSION, "review-guide-v14");
+            assert_eq!(crate::PROMPT_VERSION, "review-guide-v15");
             assert_eq!(
                 format!("{:x}", Sha256::digest(UPDATE_PROMPT_TEMPLATE.as_bytes())),
                 "880793c09faf6c9c7d9a100c75bb2a1adb7a3b2ed87bd1cc1b68164475a47e78"
@@ -138,7 +138,7 @@ use boss_pr_review_sources::{SourcePacket, SourceSide};
 /// version constant and prompt id — the desired-comparison key an attempt
 /// binds to includes the prompt version, so a prompt change never silently
 /// reinterprets an already-captured comparison's existing readable version.
-pub const PROMPT_VERSION: &str = "review-guide-v14";
+pub const PROMPT_VERSION: &str = "review-guide-v15";
 
 /// The exact production prompt template, byte-identical to the fenced block
 /// in `automatic-pr-review-guides.md`'s "Prompt contract" section. Only the
@@ -152,7 +152,7 @@ pub const PROMPT_VERSION: &str = "review-guide-v14";
 pub const PROMPT_TEMPLATE: &str = "I want you to provide me a guided summary of the changes in {{PR_URL}}. The summary should break down as:
 
 0. a section headed exactly `## Orientation`, placed first, directly after the title, that orients a reader who knows nothing about this change or the system around it (see the orientation requirements below).
-1. a general overview of the change, framed by the type of change: for a new feature or capability, what is being built and how it behaves; for a bug fix, the broken behaviour and the corrected behaviour; for a refactor, cleanup, or infrastructure change, what is restructured and what that enables.
+1. A linked explanation for each problem, symptom or finding the PR addresses: what went wrong, its cause, the change that removes that cause, and why that change is enough. Example: checks failed because X; the cause was Y; this PR now does Z, so Y can no longer happen. Label extractions, refactors and tests that support a fix as supporting, and name the problem they support. Explicitly flag a stated problem with no corresponding change, or a change with no stated reason; do not invent a rationale or claim resolution without source support. For a new capability or standalone refactor, connect the stated goal to the change and explain how it achieves that goal. Replace the disconnected list of what changed with these links; keep the existing sections and overall length, without adding a section or repeating the explanation in the walkthrough.
 2. a general overview of the core implementation.
 3. a runthrough of major changes to logic and architecture in the change, with a primary focus on the core change that implements the new behaviour or fix.
 4. a summary of what tests were added, and what test infrastructure was modified to support it.
@@ -164,6 +164,7 @@ This is meant to function as a human guide to code review, so it should referenc
 
 Orientation requirements. Write `## Orientation` in plain language for a reader with no prerequisite knowledge, and keep it short: a few paragraphs, no code excerpts, no diff detail. It must:
 - Lead with the goal in the reader's terms: the observable symptom or user-facing outcome that motivated the work (what a person using the product saw, felt, or could not do), taken from the originating task's description in the Task context. For a revision, use the original change's description, not the revision's. State it before any internal mechanism. If the originating description is itself purely mechanical, say in plain words what effect the change has on the running system. Only then explain the mechanism, and do not use internal terms such as a queue, cache, or marker before that observable effect has been stated.
+- In Orientation, before explaining the cause, say in one or two sentences what happened to make the symptom appear now: an upstream/provider change, dependency bump, new input shape, regression from a named earlier PR, or load/scale change. Draw the trigger from the PR body, linked issue/brief, commits and design notes available to you. Do not invent it: if the sources do not establish the trigger, say it is unknown; call the bug always latent only when supported. Replace assumed knowledge with this context, without lengthening the guide.
 - Say what the change does in a few sentences, framed by the type of change rather than always as a fix. For a new feature or capability, describe what is being built, what it lets someone do, and how it behaves. For a bug fix, describe the broken behaviour and how it behaves now. For a refactor, cleanup, or infrastructure change, describe what is restructured and what that enables. Do not force every change into a \"what problem does this solve?\" framing. Also say where it lives, naming the subsystem or component in plain words.
 - When the Task context names a containing project, explain how the change fits the bigger picture: what the project as a whole is building, which part of it this PR delivers, which earlier pieces it builds on, and which later pieces it enables. Draw these from the project summary, the design document (read it from the checkout when its path is given), and the other project work listed in the Task context; do not name pieces those sources do not support. When the Task context says there is no containing project, do not describe one.
 - Explain, in one line, each term, internal concept, or acronym that the rest of the guide relies on, in plain language where it is first used.
@@ -171,7 +172,7 @@ Orientation requirements. Write `## Orientation` in plain language for a reader 
 - When the Task context includes a `Post-merge review follow-up origin` section, open `## Orientation` with a short, explicit block before the rest of the orientation narrative (do not shorten or omit the purpose, project context, design/plan links, or plain-language term explanations that follow it):
   - Start with `The original change (#<merged PR>, merged <date>) did:` followed by 1–3 bullets summarizing what the already-merged PR did, taken from the Task context's merged original PR record.
   - Next, `A post-merge review found these issues:` followed by one bullet per structured finding from the Task context (short title and file/location, linked to the revision-pinned file/line or the finding report). If this PR addresses only some of those findings, state which ones it addresses and why the others are excluded.
-  - Next, `This PR addresses them by:` followed by bullets mapping each fix in this PR to the finding it resolves, when that mapping is clear.
+  - Next, `This PR addresses them by:` followed by linked explanations. For post-merge-review follow-ups, use a per-finding mapping: finding → fix → why it resolves the finding. Explicitly identify findings without a corresponding fix, and label supporting changes with the finding they support.
   - If the Task context marks the original PR record or the post-merge review findings as missing, state that in one line rather than guessing.
   When the Task context has no `Post-merge review follow-up origin` section, omit this block.
 
@@ -192,7 +193,7 @@ Link the core change, worked example, important test changes, and relevant uncha
 
 In the tests section, distinguish added, modified, and removed tests. Name the important scenarios and assertions; identify relevant fixture, helper, and build/configuration changes. Include counts only when supported by what you read and useful. Describe what each test asserts according to the test source you read. Write about the change and its authors in the third person; do not narrate your own process, and do not describe what you did or did not run, verify, or inspect.
 
-In the Evidence section, report the validation the authors performed, from the PR description: state each as \"the author ran X; result Y\" or \"the revision added test Z\", including commands and results, repeated-run counts for flake fixes, measurements, and before/after observations where supplied. Include known failing tests or open risks the authors called out, attributed to them. If the PR description reports no validation, write \"No validation reported.\" The guide is not a validator: do not grade, second-guess, or qualify the evidence, and do not add sections or sentences about limits, missing evidence, unverified claims, or what the guide itself did or did not check.
+In the Evidence section, report the validation the authors performed, from the PR description: state each as \"the author ran X; result Y\" or \"the revision added test Z\", including commands and results, repeated-run counts for flake fixes, measurements, and before/after observations where supplied. Include known failing tests or open risks the authors called out, attributed to them. If the PR description reports no validation, write \"No validation reported.\" Report missing problem-to-change links as reviewer signals, not as commentary on the guide itself. The guide is not a validator: do not grade, second-guess, or qualify the evidence, and do not add sections or sentences about limits, missing evidence, unverified claims, or what the guide itself did or did not check.
 
 Use the Registered screenshots manifest to report the screenshots the authors attached. If present, list them by caption, retaining attachment ids and dimensions where useful; if none, say no screenshots are registered. Mention reclaimed images as unavailable. Do not inline images or include attachment URLs or localhost links.
 
@@ -204,7 +205,7 @@ Submit the finished Markdown guide using `\"$BOSS_BIN\" propose review-guide --b
 /// newline) — matches the value recorded in the design doc, computed
 /// independently from the doc's own fenced block as a second source of
 /// truth. See `prompt_template_hash_is_pinned`.
-pub const PROMPT_TEMPLATE_SHA256: &str = "d31109078bad8baa67e19b18af282a3c5e7db1874b5a851d1233b9e76a360644";
+pub const PROMPT_TEMPLATE_SHA256: &str = "a17c66aebff0edf74a882638054af6f8b99e72bab984ab9188ee6e164a4a51bc";
 
 /// The metadata substituted into [`PROMPT_TEMPLATE`] for one comparison.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -834,6 +835,31 @@ mod tests {
     ];
 
     #[test]
+    fn every_generator_requires_trigger_and_problem_to_fix_reasoning() {
+        let packet = packet();
+        let metadata = metadata_for(&packet);
+        for prompt in [
+            render_prompt(&metadata),
+            render_update_prompt(&metadata, &packet.merge_base_sha, "# Previous guide"),
+            SINGLE_CALL_INSTRUCTIONS.to_owned(),
+        ] {
+            for requirement in [
+                "what went wrong, its cause, the change that removes that cause, and why that change is enough",
+                "Label extractions, refactors and tests that support a fix as supporting",
+                "a stated problem with no corresponding change, or a change with no stated reason",
+                "finding → fix → why it resolves the finding",
+                "before explaining the cause, say in one or two sentences what happened",
+                "PR body, linked issue/brief, commits and design notes",
+                "if the sources do not establish the trigger, say it is unknown",
+                "call the bug always latent only when supported",
+                "keep the existing sections and overall length, without adding a section",
+            ] {
+                assert!(prompt.contains(requirement), "missing: {requirement}");
+            }
+        }
+    }
+
+    #[test]
     fn primary_guide_prompt_requires_the_orientation_section() {
         let packet = packet();
         let prompt = format!(
@@ -1067,7 +1093,7 @@ mod tests {
 
     #[test]
     fn prompt_requires_post_merge_followup_opening_block() {
-        assert_eq!(PROMPT_VERSION, "review-guide-v14");
+        assert_eq!(PROMPT_VERSION, "review-guide-v15");
         assert!(PROMPT_TEMPLATE.contains("The original change (#"));
         assert!(PROMPT_TEMPLATE.contains("A post-merge review found these issues:"));
         assert!(PROMPT_TEMPLATE.contains("This PR addresses them by:"));
@@ -1088,7 +1114,7 @@ mod tests {
 
     #[test]
     fn prompt_directs_the_model_to_its_pinned_workspace() {
-        assert_eq!(PROMPT_VERSION, "review-guide-v14");
+        assert_eq!(PROMPT_VERSION, "review-guide-v15");
         assert!(PROMPT_TEMPLATE.contains("read-only checkout of the repository"));
         assert!(PROMPT_TEMPLATE.contains("git --git-dir {{GIT_DIR}} show {{BASE_SHA}}:<path>"));
         assert!(PROMPT_TEMPLATE.contains(
