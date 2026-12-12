@@ -104,6 +104,36 @@ mod tests {
     use boss_engine_runtime::test_support::{create_active_chore, create_product};
 
     #[tokio::test]
+    async fn denied_batch_then_silence_can_be_hung() {
+        let (state, _dir) = test_server_state();
+        state.live_worker_states.register_spawn(1, "run", "claude", 0, None);
+        state
+            .live_worker_states
+            .set_progress_fidelity(1, boss_engine_driver::ProgressFidelity::Rich);
+        for (name, id) in [
+            ("PreToolUse", Some("denied")),
+            ("PreToolUse", Some("allowed")),
+            ("PostToolUse", Some("allowed")),
+            ("PostToolBatch", None),
+        ] {
+            let event = boss_protocol::normalize_hook_event(&serde_json::json!({
+                "session_id": "session", "hook_event_name": name,
+                "tool_name": "Bash", "tool_input": {}
+            }))
+            .unwrap();
+            state.live_worker_states.apply_tool_hook_event(
+                1,
+                boss_engine_live_worker_state::HookOrigin::default(),
+                &event,
+                id,
+            );
+        }
+        let snapshot = state.live_worker_states.get(1).unwrap();
+        let future = boss_engine_utils::epoch_time::now_epoch_secs() + 3600;
+        assert!(state.worker_hung_since(&snapshot, false, future).is_some());
+    }
+
+    #[tokio::test]
     async fn recovered_worker_withdraws_only_queued_hang_questions() {
         let (state, _dir) = test_server_state();
         let product = create_product(&state.work_db);
