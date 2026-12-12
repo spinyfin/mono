@@ -2168,6 +2168,19 @@ async fn settings_change_retires_stale_session_before_claiming_queued_event_afte
 }
 
 #[test]
+fn system_prompt_embeds_canonical_classification_rules() {
+    assert!(
+        environment::SYSTEM_PROMPT.contains(environment::CLASSIFICATION_RULES),
+        "background coordinator prompt must embed classification_rules.md verbatim"
+    );
+    assert!(
+        environment::CLASSIFICATION_RULES.contains("## Reasoning classification")
+            && environment::CLASSIFICATION_RULES.contains("## Effort estimation"),
+        "canonical classification rules must include both axes"
+    );
+}
+
+#[test]
 fn followup_prompt_requires_source_sizing_before_accept_or_forward() {
     let prompt = environment::SYSTEM_PROMPT;
     for instruction in [

@@ -81,20 +81,23 @@ swift_library(
     # (matching Package.swift's `exclude:`); leaving it in the glob would give
     # the app a second, shadowing copy of the type it imports.
     #
-    # Sources/EngineBinaryName.swift is excluded too: it's a checked-in copy
-    # of the genrule output below, kept in the tree only so SwiftPM/Xcode
-    # (which never see bazel genrules) can compile it. Bazel itself keeps
-    # compiling the genrule's output as the single source of truth; the
-    # checked-in copy is verified byte-identical to it by
-    # :engine_binary_name_swift_up_to_date_test.
+    # Sources/EngineBinaryName.swift, DriverRoutingLabels.swift, and
+    # CoordinatorClassificationRules.swift are excluded too: they are
+    # checked-in copies of genrule outputs below, kept in the tree only so
+    # SwiftPM/Xcode (which never see bazel genrules) can compile them. Bazel
+    # itself keeps compiling the genrule outputs as the source of truth; the
+    # checked-in copies are verified byte-identical by the matching
+    # *_up_to_date_test.
     srcs = glob(
         ["Sources/**/*.swift"],
         exclude = [
             "Sources/CrashWatchdog/**/*.swift",
+            "Sources/CoordinatorClassificationRules.swift",
             "Sources/DriverRoutingLabels.swift",
             "Sources/EngineBinaryName.swift",
         ],
     ) + [
+        ":coordinator_classification_rules_swift",
         ":driver_routing_labels_swift",
         ":engine_binary_name_swift",
     ],
@@ -749,6 +752,33 @@ sh_test(
     data = [
         "Sources/DriverRoutingLabels.swift",
         ":driver_routing_labels_swift",
+    ],
+)
+
+# Shared classification-rules markdown is the source of truth; SwiftPM/Xcode
+# compile the checked-in copy. Four-space indent matches Swift multiline
+# string stripping so CoordinatorClassificationRules.text equals the markdown.
+genrule(
+    name = "coordinator_classification_rules_swift",
+    srcs = ["//tools/boss/engine/core:coordinator_classification_rules_md"],
+    outs = ["CoordinatorClassificationRules.swift"],
+    cmd = "bash $(location generate_coordinator_classification_rules.sh) $(SRCS) $@",
+    tools = ["generate_coordinator_classification_rules.sh"],
+)
+
+sh_test(
+    name = "coordinator_classification_rules_swift_up_to_date_test",
+    size = "small",
+    srcs = ["swift_source_up_to_date_test.sh"],
+    args = [
+        "$(location Sources/CoordinatorClassificationRules.swift)",
+        "$(location :coordinator_classification_rules_swift)",
+        "//tools/boss/app-macos:coordinator_classification_rules_swift",
+        "tools/boss/app-macos/Sources/CoordinatorClassificationRules.swift",
+    ],
+    data = [
+        "Sources/CoordinatorClassificationRules.swift",
+        ":coordinator_classification_rules_swift",
     ],
 )
 
