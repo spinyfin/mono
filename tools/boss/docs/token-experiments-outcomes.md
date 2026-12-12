@@ -6,7 +6,7 @@ A living register of every token-reduction experiment: what it is, where it stan
 - **How they are built, assigned and read:** [the experiments design](designs/token-consumption-reduction-experiments.md), section 9 for the list and section 10 for the enable order.
 - **How to start, split, stop and read one:** [the experiments reference](token-experiments.md), which has a full table per experiment.
 
-**As of:** 2026-12-10, about 23:45 CST, for the repo owner's adoption of `revision_gate_bar` and the running split statuses below. Other sections retain their dated decisions and readouts; figures without a newer date remain the 2026-12-01 20:25 CT all-time readout.
+**As of:** 2026-12-11, for making `revision_gate_bar` the permanent pre-merge always-on category bar. Other sections retain their dated decisions and readouts; figures without a newer date remain the 2026-12-01 20:25 CT all-time readout.
 
 **Decision approach (2026-12-03).** Cost decisions may use run-level tokens in the experiment's own stage, with family-level quality metrics monitored after adoption. Consistent large stage-specific savings with low quality risk can support adoption without waiting for quality sample thresholds.
 
@@ -39,8 +39,8 @@ Unless a section specifies stage- or run-level evidence at a decision, figures b
 | `post_merge_review_sonnet`         | Running (split)                 | None                                                       | Sonnet post-merge members; measured activity from about 2026-12-10 CST; no verdict.                                             |
 | `review_guide_when_ready`          | Retired (permanent)             | Adopted and made permanent, 2026-12-03                     | Review-guide stage tokens per merged family about −43% mean / −29% median.                                                      |
 | `blocking_waits`                   | `off` (paused)                  | Paused, no outcome called, 2026-12-03                      | Sparse Claude traffic; median execution duration is not reported.                                                               |
-| `revision_gate_bar`                | Adopted (all families)          | Success, 2026-12-10                                        | Review-finding revision tokens/merged family −1.93M; fewer revision runs; guardrail not tripped.                                |
-| `min_review_changed_lines`         | Running (split)                 | None                                                       | Can split in `pre_merge_review` now that `revision_gate_bar` treats every family.                                               |
+| `revision_gate_bar`                | Retired (permanent)             | Adopted and made permanent, 2026-12-10                     | Review-finding revision tokens/merged family −1.93M; fewer revision runs; guardrail not tripped.                                |
+| `min_review_changed_lines`         | Running (split)                 | None                                                       | Can split in `pre_merge_review` now that `revision_gate_bar` is retired.                                                        |
 | `terse_worker_output`              | retired                         | Replaced by `terse_worker_output_instructions`, 2026-12-02 | Prompt placement was weak in a controlled Codex test: narration −50%, not −100%. Recorded arms still read.                      |
 | `terse_worker_output_instructions` | Retired                         | Failure, 2026-12-05                                        | Narration is ~3-5% of output; output ~0.5% of tokens / ~20% of cost; ceiling ~1% of cost                                        |
 | `ci_as_build`                      | Adopted (all eligible families) | Success, approved 2026-12-09                               | Estimated cost/merged family −$1.87; median time to ready −11m 49s; driver mix and arm balance caveats below.                   |
@@ -325,11 +325,11 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 <a id="revision_gate_bar"></a>
 
-### `revision_gate_bar` (success: adopted 2026-12-10)
+### `revision_gate_bar` (retired: adopted 2026-12-10)
 
-- **Lane:** `pre_merge_review` (no longer held; treating every family).
+- **Lane:** `pre_merge_review` (now free).
 - **What it is:** a pre-merge finding in one of the four always-on categories mints a revision only at medium severity or above; lower findings are posted as one PR comment instead. From R2 step 3; see [`token-experiments.md`](token-experiments.md#revision_gate_bar).
-- **Status:** adopted for every family on 2026-12-10, about 23:45 CST. `revision_gate_bar` stays on and `revision_gate_bar_ab_split` is off, so the treatment is the default for every PR. It no longer holds `pre_merge_review`, allowing `min_review_changed_lines` to split there.
+- **Status:** retired. The control path, the flags and the registry entry are gone. Automatic pre-merge verdicts use the raised bar unconditionally. `boss cost experiment revision_gate_bar` still reads the arms recorded while it ran.
 - **Outcome at the decision:** `boss cost experiment revision_gate_bar`, all-time, taken 2026-12-10 CST. Estimated costs are API list price, not billing. Deltas are treatment minus control.
 
 | Metric                                                     | Treatment | Control | Delta                                                  |
@@ -348,13 +348,13 @@ Per-driver samples were small. Codex-first treatment merged 22/28 (78.6%) agains
 
 - **Guardrails:** the stop rule (post-merge findings in the four always-on categories exceeding 1.5× control after 40 families per arm) was not tripped. Post-merge findings and confirmed follow-ups decreased. Merge rate counts still-open families, so its −11.5 pp delta is confounded and is not a concluded regression.
 - **Measurement caveat:** the CLI withheld the whole-family cost delta because 8% of treatment merged families were unpriced; the token savings do not establish a dollar saving.
-- **Decision:** **Success; adopted for every family**, called by the repo owner on 2026-12-10 at about 23:45 CST. Fewer revision-fix runs and lower primary-stage tokens per merged family supported adoption despite higher tokens per remaining run. The experiment flag remains on; only the split is off.
+- **Decision:** **Success; adopted for every family**, called by the repo owner on 2026-12-10 at about 23:45 CST. Fewer revision-fix runs and lower primary-stage tokens per merged family supported adoption despite higher tokens per remaining run. The flags and control path have since been retired.
 
 ### `min_review_changed_lines`
 
 - **Lane:** `pre_merge_review`.
 - **What it is:** a revision push changing fewer than 10 lines since the last reviewed commit is not re-reviewed. A PR's first review is never skipped. From R2 step 2; see [`token-experiments.md`](token-experiments.md#min_review_changed_lines).
-- **Status:** running (split) as of 2026-12-10 CST. `revision_gate_bar` now treats every family and no longer holds `pre_merge_review`, so `min_review_changed_lines` can split in that lane.
+- **Status:** running (split) as of 2026-12-10 CST. `revision_gate_bar` is retired and no longer holds `pre_merge_review`, so `min_review_changed_lines` can split in that lane.
 - **Outcome so far:** none.
 - **Decision:** none.
 

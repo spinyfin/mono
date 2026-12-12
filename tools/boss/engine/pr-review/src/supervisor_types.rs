@@ -238,7 +238,9 @@ pub struct SupervisorVerdict {
     /// [`crate::types::ReviewResult::revision_warranted`]'s semantics: set to
     /// `true` when at least one finding is `critical`/`high` severity, or any
     /// finding is `category: "regression"`, `"duplication"`,
-    /// `"deferred_scope"`, or `"agent_isms"`, regardless of severity.
+    /// `"deferred_scope"`, or `"agent_isms"` at medium severity or above on automatic
+    /// pre-merge reviews. Lower findings are posted as a comment; explicit manual
+    /// and post-merge reviews use separate gates. Severity reflects real impact.
     pub revision_warranted: bool,
     /// Consolidated, deduplicated, source-attributed findings — never a raw
     /// concatenation of the leaves' own finding lists.

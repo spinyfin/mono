@@ -290,6 +290,8 @@ Three other steps are recommended without a condition and only wait on something
 
 ### 9. The experiments
 
+Current status (2026-12-10): `revision_gate_bar` is adopted and permanent for automatic pre-merge reviews. Its flags and split are removed; its lane membership is retired. The tables retain the original experiment design.
+
 What each one changes. Savings are the investigation's weekly estimates at the measured mix; they overlap and must not be added. "Weighted" is how the saving looks at list price against raw tokens.
 
 | Key                           | From         | Lane                  | Runs it changes                      | Treatment                                                                                                                           | Est. saving                                                          | Weighted | Risk          |
@@ -1010,6 +1012,8 @@ Dependencies: Experiment registry, PR-family assignment and arm recording in the
 Scope: in-scope
 
 ### Experiments: revision severity bar and minimum changed lines for re-review
+
+Current status (2026-12-10): `revision_gate_bar` is retired as adopted. The medium-or-above bar is permanent for automatic pre-merge reviews; its flags and split are removed, and it no longer occupies the lane. `min_review_changed_lines` remains live. The following describes the original experiment design.
 
 Scope description: Two experiments in lane `pre_merge_review`, each with its own flags. `revision_gate_bar` (R2 step 3): for a treated family, a finding in one of the four always-on categories (regression, duplication, deferred scope, agent-isms) mints a revision only at medium severity or above. Critical and high findings still always do. Findings below the bar are posted to the PR in one comment and not dropped. `min_review_changed_lines` (R2 step 2): for a treated family, a revision push that changes fewer than 10 lines since the last reviewed commit does not trigger a re-review. A PR's first review is never skipped. The investigation says only "above 0"; 10 is this design's choice, the smallest bound that covers one-line CI and conflict fixes. The startup setting `BOSS_MIN_REVIEW_CHANGED_LINES` keeps working for the control arm and for installations that set it. Ships inert. To toggle them, use each key and its `_ab_split`. To read them, `boss cost rows --experiment <key> --group-by experiment_arm,pipeline_stage` shows review-finding revision runs for `revision_gate_bar` and pre-merge review runs for `min_review_changed_lines`, with their tokens, by arm, and `boss cost experiment <key>` shows revisions per merged PR and review batches per PR. The guardrail is post-merge findings per merged PR in the four categories for `revision_gate_bar`, and first-attempt CI pass rate with post-merge findings for `min_review_changed_lines`.
 

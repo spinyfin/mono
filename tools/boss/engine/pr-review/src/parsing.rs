@@ -434,31 +434,14 @@ pub fn review_result_from_candidates(candidates: &[FallbackCandidate]) -> (Optio
     (None, named_error.or(explicit_error))
 }
 
-/// Engine severity gate.
+/// Any-severity gate used by explicitly launched reviews and the default
+/// post-merge path: critical/high findings in any category, or any finding in
+/// regression, duplication, deferred scope, or agent-isms qualifies.
 ///
-/// Returns `true` when `result` qualifies for a revision:
-/// - any finding with `severity = Critical` or `High`, **or**
-/// - any finding with `category = Regression` (regardless of severity), **or**
-/// - any finding with `category = Duplication` (regardless of severity) —
-///   confirmed infrastructure reimplementation is a revision-required finding,
-///   not advisory (operator directive: reuse/duplication findings get the
-///   exact same forcing treatment as regressions, not a parallel escalation
-///   path), **or**
-/// - any finding with `category = DeferredScope` (regardless of severity) —
-///   undeclared/misdeclared deferred scope or a malformed `[deferred-scope]`
-///   marker is a process gap the engine cannot otherwise catch, so it gets
-///   the same forcing treatment as regression/duplication, **or**
-/// - any finding with `category = AgentIsms` (regardless of severity) — a
-///   code comment or PR title/description that names a Boss work
-///   item/phase/brief/effort-level, or calls the directing human "the
-///   operator", reads as agent scaffolding left behind, so it gets the same
-///   forcing treatment as regression/duplication/deferred-scope. (Historical
-///   narration is flagged only in code comments — PR descriptions are exempt
-///   from that specific sub-check, since narrating what changed and why is
-///   their normal job.)
-///
-/// `revision_warranted = false` in the `ReviewResult` does not suppress the
-/// gate — the engine's own threshold governs.
+/// Automatic pre-merge reviews use [`passes_severity_gate_with_bar`] with
+/// [`AlwaysOnCategoryBar::MediumOrAbove`]; lower findings are posted as a comment.
+/// Post-merge treatment can select [`AlwaysOnCategoryBar::HighOrAbove`].
+/// `revision_warranted` does not suppress the engine's threshold.
 pub fn passes_severity_gate(result: &ReviewResult) -> bool {
     passes_severity_gate_with_bar(result, AlwaysOnCategoryBar::Any)
 }
@@ -470,7 +453,7 @@ pub fn passes_severity_gate(result: &ReviewResult) -> bool {
 /// the bar only changes what the four categories do below high.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AlwaysOnCategoryBar {
-    /// Today's gate: any severity forces a revision.
+    /// Any-severity gate for explicitly launched reviews and the default post-merge path.
     #[default]
     Any,
     /// A finding forces a revision only at medium severity or above. Lower
@@ -486,8 +469,7 @@ pub fn is_critical_or_high(severity: &ReviewFindingSeverity) -> bool {
     matches!(severity, ReviewFindingSeverity::Critical | ReviewFindingSeverity::High)
 }
 
-/// The four always-on categories: a finding in one passes the gate whatever
-/// its severity. See [`passes_severity_gate`] for why each is on the list.
+/// The four categories whose severity threshold is selected by the review context.
 pub fn is_always_on_category(category: &ReviewFindingCategory) -> bool {
     matches!(
         category,
@@ -1315,7 +1297,7 @@ mod tests {
     ];
 
     #[test]
-    fn default_bar_is_todays_gate_for_every_severity() {
+    fn default_bar_is_the_any_severity_gate_for_every_severity() {
         for category in ALWAYS_ON {
             for severity in [
                 ReviewFindingSeverity::Critical,

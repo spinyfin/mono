@@ -262,7 +262,9 @@ pub fn render_delta_rereviewer_initial_prompt(
          \n\
          Set to `true` when there is at least one finding at `critical`/`high` severity, \
          or any finding with `category: \"regression\"`, `\"duplication\"`, \
-         `\"deferred_scope\"`, or `\"agent_isms\"`, regardless of severity. Set to `false` \
+         `\"deferred_scope\"`, or `\"agent_isms\"`, at medium severity or above on automatic pre-merge reviews; \
+         lower findings are posted as a comment. Explicit manual and post-merge reviews use separate gates. Rate \
+         severity by real impact. Set to `false` \
          when every prior finding is resolved and {clean_subject} (or has only \
          `medium`/`low` non-gating observations).\n\
          \n\

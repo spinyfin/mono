@@ -905,7 +905,8 @@ pub fn render_reviewer_initial_prompt(
            finding at `critical`/`high` severity, or any finding with \
            `category: \"regression\"`, `category: \"duplication\"`, \
            `category: \"deferred_scope\"`, or `category: \"agent_isms\"`, \
-           regardless of severity. Set to \
+           at medium severity or above on automatic pre-merge reviews; lower findings are posted as a comment. \
+           Explicit manual and post-merge reviews use separate gates. Rate severity by real impact. Set to \
            `false` for findings that are purely `medium`/`low` \
            correctness/style (the engine applies its own gate on top).\n\
          - `regression_check.performed` MUST be `true` — you cannot skip the \
@@ -1142,7 +1143,9 @@ pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
                helper/module names). If one exists, name its file/module and recommend reuse or shared extraction. \
                Working in isolation does not justify duplication; a necessary exception must be explicitly justified in \
                the PR description. A missing justification is itself grounds for a `category: \"duplication\"` finding. \
-               Every confirmed duplication finding forces a revision regardless of the severity.\n\
+               On automatic pre-merge reviews, duplication findings force a revision at medium severity or above; lower \
+               findings are posted as a comment. Rate severity by real impact. Explicit manual and post-merge reviews \
+               use separate gates.\n\
              - **Deferred-scope hygiene** *(first-class, explicit check)* — use the Brief conformance comparison against **Task description**, or \
                **Chain-root brief** + **Revision ask**. Check (1) **Undeclared deferral**: requested scope absent from \
                the diff without an engine-recorded deferred-scope declaration. Authors record deferrals with `propose deferred-scope --summary ... --reason ...`; do not file one yourself; (2) **Misdeclared \
@@ -1150,7 +1153,9 @@ pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
                for this PR\", \"will address later\") without a matching recorded declaration; prose creates no tracked \
                record; (3) **Rejected declarations**: a refused `propose deferred-scope` call does not record scope. \
                Require a corrected, accepted proposal while the PR is open. \
-               (`category: \"deferred_scope\"`) Every confirmed finding forces a revision regardless of the severity. \
+               (`category: \"deferred_scope\"`) On automatic pre-merge reviews, these findings force a revision at \
+               medium severity or above; lower findings are posted as a comment. Rate severity by real impact. Explicit \
+               manual and post-merge reviews use separate gates. \
                This is a process gap, not a style nit. See spinyfin/mono#1968 for prose-only scope loss.\n\
              **Exception — manual/interactive verification a headless worker cannot perform**: live GUI runs, \"spawn \
                real workers and watch the app\", screenshot-based checks, physical-device checks or other infeasible \
@@ -1218,9 +1223,9 @@ pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
                directly, without naming who asked for it.\n\
                (`category: \"agent_isms\"`) Any confirmed finding in this \
                dimension — whether in a code comment or in the PR \
-               title/description — forces a revision regardless of the severity you \
-               assign it — the same treatment as regression, duplication, \
-               and deferred-scope findings: agent-authored scaffolding left \
+               title/description — forces a revision at medium severity or above on automatic pre-merge reviews; \
+               lower findings are posted as a comment. Rate severity by real impact. Explicit manual and post-merge reviews \
+               use separate gates. As with regression, duplication, and deferred-scope findings: agent-authored scaffolding left \
                behind, in code or in the PR's own description, is a process \
                gap, not a style nit. For a finding about the PR title/description \
                itself (not a code comment), set `file` to the literal `PR \
@@ -1795,7 +1800,7 @@ mod tests {
             "rubric must name the duplication category"
         );
         assert!(
-            prompt.contains("forces a revision regardless of the severity"),
+            prompt.contains("medium severity or above"),
             "rubric must state duplication findings are revision-required, not advisory"
         );
         let revision_warranted_offset = prompt
@@ -1865,7 +1870,7 @@ mod tests {
             "rubric must name the deferred_scope category"
         );
         assert!(
-            prompt.contains("forces a revision regardless of the severity"),
+            prompt.contains("medium severity or above"),
             "rubric must state deferred-scope findings are revision-required, not advisory"
         );
         // The fixture's prose-only "## Deferred" section (no [deferred-scope]
@@ -1957,7 +1962,7 @@ mod tests {
             "rubric must name the agent_isms category"
         );
         assert!(
-            prompt.contains("forces a revision regardless of the severity"),
+            prompt.contains("medium severity or above"),
             "rubric must state agent-isms findings are revision-required, not advisory"
         );
         let revision_warranted_offset = prompt

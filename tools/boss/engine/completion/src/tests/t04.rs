@@ -605,30 +605,6 @@ async fn pr_review_pass_revision_pins_standard_reasoning_regardless_of_chain_roo
     );
 }
 
-/// A `ReviewResult` with a `regression` category finding must trigger the
-/// engine's severity gate *regardless of severity level* (a live feature
-/// silently removed during a forward-port must be caught even if the
-/// reviewer rates it `low` severity).
-#[tokio::test]
-async fn pr_review_regression_finding_creates_revision_at_low_severity_t793_check() {
-    let workspace = tempdir().unwrap();
-    let pr_url = "https://github.com/spinyfin/mono/pull/88";
-    let json = regression_class_finding_review_result_json(pr_url);
-    let (_dir, db, _product_id, _chore_id, pr_review_exec_id, _pr_url) =
-        pr_review_exec_fixture(workspace.path(), Some(&json));
-
-    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
-        .handler
-        .with_pr_state_checker(open_pr_checker());
-
-    let outcome = handler.on_stop(&pr_review_exec_id).await;
-    assert!(
-        matches!(outcome, StopOutcome::ReviewPassRevisionCreated { .. }),
-        "low-severity regression finding must still fire the severity gate \
-         and create a revision; got {outcome:?}",
-    );
-}
-
 /// Regression: two independent `pr_review` executions completing for
 /// the SAME producing task with the SAME reviewed head sha — the exact
 /// shape of the incident, where the enqueue-side race minted two review
@@ -1604,9 +1580,8 @@ async fn revision_push_triggers_exactly_one_review() {
 /// conflict-resolution, or operator-filed — this fixture uses a
 /// generic, non-reviewer-spawned `created_via`) pushes a commit that
 /// leaves two complete copies of the same module. The revision-
-/// triggered review must produce a duplication finding and — because
-/// duplication forces a revision regardless of severity — spawn a
-/// follow-up revision with the finding in its instructions.
+/// triggered review must produce a medium duplication finding and spawn
+/// a follow-up revision with the finding in its instructions.
 #[tokio::test]
 async fn revision_triggered_review_catches_motivating_duplication_case() {
     let workspace = tempdir().unwrap();
@@ -1661,10 +1636,7 @@ async fn revision_triggered_review_catches_motivating_duplication_case() {
     let review_outcome = handler.on_stop(&pr_review_exec.id).await;
     let followup_revision_id = match &review_outcome {
         StopOutcome::ReviewPassRevisionCreated { revision_task_id, .. } => revision_task_id.clone(),
-        other => panic!(
-            "duplication finding must force a follow-up revision (category-forced, \
-             regardless of severity); got {other:?}"
-        ),
+        other => panic!("a medium duplication finding must force a follow-up revision; got {other:?}"),
     };
 
     let followup = db.get_work_item(&followup_revision_id).unwrap();
