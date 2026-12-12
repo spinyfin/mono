@@ -1703,3 +1703,29 @@ mod.main()
     let forwarded: Value = serde_json::from_str(logged.lines().next().unwrap()).unwrap();
     assert_eq!(forwarded["detail"], "unexpected adapter error (RuntimeError)");
 }
+
+#[tokio::test]
+async fn ci_watch_guard_blocks_native_kiro_command_payload() {
+    let fx = KiroTestFixture::new(None, true);
+    let driver = KiroDriver::default();
+    let run_id = "run-ci-watch";
+    let state = driver
+        .provision_workspace(&fx.workspace, "brief", run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
+    driver
+        .write_permission_config(
+            &fx.permission_input(run_id, WorkerKind::Standard, false),
+            fx._temp.path(),
+        )
+        .await
+        .unwrap();
+    let ws = fs::canonicalize(&fx.workspace).unwrap();
+    let command = "gh pr checks --watch";
+    let payload = pr_payload(&ws, "execute_bash", "shell", command, json!({"command": command}));
+    let (decision, reason) = invoke_json(&runtime.control_dir, &payload, &[]);
+    assert_eq!(decision, "deny");
+    assert!(reason.contains("pr checks --wait"), "{reason}");
+}

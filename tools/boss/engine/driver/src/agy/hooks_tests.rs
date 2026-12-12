@@ -1037,3 +1037,12 @@ mod python_scratch_tests;
 
 #[path = "command_grant_tests.rs"]
 mod command_grant_tests;
+
+#[test]
+fn ci_watch_guard_blocks_native_agy_command_payload() {
+    let fx = Fixture::new("ci-watch");
+    fx.install(WorkerKind::Standard);
+    let (_, body, _) = authorize(&fx.process_home, &run_command_payload("gh pr checks --watch"));
+    assert_eq!(decision(&body), "deny", "{body}");
+    assert!(body.to_string().contains("pr checks --wait"));
+}

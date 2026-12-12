@@ -1710,6 +1710,15 @@ fn materialize_guards_for(
         });
     }
 
+    if config.is_standard_worker {
+        planned.push(Planned {
+            name: "ci_watch_guard",
+            source: GuardSource::Inline(crate::experiment_guards::ci_watch_guard_script().to_owned()),
+            matcher: "Bash",
+            extra_env: Vec::new(),
+        });
+    }
+
     for (index, guard) in planned.into_iter().enumerate() {
         let guard_name = format!("{index:02}_{}", guard.name);
         let guard_path = match guard.source {

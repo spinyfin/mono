@@ -148,6 +148,14 @@ pub(crate) fn guard_commands_with_path_env(
             run_once: false,
         });
     }
+    if config.is_standard_worker {
+        out.push(Guard {
+            command: crate::experiment_guards::ci_watch_guard_command(),
+            matcher: "Bash",
+            timeout_sec: None,
+            run_once: false,
+        });
+    }
     out
 }
 

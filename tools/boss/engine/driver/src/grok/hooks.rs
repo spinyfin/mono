@@ -530,11 +530,7 @@ mod tests {
             c.checkleft_guard_script = Some(PathBuf::from("/tmp/settings/boss-checkleft-push-guard.py"));
         });
         let guards = guard_commands(&config);
-        assert_eq!(
-            guards.len(),
-            5,
-            "path + launch + github-repo-admin + pr-redirect + checkleft: {config:?}"
-        );
+        assert_eq!(guards.len(), 6, "CI + path + launch + github-repo-admin + pr-redirect + checkleft: {config:?}");
         assert!(guards[0].command.contains("BOSS_DATA_DIR="));
         assert!(guards[0].command.contains("boss-path-guard.py"));
         assert_eq!(guards[0].matcher, "*");
@@ -561,11 +557,7 @@ mod tests {
             c.git_store_guard_script = Some(PathBuf::from("/tmp/settings/boss-git-store-guard.py"));
         });
         let guards = guard_commands(&config);
-        assert_eq!(
-            guards.len(),
-            5,
-            "path + git store + launch + github-repo-admin + pr-redirect: {config:?}"
-        );
+        assert_eq!(guards.len(), 6, "CI + path + git store + launch + github-repo-admin + pr-redirect: {config:?}");
         assert!(
             guards[1].command.contains("BOSS_WORKSPACE='/tmp/ws'"),
             "{}",
@@ -649,17 +641,13 @@ mod tests {
     fn guard_commands_revision_appends_revision_guard() {
         let config = interception_config(|c| c.is_revision = true);
         let guards = guard_commands(&config);
-        assert_eq!(
-            guards.len(),
-            4,
-            "launch + github-repo-admin + pr-redirect + revision: {config:?}"
-        );
+        assert_eq!(guards.len(), 5, "CI + launch + github-repo-admin + pr-redirect + revision: {config:?}");
         assert!(
             guards[2].command.starts_with(&format!("{PR_REDIRECT_REVISION_ENV}=1 ")),
             "revision PR-redirect must set {PR_REDIRECT_REVISION_ENV}: {}",
             guards[2].command
         );
-        assert_eq!(guards.last().unwrap().command, REVISION_PR_GUARD_COMMAND);
+        assert_eq!(guards[2].command, REVISION_PR_GUARD_COMMAND);
     }
 
     #[test]
@@ -1311,6 +1299,27 @@ mod tests {
         ] {
             assert_eq!(decide(command)["decision"], "approve", "{command}");
         }
+    }
+
+    #[test]
+    fn ci_watch_guard_blocks_native_grok_command_payload() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let adapter = write_adapter_script(tmp.path());
+        let guards = guard_commands(&interception_config(|c| c.is_standard_worker = true));
+        let guard = guards
+            .iter()
+            .find(|guard| guard.command.contains("polls GitHub for CI"))
+            .unwrap();
+        let payload = json!({
+            "hookEventName": "pre_tool_use",
+            "toolName": "run_terminal_command",
+            "toolInput": {"command": "gh pr checks --watch"},
+        });
+        let (code, stdout, stderr) = run_adapter(&adapter, &guard.command, &payload, true);
+        assert_eq!(code, 0, "{stderr}");
+        let decision: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(decision["decision"], "deny");
+        assert!(stdout.contains("pr checks --wait"));
     }
 
     #[test]

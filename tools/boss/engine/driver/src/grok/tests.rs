@@ -1051,8 +1051,8 @@ async fn write_permission_config_writes_real_hook_wiring() {
 
     let hooks_doc: serde_json::Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
     let pre_tool_use = hooks_doc["hooks"]["PreToolUse"].as_array().unwrap();
-    // forwarder + path guard + boss-launch guard + github-repo-admin guard + pr-redirect guard + checkleft guard.
-    assert_eq!(pre_tool_use.len(), 6, "{pre_tool_use:#?}");
+    // forwarder + CI + path + boss-launch + github-repo-admin + pr-redirect + checkleft.
+    assert_eq!(pre_tool_use.len(), 7, "{pre_tool_use:#?}");
     for event in [
         "SessionStart",
         "UserPromptSubmit",

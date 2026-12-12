@@ -2416,3 +2416,21 @@ fn bedrock_reprovision_enforces_0600_mode_and_replaces_symlinks() {
         assert_eq!(fs::read_to_string(&decoy).unwrap(), "do-not-overwrite");
     });
 }
+
+#[test]
+fn ci_watch_guard_blocks_polling_in_the_codex_wrapper() {
+    let tmp = TempDir::new().unwrap();
+    let (home, config) = full_interception(tmp.path());
+    let guards = materialize_guards(&home, &config).unwrap();
+    let guard = guards
+        .iter()
+        .find(|guard| guard.command_path.to_string_lossy().contains("ci_watch_guard"))
+        .unwrap();
+    let (decision, reason) = run_codex_wrapper(&guard.command_path, "gh pr checks --watch", tmp.path());
+    assert_eq!(decision, "block");
+    assert!(reason.contains("pr checks --wait"));
+    assert_eq!(
+        run_codex_wrapper(&guard.command_path, "boss pr checks --wait --timeout 2h", tmp.path()).0,
+        "approve"
+    );
+}

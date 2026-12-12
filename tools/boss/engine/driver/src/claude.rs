@@ -1318,6 +1318,13 @@ impl AgentDriver for ClaudeDriver {
             }));
         }
 
+        if config.is_standard_worker {
+            hooks.push(serde_json::json!({
+                "matcher": "Bash",
+                "hooks": [{"type": "command", "command": crate::experiment_guards::ci_watch_guard_command()}],
+            }));
+        }
+
         ToolUseInterceptionWiring {
             pre_tool_use_hooks: hooks,
         }
@@ -2070,8 +2077,8 @@ mod tests {
         // boss-launch guard + github-repo-admin guard + PR redirect guard = 3 (no path guard, no checkleft)
         assert_eq!(
             wiring.pre_tool_use_hooks.len(),
-            3,
-            "remote standard worker must get exactly 3 guards (boss-launch + github-repo-admin + PR redirect): {:?}",
+            4,
+            "remote standard worker must get exactly 4 guards (boss-launch + github-repo-admin + PR redirect + CI polling): {:?}",
             wiring.pre_tool_use_hooks,
         );
         let cmds: Vec<&str> = wiring
