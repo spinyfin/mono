@@ -785,6 +785,7 @@ dependencies = [
  "boss-http-retry",
  "boss-log-files",
  "boss-metrics",
+ "boss-observation-contracts",
  "boss-prose-vocabulary",
  "boss-protocol",
  "boss-protocol-spoke",

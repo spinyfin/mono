@@ -229,7 +229,13 @@ impl ProbeSnapshot {
             // stay readable for the pass's adaptive-poll observations.
             // Age from when the oldest refresh chunk started, matching the
             // initial snapshot: a slow later chunk must not hide an early result.
-            self.results.extend(probe.probe_batch(&urls).await);
+            // Remove old results first: a shared CI fetch may be deferred or
+            // invalidated, neither of which makes the old lifecycle snapshot fresh.
+            for url in &urls {
+                self.results.remove(url);
+            }
+            self.results
+                .extend(crate::shared_ci::probe_full_batch(probe, &urls).await);
             self.taken_at = state.probe_order.lock().unwrap().observation.taken_at();
             self.refreshed_last_call = true;
             let refresh_age = self.taken_at.elapsed();
@@ -594,7 +600,9 @@ pub async fn run_one_pass_tracked(
     if let Some(host) = host {
         super::disarm_drain::drain_pending_merge_disarms(work_db, probe, publisher, host).await;
     }
-    let total = in_review.len()
+    let ci_interests = crate::shared_ci::interested_urls(probe);
+    let total = ci_interests.len()
+        + in_review.len()
         + blocked_conflict.len()
         + blocked_ci.len()
         + blocked_other.len()
@@ -686,6 +694,7 @@ pub async fn run_one_pass_tracked(
         .chain(held_active.iter())
         .map(|candidate| candidate.pr_url.clone())
         .chain(orphaned_chains.iter().map(|chain| chain.pr_url.clone()))
+        .chain(ci_interests.iter().cloned())
         .filter(|url| probe_url_seen.insert(url.clone()))
         .collect();
     state.probe_order.lock().unwrap().retain(&probe_urls);

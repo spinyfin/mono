@@ -406,6 +406,7 @@ pub fn json_doc(
         "headRefOid": head_ref_oid,
         "labels": labels_json,
         "statusCheckRollup": rollup,
+        "ciRollupComplete": true,
     })
     .to_string()
 }
@@ -695,6 +696,8 @@ mod probe_tier_tests;
 mod remediation_push_tests;
 #[cfg(test)]
 mod schedule_tests;
+#[cfg(test)]
+mod shared_ci_tests;
 #[cfg(test)]
 mod sweep_tests;
 #[cfg(test)]

@@ -393,7 +393,7 @@ pub(crate) async fn probe_by_tier(probe: &dyn MergeProbe, request: TierRequest<'
         inputs,
         all_urls,
     } = request;
-    let plan = {
+    let mut plan = {
         let mut tiering = state.tiering();
         let now = Instant::now();
         tiering
@@ -408,12 +408,26 @@ pub(crate) async fn probe_by_tier(probe: &dyn MergeProbe, request: TierRequest<'
                 .unwrap_or_else(boss_engine_utils::epoch_time::now_epoch_secs),
         )
     };
+    // Due worker interests need the full rollup even for held, dormant,
+    // parked, or not-yet-bound PRs. A non-due interest stays on the
+    // shallow tier so ordinary lifecycle watching is not skipped.
+    let due_interests: HashSet<String> = crate::shared_ci::due_urls(probe).into_iter().collect();
+    for url in crate::shared_ci::interested_urls(probe) {
+        if !due_interests.contains(&url) {
+            continue;
+        }
+        plan.shallow.retain(|candidate| candidate != &url);
+        plan.shallow_due.retain(|candidate| candidate != &url);
+        if !plan.full.contains(&url) {
+            plan.full.push(url);
+        }
+    }
     let sequences = crate::pass::allocate_source_observation_sequences(work_db, &plan.full);
     state.probe_order.lock().unwrap().observation.clear();
     let trace = &state.trace;
     let full_chunks_before = trace.probe_work(ProbeDepth::Full.chunk_work_kind());
     let shallow_chunks_before = trace.probe_work(ProbeDepth::Shallow.chunk_work_kind());
-    let mut results = probe.probe_batch(&plan.full).await;
+    let mut results = crate::shared_ci::probe_full_batch(probe, &plan.full).await;
     let shallow_results = if plan.shallow_due.is_empty() {
         HashMap::new()
     } else {

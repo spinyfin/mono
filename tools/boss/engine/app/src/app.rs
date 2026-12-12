@@ -683,6 +683,8 @@ struct ServerState {
     /// without shelling out to `gh`. Defaults to `CommandMergeProbe::new()`
     /// in production (see [`Self::new_arc_with_app_pid_and_merge_probe`]).
     merge_probe: Arc<dyn MergeProbe>,
+    /// Shared PR-head observations for worker request handlers and the merge poller.
+    ci_observations: boss_observation_contracts::ci_observations::CiObservations,
     /// Provider log reader / per-job retry factory for `ReadCiJobLog` and `RetryCiJob`.
     #[builder(default = ci_jobs::default_ci_log_reader_factory())]
     ci_log_reader: ci_jobs::DynamicCiLogReaderFactory,
@@ -1817,6 +1819,7 @@ impl ServerState {
                 .cube_client(cube_client_for_state)
                 .publisher(publisher_for_state)
                 .merge_probe(merge_probe_for_state)
+                .ci_observations(boss_observation_contracts::ci_observations::CiObservations::default())
                 .ci_log_reader(ci_log_reader_override.unwrap_or_else(ci_jobs::default_ci_log_reader_factory))
                 .direct_merge_executor(direct_merge_executor_for_state)
                 .dispatch_events(dispatch_events_for_state)

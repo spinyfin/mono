@@ -85,9 +85,8 @@ impl CommandMergeProbe {
     }
 }
 
-#[async_trait]
-impl MergeProbe for CommandMergeProbe {
-    async fn probe(&self, pr_url: &str) -> Result<PrLifecycleProbe> {
+impl CommandMergeProbe {
+    async fn probe_via_cli(&self, pr_url: &str) -> Result<PrLifecycleProbe> {
         let output = self.output(&[
             "pr",
             "view",
@@ -143,7 +142,9 @@ impl MergeProbe for CommandMergeProbe {
         // web UI). The legacy commit-status REST endpoint returns
         // `state:"pending"` in that case, which lets us show a non-green
         // indicator instead of a false-positive green.
-        let combined_state = self.fetch_commit_combined_state_for_empty_rollup(&stdout, pr_url).await;
+        let combined_state =
+            combined_state_lookup_outcome(self.fetch_commit_combined_state_for_empty_rollup(&stdout, pr_url).await)
+                .map_err(anyhow::Error::msg)?;
         let mut probe = parse_probe_json(pr_url, &stdout, combined_state.as_deref())?;
         if probe.base_branch_tip_oid.is_none()
             && matches!(
@@ -167,6 +168,17 @@ impl MergeProbe for CommandMergeProbe {
         probe.merge_queue_position = queue_entry.as_ref().and_then(|e| e.position);
         probe.merge_queue_enqueued_at = queue_entry.and_then(|e| e.enqueued_at);
         Ok(probe)
+    }
+}
+
+#[async_trait]
+impl MergeProbe for CommandMergeProbe {
+    async fn probe(&self, pr_url: &str) -> Result<PrLifecycleProbe> {
+        self.probe_batch_via_graphql(&[pr_url.to_owned()])
+            .await
+            .remove(pr_url)
+            .unwrap_or_else(|| Err("CI batch omitted requested PR".to_owned()))
+            .map_err(anyhow::Error::msg)
     }
 
     async fn probe_batch(&self, pr_urls: &[String]) -> HashMap<String, std::result::Result<PrLifecycleProbe, String>> {
@@ -309,9 +321,8 @@ impl ProbeDepth {
 /// - `contexts(first: 30)` — the CI rollup on the head commit, and
 ///   deliberately **not** trimmed further even though the sampled PRs all
 ///   carry 3. This connection is the only one whose truncation is not
-///   cosmetic: a dropped failing context reads as a *green* rollup, which
-///   would move a task to Review on a red PR. The asymmetry (a wasted node
-///   budget versus a false green) is worth ~20 nodes.
+///   cosmetic: pageInfo and totalCount explicitly mark a truncated response
+///   incomplete, preventing a dropped failure from reading as green.
 ///
 /// Together these cut a typical probe from ~300 requested nodes to ~51 —
 /// roughly a 6x GraphQL-cost reduction with no behavioural loss for any
@@ -325,7 +336,7 @@ pub(crate) const PR_PROBE_FIELDS: &str = concat!(
     "mergeQueueEntry { state position enqueuedAt } ",
     "autoMergeRequest { enabledAt } ",
     "mergeCommit { oid } updatedAt ",
-    "commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 30) { nodes { ",
+    "commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 30) { totalCount pageInfo { hasNextPage } nodes { ",
     // `completedAt` is requested for one reader only: it is the episode
     // discriminator `trunk_queue_adopt` keys adoption on (a head sha is not
     // one — a PR can be queued twice on an unchanged head) and the only
@@ -434,7 +445,7 @@ impl CommandMergeProbe {
                                 continue;
                             }
                             if tokio::time::Instant::now() >= deadline {
-                                let msg = "probe deadline exhausted; retrying next pass".to_owned();
+                                let msg = crate::probe_budget::PROBE_DEADLINE_EXHAUSTED.to_owned();
                                 out.extend(chunk.iter().map(|url| (url.clone(), Err(msg.clone()))));
                                 continue;
                             }
@@ -721,25 +732,47 @@ impl CommandMergeProbe {
         // the allowance on status lookups or untrusted nodes.
         for url in &order {
             let Some(flat) = pending.remove(url) else { continue };
+            if RATE_LIMIT_REJECTED.try_with(|flag| flag.get()).unwrap_or(false) {
+                out.insert(
+                    url.clone(),
+                    Err("GitHub API rate limit exceeded; commit-status lookup deferred".to_owned()),
+                );
+                continue;
+            }
             let Some(flat) = flat else {
                 out.extend(self.probe_each_individually(std::slice::from_ref(url), deadline).await);
                 continue;
             };
-            let combined_state = match self
+            match self
                 .fetch_commit_combined_state_with_deadline(&flat, url, deadline)
                 .await
             {
-                Ok(state) => state,
-                Err(err) => {
+                Ok(combined_state) => {
+                    let result = parse_probe_json(url, &flat, combined_state.as_deref()).map_err(|err| err.to_string());
+                    if result.is_ok() {
+                        crate::probe_budget::completed(url);
+                    }
+                    out.insert(url.clone(), result);
+                }
+                Err(err) if crate::poll_metrics::is_rate_limit_error(&err) => {
+                    out.insert(url.clone(), Err(err));
+                }
+                Err(err) if crate::probe_budget::is_deadline_error(&err) => {
                     out.insert(url.clone(), Err(err));
                     continue;
                 }
-            };
-            let result = parse_probe_json(url, &flat, combined_state.as_deref()).map_err(|err| err.to_string());
-            if result.is_ok() {
-                crate::probe_budget::completed(url);
+                Err(err) => {
+                    // Keep mergeability, review, and labels. Do not stamp
+                    // attendance: a deferred lookup still leads the next pass
+                    // so REST spend rotates across empty-rollup PRs.
+                    tracing::debug!(
+                        error = %err,
+                        "commit-status lookup failed; continuing without combined state"
+                    );
+                    let result = parse_probe_json(url, &flat, None).map_err(|err| err.to_string());
+                    out.insert(url.clone(), result);
+                }
             }
-            out.insert(url.clone(), result);
         }
         out
     }
@@ -904,7 +937,7 @@ impl CommandMergeProbe {
             if tokio::time::Instant::now() < deadline {
                 crate::probe_budget::attend(std::slice::from_ref(url));
             }
-            let result = crate::probe_budget::bounded(deadline, self.probe(url))
+            let result = crate::probe_budget::bounded(deadline, self.probe_via_cli(url))
                 .await
                 .and_then(|result| result.map_err(|err| err.to_string()));
             if result.is_ok() {
@@ -942,6 +975,7 @@ pub(crate) fn flatten_batched_pr_node(node: &serde_json::Value) -> serde_json::V
         "defaultBranch": node["repository"]["defaultBranchRef"]["name"],
         "labels": labels,
         "statusCheckRollup": rollup,
+        "ciRollupComplete": crate::probe_ci::rollup_complete(node),
         "ciHeadOid": node["commits"]["nodes"][0]["commit"]["oid"],
         "reviewDecision": node["reviewDecision"],
         "reviews": reviews,
@@ -1056,12 +1090,14 @@ impl CommandMergeProbe {
     /// When `statusCheckRollup` is empty/null in `json_body`, fetches the
     /// legacy commit-status combined state (`pending` / `success` /
     /// `failure` / `error`) from GitHub's REST endpoint and returns it as
-    /// a lowercase string. Returns `None` on any error, when the rollup
-    /// is non-empty (the caller should rely on rollup data in that
-    /// case), or when the commit has zero recorded statuses — GitHub
-    /// reports `state:"pending"` even when `total_count == 0`, which
-    /// would otherwise show up as a stuck yellow "waiting for CI" icon on
-    /// PRs in repos with no checks configured.
+    /// a lowercase string. Returns `Ok(None)` when the rollup is non-empty
+    /// (the caller should rely on rollup data in that case) or when the
+    /// commit has zero recorded statuses. Transport, HTTP, rate-limit, and
+    /// probe-deadline failures are returned as `Err`. The batched caller
+    /// keeps rate-limit and deadline errors and treats transport/HTTP
+    /// failures as absent combined state so mergeability and review still
+    /// land. The CLI path ([`combined_state_lookup_outcome`]) still treats
+    /// every non-rate-limit failure as absent combined state.
     ///
     /// This is the one sub-signal in the probe fetched over REST rather
     /// than GraphQL, so it's the one that can use a conditional request:
@@ -1069,11 +1105,13 @@ impl CommandMergeProbe {
     /// an unchanged commit's status comes back as a free `304` instead of
     /// a full re-fetch (doc: `github-event-detection-webhooks-vs-polling`,
     /// §9.2).
-    async fn fetch_commit_combined_state_for_empty_rollup(&self, json_body: &str, pr_url: &str) -> Option<String> {
+    async fn fetch_commit_combined_state_for_empty_rollup(
+        &self,
+        json_body: &str,
+        pr_url: &str,
+    ) -> Result<Option<String>, String> {
         self.fetch_commit_combined_state_with_deadline(json_body, pr_url, crate::probe_budget::deadline())
             .await
-            .ok()
-            .flatten()
     }
 
     async fn fetch_commit_combined_state_with_deadline(
@@ -1087,7 +1125,7 @@ impl CommandMergeProbe {
             return Ok(None);
         };
         if tokio::time::Instant::now() >= deadline {
-            return Err("probe deadline exhausted; retrying next pass".to_owned());
+            return Err(crate::probe_budget::PROBE_DEADLINE_EXHAUSTED.to_owned());
         }
 
         let cached_etag = self
@@ -1112,15 +1150,42 @@ impl CommandMergeProbe {
         measurement.attempt();
         let _ = crate::probe_budget::CONTEXT.try_with(|c| c.order.lock().unwrap().attempt(pr_url));
         let output = crate::probe_budget::bounded(deadline, self.output(&args)).await?;
-        let Ok(output) = output else { return Ok(None) };
+        let output = output.map_err(|err| format!("commit-status request failed: {err}"))?;
         measurement.complete();
 
         let outcome = classify_conditional_output(&output);
+        if outcome == ConditionalGetOutcome::Failed {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if is_rate_limit_error(&stderr) || is_rate_limit_error(&String::from_utf8_lossy(&output.stdout)) {
+                record_rate_limit_remaining(0, "rate_limit_rejection");
+                let _ = RATE_LIMIT_REJECTED.try_with(|rejected| rejected.set(true));
+            }
+            return Err(format!("commit-status request failed: {}", stderr.trim()));
+        }
         Ok(resolve_and_cache_combined_state(
             &self.commit_status_cache,
             &api_path,
             outcome,
         ))
+    }
+}
+
+/// Rate-limit rejections must stop the probe so the pass backs off.
+/// Any other lookup failure is ignored: the empty-rollup classifier
+/// still has mergeability, review, and labels.
+pub(crate) fn combined_state_lookup_outcome(
+    result: std::result::Result<Option<String>, String>,
+) -> std::result::Result<Option<String>, String> {
+    match result {
+        Ok(state) => Ok(state),
+        Err(err) if crate::poll_metrics::is_rate_limit_error(&err) => Err(err),
+        Err(err) => {
+            tracing::debug!(
+                error = %err,
+                "commit-status lookup failed; continuing without combined state"
+            );
+            Ok(None)
+        }
     }
 }
 
@@ -1139,8 +1204,10 @@ fn combined_status_path(root: &serde_json::Value, pr_url: &str) -> Option<String
 /// Pure parser for GitHub's `repos/{owner}/{repo}/commits/{sha}/status`
 /// response shape (`{state, total_count}`). A commit with zero recorded
 /// statuses reports `state:"pending"` even though there is nothing to
-/// wait on — keying on `total_count` collapses that case to `None` so
-/// the caller treats the PR as `Clean` instead of stuck in-flight.
+/// wait on — keying on `total_count` collapses that case to `None`. The
+/// empty-rollup classifier treats absent combined state as `Clean` on the
+/// lifecycle `ci` field (repos with no checks). Observation completeness
+/// still refuses to settle without CI-role evidence.
 pub(crate) fn parse_combined_status_response(body: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
     let total_count = v.get("total_count").and_then(|t| t.as_u64()).unwrap_or(0);
@@ -1152,12 +1219,9 @@ pub(crate) fn parse_combined_status_response(body: &str) -> Option<String> {
 }
 
 /// Parse the raw JSON document `gh pr view --json …` returns into a
-/// [`PrLifecycleProbe`]. Pure function so the parsing rules can be
-/// unit-tested without shelling out. A document that fails to parse
-/// is *not* treated as conflicting / failing — we fall back to an
-/// `Open(clean)` shape so a malformed gh response can't fire a
-/// false-positive blocked flip. Real failures (auth, network) come
-/// through as `Err` from the shelling-out layer, not via this path.
+/// [`PrLifecycleProbe`]. Invalid JSON is an error. Missing or incomplete
+/// check data never establishes CI success, while observed failures retain
+/// the existing fast-fail classification.
 ///
 /// `combined_state` is the optional result from the legacy commit-status
 /// REST API (`pending` / `success` / `failure` / `error`). It is only
@@ -1233,6 +1297,10 @@ pub(crate) fn parse_probe_json(url: &str, body: &str, combined_state: Option<&st
         .into_iter()
         .partition(|leaf| leaf_matches_check_name(leaf, review_signal_names));
     let classified = classify_ci_full(&ci_leaves, combined_state);
+    let ci_checks = crate::probe_ci::capture_checks(&root, owner, classified.status.clone());
+    // Lifecycle consumers still key off the existing classifier. Observation
+    // strictness lives on `ci_checks` (`completeness`, `required_status`,
+    // `settled()`), not on this field.
     let ci = classified.status;
     let outstanding_required_checks = classified.outstanding_names;
     // Read from the same post-partition leaf set `classify_ci` sees, so the
@@ -1305,6 +1373,7 @@ pub(crate) fn parse_probe_json(url: &str, body: &str, combined_state: Option<&st
     Ok(PrLifecycleProbe {
         url: url.to_owned(),
         state,
+        ci_checks: Some(ci_checks),
         base_ref_oid,
         base_branch_tip_oid,
         head_ref_oid,

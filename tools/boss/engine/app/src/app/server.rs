@@ -1639,6 +1639,10 @@ async fn serve_scoped(
     let merge_probe = overrides
         .merge_poll_probe
         .unwrap_or_else(|| Arc::new(CommandMergeProbe::new()));
+    let merge_probe = Arc::new(boss_engine_merge_poller::CiObservationProbe::new(
+        merge_probe,
+        server_state.ci_observations.clone(),
+    ));
     let trunk_queue_api: Arc<dyn boss_engine_merge_poller::trunk_queue_poller::TrunkQueueApi> =
         Arc::new(server_state.trunk_client.clone());
     let pr_reconcile_requests = server_state

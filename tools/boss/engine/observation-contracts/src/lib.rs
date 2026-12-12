@@ -1,5 +1,6 @@
 //! Shared observation contracts for completion and merge polling.
 
+pub mod ci_observations;
 pub mod conflict_stop_gate;
 
 use std::collections::HashMap;
@@ -23,6 +24,8 @@ use boss_work_db::{LatePrCandidate, PendingMergeCheck, ReviewBatchDispatch, Work
 pub struct PrLifecycleProbe {
     pub url: String,
     pub state: PrLifecycleState,
+    /// Full check details, when requested. Absence never establishes CI success.
+    pub ci_checks: Option<ci_observations::CiChecks>,
     /// Sha of the PR's base ref at probe time. Captured for the
     /// conflict-resolution flow (`conflict_resolutions.base_sha_at_trigger`,
     /// design Q3); currently informational for the merge poller.
@@ -389,6 +392,11 @@ impl ShallowProbe {
 /// directly.
 #[async_trait]
 pub trait MergeProbe: Send + Sync {
+    /// Engine-owned worker interests, serviced by the existing merge poller.
+    fn ci_observations(&self) -> Option<&ci_observations::CiObservations> {
+        None
+    }
+
     /// Returns the latest lifecycle state for `pr_url`. Errors are
     /// reserved for tool / network failures; "PR doesn't exist" is
     /// reported as `Ok` with `state=ClosedUnmerged` so the poller's

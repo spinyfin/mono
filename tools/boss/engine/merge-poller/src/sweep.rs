@@ -198,7 +198,7 @@ pub async fn reconcile_batch(
     // A URL that has dropped off every list costs nothing here and is
     // reported as "no tier", which retires its adaptive slot.
     let mut probe_seen = std::collections::HashSet::new();
-    let probe_urls: Vec<String> = in_review
+    let lifecycle_urls: Vec<String> = in_review
         .iter()
         .chain(blocked_conflict.iter())
         .chain(blocked_ci.iter())
@@ -209,6 +209,15 @@ pub async fn reconcile_batch(
         .chain(orphaned_chains.iter().map(|chain| chain.pr_url.clone()))
         .filter(|url| probe_seen.insert(url.clone()))
         .collect();
+    let mut probe_urls = lifecycle_urls.clone();
+    for url in crate::shared_ci::interested_urls(probe)
+        .into_iter()
+        .filter(|url| wanted.contains(url.as_str()))
+    {
+        if probe_seen.insert(url.clone()) {
+            probe_urls.push(url);
+        }
+    }
     if probe_urls.is_empty() {
         tracing::debug!(
             pr_count = pr_urls.len(),
@@ -218,7 +227,7 @@ pub async fn reconcile_batch(
         return (outcome, pr_urls.iter().map(|url| (url.clone(), None)).collect());
     }
     let source_observation_sequences = allocate_source_observation_sequences(work_db, &probe_urls);
-    let probe_results = probe.probe_batch(&probe_urls).await;
+    let probe_results = crate::shared_ci::probe_full_batch_with_lifecycle(probe, &probe_urls, &lifecycle_urls).await;
 
     let mut seen = std::collections::HashSet::new();
     for candidate in in_review
