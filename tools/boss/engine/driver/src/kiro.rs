@@ -131,6 +131,14 @@ pub const TRANSCRIPT_DRIVER_SLUG: &str = "kiro";
 /// Blocking dialog shown by `kiro-cli` when the host account is not logged in.
 pub const LOGIN_DIALOG_MARKER: &str = "You are not logged in. Login now?";
 
+/// Opening shared by both agent-version menus `kiro-cli` 3.x can show before
+/// its terminal UI: the launch prompt (`Continue with V3` / `Stay on V2, …`)
+/// and the launch notice for a machine that pinned V2 (`Switch to V3` /
+/// `Keep V2`). Workers pass `--v3`, which selects the engine, so neither menu
+/// is expected; if one appears the launcher refuses it at once instead of
+/// answering it, because the V2/V3 choice belongs to the machine's owner.
+pub const V3_LAUNCH_PROMPT_MARKER: &str = "Kiro CLI 3.0 is here.";
+
 static KIRO_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
     name: "kiro",
     harness: crate::HARNESS_KIRO,
@@ -468,7 +476,11 @@ impl AgentDriver for KiroDriver {
             ],
             prompt_prefixes: vec!["›".into()],
             idle_debounce_polls: 2,
-            blocking_dialog_markers: vec![LOGIN_DIALOG_MARKER.into(), "requires approval".into()],
+            blocking_dialog_markers: vec![
+                LOGIN_DIALOG_MARKER.into(),
+                "requires approval".into(),
+                V3_LAUNCH_PROMPT_MARKER.into(),
+            ],
         })
     }
 

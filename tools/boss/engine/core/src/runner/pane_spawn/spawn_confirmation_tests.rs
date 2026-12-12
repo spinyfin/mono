@@ -771,8 +771,12 @@ async fn agy_spawn_error_includes_cli_status_and_stderr_from_the_control_dir() {
     .await
     .expect_err("a CLI that exited cannot become ready");
     // The dispatcher persists this full error chain as spawn_failed.detail.
+    // The launcher's failure record ends the wait at once and is named as such.
     let message = format!("{err:#}");
-    assert!(message.contains("composer never became ready"), "{message}");
+    assert!(
+        message.contains("the launcher reported that the driver never became ready"),
+        "{message}"
+    );
     assert!(message.contains("CLI exit status: 2"), "{message}");
     assert!(message.contains("rejected invocation sentinel"), "{message}");
     assert!(message.contains(control.to_str().unwrap()), "{message}");

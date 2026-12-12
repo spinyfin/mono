@@ -100,12 +100,52 @@ pub struct DeliveryStep {
 /// refusal also supplies the specific failure when brief delivery ends.
 pub fn read_delivery_log(home: &Path) -> Vec<DeliveryStep> {
     fs::read_to_string(home.join(DELIVERY_LOG))
-        .map(|text| {
-            text.lines()
-                .filter_map(|line| serde_json::from_str(line).ok())
-                .collect()
-        })
+        .map(|text| parse_delivery_log(&text))
         .unwrap_or_default()
+}
+
+fn parse_delivery_log(text: &str) -> Vec<DeliveryStep> {
+    text.lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// How far this attempt's launcher has got with starting the driver, as it
+/// has durably recorded in its delivery home.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LauncherStartup {
+    /// No record from this attempt's launcher yet.
+    NotStarted,
+    /// The launcher is running. It forks the CLI straight away, bounds the
+    /// CLI's readiness by [`STAGE_TIMEOUT`] from that fork, and records either
+    /// readiness or its own failure.
+    Running,
+    /// The launcher saw the driver's composer ready (`composer_ready`, logged
+    /// before a pre-brief gate runs, or `ready`, logged before the paste).
+    ComposerReady,
+    /// The launcher gave up before the composer was ready: the CLI exited,
+    /// showed a startup dialog, or outlasted the readiness budget.
+    Failed,
+}
+
+/// Read [`LauncherStartup`] from `home`. The launcher creates its delivery
+/// log before forking the CLI, and provisioning removes the previous
+/// attempt's log, so an existing log belongs to this attempt's launcher.
+pub fn launcher_startup(home: &Path) -> LauncherStartup {
+    let log = fs::read_to_string(home.join(DELIVERY_LOG)).ok();
+    let steps = log.as_deref().map(parse_delivery_log).unwrap_or_default();
+    if steps
+        .iter()
+        .any(|step| step.step == "composer_ready" || step.step == "ready")
+    {
+        LauncherStartup::ComposerReady
+    } else if undelivered_marker_present(home) || steps.iter().any(|step| step.step == "failed") {
+        LauncherStartup::Failed
+    } else if log.is_some() {
+        LauncherStartup::Running
+    } else {
+        LauncherStartup::NotStarted
+    }
 }
 
 /// Failure evidence to include in the dispatch error before teardown. The
@@ -549,6 +589,33 @@ for starting in ([b"Quick safety check:"], []):
         provision(&config, &home, "second", &crate::ClaudeDriver).unwrap();
         assert_eq!(delivery_state(&home), DeliveryState::Pending);
         assert!(read_delivery_log(&home).is_empty());
+    }
+
+    #[test]
+    fn launcher_startup_follows_the_launchers_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        provision(home, home, "brief", &crate::KiroDriver::default()).unwrap();
+        assert_eq!(launcher_startup(home), LauncherStartup::NotStarted);
+        // The launcher creates its log before it forks the CLI.
+        fs::write(home.join(DELIVERY_LOG), "").unwrap();
+        assert_eq!(launcher_startup(home), LauncherStartup::Running);
+        fs::write(home.join(DELIVERY_LOG), "{\"step\":\"composer_ready\",\"at_ms\":1}\n").unwrap();
+        assert_eq!(launcher_startup(home), LauncherStartup::ComposerReady);
+        // A failure after the composer was ready is the later waits' to report.
+        fs::write(home.join(UNDELIVERED_MARKER), "").unwrap();
+        assert_eq!(launcher_startup(home), LauncherStartup::ComposerReady);
+        fs::write(home.join(DELIVERY_LOG), "{\"step\":\"failed\",\"at_ms\":1}\n").unwrap();
+        assert_eq!(launcher_startup(home), LauncherStartup::Failed);
+        fs::remove_file(home.join(DELIVERY_LOG)).unwrap();
+        assert_eq!(
+            launcher_startup(home),
+            LauncherStartup::Failed,
+            "the marker alone is enough"
+        );
+
+        provision(home, home, "brief", &crate::KiroDriver::default()).unwrap();
+        assert_eq!(launcher_startup(home), LauncherStartup::NotStarted);
     }
 
     #[test]

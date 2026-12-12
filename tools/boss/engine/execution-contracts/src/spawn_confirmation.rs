@@ -20,6 +20,19 @@ pub enum SpawnConfirmationError {
         run_id: String,
         timeout_secs: u64,
     },
+    /// The launcher reported that it gave up before the driver's composer was
+    /// ready: the CLI exited, showed a startup dialog, or stayed on a startup
+    /// screen past the launcher's own readiness budget. The launcher's reason
+    /// and the CLI's last screen follow this error as context.
+    #[error(
+        "refusing to complete {driver_name} spawn for {run_id}: the launcher reported that the driver never became \
+         ready ({waited_secs}s after the pane started); recording a failed spawn"
+    )]
+    LauncherReportedNotReady {
+        driver_name: String,
+        run_id: String,
+        waited_secs: u64,
+    },
     #[error(
         "refusing to complete {driver_name} spawn for {run_id}: no driver hook or session event arrived within \
          {timeout_secs}s after prompt delivery; recording a failed spawn"
@@ -91,6 +104,14 @@ pub fn composer_not_ready_error(driver_name: &str, run_id: &str, timeout: Durati
         driver_name: driver_name.to_owned(),
         run_id: run_id.to_owned(),
         timeout_secs: timeout.as_secs(),
+    })
+}
+
+pub fn launcher_not_ready_error(driver_name: &str, run_id: &str, waited: Duration) -> anyhow::Error {
+    anyhow::Error::from(SpawnConfirmationError::LauncherReportedNotReady {
+        driver_name: driver_name.to_owned(),
+        run_id: run_id.to_owned(),
+        waited_secs: waited.as_secs(),
     })
 }
 

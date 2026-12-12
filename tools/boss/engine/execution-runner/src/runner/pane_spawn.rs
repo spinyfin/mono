@@ -726,13 +726,18 @@ impl PaneSpawnRunner {
         }
     }
 
-    fn spawn_confirm_timeouts(&self, driver: &dyn crate::driver::AgentDriver) -> (StdDuration, StdDuration) {
+    /// `(composer, launcher, turn)` start-wait bounds for `driver`.
+    fn spawn_confirm_timeouts(
+        &self,
+        driver: &dyn crate::driver::AgentDriver,
+    ) -> (StdDuration, StdDuration, StdDuration) {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(timeout) = self.overrides.spawn_confirm_timeout.get() {
-            return (*timeout, *timeout);
+            return (*timeout, *timeout, *timeout);
         }
         (
             super::spawn_confirmation::COMPOSER_READY_TIMEOUT,
+            super::spawn_confirmation::LAUNCHER_READY_TIMEOUT,
             super::spawn_confirmation::turn_start_timeout_for_driver(driver, self.cfg.rollout_discovery_timeout),
         )
     }
@@ -1797,7 +1802,7 @@ impl ExecutionRunner for PaneSpawnRunner {
                 spawn_to_confirm_gap_ms = spawned_at.elapsed().as_millis() as u64,
                 "starting spawn confirmation",
             );
-            let (composer_timeout, turn_timeout) = self.spawn_confirm_timeouts(driver.as_ref());
+            let (composer_timeout, launcher_timeout, turn_timeout) = self.spawn_confirm_timeouts(driver.as_ref());
             let confirm = confirm_local_spawn(
                 &tmux_host,
                 driver.as_ref(),
@@ -1807,6 +1812,7 @@ impl ExecutionRunner for PaneSpawnRunner {
                 workspace_path,
                 SpawnConfirmBounds {
                     composer_timeout,
+                    launcher_timeout,
                     turn_timeout,
                     prompt: self.prompt_submit_policy(driver.as_ref()),
                 },
@@ -1867,6 +1873,7 @@ impl ExecutionRunner for PaneSpawnRunner {
             if let Err(err) = confirm
                 && (err.is::<boss_tmux::BlockingDialogOnScreen>()
                     || err.is::<crate::driver::DriverCredentialsUnavailable>()
+                    || launcher_gave_up(&err)
                     || !reap_vetoed_by_late_evidence(spawner.driver_signals(), started.slot_id, &execution.id, &err))
             {
                 tracing::warn!(
@@ -1951,6 +1958,17 @@ impl PaneSpawnRunner {
             }
         }
     }
+}
+
+/// Whether the launcher itself reported that the driver never became ready.
+/// The launcher kills the driver's process group on its way out, so no late
+/// evidence can keep such a pane, just as for a refused startup dialog.
+fn launcher_gave_up(err: &anyhow::Error) -> bool {
+    use super::spawn_confirmation::{SpawnConfirmationError, spawn_confirmation_error};
+    matches!(
+        spawn_confirmation_error(err),
+        Some(SpawnConfirmationError::LauncherReportedNotReady { .. })
+    )
 }
 
 /// Whether evidence that arrived while confirmation was failing means the
@@ -2120,6 +2138,8 @@ struct PrePaneTimings {
 /// The bounds on each of spawn confirmation's waits.
 pub(crate) struct SpawnConfirmBounds {
     pub(crate) composer_timeout: StdDuration,
+    /// See [`super::spawn_confirmation::LAUNCHER_READY_TIMEOUT`].
+    pub(crate) launcher_timeout: StdDuration,
     pub(crate) turn_timeout: StdDuration,
     pub(crate) prompt: PromptSubmitPolicy,
 }
@@ -2132,6 +2152,7 @@ fn log_delivery_steps(run_id: &str, driver_name: &str, home: &Path) {
         let detail = serde_json::Value::Object(step.fields);
         let (message, degraded) = match step.step.as_str() {
             "ready" => ("prompt delivery: composer ready", false),
+            "composer_ready" => ("prompt delivery: composer ready for the pre-brief gate", false),
             "paste_sent" => ("prompt delivery: paste sent", false),
             "paste_landed" => ("prompt delivery: composer showed the pasted brief", false),
             "paste_unverified" => (
@@ -2153,8 +2174,8 @@ fn log_delivery_steps(run_id: &str, driver_name: &str, home: &Path) {
     }
 }
 
-/// Bounded waits after the pane is up: driver-specific PTY evidence that
-/// the CLI is up, then a driver hook/session event *or* a persisted
+/// Bounded waits after the pane is up: driver-specific PTY evidence or the
+/// launcher's record that the CLI is up, then a driver hook/session event *or* a persisted
 /// `transcript_path` on the current `work_runs` row that the driver
 /// started, then evidence that it began a turn on its prompt.
 pub(crate) async fn confirm_local_spawn(
@@ -2166,7 +2187,9 @@ pub(crate) async fn confirm_local_spawn(
     workspace_path: &Path,
     bounds: SpawnConfirmBounds,
 ) -> Result<()> {
-    use super::spawn_confirmation::{SPAWN_CONFIRM_POLL, confirm_spawn_started, current_run_has_turn_start_evidence};
+    use super::spawn_confirmation::{
+        SPAWN_CONFIRM_POLL, StartWaitBounds, confirm_launched_spawn_started, current_run_has_turn_start_evidence,
+    };
 
     let driver_name = driver.descriptor().name;
     let spec = driver.pane_monitor_spec();
@@ -2175,15 +2198,19 @@ pub(crate) async fn confirm_local_spawn(
     let last_capture = std::sync::Mutex::new(String::new());
     let home = driver.delivery_home(workspace_path, run_id);
     tracing::info!(run_id, %started_at, "composer readiness wait started");
-    let mut result = confirm_spawn_started(
+    let mut result = confirm_launched_spawn_started(
         driver_name,
         run_id,
-        bounds.composer_timeout,
-        bounds.turn_timeout,
-        SPAWN_CONFIRM_POLL,
+        StartWaitBounds {
+            composer: bounds.composer_timeout,
+            launcher: bounds.launcher_timeout,
+            turn: bounds.turn_timeout,
+            poll: SPAWN_CONFIRM_POLL,
+        },
         || async {
             capture_shows_driver_ready(tmux_host.tmux(), tmux_host.session_name(), spec.as_ref(), &last_capture).await
         },
+        || crate::driver::initial_prompt::launcher_startup(&home),
         || async { current_run_has_turn_start_evidence(work_db, live_states, run_id) },
     )
     .await;

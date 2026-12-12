@@ -290,12 +290,14 @@ class BlockingDialogOnScreen(RuntimeError):
     def __init__(self, marker):
         self.marker = marker.decode("utf-8", "replace")
         if self.marker == "Select login method:":
-            credential = "; agy credentials missing or invalid in worker home: CLI requested sign-in"
+            detail = "; agy credentials missing or invalid in worker home: CLI requested sign-in"
         elif self.marker == "You are not logged in. Login now?":
-            credential = "; kiro credentials missing or expired: run `kiro-cli login` on the local Mac"
+            detail = "; kiro credentials missing or expired: run `kiro-cli login` on the local Mac"
+        elif self.marker == "Kiro CLI 3.0 is here.":
+            detail = "; kiro-cli is asking which agent version (V2 or V3) to run, and Boss never answers startup menus"
         else:
-            credential = ""
-        super().__init__(f"BlockingDialogOnScreen: pane input refused because a blocking dialog was on screen; matched marker {self.marker!r}" + credential)
+            detail = ""
+        super().__init__(f"BlockingDialogOnScreen: pane input refused because a blocking dialog was on screen; matched marker {self.marker!r}" + detail)
 
 
 class BriefDropped(RuntimeError):
@@ -376,9 +378,12 @@ def _is_later_composer(line):
 
 # Every row of Antigravity's and Kiro's footer-less menus: Antigravity's
 # folder-trust dialog, `Settings Error` screen and sign-in menu (`>`-selected),
-# plus Kiro's signed-out login prompt (`Yes` / `No`) and tool-approval fallback
-# (`Allow once` / `Deny once` / `Create deny rule`) (`❯`-selected). Return on
-# the default row starts interactive login or approves an unmediated tool call.
+# plus Kiro's signed-out login prompt (`Yes` / `No`), tool-approval fallback
+# (`Allow once` / `Deny once` / `Create deny rule`) and the kiro-cli 3.x agent
+# version prompts (the 3.0 launch prompt for a V2 user who never pinned an
+# engine, and the notice for one who pinned V2) (`❯`-selected). Return on the
+# default row starts interactive login, approves an unmediated tool call, or
+# makes the agent-version choice that belongs to the machine's owner.
 # The cursor can rest on any row, so the guard holds for each selection.
 SELECTION_MENUS = (
     (b"Yes, I trust this folder", b"No, exit"),
@@ -387,6 +392,8 @@ SELECTION_MENUS = (
     (b"1. Google OAuth", b"2. Use a Google Cloud project"),
     (b"Yes", b"No"),
     (b"Allow once", b"Deny once", b"Create deny rule"),
+    (b"Continue with V3", b"Stay on V2, remind me later", b"Stay on V2, don't ask again"),
+    (b"Switch to V3", b"Keep V2"),
 )
 
 
@@ -688,6 +695,7 @@ class PreBriefGateRunner:
         self.post_check_argv = list(spec.get("post_check_argv", ()))
         self.runtime_check_argv = list(spec.get("runtime_check_argv", ()))
         self.stage_timeout = stage_timeout
+        self.started = started
         self.phase = "composer"
         self.deadline = started + stage_timeout
         self.ready_since = None
@@ -726,6 +734,9 @@ class PreBriefGateRunner:
                 if self.ready_since is None:
                     self.ready_since = now
                 elif now - self.ready_since >= 0.2:
+                    # The brief is pasted only after the whole gate, so this is
+                    # the engine's first evidence that the CLI itself is up.
+                    log("composer_ready", wait_ms=int((now - self.started) * 1000))
                     self.phase = "setup_paste" if self.setup_commands else "pre_check"
                     self.deadline = now + self.stage_timeout
             else:
