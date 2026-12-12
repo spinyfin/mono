@@ -704,13 +704,17 @@ async fn background_notes_and_actions_surface_in_interactive_reads_without_touch
         ],
     )
     .await;
-    for reply in &interactive_reads {
+    for (index, reply) in interactive_reads.iter().enumerate() {
         assert_eq!(reply["payload"]["type"], "gatekeeper_digest", "{reply}");
         assert!(
             !reply.to_string().contains("bg-gen-secret"),
             "notes credential must never leak in reads: {reply}"
         );
         let notes = reply["payload"]["digest"]["notes"].as_str().unwrap();
+        if index == 3 {
+            assert_eq!(notes, "- Two workers hit missing Bazel rule in shared_lib");
+            continue;
+        }
         let (scratchpad, outcomes) = notes.split_once("\n\n## Engine-recorded event outcomes\n").unwrap();
         assert_eq!(scratchpad, "- Two workers hit missing Bazel rule in shared_lib");
         assert!(

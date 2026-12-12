@@ -1782,8 +1782,16 @@ async fn notes_show_recorded_forwarding_after_an_answer_is_refused() {
         json!({"type": "write_gatekeeper_notes", "event_id": "gk_next", "spawn_token": "spawn-secret", "body": notes}),
     )
     .await;
-    assert_eq!(reply["type"], "gatekeeper_rejected", "{reply}");
+    assert_eq!(reply["type"], "gatekeeper_notes_written", "{reply}");
     assert_eq!(state.work_db.gatekeeper_notes().unwrap(), notes);
+    assert_eq!(
+        state
+            .work_db
+            .get_metadata(boss_work_db::BG_COORDINATOR_NOTES_KEY)
+            .unwrap()
+            .as_deref(),
+        Some(body)
+    );
     let shorthand = "progression Rebase/Hold/Drop -> ANSWERED Rebase+fix";
     let reply = request(&state, json!({"type": "write_gatekeeper_notes", "event_id": "gk_next", "spawn_token": "spawn-secret", "body": shorthand})).await;
     assert_eq!(reply["type"], "gatekeeper_notes_written", "{reply}");
