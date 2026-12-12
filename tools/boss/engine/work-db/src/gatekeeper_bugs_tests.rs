@@ -425,7 +425,7 @@ fn search_is_bounded_and_matches_name_and_description() {
         .execute("UPDATE tasks SET created_at = '1' WHERE id = ?1", [&oldest.id])
         .unwrap();
     for n in 0..60 {
-        let item = create_test_chore(&db, &boss.id, &format!("Bulk defect {n}"));
+        let item = create_test_chore(&db, &boss.id, format!("Bulk defect {n}"));
         db.connect()
             .unwrap()
             .execute(
