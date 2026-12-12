@@ -23,8 +23,7 @@ enum BossReviewSectionCapture {
                 ordinal: index, prURL: "https://github.com/example/repo/pull/\(index + 1)",
                 deletedAt: nil, createdAt: "", updatedAt: ""
             )
-            // Previous projections placed review-only in Pending and every
-            // other example in Blocked, without a visible card explanation.
+            // Previous classifier: needs_review with no live writer sat in Review.
             task.reviewSection = previousProjection && index < 2 ? .review : example.1
             task.reviewSectionReported = true
             task.reviewBlockedReason = example.2

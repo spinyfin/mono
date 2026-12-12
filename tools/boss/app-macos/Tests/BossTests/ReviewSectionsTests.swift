@@ -31,6 +31,23 @@ final class ReviewSectionsTests: XCTestCase {
     }
 
     func testReviewReasonsRenderWithoutOpeningAWindow() throws {
+        let before = ChatViewModel.reviewSections(items: BossReviewSectionCapture.fixtures(previousProjection: true))
+        XCTAssertEqual(before.map(\.title), ["Review", "Pending", "Blocked"])
+        XCTAssertEqual(before.map { $0.items.map(\.id) }, [
+            ["review-section-0", "review-section-1", "review-section-6"],
+            ["review-section-5"],
+            ["review-section-2", "review-section-3", "review-section-4"],
+        ])
+
+        let after = ChatViewModel.reviewSections(items: BossReviewSectionCapture.fixtures(previousProjection: false))
+        XCTAssertEqual(after.map(\.title), ["Ready", "Review", "Pending", "Blocked"])
+        XCTAssertEqual(after.map { $0.items.map(\.id) }, [
+            ["review-section-0", "review-section-1"],
+            ["review-section-6"],
+            ["review-section-5"],
+            ["review-section-2", "review-section-3", "review-section-4"],
+        ])
+
         for previous in [true, false] {
             let host = NSHostingView(rootView: BossReviewSectionCapture.view(previousProjection: previous))
             host.appearance = NSAppearance(named: .aqua)
