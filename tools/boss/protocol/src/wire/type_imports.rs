@@ -2,6 +2,7 @@
 //! Shared imports for wire submodules (requests, events, etc.); prune names no submodule uses.
 pub(super) use crate::BoardRefusalAction;
 pub(super) use crate::BoardRefusalCode;
+pub(super) use crate::BoothbyPass;
 pub(super) use crate::dispatch_focus::DispatchFocusAction;
 pub(super) use crate::dispatch_focus::DispatchFocusState;
 pub(super) use crate::engine_app::EngineToAppRequest;

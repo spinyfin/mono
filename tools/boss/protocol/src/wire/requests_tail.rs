@@ -363,6 +363,11 @@ macro_rules! remaining_requests {
                 force: bool,
             },
 
+            /// Fire a Boothby pass now, bypassing the schedule and
+            /// `boothby.min_pass_gap_secs`; refused if a pass is already open. Replies
+            /// with [`FrontendEvent::BoothbyPassStarted`] or [`FrontendEvent::WorkError`].
+            RunBoothbyPass,
+
             /// Boss-tier RPC: write `text` into the worker pane hosting
             /// `run_id` as if the user typed it. Resolves `run_id → slot_id`
             /// via the worker registry and delivers through tmux `send-keys`.
@@ -408,6 +413,13 @@ macro_rules! remaining_requests {
                 paused: bool,
                 #[serde(default, skip_serializing_if = "Option::is_none")]
                 reason: Option<String>,
+            },
+
+            /// Set `boothby.mode` (`"off"` | `"propose"` | `"auto"`) and wake the
+            /// scheduler. Replies with [`FrontendEvent::BoothbyState`] or
+            /// [`FrontendEvent::WorkError`] for an unknown mode.
+            SetBoothbyMode {
+                mode: String,
             },
 
             /// Set (or clear) a work item's per-PR `tasks.ci_attempt_budget`

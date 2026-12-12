@@ -161,6 +161,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
             on_heap(|| automations::handle_get_automation_open_task_count(ctx, r))
         }
         r @ FrontendRequest::GetAutomationState => on_heap(|| engine_meta::handle_get_automation_state(ctx, r)),
+        r @ FrontendRequest::GetBoothbyState => on_heap(|| boothby::handle_get_boothby_state(ctx, r)),
         r @ FrontendRequest::GetCiBudget { .. } => on_heap(|| ci_remediation::handle_get_ci_budget(ctx, r)),
         r @ FrontendRequest::GetCiRemediation { .. } => on_heap(|| ci_remediation::handle_get_ci_remediation(ctx, r)),
         r @ FrontendRequest::GetCodexSolPercentage => on_heap(|| engine_meta::handle_codex_sol_percentage(ctx, r)),
@@ -272,6 +273,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
             on_heap(|| automations::handle_list_automation_tasks(ctx, r))
         }
         r @ FrontendRequest::ListAutomations { .. } => on_heap(|| automations::handle_list_automations(ctx, r)),
+        r @ FrontendRequest::ListBoothbyPasses { .. } => on_heap(|| boothby::handle_list_boothby_passes(ctx, r)),
         r @ FrontendRequest::ListChores { .. } => on_heap(|| work_items::handle_list_chores(ctx, r)),
         r @ FrontendRequest::ListCiRemediations { .. } => {
             on_heap(|| ci_remediation::handle_list_ci_remediations(ctx, r))
@@ -402,10 +404,12 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::RevealWorkItem { .. } => on_heap(|| work_items::handle_reveal_work_item(ctx, r)),
         r @ FrontendRequest::RevokeDecision { .. } => on_heap(|| decisions::handle_revoke_decision(ctx, r)),
         r @ FrontendRequest::RunAutomation { .. } => on_heap(|| automations::handle_run_automation(ctx, r)),
+        r @ FrontendRequest::RunBoothbyPass => on_heap(|| boothby::handle_run_boothby_pass(ctx, r)),
         r @ FrontendRequest::SendInputToWorker { .. } => on_heap(|| panes::handle_send_input_to_worker(ctx, r)),
         r @ FrontendRequest::SetAutomationPaused { .. } => {
             on_heap(|| engine_meta::handle_set_automation_paused(ctx, r))
         }
+        r @ FrontendRequest::SetBoothbyMode { .. } => on_heap(|| boothby::handle_set_boothby_mode(ctx, r)),
         r @ FrontendRequest::SetCiBudget { .. } => on_heap(|| ci_remediation::handle_set_ci_budget(ctx, r)),
         r @ FrontendRequest::SetCodexSolPercentage { .. } => {
             on_heap(|| engine_meta::handle_codex_sol_percentage(ctx, r))
