@@ -1,7 +1,7 @@
 //! Structured review remediation, stored in the attributed proposal ledger.
 //! Verification runs before the write transaction; acceptance rechecks assignment.
 
-use super::*;
+use crate::*;
 use boss_protocol::{
     ExecutionKind, ProposalState, ReviewFindingDisposition, ReviewFindingOutcome, ReviewOutcomesProposalPayload,
 };
@@ -225,7 +225,7 @@ fn outcome_records(conn: &Connection, verdict_id: &str) -> Result<Vec<boss_proto
         .query_map(params![verdict_id], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     ids.into_iter()
-        .map(|id| super::proposals::find_worker_proposal_by_id(conn, &id)?.context("outcome proposal disappeared"))
+        .map(|id| crate::proposals::find_worker_proposal_by_id(conn, &id)?.context("outcome proposal disappeared"))
         .collect()
 }
 

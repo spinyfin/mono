@@ -938,24 +938,8 @@ mod reconcile_history;
 mod recurring_read_indexes;
 mod remediation_state;
 pub mod remote_input_cleanup;
-mod review_badge;
-mod review_batch_member_lookup;
-mod review_batch_quota;
-mod review_batch_solo;
-mod review_batches;
-mod review_drivers;
-mod review_findings_followup;
+mod review;
 mod review_guide;
-mod review_outcomes;
-mod review_quota_policy;
-mod review_recovery_eligibility;
-mod review_scope_gate;
-mod review_section;
-mod review_section_reason;
-mod review_skip_policy;
-mod review_verdict_apply;
-mod review_verdicts;
-mod review_yield_db;
 mod revise_doc;
 mod revision_ai_review;
 mod revision_helpers;
@@ -1183,35 +1167,8 @@ pub use proposals::SubmitWorkerProposalOutcome;
 pub use query_ensure::*;
 pub use queued_display::QueuedDisplaySnapshot;
 pub use queued_wait::DispatchWaitSnapshot;
-pub use review_batch_quota::ReviewBatchQuotaReconcileOutcome;
-pub use review_batch_solo::SOLO_PRE_MERGE_BATCH_RESERVATION_UNITS;
-pub use review_batches::{
-    MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS, PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
-    PR_REVIEW_BATCH_STALE_ATTENTION_KIND, PR_REVIEW_REPORTED_MEMBER_LIVE_ATTENTION_KIND,
-    PRE_MERGE_BATCH_RESERVATION_UNITS, REVIEW_BATCH_REPORTED_MEMBER_GRACE_SECS, REVIEW_BATCH_STALE_SECS,
-    RetryDeadReviewBatchMember, ReviewBatchCreateInput, ReviewBatchDispatch, ReviewBatchMemberCreateInput,
-    ReviewBatchQuorumOutcome, ReviewHoldSettlement,
-};
-pub use review_drivers::eligible_review_drivers;
-pub use review_findings_followup::ReviewFindingsFollowupInsert;
-pub use review_findings_followup::*;
+pub use review::*;
 pub use review_guide::*;
-pub use review_outcomes::ReviewRemediationIncomplete;
-pub use review_scope_gate::{
-    CHOICE_FOLLOW_UP, CHOICE_IN_SCOPE, CHOICE_OUT_OF_SCOPE, CREATED_VIA_ACCEPTED_PREFIX, CREATED_VIA_FOLLOWUP_PREFIX,
-    CREATED_VIA_PREFIX, ReviewScopeAnswerCounts, ReviewScopeProductStats, ReviewScopeStatsBucket,
-    ReviewScopeStatsFilter, ReviewScopeStatsReport, ReviewScopeTriggerCounts,
-};
-pub use review_section::*;
-pub use review_verdict_apply::ReviewVerdictApplyStats;
-pub use review_verdict_apply::*;
-pub use review_verdicts::{
-    REVIEW_GATE_OUTCOME_COMPLETED_CLEAN, REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
-    REVIEW_GATE_OUTCOME_DROPPED_DUPLICATE_HEAD, REVIEW_GATE_OUTCOME_GAVE_UP,
-    REVIEW_GATE_OUTCOME_REVISION_CREATION_FAILED, REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
-    REVIEW_GATE_OUTCOME_SKIPPED_NOOP, REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN, REVIEW_GATE_OUTCOME_STALE_HEAD,
-    ReviewVerdict, ReviewVerdictInput, is_informative_gate_outcome,
-};
 pub use revision_helpers::normalize_priority;
 pub use revision_helpers::*;
 pub use run_rows::REDISPATCH_PID_TRUST_SECS;

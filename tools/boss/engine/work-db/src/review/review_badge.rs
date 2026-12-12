@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
-use super::*;
+use crate::*;
 use boss_protocol::{AiReviewBadge, AiReviewSeverityCounts, ReviewStage};
 
 /// What an id list handed to the review queries names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ReviewKey {
+pub(crate) enum ReviewKey {
     /// Board cards: the query walks each card's revision chain up to its PR
     /// owner (the first non-revision ancestor) and keys the result by card.
     Card,
@@ -56,7 +56,7 @@ pub struct OwnerReview {
 /// [`fetch_review_due`] for the two halves the cached board reads separately.
 ///
 /// Only owners with a bound PR produce an entry.
-pub(super) fn fetch_current_heads(
+pub(crate) fn fetch_current_heads(
     conn: &Connection,
     ids: &[String],
     key: ReviewKey,
@@ -90,7 +90,7 @@ pub(super) fn fetch_current_heads(
 /// readmission) and `review_not_required` otherwise. A newer informative
 /// verdict for the same head still wins because it is selected before this
 /// check.
-pub(super) fn fetch_verdict_heads(
+pub(crate) fn fetch_verdict_heads(
     conn: &Connection,
     ids: &[String],
     key: ReviewKey,
@@ -159,7 +159,7 @@ pub(super) fn fetch_verdict_heads(
 /// review due: one running, queued or admitted, one the engine will recover or
 /// re-admit, or the head not yet known. Read live on every pass because its
 /// inputs are not versioned by the board review cache.
-pub(super) fn fetch_review_due(
+pub(crate) fn fetch_review_due(
     conn: &Connection,
     ids: &[String],
     key: ReviewKey,
@@ -177,7 +177,7 @@ pub(super) fn fetch_review_due(
 /// Keep historical evidence separate from current-head state: delivering a
 /// revision does not prove its fix has been reviewed. Fetch the whole id
 /// list in one query, including legacy revision-owned verdicts.
-pub(super) fn fetch_badge_histories(
+pub(crate) fn fetch_badge_histories(
     conn: &Connection,
     ids: &[String],
     key: ReviewKey,
@@ -223,14 +223,14 @@ pub(super) fn fetch_badge_histories(
 /// Findings popovers render on Active, InReview, and Done cards that inherit
 /// a current-head verdict, so count and severity have to travel with those
 /// rows too — not only Review-lane cards.
-pub(super) fn wants_review_badge(row: &Task) -> bool {
+pub(crate) fn wants_review_badge(row: &Task) -> bool {
     row.ai_review_state.is_some()
 }
 
 /// Set `ai_review_badge` on every row from its resolved `ai_review_state`
 /// and the history `history_for` supplies for it (none for rows whose owner
 /// could not be resolved). Must run after `ai_review_state` is attached.
-pub(super) fn apply_review_badges<'h>(
+pub(crate) fn apply_review_badges<'h>(
     tasks: &mut [Task],
     chores: &mut [Task],
     history_for: impl Fn(&Task) -> Option<&'h ReviewBadgeHistory>,
@@ -299,9 +299,9 @@ fn failed_to_start_badges(
            AND NOT EXISTS (SELECT 1 FROM pr_review_verdicts v
                            WHERE v.batch_id = b.id AND v.gate_outcome != '{stale_head}')
            AND {none_started}",
-        none_started = super::review_batches::NO_BATCH_MEMBER_STARTED,
-        cap = super::review_batches::MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS,
-        stale_head = super::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD,
+        none_started = crate::review_batches::NO_BATCH_MEMBER_STARTED,
+        cap = crate::review_batches::MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS,
+        stale_head = crate::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD,
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(ids), |row| {
@@ -371,7 +371,7 @@ fn verdict_badge_details(history: &ReviewBadgeHistory, state: &str) -> Result<Ve
         } else {
             boss_pr_review::render_revision_instructions(&verdict.to_review_result(), origin)
         };
-        let rejected = super::review_guide_findings::rejected_finding_lines(&verdict);
+        let rejected = crate::review_guide_findings::rejected_finding_lines(&verdict);
         if !rejected.is_empty() {
             markdown.push_str("\n\n### Rejected leaf findings\n\n");
             markdown.push_str(&rejected.join("\n"));
@@ -451,7 +451,7 @@ impl ReviewBadgeHistory {
     /// cached entry holds the tooltip evidence and not a verdict payload.
     /// Clean states still keep the payload: a rejection ledger can appear
     /// on an otherwise-clean badge.
-    pub(super) fn trimmed_for(mut self, state: Option<&str>) -> Self {
+    pub(crate) fn trimmed_for(mut self, state: Option<&str>) -> Self {
         if !matches!(
             state,
             Some(
@@ -683,10 +683,10 @@ macro_rules! family_recursive_sql {
          )"
     };
 }
-pub(super) use family_recursive_sql;
+pub(crate) use family_recursive_sql;
 
 fn informative_gate_outcomes_sql() -> String {
-    super::review_verdicts::INFORMATIVE_GATE_OUTCOMES
+    crate::review_verdicts::INFORMATIVE_GATE_OUTCOMES
         .iter()
         .map(|outcome| format!("'{outcome}'"))
         .collect::<Vec<_>>()
@@ -694,9 +694,9 @@ fn informative_gate_outcomes_sql() -> String {
 }
 
 fn current_head_gate_outcomes_sql() -> String {
-    super::review_verdicts::INFORMATIVE_GATE_OUTCOMES
+    crate::review_verdicts::INFORMATIVE_GATE_OUTCOMES
         .iter()
-        .chain(super::review_verdicts::SKIPPED_GATE_OUTCOMES.iter())
+        .chain(crate::review_verdicts::SKIPPED_GATE_OUTCOMES.iter())
         .map(|outcome| format!("'{outcome}'"))
         .collect::<Vec<_>>()
         .join(",")
@@ -710,15 +710,15 @@ fn current_head_gate_outcomes_sql() -> String {
 /// `dead_review_recovery_eligible_sql`, `pre_merge_batch_owns_review_recovery_sql`),
 /// so the projection and the scheduler cannot drift apart.
 fn review_due_sql() -> String {
-    let dispatch_failed = super::review_recovery_eligibility::dispatch_failed_review_due_sql("root.id");
-    let needs_readmission = super::review_batches::pre_merge_review_needs_readmission_sql("root.id");
-    let batch_owns = super::review_batches::pre_merge_batch_owns_review_recovery_sql("root.id");
-    let root_upkeep = super::parking::upkeep_eligible_task_sql("root");
-    let marked_upkeep = super::parking::upkeep_eligible_task_sql("marked");
-    let dead_we = super::review_verdicts::dead_pr_review_attempt_sql("we");
-    let dead_we3 = super::review_verdicts::dead_pr_review_attempt_sql("we3");
-    let latest_we = super::review_verdicts::latest_pr_review_attempt_sql("we", "we2");
-    let candidate_where = super::review_verdicts::dead_pr_review_candidate_where_sql("cand", "we", "we2");
+    let dispatch_failed = crate::review_recovery_eligibility::dispatch_failed_review_due_sql("root.id");
+    let needs_readmission = crate::review_batches::pre_merge_review_needs_readmission_sql("root.id");
+    let batch_owns = crate::review_batches::pre_merge_batch_owns_review_recovery_sql("root.id");
+    let root_upkeep = crate::parking::upkeep_eligible_task_sql("root");
+    let marked_upkeep = crate::parking::upkeep_eligible_task_sql("marked");
+    let dead_we = crate::review_verdicts::dead_pr_review_attempt_sql("we");
+    let dead_we3 = crate::review_verdicts::dead_pr_review_attempt_sql("we3");
+    let latest_we = crate::review_verdicts::latest_pr_review_attempt_sql("we", "we2");
+    let candidate_where = crate::review_verdicts::dead_pr_review_candidate_where_sql("cand", "we", "we2");
     let churn_cutoff = boss_engine_utils::epoch_time::now_epoch_secs() - ORPHAN_REDISPATCH_CHURN_GUARD_WINDOW_SECS;
     let churn_threshold = ORPHAN_REDISPATCH_CHURN_GUARD_THRESHOLD;
     // Family probes start from the CTE and seek each member's executions /
@@ -845,7 +845,7 @@ fn verdict_id_at_head_sql(head: &str) -> String {
 /// head, or `None` when the owner has no bound PR, no observed head, or no
 /// verdict for that head. Unlike the card's `ai_review_state`, this keeps a
 /// no-op skip apart from a skip at the review-cycle cap.
-pub(super) fn current_head_gate_outcome(conn: &Connection, owner_id: &str) -> Result<Option<String>> {
+pub(crate) fn current_head_gate_outcome(conn: &Connection, owner_id: &str) -> Result<Option<String>> {
     let family = review_family_cte("?1", ReviewKey::Owner);
     let verdict = current_head_verdict_id_sql();
     let sql = format!(
@@ -860,7 +860,7 @@ pub(super) fn current_head_gate_outcome(conn: &Connection, owner_id: &str) -> Re
 
 /// Legacy owners with no observed head can recover their newest revision;
 /// observed heads can recover only the findings revision of their current verdict.
-pub(super) fn current_head_has_findings_revision(conn: &Connection, owner: &str, revision: &str) -> Result<bool> {
+pub(crate) fn current_head_has_findings_revision(conn: &Connection, owner: &str, revision: &str) -> Result<bool> {
     let family = review_family_cte("?1", ReviewKey::Owner);
     let verdict = current_head_verdict_id_sql();
     Ok(conn.query_row(
@@ -878,7 +878,7 @@ pub(super) fn current_head_has_findings_revision(conn: &Connection, owner: &str,
 
 /// The gate outcome of the verdict that settles `owner_id` at `head_sha`,
 /// the same way [`current_head_gate_outcome`] settles the observed head.
-pub(super) fn gate_outcome_at_head(conn: &Connection, owner_id: &str, head_sha: &str) -> Result<Option<String>> {
+pub(crate) fn gate_outcome_at_head(conn: &Connection, owner_id: &str, head_sha: &str) -> Result<Option<String>> {
     let family = review_family_cte("?1", ReviewKey::Owner);
     let verdict = verdict_id_at_head_sql("?2");
     let sql = format!(
@@ -929,7 +929,7 @@ pub(crate) fn badge_histories_sql(placeholders: &str, key: ReviewKey) -> String 
 /// The `owners(card, id)` and `family(root, id, depth)` CTEs both review
 /// queries select from. `Card` resolves each id's owner by walking up its
 /// revision chain; `Owner` takes the ids as the owners themselves.
-pub(super) fn review_family_cte(placeholders: &str, key: ReviewKey) -> String {
+pub(crate) fn review_family_cte(placeholders: &str, key: ReviewKey) -> String {
     let owners = match key {
         ReviewKey::Card => format!(
             "ancestors(card, id, depth) AS (

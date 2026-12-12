@@ -2,7 +2,7 @@
 //!
 //! Two producers need the same row shape:
 //!
-//! - [`super::chain_helpers::resolve_revision_on_parent_close`] converts an
+//! - [`crate::chain_helpers::resolve_revision_on_parent_close`] converts an
 //!   already-minted `revision` in place when the origin PR merges.
 //! - The review-verdict applier inserts a new follow-up when the origin is
 //!   already merged at apply time (including the merge-during-apply race),
@@ -13,7 +13,7 @@
 //! and the description rewrite, or a merged-origin finding would look
 //! different depending on when the merge landed.
 
-use super::*;
+use crate::*;
 
 /// Re-exported under this module's existing name so call sites need no
 /// change — see `boss_pr_review::REVISION_CLOSE_SENTENCE`'s doc comment for
@@ -131,7 +131,7 @@ pub fn convert_revision_to_review_findings_followup(
 ) -> Result<(usize, TaskKind)> {
     let plan = plan_review_findings_followup(conn, chain_root_id, &rev.description)?;
     if plan.description != rev.description {
-        super::description_guard::validate_description_update(&rev.description, &plan.description, false)?;
+        crate::description_guard::validate_description_update(&rev.description, &plan.description, false)?;
     }
     let rows_changed = crate::task_status_audit::execute(
         conn,
@@ -221,7 +221,7 @@ pub(crate) fn insert_review_findings_followup(conn: &Connection, input: ReviewFi
         return Ok(existing);
     }
     let plan = plan_review_findings_followup(conn, &input.chain_root_id, &input.description)?;
-    super::insert_helpers::insert_chore_with_project_in_tx(
+    crate::insert_helpers::insert_chore_with_project_in_tx(
         conn,
         CreateChoreInput::builder()
             .product_id(input.product_id)
