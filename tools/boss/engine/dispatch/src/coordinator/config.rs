@@ -94,6 +94,7 @@ impl ExecutionCoordinator {
             pause_state_changed: tokio::sync::watch::channel(0).0,
             pre_start_streaks: Arc::default(),
             repo_lease_limiter: super::lease_limiter::RepoLeaseLimiter::new(MAX_CONCURRENT_LEASE_ATTEMPTS_PER_REPO),
+            drain_lock: tokio::sync::Mutex::new(()),
             cube_lease_timeout: CUBE_LEASE_TIMEOUT,
             driving_runs: std::sync::Mutex::new(DrivingRuns::default()),
             in_doubt_sweep_active: AtomicBool::new(false),

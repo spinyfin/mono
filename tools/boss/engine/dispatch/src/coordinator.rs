@@ -879,6 +879,13 @@ pub struct ExecutionCoordinator {
     /// override via [`Self::with_max_concurrent_leases_per_repo`].
     #[builder(skip = lease_limiter::RepoLeaseLimiter::new(MAX_CONCURRENT_LEASE_ATTEMPTS_PER_REPO))]
     pub(crate) repo_lease_limiter: lease_limiter::RepoLeaseLimiter,
+    /// One drain at a time. The scheduler, `drain_ready_queue_for_test`, and
+    /// pause-bypass force-start all call `drain_ready_queue` directly; without
+    /// this lock two drains can overlap, miss a per-repo lease permit, record
+    /// "Waiting for a workspace", and never re-kick when the other drain
+    /// drops that permit.
+    #[builder(skip = tokio::sync::Mutex::new(()))]
+    drain_lock: tokio::sync::Mutex<()>,
     /// Outer bound on a single `cube workspace lease` invocation. Defaults
     /// to [`CUBE_LEASE_TIMEOUT`]. Tests override via
     /// [`Self::with_cube_lease_timeout`] so a hang can fire without waiting

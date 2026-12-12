@@ -416,6 +416,56 @@ async fn released_lease_permit_redrains_held_rows_without_an_external_kick() {
     }
 }
 
+/// Two overlapping drain callers must not strand a ready row that missed a
+/// per-repo lease permit. The second drain used to record "Waiting for a
+/// workspace" on a row whose permit the first drain still held, then nothing
+/// re-drained when that permit was released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_drains_do_not_strand_a_repo_lease_waiter() {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    seed_local_claude_driver(&db);
+    let execution_ids = seed_ready_chores(&db, 3, "Overlapping drain");
+
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let cube = Arc::new(FakeCubeClient {
+        lease_gate: Some(gate.clone()),
+        ..FakeCubeClient::default()
+    });
+    let coordinator = Arc::new(
+        ExecutionCoordinator::new(
+            db.clone(),
+            WorkerPool::new(MAX_CONCURRENT_INTERACTIVE_WORKERS),
+            cube.clone(),
+            Arc::new(FakeExecutionRunner {
+                pending: true,
+                ..FakeExecutionRunner::default()
+            }),
+        )
+        .with_max_concurrent_leases_per_repo(MAX_CONCURRENT_LEASE_ATTEMPTS_PER_REPO),
+    );
+
+    let first = {
+        let coordinator = Arc::clone(&coordinator);
+        tokio::spawn(async move { coordinator.drain_ready_queue_for_test().await })
+    };
+    let second = {
+        let coordinator = Arc::clone(&coordinator);
+        tokio::spawn(async move { coordinator.drain_ready_queue_for_test().await })
+    };
+    let _ = tokio::join!(first, second);
+    wait_until_in_flight_leases(&cube, MAX_CONCURRENT_LEASE_ATTEMPTS_PER_REPO).await;
+    assert!(
+        cube.peak_in_flight_leases.load(Ordering::SeqCst) <= MAX_CONCURRENT_LEASE_ATTEMPTS_PER_REPO,
+        "peak in-flight leases exceeded the per-repo bound: {}",
+        cube.peak_in_flight_leases.load(Ordering::SeqCst)
+    );
+    gate.add_permits(execution_ids.len());
+    for id in &execution_ids {
+        wait_for_execution_status(db.as_ref(), id, ExecutionStatus::Running).await;
+    }
+}
+
 /// A lease that has returned no longer occupies the per-repo bound while the
 /// rest of the spawn pipeline runs.
 #[tokio::test]
