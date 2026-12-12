@@ -92,16 +92,18 @@ sh_test(
 
 # Script-level test for the decision ci-env.sh makes about where a step's
 # bazel actions execute: a step that has not opted in, a platform with no
-# workers, an agent without an endpoint and an endpoint that does not answer
-# all build on the agent; a malformed endpoint fails loudly; and the flags for
-# the macOS and Linux remote cases select configs that .ci.bazelrc really
-# defines, neither with a test strategy of its own.
+# workers, and an agent without an endpoint build on the agent; an endpoint
+# that does not answer is retried then fails the step rather than building
+# locally; a malformed endpoint fails loudly; and the flags for the macOS
+# and Linux remote cases select configs that .ci.bazelrc really defines,
+# neither with a test strategy of its own.
 sh_test(
     name = "remote_execution_test",
     size = "small",
     srcs = ["remote_execution_test.sh"],
     data = [
         "//:.ci.bazelrc",
+        "//.buildkite/steps:ci-env.sh",
         "//.buildkite/steps:remote-execution.sh",
         "//tools/remote-execution:remote-status.sh",
     ],
@@ -151,6 +153,7 @@ sh_test(
         "//.buildkite/steps:release-release.sh",
         "//.buildkite/steps:repobin-release.sh",
         "//.buildkite/steps:spoke-release.sh",
+        "//.buildkite/steps:step_scripts",
         "//.buildkite/steps:verify-boss-tag-cache.sh",
     ],
 )

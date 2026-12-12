@@ -188,6 +188,37 @@ for script in boss-release.sh checkleft-release.sh release-release.sh \
     "release step ${script} must not select ci-strip"
 done
 
+# The Boss.app compile must not override ci-remote's --noremote_local_fallback.
+# A remote failure after `prepare` has pushed the tag fails the step; retry
+# once the executor is healthy.
+BOSS_SHAKE_APP_ID=app
+BOSS_SHAKE_INSTALLATION_ID=inst
+BOSS_SHAKE_PRIVATE_KEY_PEM=key
+ci_boss_release_build_flags
+for flag in "${BUILD_FLAGS[@]}"; do
+  if [[ "$flag" == "--remote_local_fallback" ]]; then
+    fail "ci_boss_release_build_flags must not pass --remote_local_fallback"
+  fi
+done
+has_toplevel=0
+for flag in "${BUILD_FLAGS[@]}"; do
+  if [[ "$flag" == "--remote_download_outputs=toplevel" ]]; then
+    has_toplevel=1
+  fi
+done
+if ((has_toplevel != 1)); then
+  fail "ci_boss_release_build_flags must still download toplevel outputs for signing"
+fi
+
+# No CI step script may pass --remote_local_fallback (the human-only
+# developer flag). --noremote_local_fallback is a different flag.
+for script in "$steps"/*.sh; do
+  [[ -f "$script" ]] || continue
+  if grep -vE '^[[:space:]]*#' "$script" | grep -Fq -- '--remote_local_fallback'; then
+    fail "${script##*/} passes --remote_local_fallback"
+  fi
+done
+
 # Worker test verification must not build unrelated wildcard targets (such as
 # Boss.app and the unsigned installer). The separate build entries still cover
 # those artifacts. Parse shell words so a flag after `--` cannot satisfy this.

@@ -30,6 +30,10 @@ build:ci --color=yes
 build:ci --curses=no
 build:ci --show_progress_rate_limit=5.0
 build:ci --announce_rc
+# A remote failure fails the step. Harmless on a step with no executor.
+# ci-remote / ci-remote-linux repeat the flag so a remote config cannot
+# lose it by forgetting --config=ci.
+build:ci --noremote_local_fallback
 
 # max_idle_secs is a bazel STARTUP option, so a `startup:ci` line here would
 # only take effect if something passed `--config=ci` as a startup flag (i.e.
@@ -116,9 +120,9 @@ build:ci-strip --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
 # The agent's own core count no longer bounds the build; the workers do.
 build:ci-remote --jobs=64
 # A remote failure fails the step. ci-env.sh decides once per step whether to
-# execute remotely, so a step never mixes worker results with agent results.
-# The one exception is the app build in .buildkite/steps/boss-release.sh, which
-# overrides this on its command line; the reason is in that script.
+# execute remotely. An opted-in step whose executor is unreachable fails
+# rather than building on the agent, so a step never mixes worker results
+# with agent results.
 #
 # That includes an action the scheduler gives up on (no worker connected, a
 # worker lost too often, too many retries), which it does within minutes and

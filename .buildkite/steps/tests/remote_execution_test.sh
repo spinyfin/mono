@@ -13,6 +13,13 @@ workspace="${TEST_SRCDIR:?}/${TEST_WORKSPACE:?}"
 # shellcheck source=../remote-execution.sh
 source "${workspace}/.buildkite/steps/remote-execution.sh"
 
+# Production retries for 180s. Tests that are not about the retry window
+# fail on the first probe; an unexpected sleep is a bug in those cases.
+CI_REMOTE_PROBE_RETRY_WINDOW_SECS=0
+_ci_remote_sleep() {
+  fail "_ci_remote_sleep called with $1; this test's retry window is 0"
+}
+
 failures=0
 fail() {
   echo "FAIL: $*" >&2
@@ -83,9 +90,17 @@ expect_malformed "grpc://:"
 
 nc_calls="${TEST_TMPDIR:?}/nc-calls"
 nc_status=0
+nc_seq="${TEST_TMPDIR:?}/nc-seq"
+: > "$nc_seq"
 nc() {
   printf '%s\n' "$*" >> "$nc_calls"
-  return "$nc_status"
+  local st="$nc_status"
+  if [[ -s "$nc_seq" ]]; then
+    st="$(head -n 1 "$nc_seq")"
+    tail -n +2 "$nc_seq" > "${nc_seq}.next"
+    mv "${nc_seq}.next" "$nc_seq"
+  fi
+  return "$st"
 }
 
 # The status request. curl_http is the HTTP status the endpoint answers with;
@@ -136,18 +151,33 @@ decide() {
   CI_REMOTE_EXECUTION="stale"
   CI_REMOTE_BAZEL_FLAGS="stale"
   CI_BAZEL_VERIFY_ONLY_FLAGS="stale"
-  CI_REMOTE_EXECUTION_FELL_BACK="stale"
   ci_remote_execution_decide "$1" "$arch" 2> /dev/null
 }
 
-# expect_local <description> <fell_back>: off, no flags of any kind.
+# expect_local <description>: off, no flags of any kind. Used for a step
+# that was never going to execute remotely (not opted in, no workers, no
+# endpoint), not for a failed probe.
 expect_local() {
   expect_equal "off" "$CI_REMOTE_EXECUTION" "$1: CI_REMOTE_EXECUTION"
   expect_equal "" "$CI_REMOTE_BAZEL_FLAGS" "$1: CI_REMOTE_BAZEL_FLAGS"
   expect_equal "" "$CI_BAZEL_VERIFY_ONLY_FLAGS" "$1: CI_BAZEL_VERIFY_ONLY_FLAGS"
-  expect_equal "$2" "$CI_REMOTE_EXECUTION_FELL_BACK" "$1: CI_REMOTE_EXECUTION_FELL_BACK"
   if [[ -z "$CI_REMOTE_EXECUTION_REASON" ]]; then
     fail "$1: no reason given"
+  fi
+}
+
+# expect_unavailable <description> <reason substring>: decide returned
+# non-zero, no flags, and the reason names the probe result and that the
+# step fails rather than building on the agent.
+expect_unavailable() {
+  expect_equal "off" "$CI_REMOTE_EXECUTION" "$1: CI_REMOTE_EXECUTION"
+  expect_equal "" "$CI_REMOTE_BAZEL_FLAGS" "$1: CI_REMOTE_BAZEL_FLAGS"
+  expect_equal "" "$CI_BAZEL_VERIFY_ONLY_FLAGS" "$1: CI_BAZEL_VERIFY_ONLY_FLAGS"
+  if [[ "$CI_REMOTE_EXECUTION_REASON" != *"$2"* ]]; then
+    fail "$1: expected a reason containing '$2', got '${CI_REMOTE_EXECUTION_REASON}'"
+  fi
+  if [[ "$CI_REMOTE_EXECUTION_REASON" != *"fails rather than building on the agent"* ]]; then
+    fail "$1: the reason does not say the step fails: ${CI_REMOTE_EXECUTION_REASON}"
   fi
 }
 
@@ -155,7 +185,7 @@ expect_local() {
 # endpoint, and the endpoint is not even probed. This is what keeps a step that
 # passes credentials to bazel off the workers until its script opts in.
 decide darwin 0 "$endpoint" 0 || fail "not opted in: decide failed"
-expect_local "not opted in" 0
+expect_local "not opted in"
 expect_equal "" "$(cat "$nc_calls")" "not opted in: endpoint probed"
 expect_equal "" "$(cat "$curl_calls")" "not opted in: status requested"
 
@@ -163,39 +193,38 @@ unset CI_REMOTE_EXECUTION_ALLOWED
 : > "$nc_calls"
 CI_BAZEL_REMOTE_EXECUTOR="$endpoint"
 ci_remote_execution_decide darwin arm64 || fail "allowed unset: decide failed"
-expect_local "allowed unset" 0
+expect_local "allowed unset"
 
 # Only the exact value 1 opts in.
 decide darwin true "$endpoint" 0 || fail "allowed=true: decide failed"
-expect_local "allowed=true" 0
+expect_local "allowed=true"
 
 # A platform with no workers builds on the agent whatever its environment
 # says, and the endpoint is not probed: Linux on anything but x86-64, another
 # OS, and a caller that passes no architecture.
 decide linux 1 "$endpoint" 0 aarch64 || fail "linux/aarch64: decide failed"
-expect_local "linux/aarch64" 0
+expect_local "linux/aarch64"
 expect_equal "" "$(cat "$nc_calls")" "linux/aarch64: endpoint probed"
 decide freebsd 1 "$endpoint" 0 x86_64 || fail "freebsd: decide failed"
-expect_local "freebsd" 0
+expect_local "freebsd"
 : > "$nc_calls"
 CI_REMOTE_EXECUTION_ALLOWED=1
 CI_BAZEL_REMOTE_EXECUTOR="$endpoint"
 ci_remote_execution_decide linux || fail "linux, no arch: decide failed"
-expect_local "linux, no arch" 0
+expect_local "linux, no arch"
 expect_equal "" "$(cat "$nc_calls")" "linux, no arch: endpoint probed"
 
 # A Mac whose environment names no endpoint.
 decide darwin 1 "" 0 || fail "no endpoint: decide failed"
-expect_local "no endpoint" 0
+expect_local "no endpoint"
 unset CI_BAZEL_REMOTE_EXECUTOR
 CI_REMOTE_EXECUTION_ALLOWED=1
 ci_remote_execution_decide darwin arm64 || fail "endpoint unset: decide failed"
-expect_local "endpoint unset" 0
+expect_local "endpoint unset"
 
 # All four conditions hold.
 decide darwin 1 "$endpoint" 0 || fail "remote: decide failed"
 expect_equal "on" "$CI_REMOTE_EXECUTION" "remote: CI_REMOTE_EXECUTION"
-expect_equal "0" "$CI_REMOTE_EXECUTION_FELL_BACK" "remote: CI_REMOTE_EXECUTION_FELL_BACK"
 expect_equal \
   "--config=ci-remote --remote_executor=${endpoint} --remote_cache=${endpoint}" \
   "$CI_REMOTE_BAZEL_FLAGS" "remote: CI_REMOTE_BAZEL_FLAGS"
@@ -205,32 +234,36 @@ expect_equal \
   "--silent --output /dev/null --max-time ${CI_REMOTE_STATUS_TIMEOUT_SECS} --write-out %{http_code} http://executor.test:50051/status" \
   "$(cat "$curl_calls")" "remote: status request"
 
-# The endpoint does not answer: the step builds on the agent, and says that it
-# was meant to execute remotely. Nothing is asked of an endpoint that did not
-# even accept a connection.
-decide darwin 1 "$endpoint" 1 || fail "unreachable: decide failed"
-expect_local "unreachable" 1
+# The endpoint does not answer: the step fails, and nothing is asked of an
+# endpoint that did not even accept a connection.
+if decide darwin 1 "$endpoint" 1; then
+  fail "unreachable: decide succeeded"
+fi
+expect_unavailable "unreachable" "did not accept a connection"
 expect_equal "" "$(cat "$curl_calls")" "unreachable: status requested"
+if [[ "$CI_REMOTE_EXECUTION_REASON" != *"executor.test port 50051"* ]]; then
+  fail "unreachable: the reason does not name the executor: ${CI_REMOTE_EXECUTION_REASON}"
+fi
 
 # The endpoint accepts a connection and then says nothing (curl exit 28).
 # That is a process that has stopped answering, and a bazel command sent to
-# it would wait without a per-RPC deadline, so the step builds on the agent.
+# it would wait without a per-RPC deadline, so the step fails.
 curl_http=000
-decide darwin 1 "$endpoint" 0 || fail "silent: decide failed"
-expect_local "silent" 1
-if [[ "$CI_REMOTE_EXECUTION_REASON" != *"did not answer a status request"* ]]; then
-  fail "silent: the reason does not say what was not answered: ${CI_REMOTE_EXECUTION_REASON}"
+if decide darwin 1 "$endpoint" 0; then
+  fail "silent: decide succeeded"
 fi
-decide linux 1 "$endpoint" 0 || fail "linux silent: decide failed"
-expect_local "linux silent" 1
+expect_unavailable "silent" "did not answer a status request"
+if decide linux 1 "$endpoint" 0; then
+  fail "linux silent: decide succeeded"
+fi
+expect_unavailable "linux silent" "did not answer a status request"
 
 # The endpoint answers that a store has failed or stalled.
 curl_http=503
-decide darwin 1 "$endpoint" 0 || fail "unhealthy: decide failed"
-expect_local "unhealthy" 1
-if [[ "$CI_REMOTE_EXECUTION_REASON" != *"503"* ]]; then
-  fail "unhealthy: the reason does not name the answer: ${CI_REMOTE_EXECUTION_REASON}"
+if decide darwin 1 "$endpoint" 0; then
+  fail "unhealthy: decide succeeded"
 fi
+expect_unavailable "unhealthy" "503"
 
 # An endpoint that answers but serves no status page on this port (an executor
 # set up before the page was put there) is used as before: an answer of any
@@ -238,7 +271,6 @@ fi
 curl_http=404
 decide darwin 1 "$endpoint" 0 || fail "no status page: decide failed"
 expect_equal "on" "$CI_REMOTE_EXECUTION" "no status page: CI_REMOTE_EXECUTION"
-expect_equal "0" "$CI_REMOTE_EXECUTION_FELL_BACK" "no status page: CI_REMOTE_EXECUTION_FELL_BACK"
 
 # A probe that fails for any reason other than a timeout (reset, empty reply,
 # TLS, HTTP/2-only listener) is treated the same way. Today's 1.6.6 hubs have
@@ -248,14 +280,12 @@ curl_http=000
 curl_fail_exit=52
 decide darwin 1 "$endpoint" 0 || fail "curl 52: decide failed"
 expect_equal "on" "$CI_REMOTE_EXECUTION" "curl 52: CI_REMOTE_EXECUTION"
-expect_equal "0" "$CI_REMOTE_EXECUTION_FELL_BACK" "curl 52: CI_REMOTE_EXECUTION_FELL_BACK"
 if [[ "$CI_REMOTE_EXECUTION_REASON" != *"curl exit 52"* ]]; then
   fail "curl 52: the reason does not name the curl exit: ${CI_REMOTE_EXECUTION_REASON}"
 fi
 curl_fail_exit=35
 decide darwin 1 "$endpoint" 0 || fail "curl 35: decide failed"
 expect_equal "on" "$CI_REMOTE_EXECUTION" "curl 35: CI_REMOTE_EXECUTION"
-expect_equal "0" "$CI_REMOTE_EXECUTION_FELL_BACK" "curl 35: CI_REMOTE_EXECUTION_FELL_BACK"
 curl_fail_exit=""
 curl_http=200
 
@@ -293,7 +323,6 @@ curl_http=200
 # timeout flag of the Linux nc. Everything else is the same decision.
 decide linux 1 "$endpoint" 0 || fail "linux remote: decide failed"
 expect_equal "on" "$CI_REMOTE_EXECUTION" "linux remote: CI_REMOTE_EXECUTION"
-expect_equal "0" "$CI_REMOTE_EXECUTION_FELL_BACK" "linux remote: CI_REMOTE_EXECUTION_FELL_BACK"
 expect_equal \
   "--config=ci-remote-linux --remote_executor=${endpoint} --remote_cache=${endpoint}" \
   "$CI_REMOTE_BAZEL_FLAGS" "linux remote: CI_REMOTE_BAZEL_FLAGS"
@@ -303,14 +332,16 @@ if [[ "$CI_REMOTE_EXECUTION_REASON" != *"Linux workers"* ]]; then
   fail "linux remote: the reason does not name the Linux workers: ${CI_REMOTE_EXECUTION_REASON}"
 fi
 
-decide linux 1 "$endpoint" 1 || fail "linux unreachable: decide failed"
-expect_local "linux unreachable" 1
+if decide linux 1 "$endpoint" 1; then
+  fail "linux unreachable: decide succeeded"
+fi
+expect_unavailable "linux unreachable" "did not accept a connection"
 
 decide linux 1 "" 0 || fail "linux, no endpoint: decide failed"
-expect_local "linux, no endpoint" 0
+expect_local "linux, no endpoint"
 
 decide linux 0 "$endpoint" 0 || fail "linux, not opted in: decide failed"
-expect_local "linux, not opted in" 0
+expect_local "linux, not opted in"
 expect_equal "" "$(cat "$nc_calls")" "linux, not opted in: endpoint probed"
 
 # A malformed endpoint is an error, not a quiet local build.
@@ -319,6 +350,92 @@ if decide darwin 1 "executor.test:50051" 0; then
 fi
 expect_equal "off" "$CI_REMOTE_EXECUTION" "malformed endpoint: CI_REMOTE_EXECUTION"
 expect_equal "" "$CI_REMOTE_BAZEL_FLAGS" "malformed endpoint: CI_REMOTE_BAZEL_FLAGS"
+
+# ---------------------------------------------------------------------------
+# Retry window: an unreachable or unhealthy executor is retried with backoff
+# and then fails the step. A probe that succeeds inside the window yields
+# remote flags. Sleep is stubbed; a fake clock advances by the sleep argument.
+# ---------------------------------------------------------------------------
+
+sleep_calls="${TEST_TMPDIR:?}/sleep-calls"
+retry_now=0
+retry_sleep() {
+  printf '%s\n' "$1" >> "$sleep_calls"
+  retry_now=$((retry_now + $1))
+}
+retry_clock() {
+  printf '%s\n' "$retry_now"
+}
+
+with_retry_window() {
+  CI_REMOTE_PROBE_RETRY_WINDOW_SECS="$1"
+  CI_REMOTE_PROBE_RETRY_INITIAL_SECS=5
+  CI_REMOTE_PROBE_RETRY_MAX_SECS=30
+  retry_now=1000
+  : > "$sleep_calls"
+  _ci_remote_sleep() { retry_sleep "$1"; }
+  _ci_remote_now() { retry_clock; }
+}
+
+restore_no_retry() {
+  CI_REMOTE_PROBE_RETRY_WINDOW_SECS=0
+  _ci_remote_sleep() {
+    fail "_ci_remote_sleep called with $1; this test's retry window is 0"
+  }
+  _ci_remote_now() {
+    date +%s
+  }
+}
+
+# First probe fails, second succeeds: a hub restart that finishes inside the
+# window. The step executes remotely.
+with_retry_window 180
+printf '%s\n' 1 0 > "$nc_seq"
+curl_http=200
+decide darwin 1 "$endpoint" 1 || fail "retry then ready: decide failed"
+expect_equal "on" "$CI_REMOTE_EXECUTION" "retry then ready: CI_REMOTE_EXECUTION"
+expect_equal \
+  "--config=ci-remote --remote_executor=${endpoint} --remote_cache=${endpoint}" \
+  "$CI_REMOTE_BAZEL_FLAGS" "retry then ready: CI_REMOTE_BAZEL_FLAGS"
+expect_equal "5" "$(cat "$sleep_calls")" "retry then ready: backoff"
+restore_no_retry
+: > "$nc_seq"
+
+# Always unreachable: the window is exhausted, decide fails, no bazel flags,
+# and the step never proceeds to a local build.
+with_retry_window 20
+: > "$nc_seq"
+if decide darwin 1 "$endpoint" 1; then
+  fail "retry exhausted: decide succeeded"
+fi
+expect_unavailable "retry exhausted" "did not accept a connection"
+if [[ -z "$(cat "$sleep_calls")" ]]; then
+  fail "retry exhausted: the probe was not retried"
+fi
+if [[ "$CI_REMOTE_EXECUTION_REASON" != *"20s retry window"* ]]; then
+  fail "retry exhausted: the reason does not name the window: ${CI_REMOTE_EXECUTION_REASON}"
+fi
+restore_no_retry
+
+# A silent hub that stays silent through the window also fails the step.
+with_retry_window 20
+curl_http=000
+if decide darwin 1 "$endpoint" 0; then
+  fail "retry silent: decide succeeded"
+fi
+expect_unavailable "retry silent" "did not answer a status request"
+restore_no_retry
+curl_http=200
+
+# A 503 that recovers inside the window yields remote flags.
+with_retry_window 180
+printf '%s\n' 503 200 > "$curl_seq"
+decide darwin 1 "$endpoint" 0 || fail "retry 503 then 200: decide failed"
+expect_equal "on" "$CI_REMOTE_EXECUTION" "retry 503 then 200: CI_REMOTE_EXECUTION"
+expect_equal "5" "$(cat "$sleep_calls")" "retry 503 then 200: backoff"
+restore_no_retry
+: > "$curl_seq"
+curl_http=200
 
 # ---------------------------------------------------------------------------
 # ci_remote_failure_reason: telling an executor that failed from an action
@@ -365,7 +482,7 @@ if ci_remote_failure_reason "${TEST_TMPDIR}/no-such-log" > /dev/null; then
 fi
 
 # ---------------------------------------------------------------------------
-# Status watchdog: the same probe as the start-of-step fallback, repeated
+# Status watchdog: the same probe as the start-of-step retry, repeated
 # while bazel runs. A silent hub (timeout) or a stalled store (503) stops
 # the command; other probe failures do not.
 # ---------------------------------------------------------------------------
@@ -599,6 +716,12 @@ lib="${workspace}/.buildkite/steps/remote-execution.sh"
 if ! grep -q 'ci_remote_watchdog_loop_tree()' "$lib"; then
   fail "remote-execution.sh must define ci_remote_watchdog_loop_tree"
 fi
+if ! grep -q 'ci_remote_wait_until_ready()' "$lib"; then
+  fail "remote-execution.sh must define ci_remote_wait_until_ready"
+fi
+if ! grep -q 'CI_REMOTE_PROBE_RETRY_WINDOW_SECS="${CI_REMOTE_PROBE_RETRY_WINDOW_SECS:-180}"' "$lib"; then
+  fail "start-of-step probe retry window must default to 180s"
+fi
 if ! grep -q 'CI_REMOTE_SIGTERM_PROBE_TIMEOUT_SECS="${CI_REMOTE_SIGTERM_PROBE_TIMEOUT_SECS:-3}"' "$lib"; then
   fail "SIGTERM probe budget must default to 3s so it fits in Buildkite's cancel grace period"
 fi
@@ -615,6 +738,7 @@ fi
 
 real_rc="${workspace}/.ci.bazelrc"
 for line in \
+  "build:ci --noremote_local_fallback" \
   "build:ci-remote --grpc_keepalive_time=30s" \
   "build:ci-remote --grpc_keepalive_timeout=20s" \
   "build:ci-remote --noremote_local_fallback" \
@@ -650,6 +774,36 @@ fi
 # The endpoint is host configuration and must not be written into the repo.
 if grep -qE -- "--remote_(executor|cache)=" "$real_rc"; then
   fail ".ci.bazelrc must not name a remote endpoint"
+fi
+# CI configs must not re-enable Bazel's per-action local fallback.
+if grep -vE '^[[:space:]]*#' "$real_rc" | grep -Fq -- '--remote_local_fallback'; then
+  fail ".ci.bazelrc must not pass --remote_local_fallback"
+fi
+
+# ci-env.sh fails the step when decide fails; it has no local-fallback path.
+env_sh="${workspace}/.buildkite/steps/ci-env.sh"
+if grep -q 'CI_REMOTE_EXECUTION_FELL_BACK' "$env_sh" "$lib"; then
+  fail "CI must not keep a whole-step local-fallback flag"
+fi
+if grep -q 'built on its agent' "$env_sh"; then
+  fail "ci-env.sh must not annotate a local fallback"
+fi
+if ! grep -q 'does not build on the agent' "$env_sh"; then
+  fail "ci-env.sh must say the step does not build on the agent when remote execution is unavailable"
+fi
+# macOS agents run these scripts with /bin/bash 3.2, which treats a single
+# quote in a ${var:-default} word as starting a quoted string and fails to
+# parse the file. Keep default text in ci-env.sh apostrophe-free. Command
+# substitutions such as ${var:-$(tr '[:upper:]' ...)} in remote-execution.sh
+# are a different construct and are covered by bash -n.
+if grep -E '\$\{[A-Za-z_][A-Za-z0-9_]*:-[^}$(]*'\''[^}]*\}' "$env_sh"; then
+  fail "ci-env.sh: apostrophe inside \${var:-default} is not parseable by bash 3.2"
+fi
+if ! bash -n "$env_sh"; then
+  fail "ci-env.sh does not parse under bash -n"
+fi
+if ! bash -n "$lib"; then
+  fail "remote-execution.sh does not parse under bash -n"
 fi
 
 if [[ "$failures" -ne 0 ]]; then

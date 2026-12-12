@@ -45,15 +45,21 @@ fi
 # Decide whether this step's bazel actions execute on remote workers or on
 # this agent. The conditions (the step opted in with
 # CI_REMOTE_EXECUTION_ALLOWED=1, there are workers for this agent's platform,
-# its environment names an endpoint, and the endpoint answers), what executes
-# remotely on each platform, and the reasons are in remote-execution.sh, tested
-# by //.buildkite/steps/tests. A step that does not qualify runs exactly as
-# before.
+# its environment names an endpoint, and the endpoint answers after a bounded
+# retry), what executes remotely on each platform, and the reasons are in
+# remote-execution.sh, tested by //.buildkite/steps/tests. A step that has
+# not opted in, or whose agent is not configured for remote execution, runs
+# on the agent. An opted-in step whose executor stays unreachable fails
+# here: it never builds on the agent.
 # shellcheck source=remote-execution.sh
 source "$(dirname "${BASH_SOURCE[0]}")/remote-execution.sh"
 if ! ci_remote_execution_decide "$OS_TYPE" "$(uname -m)"; then
   echo "^^^ +++"
-  echo "[ci-env] error: could not decide where this step's bazel actions execute (see above). Fix or remove CI_BAZEL_REMOTE_EXECUTOR in this agent's environment hook." >&2
+  echo "[ci-env] error: ${CI_REMOTE_EXECUTION_REASON:-could not decide where this step should execute}. This step does not build on the agent." >&2
+  if command -v buildkite-agent > /dev/null 2>&1; then
+    buildkite-agent annotate --style error --context "ci-remote-execution-failed-${BUILDKITE_JOB_ID:-step}" \
+      "${BUILDKITE_LABEL:-A step} failed because remote execution is unavailable: ${CI_REMOTE_EXECUTION_REASON:-the remote executor could not be used}. The step does not build on the agent." || true
+  fi
   exit 1
 fi
 echo "--- [ci-env] remote execution ${CI_REMOTE_EXECUTION}: ${CI_REMOTE_EXECUTION_REASON}"
@@ -84,12 +90,6 @@ if [[ "$CI_REMOTE_EXECUTION" == "on" ]]; then
   # a 10 s probe against a silent hub uses up the whole cancel grace period
   # and SIGKILL can arrive before the annotation.
   trap '_ci_remote_on_term' TERM
-fi
-if [[ "$CI_REMOTE_EXECUTION_FELL_BACK" == "1" ]] && command -v buildkite-agent > /dev/null 2>&1; then
-  # Building on the agent is correct but slow, and it puts the load back on a
-  # host that also serves as a worker. Make it visible on the build page.
-  buildkite-agent annotate --style warning --context "ci-remote-execution-${BUILDKITE_JOB_ID:-fallback}" \
-    "${BUILDKITE_LABEL:-A step} built on its agent: ${CI_REMOTE_EXECUTION_REASON}." || true
 fi
 
 # CI_BAZEL_FLAGS is the single source of truth for the per-command bazel flags

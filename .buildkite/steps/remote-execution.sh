@@ -11,8 +11,10 @@
 # the actions to the workers leaves the agent as a thin Bazel client and lets
 # the scheduler place the work.
 #
-# A step executes remotely only when all of these hold. Otherwise it builds on
-# the agent exactly as it did before, with the disk cache from .ci.bazelrc.
+# A step executes remotely only when all of these hold. A step that has not
+# opted in, a platform with no workers, or an agent whose environment names
+# no endpoint, builds on the agent with the disk cache from .ci.bazelrc:
+# those are host or step configuration, not a fallback from a failed probe.
 #
 #   1. The step opted in by setting CI_REMOTE_EXECUTION_ALLOWED=1 before
 #      sourcing ci-env.sh. Opt-in, not opt-out, because a step's bazel command
@@ -32,19 +34,16 @@
 #      each of them when it moved, and removing the variable from an agent is
 #      the way to take that agent back to local builds without a merge.
 #   4. The endpoint accepts a TCP connection and, asked for its status page,
-#      answers. With the scheduler down or not answering the step builds on
-#      the agent rather than failing, and says so. The fallback is decided
-#      once, here, for the whole step, so a step never mixes worker results
-#      with agent results silently.
-#
-#      The second half is there because a connection proves little. The
-#      kernel accepts one for a process that has stopped answering, and a
-#      Bazel 9.1 client that sends its build to such a process has no
-#      per-RPC deadline. Keepalive was measured not to end that wait
-#      (17 minutes against a stopped hub with the 60s default). A step that
-#      would have hung at its first bazel command builds on its agent
-#      instead. A hub that stops answering after the step has started is
-#      bounded by the status watchdog in ci-env.sh. See
+#      answers. The probe is retried with backoff for
+#      CI_REMOTE_PROBE_RETRY_WINDOW_SECS (default 180s) so a routine hub
+#      restart is ridden through. If it is still unreachable, silent, or
+#      answering 503 after that window, the step fails: it never builds on
+#      the agent. A connection alone proves little. The kernel accepts one
+#      for a process that has stopped answering, and a Bazel 9.1 client that
+#      sends its build to such a process has no per-RPC deadline. Keepalive
+#      was measured not to end that wait (17 minutes against a stopped hub
+#      with the 60s default). A hub that stops answering after the step has
+#      started is bounded by the status watchdog in ci-env.sh. See
 #      tools/remote-execution/README.md, "What bounds a stuck action".
 #
 # What "remotely" covers differs by platform, and .ci.bazelrc has the config
@@ -65,6 +64,14 @@
 
 # How long the TCP probe waits for the endpoint.
 CI_REMOTE_PROBE_TIMEOUT_SECS=5
+
+# How long the start-of-step probe keeps retrying when the endpoint is
+# unreachable, silent, or answering 503. A NativeLink hub restart is
+# typically well under a minute; 180s rides one through and still fails a
+# step that would otherwise spend an hour building on the agent.
+CI_REMOTE_PROBE_RETRY_WINDOW_SECS="${CI_REMOTE_PROBE_RETRY_WINDOW_SECS:-180}"
+CI_REMOTE_PROBE_RETRY_INITIAL_SECS="${CI_REMOTE_PROBE_RETRY_INITIAL_SECS:-5}"
+CI_REMOTE_PROBE_RETRY_MAX_SECS="${CI_REMOTE_PROBE_RETRY_MAX_SECS:-30}"
 
 # How long the endpoint gets to answer the status request. A healthy one
 # answers in milliseconds. One whose store has stalled gives up on its own
@@ -95,6 +102,16 @@ _ci_remote_err() {
 
 _ci_remote_os() {
   printf '%s\n' "${CI_REMOTE_WATCHDOG_OS:-$(uname -s | tr '[:upper:]' '[:lower:]')}"
+}
+
+# Wall clock and sleep, as functions so tests can stub them. Production
+# uses date(1) and sleep(1); tests advance a fake clock without waiting.
+_ci_remote_now() {
+  date +%s
+}
+
+_ci_remote_sleep() {
+  sleep "$1"
 }
 
 # ci_remote_endpoint_host_port <endpoint>
@@ -135,14 +152,73 @@ ci_remote_endpoint_status() {
 
 # ci_remote_stuck_status <status token>
 #
-# Succeeds for the same answers the start-of-step probe falls back on: the
-# executor sent no status page within CI_REMOTE_STATUS_TIMEOUT_SECS (curl
-# exit 28), or it reported a failed or stalled store (HTTP 503). Other
-# tokens (another HTTP status, curl:<n>, unknown, unreachable) are not
-# stuck: the process is serving, the probe could not tell, or we never
-# connected.
+# Succeeds for the same answers the start-of-step probe retries and then
+# fails the step on: the executor sent no status page within
+# CI_REMOTE_STATUS_TIMEOUT_SECS (curl exit 28), or it reported a failed or
+# stalled store (HTTP 503). Other tokens (another HTTP status, curl:<n>,
+# unknown, unreachable) are not stuck: the process is serving, the probe
+# could not tell, or we never connected.
 ci_remote_stuck_status() {
   remote_status_stuck "$1"
+}
+
+# ci_remote_wait_until_ready <os_type> <host> <port> <endpoint>
+#
+# Probes the endpoint until it is usable or CI_REMOTE_PROBE_RETRY_WINDOW_SECS
+# has elapsed. Succeeds when a TCP connection is accepted and the status
+# page is not a stuck answer (timeout or 503). Unreachable, silent, and 503
+# answers are retried with exponential backoff from
+# CI_REMOTE_PROBE_RETRY_INITIAL_SECS, capped at CI_REMOTE_PROBE_RETRY_MAX_SECS.
+# On exhaustion, sets CI_REMOTE_EXECUTION_REASON naming the host, port and
+# last probe result, and returns 1. Never falls back to a local build.
+ci_remote_wait_until_ready() {
+  local os_type="$1" host="$2" port="$3" endpoint="$4"
+  local window="${CI_REMOTE_PROBE_RETRY_WINDOW_SECS:-180}"
+  local backoff="${CI_REMOTE_PROBE_RETRY_INITIAL_SECS:-5}"
+  local max_backoff="${CI_REMOTE_PROBE_RETRY_MAX_SECS:-30}"
+  local start now deadline remaining http_status last_reason where
+
+  where="the remote executor at ${host} port ${port}"
+  start="$(_ci_remote_now)"
+  deadline=$((start + window))
+
+  while true; do
+    if ci_remote_endpoint_reachable "$os_type" "$host" "$port"; then
+      http_status="$(ci_remote_endpoint_status "$endpoint" "$host" "$port")"
+      case "$http_status" in
+        timeout)
+          last_reason="${where} accepted a connection but did not answer a status request within ${CI_REMOTE_STATUS_TIMEOUT_SECS}s"
+          ;;
+        503)
+          last_reason="${where} reports a failed or stalled store (status 503)"
+          ;;
+        *)
+          CI_REMOTE_PROBE_LAST_STATUS="$http_status"
+          return 0
+          ;;
+      esac
+    else
+      last_reason="${where} did not accept a connection within ${CI_REMOTE_PROBE_TIMEOUT_SECS}s"
+    fi
+
+    now="$(_ci_remote_now)"
+    remaining=$((deadline - now))
+    if ((remaining <= 0)); then
+      CI_REMOTE_EXECUTION_REASON="${last_reason} after a ${window}s retry window, so this step fails rather than building on the agent"
+      return 1
+    fi
+    if ((backoff > remaining)); then
+      backoff=$remaining
+    fi
+    echo "[ci-env] ${last_reason}; retrying in ${backoff}s (${remaining}s of the ${window}s retry window remaining)" >&2
+    _ci_remote_sleep "$backoff"
+    if ((backoff < max_backoff)); then
+      backoff=$((backoff * 2))
+      if ((backoff > max_backoff)); then
+        backoff=$max_backoff
+      fi
+    fi
+  done
 }
 
 # ci_remote_watchdog_reason <status token>
@@ -378,29 +454,30 @@ ci_remote_failure_reason() {
 # one:
 #
 #   CI_REMOTE_EXECUTION            "on" or "off".
-#   CI_REMOTE_EXECUTION_REASON     One line for the step's log.
-#   CI_REMOTE_EXECUTION_FELL_BACK  1 when the step was meant to execute
-#                                  remotely and the endpoint did not answer,
-#                                  or answered that it is unhealthy.
+#   CI_REMOTE_EXECUTION_REASON     One line for the step's log, or for the
+#                                  error when the probe fails the step.
 #   CI_REMOTE_BAZEL_FLAGS          Flags to append to CI_BAZEL_FLAGS; empty
 #                                  when off.
 #   CI_REMOTE_ENDPOINT_HOST_PORT   "<host> <port>" of the endpoint when it was
-#                                  parsed, even if the step then fell back;
+#                                  parsed, even if the probe then failed;
 #                                  empty when there is no endpoint.
 #   CI_BAZEL_VERIFY_ONLY_FLAGS     Extra flags for a build or test command that
 #                                  is run only for its result, so nothing reads
 #                                  its outputs from disk afterwards; empty when
 #                                  off. See ci-env.sh.
 #
-# Returns non-zero only for a malformed endpoint.
+# Returns non-zero for a malformed endpoint, and for an opted-in step whose
+# endpoint stays unreachable, silent, or unhealthy after the retry window.
+# ci-env.sh then fails the step. It never returns success with remote off
+# because a probe failed.
 ci_remote_execution_decide() {
   local os_type="$1" arch="${2:-}" endpoint="${CI_BAZEL_REMOTE_EXECUTOR:-}" host_port config scope http_status
   CI_REMOTE_EXECUTION=off
   CI_REMOTE_EXECUTION_REASON=""
-  CI_REMOTE_EXECUTION_FELL_BACK=0
   CI_REMOTE_BAZEL_FLAGS=""
   CI_REMOTE_ENDPOINT_HOST_PORT=""
   CI_BAZEL_VERIFY_ONLY_FLAGS=""
+  CI_REMOTE_PROBE_LAST_STATUS=""
 
   if [[ "${CI_REMOTE_EXECUTION_ALLOWED:-0}" != "1" ]]; then
     CI_REMOTE_EXECUTION_REASON="this step has not opted in"
@@ -424,25 +501,17 @@ ci_remote_execution_decide() {
     CI_REMOTE_EXECUTION_REASON="this agent does not set CI_BAZEL_REMOTE_EXECUTOR"
     return 0
   fi
-  host_port="$(ci_remote_endpoint_host_port "$endpoint")" || return 1
-  CI_REMOTE_ENDPOINT_HOST_PORT="$host_port"
-  if ! ci_remote_endpoint_reachable "$os_type" "${host_port% *}" "${host_port##* }"; then
-    CI_REMOTE_EXECUTION_FELL_BACK=1
-    CI_REMOTE_EXECUTION_REASON="the remote executor did not accept a connection within ${CI_REMOTE_PROBE_TIMEOUT_SECS}s, so this step builds on the agent"
-    return 0
+  if ! host_port="$(ci_remote_endpoint_host_port "$endpoint")"; then
+    CI_REMOTE_EXECUTION_REASON="CI_BAZEL_REMOTE_EXECUTOR must have the form grpc://<host>:<port> or grpcs://<host>:<port>"
+    return 1
   fi
-  http_status="$(ci_remote_endpoint_status "$endpoint" "${host_port% *}" "${host_port##* }")"
+  CI_REMOTE_ENDPOINT_HOST_PORT="$host_port"
+  if ! ci_remote_wait_until_ready "$os_type" "${host_port% *}" "${host_port##* }" "$endpoint"; then
+    _ci_remote_err "${CI_REMOTE_EXECUTION_REASON}"
+    return 1
+  fi
+  http_status="${CI_REMOTE_PROBE_LAST_STATUS}"
   case "$http_status" in
-    timeout)
-      CI_REMOTE_EXECUTION_FELL_BACK=1
-      CI_REMOTE_EXECUTION_REASON="the remote executor accepted a connection but did not answer a status request within ${CI_REMOTE_STATUS_TIMEOUT_SECS}s, so this step builds on the agent"
-      return 0
-      ;;
-    503)
-      CI_REMOTE_EXECUTION_FELL_BACK=1
-      CI_REMOTE_EXECUTION_REASON="the remote executor reports a failed or stalled store (its status page answers 503), so this step builds on the agent"
-      return 0
-      ;;
     curl:*)
       # Connection reset, empty reply, TLS failure, HTTP/2-only listener, …
       # Today's 1.6.6 hubs have no status page on the client port; only a
