@@ -13,19 +13,41 @@ impl CommandMergeProbe {
     ) {
         for result in results.values_mut() {
             let Ok(probe) = result else { continue };
-            if matches!(probe.state, crate::PrLifecycleState::Open(_))
-                && !crate::probe::RATE_LIMIT_REJECTED
-                    .try_with(|flag| flag.get())
-                    .unwrap_or(false)
-            {
-                // Capability is optional and shares the PR chunk's deadline.
-                probe.github_merge_queue_available =
-                    tokio::time::timeout_at(deadline, self.github_merge_queue_available(probe))
-                        .await
-                        .ok()
-                        .flatten();
+            if matches!(probe.state, crate::PrLifecycleState::Open(_)) {
+                probe.github_merge_queue_available = self.queue_capability_with_deadline(probe, deadline).await;
             }
         }
+    }
+
+    async fn queue_capability_with_deadline(
+        &self,
+        probe: &PrLifecycleProbe,
+        deadline: tokio::time::Instant,
+    ) -> Option<bool> {
+        let (owner, repo, _) = crate::parse_pr_url_parts(&probe.url)?;
+        let branch = probe.base_ref_name.as_deref()?;
+        let key = (owner.to_owned(), repo.to_owned(), branch.to_owned());
+        let cached = self.merge_queue_cache.lock().unwrap().get(&key).copied();
+        let limited = crate::probe::RATE_LIMIT_REJECTED
+            .try_with(|flag| flag.get())
+            .unwrap_or(false);
+        if limited && !probe.in_merge_queue {
+            return cached.map(|(value, _)| value);
+        }
+        let refreshed = tokio::time::timeout_at(deadline, self.github_merge_queue_available(probe))
+            .await
+            .ok()
+            .flatten();
+        if refreshed.is_none() {
+            // Back off failed refreshes while preserving the last known answer.
+            if let Some((value, _)) = cached {
+                self.merge_queue_cache
+                    .lock()
+                    .unwrap()
+                    .insert(key, (value, Instant::now() - Duration::from_secs(270)));
+            }
+        }
+        refreshed.or_else(|| cached.map(|(value, _)| value))
     }
 
     pub(crate) async fn github_merge_queue_available(&self, probe: &PrLifecycleProbe) -> Option<bool> {

@@ -677,12 +677,7 @@ pub(super) async fn arm_direct_github_merge(req: DirectMergeArmRequest) {
                 &work_db,
                 publisher.as_ref(),
                 &event_bus,
-                (
-                    &product_id,
-                    &work_item_id,
-                    &pr_url,
-                    after_rebase.as_ref().map(|after| after.base_branch.as_str()),
-                ),
+                (&product_id, &work_item_id, &pr_url),
                 (&sink, &request_id),
                 (head_sha, &confirmation),
                 reply_already_sent,

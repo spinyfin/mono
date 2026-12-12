@@ -681,3 +681,74 @@ async fn an_incident_shaped_pass_probes_eighty_prs_in_full_and_the_rest_cheaply(
             .all(|query| queried(query).len() <= SHALLOW_PROBE_CHUNK_SIZE)
     );
 }
+
+#[tokio::test]
+async fn batch_enriches_queue_capability_and_retains_it_after_refresh_failure() {
+    for failure in [false, true] {
+        let probe = probe_with(Arc::new(move |args| {
+            let result = if args.iter().any(|arg| arg.contains("mergeQueue(branch:")) {
+                output(
+                    !failure,
+                    serde_json::json!({"data":{"repository":{"mergeQueue":{"id":"queue"}}}}),
+                    "lookup failed",
+                )
+            } else {
+                let query = graphql_query(&args).unwrap();
+                output(
+                    true,
+                    answer(query, |n| {
+                        let mut node = open_node(n);
+                        node["baseRefName"] = serde_json::json!("main");
+                        node
+                    }),
+                    "",
+                )
+            };
+            Box::pin(async move { result })
+        }));
+        if failure {
+            probe.merge_queue_cache.lock().unwrap().insert(
+                ("foo".into(), "bar".into(), "main".into()),
+                (true, std::time::Instant::now() - Duration::from_secs(301)),
+            );
+        }
+        let results = probe.probe_batch(&urls(1)).await;
+        let result = results.values().next().unwrap().as_ref().unwrap();
+        assert_eq!(result.github_merge_queue_available, Some(true));
+        assert_eq!(
+            crate::verified_github_merge_queue_url(result).as_deref(),
+            Some("https://github.com/foo/bar/queue/main")
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_capability_does_not_fail_batch_probe() {
+    let probe = probe_with(Arc::new(move |args| {
+        let result = if args.iter().any(|arg| arg.contains("mergeQueue(branch:")) {
+            output(false, serde_json::Value::Null, "lookup failed")
+        } else {
+            output(
+                true,
+                answer(graphql_query(&args).unwrap(), |n| {
+                    let mut node = open_node(n);
+                    node["baseRefName"] = serde_json::json!("main");
+                    node
+                }),
+                "",
+            )
+        };
+        Box::pin(async move { result })
+    }));
+    let results = probe.probe_batch(&urls(1)).await;
+    assert_eq!(
+        results
+            .values()
+            .next()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .github_merge_queue_available,
+        None
+    );
+}
