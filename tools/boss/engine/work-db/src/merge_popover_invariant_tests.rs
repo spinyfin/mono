@@ -227,7 +227,10 @@ fn assert_someone_acts_next(task: &Task, hold: Option<&TaskRuntime>, status: &Me
     );
     assert!(!status.detail.trim().is_empty(), "nothing is explained: {}", context());
     assert!(
-        matches!(status.tone.as_str(), "neutral" | "progress" | "attention" | "good"),
+        matches!(status.tone.as_str(), "neutral" | "progress" | "attention" | "good")
+            || (status.tone == "pending"
+                && status.request_merge
+                && status.next_actor.as_deref() == Some(NEXT_ACTOR_HUMAN)),
         "unknown tone: {}",
         context()
     );
