@@ -33,6 +33,7 @@ pub(crate) async fn run_cost_quota_command(
     let (since_epoch_s, until_epoch_s) = resolve_window(&args.since, args.until.as_deref())?;
     let response = client
         .send_request(&FrontendRequest::GetDriverQuotaUsage {
+            driver: None,
             refresh: false,
             since_epoch_s: Some(since_epoch_s),
             until_epoch_s: Some(until_epoch_s),

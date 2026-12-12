@@ -778,6 +778,9 @@ remaining_requests! {
     /// `refresh_throttled`. The handler replies immediately from cache so the
     /// request loop never waits for probes.
     GetDriverQuotaUsage {
+        /// Restrict an explicit retry to this driver (shared provider probes stay shared).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        driver: Option<String>,
         #[serde(default)]
         refresh: bool,
         /// Inclusive history start (epoch s); adds [`crate::DriverQuotaHistory`].

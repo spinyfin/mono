@@ -10,7 +10,8 @@
 //!   runs one cycle; anything fresher is served straight from memory. One
 //!   provider call per probe per quarter-hour of active looking is not hammering.
 //! - **Explicit refresh bypasses the TTL but not the floor.** An explicit
-//!   refresh is honoured unless a cycle ran within
+//!   refresh checks each driver independently. Failures have a five-second backoff;
+//!   successful readings retain
 //!   [`DEFAULT_MIN_REFRESH_INTERVAL`] (60 seconds); a refusal is reported as
 //!   `refresh_throttled` on the snapshot, so a held-down button cannot turn
 //!   into a request loop and the UI can still say why the timestamp did not
@@ -44,8 +45,11 @@ use crate::{DEFAULT_PROBE_TIMEOUT, DriverCredentialProbe, DriverQuotaProbe, now_
 /// How long a cycle's results are served without re-probing.
 pub const DEFAULT_TTL: Duration = Duration::from_secs(15 * 60);
 
-/// Floor between two probe cycles, even for an explicit refresh.
+/// Floor between successful readings, even for an explicit refresh.
 pub const DEFAULT_MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Short anti-hammer delay after a failed attempt.
+const FAILURE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
 /// The probes a cache drives, one per implemented driver.
 pub type QuotaProbeSet = Vec<Arc<dyn DriverQuotaProbe>>;
@@ -173,17 +177,50 @@ impl QuotaCache {
         let _ = self.locks.sink.set(sink);
     }
 
-    fn decide(&self, generated_at_epoch_s: Option<i64>, refresh: bool, now: i64) -> (bool, bool) {
-        let age_s = generated_at_epoch_s.map(|generated| now.saturating_sub(generated));
-        match age_s {
-            // Never probed: always run, whatever the flag says.
-            None => (true, false),
-            Some(age) if refresh => {
-                let floor = self.min_refresh_interval.as_secs() as i64;
-                if age >= floor { (true, false) } else { (false, true) }
-            }
-            Some(age) => (age >= self.ttl.as_secs() as i64, false),
-        }
+    fn eligible(
+        &self,
+        state: &CacheState,
+        refresh: bool,
+        driver: Option<&str>,
+    ) -> (QuotaProbeSet, boss_protocol::DriverQuotaRefreshResult) {
+        let mut result = boss_protocol::DriverQuotaRefreshResult::default();
+        let now = now_epoch_s();
+        let probes = self
+            .probes
+            .quota
+            .iter()
+            .filter(|probe| {
+                let mut selected = false;
+                for slug in crate::agy::snapshot_slugs_for_probe(probe.driver()) {
+                    if driver.is_some_and(|driver| slug != driver) {
+                        continue;
+                    }
+                    let entry = state.snapshot.entries.iter().find(|entry| entry.driver == slug);
+                    let failed =
+                        entry.is_some_and(|entry| matches!(entry.outcome, DriverQuotaOutcome::Unavailable { .. }));
+                    let floor = if !refresh {
+                        self.ttl
+                    } else if failed {
+                        FAILURE_RETRY_BACKOFF
+                    } else {
+                        self.min_refresh_interval
+                    };
+                    let due = entry
+                        .is_none_or(|entry| now.saturating_sub(entry.observed_at_epoch_s) >= floor.as_secs() as i64);
+                    if due {
+                        result.refreshed.push(slug);
+                        selected = true;
+                    } else if failed && refresh {
+                        result.retry_backoff.push(slug);
+                    } else {
+                        result.checked_recently.push(slug);
+                    }
+                }
+                selected
+            })
+            .cloned()
+            .collect();
+        (probes, result)
     }
 
     /// Cached snapshot plus whether a probe cycle is due.
@@ -192,21 +229,22 @@ impl QuotaCache {
     /// request loop and, when `should_probe` is set, runs [`Self::snapshot`]
     /// on a background task so other app RPCs are not stalled.
     pub async fn lookup(&self, refresh: bool) -> QuotaLookup {
-        let mut state = self.locks.state.lock().expect("quota cache mutex poisoned");
-        let (should_probe, throttled) = self.decide(state.snapshot.generated_at_epoch_s, refresh, now_epoch_s());
-        // The flag describes *this* request's decision, so it is rewritten on
-        // every lookup rather than left holding an earlier decline.
-        state.snapshot.refresh_throttled = throttled;
+        self.lookup_driver(refresh, None).await
+    }
+
+    /// Read cached results and schedule only eligible probes for the requested driver.
+    pub async fn lookup_driver(&self, refresh: bool, driver: Option<&str>) -> QuotaLookup {
+        let state = self.locks.state.lock().expect("quota cache mutex poisoned");
+        let (probes, result) = self.eligible(&state, refresh, driver);
+        let should_probe = !probes.is_empty() || !state.pending.is_empty();
         let mut snapshot = state.snapshot.clone();
-        // Only a request that will be followed by pushed results waits on
-        // anything; a joined in-flight cycle reports its remaining drivers.
-        if should_probe {
-            snapshot.pending_drivers = if state.pending.is_empty() {
-                pending_slugs(self.probes.quota.iter().map(|probe| probe.driver()))
-            } else {
-                state.pending.clone()
-            };
-        }
+        snapshot.refresh_throttled = refresh && !should_probe;
+        snapshot.refresh_result = refresh.then_some(result.clone());
+        snapshot.pending_drivers = if state.pending.is_empty() {
+            result.refreshed
+        } else {
+            state.pending.clone()
+        };
         QuotaLookup { snapshot, should_probe }
     }
 
@@ -233,25 +271,29 @@ impl QuotaCache {
         refresh: bool,
         progress: impl Fn(DriverQuotaSnapshot),
     ) -> DriverQuotaSnapshot {
-        {
-            let mut state = self.locks.state.lock().expect("quota cache mutex poisoned");
-            let (should_probe, throttled) = self.decide(state.snapshot.generated_at_epoch_s, refresh, now_epoch_s());
-            state.snapshot.refresh_throttled = throttled;
-            if !should_probe {
-                return state.snapshot.clone();
-            }
-        }
+        self.snapshot_driver_with_progress(refresh, None, progress).await
+    }
+
+    /// Execute a row retry or whole-panel refresh using the same per-driver policy.
+    pub async fn snapshot_driver_with_progress(
+        &self,
+        refresh: bool,
+        driver: Option<&str>,
+        progress: impl Fn(DriverQuotaSnapshot),
+    ) -> DriverQuotaSnapshot {
         let _cycle = self.locks.cycle.lock().await;
-        {
+        let (probes, drivers) = {
             let mut state = self.locks.state.lock().expect("quota cache mutex poisoned");
-            let (should_probe, _) = self.decide(state.snapshot.generated_at_epoch_s, refresh, now_epoch_s());
-            if !should_probe {
-                state.snapshot.refresh_throttled = false;
+            let (probes, result) = self.eligible(&state, refresh, driver);
+            state.snapshot.refresh_throttled = refresh && probes.is_empty();
+            state.snapshot.refresh_result = refresh.then_some(result.clone());
+            if probes.is_empty() {
                 return state.snapshot.clone();
             }
-            state.pending = pending_slugs(self.probes.quota.iter().map(|probe| probe.driver()));
-        }
-        let new_snapshot = self.run_cycle(&progress).await;
+            state.pending = result.refreshed.clone();
+            (probes, result.refreshed)
+        };
+        let new_snapshot = self.run_cycle(&probes, &drivers, &progress).await;
         let mut state = self.locks.state.lock().expect("quota cache mutex poisoned");
         state.snapshot = new_snapshot;
         state.pending.clear();
@@ -308,16 +350,26 @@ impl QuotaCache {
     }
 
     /// Run every probe concurrently under its own deadline.
-    async fn run_cycle(&self, progress: &impl Fn(DriverQuotaSnapshot)) -> DriverQuotaSnapshot {
+    async fn run_cycle(
+        &self,
+        probes: &QuotaProbeSet,
+        drivers: &[String],
+        progress: &impl Fn(DriverQuotaSnapshot),
+    ) -> DriverQuotaSnapshot {
         let mut join_set = tokio::task::JoinSet::new();
-        for probe in &self.probes.quota {
+        for probe in probes {
             spawn_probe_task(&mut join_set, Arc::clone(probe), self.probe_timeout);
         }
         let mut entries: Vec<DriverQuotaEntry> = Vec::new();
         while let Some(joined) = join_set.join_next().await {
             match joined {
                 Ok(entry) => {
-                    let expanded = crate::agy::fanout_entry(entry);
+                    // Shared provider probes may return other rows. Preserve those rows
+                    // when their own cooldown made them ineligible for this request.
+                    let expanded: Vec<_> = crate::agy::fanout_entry(entry)
+                        .into_iter()
+                        .filter(|entry| drivers.contains(&entry.driver))
+                        .collect();
                     let partial = self.record_landed(&expanded).await;
                     entries.extend(expanded);
                     progress(partial);
@@ -348,13 +400,11 @@ impl QuotaCache {
             }
         }
 
-        DriverQuotaSnapshot {
-            entries,
-            generated_at_epoch_s: Some(now_epoch_s()),
-            refresh_throttled: false,
-            pending_drivers: Vec::new(),
-            history: None,
-        }
+        let mut snapshot = self.cached_snapshot();
+        snapshot.generated_at_epoch_s = Some(now_epoch_s());
+        snapshot.pending_drivers.clear();
+        snapshot.history = None;
+        snapshot
     }
 
     /// Fold landed probe entries into the running cycle's state and return the
@@ -852,8 +902,9 @@ mod tests {
         // Age the cached cycle past the floor instead of sleeping through it.
         {
             let mut state = cache.locks.state.lock().unwrap();
-            let generated = state.snapshot.generated_at_epoch_s.expect("cycle ran");
-            state.snapshot.generated_at_epoch_s = Some(generated - 7200);
+            for entry in &mut state.snapshot.entries {
+                entry.observed_at_epoch_s -= 7200;
+            }
         }
         let accepted = cache.lookup(true).await;
         assert!(accepted.should_probe);
@@ -981,3 +1032,7 @@ mod tests {
         assert!(lookup.should_probe, "the skipped driver must still be due");
     }
 }
+
+#[cfg(test)]
+#[path = "cache_retry_tests.rs"]
+mod retry_tests;

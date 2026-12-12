@@ -32,6 +32,20 @@ enum BossDriverQuotaCapture {
     }
 
     static func snapshot(now: Int) -> DriverQuotaSnapshot {
+        if CommandLine.arguments.contains("--capture-quota-failed") {
+            return DriverQuotaSnapshot.decode([
+                "entries": ["agy", "agy-3p", "claude", "codex", "grok", "kiro"].map { driver -> [String: Any] in
+                    let outcome: [String: Any] = driver.hasPrefix("agy")
+                        ? ["state": "unavailable", "kind": "probe_failed", "reason": "agy quota command failed; check agy sign-in"]
+                        : ["state": "reading", "used_percent": 7, "window": ["kind": "weekly"], "source": "fixture"]
+                    return ["driver": driver, "observed_at_epoch_s": now, "outcome": outcome]
+                },
+                "generated_at_epoch_s": now, "refresh_throttled": true,
+                "refresh_result": CommandLine.arguments.contains("--capture-quota-backoff")
+                    ? ["refreshed": [], "checked_recently": ["claude", "codex", "grok", "kiro"], "retry_backoff": ["agy", "agy-3p"]]
+                    : ["refreshed": ["agy", "agy-3p"], "checked_recently": ["claude", "codex", "grok", "kiro"], "retry_backoff": []],
+            ])
+        }
         let gemini = [
             limit("gemini-weekly", group: "Gemini Models", used: 26.3, minutes: 10080, reset: now + 604800),
             limit("gemini-5h", group: "Gemini Models", used: 100, minutes: 300, reset: now + 6662),

@@ -8,6 +8,23 @@ import XCTest
 /// **a failed, missing, or stale reading must never render as a healthy
 /// figure.** Each test below pins one way that could go wrong.
 final class DriverQuotaSectionTests: XCTestCase {
+    func testPartialRefreshFooterNamesRetriedDriversAndRecentSuccesses() {
+        let decoded = DriverQuotaSnapshot.decode(["refresh_result": [
+            "refreshed": ["agy", "agy-3p"], "checked_recently": ["codex"], "retry_backoff": [],
+        ]])
+        XCTAssertEqual(decoded.refreshResult?.text,
+            "Refreshed Antigravity, Antigravity (Claude); others checked recently")
+        let backoff = DriverQuotaSnapshot.decode(["refresh_result": [
+            "refreshed": [], "checked_recently": ["codex"], "retry_backoff": ["agy"],
+        ]])
+        XCTAssertEqual(backoff.refreshResult?.text,
+            "Checked very recently; Retry Antigravity in a few seconds")
+        XCTAssertNil(DriverQuotaSnapshot.decode([:]).refreshResult)
+        var aged = decoded
+        aged.generatedAtEpochS = 1000
+        XCTAssertTrue(aged.footerText(now: Date(timeIntervalSince1970: 1120)).hasPrefix("Checked 2 min ago · Refreshed"))
+    }
+
     func testKiroPlanCreditsRenderAsAReadingAndFailuresRemainWarnings() {
         let now = Date(timeIntervalSince1970: 1000)
         let decoded = snapshot([

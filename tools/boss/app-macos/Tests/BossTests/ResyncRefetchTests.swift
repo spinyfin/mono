@@ -232,6 +232,15 @@ final class ResyncRefetchTests: XCTestCase {
         XCTAssertEqual(recorder.counts["list_products"], 1)
     }
 
+    func testQuotaRowRetrySendsOnlyTheSelectedDriver() {
+        let (model, recorder) = makeModel()
+        model.refreshDriverQuota(force: true, driver: "agy-3p")
+        let request = recorder.sent.first { $0["type"] as? String == "get_driver_quota_usage" }
+        XCTAssertEqual(request?["driver"] as? String, "agy-3p")
+        XCTAssertEqual(request?["refresh"] as? Bool, true)
+        XCTAssertTrue(model.isRefreshingDriverQuota)
+    }
+
     // MARK: - Model: quota and design docs
 
     func testLostQuotaCompletionIsRecoveredAndRefreshControlReenabled() async {
