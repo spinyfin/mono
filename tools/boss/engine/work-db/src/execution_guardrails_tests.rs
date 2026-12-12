@@ -44,6 +44,32 @@ fn fresh_db_records_coverage_start_and_has_no_events() {
 }
 
 #[test]
+fn bulk_counts_keep_wait_events_distinct_from_affected_executions_and_bound_observation() {
+    let (_dir, db) = crate::test_support::open_db();
+    let first = seed_running_execution(&db, "multiple expiries");
+    let other = seed_running_execution(&db, "outside cohort");
+    let wait = declare_wait(&db, &first, 100, 10, "first wait", None);
+    db.record_wait_expired_by_id(&wait.wait_id, 115).unwrap();
+    db.record_wait_expired_by_id(&wait.wait_id, 116).unwrap();
+    let wait = declare_wait(&db, &first, 120, 10, "second wait", None);
+    db.record_wait_expired_by_id(&wait.wait_id, 140).unwrap();
+    declare_wait(&db, &first, 150, 100, "ongoing wait", None);
+    let other_wait = declare_wait(&db, &other, 100, 10, "other wait", None);
+    db.record_wait_expired_by_id(&other_wait.wait_id, 115).unwrap();
+    let cohort = vec![first.clone()];
+    let earlier = db.execution_guardrail_counts(&cohort, 135).unwrap();
+    assert_eq!(earlier[&first].waits_declared, 2);
+    assert_eq!(earlier[&first].waits_expired, 1, "second expiry was not yet observed");
+    let counts = db.execution_guardrail_counts(&cohort, 200).unwrap();
+    assert!(!counts.contains_key(&other));
+    assert_eq!(counts[&first].waits_declared, 3);
+    assert_eq!(counts[&first].waits_expired, 2);
+    assert_eq!(counts[&first].executions_wait_expired, 1);
+    assert_eq!(counts[&first].stale_reaps, 0);
+    assert!(db.execution_guardrail_counts(&[], 200).unwrap().is_empty());
+}
+
+#[test]
 fn wait_expiry_records_deadline_and_observation_time_once_across_repeated_polls() {
     let (_dir, db) = crate::test_support::open_db();
     let exec_id = seed_running_execution(&db, "expiry");
@@ -303,6 +329,14 @@ fn stale_reap_transition_is_atomic_unique_and_separate_from_cleanup_failures() {
 
     let waits = db.list_durable_waits_for_execution(&stale_exec).unwrap();
     assert_eq!(waits[0].state, DurableWaitState::Cancelled);
+
+    let counts = db
+        .execution_guardrail_counts(&[stale_exec.clone(), generic_orphan.clone()], now + 10)
+        .unwrap();
+    assert_eq!(counts[&stale_exec].stale_reaps, 1);
+    assert_eq!(counts[&stale_exec].cleanup_failures, 2);
+    assert_eq!(counts[&stale_exec].executions_reaped, 1);
+    assert!(!counts.contains_key(&generic_orphan));
 
     let summary = db
         .summarize_guardrail_events_for_executions(&[stale_exec, generic_orphan])

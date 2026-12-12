@@ -648,6 +648,80 @@ pub(crate) fn record_declared_wait_in_tx(
 
 #[work_db_boundary::instrument]
 impl WorkDb {
+    /// One bulk read for an execution cohort. Event time is the durable
+    /// occurrence time; observation time prevents later discoveries from
+    /// appearing in an earlier readout. No error text or status inference.
+    pub fn execution_guardrail_counts(
+        &self,
+        execution_ids: &[String],
+        as_of: i64,
+    ) -> Result<std::collections::HashMap<String, boss_protocol::ExecutionGuardrailCounts>> {
+        if execution_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let has_rows: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM execution_guardrail_events LIMIT 1)
+                OR EXISTS (SELECT 1 FROM execution_declared_waits LIMIT 1)",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_rows {
+            tx.commit()?;
+            return Ok(std::collections::HashMap::new());
+        }
+        let mut counts = std::collections::HashMap::new();
+        let ids = id_array(execution_ids);
+        {
+            let mut stmt = tx.prepare(
+                "SELECT execution_id,
+                        SUM(event_kind = 'stale_reap'),
+                        SUM(event_kind = 'wait_expired'),
+                        SUM(event_kind = 'stale_reap_cleanup_failed')
+                 FROM execution_guardrail_events
+                 WHERE execution_id IN (SELECT value FROM json_each(?1))
+                   AND occurred_at <= ?2 AND observed_at <= ?2
+                 GROUP BY execution_id",
+            )?;
+            let rows = stmt.query_map(params![ids, as_of], |row| {
+                let stale_reaps: u64 = row.get(1)?;
+                let waits_expired: u64 = row.get(2)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    boss_protocol::ExecutionGuardrailCounts {
+                        stale_reaps,
+                        waits_expired,
+                        cleanup_failures: row.get(3)?,
+                        executions_reaped: u64::from(stale_reaps > 0),
+                        executions_wait_expired: u64::from(waits_expired > 0),
+                        ..Default::default()
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (id, count) = row?;
+                counts.insert(id, count);
+            }
+        }
+        {
+            let mut stmt = tx.prepare(
+                "SELECT execution_id, COUNT(*) FROM execution_declared_waits
+                 WHERE execution_id IN (SELECT value FROM json_each(?1)) AND declared_at <= ?2
+                 GROUP BY execution_id",
+            )?;
+            let rows = stmt.query_map(params![ids, as_of], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+            })?;
+            for row in rows {
+                let (id, declared) = row?;
+                counts.entry(id).or_default().waits_declared = declared;
+            }
+        }
+        tx.commit()?;
+        Ok(counts)
+    }
+
     /// Unix epoch seconds when guardrail instrumentation was installed on this
     /// database, or `None` if absent.
     pub fn execution_guardrails_since(&self) -> Result<Option<i64>> {

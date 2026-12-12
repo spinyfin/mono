@@ -41,6 +41,14 @@ async fn experiment_comparison_rpc_at_scale() {
             panic!("expected experiment comparison");
         };
         assert_eq!(report.outcomes.arms.len(), 2);
+        let durations = report.outcomes.execution_durations.as_ref().unwrap();
+        assert!(
+            durations
+                .report
+                .notes
+                .iter()
+                .any(|note| note.code == "duration_ledger_detail_unavailable")
+        );
         // 5,000 seeded families open one per `i % 365` day bucket; arms alternate by parity.
         let expected: u64 = if since.is_some() { 111 } else { 5_000 };
         let total: u64 = report.outcomes.arms.iter().map(|arm| arm.outcomes.families).sum();
@@ -57,9 +65,9 @@ async fn experiment_comparison_rpc_at_scale() {
         );
         // Keep the RPC's database work bounded even when shared CI load makes
         // its elapsed time exceed an otherwise healthy unloaded measurement.
-        // Measured 1,902,000 (7d) / 8,521,000 (all-time) VM steps, matching the
-        // work-db scale test. The all-time limit has about 15% headroom and
-        // rejects losing the shared run read (10,100,000 steps).
+        // Family comparison is 1,902,000 (7d) / 8,521,000 (all-time). Duration
+        // projection of the enrolled cohort must stay inside the remaining
+        // budget; the all-time limit rejects a full-fleet duration scan.
         let budget = if since.is_some() { 2_400_000 } else { 9_800_000 };
         assert!(vm_steps > 0, "the RPC's production connection must be measured");
         assert!(vm_steps < budget, "{label}: {vm_steps} VM steps (budget {budget})");

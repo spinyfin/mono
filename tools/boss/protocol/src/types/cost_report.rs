@@ -1305,6 +1305,10 @@ pub struct ArmOutcomes {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct ExperimentOutcomes {
+    /// Independent execution-first-start cohort, attributed to actual execution
+    /// drivers. Family outcomes below retain first-family-launch attribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_durations: Option<super::ExperimentExecutionOutcomes>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<super::ExperimentHealth>,
     /// The experiment read, or `None` for the all-families figure.

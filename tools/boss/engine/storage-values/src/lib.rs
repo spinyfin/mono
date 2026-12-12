@@ -301,6 +301,23 @@ pub enum RecordedLaunchArm {
     NotRecorded,
 }
 
+/// The canonical launch-arm evidence of one PR family for one experiment.
+///
+/// Unlike a duration window's execution rows, `launch_arms` covers every
+/// launched execution of the family up to merge, including launches before
+/// the requested execution-start window. This is the input to
+/// [`crate::experiment_enrolment`], so a family cannot become "enrolled" by
+/// having some of its launches fall outside the read window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FamilyEnrolmentRecord {
+    /// The chain root work item shared by the family's revisions and reviews.
+    pub family_root: String,
+    /// Driver of the family's first launched execution, from the family ledger.
+    pub first_driver: Option<String>,
+    /// What every launched execution recorded for the experiment, in launch order.
+    pub launch_arms: Vec<RecordedLaunchArm>,
+}
+
 /// Stored outcome facts for one PR family in the family outcome ledger,
 /// everything `boss cost experiment` folds into per-arm figures.
 ///

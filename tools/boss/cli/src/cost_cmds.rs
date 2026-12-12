@@ -105,13 +105,13 @@ pub(crate) struct CostExperimentArgs {
     #[arg(value_name = "EXPERIMENT")]
     pub(crate) key: Option<String>,
 
-    /// Include only PR families whose first launch is at or after this bound:
+    /// Include PR families by first launch and duration executions by first start at or after this bound:
     /// an RFC3339 timestamp (e.g. `2026-07-01T00:00:00Z`) or a relative
     /// duration ago (`24h`, `7d`, `2w`). Omitted: all-time.
     #[arg(long)]
     pub(crate) since: Option<String>,
 
-    /// Include only PR families whose first launch is before this bound, same
+    /// Include PR families by first launch and duration executions by first start before this bound, same
     /// accepted formats as `--since`. Omitted: no upper bound.
     #[arg(long)]
     pub(crate) until: Option<String>,
@@ -2209,6 +2209,8 @@ use reports::{
 #[cfg(test)]
 use reports::format_measurement_usd_summary;
 
+#[path = "cost_experiment_duration.rs"]
+mod experiment_duration;
 #[path = "cost_experiment_format.rs"]
 mod experiment_format;
 use experiment_format::experiment_outcome_lines;

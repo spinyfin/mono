@@ -1329,6 +1329,71 @@ fn experiment_event_records_resolves_missing_launch_drivers_and_bounds_window() 
 }
 
 #[test]
+fn experiment_family_enrolment_records_include_launches_outside_an_execution_window() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let (root, first) = family(&db, &product, "mixed later", Some(ALPHA_CONTROL));
+    set_times(&db, &first.id, 50);
+    let revision = make_revision(&db, &product, &root.id, "later treatment");
+    let later = create_ready_chore_execution(&db, &revision.id);
+    launch(&db, &later, "claude", Some(ALPHA_TREATED));
+    set_times(&db, &later.id, 100);
+    let (in_window, _) = db
+        .usage_duration_records_for_window(100, 101, true, None, None, &[])
+        .unwrap();
+    assert_eq!(in_window.duration_executions.len(), 1);
+    assert_eq!(in_window.duration_executions[0].execution_id, later.id);
+    let enrolments = db
+        .experiment_family_enrolment_records("alpha", &[root.id.as_str()])
+        .unwrap();
+    assert_eq!(enrolments.len(), 1);
+    assert_eq!(enrolments[0].family_root, root.id);
+    assert_eq!(
+        enrolments[0].launch_arms,
+        vec![
+            RecordedLaunchArm::Arm("control".into()),
+            RecordedLaunchArm::Arm("treatment".into()),
+        ]
+    );
+}
+
+#[test]
+fn experiment_family_enrolment_records_omit_roots_without_a_ledger_row() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let (root, _) = family(&db, &product, "tracked", Some(ALPHA_CONTROL));
+    let enrolments = db
+        .experiment_family_enrolment_records("alpha", &[root.id.as_str(), "noise-task-1"])
+        .unwrap();
+    assert_eq!(enrolments.len(), 1);
+    assert_eq!(enrolments[0].family_root, root.id);
+}
+
+#[test]
+fn duration_records_attach_a_review_guide_to_its_owner_family() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let (root, first) = family(&db, &product, "guide family", Some(ALPHA_TREATED));
+    set_times(&db, &first.id, 100);
+    let revision = make_revision(&db, &product, &root.id, "source series");
+    let guide = create_ready_chore_execution(&db, &root.id);
+    sql(
+        &db,
+        "UPDATE work_executions SET kind='pr_review_guide', work_item_id='comparison-gone', owner_task_id=?2, created_at='100', started_at='100' WHERE id=?1",
+        [&guide.id, &revision.id],
+    );
+    let (records, _) = db
+        .usage_duration_records_for_window(100, 101, false, None, None, &[])
+        .unwrap();
+    let guide_row = records
+        .duration_executions
+        .iter()
+        .find(|execution| execution.execution_id == guide.id)
+        .expect("guide execution is in the window");
+    assert_eq!(guide_row.experiment_family_root.as_deref(), Some(root.id.as_str()));
+}
+
+#[test]
 fn experiment_comparison_records_matches_separate_reads() {
     let (_dir, db) = open_db();
     let conn = db.connect().unwrap();

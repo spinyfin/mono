@@ -301,6 +301,27 @@ fn all_runs_share_latest_execution_error_and_legacy_launch_failure() {
     for run in &records.runs {
         assert_eq!(projected_reason(run), "failed:driver_error");
     }
+    let duration = records
+        .duration_executions
+        .iter()
+        .find(|row| row.execution_id == execution.id)
+        .expect("duration window includes the execution");
+    assert_eq!(
+        duration.execution_error_text.as_deref(),
+        Some("driver reported terminal error: fatal")
+    );
+    assert_eq!(
+        boss_usage_report::classify_end_reason(boss_usage_report::EndReasonInput {
+            execution_status: &duration.execution_status,
+            run_done_outcome: duration.execution_run_done_outcome.as_deref(),
+            error_text: duration.execution_error_text.as_deref(),
+            abandon_reason: duration.execution_abandon_reason.as_deref(),
+            execution_started: duration.execution_started_at_epoch_s.is_some(),
+            launch_failed: duration.execution_launch_failed,
+        })
+        .value,
+        "failed:driver_error"
+    );
     let series = db.usage_series_records_for_window(0, 2000).unwrap();
     assert_eq!(
         series.finished_executions[0].execution_error_text,
