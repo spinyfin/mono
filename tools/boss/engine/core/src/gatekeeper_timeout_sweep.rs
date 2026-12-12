@@ -35,6 +35,7 @@
 //! (see `WorkDb::active_bg_coordinator_events`). Batch progress is logged at
 //! `info` so a flush is visible in the engine log.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -92,6 +93,10 @@ pub struct GatekeeperTimeoutSweep {
     pub on_cancel: Option<CancelHook>,
     pub on_promoted: Option<PromotedHook>,
     pub publisher: Option<Arc<dyn boss_execution_contracts::ExecutionPublisher>>,
+    /// When set and true, skip overdue fail-open promotion. Isolated tests
+    /// hold this until the coordinator has delivered the ACP prompt, so a
+    /// one-second integer deadline cannot fire during session setup.
+    pub pause_overdue_promotion: Option<Arc<AtomicBool>>,
     #[builder(skip)]
     backlog_drain: Mutex<Option<BacklogDrain>>,
 }
@@ -284,18 +289,20 @@ impl GatekeeperTimeoutSweep {
             {
                 tracing::warn!(%error, "Could not enqueue held deferred scope reviews");
             }
-            let (basis, queued_bound, evaluation_deadline) = self.deadlines();
-            match self.work_db.promote_overdue_gatekeeper_events_with_basis(
-                now_epoch,
-                basis,
-                queued_bound,
-                evaluation_deadline,
-            ) {
-                Ok(mut overdue) => promoted.append(&mut overdue),
-                Err(err) => {
-                    tracing::error!(?err, "gatekeeper timeout sweep: overdue promotion failed");
-                    self.notify_promoted(&promoted).await;
-                    return SweepReport::from_promoted(&promoted);
+            if !self.overdue_promotion_paused() {
+                let (basis, queued_bound, evaluation_deadline) = self.deadlines();
+                match self.work_db.promote_overdue_gatekeeper_events_with_basis(
+                    now_epoch,
+                    basis,
+                    queued_bound,
+                    evaluation_deadline,
+                ) {
+                    Ok(mut overdue) => promoted.append(&mut overdue),
+                    Err(err) => {
+                        tracing::error!(?err, "gatekeeper timeout sweep: overdue promotion failed");
+                        self.notify_promoted(&promoted).await;
+                        return SweepReport::from_promoted(&promoted);
+                    }
                 }
             }
             if !self.is_followup_triage_active() {
@@ -447,6 +454,12 @@ impl GatekeeperTimeoutSweep {
             .is_enabled(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG)
     }
 
+    fn overdue_promotion_paused(&self) -> bool {
+        self.pause_overdue_promotion
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
     pub async fn notify_promoted(&self, promoted: &[GatekeeperPromotionSummary]) {
         for summary in promoted {
             if let (Some(publisher), Some((attention, group))) = (&self.publisher, &summary.question_attention) {
@@ -565,6 +578,43 @@ mod tests {
         flags.load().unwrap();
         flags.set("background_coordinator", true).unwrap();
         flags
+    }
+
+    #[tokio::test]
+    async fn paused_overdue_promotion_leaves_active_events_untouched() {
+        let (dir, db) = open_db();
+        let db = Arc::new(db);
+        let flags = flags_with_gatekeeper(&dir);
+        let (_chore, _exec, event_id) = seed_pending_question(&db);
+        let created_at: i64 = db
+            .get_gatekeeper_event(&event_id)
+            .unwrap()
+            .unwrap()
+            .created_at
+            .parse()
+            .unwrap();
+        let pause = Arc::new(AtomicBool::new(true));
+        let sweep = GatekeeperTimeoutSweep::builder()
+            .work_db(db.clone())
+            .feature_flags(flags)
+            .is_available(Arc::new(|| true))
+            .queued_deadline_secs(1)
+            .evaluation_deadline_secs(1)
+            .pause_overdue_promotion(pause.clone())
+            .build();
+
+        assert_eq!(sweep.run_pass(created_at + 30).await, 0);
+        assert_eq!(
+            db.get_gatekeeper_event(&event_id).unwrap().unwrap().state,
+            GatekeeperEventState::Queued
+        );
+
+        pause.store(false, Ordering::Release);
+        assert_eq!(sweep.run_pass(created_at + 30).await, 1);
+        assert_eq!(
+            db.get_gatekeeper_event(&event_id).unwrap().unwrap().disposition,
+            Some(GatekeeperDisposition::PassthroughTimeout)
+        );
     }
 
     #[tokio::test]

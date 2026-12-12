@@ -72,7 +72,14 @@ impl MockHost {
 
     /// Waits until at least `expected` prompts have reached the host.
     pub async fn wait_for_prompt_count(&self, expected: usize) -> Vec<(i64, String)> {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        self.wait_for_prompt_count_within(expected, Duration::from_secs(5))
+            .await
+    }
+
+    /// Waits until at least `expected` prompts have reached the host, or panics
+    /// when `timeout` elapses.
+    pub async fn wait_for_prompt_count_within(&self, expected: usize, timeout: Duration) -> Vec<(i64, String)> {
+        tokio::time::timeout(timeout, async {
             loop {
                 let notified = self.shared.prompts.arrived.notified();
                 tokio::pin!(notified);

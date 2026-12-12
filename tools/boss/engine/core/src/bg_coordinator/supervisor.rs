@@ -58,6 +58,8 @@ pub struct Supervisor {
     /// When set, backoff jitter uses this unit (`0.0..=1.0`) instead of a
     /// random draw so tests can drive the retry clock deterministically.
     pub retry_jitter_unit: Option<f64>,
+    /// When set and true, the timeout sweep skips overdue promotion.
+    pub pause_overdue_promotion: Option<Arc<AtomicBool>>,
 }
 
 /// Dropping/sending shutdown detaches the service but leaves tmux alive for
@@ -86,6 +88,7 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
                 .on_cancel(Arc::new(move |summary| {
                     let _ = cancel_tx.send(summary.event_id.clone());
                 }))
+                .maybe_pause_overdue_promotion(supervisor.pause_overdue_promotion.clone())
                 .build(),
         );
         let dispatcher = BgCoordinatorDispatcher::builder()
