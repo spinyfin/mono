@@ -69,7 +69,11 @@ fn can_request_merge(task: &Task) -> bool {
 
 /// The only place a [`MergePopoverStatus`] is built.
 fn build(task: &Task, summary: &str, detail: impl Into<String>, tone: &str, next: MergeStep) -> MergePopoverStatus {
-    let status = MergePopoverStatus::builder().summary(summary).detail(detail).tone(tone);
+    let status = MergePopoverStatus::builder()
+        .request_merge(false)
+        .summary(summary)
+        .detail(detail)
+        .tone(tone);
     match next {
         MergeStep::Nobody => status.build(),
         MergeStep::Boss => status
