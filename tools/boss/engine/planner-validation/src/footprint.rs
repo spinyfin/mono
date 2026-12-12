@@ -198,11 +198,11 @@ pub fn validate_task_footprint(body: &str) -> Result<TaskFootprint, Vec<String>>
     });
     if file_count > MAX_ESTIMATED_FILES {
         errors.push(format!(
-            "estimated {file_count} files exceeds limit of {MAX_ESTIMATED_FILES} files"
+            "estimated {file_count} files / {changed_lines} changed lines exceeds limit of {MAX_ESTIMATED_FILES} files"
         ));
     }
     if changed_lines > MAX_CHANGED_LINES {
-        errors.push(format!("estimated {changed_lines} changed lines exceeds limit of {MAX_CHANGED_LINES} changed lines (whole-file deletions of generated lockfiles may be declared separately with `Generated deletions: ~K lines (<path>, <path>)`, each path also listed under Likely changed files as `(delete)` )"));
+        errors.push(format!("estimated {file_count} files / {changed_lines} changed lines exceeds limit of {MAX_CHANGED_LINES} changed lines (whole-file deletions of generated lockfiles may be declared separately with `Generated deletions: ~K lines (<path>, <path>)`, each path also listed under Likely changed files as `(delete)` )"));
     }
     if listed_files > file_count {
         errors.push(format!(
