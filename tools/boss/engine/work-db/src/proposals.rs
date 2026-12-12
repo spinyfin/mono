@@ -117,7 +117,8 @@ pub struct AppliedEffortEscalation {
 }
 
 /// Feature flags threaded from the engine into synchronous proposal apply.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into), on(bool, default))]
 pub struct ProposalApplyFlags {
     pub candidate_tasks: bool,
     pub pr_created_proposals_seam: bool,
