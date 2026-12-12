@@ -17,7 +17,7 @@ diff --git a/nativelink-config/src/cas_server.rs b/nativelink-config/src/cas_ser
  #[derive(Deserialize, Serialize, Debug, Default, Clone, Copy)]
  #[serde(deny_unknown_fields)]
  #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
-@@ -808,6 +808,32 @@
+@@ -808,6 +808,54 @@
          deserialize_with = "convert_optional_numeric_with_shellexpand"
      )]
      pub experimental_http2_max_header_list_size: Option<u32>,
@@ -47,13 +47,35 @@ diff --git a/nativelink-config/src/cas_server.rs b/nativelink-config/src/cas_ser
 +        self.experimental_http2_max_concurrent_streams
 +            .unwrap_or(200)
 +    }
++
++    /// Reject settings that bring back the connection-credit starvation: the
++    /// adaptive window replaces the static budget, and a connection window at
++    /// or below twice streams * stream window cannot cover admitted uploads.
++    pub fn validate_flow_control(&self) -> Result<(), String> {
++        if self.experimental_http2_adaptive_window == Some(true) {
++            return Err("experimental_http2_adaptive_window replaces the static \
++                 flow-control budget and can starve admitted uploads"
++                .to_string());
++        }
++        let streams = u64::from(self.http2_concurrent_streams());
++        let stream_window = u64::from(self.http2_stream_window());
++        let connection_window = u64::from(self.http2_connection_window());
++        let required = 2 * streams * stream_window;
++        if connection_window <= required {
++            return Err(format!(
++                "HTTP/2 connection window {connection_window} must exceed twice \
++                 streams ({streams}) * stream window ({stream_window}) = {required}"
++            ));
++        }
++        Ok(())
++    }
  }
  
  #[derive(Deserialize, Serialize, Debug)]
 diff --git a/src/lib.rs b/src/lib.rs
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -704,20 +704,15 @@
+@@ -704,20 +704,18 @@
                      || "Could not convert experimental_http2_max_pending_accept_reset_streams",
                  )?);
          }
@@ -67,6 +89,9 @@ diff --git a/src/lib.rs b/src/lib.rs
 +            .initial_stream_window_size(http_config.http2_stream_window())
 +            .initial_connection_window_size(http_config.http2_connection_window())
 +            .max_concurrent_streams(http_config.http2_concurrent_streams());
++        http_config.validate_flow_control().map_err(|e| {
++            nativelink_error::make_input_err!("Invalid advanced_http flow control: {e}")
++        })?;
          if let Some(value) = http_config.experimental_http2_adaptive_window {
              http.http2().adaptive_window(value);
          }
