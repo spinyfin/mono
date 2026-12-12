@@ -31,6 +31,8 @@ enum BossCardStatusCapture {
             task.blockedReason = "ci_failure_exhausted"
             task.ciRequiredState = "fail"
             task.ciRequiredDetail = #"[{"name":"mac-app-build","conclusion":"FAILURE"}]"#
+            task.reviewSection = .blocked
+            task.reviewBlockedReason = "CI failing on mac-app-build — CI-fix budget used; grant another attempt or fix"
         }
         if index == 3 {
             task.aiReviewState = "reviewed_with_findings"

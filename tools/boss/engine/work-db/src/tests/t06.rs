@@ -2338,6 +2338,44 @@ fn review_section_is_attached_on_tree_and_single_row_reads() {
         other => panic!("expected chore, got {other:?}"),
     };
     assert_eq!(from_item.review_section, Some(boss_protocol::ReviewSection::Blocked));
+    assert_eq!(from_item.review_blocked_reason, from_tree.review_blocked_reason);
+    assert!(
+        from_item
+            .review_blocked_reason
+            .as_deref()
+            .unwrap()
+            .contains("retry or fix")
+    );
+
+    db.connect()
+        .unwrap()
+        .execute("UPDATE products SET ci_attempt_budget = 2 WHERE id = ?1", [&product_id])
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET ci_attempts_used = 2 WHERE id = ?1", [&chore_id])
+        .unwrap();
+    let WorkItem::Chore(exhausted) = db.get_work_item(&chore_id).unwrap() else {
+        panic!("expected chore")
+    };
+    assert!(
+        exhausted
+            .review_blocked_reason
+            .as_deref()
+            .unwrap()
+            .contains("CI-fix budget used")
+    );
+    db.set_ci_attempt_budget(&chore_id, Some(3)).unwrap();
+    let WorkItem::Chore(rearmed) = db.get_work_item(&chore_id).unwrap() else {
+        panic!("expected chore")
+    };
+    assert!(
+        !rearmed
+            .review_blocked_reason
+            .as_deref()
+            .unwrap()
+            .contains("CI-fix budget used")
+    );
 }
 
 #[test]

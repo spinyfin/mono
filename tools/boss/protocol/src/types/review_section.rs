@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewSection {
+    /// The owner has a review or decision to make, even if CI also fails.
+    Review,
     /// Nothing is left for an agent to do; only review / merge remains.
-    /// Exactly `Task::ready_for_review`.
+    /// Separate from owner decisions that may coexist with failing checks.
     Ready,
     /// A revision is running or queued on the PR (the orange "in revision"
     /// badge).
@@ -24,9 +26,8 @@ pub enum ReviewSection {
     /// yet ready either: required CI is still running or has not been polled,
     /// or GitHub has not reported mergeability yet.
     Pending,
-    /// Needs a human or a fix before it can progress: a blocked work item, a
-    /// failing required CI check, a merge conflict, or only blocked
-    /// revisions.
+    /// A named obstacle other than owner review prevents progress. The
+    /// card always carries a visible reason and the action that clears it.
     Blocked,
 }
 
@@ -34,6 +35,7 @@ impl ReviewSection {
     /// Wire value, identical to the serde representation.
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::Review => "review",
             Self::Ready => "ready",
             Self::InRevision => "in_revision",
             Self::AiReview => "ai_review",

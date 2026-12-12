@@ -127,6 +127,10 @@ enum BossRevealCapture {
             BossCardStatusCapture.start(path: path)
             return
         }
+        if state == "review-sections" {
+            BossReviewSectionCapture.start(path: path)
+            return
+        }
         if state == "merge-repair" {
             BossMergeRepairCapture.start(path: path)
             return
