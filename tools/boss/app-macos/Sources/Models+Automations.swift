@@ -17,6 +17,16 @@ enum NavigationMode: String, CaseIterable, Identifiable {
     case ideas = "Ideas"
 
     var id: String { rawValue }
+
+    /// Whether this tab owns a product/list navigator column and the window
+    /// chrome that goes with it (sidebar toggle, reserved titlebar split).
+    /// Agents is a full-width grid; every other tab has a navigator.
+    var hasNavigator: Bool {
+        switch self {
+        case .agents: false
+        case .work, .designs, .automations, .ideas: true
+        }
+    }
 }
 
 /// Trigger specification for an automation. Only the `schedule` variant
