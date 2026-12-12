@@ -202,17 +202,28 @@ impl ReviewFixScene {
     }
 
     fn finish_revision_and_green_pr(&self, revision_id: &str, pushed_head: &str) {
+        // Completing a prerequisite can already queue this revision. Finish
+        // that writer instead of leaving it pending beside a synthetic completion.
         let exec = self
             .db
-            .create_execution(
-                CreateExecutionInput::builder()
-                    .work_item_id(revision_id)
-                    .kind(ExecutionKind::RevisionImplementation)
-                    .repo_remote_url("https://github.com/spinyfin/mono.git")
-                    .pr_url(PR)
-                    .build(),
-            )
-            .unwrap();
+            .list_executions(Some(revision_id))
+            .unwrap()
+            .into_iter()
+            .find(|execution| {
+                execution.kind == ExecutionKind::RevisionImplementation && !execution.status.is_terminal()
+            })
+            .unwrap_or_else(|| {
+                self.db
+                    .create_execution(
+                        CreateExecutionInput::builder()
+                            .work_item_id(revision_id)
+                            .kind(ExecutionKind::RevisionImplementation)
+                            .repo_remote_url("https://github.com/spinyfin/mono.git")
+                            .pr_url(PR)
+                            .build(),
+                    )
+                    .unwrap()
+            });
         self.db
             .connect()
             .unwrap()
