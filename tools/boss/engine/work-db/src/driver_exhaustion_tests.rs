@@ -2741,7 +2741,7 @@ fn clearing_live_refusal_requires_ownership_and_restores_quota_hold() {
     )
     .unwrap();
     let prior = db.list_driver_exhaustion().unwrap()["agy"].clone();
-    db.record_live_provider_refusal("agy", "owner", "live credit refusal", observed + 300, observed)
+    db.record_live_provider_refusal("agy", "owner", "live credit refusal", observed + 300, observed, true)
         .unwrap();
     db.clear_live_provider_refusal("agy", "another-execution").unwrap();
     assert!(
