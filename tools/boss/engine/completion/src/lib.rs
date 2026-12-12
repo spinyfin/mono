@@ -185,7 +185,7 @@ use pr_binding_guard::PrUrlDeliverable;
 pub(crate) use pr_transition::GhReviewBatchEnqueuer;
 pub use pr_transition::{
     delta_rereview_decision, effective_min_review_changed_lines, review_batch_input_from_metadata,
-    revision_gate_bar_for_family, should_use_delta_rereview,
+    should_use_delta_rereview,
 };
 
 // Counter handles for the PR URL capture channels, in the order they are

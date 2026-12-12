@@ -49,27 +49,6 @@ fn family_is_treated(feature_flags: &crate::feature_flags::FeatureFlagsStore, cy
     feature_flags.is_experiment_treated(key, crate::work::experiment_bucket(cycle_root_id, key))
 }
 
-/// How severe a finding in an always-on category must be to mint a revision for the PR family
-/// rooted at `cycle_root_id` (the `revision_gate_bar` experiment). Treatment raises the bar to
-/// medium; control, a stopped arm and a family outside the experiment keep today's gate.
-///
-/// Both gate callers resolve through this — the batch/supervisor apply path in the engine core
-/// and the legacy single-reviewer path in `finalize_passes` — so they cannot disagree.
-pub fn revision_gate_bar_for_family(
-    feature_flags: &crate::feature_flags::FeatureFlagsStore,
-    cycle_root_id: &str,
-) -> boss_pr_review::AlwaysOnCategoryBar {
-    if family_is_treated(
-        feature_flags,
-        cycle_root_id,
-        crate::feature_flags::REVISION_GATE_BAR_EXPERIMENT,
-    ) {
-        boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove
-    } else {
-        boss_pr_review::AlwaysOnCategoryBar::Any
-    }
-}
-
 /// The changed-lines threshold below which a revision push is not re-reviewed, for the PR family
 /// rooted at `cycle_root_id` (the `min_review_changed_lines` experiment). `configured` is the
 /// `BOSS_MIN_REVIEW_CHANGED_LINES` setting, which control keeps unchanged. A treated family uses

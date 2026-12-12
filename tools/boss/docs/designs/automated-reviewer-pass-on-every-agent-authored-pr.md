@@ -299,7 +299,9 @@ As built the rubric also grew three operator-directed categories beyond
 the original six — **duplication** (reimplementing something the repo
 already has), **deferred scope** (silently dropping promised scope), and
 **agent-isms** (LLM-artifact prose/comments) — all of which force a
-revision regardless of severity (see the severity gate below).
+revision at medium severity or above on automatic pre-merge reviews; lower
+findings are posted as a comment. Severity reflects real impact. Explicit manual
+and post-merge reviews use separate gates (see below).
 
 **Actionability requirement:** every finding must name a file (and line/
 hunk where possible) and state concretely what to change. "Consider
@@ -345,13 +347,14 @@ The reviewer emits a single structured `ReviewResult`
 ```
 
 - `revision_warranted` is computed by the reviewer but **gated by the
-  engine** (`passes_severity_gate` in `pr_review/parsing.rs`): a revision
-  is created iff at least one finding is `critical`/`high`, **or** any
-  finding has category `regression`, `duplication`, `deferred_scope`, or
-  `agent_isms` (the latter three added post-design by operator directive
-  — they mark defects severity alone under-weights). The gate governs in
-  both directions: a `revision_warranted: true` with only medium
-  readability findings creates no revision.
+  engine** (`passes_severity_gate_with_bar` in `pr_review/parsing.rs`). On
+  automatic pre-merge reviews, a revision is created iff at least one finding
+  is `critical`/`high`, or a finding in `regression`, `duplication`,
+  `deferred_scope`, or `agent_isms` is medium or above. Lower findings in
+  those four categories are posted as a comment. Explicit manual reviews
+  use the any-severity category gate; post-merge reviews use their own gate.
+  A `revision_warranted: true` with only medium readability findings creates
+  no revision.
 - _Divergence (robustness):_ the plan made `regression_check` mandatory
   ("must be present, `performed` must be true"). In practice reviewers
   sometimes omitted or malformed it and strict parsing discarded whole

@@ -1,6 +1,8 @@
 //! Post-merge experiment integration: family arms, retained evidence and mixed verdicts.
 use super::*;
-use boss_feature_flags::{POST_MERGE_FOLLOWUP_BAR_EXPERIMENT, POST_MERGE_SIZE_ELIGIBILITY_EXPERIMENT};
+use boss_feature_flags::{
+    POST_MERGE_FOLLOWUP_BAR_EXPERIMENT, POST_MERGE_SIZE_ELIGIBILITY_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
+};
 
 fn target_in_arm(db: &WorkDb, product: &str, treated: bool) -> String {
     for index in 0..200 {
@@ -145,8 +147,10 @@ fn post_merge_bar_filters_followups_but_retains_all_verdict_findings() {
 fn post_merge_flag_does_not_raise_the_pre_merge_gate() {
     let (dir, db) = open_db();
     let product = create_test_product(&db);
-    let root = review_target_in_arm(&db, &product.id, true);
-    let (_, proposal_id) = stage_finding_verdict(&db, &root, "head-sha", "low", "regression");
+    let root = review_target(&db, &product.id);
+    // Medium is enough for the permanent pre-merge bar and below the post-merge
+    // follow-up bar, so a leaked post-merge bar would drop this finding.
+    let (_, proposal_id) = stage_finding_verdict(&db, &root, "head-sha", "medium", "regression");
     let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
     flags.load().unwrap();
     flags.set(POST_MERGE_FOLLOWUP_BAR_EXPERIMENT, true).unwrap();

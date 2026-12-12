@@ -26,9 +26,9 @@ type CommentPoster = dyn Fn(&str, &str) -> Result<()> + Send + Sync;
 /// What the apply path needs from the feature flags, resolved above storage so the work database
 /// stays free of flag state.
 ///
-/// Resolves the pre-merge revision bar or the post-merge follow-up bar by batch phase.
-/// Only the pre-merge experiment posts a PR comment for findings below its bar.
-/// `Default` is no experiment: today's gate, and no comment.
+/// Pre-merge automatic reviews always use the raised always-on category bar (medium or above).
+/// The post-merge follow-up bar is still an experiment. Only the pre-merge bar posts a PR comment
+/// for findings below it.
 #[derive(Clone, Default)]
 pub struct ReviewVerdictExperiments {
     feature_flags: Option<Arc<FeatureFlagsStore>>,
@@ -52,16 +52,15 @@ impl ReviewVerdictExperiments {
     }
 
     fn severity_gate_bar(&self, cycle_root_id: &str, pre_merge: bool) -> AlwaysOnCategoryBar {
+        if pre_merge {
+            return AlwaysOnCategoryBar::MediumOrAbove;
+        }
         self.feature_flags.as_ref().map_or(AlwaysOnCategoryBar::Any, |flags| {
-            if pre_merge {
-                boss_engine_completion::revision_gate_bar_for_family(flags, cycle_root_id)
+            let key = boss_feature_flags::POST_MERGE_FOLLOWUP_BAR_EXPERIMENT;
+            if flags.is_experiment_treated(key, crate::work::experiment_bucket(cycle_root_id, key)) {
+                AlwaysOnCategoryBar::HighOrAbove
             } else {
-                let key = boss_feature_flags::POST_MERGE_FOLLOWUP_BAR_EXPERIMENT;
-                if flags.is_experiment_treated(key, crate::work::experiment_bucket(cycle_root_id, key)) {
-                    AlwaysOnCategoryBar::HighOrAbove
-                } else {
-                    AlwaysOnCategoryBar::Any
-                }
+                AlwaysOnCategoryBar::Any
             }
         })
     }

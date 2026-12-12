@@ -1,59 +1,31 @@
-use crate::{
-    ApplicableDrivers, EXPERIMENT_FLAG_CATEGORY, ExperimentFocus, ExperimentLane, ExperimentSpec, FeatureFlagSpec,
-};
-use crate::{GuardrailSample, QualificationSource};
-
-/// Key of the revision severity bar experiment: a finding in one of the four
-/// always-on categories (regression, duplication, deferred scope, agent-isms)
-/// mints a revision only at medium severity or above.
+/// Historical key of the pre-merge always-on category bar. Adopted on
+/// 2026-12-10 as the unconditional default. Retained for recorded experiment
+/// readouts, never assigned to new launches.
 pub const REVISION_GATE_BAR_EXPERIMENT: &str = "revision_gate_bar";
 
-/// Splits [`REVISION_GATE_BAR_EXPERIMENT`] between half of families and all.
-pub const REVISION_GATE_BAR_AB_SPLIT_FLAG: &str = "revision_gate_bar_ab_split";
+#[cfg(test)]
+mod tests {
+    use crate::*;
 
-pub const RANK: u32 = 470;
-pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
-    name: REVISION_GATE_BAR_EXPERIMENT,
-    description: "Experiment `revision_gate_bar` (token-consumption investigation R2 step 3; lane \
-             `pre_merge_review`). For treated PR families, a pre-merge review finding in one of the four \
-             always-on categories (regression, duplication, deferred scope, agent-isms) mints a revision only \
-             at medium severity or above. Critical and high findings always mint one. Findings below the bar \
-             are posted in one PR comment rather than dropped. Which PR families are treated is decided by \
-             `revision_gate_bar_ab_split`, and every launch records its family's arm in the execution's launch \
-             record. Has no effect while `token_experiments` is off, and is held back while an earlier-registered \
-             experiment in the `pre_merge_review` lane is splitting. DEFAULT OFF: ships inert. Kill switch: set false and \
-             the next verdict uses today's gate.",
-    category: EXPERIMENT_FLAG_CATEGORY,
-    default_enabled: false,
-    capability_id: None,
-};
-
-pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
-    480,
-    FeatureFlagSpec {
-        name: REVISION_GATE_BAR_AB_SPLIT_FLAG,
-        description: "Run `revision_gate_bar` as an A/B experiment on half of PR families, chosen by a stable hash \
-             of the PR family and the experiment key. A work item and all of its revisions, reviews and guides \
-             share one arm. On: half of families are treated and the rest are control. Off: every family is \
-             treated. Has no effect while `revision_gate_bar` is off. DEFAULT ON, so switching \
-             `revision_gate_bar` on starts the split; turn this off to treat every family.",
-        category: EXPERIMENT_FLAG_CATEGORY,
-        default_enabled: true,
-        capability_id: None,
-    },
-)];
-
-pub const EXPERIMENT_PRIORITY: u32 = 100;
-pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
-    key: REVISION_GATE_BAR_EXPERIMENT,
-    lane: Some(ExperimentLane::PreMergeReview),
-    requires: &[],
-    splits: true,
-    focus: ExperimentFocus {
-        guardrail: Some(GuardrailSample::MergedFamilies),
-        qualification_source: QualificationSource::PrimaryStage,
-        primary_stage: "review_finding_revision",
-        applicable_drivers: ApplicableDrivers::All,
-        run_predicate: None,
-    },
-};
+    #[test]
+    fn revision_gate_bar_is_retired_as_adopted() {
+        let retired = retired_experiment(REVISION_GATE_BAR_EXPERIMENT).expect("historical experiment");
+        assert_eq!(retired.outcome, RetiredExperimentOutcome::Adopted);
+        assert_eq!(retired.on, "2026-12-10");
+        assert!(experiment_spec(REVISION_GATE_BAR_EXPERIMENT).is_none());
+        assert!(
+            crate::REGISTRY
+                .iter()
+                .all(|flag| !flag.name.starts_with("revision_gate_bar"))
+        );
+        let arms = ExperimentArmSet::decode(r#"{"revision_gate_bar":"treatment"}"#).unwrap();
+        assert!(arms.is_treated(REVISION_GATE_BAR_EXPERIMENT));
+        assert_eq!(
+            experiment_state(&EXPERIMENT_REGISTRY, REVISION_GATE_BAR_EXPERIMENT, &|_| true),
+            ExperimentState::Off
+        );
+        let resolved = resolve_arms(&EXPERIMENT_REGISTRY, &|_| true, &|_| 0);
+        assert!(!resolved.is_treated(REVISION_GATE_BAR_EXPERIMENT));
+        assert_eq!(resolved.get(REVISION_GATE_BAR_EXPERIMENT), None);
+    }
+}

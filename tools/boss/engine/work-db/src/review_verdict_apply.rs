@@ -270,7 +270,7 @@ impl WorkDb {
         };
         let original_revision_warranted = boss_pr_review::passes_severity_gate_with_bar(&remaining_result, bar);
         let ordinary_revision_warranted = boss_pr_review::passes_severity_gate_with_bar(&review_result, bar);
-        // What today's gate would have done, to tell when the bar changed the outcome.
+        // What the any-severity gate would have done, to tell when the bar changed the outcome.
         let unbarred_revision_warranted = boss_pr_review::passes_severity_gate(&review_result);
         let mut scoped_findings = partitioned.scoped;
         if bar == boss_pr_review::AlwaysOnCategoryBar::HighOrAbove {
@@ -587,7 +587,7 @@ impl WorkDb {
             );
         }
 
-        // The bar stopped a revision that today's gate would have minted: the findings below it
+        // The bar stopped a revision that the any-severity gate would have minted: the findings below it
         // still reach the PR, in one comment. A verdict held for staleness, a duplicate head or a
         // deletion sign-off minted nothing under either gate, so it has nothing to carry.
         let bar_changed_outcome = batch.phase == boss_protocol::ReviewBatchPhase::PreMerge

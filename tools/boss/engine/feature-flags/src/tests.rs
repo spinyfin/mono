@@ -55,8 +55,6 @@ fn registry_baseline_order_is_pinned() {
             INVESTIGATION_ROUTING_EXPERIMENT,
             INVESTIGATION_ROUTING_AB_SPLIT_FLAG,
             COORDINATOR_NATIVE_CHAT_FLAG,
-            REVISION_GATE_BAR_EXPERIMENT,
-            REVISION_GATE_BAR_AB_SPLIT_FLAG,
             MIN_REVIEW_CHANGED_LINES_EXPERIMENT,
             MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG,
             BLOCKING_WAITS_EXPERIMENT,
@@ -130,7 +128,6 @@ fn experiment_baseline_order_is_pinned() {
         "claude_lean_environment_v2",
         "ci_fix_standard_tier_v2",
         "investigation_routing",
-        "revision_gate_bar",
         "min_review_changed_lines",
         "blocking_waits",
     ];
@@ -143,44 +140,16 @@ fn experiment_baseline_order_is_pinned() {
 }
 
 #[test]
-fn pre_merge_review_lane_is_won_by_revision_gate_bar() {
+fn pre_merge_review_lane_is_won_by_min_review_changed_lines() {
     let ranked = rank_experiments(flags::GENERATED_EXPERIMENTS);
     let splitting = |name: &str| {
         matches!(
             name,
-            TOKEN_EXPERIMENTS_FLAG
-                | REVISION_GATE_BAR_EXPERIMENT
-                | REVISION_GATE_BAR_AB_SPLIT_FLAG
-                | MIN_REVIEW_CHANGED_LINES_EXPERIMENT
-                | MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG
+            TOKEN_EXPERIMENTS_FLAG | MIN_REVIEW_CHANGED_LINES_EXPERIMENT | MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG
         )
     };
-    assert_eq!(
-        experiment_state(&ranked, REVISION_GATE_BAR_EXPERIMENT, &splitting),
-        ExperimentState::Split
-    );
     assert_eq!(
         experiment_state(&ranked, MIN_REVIEW_CHANGED_LINES_EXPERIMENT, &splitting),
-        ExperimentState::Held {
-            holder: REVISION_GATE_BAR_EXPERIMENT
-        }
-    );
-
-    let all_then_split = |name: &str| {
-        matches!(
-            name,
-            TOKEN_EXPERIMENTS_FLAG
-                | REVISION_GATE_BAR_EXPERIMENT
-                | MIN_REVIEW_CHANGED_LINES_EXPERIMENT
-                | MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG
-        )
-    };
-    assert_eq!(
-        experiment_state(&ranked, REVISION_GATE_BAR_EXPERIMENT, &all_then_split),
-        ExperimentState::All
-    );
-    assert_eq!(
-        experiment_state(&ranked, MIN_REVIEW_CHANGED_LINES_EXPERIMENT, &all_then_split),
         ExperimentState::Split
     );
 }
@@ -195,10 +164,6 @@ fn earlier_priority_holds_other_pre_merge_review_experiments() {
     assert_eq!(
         experiment_state(&before, "early_review", &enabled),
         ExperimentState::Split
-    );
-    assert_eq!(
-        experiment_state(&before, REVISION_GATE_BAR_EXPERIMENT, &enabled),
-        ExperimentState::Held { holder: "early_review" }
     );
     assert_eq!(
         experiment_state(&before, MIN_REVIEW_CHANGED_LINES_EXPERIMENT, &enabled),
@@ -358,7 +323,7 @@ fn persisted_overrides_for_removed_review_flags_load_quietly() {
     let path = tmp.path().join("feature-flags.toml");
     std::fs::write(
         &path,
-        "review_guide_source_capture = true\nreview_guide_generation = false\nreview_batch_fanout = true\ndelta_rereview = true\ndelta_rereview_ab_split = false\ncodex_review_sol = true\ncodex_review_sol_ab_split = false\ndetect_pr_cold_fallback = false\n",
+        "review_guide_source_capture = true\nreview_guide_generation = false\nreview_batch_fanout = true\ndelta_rereview = true\ndelta_rereview_ab_split = false\ncodex_review_sol = true\ncodex_review_sol_ab_split = false\nrevision_gate_bar = true\nrevision_gate_bar_ab_split = false\ndetect_pr_cold_fallback = false\n",
     )
     .unwrap();
     let store = FeatureFlagsStore::new(path.clone());
@@ -366,6 +331,8 @@ fn persisted_overrides_for_removed_review_flags_load_quietly() {
     assert!(store.get("review_guide_source_capture").is_none());
     assert!(store.get("review_guide_generation").is_none());
     assert!(store.get("review_batch_fanout").is_none());
+    assert!(store.get("revision_gate_bar").is_none());
+    assert!(store.get("revision_gate_bar_ab_split").is_none());
     assert!(!store.is_enabled("review_guide_source_capture"));
     assert!(!store.is_enabled("review_batch_fanout"));
     assert!(!store.is_enabled("detect_pr_cold_fallback"));
@@ -375,6 +342,7 @@ fn persisted_overrides_for_removed_review_flags_load_quietly() {
     assert!(!rewritten.contains("review_guide"), "{rewritten}");
     assert!(!rewritten.contains("delta_rereview"), "{rewritten}");
     assert!(!rewritten.contains("codex_review_sol"), "{rewritten}");
+    assert!(!rewritten.contains("revision_gate_bar"), "{rewritten}");
     assert!(!rewritten.contains("review_batch_fanout"), "{rewritten}");
 }
 
