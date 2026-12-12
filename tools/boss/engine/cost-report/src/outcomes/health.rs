@@ -239,7 +239,10 @@ fn cohort(
         // Project the exact existing comparison gate, including its stage predicate.
         let comparison_count = enrolled
             .iter()
-            .filter(|family| !options.reached_stage || scope.is_none_or(|s| s.family_qualifies(family)))
+            .filter(|family| {
+                family.exclusion.is_none()
+                    && (!options.reached_stage || scope.is_none_or(|s| s.family_qualifies(family)))
+            })
             .count() as u64;
         let comparison_rate = days.map(|d| comparison_count as f64 / d);
         let comparison_reason = if comparison_count == 0 {
@@ -341,6 +344,12 @@ fn cohort(
         .unwrap_or(f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0);
     let p_value = binomial_p(counts[0], counts[1], p);
     ExperimentCohortHealth {
+        verdict: Some(super::verdict::build(
+            families,
+            options,
+            scope,
+            p_value.is_some_and(|p| p < 0.01),
+        )),
         driver: driver.map(str::to_owned),
         sample_ratio: ExperimentSampleRatio {
             treatment_families: counts[0],

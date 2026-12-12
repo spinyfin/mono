@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod cost;
 mod health;
 mod quota_share;
+mod verdict;
 
 use boss_protocol::{
     AffectedStageRunDeltas, AffectedStageRunStats, ArmOutcomes, DriverComparison, DriverOutcomes, ExperimentListEntry,
@@ -1016,16 +1017,11 @@ fn affected_stage_run_stats(qualifying: &[&FamilyOutcomeRecord], scope: StageSco
     let mut runs = 0u64;
     let mut runs_unmeasured = 0u64;
     let mut measured_tokens: Vec<i64> = Vec::new();
-    let mut gaps = BTreeSet::new();
     for family in qualifying {
         for run in scope.matching_runs(family) {
             runs += 1;
-            let mut one = RunFold::default();
-            fold_record(&mut one, run, false, &mut gaps);
-            let finished = one.finish();
-            if finished.runs_measured > 0 && finished.runs_unmeasured == 0 && finished.runs_excluded_credit_billed == 0
-            {
-                measured_tokens.push(finished.total_tokens);
+            if let Some((tokens, _partial)) = measured_run_tokens(run) {
+                measured_tokens.push(tokens);
             } else {
                 runs_unmeasured += 1;
             }
@@ -1054,6 +1050,16 @@ fn affected_stage_run_stats(qualifying: &[&FamilyOutcomeRecord], scope: StageSco
         .maybe_mean_estimated_usd_per_run(cost::mean(&priced_usd))
         .maybe_median_estimated_usd_per_run(cost::median_f64(&priced_usd))
         .build()
+}
+
+/// The table and verdict share the same measured-run population. Partial
+/// token classes remain visible in the table but cannot support a verdict.
+fn measured_run_tokens(run: &CostRunRecord) -> Option<(i64, bool)> {
+    let mut one = RunFold::default();
+    fold_record(&mut one, run, false, &mut BTreeSet::new());
+    let measured = one.finish();
+    (measured.runs_measured > 0 && measured.runs_unmeasured == 0 && measured.runs_excluded_credit_billed == 0)
+        .then_some((measured.total_tokens, measured.tokens_partial))
 }
 
 fn notes(

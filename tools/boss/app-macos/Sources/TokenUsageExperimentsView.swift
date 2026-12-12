@@ -9,6 +9,7 @@ struct TokenUsageExperimentsView: View {
     let connected: Bool
     let onDrillDown: (String, String) -> Void
     let onJumpToOverTime: (String) -> Void
+    let initialHealthExpanded: Bool
 
     @State private var splitByDriver: Bool
 
@@ -17,12 +18,14 @@ struct TokenUsageExperimentsView: View {
         loading: Bool,
         connected: Bool,
         initialSplitByDriver: Bool = false,
+        initialHealthExpanded: Bool = false,
         onDrillDown: @escaping (String, String) -> Void,
         onJumpToOverTime: @escaping (String) -> Void
     ) {
         self.snapshot = snapshot
         self.loading = loading
         self.connected = connected
+        self.initialHealthExpanded = initialHealthExpanded
         _splitByDriver = State(initialValue: initialSplitByDriver)
         self.onDrillDown = onDrillDown
         self.onJumpToOverTime = onJumpToOverTime
@@ -38,7 +41,9 @@ struct TokenUsageExperimentsView: View {
                     }
                     headerCard(snapshot)
                     if let health = snapshot.health {
-                        TokenUsageExperimentHealthView(health: health, selectedDriver: snapshot.selectedDriverFilter)
+                        TokenUsageExperimentHealthView(health: health, selectedDriver: snapshot.selectedDriverFilter,
+                            applicableDrivers: snapshot.applicableDrivers, initiallyExpanded: initialHealthExpanded)
+                            .id(snapshot.target.experimentKey)
                     }
                     usageCard(snapshot)
                     outcomeCard(snapshot)
@@ -88,6 +93,18 @@ struct TokenUsageExperimentsView: View {
                         }
                         .controlSize(.small)
                         .help("Open Over time grouped by experiment arm for \(key)")
+                    }
+                }
+
+                if snapshot.target.experimentKey != nil {
+                    if let verdict = snapshot.selectedHealthCohort?.verdict {
+                        TokenUsageExperimentVerdictView(verdict: verdict)
+                    } else {
+                        Text("Verdict unavailable in this report")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    if let cohort = snapshot.selectedHealthCohort {
+                        TokenUsageExperimentProgressView(cohort: cohort)
                     }
                 }
 

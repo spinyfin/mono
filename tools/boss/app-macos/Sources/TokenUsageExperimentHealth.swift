@@ -6,10 +6,15 @@ struct ExperimentHealth: Codable, Equatable, Hashable, Sendable {
 }
 
 struct ExperimentCohortHealth: Codable, Equatable, Hashable, Sendable {
+    var verdict: ExperimentVerdict? = nil
     var driver: String?
     var sampleRatio: ExperimentSampleRatio
     var arms: [ExperimentArmHealth]
     var excluded: [ExperimentExcludedFamilies]
+
+    var hasEnrolledFamilies: Bool {
+        sampleRatio.treatmentFamilies > 0 || sampleRatio.controlFamilies > 0
+    }
 }
 
 struct ExperimentSampleRatio: Codable, Equatable, Hashable, Sendable {
@@ -106,33 +111,83 @@ struct ExperimentGateProjection: Codable, Equatable, Hashable, Sendable {
 struct TokenUsageExperimentHealthView: View {
     let health: ExperimentHealth
     let selectedDriver: String?
+    let applicableDrivers: [String]
+    @State private var expanded: Bool
+
+    init(health: ExperimentHealth, selectedDriver: String?, applicableDrivers: [String] = [],
+         initiallyExpanded: Bool = false) {
+        self.health = health
+        self.selectedDriver = selectedDriver
+        self.applicableDrivers = applicableDrivers
+        _expanded = State(initialValue: initiallyExpanded)
+    }
 
     var body: some View {
         ExperimentSectionCard {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Sample health & projected call").font(.headline)
-                if let selectedDriver {
-                    if let cohort = health.byDriver.first(where: { $0.driver == selectedDriver }) {
-                        cohortView(cohort)
+            DisclosureGroup(isExpanded: $expanded) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let selectedDriver {
+                        if let cohort = health.byDriver.first(where: { $0.driver == selectedDriver }) {
+                            if cohort.hasEnrolledFamilies {
+                                cohortView(cohort)
+                            } else {
+                                emptyDriverDetails([cohort])
+                            }
+                        } else {
+                            Text("No health data for this driver").foregroundStyle(.secondary)
+                        }
                     } else {
-                        Text("No health data for this driver").foregroundStyle(.secondary)
+                        cohortView(health.overall)
+                        ForEach(health.byDriver.filter(\.hasEnrolledFamilies), id: \.driver) { cohort in
+                            Divider()
+                            Text(TokenUsageFormatter.driverLabel(cohort.driver)).font(.subheadline.weight(.semibold))
+                            cohortView(cohort)
+                        }
+                        let empty = health.byDriver.filter { !$0.hasEnrolledFamilies }
+                        if !empty.isEmpty { emptyDriverDetails(empty) }
                     }
-                } else {
-                    cohortView(health.overall)
-                    ForEach(health.byDriver, id: \.driver) { cohort in
-                        Divider()
-                        Text(cohort.driver?.capitalized ?? "Unknown driver").font(.subheadline.weight(.semibold))
-                        cohortView(cohort)
-                    }
+                    Text("Forecasts assume each gate sample continues to arrive at its observed rate. Repeated runs do not advance family gates. Per-driver family counts use first-launched driver; qualifying event counts use the stage run's launch driver. Eligibility rates exclude unmeasured runs. SRM uses enrolled families and the current split; historical split changes can explain a warning.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                Text("Forecasts assume each gate sample continues to arrive at its observed rate. Repeated runs do not advance family gates. Per-driver family counts use first-launched driver; qualifying event counts use the stage run's launch driver. Eligibility rates exclude unmeasured runs. SRM uses enrolled families and the current split; historical split changes can explain a warning.")
+                .padding(.top, 8)
+            } label: {
+                Text("Sample health & projected call").font(.headline)
+            }
+        }
+    }
+
+    private func emptyDriverDetails(_ cohorts: [ExperimentCohortHealth]) -> some View {
+        let inapplicable = cohorts.filter { cohort in
+            !applicableDrivers.isEmpty && !applicableDrivers.contains(cohort.driver ?? "unknown")
+        }
+        let applicable = cohorts.filter { cohort in
+            applicableDrivers.isEmpty || applicableDrivers.contains(cohort.driver ?? "unknown")
+        }
+        return VStack(alignment: .leading, spacing: 6) {
+            if !inapplicable.isEmpty {
+                Text("Not applicable: " + inapplicable.map { TokenUsageFormatter.driverLabel($0.driver) }.joined(separator: ", "))
                     .font(.caption).foregroundStyle(.secondary)
             }
+            if !applicable.isEmpty {
+                Text("No enrolled families: " + applicable.map { TokenUsageFormatter.driverLabel($0.driver) }.joined(separator: ", "))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            DisclosureGroup("Show zero-family driver details") {
+                ForEach(cohorts, id: \.driver) { cohort in
+                    Text(TokenUsageFormatter.driverLabel(cohort.driver)).font(.subheadline.weight(.semibold))
+                    cohortView(cohort)
+                }
+            }
+            .font(.caption)
         }
     }
 
     private func cohortView(_ cohort: ExperimentCohortHealth) -> some View {
         VStack(alignment: .leading, spacing: 6) {
+            if let verdict = cohort.verdict {
+                Text("Verdict sample: Treatment \(verdict.treatmentMeasuredFamilies) / Control \(verdict.controlMeasuredFamilies) measured families")
+                    .font(.caption)
+            }
             let ratio = cohort.sampleRatio
             let p = ratio.twoSidedPValue.map { String(format: "%.6f", $0) } ?? "unknown"
             Text("Treatment \(ratio.treatmentFamilies) / Control \(ratio.controlFamilies) families · expected \(String(format: "%.0f%%", ratio.expectedTreatmentShare * 100)) treatment · two-sided binomial p=\(p)")

@@ -6,6 +6,45 @@ import XCTest
 /// transitions to Breakdown and Over time.
 final class TokenUsageExperimentTests: XCTestCase {
 
+    func testVerdictWireValuesAndUncertaintySurviveSnapshot() throws {
+        let json = """
+        {"state":"promising","metric":"filed work · mean tokens / run",
+         "treatment":80000,"control":100000,"delta":-20000,
+         "interval_low":-28000,"interval_high":-12000,
+         "treatment_measured_families":40,"control_measured_families":36,"detail":"Token signal only"}
+        """
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let verdict = try decoder.decode(ExperimentVerdict.self, from: Data(json.utf8))
+        var snapshot = ExperimentComparisonBuilder.previewSnapshotForVerdict("clear")
+        snapshot.health?.overall.verdict = verdict
+        XCTAssertEqual(snapshot.health?.overall.verdict?.delta, -20_000)
+        XCTAssertEqual(snapshot.health?.overall.verdict?.intervalLow, -28_000)
+        XCTAssertEqual(snapshot.health?.overall.verdict?.intervalHigh, -12_000)
+        XCTAssertEqual(snapshot.health?.overall.verdict?.title, "Promising")
+    }
+
+    func testCompactProgressPreservesUnknownAndReachedStates() {
+        let unknown = ExperimentGateProjection(requiredPerArm: 40, unit: "qualifying events", observed: 0,
+            observedUnknown: true, notProjectedReason: "qualification not recorded")
+        XCTAssertEqual(unknown.compactSummary("guardrail"), "?/40 guardrail · ETA unknown")
+        XCTAssertTrue(unknown.summary.contains("qualification not recorded"))
+        let reached = ExperimentGateProjection(requiredPerArm: 15, unit: "families", observed: 36, daysRemaining: 0)
+        XCTAssertEqual(reached.compactSummary("comparison"), "36/15 comparison · reached")
+    }
+
+    func testDriverSelectionDoesNotReuseOverallVerdict() throws {
+        var snapshot = ExperimentComparisonBuilder.previewSnapshotForVerdict("inapplicable")
+        XCTAssertEqual(snapshot.selectedHealthCohort?.verdict?.title, "Promising")
+        snapshot.selectedDriverFilter = "agy"
+        XCTAssertNil(snapshot.selectedHealthCohort?.verdict)
+        XCTAssertEqual(snapshot.selectedHealthCohort?.sampleRatio.treatmentFamilies, 0)
+        snapshot.selectedDriverFilter = "missing"
+        XCTAssertNil(snapshot.selectedHealthCohort)
+        snapshot.selectedDriverFilter = "claude"
+        XCTAssertEqual(snapshot.selectedHealthCohort?.verdict?.treatment, 80_000)
+    }
+
     func testHealthSnakeCaseDecodingAndUnknownProjection() throws {
         let health = try XCTUnwrap(ExperimentComparisonBuilder.previewSnapshotForHealth().health)
         let encoder = JSONEncoder()
