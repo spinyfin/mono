@@ -796,6 +796,7 @@ fn adopted_review_experiments_retire_flags_and_free_the_pre_merge_lane() {
         DELTA_REREVIEW_EXPERIMENT,
         CODEX_REVIEW_SOL_EXPERIMENT,
         SUPERVISOR_STANDARD_TIER_EXPERIMENT,
+        REVISION_GATE_BAR_EXPERIMENT,
     ] {
         assert!(experiment_spec(key).is_none());
         assert_eq!(
@@ -809,9 +810,8 @@ fn adopted_review_experiments_retire_flags_and_free_the_pre_merge_lane() {
         store.stop_experiments_not_running(&mut recorded);
         assert_eq!(recorded.get(key), Some(ExperimentArm::Control));
     }
-    // Reconstruct the post-adoption flags file that previously held the
-    // `pre_merge_review` lane with `delta_rereview` on (`all`), and verify
-    // that `revision_gate_bar` now resolves to `Split` instead of being held.
+    // Stale `revision_gate_bar` overrides load quietly; `min_review_changed_lines`
+    // can take the `pre_merge_review` lane.
     let flags_path = _tmp.path().join("post-adoption-flags.toml");
     std::fs::write(
         &flags_path,
@@ -821,30 +821,36 @@ fn adopted_review_experiments_retire_flags_and_free_the_pre_merge_lane() {
             "delta_rereview = true\n",
             "delta_rereview_ab_split = false\n",
             "revision_gate_bar = true\n",
+            "revision_gate_bar_ab_split = false\n",
+            "min_review_changed_lines = true\n",
         ),
     )
     .unwrap();
     let reloaded = FeatureFlagsStore::new(flags_path);
     reloaded.load().unwrap();
+    assert!(reloaded.get(REVISION_GATE_BAR_EXPERIMENT).is_none());
     assert_eq!(
-        reloaded.experiment_state(REVISION_GATE_BAR_EXPERIMENT),
+        reloaded.experiment_state(MIN_REVIEW_CHANGED_LINES_EXPERIMENT),
         ExperimentState::Split
     );
 }
 
 #[test]
 fn review_gate_experiments_are_registered_in_pre_merge_lane() {
-    let position = |key: &str| EXPERIMENT_REGISTRY.iter().position(|spec| spec.key == key).unwrap();
-    assert!(position(REVISION_GATE_BAR_EXPERIMENT) < position(MIN_REVIEW_CHANGED_LINES_EXPERIMENT));
-    for key in [REVISION_GATE_BAR_EXPERIMENT, MIN_REVIEW_CHANGED_LINES_EXPERIMENT] {
-        let spec = EXPERIMENT_REGISTRY.iter().find(|spec| spec.key == key).unwrap();
-        assert_eq!(spec.lane, Some(ExperimentLane::PreMergeReview));
-        assert!(spec.requires.is_empty());
-        assert!(spec.splits);
-    }
+    let spec = EXPERIMENT_REGISTRY
+        .iter()
+        .find(|spec| spec.key == MIN_REVIEW_CHANGED_LINES_EXPERIMENT)
+        .unwrap();
+    assert_eq!(spec.lane, Some(ExperimentLane::PreMergeReview));
+    assert!(spec.requires.is_empty());
+    assert!(spec.splits);
     assert_eq!(
-        ab_split_flag_name(REVISION_GATE_BAR_EXPERIMENT),
-        REVISION_GATE_BAR_AB_SPLIT_FLAG
+        EXPERIMENT_REGISTRY
+            .iter()
+            .filter(|spec| spec.lane == Some(ExperimentLane::PreMergeReview))
+            .map(|spec| spec.key)
+            .collect::<Vec<_>>(),
+        vec![MIN_REVIEW_CHANGED_LINES_EXPERIMENT]
     );
     assert_eq!(
         ab_split_flag_name(MIN_REVIEW_CHANGED_LINES_EXPERIMENT),
@@ -855,57 +861,34 @@ fn review_gate_experiments_are_registered_in_pre_merge_lane() {
 
 #[test]
 fn review_gate_experiments_ship_inert_and_split_from_their_flags() {
-    for key in [REVISION_GATE_BAR_EXPERIMENT, MIN_REVIEW_CHANGED_LINES_EXPERIMENT] {
-        let (_tmp, store) = store();
-        assert_eq!(store.experiment_state(key), ExperimentState::Off, "{key} ships inert");
-        assert!(store.resolve_experiment_arms(|_| 10).get(key).is_none());
-
-        store.set(key, true).unwrap();
-        assert_eq!(store.experiment_state(key), ExperimentState::Split);
-        assert_eq!(
-            store.resolve_experiment_arms(|_| 10).get(key),
-            Some(ExperimentArm::Treatment)
-        );
-        assert_eq!(
-            store.resolve_experiment_arms(|_| 90).get(key),
-            Some(ExperimentArm::Control)
-        );
-
-        store.set(&ab_split_flag_name(key), false).unwrap();
-        assert_eq!(store.experiment_state(key), ExperimentState::All);
-
-        store.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
-        assert_eq!(store.experiment_state(key), ExperimentState::Off);
-    }
-}
-
-#[test]
-fn only_one_pre_merge_review_experiment_runs_at_a_time() {
+    let key = MIN_REVIEW_CHANGED_LINES_EXPERIMENT;
     let (_tmp, store) = store();
-    store.set(MIN_REVIEW_CHANGED_LINES_EXPERIMENT, true).unwrap();
+    assert_eq!(store.experiment_state(key), ExperimentState::Off, "{key} ships inert");
+    assert!(store.resolve_experiment_arms(|_| 10).get(key).is_none());
+
+    store.set(key, true).unwrap();
+    assert_eq!(store.experiment_state(key), ExperimentState::Split);
     assert_eq!(
-        store.experiment_state(MIN_REVIEW_CHANGED_LINES_EXPERIMENT),
-        ExperimentState::Split
+        store.resolve_experiment_arms(|_| 10).get(key),
+        Some(ExperimentArm::Treatment)
+    );
+    assert_eq!(
+        store.resolve_experiment_arms(|_| 90).get(key),
+        Some(ExperimentArm::Control)
     );
 
-    // The severity bar is registered first, so it takes the lane.
-    store.set(REVISION_GATE_BAR_EXPERIMENT, true).unwrap();
-    assert_eq!(
-        store.experiment_state(REVISION_GATE_BAR_EXPERIMENT),
-        ExperimentState::Split
-    );
-    assert_eq!(
-        store.experiment_state(MIN_REVIEW_CHANGED_LINES_EXPERIMENT),
-        ExperimentState::Held {
-            holder: REVISION_GATE_BAR_EXPERIMENT
-        }
-    );
+    store.set(&ab_split_flag_name(key), false).unwrap();
+    assert_eq!(store.experiment_state(key), ExperimentState::All);
+
+    store.set(TOKEN_EXPERIMENTS_FLAG, false).unwrap();
+    assert_eq!(store.experiment_state(key), ExperimentState::Off);
 }
 
 #[test]
 fn every_registered_experiment_uses_its_declared_applicable_drivers() {
     let retired_expected = [
         (CI_AS_BUILD_EXPERIMENT, ApplicableDrivers::All),
+        (REVISION_GATE_BAR_EXPERIMENT, ApplicableDrivers::All),
         (SUPERVISOR_STANDARD_TIER_EXPERIMENT, ApplicableDrivers::All),
         (DELTA_REREVIEW_EXPERIMENT, ApplicableDrivers::All),
         (CODEX_REVIEW_SOL_EXPERIMENT, ApplicableDrivers::All),
@@ -1151,6 +1134,13 @@ fn retired_experiments_preserve_historical_records_and_order() {
             key: CI_AS_BUILD_EXPERIMENT,
             applicable_drivers: ApplicableDrivers::All,
             on: "2026-12-09",
+            outcome: RetiredExperimentOutcome::Adopted,
+            successor: None,
+        },
+        RetiredExperiment {
+            key: REVISION_GATE_BAR_EXPERIMENT,
+            applicable_drivers: ApplicableDrivers::All,
+            on: "2026-12-10",
             outcome: RetiredExperimentOutcome::Adopted,
             successor: None,
         },

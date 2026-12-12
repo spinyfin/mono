@@ -1087,9 +1087,11 @@ impl WorkerCompletionHandler {
     ///
     /// 1. Reads the reviewer's final assistant message from its transcript.
     /// 2. Extracts and parses the `ReviewResult` JSON block.
-    /// 3. Applies the engine severity gate (design §3): any `critical`/`high`
-    ///    finding, or any `regression` finding (regardless of severity), warrants
-    ///    a revision. `revision_warranted = false` alone does not suppress the gate.
+    /// 3. Applies the engine severity gate: any `critical`/`high` finding, or an
+    ///    always-on category finding at medium severity or above, warrants a
+    ///    revision. Lower always-on findings are posted as one PR comment.
+    ///    An explicitly launched family keeps the previous gate.
+    ///    `revision_warranted = false` alone does not suppress the gate.
     ///    4a. If the gate passes: creates a revision task on the producing task
     ///    with the rendered findings as `revision_instructions`, `source =
     ///    pr_review`, dispatched on the general worker pool (`autostart = true`).
@@ -1390,17 +1392,16 @@ impl WorkerCompletionHandler {
         // writes, so it's safe to resolve ahead of that call.
         let cycle_root_id = self.work_db.review_cycle_root_id(producing_task_id);
 
-        // The `revision_gate_bar` experiment raises the bar for a treated family: a finding in an
-        // always-on category then mints a revision only at medium severity or above.
-        // An explicitly launched family (a manual `bossctl review start`) keeps today's gate, as the
-        // batch apply path does for an explicit batch.
+        // Automatic pre-merge reviews mint a revision for an always-on category finding only at
+        // medium severity or above. An explicitly launched family (a manual `bossctl review start`)
+        // keeps today's gate, as the batch apply path does for an explicit batch.
         let explicitly_launched = [producing_task_id.as_str(), cycle_root_id.as_str()]
             .into_iter()
             .any(|id| self.work_db.is_explicitly_launched(id).unwrap_or(false));
         let revision_bar = if explicitly_launched {
             boss_pr_review::AlwaysOnCategoryBar::Any
         } else {
-            super::pr_transition::revision_gate_bar_for_family(&self.feature_flags, &cycle_root_id)
+            boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove
         };
         let original_revision_warranted = review_result
             .as_ref()

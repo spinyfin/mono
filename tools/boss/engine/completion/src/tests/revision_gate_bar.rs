@@ -1,5 +1,5 @@
-//! The `revision_gate_bar` and `min_review_changed_lines` experiments: arm resolution, the legacy
-//! single-reviewer severity bar, and the changed-lines skip threshold.
+//! The permanent pre-merge always-on category bar and the `min_review_changed_lines`
+//! experiment: the legacy single-reviewer severity bar, and the changed-lines skip threshold.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -7,14 +7,12 @@ use std::sync::Arc;
 use tempfile::tempdir;
 
 use super::*;
+use crate::effective_min_review_changed_lines;
 use crate::feature_flags::{
     FeatureFlagsStore, MIN_REVIEW_CHANGED_LINES_AB_SPLIT_FLAG, MIN_REVIEW_CHANGED_LINES_EXPERIMENT,
-    MIN_REVIEW_CHANGED_LINES_TREATMENT, REVISION_GATE_BAR_AB_SPLIT_FLAG, REVISION_GATE_BAR_EXPERIMENT,
-    TOKEN_EXPERIMENTS_FLAG,
+    MIN_REVIEW_CHANGED_LINES_TREATMENT, TOKEN_EXPERIMENTS_FLAG,
 };
 use crate::work::experiment_bucket;
-use crate::{effective_min_review_changed_lines, revision_gate_bar_for_family};
-use boss_pr_review::AlwaysOnCategoryBar;
 
 fn flags_in(dir: &Path, experiment: Option<(&str, &str)>) -> Arc<FeatureFlagsStore> {
     let flags = Arc::new(FeatureFlagsStore::new(dir.join("feature-flags.toml")));
@@ -25,13 +23,6 @@ fn flags_in(dir: &Path, experiment: Option<(&str, &str)>) -> Arc<FeatureFlagsSto
         flags.set(split, true).unwrap();
     }
     flags
-}
-
-fn bar_flags(dir: &Path) -> Arc<FeatureFlagsStore> {
-    flags_in(
-        dir,
-        Some((REVISION_GATE_BAR_EXPERIMENT, REVISION_GATE_BAR_AB_SPLIT_FLAG)),
-    )
 }
 
 fn skip_flags(dir: &Path) -> Arc<FeatureFlagsStore> {
@@ -73,30 +64,6 @@ fn review_result_json(pr_url: &str, severity: &str, category: &str) -> String {
 }
 
 #[test]
-fn the_bar_is_raised_only_for_a_treated_family() {
-    let dir = tempdir().unwrap();
-    let flags = bar_flags(dir.path());
-    assert_eq!(
-        revision_gate_bar_for_family(&flags, &id_in_arm(REVISION_GATE_BAR_EXPERIMENT, true)),
-        AlwaysOnCategoryBar::MediumOrAbove
-    );
-    assert_eq!(
-        revision_gate_bar_for_family(&flags, &id_in_arm(REVISION_GATE_BAR_EXPERIMENT, false)),
-        AlwaysOnCategoryBar::Any
-    );
-}
-
-#[test]
-fn the_bar_stays_at_todays_gate_when_the_experiment_is_off() {
-    let dir = tempdir().unwrap();
-    let flags = flags_in(dir.path(), None);
-    assert_eq!(
-        revision_gate_bar_for_family(&flags, &id_in_arm(REVISION_GATE_BAR_EXPERIMENT, true)),
-        AlwaysOnCategoryBar::Any
-    );
-}
-
-#[test]
 fn the_changed_lines_threshold_is_raised_only_for_a_treated_family() {
     let dir = tempdir().unwrap();
     let flags = skip_flags(dir.path());
@@ -133,55 +100,37 @@ fn the_changed_lines_threshold_is_the_configured_one_when_the_experiment_is_off(
 
 // ---- legacy single-reviewer severity bar ---------------------------------------------------
 
-/// Run one legacy review pass over a one-finding result for a family in the wanted arm. Returns
-/// the stop outcome and the comments the verifier was asked to post.
-async fn legacy_pass(
-    running: bool,
-    treated: bool,
-    severity: &str,
-    category: &str,
-) -> (StopOutcome, Vec<(String, String)>) {
-    legacy_pass_with_launch(running, treated, severity, category, false).await
+/// Run one legacy review pass over a one-finding result. Returns the stop outcome and the
+/// comments the verifier was asked to post.
+async fn legacy_pass(severity: &str, category: &str) -> (StopOutcome, Vec<(String, String)>) {
+    legacy_pass_with_launch(severity, category, false).await
 }
 
 async fn legacy_pass_with_launch(
-    running: bool,
-    treated: bool,
     severity: &str,
     category: &str,
     explicit: bool,
 ) -> (StopOutcome, Vec<(String, String)>) {
-    for _ in 0..200 {
-        let workspace = tempdir().unwrap();
-        let pr_url = "https://github.com/spinyfin/mono/pull/88";
-        let json = review_result_json(pr_url, severity, category);
-        let (dir, db, _product_id, chore_id, exec_id, _pr_url) = pr_review_exec_fixture(workspace.path(), Some(&json));
-        if (experiment_bucket(&chore_id, REVISION_GATE_BAR_EXPERIMENT) < 50) != treated {
-            continue;
-        }
-        let flags = if running {
-            bar_flags(dir.path())
-        } else {
-            flags_in(dir.path(), None)
-        };
-        if explicit {
-            db.record_explicit_launch(&chore_id).unwrap();
-        }
-        let verifier = StubBranchVerifier::ok("unused");
-        let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
-            .handler
-            .with_pr_state_checker(open_pr_checker())
-            .with_feature_flags(flags)
-            .with_branch_verifier(verifier.clone());
-        let outcome = handler.on_stop(&exec_id).await;
-        return (outcome, verifier.posted_comments_snapshot());
+    let workspace = tempdir().unwrap();
+    let pr_url = "https://github.com/spinyfin/mono/pull/88";
+    let json = review_result_json(pr_url, severity, category);
+    let (dir, db, _product_id, chore_id, exec_id, _pr_url) = pr_review_exec_fixture(workspace.path(), Some(&json));
+    if explicit {
+        db.record_explicit_launch(&chore_id).unwrap();
     }
-    panic!("failed to draw a review target in arm treated={treated}");
+    let verifier = StubBranchVerifier::ok("unused");
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_pr_state_checker(open_pr_checker())
+        .with_feature_flags(flags_in(dir.path(), None))
+        .with_branch_verifier(verifier.clone());
+    let outcome = handler.on_stop(&exec_id).await;
+    (outcome, verifier.posted_comments_snapshot())
 }
 
 #[tokio::test]
-async fn legacy_pass_for_a_treated_family_posts_a_low_always_on_finding_instead_of_a_revision() {
-    let (outcome, comments) = legacy_pass(true, true, "low", "regression").await;
+async fn legacy_pass_posts_a_low_always_on_finding_instead_of_a_revision() {
+    let (outcome, comments) = legacy_pass("low", "regression").await;
     assert!(
         !matches!(outcome, StopOutcome::ReviewPassRevisionCreated { .. }),
         "the raised bar must keep a low finding from minting a revision; got {outcome:?}"
@@ -194,8 +143,8 @@ async fn legacy_pass_for_a_treated_family_posts_a_low_always_on_finding_instead_
 }
 
 #[tokio::test]
-async fn legacy_pass_for_a_treated_family_still_mints_a_revision_at_medium_severity() {
-    let (outcome, comments) = legacy_pass(true, true, "medium", "regression").await;
+async fn legacy_pass_still_mints_a_revision_at_medium_severity() {
+    let (outcome, comments) = legacy_pass("medium", "regression").await;
     assert!(
         matches!(outcome, StopOutcome::ReviewPassRevisionCreated { .. }),
         "got {outcome:?}"
@@ -204,31 +153,11 @@ async fn legacy_pass_for_a_treated_family_still_mints_a_revision_at_medium_sever
 }
 
 #[tokio::test]
-async fn legacy_pass_for_an_explicitly_launched_treated_family_keeps_todays_gate() {
-    let (outcome, comments) = legacy_pass_with_launch(true, true, "low", "regression", true).await;
+async fn legacy_pass_for_an_explicitly_launched_family_keeps_todays_gate() {
+    let (outcome, comments) = legacy_pass_with_launch("low", "regression", true).await;
     assert!(
         matches!(outcome, StopOutcome::ReviewPassRevisionCreated { .. }),
         "a manual review is exempt from the raised bar; got {outcome:?}"
-    );
-    assert!(comments.is_empty());
-}
-
-#[tokio::test]
-async fn legacy_pass_for_a_control_family_keeps_todays_gate() {
-    let (outcome, comments) = legacy_pass(true, false, "low", "regression").await;
-    assert!(
-        matches!(outcome, StopOutcome::ReviewPassRevisionCreated { .. }),
-        "got {outcome:?}"
-    );
-    assert!(comments.is_empty());
-}
-
-#[tokio::test]
-async fn legacy_pass_with_the_experiment_off_keeps_todays_gate() {
-    let (outcome, comments) = legacy_pass(false, true, "low", "regression").await;
-    assert!(
-        matches!(outcome, StopOutcome::ReviewPassRevisionCreated { .. }),
-        "got {outcome:?}"
     );
     assert!(comments.is_empty());
 }

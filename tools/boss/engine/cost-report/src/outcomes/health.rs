@@ -432,6 +432,9 @@ mod tests {
         let options = ExperimentOutcomesOptions {
             experiment: Some("revision_gate_bar"),
             primary_stage: Some("review_finding_revision"),
+            // Historical key: the live spec is gone, so the merged-family
+            // sample has to be named here the way the CLI used to resolve it.
+            guardrail: Some(boss_feature_flags::GuardrailSample::MergedFamilies),
             since_epoch_s: Some(0),
             until_epoch_s: Some(172_800),
             ..Default::default()

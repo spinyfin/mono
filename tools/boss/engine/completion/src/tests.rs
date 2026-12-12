@@ -2080,8 +2080,8 @@ pub fn high_finding_review_result_json(pr_url: &str) -> String {
 }
 
 /// Produce a `ReviewResult` JSON with a LOW severity REGRESSION finding.
-/// Even though the severity is low, the engine's
-/// gate must fire because `category = "regression"` overrides severity.
+/// Automatic pre-merge reviews post this as a comment instead of minting a
+/// revision.
 pub fn regression_class_finding_review_result_json(pr_url: &str) -> String {
     serde_json::json!({
         "pr_url": pr_url,
@@ -2149,10 +2149,9 @@ pub fn string_shaped_deletions_review_result_json(pr_url: &str) -> String {
 /// A `ReviewResult` JSON with a single `duplication`-category finding —
 /// the rec_engine motivating incident (a crate extraction left two
 /// complete copies of the same module in the PR). Severity is
-/// deliberately `medium`: duplication forces a revision regardless of
-/// severity (see `passes_severity_gate`), so this also proves the
-/// forcing rule fires on a revision-triggered pass, not just a
-/// first-push pass.
+/// deliberately `medium`: an always-on category finding at medium
+/// still mints a revision, so this also proves the forcing rule fires
+/// on a revision-triggered pass, not just a first-push pass.
 pub fn duplication_finding_review_result_json(pr_url: &str) -> String {
     serde_json::json!({
         "pr_url": pr_url,
