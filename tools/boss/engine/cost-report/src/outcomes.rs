@@ -186,10 +186,10 @@ impl<'a> StageScope<'a> {
     }
 
     fn primary_metric(&self) -> boss_feature_flags::ExperimentPrimaryMetric {
-        boss_feature_flags::experiment_spec(self.experiment).map_or_else(
-            || boss_feature_flags::primary_metric_for_stage(self.primary_stage),
-            |spec| spec.focus.primary_metric(),
-        )
+        // Callers of ExperimentOutcomesOptions may pair any experiment key
+        // with any primary_stage. The headline follows the stage actually
+        // being measured, not the registry entry's own focus stage.
+        boss_feature_flags::primary_metric_for_stage(self.primary_stage)
     }
 }
 
@@ -837,7 +837,7 @@ fn metrics_scoped(
         if let Some(MeasuredFamily {
             measurement: one,
             stage_tokens,
-        }) = measure_family(family).measured
+        }) = measure_family(family)
         {
             measured_tokens += one.total_tokens as u64;
             measured_families += 1;
@@ -1057,14 +1057,11 @@ fn affected_stage_run_stats(qualifying: &[&FamilyOutcomeRecord], scope: StageSco
         .build()
 }
 
-/// The table and verdict share the same measured-run population. Partial
-/// token classes remain visible in the table but cannot support a verdict.
+/// The table and verdict share the same measured-run population. A missing
+/// token class is still a floor in the table; the verdict withholds a
+/// directional call only when some contributing run reports that class.
 fn measured_run_tokens(run: &CostRunRecord) -> Option<(i64, bool)> {
-    let mut one = RunFold::default();
-    fold_record(&mut one, run, false, &mut BTreeSet::new());
-    let measured = one.finish();
-    (measured.runs_measured > 0 && measured.runs_unmeasured == 0 && measured.runs_excluded_credit_billed == 0)
-        .then_some((measured.total_tokens, measured.tokens_partial))
+    measurement::measure_run(run).map(|measured| (measured.tokens, !measured.missing.is_empty()))
 }
 
 fn notes(

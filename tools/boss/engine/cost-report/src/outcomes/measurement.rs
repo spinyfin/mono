@@ -1,7 +1,7 @@
 //! Shared per-family token measurement for outcome rows and verdicts.
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{FamilyOutcomeRecord, fold_record, run_stage};
+use super::{CostRunRecord, FamilyOutcomeRecord, fold_record, run_stage};
 use boss_protocol::CostMeasurement;
 use boss_usage_report::RunFold;
 
@@ -10,45 +10,63 @@ pub(super) struct MeasuredFamily {
     pub stage_tokens: BTreeMap<&'static str, i64>,
 }
 
-pub(super) struct FamilyMeasurement {
-    /// `None` when the family has no runs, an unmeasured run, or a
-    /// credit-billed run; such a family is never counted as zero tokens.
-    pub measured: Option<MeasuredFamily>,
-    /// Runs that make the family incomplete, including credit-billed runs.
-    pub unmeasured_runs: u64,
-    /// Measured runs whose known token classes are a floor, not a total.
-    pub partial_runs: u64,
+/// One measured, non-credit-billed run and the token classes it reported.
+pub(super) struct MeasuredRun {
+    pub tokens: i64,
+    pub present: BTreeSet<&'static str>,
+    pub missing: BTreeSet<&'static str>,
 }
 
 /// Fold one family exactly as the per-finished-family outcome does: stage
 /// totals are retained only when every run is measured and non-credit-billed,
 /// and a stage the family never ran is zero once the family is measured.
-pub(super) fn measure_family(family: &FamilyOutcomeRecord) -> FamilyMeasurement {
+/// `None` when the family has no runs, an unmeasured run, or a credit-billed
+/// run; such a family is never counted as zero tokens.
+pub(super) fn measure_family(family: &FamilyOutcomeRecord) -> Option<MeasuredFamily> {
     let mut all = RunFold::default();
     let mut by_stage: BTreeMap<&'static str, i64> = BTreeMap::new();
-    let mut unmeasured_runs = 0u64;
-    let mut partial_runs = 0u64;
     let mut gaps = BTreeSet::new();
     for run in &family.runs {
         let mut one_run = RunFold::default();
         fold_record(&mut all, run, false, &mut gaps);
         fold_record(&mut one_run, run, false, &mut gaps);
-        let run_measurement = one_run.finish();
-        unmeasured_runs +=
-            u64::from(run_measurement.runs_unmeasured) + u64::from(run_measurement.runs_excluded_credit_billed);
-        partial_runs += u64::from(run_measurement.runs_measured > 0 && run_measurement.tokens_partial);
-        *by_stage.entry(run_stage(run)).or_default() += run_measurement.total_tokens;
+        *by_stage.entry(run_stage(run)).or_default() += one_run.finish().total_tokens;
     }
     let measurement = all.finish();
-    let measured =
-        (!family.runs.is_empty() && measurement.runs_unmeasured == 0 && measurement.runs_excluded_credit_billed == 0)
-            .then_some(MeasuredFamily {
-                measurement,
-                stage_tokens: by_stage,
-            });
-    FamilyMeasurement {
-        measured,
-        unmeasured_runs,
-        partial_runs,
-    }
+    (!family.runs.is_empty() && measurement.runs_unmeasured == 0 && measurement.runs_excluded_credit_billed == 0)
+        .then_some(MeasuredFamily {
+            measurement,
+            stage_tokens: by_stage,
+        })
+}
+
+/// Measure one run the same way the outcome table does. `None` for unmeasured
+/// or credit-billed runs, which never count as zero tokens.
+pub(super) fn measure_run(run: &CostRunRecord) -> Option<MeasuredRun> {
+    let mut one = RunFold::default();
+    fold_record(&mut one, run, false, &mut BTreeSet::new());
+    let measured = one.finish();
+    (measured.runs_measured > 0 && measured.runs_unmeasured == 0 && measured.runs_excluded_credit_billed == 0).then(
+        || {
+            let mut present = BTreeSet::new();
+            let mut missing = BTreeSet::new();
+            for (name, value) in [
+                ("input", measured.input_tokens),
+                ("output", measured.output_tokens),
+                ("cache_creation", measured.cache_creation_tokens),
+                ("cache_read", measured.cache_read_tokens),
+            ] {
+                if value.is_some() {
+                    present.insert(name);
+                } else {
+                    missing.insert(name);
+                }
+            }
+            MeasuredRun {
+                tokens: measured.total_tokens,
+                present,
+                missing,
+            }
+        },
+    )
 }
