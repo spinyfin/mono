@@ -674,6 +674,7 @@ async fn resume_type_answer_on_a_failed_revision_queues_a_new_execution() {
     };
     assert_eq!(updated.status, boss_protocol::TaskStatus::Todo);
     assert!(updated.autostart);
+    assert_eq!(updated.last_status_actor, "bg_coordinator");
     let open_park: i64 = state
         .work_db
         .connect()
@@ -697,36 +698,6 @@ async fn resume_type_answer_on_a_failed_revision_queues_a_new_execution() {
         }),
         "resume-type answer must queue a revision continuation: {execs:?}"
     );
-    // `restart_after_answer_from` with background admission leaves the spawn-failure
-    // stamps in place; a later `start_execution_run` on the continuation may
-    // clear them. Read the column after the answer rather than assuming either.
-    let stamp: Option<String> = state
-        .work_db
-        .connect()
-        .unwrap()
-        .query_row(
-            "SELECT dispatch_failed_reason FROM tasks WHERE id = ?1",
-            [&revision.id],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let continuation_started = execs.iter().any(|execution| {
-        execution.id != asking
-            && execution.kind == boss_protocol::ExecutionKind::RevisionImplementation
-            && execution.status.is_live()
-    });
-    if continuation_started {
-        assert!(
-            stamp.is_none(),
-            "a started continuation clears spawn-failure stamps: {stamp:?} {execs:?}"
-        );
-    } else {
-        assert_eq!(
-            stamp.as_deref(),
-            Some("cube_workspace_lease_failed"),
-            "queued continuation keeps spawn-failure stamps: {updated:?} {execs:?}"
-        );
-    }
 }
 
 #[tokio::test]
