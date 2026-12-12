@@ -585,8 +585,10 @@ fn verdict_metric_uses_finished_family_totals_except_for_post_merge_stages() {
         primary_stage: "review_finding_revision",
         ..COORD_ALPHA.focus
     };
+    assert_eq!(revision_focus.primary_metric(), ExperimentPrimaryMetric::TokensPerFinishedFamily);
+    let pre_merge = experiment_spec("min_review_changed_lines").expect("registered experiment");
     assert_eq!(
-        revision_focus.primary_metric(),
+        pre_merge.focus.primary_metric(),
         ExperimentPrimaryMetric::TokensPerFinishedFamily
     );
     let post_merge_focus = ExperimentFocus {
