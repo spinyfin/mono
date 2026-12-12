@@ -41,6 +41,28 @@ final class NavigatorAttentionTests: XCTestCase {
         withExtendedLifetime(host) {}
     }
 
+    func testOpenAgentInputFocusesExecutionIDNotWorkRunID() {
+        let model = model([makeRoot(actions: [])])
+        var focused: [String] = []
+        model.paneFocusHandler = { focused.append($0); return .success }
+        let body = NavigatorOpenInputBody(
+            activity: NavigatorActivity(executionId: "exec_wait", taskId: "root", runId: "run_wait"),
+            model: model
+        )
+        XCTAssertEqual(body.focusExecutionID, "exec_wait")
+        body.openAgentInput()
+        XCTAssertEqual(focused, ["exec_wait"], "Focus must use the execution id, not the work-run row id")
+        XCTAssertNil(model.workErrorMessage)
+
+        let missing = NavigatorOpenInputBody(
+            activity: NavigatorActivity(executionId: "", taskId: "root", runId: "run_wait"),
+            model: model
+        )
+        XCTAssertNil(missing.focusExecutionID, "The button must be gated on the execution id, not the work-run id")
+        missing.openAgentInput()
+        XCTAssertEqual(focused, ["exec_wait"], "An empty execution id must not fall back to the work-run id")
+    }
+
     func testAllAnswerTypesResolveFromEngineActions() throws {
         let yesNo = makeQuestion(id: "oq_yes", type: .yesNo)
         let split = makeQuestion(

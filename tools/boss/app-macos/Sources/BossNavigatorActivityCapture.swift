@@ -5,12 +5,14 @@ import UpdateCore
 
 /// Isolated Activity- and Agent-slot fixtures:
 /// `--capture-reveal-state=navigator-activity-* --capture-to`. States:
-/// working, backlog, failure, landed, revision. A `-agent` suffix (for
-/// example `working-agent`) opens the Agent tab instead of Activity.
+/// working, connecting, backlog, failure, landed, revision, live-pane,
+/// unavailable. A `-agent` suffix (for example `working-agent`) opens the
+/// Agent tab instead of Activity.
 ///
-/// Isolated captures do not mount Agents Ghostty surfaces, so the Agent tab
-/// of a working root shows its "Connecting to the agent pane…" notice rather
-/// than a live PTY; the other states show their plain statement of the last run.
+/// Isolated captures do not mount Agents Ghostty surfaces. A working root
+/// whose live worker is keyed by execution id still mounts the Agent tab's
+/// terminal slot; without a hosted session the slot shows its pending attach
+/// notice. The other states show their plain statement of the last run.
 @MainActor
 enum BossNavigatorActivityCapture {
     private static var window: NSWindow?
@@ -36,19 +38,29 @@ enum BossNavigatorActivityCapture {
         var kind = String(state.dropFirst("navigator-activity-".count))
         let agentTab = kind.hasSuffix("-agent")
         if agentTab { kind.removeLast("-agent".count) }
+        if kind == "live-pane" {
+            startLivePane(path: path, model: model, product: product, project: project, updateModel: updateModel)
+            return
+        }
+        if kind == "unavailable" {
+            startUnavailable(path: path, model: model, product: product, project: project, updateModel: updateModel)
+            return
+        }
         let tasks: [WorkTask]
         var runtimes: [WorkTaskRuntime] = []
         var dependencies: [WorkItemDependency] = []
         var live: [WorkerLiveState] = []
         switch kind {
-        case "working":
+        case "working", "connecting":
             tasks = [rootTask(product: product, section: "working", wait: nil,
                               reasonType: "active", activity: "revising",
                               reasonLabel: "Revising",
                               activities: [["execution_id": "execution", "task_id": "root", "run_id": "run"]],
                               commands: [["kind": "park", "task_id": "root"],
                                          ["kind": "edit_brief", "task_id": "root"]])]
-            live = [liveState(runId: "run", activity: .working)]
+            if kind == "working" {
+                live = [liveState(runId: "execution", activity: .working)]
+            }
         case "backlog":
             let blocked = prereqTask(product: product)
             var root = rootTask(product: product, section: "backlog",
@@ -111,7 +123,7 @@ enum BossNavigatorActivityCapture {
             var ask = NavigatorTestFixtureAsk.revision(product: product)
             ask.description = "Repair keyboard routing after the review findings."
             tasks = [revised, ask]
-            live = [liveState(runId: "run-2", activity: .working, workItemId: "revision")]
+            live = [liveState(runId: "execution-2", activity: .working, workItemId: "revision")]
         default:
             fputs("unknown navigator activity capture state: \(state)\n", stderr)
             exit(1)
@@ -207,6 +219,92 @@ enum BossNavigatorActivityCapture {
             ],
         ])
         return task
+    }
+
+    /// Agent tab with a hosted local pane keyed by execution id.
+    private static func startLivePane(
+        path: String, model: ChatViewModel, product: WorkProduct, project: WorkProject, updateModel: UpdateModel
+    ) {
+        let tasks = [rootTask(product: product, section: "working", wait: nil,
+                              reasonType: "active", activity: "revising",
+                              reasonLabel: "Revising",
+                              activities: [["execution_id": "execution", "task_id": "root", "run_id": "run"]],
+                              commands: [["kind": "park", "task_id": "root"],
+                                         ["kind": "edit_brief", "task_id": "root"]])]
+        model.applyEventForTest(.workTree(
+            product: product, projects: [project], tasks: tasks, chores: [],
+            taskRuntimes: [], dependencies: [], ideas: []
+        ))
+        model.selectWorkCard("root")
+        model.setWorkViewMode(.navigator)
+        model.navigator.tab = .agent
+        model.applyEventForTest(.workerLiveStatesList(states: [
+            liveState(runId: "execution", activity: .working),
+        ], doingSections: ["root": .coding]))
+        let workspace = WorkersWorkspaceModel()
+        _ = workspace.attachWorkerPane(EngineAttachRequest(
+            runId: "execution", slotId: 3, sessionName: "boss-3-execution",
+            tmuxSocketPath: "/state/boss/tmux.sock", summary: "Editing navigator rows",
+            taskTitle: "Improve keyboard routing"
+        ))
+        if let session = workspace.viewer(forRunId: "execution")?.session {
+            let host = GhosttyTerminalHostView(
+                runtime: GhosttyRuntime.shared, session: session, launchSpec: session.launchSpec,
+                paneMonitorEnabled: false, surfaceCreationEnabled: false
+            )
+            session.attach(hostView: host)
+            session.terminalReady = true
+        }
+        present(WorkNavigatorView(model: model, workspace: workspace)
+            .environmentObject(model).environmentObject(updateModel), path: path, size: NSSize(width: 1280, height: 820))
+    }
+
+    /// Agent tab after the connecting bound with no live worker.
+    private static func startUnavailable(
+        path: String, model: ChatViewModel, product: WorkProduct, project: WorkProject, updateModel: UpdateModel
+    ) {
+        let tasks = [rootTask(product: product, section: "working", wait: nil,
+                              reasonType: "active", activity: "revising",
+                              reasonLabel: "Revising",
+                              activities: [["execution_id": "execution", "task_id": "root", "run_id": "run"]])]
+        model.applyEventForTest(.workTree(
+            product: product, projects: [project], tasks: tasks, chores: [],
+            taskRuntimes: [], dependencies: [], ideas: []
+        ))
+        model.selectWorkCard("root")
+        model.setWorkViewMode(.navigator)
+        model.navigator.tab = .agent
+        let context = NavigatorDetailContext(
+            model: model, root: model.navigatorSelectedTask!, ask: nil, isReadOnly: false, isActive: true
+        )
+        present(WorkNavigatorAgent(context: context, workspace: nil, connectingTimeout: .milliseconds(1))
+            .padding(16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Color(nsColor: .windowBackgroundColor))
+            .environmentObject(model).environmentObject(updateModel),
+                path: path, size: NSSize(width: 720, height: 360), after: 1.0)
+    }
+
+    private static func present<V: View>(_ root: V, path: String, size: NSSize, after: TimeInterval? = nil) {
+        let captureWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: size.width, height: size.height),
+            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false
+        )
+        captureWindow.title = "Boss [agent capture]"
+        captureWindow.contentView = NSHostingView(rootView: root)
+        window = captureWindow
+        captureWindow.contentView?.layoutSubtreeIfNeeded()
+        let delay = max(BossCaptureArgs.shared.captureAfter, after ?? 1.0)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            captureWindow.contentView?.layoutSubtreeIfNeeded()
+            do {
+                try BossWindowCapture.captureWindow(captureWindow, to: path)
+                NSApp.terminate(nil)
+            } catch {
+                fputs("navigator activity capture failed: \(error)\n", stderr)
+                exit(1)
+            }
+        }
     }
 
     private static func liveState(runId: String, activity: WorkerActivity, workItemId: String = "root") -> WorkerLiveState {

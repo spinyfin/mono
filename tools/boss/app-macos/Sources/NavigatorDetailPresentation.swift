@@ -130,7 +130,7 @@ struct NavigatorTabValue: Equatable {
             currentAsk = root.navigator?.root?.revisions.currentTaskId.flatMap { model.task(withID: $0) }
             for activity in (root.navigator?.root?.activities ?? []) + [selectedActivity].compactMap({ $0 }) {
                 activityTaskNames[activity.taskId] = model.task(withID: activity.taskId)?.name
-                let id = activity.runId ?? activity.executionId
+                let id = activity.executionId
                 if let worker = model.liveWorkerStates.byRunID[id] {
                     live[id] = Live(name: worker.displayName, activity: worker.activity,
                                     remote: worker.isSpokeHosted, host: worker.hostId)

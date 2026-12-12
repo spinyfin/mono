@@ -212,13 +212,24 @@ struct NavigatorOpenInputBody: View {
     let activity: NavigatorActivity
     let model: ChatViewModel
 
+    /// Focus is keyed by the engine's execution id. `runId` is the work-run
+    /// row id, which the viewer map does not know.
+    var focusExecutionID: String? {
+        activity.executionId.isEmpty ? nil : activity.executionId
+    }
+
+    func openAgentInput() {
+        guard let focusExecutionID else { return }
+        model.focusAgentFromWorkCard(focusExecutionID)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("The agent is waiting for input in its terminal.")
                 .font(.callout)
-            if let runID = activity.runId, !runID.isEmpty {
+            if focusExecutionID != nil {
                 Button("Open agent input") {
-                    model.focusAgentFromWorkCard(runID)
+                    openAgentInput()
                 }
                 .accessibilityIdentifier("navigator-open-input")
             } else {
