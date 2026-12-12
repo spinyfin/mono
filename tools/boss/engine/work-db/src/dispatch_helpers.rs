@@ -956,22 +956,27 @@ pub(crate) fn reconcile_work_item_execution_with_limit(
     }
     // Automatic admission budget. A path that makes many items ready at once
     // (a startup reconcile, a dependency cascade, a bulk unblock) must not
-    // materialize `ready` executions for all of them: leave the overflow
-    // `queued` and let the coordinator's normal dispatch-admission pass
-    // promote rows as interactive slots free. Explicit starts and the
-    // review/automation pools do not pass through here.
+    // insert an execution for every overflow item: skip the mint and let the
+    // coordinator's admission pass create the next row as slots free. An
+    // existing reconcilable row (for example waiting_dependency after
+    // gate-clear) is left `queued` with a capacity wait reason rather than
+    // deleted. Explicit starts and the review/automation pools do not pass
+    // through here.
     let effective_status = if effective_status == ExecutionStatus::Ready
         && !crate::dispatch_admission::automatic_ready_admission_available(conn, work_item_id, &kind, admission_limit)?
     {
         tracing::debug!(
             work_item_id,
-            "reconcile: interactive admission is at its concurrency cap — queueing the execution",
+            "reconcile: interactive admission is at its concurrency cap — not minting an overflow execution",
         );
         ExecutionStatus::Queued
     } else {
         effective_status
     };
     let insert_fresh = |result: &mut ExecutionReconcileResult, predecessor: Option<&WorkExecution>| -> Result<()> {
+        if effective_status == ExecutionStatus::Queued {
+            return Ok(());
+        }
         if primary_pr_awaits_review(conn, work_item_id)? {
             return Ok(());
         }
@@ -1030,7 +1035,9 @@ pub(crate) fn reconcile_work_item_execution_with_limit(
                 && execution.status != effective_status
                 && let Some(updated) = update_execution_status(conn, &execution.id, effective_status.clone())?
             {
-                result.updated.push(updated);
+                result
+                    .updated
+                    .push(crate::dispatch_admission::apply_admission_wait(conn, updated)?);
             } else if execution.kind == ExecutionKind::RevisionImplementation
                 && execution.status.is_terminal()
                 && kind == ExecutionKind::ChoreImplementation
@@ -1689,8 +1696,9 @@ pub(crate) fn reconcile_revision_execution_with_limit(
         return Ok(());
     }
     // Same interactive-admission budget as `reconcile_work_item_execution`:
-    // overflow revisions wait `queued` for the coordinator's admission pass
-    // instead of all becoming `ready` at once.
+    // overflow revisions are not minted; the coordinator's admission pass
+    // creates them as slots free. An existing reconcilable row is left
+    // `queued` with a capacity wait reason.
     let effective_status = if effective_status == ExecutionStatus::Ready
         && !crate::dispatch_admission::automatic_ready_admission_available(
             conn,
@@ -1700,7 +1708,7 @@ pub(crate) fn reconcile_revision_execution_with_limit(
         )? {
         tracing::debug!(
             task_id = %task.id,
-            "reconcile_revision: interactive admission is at its concurrency cap — queueing the execution",
+            "reconcile_revision: interactive admission is at its concurrency cap — not minting an overflow execution",
         );
         ExecutionStatus::Queued
     } else {
@@ -1715,6 +1723,7 @@ pub(crate) fn reconcile_revision_execution_with_limit(
             let Some(updated) = update_execution_status(conn, &existing.id, effective_status)? else {
                 return Ok(());
             };
+            let updated = crate::dispatch_admission::apply_admission_wait(conn, updated)?;
             // Back-fill pr_url if missing: the execution may have been created by
             // reconcile_active_dispatch before the parent chore opened its PR (a
             // race that leaves pr_url = NULL, causing --resume-pr to be skipped
@@ -1810,7 +1819,11 @@ pub(crate) fn reconcile_revision_execution_with_limit(
                 );
                 return Ok(());
             }
-            // No matching execution yet (or previous is terminal) — create one.
+            // No matching execution yet (or previous is terminal) — create one,
+            // unless the interactive cap is holding this mint as overflow.
+            if effective_status == ExecutionStatus::Queued {
+                return Ok(());
+            }
             let Some(repo_remote_url) = resolve_repo_for_work_item(conn, &task.id)? else {
                 let label = repo_unresolved_kind_label(conn, &task.id)?;
                 record_repo_unresolved_attention(conn, &task.id, label)?;
@@ -2515,7 +2528,10 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
                     decision = decision,
                     "{}", message,
                 );
-                let next_status = if existing.status == ExecutionStatus::WaitingDependency {
+                let next_status = if matches!(
+                    existing.status,
+                    ExecutionStatus::WaitingDependency | ExecutionStatus::Queued
+                ) {
                     ExecutionStatus::Ready
                 } else {
                     existing.status.clone()
@@ -2526,7 +2542,10 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
                     "UPDATE work_executions
                      SET status = ?2,
                          priority = ?3,
-                         preferred_workspace_id = ?4
+                         preferred_workspace_id = ?4,
+                         dispatch_wait_reason = CASE WHEN ?2 = 'ready' THEN NULL ELSE dispatch_wait_reason END,
+                         dispatch_wait_since = CASE WHEN ?2 = 'ready' THEN NULL ELSE dispatch_wait_since END,
+                         dispatch_wait_blocker_id = CASE WHEN ?2 = 'ready' THEN NULL ELSE dispatch_wait_blocker_id END
                      WHERE id = ?1",
                     params![existing.id, next_status.as_str(), next_priority, next_preferred],
                 )?;

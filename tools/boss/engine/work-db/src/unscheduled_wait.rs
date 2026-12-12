@@ -31,11 +31,12 @@ use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_AWAITING_REVIEW, DISPATCH_WAIT_REASON_CONFLICT_DEFERRED, DISPATCH_WAIT_REASON_DEFERRED,
     DISPATCH_WAIT_REASON_DELIBERATE_PARK, DISPATCH_WAIT_REASON_DISPATCH_FAILED, DISPATCH_WAIT_REASON_DISPATCH_PAUSED,
     DISPATCH_WAIT_REASON_FOCUS_MODE, DISPATCH_WAIT_REASON_HUMAN_DRIVEN, DISPATCH_WAIT_REASON_HUMAN_REVIEW,
-    DISPATCH_WAIT_REASON_PARKED, DISPATCH_WAIT_REASON_PR_OPEN, DISPATCH_WAIT_REASON_RECOVERY_ATTENTION,
-    DISPATCH_WAIT_REASON_REPO_UNRESOLVED, DISPATCH_WAIT_REASON_REVIEW_BATCH, DISPATCH_WAIT_REASON_REVIEW_COMPLETE,
-    DISPATCH_WAIT_REASON_REVIEW_RESERVATION, DISPATCH_WAIT_REASON_REVISION_PENDING, DISPATCH_WAIT_REASON_RUN_ENDED,
-    DISPATCH_WAIT_REASON_UNCLASSIFIED, DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED, ReviewHeadReview,
-    review_head_wait_label, review_reservation_wait_label,
+    DISPATCH_WAIT_REASON_INTERACTIVE_CAP, DISPATCH_WAIT_REASON_PARKED, DISPATCH_WAIT_REASON_PR_OPEN,
+    DISPATCH_WAIT_REASON_RECOVERY_ATTENTION, DISPATCH_WAIT_REASON_REPO_UNRESOLVED, DISPATCH_WAIT_REASON_REVIEW_BATCH,
+    DISPATCH_WAIT_REASON_REVIEW_COMPLETE, DISPATCH_WAIT_REASON_REVIEW_RESERVATION,
+    DISPATCH_WAIT_REASON_REVISION_PENDING, DISPATCH_WAIT_REASON_RUN_ENDED, DISPATCH_WAIT_REASON_UNCLASSIFIED,
+    DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED, ReviewHeadReview, review_head_wait_label,
+    review_reservation_wait_label,
 };
 
 /// An item to classify: its row and the status of its most recent execution.
@@ -749,6 +750,8 @@ fn classify_queued(
                     DISPATCH_WAIT_REASON_AWAITING_PARENT_PR
                 } else if remintable.contains(&task.id) {
                     DISPATCH_WAIT_REASON_AWAITING_DISPATCH
+                } else if overflow_held(conn, task).unwrap_or(false) {
+                    DISPATCH_WAIT_REASON_INTERACTIVE_CAP
                 } else {
                     DISPATCH_WAIT_REASON_UNCLASSIFIED
                 },
@@ -766,6 +769,8 @@ fn classify_queued(
                     DISPATCH_WAIT_REASON_REPO_UNRESOLVED
                 } else if remintable.contains(&task.id) {
                     DISPATCH_WAIT_REASON_AWAITING_DISPATCH
+                } else if overflow_held(conn, task).unwrap_or(false) {
+                    DISPATCH_WAIT_REASON_INTERACTIVE_CAP
                 } else {
                     DISPATCH_WAIT_REASON_UNCLASSIFIED
                 },
@@ -773,6 +778,15 @@ fn classify_queued(
         }
     }
     Ok(())
+}
+
+/// True when this eligible card has no execution because the interactive
+/// mint budget is full. Distinct from unclassified absence: the reconciler
+/// would have minted one if a slot were free.
+fn overflow_held(conn: &Connection, task: &Task) -> Result<bool> {
+    let kind = execution_kind_for_work_item(conn, &task.id)?;
+    crate::dispatch_admission::automatic_ready_admission_available(conn, &task.id, &kind, None)
+        .map(|available| !available)
 }
 
 /// An `active` item with no run pending or live. The orphan sweep is what

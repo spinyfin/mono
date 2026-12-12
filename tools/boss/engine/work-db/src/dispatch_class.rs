@@ -128,6 +128,32 @@ pub(crate) fn dispatch_queue_order_sql(we_alias: &str, task_alias: &str) -> Stri
     )
 }
 
+/// Task-row ordering matching [`dispatch_queue_order_sql`] when the candidate
+/// may not have an execution yet. Admission uses this so unminted overflow
+/// items compete with queued rows in the same class order the drain uses.
+pub(crate) fn dispatch_task_queue_order_sql(task_alias: &str) -> String {
+    debug_assert!(
+        task_alias.chars().all(|c| c.is_ascii_alphabetic()),
+        "SQL alias must be a plain identifier, got {task_alias:?}"
+    );
+    format!(
+        "CASE WHEN {t}.priority = '{critical}' THEN 0 ELSE 1 END ASC, \
+         CASE WHEN {t}.priority = '{critical}' THEN {t}.created_at END ASC, \
+         CASE \
+           WHEN {t}.kind = 'revision' AND {t}.created_via GLOB '{merge_conflict}*' THEN 1 \
+           WHEN {t}.kind = 'revision' AND {t}.created_via GLOB '{ci_fix}*' THEN 2 \
+           WHEN {t}.kind = 'revision' AND {t}.created_via GLOB '{pr_review}*' THEN 3 \
+           WHEN {t}.kind = 'revision' THEN 4 \
+           ELSE 5 \
+         END ASC, {t}.priority DESC, {t}.created_at ASC, {t}.id ASC",
+        t = task_alias,
+        critical = super::critical_priority::PRIORITY_CRITICAL,
+        merge_conflict = CREATED_VIA_MERGE_CONFLICT_PREFIX,
+        ci_fix = CREATED_VIA_CI_FIX_PREFIX,
+        pr_review = CREATED_VIA_PR_REVIEW_PREFIX,
+    )
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Look up the [`DispatchClass`] for `work_item_id`, for dispatch-trace
