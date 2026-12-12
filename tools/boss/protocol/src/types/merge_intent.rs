@@ -686,6 +686,33 @@ fn compact_review_text(text: &str, limit: usize) -> bool {
             .any(|s| lower.contains(s))
 }
 
+/// Every `reason` code an intent can end with, so code that has to answer for
+/// each of them (what the card says, who acts next) can walk the whole set.
+/// A new `MERGE_INTENT_REASON_*` constant belongs here too; a test below
+/// reads this file and fails until it is listed.
+pub const MERGE_INTENT_REASONS: &[&str] = &[
+    MERGE_INTENT_REASON_MERGED,
+    MERGE_INTENT_REASON_TASK_FINISHED,
+    MERGE_INTENT_REASON_TASK_DELETED,
+    MERGE_INTENT_REASON_MOVED_OUT_OF_REVIEW,
+    MERGE_INTENT_REASON_PR_REBOUND,
+    MERGE_INTENT_REASON_NEW_REQUEST,
+    MERGE_INTENT_REASON_CHANGES_REQUESTED,
+    MERGE_INTENT_REASON_NON_REMEDIATION_REVISION,
+    MERGE_INTENT_REASON_PARKED,
+    MERGE_INTENT_REASON_BLOCKED,
+    MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE,
+    MERGE_INTENT_REASON_NO_DECISION,
+    MERGE_INTENT_REASON_CI_FAILURE_EXHAUSTED,
+    MERGE_INTENT_REASON_QUEUE_CI_BUDGET_EXHAUSTED,
+    MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
+    MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX,
+    MERGE_INTENT_REASON_ATTEMPT_ENDED,
+    MERGE_INTENT_REASON_REMERGE_LIMIT,
+    MERGE_INTENT_REASON_REMERGE_REFUSED,
+    MERGE_INTENT_REASON_REMERGE_UNANSWERED,
+];
+
 /// The standing merge request on a work item, as shown on its card.
 ///
 /// `Task::merge_intent` carries the item's most recent intent while it still
@@ -830,6 +857,33 @@ mod tests {
         assert!(
             !current_wire.contains("stale_head_sha"),
             "unset stale_head_sha stays off the wire: {current_wire}"
+        );
+    }
+
+    /// `MERGE_INTENT_REASONS` is what "every reason" means to the code that
+    /// walks it, so a reason declared here and left out of it would go
+    /// unchecked without anything failing.
+    #[test]
+    fn every_declared_reason_code_is_listed() {
+        let declared: Vec<&str> = include_str!("merge_intent.rs")
+            .lines()
+            .filter_map(|line| line.strip_prefix("pub const MERGE_INTENT_REASON_"))
+            .filter_map(|rest| rest.split(':').next())
+            .collect();
+        assert!(
+            declared.len() >= 19,
+            "this file no longer declares its reasons one per line: {declared:?}"
+        );
+        let listed: std::collections::BTreeSet<&str> = MERGE_INTENT_REASONS.iter().copied().collect();
+        assert_eq!(
+            listed.len(),
+            MERGE_INTENT_REASONS.len(),
+            "MERGE_INTENT_REASONS lists a reason twice"
+        );
+        assert_eq!(
+            MERGE_INTENT_REASONS.len(),
+            declared.len(),
+            "MERGE_INTENT_REASONS must list each of the declared reasons: {declared:?}"
         );
     }
 

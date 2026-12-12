@@ -263,29 +263,37 @@ pub(crate) fn attach(conn: &Connection, tasks: &mut [Task], chores: &mut [Task],
     attach_active_revisions(tasks, chores, &mut signals);
 
     for task in tasks.iter_mut().chain(chores.iter_mut()) {
-        if task.kind == TaskKind::Revision || task.status.is_terminal() || task.pr_url.is_none() {
-            task.merge_blocking_state = None;
-            continue;
-        }
-        let sig = signals.get(&task.id);
-        let current_head = sig.and_then(|s| s.pr_head_sha.as_deref());
-        if let Some(intent) = task.merge_intent.as_ref()
-            && !intent.is_active()
-            && !ended_intent_applies_to_current_state(task, intent, current_head)
-        {
-            task.merge_intent = None;
-        }
-        task.merge_revision_work = sig.and_then(|s| revision_work(&s.active_revisions));
-        if let Some(name) = sig.and_then(|s| s.ending_revision.as_deref())
-            && let Some(intent) = task.merge_intent.as_mut()
-            && let Some(detail) = intent.detail.as_mut()
-            && !detail.contains("The revision that ended this request was")
-        {
-            detail.push_str(&format!(" The revision that ended this request was “{name}”."));
-        }
-        task.merge_blocking_state = resolve(task, sig).map(Box::new);
-        apply_stale_head_on_intent(task, sig);
+        project(task, signals.get(&task.id));
     }
+}
+
+/// Everything `attach` does to one board row once its signals are loaded:
+/// drops an ended merge request that no longer describes the pull request,
+/// stamps the gate's verdict, and marks a request decided on an older head.
+/// The merge popover reads the row afterwards, so its tests run rows through
+/// this rather than repeating the steps.
+pub(crate) fn project(task: &mut Task, sig: Option<&MergeBlockingSignals>) {
+    if task.kind == TaskKind::Revision || task.status.is_terminal() || task.pr_url.is_none() {
+        task.merge_blocking_state = None;
+        return;
+    }
+    let current_head = sig.and_then(|s| s.pr_head_sha.as_deref());
+    if let Some(intent) = task.merge_intent.as_ref()
+        && !intent.is_active()
+        && !ended_intent_applies_to_current_state(task, intent, current_head)
+    {
+        task.merge_intent = None;
+    }
+    task.merge_revision_work = sig.and_then(|s| revision_work(&s.active_revisions));
+    if let Some(name) = sig.and_then(|s| s.ending_revision.as_deref())
+        && let Some(intent) = task.merge_intent.as_mut()
+        && let Some(detail) = intent.detail.as_mut()
+        && !detail.contains("The revision that ended this request was")
+    {
+        detail.push_str(&format!(" The revision that ended this request was “{name}”."));
+    }
+    task.merge_blocking_state = resolve(task, sig).map(Box::new);
+    apply_stale_head_on_intent(task, sig);
 }
 
 fn attach_active_revisions(tasks: &[Task], chores: &[Task], signals: &mut HashMap<String, MergeBlockingSignals>) {

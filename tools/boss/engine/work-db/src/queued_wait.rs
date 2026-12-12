@@ -654,6 +654,10 @@ pub(super) fn annotate_unscheduled_many<'a>(
                     tooltip_times: Vec::new(),
                 });
             }
+            runtime.next_actor = wait
+                .reason
+                .as_deref()
+                .map(|reason| boss_engine_storage_values::dispatch_wait::actor_for_wait_reason(reason).to_owned());
             runtime.dispatch_wait_reason = wait.reason;
             runtime.dispatch_wait_label = wait.label;
             runtime.dispatch_wait_blocker = wait.blocker.map(Box::new);

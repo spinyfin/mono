@@ -798,6 +798,8 @@ fn format_explanation(reply: &Reply, authored_files: &[String]) -> String {
 #[cfg(test)]
 mod lockfile_tests;
 #[cfg(test)]
+mod omitted_patch_tests;
+#[cfg(test)]
 mod retry_tests;
 #[cfg(test)]
 mod tests;

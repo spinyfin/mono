@@ -35,6 +35,8 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
     var onGrantCiFixAttempt: ((String) -> Void)? = nil
     /// Start an explicit AI review for a PR from the cycle-limit/unreviewed popover.
     var onStartAIReview: ((WorkCardStatus.StartAIReviewTarget) -> Void)? = nil
+    /// The steps the merge popover can offer on this card.
+    var mergeActions = WorkMergeActionHandlers()
     /// Optional counter for tooltip-bearing button body evaluations.
     var didEvaluateStatus: ((WorkCardStatus.Kind) -> Void)? = nil
     @State private var presented: WorkCardStatus.Kind?
@@ -56,6 +58,7 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
                     onRevealRevision: onRevealRevision, onRevisionHover: onRevisionHover,
                     onGrantCiFixAttempt: onGrantCiFixAttempt,
                     onStartAIReview: onStartAIReview,
+                    mergeActions: mergeActions,
                     didEvaluateStatus: didEvaluateStatus
                 )
                 .equatable()
@@ -161,6 +164,7 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
     let onRevisionHover: ((Bool) -> Void)?
     let onGrantCiFixAttempt: ((String) -> Void)?
     let onStartAIReview: ((WorkCardStatus.StartAIReviewTarget) -> Void)?
+    let mergeActions: WorkMergeActionHandlers
     let didEvaluateStatus: ((WorkCardStatus.Kind) -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -210,7 +214,8 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
                 onRevealFindings: onRevealFindings.map { action in { presented = nil; action() } },
                 onRevealRevision: onRevealRevision.map { action in { presented = nil; action() } },
                 onGrantCiFixAttempt: onGrantCiFixAttempt,
-                onStartAIReview: onStartAIReview
+                onStartAIReview: onStartAIReview,
+                mergeActions: mergeActions.preceded { presented = nil }
             )
         }
         .onHover { hovering in
@@ -229,6 +234,9 @@ struct WorkCardStatusPopoverContent: View {
     var onRevealRevision: (() -> Void)? = nil
     var onGrantCiFixAttempt: ((String) -> Void)? = nil
     var onStartAIReview: ((WorkCardStatus.StartAIReviewTarget) -> Void)? = nil
+    var mergeActions = WorkMergeActionHandlers()
+    /// Opens the merge-request confirmation; the capture fixture renders it.
+    var confirmingMergeRequest: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -245,8 +253,13 @@ struct WorkCardStatusPopoverContent: View {
             } else {
                 WorkCardStatusDetail(status: status, detailsExpanded: detailsExpanded, repairReviewActions: repairReviewActions)
             }
-            if status.requestMerge, let onRequestMerge {
+            if status.requestMerge, status.mergeAction == nil, let onRequestMerge {
                 Button("Request merge", action: onRequestMerge)
+            }
+            if status.id == .merge, WorkCardMergeNextStep.hasContent(status: status, handlers: mergeActions) {
+                WorkCardMergeNextStep(
+                    status: status, handlers: mergeActions, confirmingMergeRequest: confirmingMergeRequest
+                )
             }
             ForEach(status.blockerLinks, id: \.url) { blocker in
                 Link(blocker.name, destination: blocker.url)
@@ -327,6 +340,78 @@ struct WorkCardStatusPopoverContent: View {
         }
         .padding(14)
         .frame(width: status.findingDetails.isEmpty ? 320 : 420, alignment: .leading)
+    }
+}
+
+/// Who moves the merge forward, and the step offered to the person when it is
+/// theirs. A merge request is confirmed here, inline, with the same consent
+/// the footer control asks for.
+struct WorkCardMergeNextStep: View {
+    let status: WorkCardStatus
+    let handlers: WorkMergeActionHandlers
+    @State private var confirmingMergeRequest: Bool
+
+    init(status: WorkCardStatus, handlers: WorkMergeActionHandlers, confirmingMergeRequest: Bool = false) {
+        self.status = status
+        self.handlers = handlers
+        _confirmingMergeRequest = State(initialValue: confirmingMergeRequest)
+    }
+
+    /// The button this popover shows: the offered step, when it has a label
+    /// and this card can serve it.
+    static func offeredButton(
+        status: WorkCardStatus, handlers: WorkMergeActionHandlers
+    ) -> (action: WorkMergePopoverAction, title: String, handler: () -> Void)? {
+        guard let action = status.mergeAction, let title = action.buttonTitle,
+              let handler = handlers.handler(for: action) else { return nil }
+        return (action, title, handler)
+    }
+
+    static func hasContent(status: WorkCardStatus, handlers: WorkMergeActionHandlers) -> Bool {
+        status.nextStep?.isEmpty == false || offeredButton(status: status, handlers: handlers) != nil
+    }
+
+    private func record(_ event: String, _ extra: [String: Any] = [:]) {
+        MergeWhenReadyConsent.record(event, workItemID: handlers.workItemID, surface: "merge_popover", extra)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let nextStep = status.nextStep, !nextStep.isEmpty {
+                Text(nextStep)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(status.waitsOnPerson ? .primary : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let offered = Self.offeredButton(status: status, handlers: handlers) {
+                if offered.action != .requestMerge {
+                    Button(offered.title, action: offered.handler)
+                } else if confirmingMergeRequest {
+                    Text(MergeWhenReadyConsent.message)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Button(MergeWhenReadyConsent.confirmTitle) {
+                            record("confirmation_answer", ["dialog": "merge_when_ready", "answer": "confirm"])
+                            confirmingMergeRequest = false
+                            offered.handler()
+                        }
+                        Button("Cancel", role: .cancel) {
+                            record("confirmation_answer", ["dialog": "merge_when_ready", "answer": "cancel"])
+                            confirmingMergeRequest = false
+                        }
+                    }
+                } else {
+                    Button(offered.title) {
+                        record("button_clicked")
+                        record("confirmation_shown", ["dialog": "merge_when_ready"])
+                        confirmingMergeRequest = true
+                        handlers.willConfirmMergeRequest?()
+                    }
+                }
+            }
+        }
     }
 }
 

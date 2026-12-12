@@ -141,11 +141,13 @@ rust_test(
     compile_data = glob(["calibration/*.sql"]) + [
         "fixtures/experiment-comparison-scale.sql",
         "//tools/boss/app-macos:work_board_banners_swift",
+        "//tools/boss/app-macos:work_merge_popover_action_swift",
         "//tools/boss/engine/usage-report:token_usage_seed_sql",
     ],
     crate_root = "src/lib.rs",
     data = [
         "//tools/boss/app-macos:work_board_banners_swift",
+        "//tools/boss/app-macos:work_merge_popover_action_swift",
         "//tools/boss/engine/usage-report:token_usage_seed_sql",
         "@jj_test_tools//:jj",
     ] + glob(["src/**/*.rs"]),
@@ -161,6 +163,7 @@ rust_test(
     ),
     rustc_env = {
         "BOSS_WORK_BOARD_BANNERS_SWIFT": "$(execpath //tools/boss/app-macos:work_board_banners_swift)",
+        "BOSS_WORK_MERGE_POPOVER_ACTION_SWIFT": "$(execpath //tools/boss/app-macos:work_merge_popover_action_swift)",
         "BOSS_USAGE_SEED_SQL": "$(execpath //tools/boss/engine/usage-report:token_usage_seed_sql)",
     },
     shard_count = 8,
@@ -217,12 +220,14 @@ rust_test(
     compile_data = glob(["calibration/*.sql"]) + [
         "fixtures/experiment-comparison-scale.sql",
         "//tools/boss/app-macos:work_board_banners_swift",
+        "//tools/boss/app-macos:work_merge_popover_action_swift",
         "//tools/boss/engine/usage-report:token_usage_seed_sql",
     ],
     crate_features = ["scale_measurements"],
     crate_root = "src/lib.rs",
     data = [
         "//tools/boss/app-macos:work_board_banners_swift",
+        "//tools/boss/app-macos:work_merge_popover_action_swift",
         "//tools/boss/engine/usage-report:token_usage_seed_sql",
         "@jj_test_tools//:jj",
     ] + glob(["src/**/*.rs"]),
@@ -238,6 +243,7 @@ rust_test(
     ),
     rustc_env = {
         "BOSS_WORK_BOARD_BANNERS_SWIFT": "$(execpath //tools/boss/app-macos:work_board_banners_swift)",
+        "BOSS_WORK_MERGE_POPOVER_ACTION_SWIFT": "$(execpath //tools/boss/app-macos:work_merge_popover_action_swift)",
         "BOSS_USAGE_SEED_SQL": "$(execpath //tools/boss/engine/usage-report:token_usage_seed_sql)",
     },
     shard_count = 8,

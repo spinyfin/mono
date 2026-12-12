@@ -1,6 +1,14 @@
 import Foundation
 
 extension EngineClient {
+    /// Admit review through the same explicit path as the review-start command.
+    func sendStartPrReview(prURL: String) {
+        guard let url = URL(string: prURL) else { return }
+        let parts = url.pathComponents.filter { $0 != "/" }
+        guard parts.count >= 4, parts[2] == "pull", let number = Int(parts[3]) else { return }
+        sendLine(["type": "trigger_pr_review", "pr_number": number, "repo": "\(parts[0])/\(parts[1])"])
+    }
+
     /// Returns the request id, so a failure reply can be matched to it.
     @discardableResult
     func sendListProducts() -> String? {

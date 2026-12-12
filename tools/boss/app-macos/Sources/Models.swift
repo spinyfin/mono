@@ -1108,15 +1108,27 @@ struct WorkMergePopoverStatus: Hashable {
     var summary: String
     var detail: String
     var tone: String
+    /// Who moves the merge forward: `boss`, `human` or `external`. Absent
+    /// when no step is pending on this card.
+    var nextActor: String? = nil
+    /// The engine's sentence naming that actor.
+    var nextStep: String? = nil
+    /// The step offered to the person; see `WorkMergePopoverAction`.
+    var action: String? = nil
 
     static func parse(_ payload: Any?) -> Self? {
         guard let object = payload as? [String: Any],
               let summary = object["summary"] as? String,
               let detail = object["detail"] as? String,
               let tone = object["tone"] as? String else { return nil }
-        return Self(requestMerge: object["request_merge"] as? Bool ?? false,
-                    repairReview: WorkMergeRepairReview.parse(object["repair_review"]),
-                    summary: summary, detail: detail, tone: tone)
+        return Self(
+            requestMerge: object["request_merge"] as? Bool ?? false,
+            repairReview: WorkMergeRepairReview.parse(object["repair_review"]),
+            summary: summary, detail: detail, tone: tone,
+            nextActor: object["next_actor"] as? String,
+            nextStep: object["next_step"] as? String,
+            action: object["action"] as? String
+        )
     }
 }
 
