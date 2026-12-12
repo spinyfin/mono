@@ -319,6 +319,7 @@ pub(super) fn apply_owner_disposition_in_tx(
                     now: &now,
                     answered_at: &answered_at,
                     suppress_start: false,
+                    background_admission: false,
                     attribution: crate::task_status_audit::WriteAttribution {
                         actor,
                         provenance: Some(provenance.unwrap_or("operator_question")),
