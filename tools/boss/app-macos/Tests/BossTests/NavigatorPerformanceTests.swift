@@ -328,12 +328,12 @@ final class NavigatorPerformanceTests: XCTestCase {
         XCTAssertFalse(state.value.readOnly)
 
         model.liveWorkerStates.update(states: [WorkerLiveState(
-            slotId: 1, runId: "run", model: "fixture", shellPid: 0, lastEventAt: nil,
+            slotId: 1, runId: "execution", model: "fixture", shellPid: 0, lastEventAt: nil,
             currentTool: nil, lastToolEndedAt: nil, activity: .terminated, liveStatus: nil,
             liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true
         )])
         model.presentationUpdates.flush()
-        XCTAssertEqual(state.value.live["run"]?.activity, .terminated)
+        XCTAssertEqual(state.value.live["execution"]?.activity, .terminated)
 
         model.navigator.tab = .history
         model.presentationUpdates.flush()

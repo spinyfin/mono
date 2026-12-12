@@ -11,6 +11,9 @@ enum NavigatorAgentState: Equatable {
     /// The engine lists a run but the worker store has not reported on it, so
     /// nothing says whether it is starting, running or gone.
     case connecting
+    /// The engine still lists a running execution, but no live worker appeared
+    /// before the connection deadline. `reason` says what was observed.
+    case unavailable(reason: String)
     /// The last run finished or its worker is gone.
     case ended(transcript: TranscriptViewerRef?)
     /// The last run failed. `summary` is the engine's recorded error, if any.
@@ -18,11 +21,29 @@ enum NavigatorAgentState: Equatable {
     /// No run has ever been recorded for this task.
     case neverStarted
 
+    /// How long a listed running execution may have no live-worker entry before
+    /// the Agent tab stops claiming it is still connecting.
+    ///
+    /// A normal attach is the engine's `start_worker` viewer round trip, capped
+    /// at 30 seconds in `pane_spawn.rs`. Typical attaches are sub-second (the
+    /// app-engine request audit settles `list_worker_live_states` in the first
+    /// 10 s, and `worker-prompt-delivery.md` records `viewer_attach_ms` as that
+    /// round trip). Twice the 30 s ceiling leaves room for a contended attach
+    /// and still exits the spinner if no live worker ever reports.
+    static let connectingTimeoutSeconds = 60
+    static let connectingTimeout: Duration = .seconds(connectingTimeoutSeconds)
+
+    static var connectingTimeoutReason: String {
+        "The engine still lists this run, but no live worker reported its pane within "
+            + "\(connectingTimeoutSeconds) seconds. The worker may have exited or lost its "
+            + "connection before the pane could attach."
+    }
+
     /// Whether the embedded pane (terminal or remote viewer) belongs on screen.
     var showsPane: Bool {
         switch self {
         case .live, .spawning: true
-        case .connecting, .ended, .failed, .neverStarted: false
+        case .connecting, .unavailable, .ended, .failed, .neverStarted: false
         }
     }
 }
@@ -40,6 +61,10 @@ struct NavigatorAgentInputs {
     var starting = false
     /// The engine says the last execution failed or was interrupted.
     var failedWait = false
+    /// The selected listed run has had no live-worker entry for the whole
+    /// connecting bound. Only meaningful while `selectedIsListed` and `worker`
+    /// is nil; the view owns the timer that sets it.
+    var connectingTimedOut = false
     var failureSummary: String?
     var failureTranscript: TranscriptViewerRef?
     /// The newest execution recorded for the task family, for the link when
@@ -60,7 +85,15 @@ extension NavigatorAgentState {
                 if inputs.failedWait {
                     return .failed(summary: inputs.failureSummary, transcript: inputs.failureTranscript ?? transcript)
                 }
-                return inputs.starting ? .spawning : .connecting
+                // A "starting" wait is positive evidence from the engine, and
+                // legitimately outlasts the short connecting bound while a
+                // workspace is provisioned. Only an otherwise unexplained
+                // missing worker times out.
+                if inputs.starting { return .spawning }
+                if inputs.connectingTimedOut {
+                    return .unavailable(reason: Self.connectingTimeoutReason)
+                }
+                return .connecting
             case .errored: return .failed(summary: inputs.failureSummary, transcript: transcript)
             case .terminated: return .ended(transcript: transcript)
             case .working, .waitingForInput, .waitingOnWork, .waitOverdue, .idle: return .live
