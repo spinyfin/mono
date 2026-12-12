@@ -251,11 +251,11 @@ fn duration_outcomes_for(
     use crate::cost_report::duration_outcomes::{ExperimentExecutionCohort, build_experiment_execution_outcomes};
     use boss_usage_report::UsageRowsQuery;
     let include_matches = focus.as_ref().is_some_and(|focus| focus.run_predicate.is_some());
-    let family_records = db.family_outcome_records(Some(experiment), None, None).unwrap();
-    let family_roots: Vec<&str> = family_records
-        .iter()
-        .map(|family| family.family_root.as_str())
-        .collect();
+    let (family_records, _) = db
+        .experiment_comparison_records(experiment, Some(since), Some(until))
+        .unwrap();
+    let ledger_roots = db.duration_ledger_family_roots().unwrap();
+    let family_roots: Vec<&str> = ledger_roots.iter().map(String::as_str).collect();
     let (records, off_stage_executions) = db
         .usage_duration_records_for_window(
             since,
@@ -425,7 +425,19 @@ fn enrolled_family_executions_without_the_recorded_key_stay_in_the_duration_coho
     let (_dir, db) = open_db();
     let product = create_product(&db);
     let f = family(&db, &product, "recovered later", "claude", TREATED);
-    stamp_execution(&db, &f.first, 100, Some(140), "chore_implementation");
+    stamp_execution(&db, &f.first, 50, Some(90), "chore_implementation");
+    raw(&db)
+        .execute(
+            "UPDATE pr_family_outcomes SET opened_at='50' WHERE work_item_id=?1",
+            [&f.root.id],
+        )
+        .unwrap();
+    assert!(
+        db.experiment_comparison_records("alpha", Some(100), Some(101))
+            .unwrap()
+            .0
+            .is_empty()
+    );
     let revision = create_test_chore(&db, &product, "later recovered");
     raw(&db)
         .execute(
@@ -450,7 +462,7 @@ fn enrolled_family_executions_without_the_recorded_key_stay_in_the_duration_coho
         .sum();
     assert_eq!(
         (report.report.wall.coverage.measured, treatment),
-        (2, 2),
+        (1, 1),
         "groups={:?} exclusions={:?}",
         report
             .groups
@@ -669,4 +681,22 @@ fn historical_codex_family_matches_usage_report_after_driver_resolution() {
         arm(&outcomes, "treatment").outcomes.tokens_per_merged_family,
         Some(usage.overall.total_tokens as f64)
     );
+}
+
+#[test]
+fn large_duration_ledgers_count_off_stage_and_missing_review_members() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let f = family(&db, &product, "unassigned review", "claude", TREATED);
+    stamp_execution(&db, &f.first, 100, Some(140), "pr_review");
+    // No batch member means pre-merge review, rather than post-merge or supervisor.
+    let roots: Vec<String> = (0..256).map(|n| format!("ledger-root-{n}")).collect();
+    let refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+    for stage in ["post_merge_review", "review_supervisor", "review_guide"] {
+        let (records, off_stage) = db
+            .usage_duration_records_for_window(100, 101, false, Some("alpha"), Some(stage), &refs)
+            .unwrap();
+        assert!(records.duration_executions.is_empty(), "{stage}");
+        assert_eq!(off_stage, 1, "{stage}");
+    }
 }
