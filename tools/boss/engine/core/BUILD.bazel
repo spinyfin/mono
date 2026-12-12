@@ -24,7 +24,10 @@ runtime_libraries()
 
 rust_library(
     name = "engine_lib",
-    srcs = ["src/facade.rs"],
+    srcs = [
+        "bootstrap.rs",
+        "src/facade.rs",
+    ],
     crate_name = "boss_engine",
     crate_root = "src/facade.rs",
     edition = "2024",
@@ -37,6 +40,10 @@ rust_library(
     deps = [
         ":runtime",
         "//tools/boss/engine/app",
+        "//tools/boss/keychain",
+        "//tools/boss/trunk_auth",
+        "@mono_crates//:anyhow",
+        "@mono_crates//:libc",
     ],
 )
 
@@ -1175,19 +1182,21 @@ sh_test(
 
 # ── Native credential compile-input boundary ────────────────────────────────
 #
-# The GitHub tracker and runtime consume the lower-level credential-store
-# contract. Native keychain construction belongs to the app composition root,
-# so runtime, its test-support fixture, its unit-test
-# binary, and the tracker must not see //tools/boss/keychain in any compile
-# attribute. App must still reach it: that positive control proves native
+# GitHub, Trunk, runtime, and app consume the credential-store contract.
+# Native construction belongs to the facade, outside runtime's source glob.
+# Production, fixture, and unit-test compile inputs must exclude keychain.
+# The facade must still reach it: that positive control proves native
 # construction remains exercised rather than silently dropping credential
 # persistence. Runfiles `data` is deliberately not compile input; the test
 # walks the declared graph accordingly.
 genquery(
     name = "credential_compile_boundary_graph",
-    expression = "deps(set(//tools/boss/engine/core:runtime //tools/boss/engine/core:runtime_test_support //tools/boss/engine/core:engine_lib_test //tools/boss/github_tracker:github_tracker //tools/boss/github_tracker:github_tracker_test //tools/boss/engine/app:app //tools/boss/engine/app:app_test))",
+    expression = "deps(set(//tools/boss/engine/core:runtime //tools/boss/engine/core:runtime_test_support //tools/boss/engine/core:engine_lib_test //tools/boss/github_tracker:github_tracker //tools/boss/github_tracker:github_tracker_test //tools/boss/engine/app:app //tools/boss/engine/app:app_test //tools/boss/trunk_auth:trunk_auth //tools/boss/trunk_auth:trunk_auth_test //tools/boss/engine/core:engine_lib))",
     opts = ["--output=xml"],
     scope = [
+        ":engine_lib",
+        "//tools/boss/trunk_auth",
+        "//tools/boss/trunk_auth:trunk_auth_test",
         ":engine_lib_test",
         ":runtime",
         ":runtime_test_support",

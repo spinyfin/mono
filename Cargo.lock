@@ -722,9 +722,11 @@ dependencies = [
  "boss-engine-worker-bin",
  "boss-execution-contracts",
  "boss-host-execution",
+ "boss-keychain",
  "boss-log-files",
  "boss-protocol",
  "boss-tmux",
+ "boss-trunk-auth",
  "clap",
  "libc",
  "rusqlite",
@@ -754,6 +756,7 @@ dependencies = [
  "boss-ci-log-reader",
  "boss-command-runner",
  "boss-comment-anchor",
+ "boss-credential-store",
  "boss-dispatch-events",
  "boss-dispatch-reader",
  "boss-editorial",
@@ -790,7 +793,6 @@ dependencies = [
  "boss-gh-telemetry",
  "boss-github",
  "boss-http-retry",
- "boss-keychain",
  "boss-log-files",
  "boss-metrics",
  "boss-observation-contracts",
@@ -2385,7 +2387,7 @@ dependencies = [
 name = "boss-trunk-auth"
 version = "0.1.0"
 dependencies = [
- "boss-keychain",
+ "boss-credential-store",
  "boss-trunk-client",
  "thiserror 1.0.69",
 ]
