@@ -40,6 +40,7 @@ boss-engine-driver = { path = "../driver" }
 boss-engine-live-worker-state = { path = "../live-worker-state" }
 boss-engine-merge-poller = { path = "../merge-poller" }
 boss-engine-driver-quota = { path = "../driver-quota" }
+boss-engine-quota-calibration = { path = "../quota-calibration" }
 boss-engine-attachments = { path = "../attachments" }
 boss-engine-offsite-backup = { path = "../offsite-backup" }
 boss-engine-effort = { path = "../effort" }

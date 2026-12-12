@@ -206,6 +206,7 @@ fn background_read(request: &FrontendRequest) -> bool {
             | R::GetConflictResolution { .. }
             | R::GetCostWindowReport { .. }
             | R::GetExperimentOutcomes { .. }
+            | R::GetQuotaCalibration { .. }
             | R::GetIdea { .. }
             | R::GetSolComparisonReport { .. }
             | R::GetStuckReport { .. }

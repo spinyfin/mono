@@ -320,6 +320,12 @@ impl WorkDb {
                         resets_at_epoch_s: row.get(8)?,
                         resets_at_text: row.get(9)?,
                         source: row.get(10)?,
+                        // History stores each allowance's percentage only.
+                        // A provider's absolute plan figures are not kept
+                        // per reading, so a stored reading reads back
+                        // without them.
+                        used_amount: None,
+                        limit_amount: None,
                     },
                 ))
             })?;

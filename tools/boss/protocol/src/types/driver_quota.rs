@@ -109,6 +109,13 @@ pub struct DriverQuotaLimit {
     pub resets_at_epoch_s: Option<i64>,
     pub resets_at_text: Option<String>,
     pub source: String,
+    /// The provider's own absolute figures behind `used_percent`, in the
+    /// provider's unit, when it reports them (Kiro: plan credits). `None`
+    /// for a provider that reports a percentage only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_amount: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_amount: Option<f64>,
 }
 
 impl DriverQuotaLimit {

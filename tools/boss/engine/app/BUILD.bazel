@@ -40,6 +40,7 @@ APP_DEPS = [
     "//tools/boss/engine/metrics",
     "//tools/boss/engine/offsite-backup",
     "//tools/boss/engine/proposal-validation",
+    "//tools/boss/engine/quota-calibration",
     "//tools/boss/engine/recovery",
     "//tools/boss/engine/review-guide",
     "//tools/boss/engine/single-flight",

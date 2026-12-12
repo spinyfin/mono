@@ -765,6 +765,7 @@ dependencies = [
  "boss-engine-merge-poller",
  "boss-engine-offsite-backup",
  "boss-engine-proposal-validation",
+ "boss-engine-quota-calibration",
  "boss-engine-recovery",
  "boss-engine-recovery-fixtures",
  "boss-engine-runtime",
@@ -1293,6 +1294,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "boss-engine-quota-calibration"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "boss-protocol",
 ]
 
 [[package]]

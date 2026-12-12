@@ -485,6 +485,8 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         // Product design docs read the product's own repo, already accessible
         // through the worker's shell; this adds no authority over other repos.
         R::GetProductDesignDoc { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+        // Quota weights are a cost diagnostic, like the cost and usage reports.
+        R::GetQuotaCalibration { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::GetReviewDrivers => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::GetReviewGuideContent { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::GetReviewGuideSummary { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),

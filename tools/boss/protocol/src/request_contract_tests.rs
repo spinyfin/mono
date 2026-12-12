@@ -685,6 +685,7 @@ R::GetPrStatus { refresh, .. } => RequestContract::new(
             ProgressionAccess::Allow,
         ),
 R::GetProductDesignDoc { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::GetQuotaCalibration { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::GetReviewDrivers => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::GetReviewGuideContent { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::GetReviewGuideSummary { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),

@@ -2252,6 +2252,16 @@ fn tag_cases() -> Vec<TagCase> {
             },
             expected_tag: "driver_quota_usage_result",
         },
+        TagCase {
+            label: "QuotaCalibrationResult",
+            event: FrontendEvent::QuotaCalibrationResult {
+                report: crate::QuotaCalibrationReport::builder()
+                    .fitted_at_epoch_s(1000)
+                    .stored(true)
+                    .build(),
+            },
+            expected_tag: "quota_calibration_result",
+        },
     ]
 }
 
@@ -2443,6 +2453,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::SolComparisonReport { .. }
         | FrontendEvent::ExperimentOutcomesReport { .. }
         | FrontendEvent::DriverQuotaUsageResult { .. }
+        | FrontendEvent::QuotaCalibrationResult { .. }
         | FrontendEvent::DispatchStateResult { .. }
         | FrontendEvent::ExternalTrackerSyncStarted { .. }
         | FrontendEvent::CiRemediationsList { .. }

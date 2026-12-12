@@ -277,6 +277,15 @@ pub const REGISTRY: &[SettingSpec] = &[
     },
 ];
 
+/// Kiro plan credits per billing period. The engine normally takes the plan
+/// total from `kiro-cli`'s own usage report; this setting overrides it, and
+/// supplies it where no report can be read. `0` means not set.
+/// `kiro-cli` reports the plan's reset date but not when the period began,
+/// so the length of the window engine-recorded credits are summed over is a
+/// setting too.
+pub const KIRO_CREDIT_ALLOWANCE_SETTING: &str = "kiro.credit_allowance";
+pub const KIRO_BILLING_PERIOD_DAYS_SETTING: &str = "kiro.billing_period_days";
+
 /// Integer settings. Read with [`SettingsStore::get_int`]; applied at
 /// engine start (a restart picks up an edited file).
 ///
@@ -284,6 +293,20 @@ pub const REGISTRY: &[SettingSpec] = &[
 /// (`"host_load.retention_days" = 14`); the nested-table form
 /// (`[host_load]` / `retention_days = 14`) is accepted too.
 pub const INT_REGISTRY: &[IntSettingSpec] = &[
+    IntSettingSpec {
+        key: KIRO_CREDIT_ALLOWANCE_SETTING,
+        description: "Kiro plan credits per billing period, overriding the plan total kiro-cli reports. 0 means not set: the reported total is used, and the share reads \"allowance not set\" when there is none.",
+        default: 0,
+        min: 0,
+        max: 1_000_000_000,
+    },
+    IntSettingSpec {
+        key: KIRO_BILLING_PERIOD_DAYS_SETTING,
+        description: "Length in days of the trailing window over which engine-recorded Kiro credits are summed and compared with the plan allowance.",
+        default: 30,
+        min: 1,
+        max: 366,
+    },
     IntSettingSpec {
         key: "host_load.sample_interval_seconds",
         description: "Seconds between host-load samples (load average, CPU, memory, swap) recorded into the retained host_load_samples series.",

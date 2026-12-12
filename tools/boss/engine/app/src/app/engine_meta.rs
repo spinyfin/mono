@@ -945,7 +945,7 @@ pub(super) fn apply_quota_availability(server_state: &Arc<ServerState>, snapshot
     }
 }
 
-async fn load_quota_history(
+pub(super) async fn load_quota_history(
     work_db: &WorkDb,
     since_epoch_s: Option<i64>,
     until_epoch_s: Option<i64>,
@@ -976,6 +976,7 @@ impl boss_engine_driver_quota::QuotaSnapshotSink for WorkDbQuotaSink {
         if let Err(err) = self.db.driver_quota_insert(entry) {
             tracing::warn!(?err, driver = %entry.driver, "driver_quota: persist snapshot failed");
         }
+        super::quota_calibration::remember_kiro_plan(&self.db, entry);
     }
 }
 
@@ -989,7 +990,8 @@ pub(super) fn start_driver_quota_history(server_state: &Arc<ServerState>) -> tok
 
 /// 15-minute token-free quota sample plus retention prune. The flag is a
 /// kill switch for the sample; prune still runs so app-driven rows cannot
-/// grow without bound.
+/// grow without bound. Each tick also refits the quota weight calibration
+/// when the stored fit has gone stale.
 pub(super) fn spawn_driver_quota_sampler(server_state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
     boss_task_scope::spawn(async move {
         let mut interval = tokio::time::interval_at(
@@ -1017,6 +1019,10 @@ pub(super) fn spawn_driver_quota_sampler(server_state: Arc<ServerState>) -> toki
                 0
             };
             pass.finish(registry, items);
+            // After the sample, so a refit reads the reading just stored, and
+            // outside the pass so the sample's timing stays the sample's. Not
+            // gated on the flag: readings the app requests are fitted too.
+            super::quota_calibration::refresh_if_due(&server_state, now).await;
         }
     })
 }

@@ -67,6 +67,8 @@ pub fn parse_usage(report: &str) -> DriverQuotaOutcome {
                 .window(DriverQuotaWindow::Other { minutes: 0 })
                 .resets_at_text(reset)
                 .source(SOURCE)
+                .used_amount(used)
+                .limit_amount(total)
                 .build(),
         ],
         0,
@@ -99,6 +101,8 @@ mod tests {
         assert_eq!(reading.window, DriverQuotaWindow::Other { minutes: 0 });
         assert_eq!(reading.source, SOURCE);
         assert_eq!(reading.windows[0].label, "Plan credits (20.07 of 9326)");
+        assert_eq!(reading.windows[0].used_amount, Some(20.07));
+        assert_eq!(reading.windows[0].limit_amount, Some(9326.0));
         assert!(!reading.windows[0].applies_to_dispatch);
         assert!(reading.display_only_reason.is_some());
     }

@@ -25,6 +25,14 @@ pub(crate) enum CostCommand {
     Window(CostWindowArgs),
     /// Provider quota change over a window beside engine token totals for the same intervals.
     Quota(CostQuotaArgs),
+    /// Estimated quota weights: how many percentage points of each provider
+    /// quota window a million tokens of each class is fitted to consume, per
+    /// driver, with the sample counts, date range and fit quality behind each
+    /// figure. A driver whose weights are not well identified reads "not
+    /// calibrated" with the reasons. Also shows Kiro credits as a share of the
+    /// plan allowance. Estimates, not provider figures; pools are never added
+    /// across providers.
+    QuotaWeights(CostQuotaWeightsArgs),
     /// The highest-token-cost runs recorded in a time window, ranked
     /// descending. Excludes runs with no recorded tokens; for a full
     /// run-history listing (including unmeasured/zero-token runs and
@@ -164,6 +172,18 @@ pub(crate) struct CostWindowArgs {
     /// `boss cost task --usd`'s help for the pricing-table caveat.
     #[arg(long)]
     pub(crate) usd: bool,
+
+    /// Print report timestamps in UTC instead of this host's local time.
+    #[arg(long)]
+    pub(crate) utc: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct CostQuotaWeightsArgs {
+    /// Fit again from the recorded history for this read, instead of showing
+    /// the fit the engine last stored on its schedule. Stores nothing.
+    #[arg(long)]
+    pub(crate) recompute: bool,
 
     /// Print report timestamps in UTC instead of this host's local time.
     #[arg(long)]
@@ -411,6 +431,25 @@ pub(crate) async fn run_cost_command(command: CostCommand, ctx: &RunContext) -> 
             })
         }
         CostCommand::Quota(args) => run_cost_quota_command(&mut client, args, ctx).await,
+        CostCommand::QuotaWeights(args) => {
+            let response = client
+                .send_request(&FrontendRequest::GetQuotaCalibration {
+                    recompute: args.recompute,
+                })
+                .await
+                .map_err(CliError::internal)?;
+            let report = match response {
+                FrontendEvent::QuotaCalibrationResult { report } => report,
+                FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
+                    return Err(CliError::application(message));
+                }
+                other => return Err(unexpected_event("cost quota-weights", &other)),
+            };
+            let tz = resolve_display_tz(args.utc);
+            print_entity(ctx, &serde_json::json!({ "report": report }), || {
+                quota_weights::print_quota_weights(&report, &tz)
+            })
+        }
         CostCommand::Rows(args) => {
             let (since_epoch_s, until_epoch_s) = resolve_window(&args.since, args.until.as_deref())?;
             let response = client
@@ -2178,6 +2217,9 @@ use experiment_format::{family_outcome_line, token_first_readout_lines};
 
 #[path = "cost_experiment_health.rs"]
 mod experiment_health;
+
+#[path = "cost_quota_weights.rs"]
+mod quota_weights;
 
 #[cfg(test)]
 #[path = "cost_cmds_coordinator_tests.rs"]
