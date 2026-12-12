@@ -122,6 +122,8 @@
 mod kiro_credit_recovery;
 mod provider_requeue;
 
+pub use kiro_credit_recovery::CreditRecoveryThrottle;
+
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -175,8 +177,13 @@ pub trait WorkerNudger: Send + Sync {
     async fn nudge_worker(&self, run_id: &str, text: String) -> Result<(), String>;
 
     /// Resume a corroborated credit refusal through the driver's admission control.
-    async fn resume_credit_worker(&self, run_id: &str, text: String) -> Result<(), String> {
+    async fn resume_credit_worker(&self, run_id: &str, text: String, _interrupted: bool) -> Result<(), String> {
         self.nudge_worker(run_id, text).await
+    }
+
+    /// End a still-looping native turn so an in-place credit resume can admit.
+    async fn interrupt_credit_worker(&self, _run_id: &str) -> Result<(), String> {
+        Ok(())
     }
 
     /// Read the current visible pane for drivers whose interactive failures
@@ -281,6 +288,7 @@ pub struct RecoveryContext<'a> {
     pub reaper: &'a dyn TransientRecoveryReaper,
     pub cube_client: &'a dyn CubeClient,
     pub host_adapters: &'a dyn HostAdapterProvider,
+    pub throttle: &'a std::sync::Mutex<CreditRecoveryThrottle>,
 }
 
 /// Spawn a tokio task that runs [`run_one_pass`] forever at `interval`,
@@ -310,6 +318,7 @@ pub fn spawn_loop(
         // original execution ID (not the replacement), so stale entries
         // from completed/orphaned executions are harmless.
         let mut nudged_executions: HashSet<String> = HashSet::new();
+        let throttle = std::sync::Mutex::new(CreditRecoveryThrottle::default());
         let mut subscription_closed = false;
         loop {
             let now = boss_engine_utils::epoch_time::now_epoch_secs();
@@ -323,6 +332,7 @@ pub fn spawn_loop(
                 reaper: workers.reaper.as_ref(),
                 cube_client: workers.cube_client.as_ref(),
                 host_adapters: workers.host_adapters.as_ref(),
+                throttle: &throttle,
             };
             let outcome = run_one_pass(&cx, &mut nudged_executions, now).await;
             if outcome.has_activity() {
@@ -357,6 +367,7 @@ pub fn spawn_loop(
                                     reaper: workers.reaper.as_ref(),
                                     cube_client: workers.cube_client.as_ref(),
                                     host_adapters: workers.host_adapters.as_ref(),
+                                    throttle: &throttle,
                                 };
                                 let outcome = run_for_execution(&cx, &mut nudged_executions, now, &execution_id).await;
                                 if outcome.has_activity() {
@@ -1488,6 +1499,7 @@ mod tests {
         let sink = Arc::new(RecordingDispatchEventSink::new());
         let reaper = RecordingReaper::new();
         let cube = RecordingCube::default();
+        let throttle = std::sync::Mutex::new(CreditRecoveryThrottle::default());
         let cx = RecoveryContext {
             work_db: db,
             live_states: live,
@@ -1498,6 +1510,7 @@ mod tests {
             reaper: &reaper,
             cube_client: &cube,
             host_adapters: &StubHosts(None),
+            throttle: &throttle,
         };
         let outcome = run_one_pass(&cx, nudged, now()).await;
         let reaped = reaper.reaped_ids().await;
@@ -1810,6 +1823,7 @@ mod tests {
             observe_db: Some(db.clone()),
             ..RecordingCube::default()
         };
+        let throttle = std::sync::Mutex::new(CreditRecoveryThrottle::default());
         let cx = RecoveryContext {
             work_db: &db,
             live_states: &live,
@@ -1820,6 +1834,7 @@ mod tests {
             reaper: &reaper,
             cube_client: &cube,
             host_adapters: &hosts,
+            throttle: &throttle,
         };
         let outcome = run_one_pass(&cx, &mut HashSet::new(), now()).await;
         assert_eq!(outcome.resumed, usize::from(teardown == PaneReleaseOutcome::Reaped));
@@ -2033,6 +2048,7 @@ mod tests {
         let sink = Arc::new(RecordingDispatchEventSink::new());
         let reaper = RecordingReaper::reporting(PaneReleaseOutcome::Reaped);
         let cube = CancelOnRelease(db.clone());
+        let throttle = std::sync::Mutex::new(CreditRecoveryThrottle::default());
         let cx = RecoveryContext {
             work_db: &db,
             live_states: &live,
@@ -2043,6 +2059,7 @@ mod tests {
             reaper: &reaper,
             cube_client: &cube,
             host_adapters: &StubHosts(None),
+            throttle: &throttle,
         };
         let outcome = run_one_pass(&cx, &mut HashSet::new(), now()).await;
 
@@ -2669,6 +2686,7 @@ mod tests {
         let nudger = RecordingNudger::new();
         let reaper = RecordingReaper::new();
         let cube = RecordingCube::default();
+        let throttle = std::sync::Mutex::new(CreditRecoveryThrottle::default());
         let cx = RecoveryContext {
             work_db: &db,
             live_states: &live,
@@ -2679,6 +2697,7 @@ mod tests {
             reaper: &reaper,
             cube_client: &cube,
             host_adapters: &StubHosts(None),
+            throttle: &throttle,
         };
         let mut nudged = HashSet::new();
 
@@ -2705,6 +2724,7 @@ mod tests {
         let policy = RecoveryPolicy::default();
         let reaper = RecordingReaper::new();
         let cube = RecordingCube::default();
+        let throttle = std::sync::Mutex::new(CreditRecoveryThrottle::default());
         let cx = RecoveryContext {
             work_db: &db,
             live_states: &live,
@@ -2715,6 +2735,7 @@ mod tests {
             reaper: &reaper,
             cube_client: &cube,
             host_adapters: &StubHosts(None),
+            throttle: &throttle,
         };
         let mut nudged = HashSet::new();
 
@@ -2750,6 +2771,7 @@ mod tests {
         let policy = RecoveryPolicy::default();
         let reaper = RecordingReaper::new();
         let cube = RecordingCube::default();
+        let throttle = std::sync::Mutex::new(CreditRecoveryThrottle::default());
         let cx = RecoveryContext {
             work_db: &db,
             live_states: &live,
@@ -2763,6 +2785,7 @@ mod tests {
             reaper: &reaper,
             cube_client: &cube,
             host_adapters: &StubHosts(None),
+            throttle: &throttle,
         };
         let mut nudged = HashSet::new();
 

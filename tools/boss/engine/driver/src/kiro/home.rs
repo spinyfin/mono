@@ -126,6 +126,23 @@ pub fn kiro_home_for_run(run_id: &str) -> anyhow::Result<PathBuf> {
     Ok(kiro_run_container_for_run(run_id)?.join(KIRO_HOME_LEAF))
 }
 
+/// The current process log under `KIRO_HOME/logs`. KAS names each launch
+/// directory with a timestamp, so the lexicographic maximum is the latest.
+pub fn latest_kiro_log(home: &Path) -> std::io::Result<Option<PathBuf>> {
+    let logs = home.join("logs");
+    if !logs.is_dir() {
+        return Ok(None);
+    }
+    let mut latest: Option<PathBuf> = None;
+    for entry in fs::read_dir(logs)? {
+        let candidate = entry?.path().join("kiro.log");
+        if candidate.is_file() && latest.as_ref().is_none_or(|prev| candidate > *prev) {
+            latest = Some(candidate);
+        }
+    }
+    Ok(latest)
+}
+
 pub fn control_dir_for_run(run_id: &str) -> anyhow::Result<PathBuf> {
     Ok(kiro_run_container_for_run(run_id)?.join(CONTROL_LEAF))
 }

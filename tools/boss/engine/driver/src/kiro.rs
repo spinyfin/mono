@@ -99,7 +99,7 @@ pub(crate) use home::KIRO_HOMES_DIR_NAME;
 pub use home::{
     BOSS_WORKER_RULES_FILENAME, KIRO_AUTH_DIR_ENV, KIRO_HOMES_ENV_TEST_LOCK, KIRO_HOMES_ROOT_ENV, KiroRuntimeState,
     assert_kiro_home_safe_to_delete, control_dir_for_run, dump_dir_for_run, kiro_home_for_run, kiro_homes_root,
-    probe_credentials, process_home_for_run, provision_kiro_home_with_kind, reclaim_kiro_run,
+    latest_kiro_log, probe_credentials, process_home_for_run, provision_kiro_home_with_kind, reclaim_kiro_run,
 };
 pub use integrity::{
     AUTH_POLICY_FILENAME, FORWARDER_BINARY_FILENAME, HANDSHAKE_BLOCKED_SCREEN_TEXT, INTEGRITY_MANIFEST_FILENAME,
@@ -733,15 +733,7 @@ impl AgentDriver for KiroDriver {
 
     fn last_error_lines(&self, run_id: &str) -> Option<String> {
         let kiro_home = home::kiro_home_for_run(run_id).ok()?;
-        let logs_dir = kiro_home.join("logs");
-        let mut logs: Vec<PathBuf> = fs::read_dir(logs_dir)
-            .ok()?
-            .filter_map(Result::ok)
-            .map(|e| e.path().join("kiro.log"))
-            .filter(|p| p.is_file())
-            .collect();
-        logs.sort();
-        let latest = logs.last()?;
+        let latest = home::latest_kiro_log(&kiro_home).ok().flatten()?;
         let raw = fs::read_to_string(latest).ok()?;
         let cleaned = classify_error::strip_false_positive_auth_lines(&raw);
         let tail: Vec<&str> = cleaned

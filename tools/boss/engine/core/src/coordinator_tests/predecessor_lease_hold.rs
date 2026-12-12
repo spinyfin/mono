@@ -180,6 +180,7 @@ impl Stalled {
         let sink = Arc::new(RecordingDispatchEventSink::new());
         let policy = RecoveryPolicy::default();
         let reaper = FixedReaper(teardown);
+        let throttle = std::sync::Mutex::new(crate::transient_recovery::CreditRecoveryThrottle::default());
         let cx = RecoveryContext {
             work_db: self.db(),
             live_states: &live,
@@ -190,6 +191,7 @@ impl Stalled {
             reaper: &reaper,
             cube_client: self.cube.as_ref(),
             host_adapters: &NoHosts,
+            throttle: &throttle,
         };
         // These fixtures own empty workspaces; host processes cannot supply their evidence.
         let outcome = run_one_pass_with_occupancy(

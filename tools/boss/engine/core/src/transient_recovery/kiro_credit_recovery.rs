@@ -2,11 +2,23 @@
 
 use super::*;
 use crate::driver::kiro::credit_rate_limit::{from_pane, is_credit_rate_limit};
+use crate::driver::kiro::retry_log::{self, RetryEvidence};
 use crate::driver::{ProviderLimitKind, ProviderLimitSignal};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 const BACKOFF_SECS: i64 = 5 * 60;
 const RESUME_GRACE_SECS: i64 = 60;
+/// Longer than [`super::DEFAULT_INTERVAL`] so a regular sweep is not always due.
+const IO_THROTTLE_SECS: i64 = 5 * 60;
+const IO_THROTTLE_CAP: usize = 128;
+
+/// Per-execution log and pane-capture timestamps owned by the sweep loop.
+#[derive(Debug, Default)]
+pub struct CreditRecoveryThrottle {
+    capture: BTreeMap<String, i64>,
+    log: BTreeMap<String, i64>,
+}
 
 /// Persist before delivery so restart never repeatedly injects the same retry.
 #[derive(Serialize, Deserialize, bon::Builder)]
@@ -20,6 +32,10 @@ struct Recovery {
     recovered: bool,
     #[serde(default)]
     requeue_at: Option<i64>,
+    #[serde(default)]
+    latest_failure_at: Option<String>,
+    #[serde(default)]
+    evidence_disappeared: bool,
 }
 
 fn progress(lines: &[Value]) -> String {
@@ -72,11 +88,15 @@ pub(super) async fn recover(
     };
     // Structured, flagged provider errors take precedence. Pane matching is
     // only a fallback when the native tail supplies no error at all.
-    let retry_evidence = crate::driver::kiro::retry_log::for_run(&execution.id, &inspection.lines);
-    let evidence = if retry_evidence.is_some() {
-        retry_evidence
-    } else {
-        match inspection.trailing_error.as_deref() {
+    let retry = {
+        let mut throttle = cx.throttle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        retry_look(&execution.id, &inspection.lines, recovery.as_ref(), now, &mut throttle)
+    };
+    let mut pane_absent = false;
+    let evidence = match retry {
+        RetryLook::Hit(hit) => Some((hit.evidence, hit.identity, hit.latest_failure_at)),
+        RetryLook::Skipped if !should_inspect(state.activity) => None,
+        RetryLook::Miss | RetryLook::Skipped => match inspection.trailing_error.as_deref() {
             Some(error) if is_credit_rate_limit(error) => {
                 let idle = should_inspect(state.activity)
                     || cx
@@ -96,25 +116,33 @@ pub(super) async fn recover(
                     .find(|line| line["isApiErrorMessage"] == true)
                     .map(Value::to_string)
                     .unwrap_or_else(|| error.to_owned());
-                Some((error.to_owned(), identity))
+                Some((error.to_owned(), identity, String::new()))
             }
             Some(_) => None,
-            None if !should_inspect(state.activity) && !capture_due(&execution.id, now) => None,
+            None if !should_inspect(state.activity) && !pane_capture_due(cx.throttle, &execution.id, now) => None,
             None => cx
                 .nudger
                 .capture_worker(&execution.id)
                 .await
                 .ok()
-                .and_then(|text| from_pane(&text))
-                .map(|text| (text.clone(), text)),
-        }
+                .and_then(|text| {
+                    let refusal = from_pane(&text);
+                    pane_absent = refusal.is_none();
+                    refusal
+                })
+                .map(|text| (text.clone(), text, String::new())),
+        },
     };
-    let same_observation = |previous: &Recovery, message: &str, identity: &str| {
+    let same_identity = |previous: &Recovery, message: &str, identity: &str| {
         identity == previous.identity
             || (inspection.trailing_error.is_none()
                 && !identity.starts_with("kiro-retry-turn:")
                 && message == previous.evidence)
     };
+    if pane_absent && let Some(previous) = recovery.as_mut() {
+        previous.evidence_disappeared = true;
+        cx.work_db.set_metadata(&key, &serde_json::to_string(previous)?)?;
+    }
     if let Some(previous) = recovery.as_mut()
         && !previous.recovered
         && !watermark.is_empty()
@@ -122,19 +150,29 @@ pub(super) async fn recover(
         && inspection.trailing_error.is_none()
         && evidence
             .as_ref()
-            .is_none_or(|(message, identity)| same_observation(previous, message, identity))
+            .is_none_or(|(message, identity, _)| same_identity(previous, message, identity))
     {
         previous.recovered = true;
+        previous.progress = watermark.clone();
         cx.work_db.set_metadata(&key, &serde_json::to_string(previous)?)?;
+        if let Err(error) = cx.work_db.clear_live_provider_refusal("kiro", &execution.id) {
+            tracing::warn!(execution_id = execution.id, %error, "could not clear Kiro live refusal after self-recovery");
+        }
     }
-    if let Some((evidence, identity)) = evidence
-        && recovery
-            .as_ref()
-            .is_none_or(|previous| !same_observation(previous, &evidence, &identity))
+    if let Some((evidence, identity, latest_failure_at)) = evidence
+        && recovery.as_ref().is_none_or(|previous| {
+            !same_identity(previous, &evidence, &identity)
+                || (previous.recovered
+                    && (previous.progress != watermark
+                        || previous.evidence_disappeared
+                        || (!latest_failure_at.is_empty()
+                            && previous
+                                .latest_failure_at
+                                .as_deref()
+                                .is_none_or(|at| latest_failure_at.as_str() > at))))
+        })
     {
-        let signal = driver
-            .extract_provider_limit(&evidence, now)
-            .expect("credit rate limit is classified");
+        let signal = classified_limit(driver.as_ref(), &evidence, now);
         let retry_at = signal
             .reset_epoch_s
             .or_else(|| {
@@ -160,8 +198,10 @@ pub(super) async fn recover(
                 .evidence(evidence)
                 .identity(identity)
                 .retry_at(retry_at)
-                .progress(watermark)
+                .progress(watermark.clone())
                 .recovered(false)
+                .evidence_disappeared(false)
+                .maybe_latest_failure_at((!latest_failure_at.is_empty()).then_some(latest_failure_at))
                 .build(),
         );
         cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
@@ -175,6 +215,22 @@ pub(super) async fn recover(
     if now < recovery.retry_at {
         return Ok(true);
     }
+    if recovery.resume_at.is_none()
+        && recovery.identity.starts_with("kiro-retry-turn:")
+        && !retry_loop_still_live(&execution.id, &inspection.lines, &recovery)
+    {
+        recovery.recovered = true;
+        recovery.progress = watermark;
+        cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
+        if let Err(error) = cx.work_db.clear_live_provider_refusal("kiro", &execution.id) {
+            tracing::warn!(execution_id = execution.id, %error, "could not clear Kiro live refusal after silent retry recovered");
+        }
+        tracing::info!(
+            execution_id = execution.id,
+            "Kiro silent retry loop ended before the deadline; skipping reap"
+        );
+        return Ok(true);
+    }
     if let Some(resumed) = recovery.resume_at {
         if now < resumed + RESUME_GRACE_SECS {
             return Ok(true);
@@ -182,8 +238,19 @@ pub(super) async fn recover(
     } else {
         recovery.resume_at = Some(now);
         cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
+        let interrupted = if recovery.identity.starts_with("kiro-retry-turn:") {
+            match cx.nudger.interrupt_credit_worker(&execution.id).await {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(execution_id = execution.id, %error, "Kiro silent retry interrupt failed; trying in-place resume");
+                    false
+                }
+            }
+        } else {
+            false
+        };
         match cx.nudger.resume_credit_worker(&execution.id,
-            "The Kiro credit-rate backoff has elapsed. Continue your unfinished task in this session, retrying the interrupted step.".into()).await {
+            "The Kiro credit-rate backoff has elapsed. Continue your unfinished task in this session, retrying the interrupted step.".into(), interrupted).await {
             Ok(()) => {
                 outcome.nudged += 1;
                 tracing::info!(execution_id = execution.id, "Kiro credit-rate backoff elapsed; resume sent in place");
@@ -211,21 +278,90 @@ pub(super) async fn recover(
     Ok(true)
 }
 
-// The missing-Stop fallback must sample Working panes, but never capture them
-// on every sweep. Restarting the engine may take one additional sample.
-fn capture_due(id: &str, now: i64) -> bool {
-    static LAST: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<String, i64>>> =
-        std::sync::OnceLock::new();
-    let mut last = LAST
-        .get_or_init(Default::default)
-        .lock()
-        .expect("capture throttle poisoned");
-    if last.get(id).is_some_and(|previous| now < previous + 60) {
-        return false;
-    }
-    if last.len() >= 128 && !last.contains_key(id) {
-        last.pop_first();
-    }
-    last.insert(id.to_owned(), now);
-    true
+enum RetryLook {
+    Hit(RetryEvidence),
+    Miss,
+    Skipped,
 }
+
+fn retry_look(
+    execution_id: &str,
+    lines: &[Value],
+    recovery: Option<&Recovery>,
+    now: i64,
+    throttle: &mut CreditRecoveryThrottle,
+) -> RetryLook {
+    if !retry_log::open_turn(lines) {
+        return RetryLook::Miss;
+    }
+    let deadline = recovery.is_some_and(|previous| {
+        !previous.recovered && now >= previous.retry_at && previous.identity.starts_with("kiro-retry-turn:")
+    });
+    if !deadline && !throttle.log_due(execution_id, now) {
+        return RetryLook::Skipped;
+    }
+    retry_log::for_run(execution_id, lines)
+        .map(RetryLook::Hit)
+        .unwrap_or(RetryLook::Miss)
+}
+
+fn retry_loop_still_live(execution_id: &str, lines: &[Value], recovery: &Recovery) -> bool {
+    let Some(current) = retry_log::for_run(execution_id, lines) else {
+        return false;
+    };
+    match recovery.latest_failure_at.as_deref().filter(|at| !at.is_empty()) {
+        Some(detected) => current.latest_failure_at.as_str() > detected,
+        None => true,
+    }
+}
+
+fn pane_capture_due(throttle: &std::sync::Mutex<CreditRecoveryThrottle>, id: &str, now: i64) -> bool {
+    let mut throttle = throttle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    throttle.capture_due(id, now)
+}
+
+fn classified_limit(driver: &dyn crate::driver::AgentDriver, evidence: &str, now: i64) -> ProviderLimitSignal {
+    driver.extract_provider_limit(evidence, now).unwrap_or_else(|| {
+        tracing::warn!(
+            evidence,
+            "Kiro credit-rate evidence was not classified; using default backoff"
+        );
+        ProviderLimitSignal {
+            kind: ProviderLimitKind::RateLimit,
+            provider_message: evidence.to_owned(),
+            reset_epoch_s: Some(now + BACKOFF_SECS),
+            retry_after_secs: Some(BACKOFF_SECS as u64),
+        }
+    })
+}
+
+impl CreditRecoveryThrottle {
+    fn due(map: &mut BTreeMap<String, i64>, id: &str, now: i64) -> bool {
+        if map.get(id).is_some_and(|previous| now < previous + IO_THROTTLE_SECS) {
+            return false;
+        }
+        if map.len() >= IO_THROTTLE_CAP
+            && !map.contains_key(id)
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, timestamp)| *timestamp)
+                .map(|(key, _)| key.clone())
+        {
+            map.remove(&oldest);
+        }
+        map.insert(id.to_owned(), now);
+        true
+    }
+
+    fn capture_due(&mut self, id: &str, now: i64) -> bool {
+        Self::due(&mut self.capture, id, now)
+    }
+
+    fn log_due(&mut self, id: &str, now: i64) -> bool {
+        Self::due(&mut self.log, id, now)
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/credit_recovery_helpers.rs"]
+mod helper_tests;

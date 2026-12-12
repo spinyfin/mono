@@ -3,19 +3,36 @@ use serde_json::Value;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+const CREDIT_RATE_REASON: &str = "CREDIT_CONSUMPTION_RATE_EXCEEDED";
+
+/// Structured retry-loop evidence from the current open native turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryEvidence {
+    pub evidence: String,
+    pub identity: String,
+    pub latest_failure_at: String,
+}
+
+/// True when the transcript tail still has an open native turn.
+pub fn open_turn(lines: &[Value]) -> bool {
+    lines
+        .iter()
+        .rev()
+        .find(|line| line["turnId"].is_string())
+        .is_some_and(|boundary| boundary["subtype"] != "turn_end")
+}
+
 /// Read a bounded tail of the latest process log under the private run home.
-pub fn for_run(run: &str, lines: &[Value]) -> Option<(String, String)> {
+pub fn for_run(run: &str, lines: &[Value]) -> Option<RetryEvidence> {
+    if !open_turn(lines) {
+        return None;
+    }
     let home = super::kiro_home_for_run(run).ok()?;
     from_home(&home, lines)
 }
 
-fn from_home(home: &Path, lines: &[Value]) -> Option<(String, String)> {
-    let path = std::fs::read_dir(home.join("logs"))
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path().join("kiro.log"))
-        .filter(|path| path.is_file())
-        .max()?;
+fn from_home(home: &Path, lines: &[Value]) -> Option<RetryEvidence> {
+    let path = super::home::latest_kiro_log(home).ok().flatten()?;
     let mut file = std::fs::File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
     let start = length.saturating_sub(512 * 1024);
@@ -36,12 +53,16 @@ fn event(row: &Value) -> Option<(&str, Value)> {
     Some((name, serde_json::from_str(fields).ok()?))
 }
 
-fn from_log(text: &str, lines: &[Value]) -> Option<(String, String)> {
-    let boundary = lines.iter().rev().find(|line| line["turnId"].is_string())?;
-    if boundary["subtype"] == "turn_end" {
+fn credit_rate_http_error(fields: &Value) -> bool {
+    // A bare 429 is ordinary throttling, not evidence of a provider-wide credit hold.
+    fields["reason"].as_str() == Some(CREDIT_RATE_REASON)
+}
+
+fn from_log(text: &str, lines: &[Value]) -> Option<RetryEvidence> {
+    if !open_turn(lines) {
         return None;
     }
-    let turn = boundary["turnId"].as_str()?;
+    let turn = lines.iter().rev().find_map(|line| line["turnId"].as_str())?;
     let since = lines.iter().rev().find_map(|line| {
         (line["isApiErrorMessage"] != true
             && (line["type"] == "assistant" || line["type"] == "tool_result" || line["subtype"] == "turn_start"))
@@ -50,6 +71,9 @@ fn from_log(text: &str, lines: &[Value]) -> Option<(String, String)> {
     });
     let mut failures = 0;
     let mut hint = None;
+    let mut latest_failure_at = String::new();
+    let mut reason = None;
+    let mut status = None;
     for line in text.lines() {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -70,11 +94,18 @@ fn from_log(text: &str, lines: &[Value]) -> Option<(String, String)> {
         }
         let Some((name, fields)) = event(&row) else { continue };
         match name {
-            "q.create_response.http_error"
-                if fields["statusCode"] == 429 || fields["reason"] == "CREDIT_CONSUMPTION_RATE_EXCEEDED" =>
-            {
+            "q.create_response.http_error" if credit_rate_http_error(&fields) => {
                 failures += 1;
-                hint = fields["retryAfterHintMs"].as_u64();
+                hint = fields["retryAfterHintMs"].as_u64().or(hint);
+                if let Some(code) = fields["statusCode"].as_u64() {
+                    status = Some(code);
+                }
+                if let Some(text) = fields["reason"].as_str() {
+                    reason = Some(text.to_owned());
+                }
+                if let Some(at) = row["timestamp"].as_str() {
+                    latest_failure_at = at.to_owned();
+                }
             }
             "q-client-retry.retry-after-hint.applied" if failures > 0 => {
                 hint = fields["retryAfterHintMs"]
@@ -88,14 +119,20 @@ fn from_log(text: &str, lines: &[Value]) -> Option<(String, String)> {
     if failures < 2 {
         return None;
     }
-    let mut evidence = "CREDIT_CONSUMPTION_RATE_EXCEEDED (repeated structured Kiro HTTP 429 retries)".to_owned();
+    let mut evidence = match (reason.as_deref(), status) {
+        (Some(reason), Some(status)) => format!("{reason} (repeated structured Kiro HTTP {status} retries)"),
+        (Some(reason), None) => format!("{reason} (repeated structured Kiro HTTP 429 retries)"),
+        (None, Some(status)) => format!("HTTP {status} (repeated structured Kiro retries)"),
+        (None, None) => "HTTP 429 (repeated structured Kiro retries)".to_owned(),
+    };
     if let Some(ms) = hint {
         evidence.push_str(&format!(" retryAfterHintMs: {ms}"));
     }
-    Some((
+    Some(RetryEvidence {
         evidence,
-        format!("kiro-retry-turn:{turn}:{}", since.unwrap_or_default()),
-    ))
+        identity: format!("kiro-retry-turn:{turn}:{}", since.unwrap_or_default()),
+        latest_failure_at,
+    })
 }
 
 #[cfg(test)]
@@ -106,28 +143,32 @@ mod tests {
     #[test]
     fn repeated_structured_retries_require_the_current_open_turn() {
         let lines = vec![json!({"subtype":"turn_start", "turnId":"current", "timestamp":"2026-12-11T09:00:00Z"})];
-        let error = json!({"turnId":"current", "timestamp":"2026-12-11T09:14:52Z", "message":r#"q.create_response.http_error {"statusCode":429,"attempt":2}"#}).to_string();
+        let error = json!({"turnId":"current", "timestamp":"2026-12-11T09:14:52Z", "message":r#"q.create_response.http_error {"statusCode":429,"reason":"CREDIT_CONSUMPTION_RATE_EXCEEDED","attempt":2}"#}).to_string();
         let hint = json!({"turnId":"current", "timestamp":"2026-12-11T09:14:57Z", "message":r#"q-client-retry.retry-after-hint.applied {"rawHintMs":3600000}"#});
         assert!(from_log(&error, &lines).is_none());
         let log = format!("{error}\n{error}\n{hint}\n{{partial");
-        assert!(from_log(&log, &lines).unwrap().0.contains("retryAfterHintMs: 3600000"));
+        let found = from_log(&log, &lines).unwrap();
+        assert!(found.evidence.contains("HTTP 429"));
+        assert!(found.evidence.contains("retryAfterHintMs: 3600000"));
+        assert!(found.evidence.contains(CREDIT_RATE_REASON));
         for log in [
             log.replace("current", "old"),
-            log.replace("429", "503"),
-            log.replace("statusCode", "quotedStatusCode"),
+            log.replace(CREDIT_RATE_REASON, "THROTTLING"),
+            log.replace(CREDIT_RATE_REASON, ""),
         ] {
             assert!(from_log(&log, &lines).is_none());
         }
         let structured = [
-            json!({"turnId":"current", "timestamp":"2026-12-11T09:14:52Z", "event":"q.create_response.http_error", "reason":"CREDIT_CONSUMPTION_RATE_EXCEEDED", "retryAfterHintMs":300000}),
-            json!({"turnId":"current", "timestamp":"2026-12-11T09:14:53Z", "event":"q.create_response.http_error", "reason":"CREDIT_CONSUMPTION_RATE_EXCEEDED", "retryAfterHintMs":300000}),
+            json!({"turnId":"current", "timestamp":"2026-12-11T09:14:52Z", "event":"q.create_response.http_error", "reason":"CREDIT_CONSUMPTION_RATE_EXCEEDED", "statusCode":429, "retryAfterHintMs":300000}),
+            json!({"turnId":"current", "timestamp":"2026-12-11T09:14:53Z", "event":"q.create_response.http_error", "reason":"CREDIT_CONSUMPTION_RATE_EXCEEDED", "statusCode":429, "retryAfterHintMs":300000}),
         ].map(|row| row.to_string()).join("\n");
-        assert!(
-            from_log(&structured, &lines)
-                .unwrap()
-                .0
-                .contains("retryAfterHintMs: 300000")
-        );
+        let found = from_log(&structured, &lines).unwrap();
+        assert!(found.evidence.contains(CREDIT_RATE_REASON));
+        assert!(found.evidence.contains("HTTP 429"));
+        assert!(found.evidence.contains("retryAfterHintMs: 300000"));
+        assert_eq!(found.latest_failure_at, "2026-12-11T09:14:53Z");
+        let other_reason = json!({"turnId":"current", "timestamp":"2026-12-11T09:14:52Z", "message":r#"q.create_response.http_error {"statusCode":429,"reason":"THROTTLING"}"#}).to_string();
+        assert!(from_log(&format!("{other_reason}\n{other_reason}\n"), &lines).is_none());
         let quoted = log.replace("q.create_response.http_error", "quoted.q.create_response.http_error");
         assert!(from_log(&quoted, &lines).is_none());
         let mut closed = lines.clone();
@@ -136,8 +177,26 @@ mod tests {
         let tail_without_start =
             vec![json!({"type":"assistant", "turnId":"current", "timestamp":"2026-12-11T09:00:00Z"})];
         assert!(from_log(&log, &tail_without_start).is_some());
+        assert!(open_turn(&lines));
         let mut progressed = lines;
         progressed.push(json!({"type":"assistant", "timestamp":"2026-12-11T09:15:00Z"}));
         assert!(from_log(&log, &progressed).is_none());
+    }
+
+    #[test]
+    fn latest_kiro_log_picks_the_lexicographic_maximum() {
+        let root = tempfile::TempDir::new().unwrap();
+        let logs = root.path().join("logs");
+        std::fs::create_dir_all(logs.join("20261211T000000-1")).unwrap();
+        std::fs::create_dir_all(logs.join("20261211T000001-1")).unwrap();
+        std::fs::write(logs.join("20261211T000000-1/kiro.log"), "old").unwrap();
+        std::fs::write(logs.join("20261211T000001-1/kiro.log"), "new").unwrap();
+        let latest = super::super::home::latest_kiro_log(root.path()).unwrap().unwrap();
+        assert_eq!(latest, logs.join("20261211T000001-1/kiro.log"));
+        assert!(
+            super::super::home::latest_kiro_log(&root.path().join("missing"))
+                .unwrap()
+                .is_none()
+        );
     }
 }
