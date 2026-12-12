@@ -1,5 +1,7 @@
 # Coordinator chat parity evidence and operator runbook
 
+**Follow-up, 2026-12-12 UTC:** the [live turn-end comparison](coordinator-chat-turn-end-live.md) adds a scripted isolated-app driver and reports thirty real turns plus six registered comparison screenshots. The persistent hidden-reply symptom did not reproduce on either observer version. The report below remains the historical eleven-item parity assessment.
+
 - **Date:** 2026-12-03
 - **Status:** Acceptance incomplete; keep the terminal backend as the default.
 - **Source baseline:** `13d5b090e1275a68403774f3f3e79831384164ec` (`main`, bundled adapter).

@@ -62,6 +62,26 @@ ANTHROPIC_API_KEY=... bazel run //tools/boss/engine/core:engine -- --socket-path
 BOSS_ENGINE_AUTOSTART=0 BOSS_SOCKET_PATH=/tmp/boss-dev-engine.sock bazel run //tools/boss/app-macos:Boss
 ```
 
+## Live coordinator turn-end capture
+
+`scripts/coordinator-chat-live-capture.py` starts a fresh isolated engine and drives the real chat composer binding through `ContentView`, including its nested chat hosting view. It uses the bundled agent host and ACP adapter with the normal Claude login (or `CLAUDE_CODE_OAUTH_TOKEN`). It never launches the installed Boss app. Native chat is enabled only in the temporary engine. The default three messages request harmless prose and one read of the isolated coordinator's instructions; no work items are created.
+
+Build the capture artifacts with Bazel, extract the bundle, and run the driver (replace the absolute checkout and output paths):
+
+```sh
+bazel build --remote_download_outputs=toplevel //tools/boss/app-macos:Boss
+bazel cquery //tools/boss/app-macos:Boss --output=files
+# Use the reported Boss.zip path (the app uses a macOS configuration transition).
+ditto -x -k /absolute/checkout/bazel-out/CONFIG/bin/tools/boss/app-macos/Boss.zip /tmp/boss-live-bundle
+python3 /absolute/checkout/tools/boss/app-macos/scripts/coordinator-chat-live-capture.py /tmp/boss-live-bundle/Boss.app /tmp/live-chat.png
+```
+
+The launcher prints the private log/state directory and shuts down its engine and tmux server when the app exits. `--claude /absolute/path` selects the Claude executable; `--model sonnet` selects the real coordinator model. `--prompts /absolute/messages.json` accepts a nonempty JSON array of messages when investigating another conversation shape. Prompts are sent sequentially after real human turn boundaries. A permission request, backend failure, generation change, missing turn boundary, or reply left below the viewport fails the run rather than being counted as a pass.
+
+The app's opt-in mode is `--capture-reveal-state=coordinator-chat-live --capture-to /tmp/live-chat.png`, with an explicit non-production `BOSS_SOCKET_PATH` and `BOSS_ENGINE_AUTOSTART=0`. Use the launcher to prepare that engine before connecting. It captures a streaming frame when one is observed above 500 bytes, and each settled completed turn, in separate PNGs. The final PNG has a `.json` sidecar containing sequence numbers, activity phases, and actual document/viewport geometry, including frame notifications between samples. Geometry is measured before capture forces layout. Stability means unchanged observed geometry for 500 ms after the turn boundary; it does not mean an arbitrary screenshot delay. Each wait has a 180-second deadline.
+
+The window is never ordered front. This exercises the real engine, login, streaming, composer send action, and view hierarchy, but does not exercise physical keyboard input or visible-window scheduling. No fixture rows or artificial document shrink are inserted. A passing run establishes only what its measurements show; identical before/after captures do not reproduce a regression. Read screenshots back and attach them using the evidence instructions below. Keep private journals and prompts out of public evidence unless reviewed for sensitive content.
+
 ## Agent capture (isolated UI screenshot)
 
 Workers can screenshot the real Boss UI from a quiet isolated instance.

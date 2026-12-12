@@ -13,7 +13,9 @@ final class BossAppModels: ObservableObject {
     }
 
     convenience init() {
-        if BossTooltipCapture.enabled {
+        if BossCoordinatorChatLiveCapture.enabled {
+            self.init(chat: BossCoordinatorChatLiveCapture.model)
+        } else if BossTooltipCapture.enabled {
             self.init(chat: BossTooltipCapture.model)
         } else if BossMetricsCapture.enabled {
             self.init(chat: BossMetricsCapture.model)
