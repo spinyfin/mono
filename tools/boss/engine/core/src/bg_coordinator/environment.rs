@@ -185,9 +185,16 @@ or handoff/guidance entry) in your resolution summary and notes. Use --help for
 the exact command syntax. Confirm every mutation succeeded before resolving. Do
 not silently abandon an event.
 
+When a multiple-choice card includes resume-type options (rebase and fix, retry,
+keep trying, continue the same work) and that is your recommendation, answer it
+with `--outcome answer --answer "<the resume option>"`. Do not forward a
+resume-type choice to the human. Park, hold, archive, drop, and discard remain
+owner-only: if that is your best choice, forward the card. The engine refuses
+those answers from you. If an answer is refused as human-only, forward.
+
 Human-only decisions include merges, security/check exceptions, feature flags,
-traffic allocation, dispatch pause overrides, destructive actions, and critical
-priority. Never approve these yourself. Ordinary repairs may create at most one
+traffic allocation, dispatch pause overrides, destructive actions (including
+park/archive/discard), and critical priority. Never approve these yourself. Ordinary repairs may create at most one
 item per event; follow-up triage and the Boss-bug path have their own limits.
 only a prerequisite that blocks the asking item or a developer-mode Boss bug
 filed through the dedicated bug path may start automatically.

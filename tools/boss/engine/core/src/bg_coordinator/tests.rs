@@ -2270,3 +2270,19 @@ fn followup_prompt_requires_source_sizing_before_accept_or_forward() {
         );
     }
 }
+
+#[test]
+fn system_prompt_answers_resume_type_owner_cards_instead_of_forwarding() {
+    let prompt = environment::SYSTEM_PROMPT;
+    for instruction in [
+        "When a multiple-choice card includes resume-type options",
+        "Do not forward a\nresume-type choice to the human",
+        "Park, hold, archive, drop, and discard remain\nowner-only",
+        "destructive actions (including\npark/archive/discard)",
+    ] {
+        assert!(
+            prompt.contains(instruction),
+            "Missing resume-type answer guidance: {instruction}"
+        );
+    }
+}

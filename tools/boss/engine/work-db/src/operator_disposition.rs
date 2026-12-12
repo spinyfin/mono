@@ -231,6 +231,10 @@ pub(crate) struct ExecutableChoice<'a> {
     pub now: &'a str,
     pub answered_at: &'a chrono::DateTime<chrono::Utc>,
     pub suppress_start: bool,
+    /// When true (background coordinator answer), continuations queue under
+    /// ordinary dispatch admission and do not inherit force-launch lineage.
+    #[builder(default)]
+    pub background_admission: bool,
     pub attribution: crate::task_status_audit::WriteAttribution<'a>,
 }
 
@@ -291,7 +295,9 @@ pub(crate) fn is_executable_choice_disposition(disposition: Option<ChoiceDisposi
 
 /// Perform the engine action named by an owner-executable disposition, then
 /// resume/dispatch the asking item. Agent undepend repeat-refusal does not
-/// apply: an explicit human answer is the authority that removes the edge.
+/// apply: an explicit owner answer is the authority that removes the edge.
+/// The background coordinator may execute `restart` and `retry_ci` under its
+/// own actor; `remove_dependency` and `archive_revision` stay owner-only.
 pub(crate) fn apply_executable_choice_in_tx(
     tx: &Transaction<'_>,
     pending: &mut PendingEvents,
@@ -304,17 +310,30 @@ pub(crate) fn apply_executable_choice_in_tx(
         choice,
         now,
         suppress_start,
+        background_admission,
         attribution,
         ..
     } = request;
-    anyhow::ensure!(
-        attribution.actor == LAST_STATUS_ACTOR_HUMAN,
-        "only the owner can choose an executable item disposition"
-    );
     let Some(option) = question.answer_type.choice_option(choice) else {
         anyhow::bail!("`{choice}` is not an offered answer for this question");
     };
-    let restart = RestartOptions::new(now, suppress_start).with_ordinary_start();
+    if attribution.actor == crate::gatekeeper_guard::ACTOR {
+        anyhow::ensure!(
+            matches!(
+                option.disposition,
+                ChoiceDisposition::Restart | ChoiceDisposition::RetryCi
+            ),
+            "background coordinator can only execute restart and retry_ci"
+        );
+    } else {
+        anyhow::ensure!(
+            attribution.actor == LAST_STATUS_ACTOR_HUMAN,
+            "only the owner can choose an executable item disposition"
+        );
+    }
+    let restart = RestartOptions::new(now, suppress_start)
+        .with_background_admission(background_admission)
+        .with_ordinary_start();
     match option.disposition {
         ChoiceDisposition::RemoveDependency => {
             let target = option.target.as_deref().filter(|id| !id.is_empty()).ok_or_else(|| {

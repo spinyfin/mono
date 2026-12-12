@@ -1916,6 +1916,31 @@ impl ChoiceDisposition {
     pub const fn requires_target(self) -> bool {
         matches!(self, Self::RemoveDependency | Self::ArchiveRevision)
     }
+
+    /// Effect of answering with this disposition, taken from the variant
+    /// itself rather than from the option's label text.
+    pub const fn effect(self) -> ChoiceDispositionEffect {
+        match self {
+            Self::Resume | Self::Restart | Self::RetryCi => ChoiceDispositionEffect::Resume,
+            Self::Park
+            | Self::Archive
+            | Self::ArchiveRevision
+            | Self::ForceMerge
+            | Self::RewriteOntoBase
+            | Self::RemoveDependency => ChoiceDispositionEffect::OwnerOnly,
+        }
+    }
+}
+
+/// What answering a [`ChoiceDisposition`] does to the work, independent of
+/// the button label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChoiceDispositionEffect {
+    /// Continue or retry the same work (rebase and fix, retry, keep going).
+    Resume,
+    /// Park, archive, discard, or drop a recorded dependency. The background
+    /// coordinator may not pick these.
+    OwnerOnly,
 }
 
 impl std::fmt::Display for ChoiceDisposition {

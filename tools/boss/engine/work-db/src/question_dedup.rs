@@ -878,6 +878,7 @@ pub(super) fn apply_item_answer_in_tx(
         now: ctx.now,
         answered_at: &ctx.answered_at,
         suppress_start,
+        background_admission: ctx.background_admission,
         attribution,
     };
     let raise_answer = match ctx.chosen {
@@ -1233,6 +1234,10 @@ pub(super) fn apply_item_answer_in_tx(
                 &question.question,
                 choice_disposition,
             )?;
+            // Human `--no-autostart` must still restore a parked conflict
+            // revision. Background-coordinator answers set suppress_start
+            // via `background_admission` and still need the resume path so
+            // mixed owner cards re-dispatch instead of restoring stuck state.
             let restart = restart_after_answer_from(
                 pending,
                 tx,
@@ -1241,7 +1246,9 @@ pub(super) fn apply_item_answer_in_tx(
                 &block,
                 RestartOptions::new(ctx.now, suppress_start)
                     .with_background_admission(ctx.background_admission)
-                    .with_resume_by_disposition(resume_by_disposition && !suppress_start),
+                    .with_resume_by_disposition(
+                        resume_by_disposition && (!ctx.suppress_start || ctx.background_admission),
+                    ),
                 attribution,
             )?;
             effect.minted_execution = restart.minted;
