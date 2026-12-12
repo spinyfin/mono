@@ -549,6 +549,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
             },
             WorkerAccess::Allow,
             ProgressionAccess::Allow,
+            CoordinatorAccess::Allow,
         ),
         // Payload-dependent: a refresh probe must not hold a bulk slot.
         // Own-PR reads use peer pid → execution → work item, with a run_id

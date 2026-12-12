@@ -734,6 +734,7 @@ R::GetPrChecks {
             },
             WorkerAccess::Allow,
             ProgressionAccess::Allow,
+            CoordinatorAccess::Allow,
         ),
 R::GetPrStatus { refresh, .. } => RequestContract::new(
             ReplayContract::Always,
