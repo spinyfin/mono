@@ -109,6 +109,10 @@ fn pr_push_happy_path_advance() {
     assert_eq!(result.payload["number"], 42);
     assert_eq!(result.payload["head"], "deadbeef");
     assert!(result.payload["url"].as_str().unwrap().contains("/pull/42"));
+    assert_eq!(
+        result.message,
+        format!("{}\nhead deadbeef", result.payload["url"].as_str().unwrap())
+    );
 }
 
 #[test]

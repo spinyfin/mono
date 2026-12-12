@@ -883,6 +883,64 @@ async fn publish_output_citing_the_origin_pr_first_binds_the_pr_on_the_execution
     );
 }
 
+/// Default `cube pr create` output (URL plus `head <sha>`, no `--json`)
+/// must announce the published SHA through the PostToolUse hook path.
+#[tokio::test]
+async fn default_cube_pr_create_output_announces_the_published_head() {
+    let (server_state, _dir) = test_server_state();
+    let (execution_id, _chore_id) = spawned_source_capture_worker(&server_state);
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+        WorkerEvent::PostToolUse {
+            session_id: "claude-sess-1".into(),
+            tool_name: "Bash".into(),
+            tool_input: serde_json::json!({ "command": "cube pr create --branch b --title t --body-file f" }),
+            tool_response: serde_json::json!({
+                "stdout": format!("{SOURCE_CAPTURE_PR_URL}\nhead {head}\n")
+            }),
+        },
+        Some(execution_id.clone()),
+        None,
+    );
+    dispatch_worker_event_fanout(&server_state, &event).await;
+    assert_eq!(
+        server_state
+            .ci_observations
+            .announced_head(SOURCE_CAPTURE_PR_URL)
+            .as_deref(),
+        Some(head)
+    );
+}
+
+/// Read-only `gh pr view` output must not become an authoritative head,
+/// even when it contains a SHA-shaped `head` field.
+#[tokio::test]
+async fn gh_pr_view_output_does_not_announce_a_head() {
+    let (server_state, _dir) = test_server_state();
+    let (execution_id, _chore_id) = spawned_source_capture_worker(&server_state);
+    let event = boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+        WorkerEvent::PostToolUse {
+            session_id: "claude-sess-1".into(),
+            tool_name: "Bash".into(),
+            tool_input: serde_json::json!({ "command": "gh pr view 25" }),
+            tool_response: serde_json::json!({
+                "stdout": format!(
+                    "{SOURCE_CAPTURE_PR_URL}\n{{\"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}\n"
+                )
+            }),
+        },
+        Some(execution_id.clone()),
+        None,
+    );
+    dispatch_worker_event_fanout(&server_state, &event).await;
+    assert!(
+        server_state
+            .ci_observations
+            .announced_head(SOURCE_CAPTURE_PR_URL)
+            .is_none()
+    );
+}
+
 mod background_confinement;
 mod bg_ci_verbs;
 mod bg_coordinator_handoff_sync;

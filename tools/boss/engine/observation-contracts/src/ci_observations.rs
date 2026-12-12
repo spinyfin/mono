@@ -108,9 +108,18 @@ struct State {
     /// Authoritative latest-push SHA per PR, retained even with no interest
     /// so a push that lands before the first `boss pr checks` subscribe is
     /// not forgotten. Never sourced from a cached observation or DB head.
-    latest_heads: HashMap<String, String>,
+    /// Entries are dropped when the PR closes or merges, and the map is
+    /// bounded so a long-lived engine cannot grow without limit.
+    latest_heads: HashMap<String, LatestHead>,
     generation: u64,
 }
+
+struct LatestHead {
+    sha: String,
+    at: Instant,
+}
+
+const MAX_LATEST_HEADS: usize = 4096;
 
 /// Cloneable service handle shared by the poller and future request handlers.
 #[derive(Clone, Default)]
@@ -127,7 +136,7 @@ impl CiObservations {
         let mut state = self.state.lock().unwrap();
         state.generation += 1;
         let generation = state.generation;
-        let latest = state.latest_heads.get(pr_url).cloned();
+        let latest = state.latest_heads.get(pr_url).map(|head| head.sha.clone());
         let entry = state.entries.entry(pr_url.to_owned()).or_insert_with(|| {
             Entry::builder()
                 .generation(generation)
@@ -153,8 +162,25 @@ impl CiObservations {
     /// does not treat an older observed head as the latest push.
     pub fn announce_head(&self, pr_url: &str, head_sha: &str) {
         let mut state = self.state.lock().unwrap();
-        let previous = state.latest_heads.insert(pr_url.to_owned(), head_sha.to_owned());
-        if previous.as_deref() == Some(head_sha) {
+        let previous = state.latest_heads.insert(
+            pr_url.to_owned(),
+            LatestHead {
+                sha: head_sha.to_owned(),
+                at: Instant::now(),
+            },
+        );
+        if state.latest_heads.len() > MAX_LATEST_HEADS {
+            if let Some(oldest) = state
+                .latest_heads
+                .iter()
+                .filter(|(url, _)| url.as_str() != pr_url)
+                .min_by_key(|(_, head)| head.at)
+                .map(|(url, _)| url.clone())
+            {
+                state.latest_heads.remove(&oldest);
+            }
+        }
+        if previous.as_ref().is_some_and(|head| head.sha == head_sha) {
             if let Some(entry) = state.entries.get_mut(pr_url) {
                 entry.head = Some(head_sha.to_owned());
             }
@@ -177,7 +203,17 @@ impl CiObservations {
     /// Latest push SHA announced for `pr_url`, if any. Independent of whether
     /// an interest currently exists.
     pub fn announced_head(&self, pr_url: &str) -> Option<String> {
-        self.state.lock().unwrap().latest_heads.get(pr_url).cloned()
+        self.state
+            .lock()
+            .unwrap()
+            .latest_heads
+            .get(pr_url)
+            .map(|head| head.sha.clone())
+    }
+
+    /// Drop the announced head when the PR is no longer open.
+    pub fn forget_head(&self, pr_url: &str) {
+        self.state.lock().unwrap().latest_heads.remove(pr_url);
     }
 
     pub fn interested_urls(&self) -> Vec<String> {
@@ -320,12 +356,24 @@ impl CiFetch {
     /// after a newer announcement. Such a response must not reach lifecycle writes.
     pub fn publish(self, result: &Result<PrLifecycleProbe, String>) -> bool {
         let mut state = self.service.state.lock().unwrap();
+        if state
+            .entries
+            .get(&self.pr_url)
+            .is_none_or(|entry| entry.generation != self.generation)
+        {
+            return false;
+        }
+        if result.as_ref().is_ok_and(|probe| {
+            matches!(
+                probe.state,
+                crate::PrLifecycleState::Merged | crate::PrLifecycleState::ClosedUnmerged
+            )
+        }) {
+            state.latest_heads.remove(&self.pr_url);
+        }
         let Some(entry) = state.entries.get_mut(&self.pr_url) else {
             return false;
         };
-        if entry.generation != self.generation {
-            return false;
-        }
         let head = result.as_ref().ok().and_then(|p| p.head_ref_oid.clone());
         if entry.head.is_some() && head.is_some() && entry.head != head {
             // The expected head may be newer than GitHub's eventually consistent
@@ -458,5 +506,31 @@ mod tests {
         );
         assert_eq!(interest.current("old"), CiReading::Pending);
         assert_eq!(interest.current("new"), CiReading::Pending);
+    }
+
+    #[test]
+    fn forget_head_drops_an_announced_sha() {
+        let service = CiObservations::default();
+        service.announce_head("https://github.com/foo/bar/pull/1", "new");
+        service.forget_head("https://github.com/foo/bar/pull/1");
+        assert!(service.announced_head("https://github.com/foo/bar/pull/1").is_none());
+    }
+
+    #[test]
+    fn publishing_a_merged_probe_forgets_the_announced_head() {
+        let service = CiObservations::default();
+        let url = "https://github.com/foo/bar/pull/1";
+        let _interest = service.subscribe(url);
+        service.announce_head(url, "deadbeef");
+        let fetch = service.claim(url).expect("subscribed PR is claimable");
+        let probe = crate::PrLifecycleProbe::builder()
+            .url(url.to_owned())
+            .state(crate::PrLifecycleState::Merged)
+            .labels(Vec::new())
+            .review(crate::PrReviewState::Unknown)
+            .head_ref_oid("deadbeef")
+            .build();
+        fetch.publish(&Ok(probe));
+        assert!(service.announced_head(url).is_none());
     }
 }

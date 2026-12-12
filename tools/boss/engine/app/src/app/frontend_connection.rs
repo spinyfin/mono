@@ -376,6 +376,18 @@ pub(super) async fn serve_frontend_connection(
         // frame, which grows with every `FrontendRequest` variant and has
         // overflowed Linux CI's thread (`control_verbs_test`, then
         // `held_answer_agent_diagnosed_launch_command_starts_it`).
+        let spawn_ordered_wait = matches!(
+            &request,
+            FrontendRequest::GetPrChecks {
+                wait: true,
+                timeout_secs: _,
+                ..
+            } | FrontendRequest::GetPrChecks {
+                wait: _,
+                timeout_secs: Some(_),
+                ..
+            }
+        );
         let dispatch_fut =
             boss_engine_utils::heap_future::on_heap(|| dispatch::dispatch_request(ctx, request, bulk_read));
         if let Some(waiting) = waiting_read {
@@ -420,6 +432,11 @@ pub(super) async fn serve_frontend_connection(
                     }
                 }
             });
+        } else if spawn_ordered_wait {
+            // Awaited Ordered handlers block the read loop, so a killed CLI
+            // cannot be observed until the wait times out. Spawn the wait so
+            // peer EOF closes the sink and the handler reports cancelled.
+            boss_task_scope::spawn(dispatch_fut);
         } else {
             dispatch_fut.await;
         }

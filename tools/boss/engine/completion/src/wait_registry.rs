@@ -43,6 +43,11 @@ pub struct DeclareWaitInput {
     pub now_epoch_secs: i64,
     pub declared_after_seq: Option<u64>,
     pub proposal_id: Option<String>,
+    /// When true, [`WaitRegistry::release`] refunds unused remaining seconds
+    /// against `total_granted_secs` so a wait that finishes early does not
+    /// consume the whole requested duration.
+    #[builder(default)]
+    pub refund_unused: bool,
 }
 
 /// One execution's currently granted wait, plus the cumulative budget it
@@ -67,6 +72,14 @@ pub struct WaitRecord {
     /// Monotonic per-execution wait generation.
     #[builder(default)]
     pub generation: u64,
+    /// Live holders of this wait. `declare_with` starts at 1;
+    /// [`WaitRegistry::share_or_declare_with`] increments; [`WaitRegistry::release`]
+    /// decrements and only clears the wait at 0.
+    #[builder(default = 1)]
+    pub holders: u32,
+    /// When true, [`WaitRegistry::release`] refunds unused remaining seconds.
+    #[builder(default)]
+    pub refund_unused: bool,
 }
 
 /// Why [`WaitRegistry::declare`] refused a wait.
@@ -239,10 +252,60 @@ impl WaitRegistry {
         )
     }
 
+    fn declaration_lock(&self, execution_id: &str) -> Arc<Mutex<()>> {
+        self.declaration_locks
+            .lock()
+            .expect("WaitRegistry mutex poisoned")
+            .entry(execution_id.to_owned())
+            .or_default()
+            .clone()
+    }
+
     /// Grant (or renew) a wait using a structured [`DeclareWaitInput`],
     /// optionally linking its originating proposal id and persisting durable
     /// lifecycle state when backed by [`WorkDb`].
     pub fn declare_with(&self, input: DeclareWaitInput) -> Result<WaitRecord, WaitDeclareError> {
+        let declaration_lock = self.declaration_lock(&input.execution_id);
+        let _declaration_guard = declaration_lock
+            .lock()
+            .expect("WaitRegistry declaration mutex poisoned");
+        self.declare_with_locked(input)
+    }
+
+    /// Protect a wait for `duration_secs` without replacing an existing hold
+    /// that already covers the deadline. Concurrent callers share one record
+    /// (reference counted); a shorter existing hold is extended by charging
+    /// only the delta. Fails when the remaining budget cannot cover the
+    /// needed protection.
+    pub fn share_or_declare_with(&self, input: DeclareWaitInput) -> Result<WaitRecord, WaitDeclareError> {
+        let declaration_lock = self.declaration_lock(&input.execution_id);
+        let _declaration_guard = declaration_lock
+            .lock()
+            .expect("WaitRegistry declaration mutex poisoned");
+        let needed_until = input.now_epoch_secs.saturating_add(input.duration_secs as i64);
+        {
+            let mut guard = self.inner.lock().expect("WaitRegistry mutex poisoned");
+            if let Some(state) = guard.get_mut(&input.execution_id)
+                && let Some(record) = state.active.as_mut()
+                && record.expires_at_epoch > input.now_epoch_secs
+            {
+                if record.expires_at_epoch >= needed_until {
+                    record.holders = record.holders.max(1).saturating_add(1);
+                    return Ok(record.clone());
+                }
+                let extra = (needed_until - record.expires_at_epoch) as u64;
+                Self::validate(extra, state.total_granted_secs)?;
+                state.total_granted_secs = state.total_granted_secs.saturating_add(extra);
+                record.expires_at_epoch = needed_until;
+                record.granted_secs = record.granted_secs.saturating_add(extra);
+                record.holders = record.holders.max(1).saturating_add(1);
+                return Ok(record.clone());
+            }
+        }
+        self.declare_with_locked(input)
+    }
+
+    fn declare_with_locked(&self, input: DeclareWaitInput) -> Result<WaitRecord, WaitDeclareError> {
         let DeclareWaitInput {
             execution_id,
             reason,
@@ -251,18 +314,8 @@ impl WaitRegistry {
             now_epoch_secs,
             declared_after_seq,
             proposal_id,
+            refund_unused,
         } = input;
-        // Serialize direct callers too, without blocking reads or unrelated executions.
-        let declaration_lock = self
-            .declaration_locks
-            .lock()
-            .expect("WaitRegistry mutex poisoned")
-            .entry(execution_id.clone())
-            .or_default()
-            .clone();
-        let _declaration_guard = declaration_lock
-            .lock()
-            .expect("WaitRegistry declaration mutex poisoned");
         self.check(&execution_id, duration_secs)?;
 
         let expires_at_epoch = now_epoch_secs.saturating_add(duration_secs as i64);
@@ -299,6 +352,8 @@ impl WaitRegistry {
             .maybe_wait_id(wait_id)
             .maybe_durable_generation(durable_generation)
             .generation(generation)
+            .holders(1)
+            .refund_unused(refund_unused)
             .build();
         state.total_granted_secs = state.total_granted_secs.saturating_add(duration_secs);
         state.generation = generation;
@@ -432,6 +487,45 @@ impl WaitRegistry {
         {
             tracing::warn!(execution_id, reason, ?err, "failed to settle durable wait on forget");
         }
+    }
+
+    /// Drop one holder of the live wait identified by `generation`. The wait
+    /// stays until the last holder releases. When the record was declared with
+    /// `refund_unused`, unused remaining seconds are returned to the budget.
+    /// No-op when a newer wait has already replaced it.
+    pub fn release(&self, execution_id: &str, generation: u64, now_epoch_secs: i64, reason: &str) -> bool {
+        let matched = {
+            let mut guard = self.inner.lock().expect("WaitRegistry mutex poisoned");
+            let Some(state) = guard.get_mut(execution_id) else {
+                return false;
+            };
+            if state.generation != generation || state.active.is_none() {
+                return false;
+            }
+            if let Some(record) = state.active.as_mut() {
+                record.holders = record.holders.saturating_sub(1);
+                if record.holders > 0 {
+                    return true;
+                }
+            }
+            if let Some(record) = state.active.as_ref()
+                && record.refund_unused
+            {
+                let remaining = record.expires_at_epoch.saturating_sub(now_epoch_secs).max(0) as u64;
+                state.total_granted_secs = state
+                    .total_granted_secs
+                    .saturating_sub(remaining.min(record.granted_secs));
+            }
+            state.active = None;
+            true
+        };
+        if matched
+            && let Some(work_db) = &self.work_db
+            && let Err(err) = work_db.settle_active_waits_for_execution(execution_id, now_epoch_secs, reason)
+        {
+            tracing::warn!(execution_id, reason, ?err, "failed to settle durable wait on release");
+        }
+        matched
     }
 
     /// End the live wait identified by `generation` without wiping the
@@ -799,5 +893,126 @@ mod tests {
         assert_eq!(events[0].wait_generation, Some(2));
         assert_eq!(events[0].occurred_at, 1_110);
         assert_eq!(events[0].observed_at, 1_120);
+    }
+
+    #[test]
+    fn share_or_declare_reuses_a_covering_wait_without_charging_again() {
+        let registry = WaitRegistry::new();
+        let first = registry
+            .declare("exec_a", "waiting on a long job".into(), Some("pid".into()), 120, 1_000)
+            .unwrap();
+        let shared = registry
+            .share_or_declare_with(
+                DeclareWaitInput::builder()
+                    .execution_id("exec_a")
+                    .reason("waiting on shared CI results")
+                    .waiting_on("https://github.com/o/r/pull/1")
+                    .duration_secs(5)
+                    .now_epoch_secs(1_000)
+                    .refund_unused(true)
+                    .build(),
+            )
+            .unwrap();
+        assert_eq!(shared.generation, first.generation);
+        assert_eq!(shared.reason, "waiting on a long job");
+        assert_eq!(registry.total_granted_secs("exec_a"), 120);
+        assert!(registry.release("exec_a", shared.generation, 1_001, "pr_checks_wait_ended"));
+        assert!(registry.active("exec_a", 1_001).is_some());
+        assert_eq!(registry.total_granted_secs("exec_a"), 120);
+    }
+
+    #[test]
+    fn share_or_declare_extends_a_short_wait_by_the_delta() {
+        let registry = WaitRegistry::new();
+        registry.declare("exec_a", "short".into(), None, 10, 1_000).unwrap();
+        let extended = registry
+            .share_or_declare_with(
+                DeclareWaitInput::builder()
+                    .execution_id("exec_a")
+                    .reason("waiting on shared CI results")
+                    .duration_secs(60)
+                    .now_epoch_secs(1_000)
+                    .refund_unused(true)
+                    .build(),
+            )
+            .unwrap();
+        assert_eq!(extended.expires_at_epoch, 1_060);
+        assert_eq!(registry.total_granted_secs("exec_a"), 60);
+    }
+
+    #[test]
+    fn release_refunds_unused_time_for_refundable_waits() {
+        let registry = WaitRegistry::new();
+        let record = registry
+            .share_or_declare_with(
+                DeclareWaitInput::builder()
+                    .execution_id("exec_a")
+                    .reason("waiting on shared CI results")
+                    .duration_secs(60)
+                    .now_epoch_secs(1_000)
+                    .refund_unused(true)
+                    .build(),
+            )
+            .unwrap();
+        assert!(registry.release("exec_a", record.generation, 1_010, "pr_checks_wait_ended"));
+        assert!(registry.active("exec_a", 1_010).is_none());
+        assert_eq!(registry.total_granted_secs("exec_a"), 10);
+    }
+
+    #[test]
+    fn concurrent_holders_keep_the_wait_until_the_last_release() {
+        let registry = WaitRegistry::new();
+        let first = registry
+            .share_or_declare_with(
+                DeclareWaitInput::builder()
+                    .execution_id("exec_a")
+                    .reason("waiting on shared CI results")
+                    .duration_secs(60)
+                    .now_epoch_secs(0)
+                    .refund_unused(true)
+                    .build(),
+            )
+            .unwrap();
+        let second = registry
+            .share_or_declare_with(
+                DeclareWaitInput::builder()
+                    .execution_id("exec_a")
+                    .reason("waiting on shared CI results")
+                    .duration_secs(60)
+                    .now_epoch_secs(0)
+                    .refund_unused(true)
+                    .build(),
+            )
+            .unwrap();
+        assert_eq!(first.generation, second.generation);
+        assert!(registry.release("exec_a", first.generation, 1, "first"));
+        assert!(registry.active("exec_a", 1).is_some());
+        assert!(registry.release("exec_a", second.generation, 1, "second"));
+        assert!(registry.active("exec_a", 1).is_none());
+    }
+
+    #[test]
+    fn share_or_declare_fails_when_the_budget_cannot_cover_the_deadline() {
+        let registry = WaitRegistry::new();
+        let first = registry
+            .declare("exec_a", "a".into(), None, WAIT_MAX_DURATION_SECS, 0)
+            .unwrap();
+        assert!(registry.cancel("exec_a", first.generation, 1, "done"));
+        let second = registry
+            .declare("exec_a", "b".into(), None, WAIT_MAX_DURATION_SECS, 1)
+            .unwrap();
+        assert!(registry.cancel("exec_a", second.generation, 2, "done"));
+        let err = registry
+            .share_or_declare_with(
+                DeclareWaitInput::builder()
+                    .execution_id("exec_a")
+                    .reason("waiting on shared CI results")
+                    .duration_secs(1)
+                    .now_epoch_secs(2)
+                    .refund_unused(true)
+                    .build(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, WaitDeclareError::CapExhausted { .. }));
     }
 }

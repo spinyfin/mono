@@ -87,9 +87,11 @@ pub struct PrBodyView {
 }
 
 /// Terminal or non-terminal outcome of `boss pr checks`. Snapshot calls
-/// report [`Self::NoData`] / [`Self::Error`] / [`Self::NoPr`] instead of
-/// blocking; `--wait` reports [`Self::Pass`] / [`Self::Fail`] when CI
-/// settles, or [`Self::Timeout`] / [`Self::Cancelled`] / [`Self::Error`].
+/// report [`Self::NoData`] / [`Self::Error`] / [`Self::NoPr`] when nothing
+/// is known, [`Self::Pending`] when a complete observation is still
+/// in-flight, and [`Self::Pass`] / [`Self::Fail`] when CI has settled.
+/// `--wait` holds until [`Self::Pass`] / [`Self::Fail`], or reports
+/// [`Self::Timeout`] / [`Self::Cancelled`] / [`Self::Error`].
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PrChecksOutcome {

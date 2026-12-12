@@ -661,6 +661,18 @@ impl SessionSink {
         self.queue.lock().expect("session queue lock poisoned").closed
     }
 
+    /// Resolves once this session's outbound queue has been closed (peer
+    /// disconnect, writer failure, or an explicit shutdown).
+    pub(super) async fn closed(&self) {
+        loop {
+            let notified = self.wakers.writer.notified();
+            if self.is_closed() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     pub(super) fn close(&self) {
         {
             let mut q = self.queue.lock().expect("session queue lock poisoned");

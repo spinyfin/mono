@@ -1185,7 +1185,7 @@ impl Gateway {
                 Admission::Lifecycle,
             )],
         )?;
-        let deadline_secs = wait_timeout_secs.unwrap_or(2).clamp(1, WAIT_MAX_DURATION_SECS);
+        let deadline_secs = spoke_reply_deadline_secs(wait_timeout_secs);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(deadline_secs);
         loop {
             let reply = lock(&self.journal)?.source(run, &reply_key)?;
@@ -1753,6 +1753,18 @@ fn receipt_event(receipt: &Receipt, duplicate: bool) -> FrontendEvent {
         json!({"receipt": receipt, "already_submitted": duplicate,
             "message": "Durably queued for hub validation. A local receipt does not finalize the run or release its workspace."}),
     )
+}
+
+/// Spoke-side reply deadline. The hub wait uses `wait_timeout_secs`; the
+/// spoke clock starts before the hub receives the request, so a wait that
+/// runs to its timeout on the hub would otherwise be reported as
+/// `hub_unavailable`. Non-wait reads keep the historical 2s deadline.
+fn spoke_reply_deadline_secs(wait_timeout_secs: Option<u64>) -> u64 {
+    const SPOKE_REPLY_MARGIN_SECS: u64 = 30;
+    match wait_timeout_secs {
+        Some(timeout) => timeout.saturating_add(SPOKE_REPLY_MARGIN_SECS).max(1),
+        None => 2,
+    }
 }
 
 #[cfg(test)]

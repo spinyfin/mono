@@ -353,7 +353,7 @@ pub(super) fn pr_create(args: PrCreateArgs, runner: &dyn CommandRunner) -> Resul
                 branch = ctx.branch
             )));
         }
-        return RunResult::new(
+        return publication_result(
             url.clone(),
             publication_payload("already_exists", &url, number, published),
         );
@@ -363,7 +363,7 @@ pub(super) fn pr_create(args: PrCreateArgs, runner: &dyn CommandRunner) -> Resul
     let head = push_branch_to_github(&ctx, runner, body.text.as_deref())?;
     let url = gh_create_pr(&args, &ctx, runner, &body)?;
     let number = pr_number_from_url(&url);
-    RunResult::new(url.clone(), publication_payload("created", &url, number, head))
+    publication_result(url.clone(), publication_payload("created", &url, number, head))
 }
 
 /// Push new commits to the existing GitHub PR for the current jj bookmark.
@@ -394,7 +394,7 @@ pub(super) fn pr_update(args: PrUpdateArgs, runner: &dyn CommandRunner) -> Resul
 
     let head = push_branch_to_github(&ctx, runner, None)?;
     let number = pr_number_from_url(&url);
-    RunResult::new(url.clone(), publication_payload("updated", &url, number, head))
+    publication_result(url.clone(), publication_payload("updated", &url, number, head))
 }
 
 /// Deprecated create-or-reuse alias. Kept for one transitional release so
@@ -413,12 +413,12 @@ pub(super) fn ensure_pr_deprecated(args: PrCreateArgs, runner: &dyn CommandRunne
 
     if let Some(url) = list_open_pr(runner, &ctx.cwd, &ctx.owner_repo, &ctx.branch)? {
         let number = pr_number_from_url(&url);
-        return RunResult::new(url.clone(), publication_payload("exists", &url, number, &head));
+        return publication_result(url.clone(), publication_payload("exists", &url, number, &head));
     }
 
     let url = gh_create_pr(&args, &ctx, runner, &body)?;
     let number = pr_number_from_url(&url);
-    RunResult::new(url.clone(), publication_payload("created", &url, number, head))
+    publication_result(url.clone(), publication_payload("created", &url, number, head))
 }
 
 /// Verify that a just-pushed branch actually reached GitHub.
@@ -729,7 +729,7 @@ pub(super) fn pr_push(args: PrPushArgs, runner: &dyn CommandRunner) -> Result<Ru
     let head = verify_push_reached_github(runner, &cwd, &owner_repo, &head_branch)?;
 
     let pr_url = format!("https://github.com/{owner_repo}/pull/{pr_number}");
-    RunResult::new(
+    publication_result(
         pr_url.clone(),
         publication_payload("pushed", &pr_url, Some(pr_number), head),
     )
@@ -746,6 +746,22 @@ fn publication_payload(action: &str, url: &str, number: Option<u64>, head: impl 
         "number": number,
         "head": head.as_ref(),
     })
+}
+
+/// Default (non-`--json`) publication output: the PR URL on the first line
+/// and a `head <sha>` line so PostToolUse capture can announce the push
+/// without an optional flag.
+fn publication_result(url: String, payload: serde_json::Value) -> Result<RunResult> {
+    let message = match payload
+        .get("head")
+        .and_then(|head| head.as_str())
+        .map(str::trim)
+        .filter(|head| !head.is_empty())
+    {
+        Some(head) => format!("{url}\nhead {head}"),
+        None => url,
+    };
+    RunResult::new(message, payload)
 }
 
 /// Resolve (pr_number, head_branch) for `cube pr push` from args and/or jj ancestry.

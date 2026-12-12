@@ -492,28 +492,97 @@ pub(super) async fn handle_get_pr_body(ctx: Dispatch, req: FrontendRequest) {
     );
 }
 
-/// Parse a `cube pr create|update|ensure|push` JSON payload for the
-/// verified GitHub head SHA. Used by PostToolUse capture so `announce_head`
-/// runs on the production push path, not only in tests.
+/// A publication's verified GitHub head SHA, and the PR it belongs to when
+/// the command named one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PublishedAnnouncement {
+    pub sha: String,
+    pub pr_url: Option<String>,
+}
+
+/// Parse a `cube pr create|update|ensure|push` publication for the verified
+/// GitHub head SHA. Accepts the JSON payload (`--json`) and the default
+/// two-line output (`<pr-url>\nhead <sha>`).
+#[cfg(test)]
 pub(super) fn parse_published_head(output: &str) -> Option<String> {
-    fn head_from_value(value: &serde_json::Value) -> Option<String> {
-        value
-            .get("head")
-            .and_then(|head| head.as_str())
-            .map(str::trim)
-            .filter(|head| !head.is_empty())
+    parse_published_announcement(output).map(|published| published.sha)
+}
+
+pub(super) fn parse_published_announcement(output: &str) -> Option<PublishedAnnouncement> {
+    fn as_sha(value: &str) -> Option<String> {
+        let sha = value.trim();
+        (6..=64)
+            .contains(&sha.len())
+            .then_some(sha)
+            .filter(|sha| sha.bytes().all(|b| b.is_ascii_hexdigit()))
             .map(str::to_owned)
     }
+    fn from_value(value: &serde_json::Value) -> Option<PublishedAnnouncement> {
+        let sha = value.get("head").and_then(|head| head.as_str()).and_then(as_sha)?;
+        let pr_url = value
+            .get("url")
+            .and_then(|url| url.as_str())
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned);
+        Some(PublishedAnnouncement { sha, pr_url })
+    }
+
     let trimmed = output.trim();
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        return head_from_value(&value);
+        return from_value(&value);
     }
-    let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    if end <= start {
-        return None;
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && end > start
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&trimmed[start..=end])
+        && let Some(published) = from_value(&value)
+    {
+        return Some(published);
     }
-    head_from_value(&serde_json::from_str(&trimmed[start..=end]).ok()?)
+
+    let mut sha = None;
+    for line in trimmed.lines() {
+        let line = line.trim();
+        let rest = line
+            .strip_prefix("head ")
+            .or_else(|| line.strip_prefix("head: "))
+            .map(str::trim);
+        if let Some(rest) = rest
+            && let Some(parsed) = as_sha(rest)
+        {
+            sha = Some(parsed);
+        }
+    }
+    let sha = sha?;
+    let urls = boss_engine_completion::pr_url_capture::extract_all_pr_urls_from_text(output);
+    let pr_url = (urls.len() == 1).then(|| urls[0].clone());
+    Some(PublishedAnnouncement { sha, pr_url })
+}
+
+/// Announce a publication's head for the PR it actually published. Ignores
+/// read-only `gh pr view|list|edit` output and unverified SHA-shaped text.
+pub(super) fn announce_from_publication_output(
+    observations: &boss_observation_contracts::ci_observations::CiObservations,
+    command: &str,
+    output: &str,
+    candidate_urls: &[String],
+) {
+    if !boss_engine_completion::pr_url_capture::is_pr_url_finalization_command_str(command) {
+        return;
+    }
+    let Some(published) = parse_published_announcement(output) else {
+        return;
+    };
+    let url = if let Some(url) = published.pr_url.as_deref() {
+        candidate_urls.iter().find(|candidate| candidate.as_str() == url)
+    } else if candidate_urls.len() == 1 {
+        candidate_urls.first()
+    } else {
+        None
+    };
+    if let Some(url) = url {
+        observations.announce_head(url, &published.sha);
+    }
 }
 
 struct DeclaredWaitGuard {
@@ -525,7 +594,7 @@ struct DeclaredWaitGuard {
 
 impl Drop for DeclaredWaitGuard {
     fn drop(&mut self) {
-        self.registry.cancel(
+        self.registry.release(
             &self.execution_id,
             self.generation,
             boss_engine_utils::epoch_time::now_epoch_secs(),
@@ -608,62 +677,71 @@ pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
             .unwrap_or(WAIT_MAX_DURATION_SECS)
             .clamp(1, WAIT_MAX_DURATION_SECS)
     } else {
-        0
+        SNAPSHOT_FETCH_SECS
     };
 
     let mut interest = server_state.ci_observations.subscribe(&pr_url);
     let wait_guard = if waiting {
-        declare_pr_checks_wait(&server_state, &caller.execution_id, &pr_url, timeout_secs)
+        match declare_pr_checks_wait(&server_state, &caller.execution_id, &pr_url, timeout_secs) {
+            Ok(guard) => Some(guard),
+            Err(error) => {
+                return send_response(
+                    &sink,
+                    &request_id,
+                    FrontendEvent::PrChecksResult {
+                        checks: PrChecksView::builder()
+                            .outcome(PrChecksOutcome::Error)
+                            .error(error)
+                            .pr_url(&pr_url)
+                            .build(),
+                    },
+                );
+            }
+        }
     } else {
         None
     };
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-    let mut seen_change = false;
     let mut last_view: Option<PrChecksView> = None;
     loop {
         let announced = server_state.ci_observations.announced_head(&pr_url);
-        let reading = match announced.as_deref() {
-            Some(head) => interest.current(head),
-            None if seen_change => interest.latest(),
-            None => CiReading::Pending,
-        };
-        match reading {
-            CiReading::Observed(observation) => {
-                if announced
-                    .as_deref()
-                    .is_some_and(|head| observation.head_sha.as_deref().is_some_and(|sha| sha != head))
-                {
-                    // Stale publish for a superseded head: keep waiting.
-                } else {
-                    let view = view_from_observation(&pr_url, &observation);
-                    last_view = Some(view.clone());
-                    if matches!(view.outcome, PrChecksOutcome::Pass | PrChecksOutcome::Fail) {
-                        let announced_now = server_state.ci_observations.announced_head(&pr_url);
-                        if announced_now != announced {
-                            continue;
-                        }
-                        drop(wait_guard);
-                        return send_response(&sink, &request_id, FrontendEvent::PrChecksResult { checks: view });
-                    }
-                    if !waiting {
-                        drop(wait_guard);
-                        return send_response(&sink, &request_id, FrontendEvent::PrChecksResult { checks: view });
-                    }
-                }
-            }
-            CiReading::Stale | CiReading::Pending => {
+        match announced.as_deref() {
+            None => {
                 if !waiting {
                     drop(wait_guard);
                     return send_response(
                         &sink,
                         &request_id,
                         FrontendEvent::PrChecksResult {
-                            checks: last_view.unwrap_or_else(|| no_data_view(&pr_url)),
+                            checks: no_data_view(&pr_url),
                         },
                     );
                 }
             }
+            Some(head) => match interest.current(head) {
+                CiReading::Observed(observation) => {
+                    if observation.head_sha.as_deref().is_some_and(|sha| sha != head) {
+                        // Stale publish for a superseded head: keep waiting.
+                    } else {
+                        let view = view_from_observation(&pr_url, &observation);
+                        last_view = Some(view.clone());
+                        if matches!(view.outcome, PrChecksOutcome::Pass | PrChecksOutcome::Fail) {
+                            let announced_now = server_state.ci_observations.announced_head(&pr_url);
+                            if announced_now != announced {
+                                continue;
+                            }
+                            drop(wait_guard);
+                            return send_response(&sink, &request_id, FrontendEvent::PrChecksResult { checks: view });
+                        }
+                        if !waiting {
+                            drop(wait_guard);
+                            return send_response(&sink, &request_id, FrontendEvent::PrChecksResult { checks: view });
+                        }
+                    }
+                }
+                CiReading::Stale | CiReading::Pending => {}
+            },
         }
 
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -673,7 +751,11 @@ pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
                 &sink,
                 &request_id,
                 FrontendEvent::PrChecksResult {
-                    checks: timeout_view(&pr_url, last_view),
+                    checks: if waiting {
+                        timeout_view(&pr_url, last_view)
+                    } else {
+                        last_view.unwrap_or_else(|| no_data_view(&pr_url))
+                    },
                 },
             );
         }
@@ -689,7 +771,16 @@ pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
                         },
                     );
                 }
-                seen_change = true;
+            }
+            _ = sink.closed() => {
+                drop(wait_guard);
+                return send_response(
+                    &sink,
+                    &request_id,
+                    FrontendEvent::PrChecksResult {
+                        checks: cancelled_view(&pr_url, last_view),
+                    },
+                );
             }
             _ = tokio::time::sleep(remaining) => {
                 drop(wait_guard);
@@ -697,7 +788,11 @@ pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
                     &sink,
                     &request_id,
                     FrontendEvent::PrChecksResult {
-                        checks: timeout_view(&pr_url, last_view),
+                        checks: if waiting {
+                            timeout_view(&pr_url, last_view)
+                        } else {
+                            last_view.unwrap_or_else(|| no_data_view(&pr_url))
+                        },
                     },
                 );
             }
@@ -705,23 +800,17 @@ pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
+const SNAPSHOT_FETCH_SECS: u64 = 5;
+
 fn declare_pr_checks_wait(
     server_state: &Arc<ServerState>,
     execution_id: &str,
     pr_url: &str,
     timeout_secs: u64,
-) -> Option<DeclaredWaitGuard> {
+) -> Result<DeclaredWaitGuard, String> {
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    if server_state.wait_registry.active(execution_id, now).is_some() {
-        tracing::warn!(
-            execution_id,
-            pr_url,
-            "get_pr_checks: a wait is already active; CI wait continues without replacing it"
-        );
-        return None;
-    }
     let declared_after_seq = Some(server_state.accepted_hook_seq.load(Ordering::SeqCst));
-    match server_state.wait_registry.declare_with(
+    match server_state.wait_registry.share_or_declare_with(
         boss_engine_completion::wait_registry::DeclareWaitInput::builder()
             .execution_id(execution_id)
             .reason("waiting on shared CI results")
@@ -729,6 +818,7 @@ fn declare_pr_checks_wait(
             .duration_secs(timeout_secs)
             .now_epoch_secs(now)
             .maybe_declared_after_seq(declared_after_seq)
+            .refund_unused(true)
             .build(),
     ) {
         Ok(record) => {
@@ -739,7 +829,7 @@ fn declare_pr_checks_wait(
                     state.broadcast_live_worker_states().await;
                 }
             });
-            Some(DeclaredWaitGuard {
+            Ok(DeclaredWaitGuard {
                 registry: server_state.wait_registry.clone(),
                 server_state,
                 execution_id: execution_id.to_owned(),
@@ -751,9 +841,9 @@ fn declare_pr_checks_wait(
                 execution_id,
                 pr_url,
                 ?err,
-                "get_pr_checks: declared wait refused; CI wait continues without nudge hold"
+                "get_pr_checks: cannot protect CI wait with a nudge hold"
             );
-            None
+            Err(format!("CI wait cannot be protected: {err}"))
         }
     }
 }
@@ -784,13 +874,16 @@ fn view_from_observation(pr_url: &str, observation: &CiObservation) -> PrChecksV
 }
 
 fn outcome_from_checks(checks: &CiChecks) -> PrChecksOutcome {
-    if !checks.settled() {
+    if !matches!(checks.completeness, CiCompleteness::Complete) {
         return PrChecksOutcome::NoData;
+    }
+    if !checks.settled() {
+        return PrChecksOutcome::Pending;
     }
     match &checks.required_status {
         OpenPrCiStatus::Clean => PrChecksOutcome::Pass,
         OpenPrCiStatus::Failing { .. } => PrChecksOutcome::Fail,
-        OpenPrCiStatus::InFlight => PrChecksOutcome::NoData,
+        OpenPrCiStatus::InFlight => PrChecksOutcome::Pending,
     }
 }
 

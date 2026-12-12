@@ -1901,3 +1901,14 @@ fn answer_reply_rejects_invalid_proposal_before_journaling_then_accepts_correcte
         "{accepted:?}"
     );
 }
+
+#[test]
+fn spoke_reply_deadline_adds_margin_beyond_the_hub_timeout() {
+    use boss_protocol::WAIT_MAX_DURATION_SECS;
+    assert_eq!(crate::spoke_reply_deadline_secs(Some(5)), 35);
+    assert_eq!(
+        crate::spoke_reply_deadline_secs(Some(WAIT_MAX_DURATION_SECS)),
+        WAIT_MAX_DURATION_SECS.saturating_add(30)
+    );
+    assert_eq!(crate::spoke_reply_deadline_secs(None), 2);
+}
