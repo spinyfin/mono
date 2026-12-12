@@ -1391,13 +1391,13 @@ pub(crate) fn format_background_activity_lines(digest: &boss_protocol::Gatekeepe
                 ts
             );
             if let Some(summary) = summary {
-                headline.push_str(&format!(": {summary}"));
+                headline.push_str(&format!(": {}", summary.replace('\n', "\n    ")));
             }
             lines.push(headline);
             for action in &detail.actions {
                 let mut action_line = format!("    - {} on {}", action.action_kind, action.target_id);
-                if let Some(note) = action.detail_summary() {
-                    action_line.push_str(&format!(" — {note}"));
+                if let Some(note) = action.detail_summary().filter(|note| Some(note.trim()) != summary) {
+                    action_line.push_str(&format!(" — {}", note.replace('\n', "\n      ")));
                 }
                 lines.push(action_line);
             }
@@ -2288,6 +2288,20 @@ mod project_list_filter_tests {
                         .created_at("1756800030")
                         .build(),
                     boss_protocol::GatekeeperAction::builder()
+                        .id("gka_resolution")
+                        .gatekeeper_event_id("gk_9")
+                        .action_kind(boss_protocol::GatekeeperActionKind::ResolveEvent)
+                        .target_id("task_9")
+                        .detail_json(
+                            serde_json::json!({
+                                "summary": format!("  {}\n", outcome.summary()),
+                                "outcome": outcome,
+                            })
+                            .to_string(),
+                        )
+                        .created_at("1756800040")
+                        .build(),
+                    boss_protocol::GatekeeperAction::builder()
                         .id("gka_2")
                         .gatekeeper_event_id("gk_9")
                         .action_kind(boss_protocol::GatekeeperActionKind::WriteNotes)
@@ -2303,7 +2317,9 @@ mod project_list_filter_tests {
             .into_iter()
             .chain(outcome.actions.iter())
         {
-            assert!(rendered.contains(text), "{rendered}");
+            assert_eq!(rendered.matches(text).count(), 1, "{rendered}");
+            let line = rendered.lines().find(|line| line.contains(text)).unwrap();
+            assert!(line.starts_with("    ") || line.starts_with("  gk_9"), "{line}");
         }
         assert!(
             rendered.contains("Background coordinator activity (background-authored"),
