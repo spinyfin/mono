@@ -426,6 +426,10 @@ fn launch_guard_blocks_bare_engine_owned_path_lookups() {
     }
 }
 
+fn refuse_bare_rust_env() -> [(&'static str, &'static str); 1] {
+    [(boss_engine_worker_bin::REFUSE_BARE_RUST_ENV, "1")]
+}
+
 #[test]
 fn launch_guard_refuses_bare_rust_tools_but_allows_bazel_wrappers() {
     for command in [
@@ -437,7 +441,7 @@ fn launch_guard_refuses_bare_rust_tools_but_allows_bazel_wrappers() {
         "bash -lc 'cargo test'",
         "echo ready && rustc src/main.rs",
     ] {
-        let (decision, reason) = run_launch_guard(command);
+        let (decision, reason) = run_launch_guard_with_env(command, &refuse_bare_rust_env());
         assert_eq!(decision, "block", "{command}: {reason}");
         assert!(reason.contains("bin/checkleft fix"), "{reason}");
         assert!(
@@ -461,6 +465,59 @@ fn launch_guard_refuses_bare_rust_tools_but_allows_bazel_wrappers() {
         "echo 'rustfmt cargo rustc rustup'",
     ] {
         assert_eq!(launch_decision(command), "approve", "{command}");
+    }
+}
+
+#[test]
+fn launch_guard_allows_bare_rust_tools_when_workspace_has_no_bazel_rust() {
+    for command in [
+        "cargo test",
+        "cargo fmt",
+        "rustfmt src/lib.rs",
+        "rustc --version",
+        "rustup show",
+        "bash -lc 'cargo build'",
+    ] {
+        assert_eq!(
+            launch_decision(command),
+            "approve",
+            "Cargo-only workspaces must keep host rust tools: {command}"
+        );
+    }
+}
+
+#[test]
+fn launch_guard_blocks_hermetic_cargo_run_of_engine_manifest() {
+    for command in [
+        "bazel run @rules_rust//tools/upstream_wrapper:cargo -- run --manifest-path tools/boss/engine/core/Cargo.toml",
+        "bazel run --config=dev-remote @rules_rust//tools/upstream_wrapper:cargo -- run --manifest-path tools/boss/engine/core/Cargo.toml",
+        "bazel run @rules_rust//tools/upstream_wrapper:cargo -- run --manifest-path tools/boss/app-macos/Cargo.toml",
+    ] {
+        let (decision, reason) = run_launch_guard(command);
+        assert_eq!(
+            decision, "block",
+            "must block unisolated cargo run: {command} ({reason})"
+        );
+        assert!(
+            reason.contains("this would start Boss itself"),
+            "reason must name the production-engine block, got: {reason}"
+        );
+    }
+}
+
+#[test]
+fn launch_guard_allows_rustfmt_wrapper_with_space_separated_bazel_flags() {
+    for command in [
+        "bazel run --config dev-remote @rules_rust//tools/upstream_wrapper:rustfmt -- tools/boss/engine/core/src/lib.rs",
+        "bazel run -c opt @rules_rust//tools/upstream_wrapper:rustfmt -- tools/boss/engine/core/src/lib.rs",
+        "bazel run --compilation_mode opt @rules_rust//tools/upstream_wrapper:rustfmt -- src/lib.rs",
+        "bazel run --run_under echo @rules_rust//tools/upstream_wrapper:rustfmt -- src/lib.rs",
+    ] {
+        assert_eq!(
+            launch_decision(command),
+            "approve",
+            "space-separated Bazel flags must not hide the rustfmt wrapper: {command}"
+        );
     }
 }
 

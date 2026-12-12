@@ -91,19 +91,23 @@ independently of this fix.
 
 ## Rust toolchain proxies
 
-Every worker tool directory also contains refusing launchers for `rustfmt`,
-`rustc`, `cargo`, and `rustup`. They exit 127 and explain how to use
-`bin/checkleft fix`, `bazel run @rules_rust//tools/upstream_wrapper:rustfmt -- <files>`,
-or the hermetic Cargo wrapper. A host rustup proxy can install an entire
-toolchain into an isolated worker home, including thousands of documentation
-files that are discarded at teardown and installed again in the next run.
+When the workspace's `MODULE.bazel` (or `WORKSPACE` / `WORKSPACE.bazel`)
+declares `rules_rust` or `rules_rs`, the worker tool directory also contains
+refusing launchers for `rustfmt`, `rustc`, `cargo`, and `rustup`. They exit
+127 and explain how to use `bin/checkleft fix`,
+`bazel run @rules_rust//tools/upstream_wrapper:rustfmt -- <files>`, or the
+hermetic Cargo wrapper. A host rustup proxy can install an entire toolchain
+into an isolated worker home, including thousands of documentation files that
+are discarded at teardown and installed again in the next run. Cargo-only
+repositories (no Bazel Rust module) keep host `cargo` / `rustc` / `rustfmt`.
 
 These launchers are installed with the shared shell environment for Claude,
 Codex, Grok, Kiro, and Antigravity, independent of their hook support. The
-PreToolUse launch guard additionally rejects bare tool commands wherever that
-guard is installed. The PATH seal covers inherited PATH, nested Bash/zsh,
-login shells, and shell snapshots; explicit host paths or a deliberately
-removed environment seal are outside this lookup protection.
+engine exports `BOSS_REFUSE_BARE_RUST=1` in the same case, and the
+PreToolUse launch guard rejects bare tool commands only while that variable
+is set. The PATH seal covers inherited PATH, nested Bash/zsh, login shells,
+and shell snapshots; explicit host paths or a deliberately removed
+environment seal are outside this lookup protection.
 
 Bazel wrappers and Rust actions execute the resolved toolchain by path and
 remain unaffected. No Rust toolchain or shared Rust home is installed into a

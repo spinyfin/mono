@@ -727,16 +727,31 @@ mod spawn_artifacts {
             .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
             .collect();
         entries.sort();
-        let mut expected: Vec<_> = boss_engine_worker_bin::launcher_names()
-            .into_iter()
-            .filter(|name| *name != "checkleft")
-            .collect();
-        expected.sort();
         assert_eq!(
-            entries, expected,
-            "workers get the registered launchers; checkleft requires REPOBIN.toml",
+            entries,
+            vec!["boss".to_owned(), "cube".to_owned()],
+            "workers get boss and cube; checkleft requires REPOBIN.toml and rust refusals require rules_rust",
         );
         assert!(!bin_dir.join("bossctl").exists(), "bossctl must remain Boss-tier");
+        for name in boss_engine_worker_bin::rust_tools::BARE_RUST_TOOLS {
+            assert!(
+                !bin_dir.join(name).exists(),
+                "{name} must not be refused in a workspace without a Bazel Rust toolchain"
+            );
+        }
+    }
+
+    #[test]
+    fn ensure_worker_bin_dir_writes_rust_refusals_when_module_declares_rules_rs() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspaces/mono-agent-008");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            workspace.join("MODULE.bazel"),
+            "module(name = \"mono\")\nbazel_dep(name = \"rules_rs\", version = \"0.2.5\")\n",
+        )
+        .unwrap();
+        let bin_dir = ensure_worker_bin_dir(dir.path(), &workspace).expect("launcher dir must be written");
         for name in boss_engine_worker_bin::rust_tools::BARE_RUST_TOOLS {
             let output = std::process::Command::new(bin_dir.join(name))
                 .arg("--version")
@@ -745,6 +760,23 @@ mod spawn_artifacts {
             assert_eq!(output.status.code(), Some(127), "{name}: {output:?}");
             assert!(String::from_utf8_lossy(&output.stderr).contains("upstream_wrapper:rustfmt"));
         }
+    }
+
+    #[test]
+    fn ensure_worker_bin_dir_removes_stale_rust_refusals_for_cargo_only_workspace() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspaces/appoint");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let bin_dir = dir.path().join("bin").join("appoint");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join("cargo"), "#!/bin/sh\nexit 127\n").unwrap();
+
+        let out = ensure_worker_bin_dir(dir.path(), &workspace).expect("launcher dir must be written");
+        assert_eq!(out, bin_dir);
+        assert!(
+            !bin_dir.join("cargo").exists(),
+            "a leftover cargo refusal must be removed when the workspace has no Bazel Rust toolchain"
+        );
     }
 
     #[test]
