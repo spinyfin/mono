@@ -268,6 +268,27 @@ pub enum FrontendEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bytes: Option<u64>,
     },
+    // --- Boothby replies (boothby.md) ---
+    #[worker(passthrough)]
+    /// Pushed on [`TOPIC_BOOTHBY_ACTIVITY`] whenever a `boothby_passes` row
+    /// opens or closes.
+    BoothbyActivity { pass: BoothbyPass },
+    /// Response to [`FrontendRequest::ListBoothbyPasses`].
+    #[worker(passthrough)]
+    BoothbyPassesList { passes: Vec<BoothbyPass> },
+    /// Response to [`FrontendRequest::RunBoothbyPass`]: the pass row that was
+    /// opened. A pass that finds no candidates finishes essentially
+    /// instantly, but this reply does not wait for that — it confirms the pass opened, not that it finished.
+    #[worker(passthrough)]
+    BoothbyPassStarted { pass: BoothbyPass },
+    /// Response to [`FrontendRequest::GetBoothbyState`] and
+    /// [`FrontendRequest::SetBoothbyMode`].
+    #[worker(passthrough)]
+    BoothbyState {
+        mode: String,
+        open_pass: Option<BoothbyPass>,
+        last_pass: Option<BoothbyPass>,
+    },
     #[worker(passthrough)]
     ChoresList { product_id: String, chores: Vec<Task> },
     /// Response to [`FrontendRequest::GetCiBudget`].
@@ -2014,28 +2035,6 @@ pub enum FrontendEvent {
     WorkTreeUpdate {
         update: crate::work_tree_delta::WorkTreeUpdate,
     },
-
-    // --- Boothby replies (boothby.md) ---
-    #[worker(passthrough)]
-    /// Response to [`FrontendRequest::ListBoothbyPasses`].
-    BoothbyPassesList { passes: Vec<BoothbyPass> },
-    #[worker(passthrough)]
-    /// Response to [`FrontendRequest::GetBoothbyState`] and
-    /// [`FrontendRequest::SetBoothbyMode`].
-    BoothbyState {
-        mode: String,
-        open_pass: Option<BoothbyPass>,
-        last_pass: Option<BoothbyPass>,
-    },
-    #[worker(passthrough)]
-    /// Response to [`FrontendRequest::RunBoothbyPass`]: the pass row that was
-    /// opened. A pass that finds no candidates finishes essentially
-    /// instantly, but this reply does not wait for that — it confirms the pass opened, not that it finished.
-    BoothbyPassStarted { pass: BoothbyPass },
-    #[worker(passthrough)]
-    /// Pushed on [`TOPIC_BOOTHBY_ACTIVITY`] whenever a `boothby_passes` row
-    /// opens or closes.
-    BoothbyActivity { pass: BoothbyPass },
 }
 
 impl FrontendEvent {
