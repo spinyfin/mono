@@ -12,15 +12,9 @@ source an input of the app test's Rustc action.  Following ``data`` would
 reject a valid graph; ignoring compile attributes would let a fixture alias,
 test dependency, or source glob silently re-expose the native implementation.
 
-Invariants:
-
-* runtime, its ``runtime_test_support`` fixture, and the runtime unit-test
-  crate must be free of ``//tools/boss/keychain``; the native-free
-  ``//tools/boss/credential-store`` contract must be present, proving the
-  check has teeth;
-* app remains a native consumer, so the app roots must still reach keychain
-  (positive control for the composition path). If native construction moves
-  above app, invert this assertion.
+Runtime, app, and credential policies compile against the storage contract
+only. The thin facade must retain native construction, including its bootstrap
+source outside runtime's source glob. Data/runfiles edges remain permitted.
 """
 
 from __future__ import annotations
@@ -42,7 +36,14 @@ APP_ROOTS = (
     "//tools/boss/engine/app:app",
     "//tools/boss/engine/app:app_test",
 )
-ALL_ROOTS = RUNTIME_ROOTS + GITHUB_ROOTS + APP_ROOTS
+TRUNK_ROOTS = (
+    "//tools/boss/trunk_auth:trunk_auth",
+    "//tools/boss/trunk_auth:trunk_auth_test",
+)
+FACADE_ROOT = "//tools/boss/engine/core:engine_lib"
+BOOTSTRAP_SOURCE = "//tools/boss/engine/core:bootstrap.rs"
+POLICY_ROOTS = RUNTIME_ROOTS + GITHUB_ROOTS + APP_ROOTS + TRUNK_ROOTS
+ALL_ROOTS = POLICY_ROOTS + (FACADE_ROOT,)
 
 NATIVE_PACKAGE = "//tools/boss/keychain"
 CONTRACT_RULE = "//tools/boss/credential-store:credential-store"
@@ -164,36 +165,19 @@ def boundary_violations(
         if not any(form in nodes for form in label_forms(root)):
             errors.append(f"graph is missing root {root}; the query/filter rotted")
 
-    runtime = compile_closure(nodes, RUNTIME_ROOTS)
-    for label in sorted(runtime):
-        if is_native(label):
-            errors.append(
-                f"runtime compile closure contains native credential target {label}"
-            )
-    for required in (CONTRACT_RULE, CONTRACT_SOURCE):
-        if not closure_contains(runtime, required):
-            errors.append(
-                f"runtime compile closure is missing {required}; "
-                "the GitHub credential seam is not exercised"
-            )
+    for root in POLICY_ROOTS:
+        closure = compile_closure(nodes, (root,))
+        for label in sorted(closure):
+            if is_native(label) or label == BOOTSTRAP_SOURCE:
+                errors.append(f"{root} compile closure contains native credential input {label}")
+        for required in (CONTRACT_RULE, CONTRACT_SOURCE):
+            if not closure_contains(closure, required):
+                errors.append(f"{root} compile closure is missing {required}")
 
-    github = compile_closure(nodes, GITHUB_ROOTS)
-    for label in sorted(github):
-        if is_native(label):
-            errors.append(
-                f"github_tracker compile closure contains native target {label}; "
-                "it must depend on the contract only"
-            )
-    for required in (CONTRACT_RULE, CONTRACT_SOURCE):
-        if not closure_contains(github, required):
-            errors.append(f"github_tracker compile closure is missing {required}")
-
-    app = compile_closure(nodes, APP_ROOTS)
-    if not any(is_native(label) for label in app):
-        errors.append(
-            "app no longer reaches //tools/boss/keychain; native construction "
-            "must remain exercised in the app composition root"
-        )
+    facade = compile_closure(nodes, (FACADE_ROOT,))
+    for required in (NATIVE_PACKAGE + ":keychain", BOOTSTRAP_SOURCE):
+        if not closure_contains(facade, required):
+            errors.append(f"facade is missing native composition input {required}")
     return errors
 
 
@@ -205,17 +189,12 @@ def synthetic_node(
 
 def verify_guard() -> None:
     """Negative controls: every forbidden shape must be rejected."""
-    base = {
-        RUNTIME_ROOTS[0]: synthetic_node((CONTRACT_RULE,)),
-        RUNTIME_ROOTS[1]: synthetic_node(),
-        RUNTIME_ROOTS[2]: synthetic_node(),
-        GITHUB_ROOTS[0]: synthetic_node((CONTRACT_RULE,)),
-        GITHUB_ROOTS[1]: synthetic_node(),
-        APP_ROOTS[0]: synthetic_node((NATIVE_PACKAGE + ":keychain",)),
-        APP_ROOTS[1]: synthetic_node(),
+    base = {root: synthetic_node((CONTRACT_RULE,)) for root in POLICY_ROOTS}
+    base.update({
+        FACADE_ROOT: synthetic_node((NATIVE_PACKAGE + ":keychain", BOOTSTRAP_SOURCE)),
         CONTRACT_RULE: synthetic_node((CONTRACT_SOURCE,)),
         CONTRACT_SOURCE: synthetic_node(),
-    }
+    })
     if boundary_violations(base):
         raise AssertionError("guard rejected the valid synthetic graph")
 
@@ -257,11 +236,16 @@ def verify_guard() -> None:
             CONTRACT_RULE,
             synthetic_node(),
         ),
-        "app stopped constructing native store": (
-            APP_ROOTS[0],
+        "facade stopped constructing native store": (
+            FACADE_ROOT,
             synthetic_node(),
         ),
     }
+    for root in POLICY_ROOTS:
+        for forbidden in (NATIVE_PACKAGE + ":keychain", BOOTSTRAP_SOURCE):
+            mutations[f"{root} acquired {forbidden}"] = (
+                root, synthetic_node((CONTRACT_RULE, forbidden))
+            )
     for description, (path, replacement) in mutations.items():
         mutated = dict(base)
         mutated[path] = replacement
@@ -271,7 +255,7 @@ def verify_guard() -> None:
     # A data-only edge is not a compile input and must not be flagged.
     data_only = dict(base)
     data_only[RUNTIME_ROOTS[2]] = synthetic_node(
-        data=(NATIVE_PACKAGE + ":keychain",)
+        (CONTRACT_RULE,), data=(NATIVE_PACKAGE + ":keychain",)
     )
     if boundary_violations(data_only):
         raise AssertionError("guard treated a runfiles-only data edge as compile input")
@@ -314,7 +298,7 @@ def verify_guard() -> None:
                 raise AssertionError(f"guard rejected certificate verification: {certificate_errors}")
         native_dependency.set("value", NATIVE_PACKAGE + ":keychain")
         errors = boundary_violations(parse_graph(ET.tostring(query, encoding="unicode")))
-        native_errors = [error for error in errors if "runtime compile closure contains native" in error]
+        native_errors = [error for error in errors if "compile closure contains native" in error]
         if attribute == "data":
             if errors:
                 raise AssertionError(f"guard rejected a data-only alias: {errors}")
@@ -333,13 +317,8 @@ def main() -> int:
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
-    runtime = compile_closure(nodes, RUNTIME_ROOTS)
-    app = compile_closure(nodes, APP_ROOTS)
-    print(
-        "OK: runtime/fixture/unit-test and github_tracker compile inputs are "
-        f"native-free ({len(runtime)} labels); app retains the native "
-        f"composition path ({len(app)} labels)."
-    )
+    print("OK: runtime, fixture, unit tests, app and credential policies are native-free; "
+          "the facade retains native composition.")
     return 0
 
 

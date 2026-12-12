@@ -1,17 +1,20 @@
-//! Storage for the Trunk org API token: macOS Data Protection Keychain in
-//! release builds, a 0600-mode file fallback in ad-hoc dev builds, and a
-//! plain `keyring` backend on other platforms, via [`boss_keychain`].
+//! Trunk org API-token policy over injected credential storage.
+//!
+//! The engine facade selects the platform backend; this crate owns token
+//! persistence and environment-override precedence without native dependencies.
 //!
 //! Per the design (`docs/designs/trunk-merge-queue-integration-*.md`
 //! §"Auth"), the token is never persisted anywhere else — no DB row, no
 //! repo file, and it is never logged. [`BOSS_TRUNK_API_TOKEN_ENV`] lets a
 //! developer override the keychain for local testing.
 //!
-//! This crate owns *storage* only; [`boss_trunk_client::TrunkTokenProvider`]
+//! [`boss_trunk_client::TrunkTokenProvider`]
 //! is implemented here so the engine can hand a [`TrunkTokenStore`]
 //! straight to a `TrunkClient`.
 
-use boss_keychain::{KeychainStore, TokenStoreError as KeychainStoreError};
+use std::sync::Arc;
+
+use boss_credential_store::{CredentialStore, CredentialStoreError as KeychainStoreError};
 use boss_trunk_client::{SecretString, TrunkError, TrunkTokenProvider};
 
 /// Env var that overrides the keychain for local development. Checked
@@ -19,9 +22,9 @@ use boss_trunk_client::{SecretString, TrunkError, TrunkTokenProvider};
 pub const BOSS_TRUNK_API_TOKEN_ENV: &str = "BOSS_TRUNK_API_TOKEN";
 
 /// OS keychain coordinates for the stored Trunk API token.
-const KEYCHAIN_SERVICE: &str = "dev.spinyfin.boss.trunk";
-const KEYCHAIN_ACCOUNT: &str = "api-token@trunk.io";
-const FILE_FALLBACK_NAME: &str = "trunk-api-token";
+pub const KEYCHAIN_SERVICE: &str = "dev.spinyfin.boss.trunk";
+pub const KEYCHAIN_ACCOUNT: &str = "api-token@trunk.io";
+pub const FILE_FALLBACK_NAME: &str = "trunk-api-token";
 
 /// Where a resolved token came from — surfaced by `boss engine trunk status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,28 +56,18 @@ pub enum TokenStoreError {
 /// implements [`TrunkTokenProvider`] by preferring [`BOSS_TRUNK_API_TOKEN_ENV`]
 /// over the stored value.
 pub struct TrunkTokenStore {
-    inner: KeychainStore,
-}
-
-impl Default for TrunkTokenStore {
-    fn default() -> Self {
-        Self::new()
-    }
+    inner: Arc<dyn CredentialStore>,
 }
 
 impl TrunkTokenStore {
-    /// Creates a store backed by the platform's native credential store.
-    pub fn new() -> Self {
-        Self {
-            inner: KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, FILE_FALLBACK_NAME),
-        }
+    /// Applies Trunk token policy to caller-owned credential storage.
+    pub fn from_shared(inner: Arc<dyn CredentialStore>) -> Self {
+        Self { inner }
     }
 
     #[cfg(test)]
-    fn with_backend(backend: impl boss_keychain::KeystoreBackend + 'static) -> Self {
-        Self {
-            inner: KeychainStore::with_backend(backend),
-        }
+    fn with_backend(backend: impl CredentialStore + 'static) -> Self {
+        Self::from_shared(Arc::new(backend))
     }
 
     /// Returns the stored token, or `None` if none is present.
@@ -151,7 +144,7 @@ mod tests {
         }
     }
 
-    impl boss_keychain::KeystoreBackend for FakeStore {
+    impl CredentialStore for FakeStore {
         fn get_raw(&self) -> Result<Option<String>, KeychainStoreError> {
             Ok(self.0.lock().unwrap().clone())
         }

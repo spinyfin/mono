@@ -5,7 +5,7 @@
 
 use super::*;
 
-pub async fn run(cli: Cli) -> Result<()> {
+pub async fn run(cli: Cli, credentials: Credentials) -> Result<()> {
     let socket_path = cli
         .socket_path
         .as_deref()
@@ -37,10 +37,15 @@ pub async fn run(cli: Cli) -> Result<()> {
     work.frontend_socket_path = Some(socket_path.clone());
     let cfg = Arc::new(boss_engine_runtime::config::RuntimeConfig::from_parts(work, None));
 
-    run_server(cli, cfg, isolation).await
+    run_server(cli, cfg, isolation, credentials).await
 }
 
-async fn run_server(cli: Cli, cfg: Arc<RuntimeConfig>, isolation: IsolationPaths) -> Result<()> {
+async fn run_server(
+    cli: Cli,
+    cfg: Arc<RuntimeConfig>,
+    isolation: IsolationPaths,
+    credentials: Credentials,
+) -> Result<()> {
     let socket_path = cli
         .socket_path
         .map(std::path::PathBuf::from)
@@ -129,13 +134,17 @@ async fn run_server(cli: Cli, cfg: Arc<RuntimeConfig>, isolation: IsolationPaths
     // when this is a fixture. Install it once; writers read it from here.
     boss_metrics::population_timing::install_global(resolved.diagnostics_dir.clone());
 
-    serve(
+    serve_with_overrides(
         cfg,
         socket_path,
         Some(pid_file_path),
         Some(events_socket_path),
         control_token_path,
         watched_parent_pid,
+        ServeDependencies {
+            overrides: ServeOverrides::default(),
+            credentials,
+        },
     )
     .await
 }
@@ -289,59 +298,6 @@ fn spawn_github_auth_forwarder(server_state: Arc<ServerState>) -> tokio::task::J
     })
 }
 
-/// Run the frontend server until the listener fails.
-///
-/// `socket_path` is bound exclusively (the file is removed first if it exists).
-/// When `pid_file_path` is `Some`, the engine takes a non-blocking exclusive
-/// flock on a sibling of that path, writes its pid, and holds both for the
-/// process lifetime. The kernel releases the flock on process exit;
-/// `serve()` returning does not unlock or unlink the pid file, so a slow
-/// tokio runtime teardown cannot look like an exited engine. This happens
-/// *before* opening the state database so a slow `WorkDb::open` cannot look
-/// like an exited engine to the macOS app supervisor. A second process that
-/// loses the flock returns `Err` immediately with an `instance lock held`
-/// message and an `instance_lock_failed` audit record — it must not wait
-/// on SQLite. Pass `None` from in-process tests to avoid touching shared
-/// filesystem state. When `events_socket_path` is `Some`, the engine
-/// also binds the worker events socket (mode 0600) and runs an accept loop
-/// that decodes hook payloads via the worker registry; pass `None` from
-/// tests that don't exercise the events channel.
-///
-/// When `control_token_path` is `Some`, the engine mints a random
-/// secret on startup and writes it to that path (mode 0600) via
-/// [`boss_engine_runtime::engine_control::write_token_file`], which refuses to
-/// overwrite a token still owned by a live engine — so `serve` returns
-/// `Err` rather than starting if `control_token_path` already resolves
-/// to a live engine's token. The engine accepts matching
-/// `Shutdown { token }` RPCs on the frontend socket, and the file is
-/// removed on graceful exit via [`boss_engine_runtime::engine_control::ControlTokenGuard`].
-/// Tests pass `None` to skip the file entirely; in-process callers
-/// own the runtime handle and don't need an authenticated wire path.
-///
-/// When `watched_parent_pid` is `Some(ppid)`, a background task polls
-/// `kill(ppid, 0)` once per second; if the process is gone the task fires an
-/// orphan-shutdown trigger that causes this function to return `Ok(())`.
-/// Pass `None` from in-process tests that don't need orphan detection.
-pub async fn serve(
-    cfg: Arc<RuntimeConfig>,
-    socket_path: std::path::PathBuf,
-    pid_file_path: Option<std::path::PathBuf>,
-    events_socket_path: Option<std::path::PathBuf>,
-    control_token_path: Option<std::path::PathBuf>,
-    watched_parent_pid: Option<libc::pid_t>,
-) -> Result<()> {
-    serve_with_merge_probe(
-        cfg,
-        socket_path,
-        pid_file_path,
-        events_socket_path,
-        control_token_path,
-        watched_parent_pid,
-        None,
-    )
-    .await
-}
-
 /// What `WorkConfig::events_socket_path` should be after this `serve` call,
 /// given the path the config already carries and the path (if any) this call
 /// is about to bind.
@@ -449,37 +405,46 @@ impl Drop for CapabilityDiscoveryPendingGuard {
     }
 }
 
-/// Same as [`serve`], but accepts an optional `MergeProbe` override, plumbed
-/// straight through to [`ServerState`]. Production callers (and most tests)
-/// go through `serve` and get the real `CommandMergeProbe`; tests that need
-/// to drive the CI-remediation validation gates (green / pending / red)
-/// deterministically — without shelling out to `gh` — inject a fake here.
-pub async fn serve_with_merge_probe(
-    cfg: Arc<RuntimeConfig>,
-    socket_path: std::path::PathBuf,
-    pid_file_path: Option<std::path::PathBuf>,
-    events_socket_path: Option<std::path::PathBuf>,
-    control_token_path: Option<std::path::PathBuf>,
-    watched_parent_pid: Option<libc::pid_t>,
-    merge_probe_override: Option<Arc<dyn boss_engine_merge_poller::MergeProbe>>,
-) -> Result<()> {
-    serve_with_overrides(
-        cfg,
-        socket_path,
-        pid_file_path,
-        events_socket_path,
-        control_token_path,
-        watched_parent_pid,
-        ServeOverrides {
-            merge_probe: merge_probe_override,
-            ..Default::default()
-        },
-    )
-    .await
+/// Startup collaborators supplied by the facade or an isolated app test.
+pub struct ServeDependencies {
+    pub overrides: ServeOverrides,
+    pub credentials: Credentials,
 }
 
-/// Same as [`serve_with_merge_probe`], with a [`ServeOverrides`] bundle so
-/// callers can also inject a cloned [`boss_engine_runtime::worker_registry::WorkerRegistry`].
+/// Run the frontend server until the listener fails.
+///
+/// `socket_path` is bound exclusively (the file is removed first if it exists).
+/// When `pid_file_path` is `Some`, the engine takes a non-blocking exclusive
+/// flock on a sibling of that path, writes its pid, and holds both for the
+/// process lifetime. The kernel releases the flock on process exit;
+/// `serve()` returning does not unlock or unlink the pid file, so a slow
+/// tokio runtime teardown cannot look like an exited engine. This happens
+/// *before* opening the state database so a slow `WorkDb::open` cannot look
+/// like an exited engine to the macOS app supervisor. A second process that
+/// loses the flock returns `Err` immediately with an `instance lock held`
+/// message and an `instance_lock_failed` audit record — it must not wait
+/// on SQLite. Pass `None` from in-process tests to avoid touching shared
+/// filesystem state. When `events_socket_path` is `Some`, the engine
+/// also binds the worker events socket (mode 0600) and runs an accept loop
+/// that decodes hook payloads via the worker registry; pass `None` from
+/// tests that don't exercise the events channel.
+///
+/// When `control_token_path` is `Some`, the engine mints a random
+/// secret on startup and writes it to that path (mode 0600) via
+/// [`boss_engine_runtime::engine_control::write_token_file`], which refuses to
+/// overwrite a token still owned by a live engine — so `serve` returns
+/// `Err` rather than starting if `control_token_path` already resolves
+/// to a live engine's token. The engine accepts matching
+/// `Shutdown { token }` RPCs on the frontend socket, and the file is
+/// removed on graceful exit via [`boss_engine_runtime::engine_control::ControlTokenGuard`].
+/// Tests pass `None` to skip the file entirely; in-process callers
+/// own the runtime handle and don't need an authenticated wire path.
+///
+/// When `watched_parent_pid` is `Some(ppid)`, a background task polls
+/// `kill(ppid, 0)` once per second; if the process is gone the task fires an
+/// orphan-shutdown trigger that causes this function to return `Ok(())`.
+/// Pass `None` from in-process tests that don't need orphan detection.
+/// Credentials and optional collaborators are supplied by the caller.
 pub async fn serve_with_overrides(
     cfg: Arc<RuntimeConfig>,
     socket_path: std::path::PathBuf,
@@ -487,7 +452,7 @@ pub async fn serve_with_overrides(
     events_socket_path: Option<std::path::PathBuf>,
     control_token_path: Option<std::path::PathBuf>,
     watched_parent_pid: Option<libc::pid_t>,
-    overrides: ServeOverrides,
+    dependencies: ServeDependencies,
 ) -> Result<()> {
     let result = boss_task_scope::run(Box::pin(serve_scoped(
         cfg,
@@ -496,7 +461,7 @@ pub async fn serve_with_overrides(
         events_socket_path,
         control_token_path,
         watched_parent_pid,
-        overrides,
+        dependencies,
     )))
     .await;
     if result.is_ok() {
@@ -512,8 +477,9 @@ async fn serve_scoped(
     events_socket_path: Option<std::path::PathBuf>,
     control_token_path: Option<std::path::PathBuf>,
     watched_parent_pid: Option<libc::pid_t>,
-    overrides: ServeOverrides,
+    dependencies: ServeDependencies,
 ) -> Result<()> {
+    let ServeDependencies { overrides, credentials } = dependencies;
     let app_pid = current_parent_pid();
 
     // The sockets / token this call is about to bind or write are the ones
@@ -643,7 +609,7 @@ async fn serve_scoped(
     // The app cannot connect until this phase ends, so every step here is
     // directly on the "no data after an update" path.
     let mut pre_bind = boss_engine_runtime::startup_timing::StartupTimeline::begin("pre_bind");
-    let server_state = ServerState::new_arc_with_app_pid_and_merge_probe(
+    let server_state = ServerState::new_arc_with_credentials(
         cfg.clone(),
         app_pid,
         control_token.clone(),
@@ -653,6 +619,7 @@ async fn serve_scoped(
             tmux: overrides.tmux,
             ..Default::default()
         },
+        credentials,
     )?;
     let admission_state = server_state.clone();
     boss_task_scope::spawn(async move {
