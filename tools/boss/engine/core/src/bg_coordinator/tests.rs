@@ -2,7 +2,7 @@ use super::*;
 use crate::coordinator_tmux::chat_backend::{ChatLaunchContext, ChatPreflightProbe, ChatPreflightResult};
 use crate::work::WorkDb;
 use boss_engine_coordinator_chat_mock_host::MockHost;
-use boss_protocol::{GatekeeperEventState, GatekeeperTriggerKind};
+use boss_protocol::{GatekeeperDisposition, GatekeeperEventState, GatekeeperTriggerKind, WorkItem};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,6 +40,52 @@ async fn dispatcher_notifies_withdrawn_turn_once_and_revokes_its_binding() {
     assert_eq!(dispatcher::prompt_withdrawal_event_id(notice), Some(event.as_str()));
     dispatcher.drain(&session).await.unwrap();
     assert_eq!(f.prompts().len(), 2);
+}
+
+#[tokio::test]
+async fn deferred_scope_evidence_fetch_failure_promotes_and_keeps_the_item_held() {
+    let f = Fixture::new();
+    let product = crate::test_support::create_product(&f.db);
+    let origin = crate::test_support::create_active_chore(&f.db, &product, "Origin change");
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review',
+             pr_url = 'https://github.com/spinyfin/does-not-exist/pull/1' WHERE id = ?1",
+            [&origin],
+        )
+        .unwrap();
+    let followup = crate::test_support::create_test_chore_manual(&f.db, &product, "Held follow-up");
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO deferred_scope_reviews (task_id, origin_id, marker) VALUES (?1, ?2, ?3)",
+            rusqlite::params![followup.id, origin, "parser recovery"],
+        )
+        .unwrap();
+    f.db.enqueue_deferred_scope_reviews().unwrap();
+    let event =
+        f.db.get_active_gatekeeper_event_for_item(&followup.id)
+            .unwrap()
+            .unwrap();
+    assert_eq!(event.trigger_kind, GatekeeperTriggerKind::DeferredScope);
+
+    let session = f.host().launch().await.unwrap();
+    f.dispatcher().drain(&session).await.unwrap();
+    let stored = f.db.get_gatekeeper_event(&event.id).unwrap().unwrap();
+    assert_eq!(stored.state, GatekeeperEventState::Passthrough);
+    assert_eq!(stored.disposition, Some(GatekeeperDisposition::PassthroughUnavailable));
+    assert!(
+        f.prompts().is_empty(),
+        "a failed evidence fetch must not start a review turn"
+    );
+    f.db.reconcile_product_executions(&product).unwrap();
+    assert!(f.db.latest_execution_for_work_item(&followup.id).unwrap().is_none());
+    let WorkItem::Chore(held) = f.db.get_work_item(&followup.id).unwrap() else {
+        panic!("follow-up must remain a chore");
+    };
+    assert!(!held.autostart);
+    session.service.shutdown().await;
 }
 
 #[tokio::test]

@@ -47,6 +47,17 @@ fn current(db: &WorkDb, task: &Task) -> Task {
     query_task(&db.connect().unwrap(), &task.id).unwrap().unwrap()
 }
 
+fn owner_decision(db: &WorkDb, task: &Task) -> Option<String> {
+    db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT owner_decision FROM deferred_scope_reviews WHERE task_id = ?1",
+            [&task.id],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
 fn merge_origin(db: &WorkDb, origin: &str) {
     db.update_work_item(origin, WorkItemPatch::builder().status("done").build())
         .unwrap();
@@ -351,6 +362,7 @@ fn owner_no_to_raise_archives_and_never_runs_even_after_origin_merges() {
     let question = raise_and_get_question(&db, &task);
     db.answer_operator_question(&question, boss_protocol::OperatorAnswer::YesNo { value: false })
         .unwrap();
+    assert_eq!(owner_decision(&db, &task).as_deref(), Some("NO"));
     assert_eq!(current(&db, &task).status, TaskStatus::Archived);
     assert!(!current(&db, &task).autostart);
     let origin_task = query_task(&db.connect().unwrap(), &origin).unwrap().unwrap();
@@ -370,6 +382,7 @@ fn owner_yes_to_raise_schedules_behind_the_origin_then_dispatches() {
     let question = raise_and_get_question(&db, &task);
     db.answer_operator_question(&question, boss_protocol::OperatorAnswer::YesNo { value: true })
         .unwrap();
+    assert_eq!(owner_decision(&db, &task).as_deref(), Some("YES"));
     assert!(current(&db, &task).autostart);
     assert_eq!(current(&db, &task).blocked_reason.as_deref(), Some("dependency"));
     assert!(db.latest_execution_for_work_item(&task.id).unwrap().is_none());
@@ -432,5 +445,28 @@ fn persistent_evidence_failure_backs_off_then_stops_with_one_attention() {
         .unwrap();
     assert_eq!(attentions.len(), 1);
     assert_eq!(attentions[0].work_item_id.as_deref(), Some(task.id.as_str()));
+    assert!(!current(&db, &task).autostart);
+}
+
+#[test]
+fn origin_that_finishes_without_a_pr_files_one_attention_and_stays_held() {
+    let (_dir, db, origin, task) = fixture();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_url = NULL WHERE id = ?1", [&origin])
+        .unwrap();
+    db.set_bg_coordinator_available(false).unwrap();
+    merge_origin(&db, &origin);
+    db.enqueue_deferred_scope_reviews().unwrap();
+    db.enqueue_deferred_scope_reviews().unwrap();
+    assert!(db.get_active_gatekeeper_event_for_item(&task.id).unwrap().is_none());
+    let attentions = db
+        .list_open_attention_items_of_kind(DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND)
+        .unwrap();
+    assert_eq!(attentions.len(), 1);
+    assert_eq!(attentions[0].work_item_id.as_deref(), Some(task.id.as_str()));
+    assert!(attentions[0].title.contains("no pull request"));
+    db.reconcile_product_executions(&task.product_id).unwrap();
+    assert!(db.latest_execution_for_work_item(&task.id).unwrap().is_none());
     assert!(!current(&db, &task).autostart);
 }

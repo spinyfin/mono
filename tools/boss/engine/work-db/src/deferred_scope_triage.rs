@@ -25,7 +25,9 @@ does not establish what was delivered. Choose exactly one verdict:
   vague to deliver in one PR. Record the specific reason and any duplicate item.
 - RAISE: only the owner can decide or act. Consult handoff and recent coordinator
   conversation first, then ask one compact yes/no decision in everyday language.
-  Explain both outcomes. The item remains held while the question is open.
+  Explain both outcomes. The item remains held while the question is open. Yes
+  schedules it with autostart behind the origin. No archives it and records the
+  decision on the origin.
 Do not turn a permanent worker limitation into another autonomous task. Use
 RAISE only for an actionable owner decision, not a request to repeat unavailable
 verification. Keep only coherent units of later work a worker can actually do.
@@ -112,7 +114,11 @@ impl WorkDb {
     pub fn enqueue_deferred_scope_reviews(&self) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // File stalled attention even when the coordinator is off: an origin that
+        // finished without a PR is a dead-end the owner must see.
+        Self::file_stalled_review_attentions(&tx)?;
         if crate::bg_coordinator::unavailable(&tx)? {
+            tx.commit()?;
             return Ok(());
         }
         let active: usize = tx.query_row(
@@ -180,37 +186,56 @@ impl WorkDb {
         Ok(())
     }
 
-    /// Items whose reviews failed `MAX_REVIEW_ATTEMPTS` times in a row stop
-    /// retrying; each gets one owner-visible attention and stays held.
+    /// Items whose reviews failed `MAX_REVIEW_ATTEMPTS` times in a row, or whose
+    /// origin finished without a PR, stop retrying; each gets one owner-visible
+    /// attention and stays held.
     fn file_stalled_review_attentions(tx: &rusqlite::Transaction<'_>) -> Result<()> {
         let stalled = {
             let mut stmt = tx.prepare(
-                "SELECT r.task_id, r.attempts FROM deferred_scope_reviews r
-                 JOIN gatekeeper_events e ON e.id = r.event_id
+                "SELECT r.task_id, r.attempts, origin.pr_url IS NULL AND origin.status IN ('done', 'archived')
+                 FROM deferred_scope_reviews r
                  JOIN tasks t ON t.id = r.task_id
-                 WHERE r.verdict IS NULL AND r.attempts >= ?1 AND t.deleted_at IS NULL
+                 JOIN tasks origin ON origin.id = r.origin_id
+                 LEFT JOIN gatekeeper_events e ON e.id = r.event_id
+                 WHERE r.verdict IS NULL AND t.deleted_at IS NULL
                    AND t.status NOT IN ('done', 'archived')
-                   AND e.state IN ('passthrough', 'resolved')
                    AND NOT EXISTS (SELECT 1 FROM work_attention_items a
-                       WHERE a.work_item_id = r.task_id AND a.kind = ?2 AND a.status = 'open')",
+                       WHERE a.work_item_id = r.task_id AND a.kind = ?2 AND a.status = 'open')
+                   AND (
+                     (origin.pr_url IS NULL AND origin.status IN ('done', 'archived'))
+                     OR (r.attempts >= ?1 AND e.state IN ('passthrough', 'resolved'))
+                   )",
             )?;
             stmt.query_map(
                 params![MAX_REVIEW_ATTEMPTS, DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?)),
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        for (task_id, attempts) in stalled {
+        for (task_id, attempts, origin_finished_without_pr) in stalled {
+            let (title, body) = if origin_finished_without_pr {
+                (
+                    "Deferred-scope origin has no pull request".to_owned(),
+                    "The originating item finished without a pull request, so this held follow-up cannot be reviewed. \
+                     It stays in Backlog until you decide what to do with it."
+                        .to_owned(),
+                )
+            } else {
+                (
+                    "Deferred-scope review keeps failing".to_owned(),
+                    format!(
+                        "The coordinator review of this held follow-up failed {attempts} times in a row, most often \
+                         because the originating PR could not be read. Automatic retries have stopped and the item \
+                         stays in Backlog until its originating PR reference is fixed or you decide what to do with it."
+                    ),
+                )
+            };
             crate::workitems::upsert_refreshing_work_item_attention_in_tx(
                 tx,
                 &task_id,
                 DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND,
-                "Deferred-scope review keeps failing",
-                &format!(
-                    "The coordinator review of this held follow-up failed {attempts} times in a row, most often \
-                     because the originating PR could not be read. Automatic retries have stopped and the item \
-                     stays in Backlog until its originating PR reference is fixed or you decide what to do with it."
-                ),
+                &title,
+                &body,
             )?;
         }
         Ok(())
