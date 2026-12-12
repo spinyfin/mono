@@ -656,8 +656,21 @@ impl WorkDb {
         execution_ids: &[String],
         as_of: i64,
     ) -> Result<std::collections::HashMap<String, boss_protocol::ExecutionGuardrailCounts>> {
+        if execution_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let has_rows: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM execution_guardrail_events LIMIT 1)
+                OR EXISTS (SELECT 1 FROM execution_declared_waits LIMIT 1)",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_rows {
+            tx.commit()?;
+            return Ok(std::collections::HashMap::new());
+        }
         let mut counts = std::collections::HashMap::new();
         let ids = id_array(execution_ids);
         {

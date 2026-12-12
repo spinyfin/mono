@@ -557,29 +557,187 @@ fn map_duration_execution_record(row: &Row) -> rusqlite::Result<UsageDurationExe
     })
 }
 
-fn map_duration_run_record(row: &Row) -> rusqlite::Result<UsageDurationRunRecord> {
+fn map_duration_run_record(row: &Row, include_experiment_matches: bool) -> rusqlite::Result<UsageDurationRunRecord> {
     Ok(UsageDurationRunRecord {
         execution_id: row.get(0)?,
         run_id: row.get(1)?,
         agent_active_ms: row.get(2)?,
         active_time_complete: None,
         active_timing: None,
-        experiment_matches: row
-            .get::<_, Option<String>>(4)?
-            .as_deref()
-            .and_then(|text| execution_launch_config::parse_run_experiment_matches(text).0),
+        experiment_matches: if include_experiment_matches {
+            row.get::<_, Option<String>>(4)?
+                .as_deref()
+                .and_then(|text| execution_launch_config::parse_run_experiment_matches(text).0)
+        } else {
+            None
+        },
     })
 }
 
-pub(crate) fn duration_window_sql() -> String {
+/// Duration projection: same shape as [`USAGE_EXECUTION_COLUMNS`] without the
+/// per-execution `work_runs` error scan. Experiment duration uses wall clocks
+/// and launch arms; `last_error` / `cancel_reason` still surface on the row.
+static DURATION_EXECUTION_COLUMNS: LazyLock<String> = LazyLock::new(|| {
+    let launch_failed = launch_failed_sql("we");
     format!(
-        "SELECT {execution_columns}
+        "
+    we.id,
+    we.work_item_id,
+    we.kind,
+    we.status,
+    CAST(we.created_at AS INTEGER),
+    CAST(we.finished_at AS INTEGER),
+    CAST(we.started_at AS INTEGER),
+    we.pr_url,
+    we.host_id,
+    we.driver,
+    we.model,
+    we.effort_level,
+    we.experiment_arms,
+    m.role,
+    we.owner_task_id,
+    we.run_done_outcome,
+    NULLIF(COALESCE(
+        CASE WHEN we.status = 'cancelled' THEN NULLIF(TRIM(we.cancel_reason), '') END,
+        NULLIF(TRIM(we.last_error), '')
+    ), ''),
+    CASE WHEN we.status = 'abandoned' THEN (
+        SELECT a.reason_code
+          FROM task_status_audit a
+         WHERE a.work_item_id = we.work_item_id
+           AND a.property = 'execution_abandoned'
+           AND a.execution_id = we.id
+         ORDER BY a.id DESC
+         LIMIT 1
+    ) END,
+    {launch_failed},
+    we.effort_value,
+    we.effort_source
+"
+    )
+});
+
+pub(crate) fn duration_window_sql() -> String {
+    duration_window_sql_filtered(false, false, None)
+}
+
+fn implementation_kinds_sql() -> &'static str {
+    "we.kind IN ('task_implementation','chore_implementation','revision_implementation','investigation_implementation')"
+}
+
+/// SQL that keeps only executions whose kind/role/created_via can be the
+/// experiment's affected stage. The Rust cohort builder still classifies the
+/// loaded rows; this is a conservative pre-filter so the duration window does
+/// not project the rest of the fleet.
+fn duration_stage_filter_sql(primary_stage: &str) -> Option<String> {
+    let impl_kinds = implementation_kinds_sql();
+    let sql = match primary_stage {
+        "filed_work" => format!(
+            "AND {impl_kinds}
+             AND (t.created_via IS NULL OR (
+                t.created_via NOT GLOB '{ci}*'
+                AND t.created_via NOT GLOB '{review}*'
+                AND t.created_via NOT GLOB '{conflict}*'
+                AND t.created_via NOT GLOB '{recovery}*'
+                AND t.created_via NOT GLOB '{progression}*'
+             ))",
+            ci = boss_protocol::CREATED_VIA_CI_FIX_PREFIX,
+            review = boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX,
+            conflict = boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX,
+            recovery = boss_protocol::CREATED_VIA_CONFLICT_RECOVERY_PREFIX,
+            progression = boss_protocol::CREATED_VIA_PROGRESSION_PREFIX,
+        ),
+        "ci_fix_revision" => format!(
+            "AND (we.kind = 'ci_remediation' OR ({impl_kinds} AND t.created_via GLOB '{ci}*'))",
+            ci = boss_protocol::CREATED_VIA_CI_FIX_PREFIX,
+        ),
+        "pre_merge_review" => {
+            "AND we.kind = 'pr_review' AND (m.role IS NULL OR m.role NOT IN ('supervisor','post_merge_reviewer'))"
+                .to_owned()
+        }
+        "post_merge_review" => "AND we.kind = 'pr_review' AND m.role = 'post_merge_reviewer'".to_owned(),
+        "review_supervisor" => "AND we.kind = 'pr_review' AND m.role = 'supervisor'".to_owned(),
+        "review_guide" => "AND we.kind = 'pr_review_guide'".to_owned(),
+        "progression" => "AND we.kind = 'progression'".to_owned(),
+        "conflict_revision" => format!(
+            "AND (we.kind = 'conflict_resolution' OR ({impl_kinds} AND (t.created_via GLOB '{conflict}*' OR t.created_via GLOB '{recovery}*')))",
+            conflict = boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX,
+            recovery = boss_protocol::CREATED_VIA_CONFLICT_RECOVERY_PREFIX,
+        ),
+        "post_merge_follow_up" => format!(
+            "AND {impl_kinds} AND t.created_via GLOB '{prefix}*'",
+            prefix = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
+        ),
+        "review_finding_revision" => format!(
+            "AND {impl_kinds} AND t.created_via GLOB '{review}*' AND t.created_via NOT GLOB '{post}*'",
+            review = boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX,
+            post = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
+        ),
+        "progression_minted_work" => format!(
+            "AND {impl_kinds} AND t.created_via GLOB '{prefix}*'",
+            prefix = boss_protocol::CREATED_VIA_PROGRESSION_PREFIX,
+        ),
+        "automation_triage" => "AND we.kind = 'automation_triage'".to_owned(),
+        "answer_agent" => "AND we.kind = 'answer_agent'".to_owned(),
+        "project_design" => "AND we.kind = 'project_design'".to_owned(),
+        "product_design" => "AND we.kind = 'product_design'".to_owned(),
+        _ => return None,
+    };
+    Some(sql)
+}
+
+fn duration_window_sql_filtered(
+    restrict_experiment_arm: bool,
+    include_task_columns: bool,
+    primary_stage: Option<&str>,
+) -> String {
+    let arm_filter = if restrict_experiment_arm {
+        "AND json_extract(we.experiment_arms, ?3) IS NOT NULL"
+    } else {
+        ""
+    };
+    let stage_filter = primary_stage.and_then(duration_stage_filter_sql).unwrap_or_default();
+    let need_task = include_task_columns || stage_filter.contains(" t.");
+    let task_columns = if include_task_columns {
+        ", t.created_via, t.parent_task_id, t.kind"
+    } else {
+        ""
+    };
+    let task_joins = if need_task {
+        "LEFT JOIN tasks t ON t.id = we.work_item_id"
+    } else {
+        ""
+    };
+    format!(
+        "SELECT {execution_columns}{task_columns}
          FROM work_executions we
+         LEFT JOIN (
+            SELECT execution_id, MIN(role) AS role
+            FROM pr_review_batch_members
+            GROUP BY execution_id
+         ) m ON m.execution_id = we.id
+         {task_joins}
          WHERE CAST(COALESCE(we.started_at, we.created_at) AS INTEGER) >= ?1
            AND CAST(COALESCE(we.started_at, we.created_at) AS INTEGER) < ?2
+           {arm_filter}
+           {stage_filter}
          ORDER BY CAST(COALESCE(we.started_at, we.created_at) AS INTEGER) ASC, we.id ASC",
-        execution_columns = *USAGE_EXECUTION_COLUMNS
+        execution_columns = *DURATION_EXECUTION_COLUMNS
     )
+}
+
+struct DurationTaskContext {
+    created_via: Option<String>,
+    parent_task_id: Option<String>,
+    task_kind: Option<String>,
+}
+
+fn map_duration_task_context(row: &Row) -> rusqlite::Result<DurationTaskContext> {
+    Ok(DurationTaskContext {
+        created_via: row.get(21)?,
+        parent_task_id: row.get(22)?,
+        task_kind: row.get(23)?,
+    })
 }
 
 fn map_usage_execution_record(row: &Row) -> rusqlite::Result<UsageExecutionRecord> {
@@ -836,17 +994,33 @@ impl WorkDb {
     /// snapshot is released, executions whose launch tuple is NULL are
     /// resolved in one batched lookup via [`Self::get_execution_driver_slugs_lenient`].
     pub fn usage_records_for_window(&self, since_epoch_s: i64, until_epoch_s: i64) -> Result<UsageWindowRecords> {
-        self.usage_window_records(since_epoch_s, until_epoch_s, true)
+        self.usage_window_records(since_epoch_s, until_epoch_s, true, false, None, None)
     }
 
     /// The same execution timing projection without token-window rows. Used by
     /// experiment outcomes, whose family token cohort is read separately.
+    /// `include_experiment_matches` projects `work_runs.experiment_matches`;
+    /// skip it unless the experiment has a launch-time run predicate.
+    /// `experiment_key` restricts the window to executions that recorded an arm
+    /// for that key, so unenrolled history is not projected.
+    /// `primary_stage` further restricts to executions that can match the
+    /// experiment's affected stage.
     pub fn usage_duration_records_for_window(
         &self,
         since_epoch_s: i64,
         until_epoch_s: i64,
+        include_experiment_matches: bool,
+        experiment_key: Option<&str>,
+        primary_stage: Option<&str>,
     ) -> Result<UsageWindowRecords> {
-        self.usage_window_records(since_epoch_s, until_epoch_s, false)
+        self.usage_window_records(
+            since_epoch_s,
+            until_epoch_s,
+            false,
+            include_experiment_matches,
+            experiment_key,
+            primary_stage,
+        )
     }
 
     fn usage_window_records(
@@ -854,12 +1028,15 @@ impl WorkDb {
         since_epoch_s: i64,
         until_epoch_s: i64,
         include_tokens: bool,
+        include_experiment_matches: bool,
+        experiment_key: Option<&str>,
+        primary_stage: Option<&str>,
     ) -> Result<UsageWindowRecords> {
         let mut runs;
         let mut duration_executions;
         let mut duration_runs;
         let timing_since;
-        let tasks;
+        let mut tasks = Vec::new();
         {
             let mut conn = self.connect()?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
@@ -886,10 +1063,36 @@ impl WorkDb {
                 )?);
             }
 
-            duration_executions = tx
-                .prepare(&duration_window_sql())?
-                .query_map(params![since_epoch_s, until_epoch_s], map_duration_execution_record)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let include_task_columns = !include_tokens;
+            let duration_sql = if experiment_key.is_none() && !include_task_columns && primary_stage.is_none() {
+                duration_window_sql()
+            } else {
+                duration_window_sql_filtered(experiment_key.is_some(), include_task_columns, primary_stage)
+            };
+            let mut duration_bind: Vec<rusqlite::types::Value> = vec![since_epoch_s.into(), until_epoch_s.into()];
+            if let Some(key) = experiment_key {
+                duration_bind.push(format!("$.{key}").into());
+            }
+            let mut task_contexts: Vec<Option<DurationTaskContext>> = Vec::new();
+            duration_executions = {
+                let mut stmt = tx.prepare(&duration_sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(duration_bind.iter()), |row| {
+                    let execution = map_duration_execution_record(row)?;
+                    let ctx = if include_task_columns {
+                        Some(map_duration_task_context(row)?)
+                    } else {
+                        None
+                    };
+                    Ok((execution, ctx))
+                })?;
+                let mut executions = Vec::new();
+                for row in rows {
+                    let (execution, ctx) = row?;
+                    executions.push(execution);
+                    task_contexts.push(ctx);
+                }
+                executions
+            };
             timing_since = read_metadata_epoch(&tx, crate::HOST_TIMING_SINCE_METADATA_KEY)?;
             let mut timing_indices = Vec::new();
             let mut timing_windows = Vec::new();
@@ -921,14 +1124,19 @@ impl WorkDb {
             duration_runs = if duration_ids.is_empty() {
                 Vec::new()
             } else {
-                tx.prepare(
+                tx.prepare(if include_experiment_matches {
                     "SELECT wr.execution_id, wr.id, wr.agent_active_ms, wr.host_id, wr.experiment_matches
                      FROM work_runs wr
                      WHERE wr.execution_id IN (SELECT value FROM json_each(?1))
-                     ORDER BY wr.id",
-                )?
+                     ORDER BY wr.id"
+                } else {
+                    "SELECT wr.execution_id, wr.id, wr.agent_active_ms, wr.host_id
+                     FROM work_runs wr
+                     WHERE wr.execution_id IN (SELECT value FROM json_each(?1))
+                     ORDER BY wr.id"
+                })?
                 .query_map([query_ensure::id_array(&duration_ids)], |row| {
-                    let run = map_duration_run_record(row)?;
+                    let run = map_duration_run_record(row, include_experiment_matches)?;
                     if let Some(host) = row.get::<_, Option<String>>(3)?.filter(|host| !host.is_empty()) {
                         run_host_by_id.insert(run.run_id.clone(), host);
                     }
@@ -1007,70 +1215,156 @@ impl WorkDb {
                 }
             }
 
-            let mut work_item_ids: Vec<&str> = runs
-                .iter()
-                .filter(|run| !boss_protocol::is_coordinator_usage_kind(&run.execution_kind))
-                .map(UsageRunRecord::task_key)
-                .collect();
-            work_item_ids.extend(duration_executions.iter().map(UsageDurationExecutionRecord::task_key));
-            work_item_ids.extend(duration_executions.iter().map(|e| e.work_item_id.as_str()));
-            work_item_ids.sort_unstable();
-            work_item_ids.dedup();
-            let roots = chain_helpers::chain_roots(&tx, &work_item_ids)?;
-            let mut task_ids: Vec<&str> = work_item_ids.clone();
-            task_ids.extend(roots.values().map(String::as_str));
-            task_ids.sort_unstable();
-            task_ids.dedup();
-
-            let task_columns = if include_tokens {
-                usage_task_columns()
-            } else {
-                USAGE_SERIES_TASK_COLUMNS.to_owned()
-            };
-            let sql = format!(
-                "SELECT {task_columns}
-                 FROM tasks t
-                 LEFT JOIN products p ON p.id = t.product_id
-                 LEFT JOIN projects pr ON pr.id = t.project_id
-                 WHERE t.id IN (SELECT value FROM json_each(?1))
-                 ORDER BY t.id"
-            );
-            tasks = tx
-                .prepare(&sql)?
-                .query_map([query_ensure::id_array(&task_ids)], |row| {
-                    map_usage_task_record(row, &roots)
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            // Each execution's canonical experiment family root rides the chain
-            // roots already resolved for the task records. Review guides name a
-            // comparison, not a task, so only those need the family resolver.
-            let mut guide_indices = Vec::new();
-            for (idx, execution) in duration_executions.iter_mut().enumerate() {
-                if execution.execution_kind == boss_protocol::ExecutionKind::PrReviewGuide.as_str() {
-                    guide_indices.push(idx);
-                } else {
-                    let id = execution.work_item_id.as_str();
-                    execution.experiment_family_root = Some(roots.get(id).cloned().unwrap_or_else(|| id.to_owned()));
-                }
-            }
-            if !guide_indices.is_empty() {
-                let inputs: Vec<(boss_protocol::ExecutionKind, &str)> = guide_indices
+            if include_tokens {
+                let mut work_item_ids: Vec<&str> = runs
                     .iter()
-                    .map(|&idx| {
-                        (
-                            boss_protocol::ExecutionKind::PrReviewGuide,
-                            duration_executions[idx].work_item_id.as_str(),
-                        )
-                    })
+                    .filter(|run| !boss_protocol::is_coordinator_usage_kind(&run.execution_kind))
+                    .map(UsageRunRecord::task_key)
                     .collect();
-                let guide_roots = chain_helpers::experiment_family_roots(&tx, &inputs)?;
-                for (idx, root) in guide_indices.into_iter().zip(guide_roots) {
-                    duration_executions[idx].experiment_family_root = Some(root);
+                work_item_ids.extend(duration_executions.iter().map(UsageDurationExecutionRecord::task_key));
+                work_item_ids.sort_unstable();
+                work_item_ids.dedup();
+                let roots = chain_helpers::chain_roots(&tx, &work_item_ids)?;
+                let mut task_ids: Vec<&str> = work_item_ids.clone();
+                task_ids.extend(roots.values().map(String::as_str));
+                task_ids.sort_unstable();
+                task_ids.dedup();
+                let sql = format!(
+                    "SELECT {task_columns}
+                     FROM tasks t
+                     LEFT JOIN products p ON p.id = t.product_id
+                     LEFT JOIN projects pr ON pr.id = t.project_id
+                     WHERE t.id IN (SELECT value FROM json_each(?1))
+                     ORDER BY t.id",
+                    task_columns = usage_task_columns()
+                );
+                tasks = tx
+                    .prepare(&sql)?
+                    .query_map([query_ensure::id_array(&task_ids)], |row| {
+                        map_usage_task_record(row, &roots)
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut guide_indices = Vec::new();
+                for (idx, execution) in duration_executions.iter_mut().enumerate() {
+                    if execution.execution_kind == boss_protocol::ExecutionKind::PrReviewGuide.as_str() {
+                        if let Some(owner) = execution.owning_task_id.as_deref() {
+                            execution.experiment_family_root =
+                                Some(roots.get(owner).cloned().unwrap_or_else(|| owner.to_owned()));
+                        } else {
+                            guide_indices.push(idx);
+                        }
+                    } else {
+                        let id = execution.work_item_id.as_str();
+                        execution.experiment_family_root =
+                            Some(roots.get(id).cloned().unwrap_or_else(|| id.to_owned()));
+                    }
+                }
+                if !guide_indices.is_empty() {
+                    let inputs: Vec<(boss_protocol::ExecutionKind, &str)> = guide_indices
+                        .iter()
+                        .map(|&idx| {
+                            (
+                                boss_protocol::ExecutionKind::PrReviewGuide,
+                                duration_executions[idx].work_item_id.as_str(),
+                            )
+                        })
+                        .collect();
+                    let guide_roots = chain_helpers::experiment_family_roots(&tx, &inputs)?;
+                    for (idx, root) in guide_indices.into_iter().zip(guide_roots) {
+                        duration_executions[idx].experiment_family_root = Some(root);
+                    }
+                }
+            } else {
+                // Duration-only: family root from the joined parent, and tasks
+                // from the same row, so the window does not re-walk every chain
+                // or re-fetch every task through json_each.
+                let mut walk_indices = Vec::new();
+                let mut guide_indices = Vec::new();
+                for (idx, execution) in duration_executions.iter_mut().enumerate() {
+                    if execution.execution_kind == boss_protocol::ExecutionKind::PrReviewGuide.as_str() {
+                        if let Some(owner) = execution.owning_task_id.clone() {
+                            execution.experiment_family_root = Some(owner);
+                        } else {
+                            guide_indices.push(idx);
+                        }
+                        continue;
+                    }
+                    match task_contexts.get(idx).and_then(|ctx| ctx.as_ref()) {
+                        Some(ctx) if ctx.parent_task_id.is_none() => {
+                            execution.experiment_family_root = Some(execution.work_item_id.clone());
+                        }
+                        Some(_) => walk_indices.push(idx),
+                        None => {
+                            execution.experiment_family_root = Some(execution.work_item_id.clone());
+                        }
+                    }
+                }
+                if !walk_indices.is_empty() {
+                    let walk_ids: Vec<&str> = walk_indices
+                        .iter()
+                        .map(|&idx| duration_executions[idx].work_item_id.as_str())
+                        .collect();
+                    let roots = chain_helpers::chain_roots(&tx, &walk_ids)?;
+                    for idx in walk_indices {
+                        let id = duration_executions[idx].work_item_id.as_str();
+                        duration_executions[idx].experiment_family_root =
+                            Some(roots.get(id).cloned().unwrap_or_else(|| id.to_owned()));
+                    }
+                }
+                if !guide_indices.is_empty() {
+                    let inputs: Vec<(boss_protocol::ExecutionKind, &str)> = guide_indices
+                        .iter()
+                        .map(|&idx| {
+                            (
+                                boss_protocol::ExecutionKind::PrReviewGuide,
+                                duration_executions[idx].work_item_id.as_str(),
+                            )
+                        })
+                        .collect();
+                    let guide_roots = chain_helpers::experiment_family_roots(&tx, &inputs)?;
+                    for (idx, root) in guide_indices.into_iter().zip(guide_roots) {
+                        duration_executions[idx].experiment_family_root = Some(root);
+                    }
+                }
+                let mut seen_tasks = HashSet::new();
+                for (execution, ctx) in duration_executions.iter().zip(task_contexts.iter()) {
+                    let Some(ctx) = ctx else {
+                        continue;
+                    };
+                    if ctx.task_kind.is_none() {
+                        continue;
+                    }
+                    if !seen_tasks.insert(execution.work_item_id.clone()) {
+                        continue;
+                    }
+                    tasks.push(UsageTaskRecord {
+                        created_via: ctx.created_via.clone(),
+                        task_id: execution.work_item_id.clone(),
+                        name: String::new(),
+                        kind: ctx.task_kind.clone().unwrap_or_default(),
+                        status: String::new(),
+                        product_id: String::new(),
+                        chain_root_id: execution
+                            .experiment_family_root
+                            .clone()
+                            .unwrap_or_else(|| execution.work_item_id.clone()),
+                        run_count_all_time: 0,
+                        short_id: None,
+                        product_name: None,
+                        project_id: None,
+                        project_name: None,
+                        pr_url: None,
+                        completed_at_epoch_s: None,
+                        reasoning: None,
+                        effort_level: None,
+                    });
                 }
             }
-            fill_execution_peers(&tx, &mut runs)?;
-            fill_review_guide_families(&tx, &mut runs)?;
-            crate::provider_credits::attach_usage_record_credits(&tx, &mut runs)?;
+            if include_tokens {
+                fill_execution_peers(&tx, &mut runs)?;
+                fill_review_guide_families(&tx, &mut runs)?;
+                crate::provider_credits::attach_usage_record_credits(&tx, &mut runs)?;
+            }
             tx.commit()?;
         }
         let mut resolved: HashMap<String, Option<String>> = HashMap::new();

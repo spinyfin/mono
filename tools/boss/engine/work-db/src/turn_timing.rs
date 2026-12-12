@@ -421,6 +421,14 @@ pub(crate) fn project_run_active_timings(
     if targets.is_empty() {
         return Ok(HashMap::new());
     }
+    let has_captures: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM run_turn_timing_captures LIMIT 1)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_captures {
+        return Ok(HashMap::new());
+    }
     let mut run_ids: Vec<&str> = targets.iter().map(|t| t.run_id).collect();
     run_ids.sort_unstable();
     run_ids.dedup();

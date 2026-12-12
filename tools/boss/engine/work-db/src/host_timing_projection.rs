@@ -138,6 +138,27 @@ pub(crate) fn project_execution_timings(
     if windows.is_empty() {
         return Ok(Vec::new());
     }
+    let has_ledger: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM host_suspension_brackets LIMIT 1)
+            OR EXISTS (SELECT 1 FROM engine_availability_intervals LIMIT 1)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_ledger {
+        return Ok(windows
+            .iter()
+            .map(|window| {
+                project(
+                    window.host_id,
+                    window.start_wall_unix_ms,
+                    window.end_wall_unix_ms,
+                    since,
+                    &[],
+                    &[],
+                )
+            })
+            .collect());
+    }
     let mut by_host: BTreeMap<&str, (i64, i64, Vec<usize>)> = BTreeMap::new();
     for (idx, window) in windows.iter().enumerate() {
         by_host

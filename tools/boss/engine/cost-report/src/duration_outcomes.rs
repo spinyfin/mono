@@ -271,6 +271,24 @@ pub fn build_experiment_execution_outcomes(
         .iter()
         .filter_map(|execution| execution.experiment_family_root.clone())
         .collect();
+    let already_excluded: BTreeSet<String> = exclusions
+        .values()
+        .flat_map(|tally| tally.families.iter().cloned())
+        .collect();
+    for (root, enrolment) in &enrolments {
+        if selected_families.contains(*root) || already_excluded.contains(*root) {
+            continue;
+        }
+        let reason = match enrolment {
+            Enrolment::Arm(_) => continue,
+            Enrolment::Mixed => FAMILY_MIXED,
+            Enrolment::Stopped => FAMILY_STOPPED,
+            Enrolment::NotApplicable => FAMILY_NOT_APPLICABLE,
+            Enrolment::NotEnrolled => FAMILY_NOT_ENROLLED,
+            Enrolment::NotRecorded => FAMILY_NOT_RECORDED,
+        };
+        record_exclusion(&mut exclusions, reason, Some(root));
+    }
     let mut selected_records = records.clone();
     selected_records.duration_executions = selected_executions;
     selected_records
