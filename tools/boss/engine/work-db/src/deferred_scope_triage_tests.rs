@@ -1,7 +1,10 @@
 use super::*;
 use crate::gatekeeper_guard::GatekeeperBinding;
 use crate::test_support::{create_active_chore, create_execution_started_now, create_product, open_db};
-use boss_protocol::{GatekeeperResolution, OperatorAnswerType, OperatorQuestion, WorkItemPatch};
+use boss_protocol::{
+    GatekeeperDisposition, GatekeeperOutcome, GatekeeperResolution, OperatorAnswerType, OperatorQuestion,
+    OperatorQuestionStatus, WorkItemPatch,
+};
 
 fn fixture() -> (tempfile::TempDir, WorkDb, String, Task) {
     let (dir, db) = open_db();
@@ -60,6 +63,90 @@ fn owner_decision(db: &WorkDb, task: &Task) -> Option<String> {
 
 fn merge_origin(db: &WorkDb, origin: &str) {
     db.update_work_item(origin, WorkItemPatch::builder().status("done").build())
+        .unwrap();
+}
+
+fn structured_outcome(decision: &str, reason: &str) -> GatekeeperOutcome {
+    GatekeeperOutcome {
+        situation: "Held deferred-scope follow-up".into(),
+        decision: decision.into(),
+        reason: reason.into(),
+        actions: vec!["Record the verdict on the held item.".into()],
+    }
+}
+
+fn review_reason(db: &WorkDb, task: &Task) -> String {
+    db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT reason FROM deferred_scope_reviews WHERE task_id = ?1",
+            [&task.id],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn review_attempts(db: &WorkDb, task: &Task) -> i64 {
+    db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT attempts FROM deferred_scope_reviews WHERE task_id = ?1",
+            [&task.id],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn review_verdict(db: &WorkDb, task: &Task) -> Option<String> {
+    db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT verdict FROM deferred_scope_reviews WHERE task_id = ?1",
+            [&task.id],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn event_count(db: &WorkDb, task: &Task) -> i64 {
+    db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM gatekeeper_events WHERE work_item_id = ?1 AND trigger_kind = 'deferred_scope'",
+            [&task.id],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn age_out_events(db: &WorkDb, task: &Task) {
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE gatekeeper_events SET resolved_at = '0' WHERE work_item_id = ?1 AND trigger_kind = 'deferred_scope'",
+            [&task.id],
+        )
+        .unwrap();
+}
+
+fn fail_evaluation(db: &WorkDb, task: &Task) {
+    let event = db.get_active_gatekeeper_event_for_item(&task.id).unwrap().unwrap();
+    assert!(
+        db.mark_gatekeeper_event_evaluating(&event.id, Some("reviewer"))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        db.promote_gatekeeper_event_passthrough(&event.id, GatekeeperDisposition::PassthroughTimeout)
+            .unwrap()
+            .is_some()
+    );
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE gatekeeper_events SET resolved_at = '0' WHERE id = ?1",
+            [&event.id],
+        )
         .unwrap();
 }
 
@@ -122,10 +209,14 @@ fn pending_review_cannot_dispatch_even_after_origin_merges_or_manual_start() {
 fn start_preserves_origin_dependency_then_dispatches() {
     let (_dir, db, origin, task) = fixture();
     let binding = claim(&db, &task);
+    let outcome = structured_outcome(
+        "Small independent correctness fix",
+        "The parser change is independently useful and small.",
+    );
     let detail = db
-        .resolve_gatekeeper_event(
+        .resolve_structured_gatekeeper_event(
             &binding,
-            "Small independent correctness fix",
+            &outcome,
             GatekeeperResolution::DeferredScope {
                 verdict: Verdict::Start,
                 question: None,
@@ -135,6 +226,15 @@ fn start_preserves_origin_dependency_then_dispatches() {
     assert_eq!(
         detail.event.decision_summary.as_deref(),
         Some("START: Small independent correctness fix")
+    );
+    assert_eq!(
+        review_reason(&db, &task),
+        "The parser change is independently useful and small."
+    );
+    let action: serde_json::Value = serde_json::from_str(&detail.actions.last().unwrap().detail_json).unwrap();
+    assert_eq!(
+        action["outcome"]["reason"],
+        "The parser change is independently useful and small."
     );
     assert_eq!(detail.event.work_item_id, task.id);
     assert!(current(&db, &task).autostart);
@@ -188,21 +288,35 @@ fn keep_stays_in_backlog_after_merge_and_can_be_scheduled_later() {
 fn reject_closes_with_reason_on_origin_and_cannot_run() {
     let (_dir, db, origin, task) = fixture();
     let binding = claim(&db, &task);
-    db.resolve_gatekeeper_event(
-        &binding,
+    let outcome = structured_outcome(
         "Origin concludes this change must not be built",
-        GatekeeperResolution::DeferredScope {
-            verdict: Verdict::Reject,
-            question: None,
-        },
-    )
-    .unwrap();
+        "The originating PR says not to build this follow-up.",
+    );
+    let detail = db
+        .resolve_structured_gatekeeper_event(
+            &binding,
+            &outcome,
+            GatekeeperResolution::DeferredScope {
+                verdict: Verdict::Reject,
+                question: None,
+            },
+        )
+        .unwrap();
     assert_eq!(current(&db, &task).status, TaskStatus::Archived);
+    assert_eq!(
+        review_reason(&db, &task),
+        "The originating PR says not to build this follow-up."
+    );
+    let action: serde_json::Value = serde_json::from_str(&detail.actions.last().unwrap().detail_json).unwrap();
+    assert_eq!(
+        action["outcome"]["reason"],
+        "The originating PR says not to build this follow-up."
+    );
     let origin_task = query_task(&db.connect().unwrap(), &origin).unwrap().unwrap();
     assert!(
         origin_task
             .description
-            .contains("REJECT: Origin concludes this change must not be built")
+            .contains("REJECT: The originating PR says not to build this follow-up.")
     );
     assert!(origin_task.description.contains(&task.id));
     merge_origin(&db, &origin);
@@ -395,29 +509,8 @@ fn owner_yes_to_raise_schedules_behind_the_origin_then_dispatches() {
 }
 
 #[test]
-fn persistent_evidence_failure_backs_off_then_stops_with_one_attention() {
+fn unavailable_passthroughs_do_not_burn_the_review_cap() {
     let (_dir, db, _origin, task) = fixture();
-    let conn = db.connect().unwrap();
-    let ages_out = |db: &WorkDb| {
-        db.connect()
-            .unwrap()
-            .execute(
-                "UPDATE gatekeeper_events SET resolved_at = '0' WHERE work_item_id = ?1 AND trigger_kind = 'deferred_scope'",
-                [&task.id],
-            )
-            .unwrap();
-    };
-    let events = |db: &WorkDb| -> i64 {
-        db.connect()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM gatekeeper_events WHERE work_item_id = ?1 AND trigger_kind = 'deferred_scope'",
-                [&task.id],
-                |r| r.get(0),
-            )
-            .unwrap()
-    };
-    drop(conn);
     db.enqueue_deferred_scope_reviews().unwrap();
     db.promote_all_active_gatekeeper_events_unavailable().unwrap();
     // Inside the backoff window a failed event is not replaced.
@@ -429,23 +522,57 @@ fn persistent_evidence_failure_backs_off_then_stops_with_one_attention() {
         )
         .unwrap();
     db.enqueue_deferred_scope_reviews().unwrap();
-    assert_eq!(events(&db), 1);
+    assert_eq!(event_count(&db, &task), 1);
     for _ in 1..MAX_REVIEW_ATTEMPTS {
-        ages_out(&db);
+        age_out_events(&db, &task);
         db.enqueue_deferred_scope_reviews().unwrap();
         db.promote_all_active_gatekeeper_events_unavailable().unwrap();
     }
-    assert_eq!(events(&db), MAX_REVIEW_ATTEMPTS);
-    ages_out(&db);
+    assert_eq!(event_count(&db, &task), MAX_REVIEW_ATTEMPTS);
+    assert_eq!(review_attempts(&db, &task), 1);
+    age_out_events(&db, &task);
+    db.enqueue_deferred_scope_reviews().unwrap();
+    assert_eq!(event_count(&db, &task), MAX_REVIEW_ATTEMPTS + 1);
+    assert!(
+        db.list_open_attention_items_of_kind(DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!current(&db, &task).autostart);
+}
+
+#[test]
+fn evaluation_failures_stall_then_resume_when_attention_is_resolved() {
+    let (_dir, db, _origin, task) = fixture();
+    db.enqueue_deferred_scope_reviews().unwrap();
+    for _ in 1..MAX_REVIEW_ATTEMPTS {
+        fail_evaluation(&db, &task);
+        db.enqueue_deferred_scope_reviews().unwrap();
+    }
+    assert_eq!(event_count(&db, &task), MAX_REVIEW_ATTEMPTS);
+    assert_eq!(review_attempts(&db, &task), MAX_REVIEW_ATTEMPTS);
+    fail_evaluation(&db, &task);
     db.enqueue_deferred_scope_reviews().unwrap();
     db.enqueue_deferred_scope_reviews().unwrap();
-    assert_eq!(events(&db), MAX_REVIEW_ATTEMPTS);
+    assert_eq!(event_count(&db, &task), MAX_REVIEW_ATTEMPTS);
     let attentions = db
         .list_open_attention_items_of_kind(DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND)
         .unwrap();
     assert_eq!(attentions.len(), 1);
     assert_eq!(attentions[0].work_item_id.as_deref(), Some(task.id.as_str()));
+    assert!(attentions[0].body_markdown.contains("Resolve this attention to retry"));
     assert!(!current(&db, &task).autostart);
+    db.resolve_work_item_attention_kind(&task.id, DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND)
+        .unwrap();
+    db.enqueue_deferred_scope_reviews().unwrap();
+    assert_eq!(event_count(&db, &task), MAX_REVIEW_ATTEMPTS + 1);
+    assert_eq!(review_attempts(&db, &task), 1);
+    assert!(
+        db.list_open_attention_items_of_kind(DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(db.get_active_gatekeeper_event_for_item(&task.id).unwrap().is_some());
 }
 
 #[test]
@@ -469,4 +596,79 @@ fn origin_that_finishes_without_a_pr_files_one_attention_and_stays_held() {
     db.reconcile_product_executions(&task.product_id).unwrap();
     assert!(db.latest_execution_for_work_item(&task.id).unwrap().is_none());
     assert!(!current(&db, &task).autostart);
+}
+
+#[test]
+fn withdrawn_raise_question_is_requeued_for_review() {
+    let (_dir, db, origin, task) = fixture();
+    let question = raise_and_get_question(&db, &task);
+    assert_eq!(review_verdict(&db, &task).as_deref(), Some("RAISE"));
+    assert_eq!(
+        current(&db, &task).blocked_reason.as_deref(),
+        Some("awaiting_operator_answer")
+    );
+    merge_origin(&db, &origin);
+    db.update_work_item(&task.id, WorkItemPatch::builder().status("todo").build())
+        .unwrap();
+    let questions = db.list_operator_questions(&task.id).unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].status, OperatorQuestionStatus::Withdrawn);
+    assert_eq!(questions[0].question.id, question);
+    db.enqueue_deferred_scope_reviews().unwrap();
+    assert!(review_verdict(&db, &task).is_none());
+    assert_eq!(current(&db, &task).status, TaskStatus::Todo);
+    assert!(current(&db, &task).blocked_reason.is_none());
+    assert!(db.get_active_gatekeeper_event_for_item(&task.id).unwrap().is_some());
+    assert!(
+        db.update_work_item(&task.id, WorkItemPatch::builder().autostart(true).build())
+            .is_err()
+    );
+}
+
+#[test]
+fn stalled_attention_commits_when_review_slots_are_full() {
+    let (_dir, db, origin, task) = fixture();
+    let exec = db.latest_execution_for_work_item(&origin).unwrap().unwrap();
+    for i in 0..crate::gatekeeper::FOLLOWUP_BACKLOG_MAX_ACTIVE_EVENTS.saturating_sub(1) {
+        crate::deferred_scope::create_followup_in_tx(
+            &db.connect().unwrap(),
+            None,
+            &exec.id,
+            "proposal",
+            &format!("[deferred-scope] summary=\"Extra {i}\" reason=\"More work {i}\""),
+        )
+        .unwrap();
+    }
+    db.enqueue_deferred_scope_reviews().unwrap();
+    let active: i64 = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM gatekeeper_events WHERE trigger_kind = 'deferred_scope' AND state IN ('queued', 'evaluating')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(active, crate::gatekeeper::FOLLOWUP_BACKLOG_MAX_ACTIVE_EVENTS as i64);
+
+    let product = task.product_id.clone();
+    let stranded_origin = create_active_chore(&db, &product, "Origin without PR");
+    let stranded_exec = create_execution_started_now(&db, &stranded_origin);
+    let stranded = crate::deferred_scope::create_followup_in_tx(
+        &db.connect().unwrap(),
+        None,
+        &stranded_exec,
+        "proposal",
+        "[deferred-scope] summary=\"Needs origin PR\" reason=\"Cannot review yet\"",
+    )
+    .unwrap();
+    merge_origin(&db, &stranded_origin);
+    db.enqueue_deferred_scope_reviews().unwrap();
+    let attentions = db
+        .list_open_attention_items_of_kind(DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND)
+        .unwrap();
+    assert_eq!(attentions.len(), 1);
+    assert_eq!(attentions[0].work_item_id.as_deref(), Some(stranded.id.as_str()));
+    assert!(attentions[0].title.contains("no pull request"));
+    assert!(db.get_active_gatekeeper_event_for_item(&stranded.id).unwrap().is_none());
 }
