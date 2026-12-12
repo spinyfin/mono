@@ -7,7 +7,48 @@
 //! without the live worker pool. See
 //! `docs/designs/operator-forced-dispatch-while-dispatch-is-paused.md`.
 
+use std::cell::Cell;
+use std::collections::HashSet;
+
+use super::query_ensure::id_array;
 use super::*;
+
+/// Occupancy memo for one reconcile/admission pass. Off outside
+/// [`with_main_pool_occupancy_memo`]: each count hits the database. On
+/// inside that scope: the first count is stored and later calls reuse it,
+/// bumped when this pass mints or demotes a main-pool row.
+#[derive(Clone, Copy)]
+enum OccupancyMemo {
+    Off,
+    On(Option<usize>),
+}
+
+thread_local! {
+    static OCCUPANCY_MEMO: Cell<OccupancyMemo> = const { Cell::new(OccupancyMemo::Off) };
+}
+
+/// Run `body` with occupancy counted once for the pass. A sweep that
+/// reconciles many overflow items must not re-read occupying rows for each.
+pub(crate) fn with_main_pool_occupancy_memo<T>(body: impl FnOnce() -> Result<T>) -> Result<T> {
+    struct ClearOnDrop;
+    impl Drop for ClearOnDrop {
+        fn drop(&mut self) {
+            OCCUPANCY_MEMO.set(OccupancyMemo::Off);
+        }
+    }
+    OCCUPANCY_MEMO.set(OccupancyMemo::On(None));
+    let _clear = ClearOnDrop;
+    body()
+}
+
+pub(crate) fn note_main_pool_occupancy_delta(delta: isize) {
+    OCCUPANCY_MEMO.with(|slot| {
+        if let OccupancyMemo::On(Some(count)) = slot.get() {
+            let next = count.saturating_add_signed(delta);
+            slot.set(OccupancyMemo::On(Some(next)));
+        }
+    });
+}
 
 /// Default interactive-pool concurrency cap. Shared with
 /// `boss_engine_dispatch::coordinator::MAX_CONCURRENT_INTERACTIVE_WORKERS` so
@@ -117,13 +158,31 @@ pub(crate) fn interactive_admission_slots_available(conn: &Connection) -> Result
 /// because they have their own pools; non-task work is included (answer
 /// agents run on the main pool too).
 fn admitted_main_pool_count(conn: &Connection) -> Result<usize> {
+    if let OccupancyMemo::On(Some(count)) = OCCUPANCY_MEMO.get() {
+        return Ok(count);
+    }
+    let count = admitted_main_pool_count_from_db(conn)?;
+    OCCUPANCY_MEMO.with(|slot| {
+        if let OccupancyMemo::On(None) = slot.get() {
+            slot.set(OccupancyMemo::On(Some(count)));
+        }
+    });
+    Ok(count)
+}
+
+/// Seek occupying live statuses through `work_executions_ready_idx` and
+/// keep the join off `tasks`. A join here Bloom-filters (or walks) every
+/// task row, including overflow descriptions, on every scheduler beat.
+fn admitted_main_pool_count_from_db(conn: &Connection) -> Result<usize> {
     let mut stmt = conn.prepare(
         "SELECT we.work_item_id, we.status, we.dispatch_not_before \
-         FROM work_executions we \
-         LEFT JOIN tasks t ON t.id = we.work_item_id \
+         FROM work_executions we INDEXED BY work_executions_ready_idx \
          WHERE we.status IN ('ready', 'claimed', 'running', 'waiting_human') \
            AND we.kind NOT IN ('pr_review', 'pr_review_guide', 'progression', 'automation_triage') \
-           AND (t.id IS NULL OR t.source_automation_id IS NULL)",
+           AND NOT EXISTS ( \
+               SELECT 1 FROM tasks t \
+               WHERE t.id = we.work_item_id AND t.source_automation_id IS NOT NULL \
+           )",
     )?;
     let rows = stmt
         .query_map([], |row| {
@@ -346,6 +405,7 @@ fn displace_lower_class_ready(pending: &mut PendingEvents, conn: &Connection, ca
         let Some(updated) = update_execution_status(conn, &execution_id, ExecutionStatus::Queued)? else {
             continue;
         };
+        note_main_pool_occupancy_delta(-1);
         let updated = apply_admission_wait(conn, updated)?;
         tracing::info!(
             candidate_id,
@@ -715,80 +775,82 @@ impl WorkDb {
         }
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let candidates: Vec<String> = {
-            let sql = pending_admission_candidate_sql();
-            let mut stmt = tx.prepare(&sql)?;
-            stmt.query_map([], |row| row.get(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let mut pending = PendingEvents::new();
-        let mut result = ExecutionReconcileResult::default();
-        for work_item_id in candidates {
-            let Some(task) = query_task(&tx, &work_item_id)? else {
-                continue;
+        with_main_pool_occupancy_memo(|| {
+            let candidates: Vec<String> = {
+                let sql = pending_admission_candidate_sql();
+                let mut stmt = tx.prepare(&sql)?;
+                stmt.query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
             };
-            // A queued row (including one left by gate-clear with autostart
-            // off) must still be admitted. Unminted overflow still honours
-            // the ordinary automatic-start gate.
-            let latest = query_latest_execution_for_work_item(&tx, &work_item_id)?;
-            let queued = latest
-                .as_ref()
-                .is_some_and(|execution| execution.status == ExecutionStatus::Queued);
-            if !queued && !task_accepts_execution(&task) {
-                continue;
-            }
-            // Dispatch order puts every critical row first, and critical work
-            // is exempt from the cap. Once the cap is full, try to displace a
-            // lower-class unstarted ready row; if none exists, stop.
-            if task.priority != crate::critical_priority::PRIORITY_CRITICAL
-                && admitted_main_pool_count(&tx)? >= limit
-                && !displace_lower_class_ready(&mut pending, &tx, &work_item_id)?
-            {
-                break;
-            }
-            let kind = execution_kind_for_work_item(&tx, &work_item_id)?;
-            if kind == ExecutionKind::RevisionImplementation {
-                crate::dispatch_helpers::reconcile_revision_execution_with_limit(
-                    &mut pending,
-                    &tx,
-                    &mut result,
-                    &task,
-                    Some(limit),
-                )?;
-            } else {
-                // Project ordinal order is not in the `blocks` graph: the
-                // ordinary reconcile holds every project task but the first
-                // incomplete one at `waiting_dependency`. Reproduce that
-                // verdict here so admission can never jump the queue.
-                let desired_status = if matches!(task.kind, TaskKind::ProjectTask | TaskKind::Design)
-                    && task.status != TaskStatus::Active
-                    && crate::queued_wait::project_order_head(&tx, &task)?.is_some()
-                {
-                    ExecutionStatus::WaitingDependency
-                } else {
-                    ExecutionStatus::Ready
+            let mut pending = PendingEvents::new();
+            let mut result = ExecutionReconcileResult::default();
+            for work_item_id in candidates {
+                let Some(task) = query_task(&tx, &work_item_id)? else {
+                    continue;
                 };
-                crate::dispatch_helpers::reconcile_work_item_execution_with_limit(
-                    &tx,
-                    &mut result,
-                    &work_item_id,
-                    kind,
-                    desired_status,
-                    Some(limit),
-                )?;
+                // A queued row (including one left by gate-clear with autostart
+                // off) must still be admitted. Unminted overflow still honours
+                // the ordinary automatic-start gate.
+                let latest = query_latest_execution_for_work_item(&tx, &work_item_id)?;
+                let queued = latest
+                    .as_ref()
+                    .is_some_and(|execution| execution.status == ExecutionStatus::Queued);
+                if !queued && !task_accepts_execution(&task) {
+                    continue;
+                }
+                // Dispatch order puts every critical row first, and critical work
+                // is exempt from the cap. Once the cap is full, try to displace a
+                // lower-class unstarted ready row; if none exists, stop.
+                if task.priority != crate::critical_priority::PRIORITY_CRITICAL
+                    && admitted_main_pool_count(&tx)? >= limit
+                    && !displace_lower_class_ready(&mut pending, &tx, &work_item_id)?
+                {
+                    break;
+                }
+                let kind = execution_kind_for_work_item(&tx, &work_item_id)?;
+                if kind == ExecutionKind::RevisionImplementation {
+                    crate::dispatch_helpers::reconcile_revision_execution_with_limit(
+                        &mut pending,
+                        &tx,
+                        &mut result,
+                        &task,
+                        Some(limit),
+                    )?;
+                } else {
+                    // Project ordinal order is not in the `blocks` graph: the
+                    // ordinary reconcile holds every project task but the first
+                    // incomplete one at `waiting_dependency`. Reproduce that
+                    // verdict here so admission can never jump the queue.
+                    let desired_status = if matches!(task.kind, TaskKind::ProjectTask | TaskKind::Design)
+                        && task.status != TaskStatus::Active
+                        && crate::queued_wait::project_order_head(&tx, &task)?.is_some()
+                    {
+                        ExecutionStatus::WaitingDependency
+                    } else {
+                        ExecutionStatus::Ready
+                    };
+                    crate::dispatch_helpers::reconcile_work_item_execution_with_limit(
+                        &tx,
+                        &mut result,
+                        &work_item_id,
+                        kind,
+                        desired_status,
+                        Some(limit),
+                    )?;
+                }
             }
-        }
-        for execution in result.created.iter_mut().chain(result.updated.iter_mut()) {
-            *execution = apply_admission_wait(&tx, execution.clone())?;
-        }
-        let promoted = result
-            .created
-            .iter()
-            .chain(result.updated.iter())
-            .filter(|execution| execution.status == ExecutionStatus::Ready)
-            .count();
-        commit_and_publish(tx, pending, self.event_bus())?;
-        Ok(promoted)
+            for execution in result.created.iter_mut().chain(result.updated.iter_mut()) {
+                *execution = apply_admission_wait(&tx, execution.clone())?;
+            }
+            let promoted = result
+                .created
+                .iter()
+                .chain(result.updated.iter())
+                .filter(|execution| execution.status == ExecutionStatus::Ready)
+                .count();
+            commit_and_publish(tx, pending, self.event_bus())?;
+            Ok(promoted)
+        })
     }
 }
 

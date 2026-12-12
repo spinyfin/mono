@@ -875,6 +875,21 @@ pub(crate) fn query_last_non_abandoned_execution_for_work_item(
     .map_err(Into::into)
 }
 
+fn occupies_main_pool_slot(status: &ExecutionStatus) -> bool {
+    matches!(
+        status,
+        ExecutionStatus::Ready | ExecutionStatus::Claimed | ExecutionStatus::Running | ExecutionStatus::WaitingHuman
+    )
+}
+
+fn occupancy_delta(from: &ExecutionStatus, to: &ExecutionStatus) -> isize {
+    match (occupies_main_pool_slot(from), occupies_main_pool_slot(to)) {
+        (false, true) => 1,
+        (true, false) => -1,
+        _ => 0,
+    }
+}
+
 pub fn reconcile_work_item_execution(
     conn: &Connection,
     result: &mut ExecutionReconcileResult,
@@ -1024,6 +1039,9 @@ pub(crate) fn reconcile_work_item_execution_with_limit(
                 .prefer_is_soft(recovering_merge_cancel)
                 .build(),
         )?;
+        if effective_status == ExecutionStatus::Ready {
+            crate::dispatch_admission::note_main_pool_occupancy_delta(1);
+        }
         result.created.push(created);
         Ok(())
     };
@@ -1035,6 +1053,10 @@ pub(crate) fn reconcile_work_item_execution_with_limit(
                 && execution.status != effective_status
                 && let Some(updated) = update_execution_status(conn, &execution.id, effective_status.clone())?
             {
+                crate::dispatch_admission::note_main_pool_occupancy_delta(occupancy_delta(
+                    &execution.status,
+                    &effective_status,
+                ));
                 result
                     .updated
                     .push(crate::dispatch_admission::apply_admission_wait(conn, updated)?);
