@@ -103,7 +103,7 @@ const MAX_DELIVERY_LEDGER: usize = 8192;
 /// "what counts as a turn ending" is the driver's answer rather than a
 /// Claude-shaped assumption baked into the dispatchers.
 #[derive(Debug, Clone, bon::Builder)]
-#[builder(on(String, into))]
+#[builder(on(String, into), builder_type(vis = "pub(self)"), start_fn(vis = "pub(self)"))]
 pub struct IncomingHookEvent {
     /// What the socket connection itself told us, independent of the
     /// payload. See [`HookConnection`].
