@@ -75,7 +75,9 @@
 //!   `Live` is constructed only by `live_read`.
 //! * [`AdmissionLane::Ordered`]: everything else, handled in request order and
 //!   never subject to read admission. `GetPrStatus` is `Bulk` unless `refresh`
-//!   is set, since a refresh probe must not hold a bulk slot.
+//!   is set, since a refresh probe must not hold a bulk slot. `GetPrChecks`
+//!   is `Bulk` unless `wait` (or a timeout) is set, since a wait must not
+//!   hold a bulk slot.
 //!
 //! ## Worker access
 //!
@@ -468,6 +470,20 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::GetIdea { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::GetOffsiteBackup => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::GetPrBody { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+        // Payload-dependent: a wait must not hold a bulk slot. Snapshot
+        // reads share the merge poller's already-published observation and
+        // never probe GitHub from the handler. Own-PR attribution matches
+        // GetWorkerContext/GetPrBody/GetPrStatus.
+        R::GetPrChecks { wait, timeout_secs, .. } => RequestContract::new(
+            ReplayContract::Always,
+            if *wait || timeout_secs.is_some() {
+                AdmissionLane::Ordered
+            } else {
+                AdmissionLane::Bulk
+            },
+            WorkerAccess::Allow,
+            ProgressionAccess::Allow,
+        ),
         // Payload-dependent: a refresh probe must not hold a bulk slot.
         // Own-PR reads use peer pid → execution → work item, with a run_id
         // cross-check, just like GetWorkerContext/GetPrBody. Refresh stays on

@@ -912,6 +912,29 @@ remaining_requests! {
         run_id: String,
     },
 
+    /// Worker → engine: the caller's own PR's CI checks from the shared
+    /// merge-poller observation, never a per-worker GitHub fetch.
+    ///
+    /// Attribution matches [`Self::GetWorkerContext`] exactly.
+    ///
+    /// `wait: false` (the default) is a snapshot: missing, stale, or
+    /// incomplete data fails explicitly with
+    /// [`FrontendEvent::PrChecksResult`] `outcome = no_data` (or `error` /
+    /// `no_pr`). `wait: true` holds until CI settles for the announced
+    /// head, the timeout elapses, or the observation is cancelled.
+    /// `timeout_secs` bounds a wait (default 2 hours, engine-capped);
+    /// supplying it without `wait` is treated as a wait.
+    ///
+    /// Replies with [`FrontendEvent::PrChecksResult`], or
+    /// [`FrontendEvent::ProposalRejected`] when attribution fails.
+    GetPrChecks {
+        run_id: String,
+        #[serde(default)]
+        wait: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u64>,
+    },
+
     /// Read-only: fetch one markdown document's body from GitHub.
     ///
     /// Identified by the `(repo, path, ref)` triple

@@ -178,6 +178,16 @@ fn live_lane_is_exactly_the_audited_local_only_set() {
             run_id: "run".into(),
             refresh: true,
         },
+        FrontendRequest::GetPrChecks {
+            run_id: "run".into(),
+            wait: false,
+            timeout_secs: None,
+        },
+        FrontendRequest::GetPrChecks {
+            run_id: "run".into(),
+            wait: true,
+            timeout_secs: Some(60),
+        },
         FrontendRequest::GetCoordinatorHandoff { redeliver: false },
         FrontendRequest::SetDispatchPaused {
             paused: true,
@@ -323,6 +333,34 @@ fn pr_status_refresh_leaves_the_bulk_lane_but_stays_replayable() {
             worker_progression(&status(refresh)),
             (WorkerAccess::Allow, ProgressionAccess::Allow),
             "refresh={refresh}"
+        );
+    }
+}
+
+#[test]
+fn pr_checks_wait_leaves_the_bulk_lane_but_stays_replayable() {
+    let checks = |wait, timeout_secs| FrontendRequest::GetPrChecks {
+        run_id: "run".into(),
+        wait,
+        timeout_secs,
+    };
+    assert_eq!(
+        replay_admission(&checks(false, None)),
+        (ReplayContract::Always, AdmissionLane::Bulk)
+    );
+    assert_eq!(
+        replay_admission(&checks(true, None)),
+        (ReplayContract::Always, AdmissionLane::Ordered)
+    );
+    assert_eq!(
+        replay_admission(&checks(false, Some(30))),
+        (ReplayContract::Always, AdmissionLane::Ordered)
+    );
+    for wait in [false, true] {
+        assert_eq!(
+            worker_progression(&checks(wait, None)),
+            (WorkerAccess::Allow, ProgressionAccess::Allow),
+            "wait={wait}"
         );
     }
 }
@@ -684,6 +722,18 @@ R::GetHost { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::GetIdea { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::GetOffsiteBackup => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::GetPrBody { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
+R::GetPrChecks {
+            wait, timeout_secs, ..
+        } => RequestContract::new(
+            ReplayContract::Always,
+            if *wait || timeout_secs.is_some() {
+                AdmissionLane::Ordered
+            } else {
+                AdmissionLane::Bulk
+            },
+            WorkerAccess::Allow,
+            ProgressionAccess::Allow,
+        ),
 R::GetPrStatus { refresh, .. } => RequestContract::new(
             ReplayContract::Always,
             if *refresh {

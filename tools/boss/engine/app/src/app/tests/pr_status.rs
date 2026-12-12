@@ -1,5 +1,6 @@
-// Behaviour tests for `FrontendRequest::GetPrStatus` / `GetPrBody` —
-// `boss pr status` / `boss pr body`, dispatched into `app::pr_status`.
+// Behaviour tests for `FrontendRequest::GetPrStatus` / `GetPrBody` /
+// `GetPrChecks` — `boss pr status` / `boss pr body` / `boss pr checks`,
+// dispatched into `app::pr_status`.
 //
 // Attribution is exercised the same way `app::tests::context` does: this
 // process's own pid is registered as the worker running the fixture's
@@ -10,7 +11,13 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use boss_protocol::{PrBodyView, PrStatusView, ProposalErrorCode};
+use boss_github::LeafVerdict;
+use boss_observation_contracts::ci_observations::{CheckRole, CiCheck, CiChecks, CiCompleteness};
+use boss_protocol::{
+    PrBodyView, PrChecksOutcome, PrChecksView, PrStatusView, ProposalErrorCode, WAIT_MAX_DURATION_SECS,
+};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
 
 use super::*;
 use crate::app::pr_status;
@@ -911,4 +918,830 @@ async fn set_pr_status_observation_reports_whether_classification_inputs_moved()
         )
         .unwrap();
     assert_eq!(ci, None, "CI for the previous head is dropped on a head change");
+}
+
+const CHECKS_HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const CHECKS_HEAD_NEW: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+async fn call_checks(
+    state: &Arc<ServerState>,
+    peer_pid: Option<libc::pid_t>,
+    run_id: &str,
+    wait: bool,
+    timeout_secs: Option<u64>,
+) -> FrontendEvent {
+    let sink = make_session_sink();
+    let ctx = dispatch_with_peer(state, &sink, peer_pid);
+    pr_status::handle_get_pr_checks(
+        ctx,
+        FrontendRequest::GetPrChecks {
+            run_id: run_id.to_owned(),
+            wait,
+            timeout_secs,
+        },
+    )
+    .await;
+    sole_response(&sink).await
+}
+
+fn checks_view(event: FrontendEvent) -> PrChecksView {
+    match event {
+        FrontendEvent::PrChecksResult { checks } => checks,
+        FrontendEvent::ProposalRejected { error } => panic!("expected checks, got rejection: {error}"),
+        other => panic!("expected PrChecksResult, got {other:?}"),
+    }
+}
+
+fn ci_leaf(name: &str, role: CheckRole, verdict: LeafVerdict, required: bool) -> CiCheck {
+    CiCheck::builder()
+        .name(name)
+        .verdict(verdict)
+        .required(required)
+        .role(role)
+        .build()
+}
+
+fn settled_probe(url: &str, head: &str, required_status: OpenPrCiStatus, checks: Vec<CiCheck>) -> PrLifecycleProbe {
+    PrLifecycleProbe::builder()
+        .url(url.to_owned())
+        .state(PrLifecycleState::Open(OpenPrStatus {
+            mergeability: OpenPrMergeability::Clean,
+            ci: required_status.clone(),
+        }))
+        .ci_checks(CiChecks {
+            checks,
+            completeness: CiCompleteness::Complete,
+            required_status,
+        })
+        .labels(Vec::new())
+        .review(PrReviewState::Unknown)
+        .head_ref_oid(head.to_owned())
+        .build()
+}
+
+fn publish_for(state: &ServerState, url: &str, probe: PrLifecycleProbe) {
+    let fetch = state
+        .ci_observations
+        .claim(url)
+        .expect("shared CI fetch should be claimable");
+    assert!(fetch.publish(&Ok(probe)), "publish must apply to the announced head");
+}
+
+async fn wait_until_declared(state: &ServerState, execution_id: &str) {
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(2);
+    loop {
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        if state.wait_registry.active(execution_id, now).is_some() {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("pr checks wait was not declared");
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[test]
+fn parse_published_head_reads_cube_json_even_with_preamble() {
+    assert_eq!(
+        pr_status::parse_published_head(
+            r#"{"action":"updated","url":"https://github.com/o/r/pull/1","number":1,"head":"abc123"}"#
+        )
+        .as_deref(),
+        Some("abc123")
+    );
+    assert_eq!(
+        pr_status::parse_published_head("cube: pushed\n{\"action\":\"pushed\",\"head\":\" deadbeef \"}\n"),
+        Some("deadbeef".to_owned())
+    );
+    assert_eq!(
+        pr_status::parse_published_head(&format!(
+            "https://github.com/spinyfin/mono/pull/1\nhead {CHECKS_HEAD}\n"
+        ))
+        .as_deref(),
+        Some(CHECKS_HEAD)
+    );
+    assert!(pr_status::parse_published_head("no json here").is_none());
+    assert!(pr_status::parse_published_head(r#"{"action":"created"}"#).is_none());
+    assert!(pr_status::parse_published_head("head not-a-sha").is_none());
+    assert!(pr_status::parse_published_head("head abcd").is_none());
+}
+
+#[test]
+fn announce_from_publication_output_requires_a_publication_command_and_verified_sha() {
+    let observations = boss_observation_contracts::ci_observations::CiObservations::default();
+    let url = "https://github.com/spinyfin/mono/pull/1";
+    let output = format!("{url}\nhead {CHECKS_HEAD}\n");
+    pr_status::announce_from_publication_output(&observations, "gh pr view 1", &output, &[url.to_owned()]);
+    assert!(observations.announced_head(url).is_none());
+    pr_status::announce_from_publication_output(
+        &observations,
+        "cube pr create --branch b --title t --body-file f",
+        &output,
+        &[url.to_owned()],
+    );
+    assert_eq!(observations.announced_head(url).as_deref(), Some(CHECKS_HEAD));
+}
+
+#[test]
+fn announce_from_publication_output_does_not_attribute_a_head_to_an_unrelated_pr() {
+    let observations = boss_observation_contracts::ci_observations::CiObservations::default();
+    let origin = "https://github.com/spinyfin/mono/pull/9";
+    let published = "https://github.com/spinyfin/mono/pull/25";
+    let output = format!("see {origin}\n{published}\nhead {CHECKS_HEAD}\n");
+    pr_status::announce_from_publication_output(
+        &observations,
+        "cube pr create --branch b",
+        &output,
+        &[origin.to_owned(), published.to_owned()],
+    );
+    assert!(observations.announced_head(origin).is_none());
+    assert!(observations.announced_head(published).is_none());
+}
+
+#[test]
+fn announce_from_publication_output_binds_the_json_url_when_output_cites_another_pr() {
+    let observations = boss_observation_contracts::ci_observations::CiObservations::default();
+    let origin = "https://github.com/spinyfin/mono/pull/9";
+    let published = "https://github.com/spinyfin/mono/pull/25";
+    let output = format!(
+        "see {origin}\n{{\"action\":\"created\",\"url\":\"{published}\",\"number\":25,\"head\":\"{CHECKS_HEAD}\"}}\n"
+    );
+    pr_status::announce_from_publication_output(
+        &observations,
+        "cube pr create --branch b",
+        &output,
+        &[origin.to_owned(), published.to_owned()],
+    );
+    assert_eq!(observations.announced_head(published).as_deref(), Some(CHECKS_HEAD));
+    assert!(observations.announced_head(origin).is_none());
+}
+
+#[tokio::test]
+async fn checks_snapshot_without_announced_head_is_no_data() {
+    let fx = PrFixture::new();
+    fx.seed_snapshot("mergeable", "CLEAN", "stale-db-head", "1700000000");
+    let view = checks_view(call_checks(&fx.server_state, Some(self_pid()), &fx.execution_id, false, None).await);
+    assert_eq!(view.outcome, PrChecksOutcome::NoData);
+    assert_eq!(view.pr_url.as_deref(), Some(fx.pr_url.as_str()));
+    assert!(view.head_sha.is_none());
+}
+
+#[tokio::test]
+async fn checks_snapshot_of_settled_announced_head_is_pass() {
+    let fx = PrFixture::new();
+    let _keep = fx.server_state.ci_observations.subscribe(&fx.pr_url);
+    fx.server_state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD);
+    publish_for(
+        &fx.server_state,
+        &fx.pr_url,
+        settled_probe(
+            &fx.pr_url,
+            CHECKS_HEAD,
+            OpenPrCiStatus::Clean,
+            vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::Pass, true)],
+        ),
+    );
+    let view = checks_view(call_checks(&fx.server_state, Some(self_pid()), &fx.execution_id, false, None).await);
+    assert_eq!(view.outcome, PrChecksOutcome::Pass);
+    assert_eq!(view.head_sha.as_deref(), Some(CHECKS_HEAD));
+    assert_eq!(view.completeness.as_deref(), Some("complete"));
+    assert_eq!(view.checks.len(), 1);
+    assert_eq!(view.checks[0].role, "ci");
+    assert_eq!(view.checks[0].verdict, "pass");
+}
+
+#[tokio::test]
+async fn checks_snapshot_of_review_only_never_passes() {
+    let fx = PrFixture::new();
+    let _keep = fx.server_state.ci_observations.subscribe(&fx.pr_url);
+    fx.server_state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD);
+    publish_for(
+        &fx.server_state,
+        &fx.pr_url,
+        settled_probe(
+            &fx.pr_url,
+            CHECKS_HEAD,
+            OpenPrCiStatus::Clean,
+            vec![ci_leaf("Owner Approval", CheckRole::Review, LeafVerdict::Pass, true)],
+        ),
+    );
+    let view = checks_view(call_checks(&fx.server_state, Some(self_pid()), &fx.execution_id, false, None).await);
+    assert_eq!(view.outcome, PrChecksOutcome::Pending);
+    assert_eq!(view.checks[0].role, "review");
+}
+
+#[tokio::test]
+async fn checks_snapshot_of_incomplete_or_error_is_explicit() {
+    let fx = PrFixture::new();
+    let _keep = fx.server_state.ci_observations.subscribe(&fx.pr_url);
+    fx.server_state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD);
+    let fetch = fx.server_state.ci_observations.claim(&fx.pr_url).unwrap();
+    let mut probe = settled_probe(
+        &fx.pr_url,
+        CHECKS_HEAD,
+        OpenPrCiStatus::InFlight,
+        vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::InFlight, true)],
+    );
+    probe.ci_checks = Some(CiChecks {
+        checks: probe.ci_checks.unwrap().checks,
+        completeness: CiCompleteness::Incomplete {
+            reason: "check rollup truncated".into(),
+        },
+        required_status: OpenPrCiStatus::InFlight,
+    });
+    assert!(fetch.publish(&Ok(probe)));
+    let view = checks_view(call_checks(&fx.server_state, Some(self_pid()), &fx.execution_id, false, None).await);
+    assert_eq!(view.outcome, PrChecksOutcome::NoData);
+    assert_eq!(view.completeness.as_deref(), Some("incomplete"));
+
+    fx.server_state
+        .ci_observations
+        .announce_head(&fx.pr_url, CHECKS_HEAD_NEW);
+    let fetch = fx.server_state.ci_observations.claim(&fx.pr_url).unwrap();
+    assert!(fetch.publish(&Err("github unavailable".into())));
+    let view = checks_view(call_checks(&fx.server_state, Some(self_pid()), &fx.execution_id, false, None).await);
+    assert_eq!(view.outcome, PrChecksOutcome::Error);
+    assert_eq!(view.error.as_deref(), Some("github unavailable"));
+}
+
+#[tokio::test]
+async fn checks_wait_times_out_without_data() {
+    let fx = PrFixture::new();
+    fx.server_state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD);
+    let view = checks_view(
+        tokio::time::timeout(
+            tokio::time::Duration::from_secs(5),
+            call_checks(&fx.server_state, Some(self_pid()), &fx.execution_id, true, Some(1)),
+        )
+        .await
+        .expect("timeout path must finish"),
+    );
+    assert_eq!(view.outcome, PrChecksOutcome::Timeout);
+    assert_eq!(view.pr_url.as_deref(), Some(fx.pr_url.as_str()));
+}
+
+#[tokio::test]
+async fn checks_wait_returns_fail_for_required_ci() {
+    let fx = PrFixture::new();
+    let waiter = tokio::spawn({
+        let state = fx.server_state.clone();
+        let execution_id = fx.execution_id.clone();
+        async move { call_checks(&state, Some(self_pid()), &execution_id, true, Some(5)).await }
+    });
+    wait_until_declared(&fx.server_state, &fx.execution_id).await;
+    fx.server_state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD);
+    publish_for(
+        &fx.server_state,
+        &fx.pr_url,
+        settled_probe(
+            &fx.pr_url,
+            CHECKS_HEAD,
+            OpenPrCiStatus::Failing { failures: vec![] },
+            vec![
+                CiCheck::builder()
+                    .name("build")
+                    .verdict(LeafVerdict::Fail {
+                        conclusion: "FAILURE".into(),
+                    })
+                    .required(true)
+                    .role(CheckRole::Ci)
+                    .details_url("https://ci.example/job/1")
+                    .build(),
+            ],
+        ),
+    );
+    let view = checks_view(waiter.await.unwrap());
+    assert_eq!(view.outcome, PrChecksOutcome::Fail);
+    assert_eq!(view.checks[0].details_url.as_deref(), Some("https://ci.example/job/1"));
+}
+
+#[tokio::test]
+async fn superseded_head_never_satisfies_a_wait() {
+    let fx = PrFixture::new();
+    let _keep = fx.server_state.ci_observations.subscribe(&fx.pr_url);
+    fx.server_state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD);
+    publish_for(
+        &fx.server_state,
+        &fx.pr_url,
+        settled_probe(
+            &fx.pr_url,
+            CHECKS_HEAD,
+            OpenPrCiStatus::Clean,
+            vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::Pass, true)],
+        ),
+    );
+    fx.server_state
+        .ci_observations
+        .announce_head(&fx.pr_url, CHECKS_HEAD_NEW);
+    let waiter = tokio::spawn({
+        let state = fx.server_state.clone();
+        let execution_id = fx.execution_id.clone();
+        async move { call_checks(&state, Some(self_pid()), &execution_id, true, Some(5)).await }
+    });
+    wait_until_declared(&fx.server_state, &fx.execution_id).await;
+    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    assert!(!waiter.is_finished(), "a wait must not complete on a superseded head");
+    let stale = fx.server_state.ci_observations.claim(&fx.pr_url);
+    if let Some(fetch) = stale {
+        assert!(
+            !fetch.publish(&Ok(settled_probe(
+                &fx.pr_url,
+                CHECKS_HEAD,
+                OpenPrCiStatus::Clean,
+                vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::Pass, true)],
+            ))),
+            "a fetch for a superseded head must not land"
+        );
+    }
+    // A mismatched publish backs the cadence off; re-announce so the new
+    // head is claimable immediately, as a later push would be.
+    fx.server_state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD);
+    fx.server_state
+        .ci_observations
+        .announce_head(&fx.pr_url, CHECKS_HEAD_NEW);
+    publish_for(
+        &fx.server_state,
+        &fx.pr_url,
+        settled_probe(
+            &fx.pr_url,
+            CHECKS_HEAD_NEW,
+            OpenPrCiStatus::Clean,
+            vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::Pass, true)],
+        ),
+    );
+    let view = checks_view(waiter.await.unwrap());
+    assert_eq!(view.outcome, PrChecksOutcome::Pass);
+    assert_eq!(view.head_sha.as_deref(), Some(CHECKS_HEAD_NEW));
+}
+
+#[tokio::test]
+async fn concurrent_waiters_share_one_upstream_fetch() {
+    let fx = PrFixture::new();
+    let waiter_a = tokio::spawn({
+        let state = fx.server_state.clone();
+        let execution_id = fx.execution_id.clone();
+        async move { call_checks(&state, Some(self_pid()), &execution_id, true, Some(5)).await }
+    });
+    wait_until_declared(&fx.server_state, &fx.execution_id).await;
+    let waiter_b = tokio::spawn({
+        let state = fx.server_state.clone();
+        let execution_id = fx.execution_id.clone();
+        async move { call_checks(&state, Some(self_pid()), &execution_id, true, Some(5)).await }
+    });
+    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    fx.server_state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD);
+    let fetch = fx
+        .server_state
+        .ci_observations
+        .claim(&fx.pr_url)
+        .expect("one waiter-shared fetch");
+    assert!(
+        fx.server_state.ci_observations.claim(&fx.pr_url).is_none(),
+        "a second claim must not start another GitHub fetch"
+    );
+    assert!(fetch.publish(&Ok(settled_probe(
+        &fx.pr_url,
+        CHECKS_HEAD,
+        OpenPrCiStatus::Clean,
+        vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::Pass, true)],
+    ))));
+    let a = checks_view(waiter_a.await.unwrap());
+    let b = checks_view(waiter_b.await.unwrap());
+    assert_eq!(a.outcome, PrChecksOutcome::Pass);
+    assert_eq!(b.outcome, PrChecksOutcome::Pass);
+    assert_eq!(a.head_sha, b.head_sha);
+}
+
+#[tokio::test]
+async fn checks_wait_cleanup_clears_nudge_hold_and_keeps_budget() {
+    let fx = PrFixture::new();
+    let waiter = tokio::spawn({
+        let state = fx.server_state.clone();
+        let execution_id = fx.execution_id.clone();
+        async move { call_checks(&state, Some(self_pid()), &execution_id, true, Some(30)).await }
+    });
+    wait_until_declared(&fx.server_state, &fx.execution_id).await;
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let granted = fx.server_state.wait_registry.total_granted_secs(&fx.execution_id);
+    assert!(granted > 0);
+    waiter.abort();
+    let _ = waiter.await;
+    let now_after = now.max(boss_engine_utils::epoch_time::now_epoch_secs());
+    assert!(
+        fx.server_state
+            .wait_registry
+            .active(&fx.execution_id, now_after)
+            .is_none()
+    );
+    let remaining = fx.server_state.wait_registry.total_granted_secs(&fx.execution_id);
+    assert!(
+        remaining < granted,
+        "unused CI wait time must be refunded: remaining {remaining}, granted {granted}"
+    );
+}
+
+#[tokio::test]
+async fn checks_wait_does_not_replace_an_already_active_wait() {
+    let fx = PrFixture::new();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    fx.server_state
+        .wait_registry
+        .declare(
+            &fx.execution_id,
+            "waiting on a long job".into(),
+            Some("pid".into()),
+            120,
+            now,
+        )
+        .unwrap();
+    let waiter = tokio::spawn({
+        let state = fx.server_state.clone();
+        let execution_id = fx.execution_id.clone();
+        async move { call_checks(&state, Some(self_pid()), &execution_id, true, Some(5)).await }
+    });
+    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    let active = fx
+        .server_state
+        .wait_registry
+        .active(&fx.execution_id, boss_engine_utils::epoch_time::now_epoch_secs())
+        .expect("original wait remains");
+    assert_eq!(active.reason, "waiting on a long job");
+    waiter.abort();
+    let _ = waiter.await;
+    let still = fx
+        .server_state
+        .wait_registry
+        .active(&fx.execution_id, boss_engine_utils::epoch_time::now_epoch_secs())
+        .expect("aborting pr checks must not cancel a pre-existing wait");
+    assert_eq!(still.reason, "waiting on a long job");
+}
+
+#[tokio::test]
+async fn checks_resolve_pr_via_chain_root_for_revision_execution() {
+    use boss_protocol::{CreateExecutionInput, CreateRevisionInput};
+    use boss_work_db::{FakePrStateChecker, PrOpenState};
+
+    let (server_state, _dir) = test_server_state();
+    let db = &server_state.work_db;
+    let product = boss_engine_runtime::test_support::create_test_product(db);
+    let root = boss_engine_runtime::test_support::create_test_chore(db, product.id.clone(), "Root chore");
+    let pr_url = "https://github.com/example/repo/pull/77".to_owned();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = ?1 WHERE id = ?2",
+            rusqlite::params![pr_url, root.id],
+        )
+        .unwrap();
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+    let revision = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(root.id.clone())
+                .description("Fix the thing")
+                .build(),
+            &checker,
+        )
+        .unwrap();
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(revision.id.clone())
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    server_state.worker_registry.register(self_pid(), execution.id.clone());
+
+    let _keep = server_state.ci_observations.subscribe(&pr_url);
+    server_state.ci_observations.announce_head(&pr_url, CHECKS_HEAD);
+    publish_for(
+        &server_state,
+        &pr_url,
+        settled_probe(
+            &pr_url,
+            CHECKS_HEAD,
+            OpenPrCiStatus::Clean,
+            vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::Pass, true)],
+        ),
+    );
+    let view = checks_view(call_checks(&server_state, Some(self_pid()), &execution.id, false, None).await);
+    assert_eq!(view.pr_url.as_deref(), Some(pr_url.as_str()));
+    assert_eq!(view.outcome, PrChecksOutcome::Pass);
+}
+
+#[tokio::test]
+async fn checks_snapshot_of_in_flight_ci_is_pending() {
+    let fx = PrFixture::new();
+    let _keep = fx.server_state.ci_observations.subscribe(&fx.pr_url);
+    fx.server_state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD);
+    publish_for(
+        &fx.server_state,
+        &fx.pr_url,
+        settled_probe(
+            &fx.pr_url,
+            CHECKS_HEAD,
+            OpenPrCiStatus::InFlight,
+            vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::InFlight, true)],
+        ),
+    );
+    let view = checks_view(call_checks(&fx.server_state, Some(self_pid()), &fx.execution_id, false, None).await);
+    assert_eq!(view.outcome, PrChecksOutcome::Pending);
+}
+
+#[tokio::test]
+async fn checks_snapshot_waits_briefly_for_the_first_announced_reading() {
+    let fx = PrFixture::new();
+    fx.server_state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD);
+    let waiter = tokio::spawn({
+        let state = fx.server_state.clone();
+        let execution_id = fx.execution_id.clone();
+        async move { call_checks(&state, Some(self_pid()), &execution_id, false, None).await }
+    });
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(2);
+    loop {
+        if fx
+            .server_state
+            .ci_observations
+            .interested_urls()
+            .iter()
+            .any(|url| url == &fx.pr_url)
+        {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("snapshot did not subscribe in time for a fetch");
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+    }
+    publish_for(
+        &fx.server_state,
+        &fx.pr_url,
+        settled_probe(
+            &fx.pr_url,
+            CHECKS_HEAD,
+            OpenPrCiStatus::Clean,
+            vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::Pass, true)],
+        ),
+    );
+    let view = checks_view(waiter.await.unwrap());
+    assert_eq!(view.outcome, PrChecksOutcome::Pass);
+}
+
+#[tokio::test]
+async fn checks_wait_without_announced_head_explains_how_to_publish() {
+    let fx = PrFixture::new();
+    let waiter = tokio::spawn({
+        let state = fx.server_state.clone();
+        let execution_id = fx.execution_id.clone();
+        async move { call_checks(&state, Some(self_pid()), &execution_id, true, Some(120)).await }
+    });
+    wait_until_declared(&fx.server_state, &fx.execution_id).await;
+    if let Some(fetch) = fx.server_state.ci_observations.claim(&fx.pr_url) {
+        assert!(fetch.publish(&Ok(settled_probe(
+            &fx.pr_url,
+            CHECKS_HEAD,
+            OpenPrCiStatus::Clean,
+            vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::Pass, true)],
+        ))));
+    }
+    let view = checks_view(
+        tokio::time::timeout(tokio::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("timeout path must finish")
+            .unwrap(),
+    );
+    assert_eq!(view.outcome, PrChecksOutcome::NoData);
+    assert!(view.error.as_deref().unwrap().contains("cube pr update"));
+    assert!(
+        fx.server_state
+            .wait_registry
+            .active(&fx.execution_id, boss_engine_utils::epoch_time::now_epoch_secs())
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn checks_wait_fails_when_nudge_protection_cannot_be_declared() {
+    let fx = PrFixture::new();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let first = fx
+        .server_state
+        .wait_registry
+        .declare(&fx.execution_id, "first".into(), None, WAIT_MAX_DURATION_SECS, now)
+        .unwrap();
+    fx.server_state
+        .wait_registry
+        .cancel(&fx.execution_id, first.generation, now, "done");
+    let second = fx
+        .server_state
+        .wait_registry
+        .declare(&fx.execution_id, "second".into(), None, WAIT_MAX_DURATION_SECS, now)
+        .unwrap();
+    fx.server_state
+        .wait_registry
+        .cancel(&fx.execution_id, second.generation, now, "done");
+    let view = checks_view(call_checks(&fx.server_state, Some(self_pid()), &fx.execution_id, true, Some(1)).await);
+    assert_eq!(view.outcome, PrChecksOutcome::Error);
+    assert!(
+        view.error
+            .as_deref()
+            .is_some_and(|error| error.contains("cannot be protected")),
+        "{:?}",
+        view.error
+    );
+}
+
+#[tokio::test]
+async fn checks_wait_reports_cancelled_when_the_sink_closes() {
+    let fx = PrFixture::new();
+    let sink = make_session_sink();
+    let ctx = dispatch_with_peer(&fx.server_state, &sink, Some(self_pid()));
+    let waiter = tokio::spawn(pr_status::handle_get_pr_checks(
+        ctx,
+        FrontendRequest::GetPrChecks {
+            run_id: fx.execution_id.clone(),
+            wait: true,
+            timeout_secs: Some(30),
+        },
+    ));
+    wait_until_declared(&fx.server_state, &fx.execution_id).await;
+    sink.close();
+    tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+        .await
+        .expect("wait must end when the session closes, not after the CI timeout")
+        .unwrap();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    assert!(
+        fx.server_state.wait_registry.active(&fx.execution_id, now).is_none(),
+        "closing the session must release the CI wait hold"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_disconnect_during_pr_checks_wait_clears_the_nudge_hold() {
+    let fx = PrFixture::new();
+    let (client, server) = UnixStream::pair().unwrap();
+    let handler = tokio::spawn(handle_frontend_connection(
+        server,
+        fx.server_state.clone(),
+        Some(self_pid()),
+    ));
+    let (read_half, mut write_half) = client.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut hello = String::new();
+    reader.read_line(&mut hello).await.unwrap();
+    let request = serde_json::json!({
+        "request_id": "req-checks-wait",
+        "payload": {
+            "type": "get_pr_checks",
+            "run_id": fx.execution_id,
+            "wait": true,
+            "timeout_secs": 120,
+        },
+    })
+    .to_string();
+    write_half.write_all(request.as_bytes()).await.unwrap();
+    write_half.write_all(b"\n").await.unwrap();
+    write_half.flush().await.unwrap();
+    wait_until_declared(&fx.server_state, &fx.execution_id).await;
+    drop(write_half);
+    drop(reader);
+    tokio::time::timeout(std::time::Duration::from_secs(5), handler)
+        .await
+        .expect("session must end after the peer closed, not after the CI timeout")
+        .unwrap()
+        .unwrap();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    assert!(
+        fx.server_state.wait_registry.active(&fx.execution_id, now).is_none(),
+        "disconnect must release the CI wait hold"
+    );
+}
+
+#[tokio::test]
+async fn checks_wait_reads_terminal_pr_observations() {
+    for state in [PrLifecycleState::Merged, PrLifecycleState::ClosedUnmerged] {
+        let fx = PrFixture::new();
+        fx.server_state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD);
+        let waiter = tokio::spawn({
+            let server = fx.server_state.clone();
+            let execution = fx.execution_id.clone();
+            async move { call_checks(&server, Some(self_pid()), &execution, true, Some(120)).await }
+        });
+        wait_until_declared(&fx.server_state, &fx.execution_id).await;
+        let mut probe = settled_probe(
+            &fx.pr_url,
+            CHECKS_HEAD,
+            OpenPrCiStatus::Clean,
+            vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::Pass, true)],
+        );
+        probe.state = state;
+        publish_for(&fx.server_state, &fx.pr_url, probe);
+        let view = checks_view(
+            tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+                .await
+                .expect("terminal probe must wake the waiter")
+                .unwrap(),
+        );
+        assert_eq!(view.outcome, PrChecksOutcome::Pass);
+    }
+}
+
+#[tokio::test]
+async fn ending_an_extended_ci_wait_restores_the_durable_original_deadline() {
+    let fx = PrFixture::new();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let original = fx
+        .server_state
+        .wait_registry
+        .declare(&fx.execution_id, "short job".into(), None, 60, now)
+        .unwrap();
+    let waiter = tokio::spawn({
+        let state = fx.server_state.clone();
+        let execution = fx.execution_id.clone();
+        async move { call_checks(&state, Some(self_pid()), &execution, true, Some(120)).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if fx
+                .server_state
+                .wait_registry
+                .active(&fx.execution_id, now)
+                .unwrap()
+                .holders
+                == 2
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let durable_deadline = || {
+        fx.server_state
+            .work_db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT expires_at FROM execution_declared_waits WHERE id = ?1",
+                rusqlite::params![original.wait_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert!(durable_deadline() >= now + 120);
+    waiter.abort();
+    let _ = waiter.await;
+    assert_eq!(durable_deadline(), original.expires_at_epoch);
+    assert_eq!(
+        fx.server_state
+            .wait_registry
+            .active(&fx.execution_id, now)
+            .unwrap()
+            .expires_at_epoch,
+        original.expires_at_epoch
+    );
+    assert_eq!(fx.server_state.wait_registry.total_granted_secs(&fx.execution_id), 60);
+}
+
+#[tokio::test]
+async fn closure_waiters_do_not_consume_writer_wakeups() {
+    use std::future::Future;
+    let sink = make_session_sink();
+    let a = sink.closed();
+    let b = sink.closed();
+    let writer = async {
+        let next = sink.next();
+        tokio::pin!(next);
+        std::future::poll_fn(|cx| {
+            assert!(next.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        sink.enqueue(FrontendEventEnvelope::response(
+            "delivered",
+            FrontendEvent::PrChecksResult {
+                checks: PrChecksView::builder().outcome(PrChecksOutcome::Pending).build(),
+            },
+        ));
+        assert_eq!(next.await.unwrap().request_id.as_deref(), Some("delivered"));
+        let next = sink.next();
+        tokio::pin!(next);
+        std::future::poll_fn(|cx| {
+            assert!(next.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        sink.close();
+        assert!(next.await.is_none());
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(a, b, writer);
+    })
+    .await
+    .expect("all closure listeners and the writer must finish");
 }

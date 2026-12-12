@@ -7,7 +7,8 @@
 //! `review_guide_prompt.rs`, `progression_prompt.rs`, `answer_agent*.rs`,
 //! `automation_triage.rs`, `ci_failure.rs` and `operator_question.rs`.
 //!
-//! `worker-api/1` accepts, as bound reads: context, PR status and PR body. It
+//! `worker-api/1` accepts, as bound reads: context, PR status, PR body and
+//! PR checks. It
 //! accepts attachment registration and listing, and the existing validated
 //! proposal kinds (done, wait, review reports/verdicts, blocked questions,
 //! followups and PR-created). The run-scoped writes below are validated and
@@ -505,7 +506,9 @@ mod artifacts {
 
 use anyhow::{Context, Result, ensure};
 use boss_host_execution::worker::{ExecutionRecord, Phase};
-use boss_protocol::{FrontendEvent, FrontendEventEnvelope, FrontendRequest, FrontendRequestEnvelope};
+use boss_protocol::{
+    FrontendEvent, FrontendEventEnvelope, FrontendRequest, FrontendRequestEnvelope, WAIT_MAX_DURATION_SECS,
+};
 use boss_protocol_spoke::{
     Validate,
     v1::{self, command, record},
@@ -891,6 +894,7 @@ impl Gateway {
                             (v1::WorkerMethod::RunContext, FrontendEvent::WorkerContextResult { .. })
                                 | (v1::WorkerMethod::PrStatus, FrontendEvent::PrStatusResult { .. })
                                 | (v1::WorkerMethod::PrBody, FrontendEvent::PrBodyResult { .. })
+                                | (v1::WorkerMethod::PrChecks, FrontendEvent::PrChecksResult { .. })
                                 | (
                                     v1::WorkerMethod::ConflictRules,
                                     FrontendEvent::ConflictRulesResult { .. }
@@ -1004,6 +1008,7 @@ impl Gateway {
             FrontendRequest::GetWorkerContext { run_id }
             | FrontendRequest::GetPrBody { run_id }
             | FrontendRequest::GetConflictRules { run_id }
+            | FrontendRequest::GetPrChecks { run_id, .. }
             | FrontendRequest::GetPrStatus { run_id, .. }
             | FrontendRequest::SubmitProposal { run_id, .. }
             | FrontendRequest::ListProposals { run_id, .. }
@@ -1109,9 +1114,9 @@ impl Gateway {
                 Ok(response("local_receipts", json!({"artifacts": state.artifacts})))
             }
             FrontendRequest::GetWorkerContext { .. } => {
-                self.read(&run, v1::WorkerMethod::RunContext, false, stamp).await
+                self.read(&run, v1::WorkerMethod::RunContext, false, None, stamp).await
             }
-            FrontendRequest::GetPrBody { .. } => self.read(&run, v1::WorkerMethod::PrBody, false, stamp).await,
+            FrontendRequest::GetPrBody { .. } => self.read(&run, v1::WorkerMethod::PrBody, false, None, stamp).await,
             FrontendRequest::GetConflictRules { .. } => {
                 // Cached per run like RunContext/PrBody: conflict-recipes.toml is
                 // human-edited host config that rarely changes within a single
@@ -1119,10 +1124,19 @@ impl Gateway {
                 // without falling back to it when the hub is unreachable.
                 // Run-scoped caching keeps repeated reads fast and resilient to
                 // transient hub disconnects.
-                self.read(&run, v1::WorkerMethod::ConflictRules, false, stamp).await
+                self.read(&run, v1::WorkerMethod::ConflictRules, false, None, stamp)
+                    .await
             }
             FrontendRequest::GetPrStatus { refresh, .. } => {
-                self.read(&run, v1::WorkerMethod::PrStatus, refresh, stamp).await
+                self.read(&run, v1::WorkerMethod::PrStatus, refresh, None, stamp).await
+            }
+            FrontendRequest::GetPrChecks { wait, timeout_secs, .. } => {
+                // Never serve a cached Pass for a superseded head. A wait
+                // extends the hub-reply deadline to the caller's timeout.
+                let waiting = wait || timeout_secs.is_some();
+                let deadline_secs = waiting.then(|| timeout_secs.unwrap_or(WAIT_MAX_DURATION_SECS));
+                self.read(&run, v1::WorkerMethod::PrChecks, true, deadline_secs, stamp)
+                    .await
             }
             _ => unreachable!(),
         }
@@ -1133,6 +1147,7 @@ impl Gateway {
         run: &v1::Run,
         method: v1::WorkerMethod,
         refresh: bool,
+        wait_timeout_secs: Option<u64>,
         stamp: &v1::Stamp,
     ) -> Result<FrontendEvent> {
         if !refresh {
@@ -1162,13 +1177,16 @@ impl Gateway {
                         method: method as i32,
                         proposal_id: String::new(),
                         refresh,
+                        wait: wait_timeout_secs.is_some(),
+                        timeout_secs: wait_timeout_secs.unwrap_or(0),
                     })),
                     ..Default::default()
                 },
                 Admission::Lifecycle,
             )],
         )?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline_secs = spoke_reply_deadline_secs(wait_timeout_secs);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(deadline_secs);
         loop {
             let reply = lock(&self.journal)?.source(run, &reply_key)?;
             if let Some(bytes) = reply {
@@ -1693,11 +1711,12 @@ impl Gateway {
     }
 }
 
-const READ_METHODS: [v1::WorkerMethod; 4] = [
+const READ_METHODS: [v1::WorkerMethod; 5] = [
     v1::WorkerMethod::RunContext,
     v1::WorkerMethod::PrStatus,
     v1::WorkerMethod::PrBody,
     v1::WorkerMethod::ConflictRules,
+    v1::WorkerMethod::PrChecks,
 ];
 
 /// Names the request whose wait timed out, per method.
@@ -1734,6 +1753,18 @@ fn receipt_event(receipt: &Receipt, duplicate: bool) -> FrontendEvent {
         json!({"receipt": receipt, "already_submitted": duplicate,
             "message": "Durably queued for hub validation. A local receipt does not finalize the run or release its workspace."}),
     )
+}
+
+/// Spoke-side reply deadline. The hub wait uses `wait_timeout_secs`; the
+/// spoke clock starts before the hub receives the request, so a wait that
+/// runs to its timeout on the hub would otherwise be reported as
+/// `hub_unavailable`. Non-wait reads keep the historical 2s deadline.
+fn spoke_reply_deadline_secs(wait_timeout_secs: Option<u64>) -> u64 {
+    const SPOKE_REPLY_MARGIN_SECS: u64 = 30;
+    match wait_timeout_secs {
+        Some(timeout) => timeout.saturating_add(SPOKE_REPLY_MARGIN_SECS).max(1),
+        None => 2,
+    }
 }
 
 #[cfg(test)]

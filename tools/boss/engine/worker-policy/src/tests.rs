@@ -263,6 +263,16 @@ fn get_pr_status_and_get_pr_body_are_allowed() {
     assert_allowed(FrontendRequest::GetPrBody {
         run_id: "exec_1".into(),
     });
+    assert_allowed(FrontendRequest::GetPrChecks {
+        run_id: "exec_1".into(),
+        wait: false,
+        timeout_secs: None,
+    });
+    assert_allowed(FrontendRequest::GetPrChecks {
+        run_id: "exec_1".into(),
+        wait: true,
+        timeout_secs: Some(30),
+    });
     assert_allowed(FrontendRequest::GetConflictRules {
         run_id: "exec_1".into(),
     });
@@ -754,6 +764,15 @@ fn pr_status_and_pr_body_results_carry_no_runtime_half_fields() {
             .build(),
     };
     assert_nothing_leaked(&sanitize_event_for_worker(body_event));
+
+    let checks_event = FrontendEvent::PrChecksResult {
+        checks: boss_protocol::PrChecksView::builder()
+            .outcome(boss_protocol::PrChecksOutcome::Pass)
+            .pr_url("https://github.com/o/r/pull/1")
+            .head_sha("abc")
+            .build(),
+    };
+    assert_nothing_leaked(&sanitize_event_for_worker(checks_event));
 }
 
 #[test]

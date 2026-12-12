@@ -245,6 +245,7 @@ pub(crate) struct CliReferenceSection {
 #[derive(Debug)]
 pub(crate) enum CliError {
     Usage(String),
+    Failed(String),
     NotFound(String),
     Conflict(String),
     EngineUnavailable(String),
@@ -285,8 +286,13 @@ impl CliError {
         Self::Application(message.into())
     }
 
+    pub(crate) fn failed(message: impl Into<String>) -> Self {
+        Self::Failed(message.into())
+    }
+
     pub(crate) fn exit_code(&self) -> ExitCode {
         match self {
+            Self::Failed(_) => ExitCode::from(1),
             Self::Usage(_) => ExitCode::from(2),
             Self::NotFound(_) => ExitCode::from(3),
             Self::Conflict(_) => ExitCode::from(4),
@@ -301,6 +307,7 @@ impl std::fmt::Display for CliError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Usage(message)
+            | Self::Failed(message)
             | Self::NotFound(message)
             | Self::Conflict(message)
             | Self::EngineUnavailable(message)

@@ -91,6 +91,19 @@ fn pr_status_refresh_probe_does_not_hold_a_bulk_slot() {
     assert!(!is_bulk_read(&status(true)));
 }
 
+#[test]
+fn pr_checks_wait_does_not_hold_a_bulk_slot() {
+    use boss_protocol::FrontendRequest as R;
+    let checks = |wait, timeout_secs| R::GetPrChecks {
+        run_id: "run".into(),
+        wait,
+        timeout_secs,
+    };
+    assert!(is_bulk_read(&checks(false, None)));
+    assert!(!is_bulk_read(&checks(true, None)));
+    assert!(!is_bulk_read(&checks(false, Some(30))));
+}
+
 /// The macOS app pipelines its connect and invalidation fan-out (about a
 /// dozen bulk reads, plus per-viewer comment reads) over one socket. With the
 /// default budget none of it may be rejected, even while one slow read

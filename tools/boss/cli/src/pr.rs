@@ -1,7 +1,8 @@
-//! `boss pr status` / `boss pr body` — bounded, read-only worker verbs
-//! over PR state Boss already has stored, so a worker session does not
-//! need `gh pr view` / `gh pr list --head` just to answer "what's my own
-//! PR's mergeable/CI state" or "what's my own PR's current description."
+//! `boss pr status` / `boss pr body` / `boss pr checks` — bounded,
+//! read-only worker verbs over PR state Boss already has stored, so a
+//! worker session does not need `gh pr view` / `gh pr list --head` /
+//! `gh pr checks` just to answer "what's my own PR's mergeable/CI state"
+//! or "what's my own PR's current description."
 //!
 //! Same identity model as `boss context` / `boss propose`: no work-item
 //! argument, the caller's own PR is resolved from `BOSS_RUN_ID` on the
@@ -10,10 +11,13 @@
 //! Design: `tools/boss/docs/designs/worker-proposal-api-replace-fragile-worker-to-engine-seams.md`
 //! §"Read-only model access and the exposure boundary".
 
-use boss_protocol::{FrontendEvent, FrontendRequest, PrBodyView, PrStatusView};
+use boss_protocol::{FrontendEvent, FrontendRequest, PrBodyView, PrChecksOutcome, PrChecksView, PrStatusView};
 
+use crate::propose::parse_wait_duration_secs;
 use crate::propose::render_proposal_rejection;
-use crate::{CliError, PrCommand, PrStatusArgs, RunContext, connect_for_work, print_entity, unexpected_event};
+use crate::{
+    CliError, PrChecksArgs, PrCommand, PrStatusArgs, RunContext, connect_for_work, print_entity, unexpected_event,
+};
 
 /// Read this worker session's execution id. See `propose::require_run_id`
 /// for the reasoning: neither `boss pr status` nor `boss pr body` accepts
@@ -30,6 +34,7 @@ pub(crate) async fn run_pr_command(command: PrCommand, ctx: &RunContext) -> Resu
     match command {
         PrCommand::Status(args) => run_pr_status_command(ctx, args).await,
         PrCommand::Body => run_pr_body_command(ctx).await,
+        PrCommand::Checks(args) => run_pr_checks_command(ctx, args).await,
     }
 }
 
@@ -107,6 +112,103 @@ async fn run_pr_body_command(ctx: &RunContext) -> Result<(), CliError> {
             Err(CliError::application(message))
         }
         other => Err(unexpected_event("pr body", &other)),
+    }
+}
+
+async fn run_pr_checks_command(ctx: &RunContext, args: PrChecksArgs) -> Result<(), CliError> {
+    let run_id = require_run_id()?;
+    let timeout_secs = match args.timeout.as_deref() {
+        Some(raw) => Some(parse_wait_duration_secs(raw).map_err(CliError::usage)?),
+        None => None,
+    };
+    let wait = args.wait || timeout_secs.is_some();
+    let mut client = connect_for_work(ctx).await?;
+    let response = client
+        .send_request(&FrontendRequest::GetPrChecks {
+            run_id,
+            wait,
+            timeout_secs,
+        })
+        .await
+        .map_err(|err| {
+            CliError::engine_unavailable(format!("boss pr checks lost the engine connection mid-request: {err}"))
+        })?;
+
+    match response {
+        FrontendEvent::PrChecksResult { checks } => {
+            print_entity(ctx, &checks, || print_pr_checks_human(&checks))?;
+            match checks.outcome {
+                PrChecksOutcome::Pass => Ok(()),
+                PrChecksOutcome::Fail => Err(CliError::failed("CI failed")),
+                PrChecksOutcome::Timeout => Err(CliError::application("CI wait timed out")),
+                PrChecksOutcome::Cancelled => Err(CliError::application("CI wait was cancelled")),
+                PrChecksOutcome::Error => Err(CliError::application(
+                    checks.error.unwrap_or_else(|| "CI observation error".to_owned()),
+                )),
+                PrChecksOutcome::NoData => Err(CliError::application(checks.error.unwrap_or_else(|| {
+                    "no complete CI observation for the announced head yet — pass --wait to hold until it settles"
+                        .to_owned()
+                }))),
+                PrChecksOutcome::NoPr => Err(CliError::application("no PR bound to this work item yet")),
+                PrChecksOutcome::Pending => Err(CliError::application("CI is still pending")),
+            }
+        }
+        FrontendEvent::ProposalRejected { error } => Err(render_proposal_rejection(None, error)),
+        FrontendEvent::WorkError { message } | FrontendEvent::Error { message, .. } => {
+            Err(CliError::application(message))
+        }
+        other => Err(unexpected_event("pr checks", &other)),
+    }
+}
+
+fn print_pr_checks_human(checks: &PrChecksView) {
+    match &checks.pr_url {
+        Some(pr_url) => println!("PR: {pr_url}"),
+        None => println!("PR: (none bound to this work item yet)"),
+    }
+    println!("Outcome: {}", outcome_label(checks.outcome));
+    println!("Head SHA: {}", checks.head_sha.as_deref().unwrap_or("(none)"));
+    match &checks.observed_at {
+        Some(observed_at) => println!("Observed at: {observed_at} (unix epoch seconds)"),
+        None => println!("Observed at: (none)"),
+    }
+    if let Some(completeness) = &checks.completeness {
+        match &checks.completeness_reason {
+            Some(reason) => println!("Completeness: {completeness} ({reason})"),
+            None => println!("Completeness: {completeness}"),
+        }
+    }
+    if let Some(error) = &checks.error {
+        println!("Error: {error}");
+    }
+    if checks.checks.is_empty() {
+        println!("Checks: (none)");
+        return;
+    }
+    println!("Checks:");
+    for check in &checks.checks {
+        let required = if check.required { "required" } else { "optional" };
+        let mut line = format!("  {} [{}] {} {}", check.name, check.role, required, check.verdict);
+        if let Some(conclusion) = &check.conclusion {
+            line.push_str(&format!(" ({conclusion})"));
+        }
+        if let Some(url) = &check.details_url {
+            line.push_str(&format!(" {url}"));
+        }
+        println!("{line}");
+    }
+}
+
+fn outcome_label(outcome: PrChecksOutcome) -> &'static str {
+    match outcome {
+        PrChecksOutcome::Pass => "pass",
+        PrChecksOutcome::Fail => "fail",
+        PrChecksOutcome::Pending => "pending",
+        PrChecksOutcome::Timeout => "timeout",
+        PrChecksOutcome::Cancelled => "cancelled",
+        PrChecksOutcome::Error => "error",
+        PrChecksOutcome::NoData => "no_data",
+        PrChecksOutcome::NoPr => "no_pr",
     }
 }
 

@@ -4,8 +4,8 @@ use boss_host_execution::{
     worker::{ExecutionRecord, ObservationConfig, Phase},
 };
 use boss_protocol::{
-    ConflictRecipeView, ConflictRulesView, FrontendEvent, KeepBothRuleView, PrBodyView, Product, Task, TaskKind,
-    TaskStatus, WorkItemDependencyDetail, WorkerContextBundle,
+    ConflictRecipeView, ConflictRulesView, FrontendEvent, KeepBothRuleView, PrBodyView, PrChecksOutcome, PrChecksView,
+    Product, Task, TaskKind, TaskStatus, WorkItemDependencyDetail, WorkerContextBundle,
 };
 use boss_protocol_spoke::v1::{self, command, record};
 use boss_spoke_journal::{Journal, Limits};
@@ -1103,6 +1103,106 @@ async fn a_late_hub_reply_fills_the_cache_and_leaves_no_rows_behind() {
     let _ = task.await;
 }
 
+#[tokio::test]
+async fn pr_checks_wait_bypasses_cache_and_carries_timeout() {
+    let root = tempfile::tempdir().unwrap();
+    let execution = execution(root.path());
+    let gateway = open(root.path());
+    save(&gateway, &execution);
+    let socket = root.path().join("worker.sock");
+    let task = server(&gateway, &socket);
+
+    let fetch = tokio::spawn({
+        let socket = socket.clone();
+        async move { cli(&socket, "execution", &["pr", "checks", "--wait", "--timeout", "5s"]).await }
+    });
+    let request = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(request) = records(&gateway).into_iter().find_map(|r| match r.body {
+                Some(record::Body::Request(r)) => Some(r),
+                _ => None,
+            }) {
+                break request;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(request.method, v1::WorkerMethod::PrChecks as i32);
+    assert!(request.refresh);
+    assert!(request.wait);
+    assert_eq!(request.timeout_secs, 5);
+
+    let expected = PrChecksView::builder()
+        .outcome(PrChecksOutcome::Pass)
+        .pr_url("https://github.com/o/r/pull/1")
+        .head_sha("abc")
+        .build();
+    let reply = command(
+        &identity(&execution),
+        command::Body::WorkerReply(v1::WorkerReply {
+            request_id: request.request_id,
+            code: v1::ResultCode::Ok as i32,
+            result_json: serde_json::to_vec(&FrontendEvent::PrChecksResult {
+                checks: expected.clone(),
+            })
+            .unwrap(),
+            revision: "hub-ci".into(),
+            observed_unix_ms: 91011,
+            reason: String::new(),
+        }),
+    );
+    gateway.apply(&reply).unwrap();
+    let live = fetch.await.unwrap();
+    assert!(String::from_utf8_lossy(&live.stderr).contains("hub-ci"));
+    let live_checks: PrChecksView = serde_json::from_value(success(live)).unwrap();
+    assert_eq!(live_checks, expected);
+
+    // A later snapshot still goes to the hub: PrChecks never serves a cached Pass.
+    let fetch = tokio::spawn({
+        let socket = socket.clone();
+        async move { cli(&socket, "execution", &["pr", "checks"]).await }
+    });
+    let request = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(request) = records(&gateway).into_iter().find_map(|r| match r.body {
+                Some(record::Body::Request(r)) if r.method == v1::WorkerMethod::PrChecks as i32 && !r.wait => Some(r),
+                _ => None,
+            }) {
+                break request;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(request.refresh);
+    assert!(!request.wait);
+    let reply = command(
+        &identity(&execution),
+        command::Body::WorkerReply(v1::WorkerReply {
+            request_id: request.request_id,
+            code: v1::ResultCode::Ok as i32,
+            result_json: serde_json::to_vec(&FrontendEvent::PrChecksResult {
+                checks: expected.clone(),
+            })
+            .unwrap(),
+            revision: "hub-ci-2".into(),
+            observed_unix_ms: 91012,
+            reason: String::new(),
+        }),
+    );
+    gateway.apply(&reply).unwrap();
+    let live = fetch.await.unwrap();
+    let freshness = String::from_utf8_lossy(&live.stderr);
+    assert!(freshness.contains("hub-ci-2"));
+    assert!(!freshness.contains("cached"));
+
+    task.abort();
+    let _ = task.await;
+}
+
 fn pr_url_output(root: &Path, execution: &mut ExecutionRecord) {
     let output = root.join("pr-url.json");
     std::fs::write(&output, br#"{"pr_url":"https://github.com/spinyfin/mono/pull/123"}"#).unwrap();
@@ -1800,4 +1900,15 @@ fn answer_reply_rejects_invalid_proposal_before_journaling_then_accepts_correcte
         !matches!(accepted, FrontendEvent::ProposalRejected { .. }),
         "{accepted:?}"
     );
+}
+
+#[test]
+fn spoke_reply_deadline_adds_margin_beyond_the_hub_timeout() {
+    use boss_protocol::WAIT_MAX_DURATION_SECS;
+    assert_eq!(crate::spoke_reply_deadline_secs(Some(5)), 35);
+    assert_eq!(
+        crate::spoke_reply_deadline_secs(Some(WAIT_MAX_DURATION_SECS)),
+        WAIT_MAX_DURATION_SECS.saturating_add(30)
+    );
+    assert_eq!(crate::spoke_reply_deadline_secs(None), 2);
 }

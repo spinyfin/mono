@@ -1238,6 +1238,10 @@ pub enum FrontendEvent {
     /// as Boss snapshotted it at the start of this execution's run.
     #[worker(passthrough)]
     PrBodyResult { body: PrBodyView },
+    /// Reply for [`FrontendRequest::GetPrChecks`]: the caller's own PR's
+    /// CI observation from the shared merge poller.
+    #[worker(passthrough)]
+    PrChecksResult { checks: PrChecksView },
     /// Operator recovery completed; this response is never broadcast to workers.
     #[worker(passthrough)]
     PredecessorCleared { message: String },

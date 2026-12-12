@@ -502,6 +502,7 @@ enum WorkerMethod {
   PR_BODY = 3;
   PROPOSAL_STATUS = 4;
   CONFLICT_RULES = 5;
+  PR_CHECKS = 6;
 }
 message WorkerRequest {
   string request_id = 1;
@@ -509,6 +510,10 @@ message WorkerRequest {
   string proposal_id = 3;
   // Optional bounded live PR refresh; absence keeps stored-state semantics.
   bool refresh = 4;
+  // Hold until shared CI settles. Absence is a snapshot.
+  bool wait = 5;
+  // Bound a wait, in seconds. Zero means the method default.
+  uint64 timeout_secs = 6;
 }
 message WorkerReply {
   string request_id = 1;
