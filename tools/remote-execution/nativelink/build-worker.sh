@@ -71,6 +71,7 @@ PATCHES=(
   "zstd-at-rest-tests.patch - Linux hub"
   "zstd-at-rest-wire.patch - Linux hub"
   "size-partitioning-wire.patch size-partitioning Linux hub"
+  "compressed-upload-flow-control.patch compressed-flow Linux hub"
 )
 
 die() {
@@ -256,6 +257,12 @@ PY
 # patch like the others so that the checkout check below covers it, written
 # here because the version depends on which patches the platform takes.
 stamp_version() {
+  if [[ "$role" == "hub" ]]; then
+    # Compile the real deployment config into the HTTP/2 ByteStream regression.
+    # Keep one source of truth for the store stack and compression capability.
+    cp "$script_dir/hub.json5" "$1/nativelink-service/tests/data/mono-hub.json5"
+    git -C "$1" add --intent-to-add nativelink-service/tests/data/mono-hub.json5
+  fi
   printf '%s\n' \
     'diff --git a/BUILD.bazel b/BUILD.bazel' \
     '--- a/BUILD.bazel' \

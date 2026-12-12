@@ -1,0 +1,238 @@
+Prevent HTTP/2 connection starvation during bounded compressed uploads.
+
+Applies to NativeLink v1.8.6 (37f3b206a8e6d55613abae2b18a0665fff24e096).
+Apply after size-partitioning-wire.patch. See compressed-upload-flow-control.md.
+
+diff --git a/nativelink-config/src/cas_server.rs b/nativelink-config/src/cas_server.rs
+--- a/nativelink-config/src/cas_server.rs
++++ b/nativelink-config/src/cas_server.rs
+@@ -740,8 +740,8 @@
+ /// For documentation on what each of these do, see the hyper documentation:
+ /// See: <https://docs.rs/hyper/latest/hyper/server/conn/struct.Http.html>
+ ///
+-/// Note: All of these default to hyper's default values unless otherwise
+-/// specified.
++/// Flow-control defaults reserve connection credit for every admitted stream.
++/// Other settings use hyper's defaults unless specified.
+ #[derive(Deserialize, Serialize, Debug, Default, Clone, Copy)]
+ #[serde(deny_unknown_fields)]
+ #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+@@ -808,6 +808,32 @@
+         deserialize_with = "convert_optional_numeric_with_shellexpand"
+     )]
+     pub experimental_http2_max_header_list_size: Option<u32>,
++}
++
++impl HttpServerConfig {
++    /// Bound queued DATA per stream while a store waits for admission.
++    pub fn http2_stream_window(&self) -> u32 {
++        self.experimental_http2_initial_stream_window_size
++            .unwrap_or(65_535)
++    }
++
++    /// Keep connection credit available even when all but one stream stop
++    /// reading. Otherwise queued zstd uploads can exhaust shared credit while
++    /// the admitted uploads need that credit to finish and release their slots.
++    /// The default exceeds twice 200 * 65,535 bytes, including headroom for
++    /// HTTP/2's batched `WINDOW_UPDATE` notifications. Explicit overrides must
++    /// keep the connection window above twice streams * stream window too.
++    pub fn http2_connection_window(&self) -> u32 {
++        self.experimental_http2_initial_connection_window_size
++            .unwrap_or(32 * 1024 * 1024)
++    }
++
++    /// Bound the streams sharing the connection receive window. This preserves
++    /// hyper's pinned default while making the flow-control budget explicit.
++    pub fn http2_concurrent_streams(&self) -> u32 {
++        self.experimental_http2_max_concurrent_streams
++            .unwrap_or(200)
++    }
+ }
+ 
+ #[derive(Deserialize, Serialize, Debug)]
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -704,20 +704,15 @@
+                     || "Could not convert experimental_http2_max_pending_accept_reset_streams",
+                 )?);
+         }
+-        if let Some(value) = http_config.experimental_http2_initial_stream_window_size {
+-            http.http2().initial_stream_window_size(value);
+-        }
+-        if let Some(value) = http_config.experimental_http2_initial_connection_window_size {
+-            http.http2().initial_connection_window_size(value);
+-        }
++        http.http2()
++            .initial_stream_window_size(http_config.http2_stream_window())
++            .initial_connection_window_size(http_config.http2_connection_window())
++            .max_concurrent_streams(http_config.http2_concurrent_streams());
+         if let Some(value) = http_config.experimental_http2_adaptive_window {
+             http.http2().adaptive_window(value);
+         }
+         if let Some(value) = http_config.experimental_http2_max_frame_size {
+             http.http2().max_frame_size(value);
+-        }
+-        if let Some(value) = http_config.experimental_http2_max_concurrent_streams {
+-            http.http2().max_concurrent_streams(value);
+         }
+         if let Some(value) = http_config.experimental_http2_keep_alive_timeout_s {
+             http.http2()
+diff --git a/nativelink-service/BUILD.bazel b/nativelink-service/BUILD.bazel
+--- a/nativelink-service/BUILD.bazel
++++ b/nativelink-service/BUILD.bazel
+@@ -116,6 +116,7 @@
+         "@crates//:prost",
+         "@crates//:prost-types",
+         "@crates//:serde_json",
++        "@crates//:serde_json5",
+         "@crates//:sha2",
+         "@crates//:tempfile",
+         "@crates//:tokio",
+diff --git a/nativelink-service/tests/bytestream_server_test.rs b/nativelink-service/tests/bytestream_server_test.rs
+--- a/nativelink-service/tests/bytestream_server_test.rs
++++ b/nativelink-service/tests/bytestream_server_test.rs
+@@ -303,7 +303,11 @@
+     let mut rx = UnboundedReceiverStream::new(rx);
+ 
+     let server_spawn = spawn!("grpc_server", async move {
+-        let http = auto::Builder::new(Executor);
++        let mut http = auto::Builder::new(Executor);
++        http.http2()
++            .initial_stream_window_size(http_listener.advanced_http.http2_stream_window())
++            .initial_connection_window_size(http_listener.advanced_http.http2_connection_window())
++            .max_concurrent_streams(http_listener.advanced_http.http2_concurrent_streams());
+         let mut service = bs_server.into_service();
+         // Done in nativelink.rs in real versions
+         if http_listener.max_decoding_message_size != 0 {
+@@ -3300,3 +3304,130 @@
+         .expect("valid upload B must succeed");
+     Ok(())
+ }
++
++/// Uses the release's actual hub.json5, copied into `compile_data` by the recipe.
++/// More concurrent uploads than staging slots are essential: the old transport
++/// lets queued streams consume connection credit needed by admitted uploads.
++#[nativelink_test]
++async fn hub_compressed_bytestream_round_trip() -> Result<(), Box<dyn core::error::Error>> {
++    let root = tempfile::tempdir()?;
++    let text = include_str!("data/mono-hub.json5")
++        .replace("${NL_HUB_DATA}", root.path().to_str().unwrap())
++        .replace("${NL_HUB_CAS_LARGE_MAX_BYTES}", "67108864")
++        .replace("${NL_HUB_CLIENT_LISTEN}", "127.0.0.1:0")
++        .replace("${NL_HUB_WORKER_LISTEN}", "127.0.0.1:0")
++        .replace("${NL_HUB_ADMIN_LISTEN}", "127.0.0.1:0");
++    let config: nativelink_config::cas_server::CasConfig = serde_json5::from_str(&text)?;
++    let manager = Arc::new(StoreManager::new());
++    for store in &config.stores {
++        manager.add_store(
++            &store.name,
++            store_factory(&store.spec, &manager, None).await?,
++        )?;
++    }
++    manager.run_post_init().await?;
++    let services = config.servers[0].services.as_ref().unwrap();
++    let compression = RemoteCacheCompressionInstances::from_capabilities_configs(
++        services.capabilities.as_ref().unwrap(),
++    );
++    let server = ByteStreamServer::new(
++        services.bytestream.as_ref().unwrap(),
++        &manager,
++        &compression,
++    )?;
++    let nativelink_config::cas_server::ListenerConfig::Http(listener) =
++        config.servers.into_iter().next().unwrap().listener;
++    let (_server, mut client) = server_and_client_stub(server, listener).await;
++    let uploads = (0u32..32).map(|index| {
++        let mut client = client.clone();
++        async move {
++            let size = if index % 2 == 0 {
++                512 * 1024
++            } else {
++                2 * 1024 * 1024
++            };
++            // Deterministic, poorly compressible bytes fill the shared window.
++            let mut state = u64::from(index) + 1;
++            let raw: Vec<u8> = (0..size)
++                .map(|_| {
++                    state ^= state << 13;
++                    state ^= state >> 7;
++                    state ^= state << 17;
++                    state.to_le_bytes()[0]
++                })
++                .collect();
++            hub_compressed_upload_and_read(&mut client, index, &raw).await
++        }
++    });
++    tokio::time::timeout(
++        core::time::Duration::from_mins(1),
++        futures::future::try_join_all(uploads),
++    )
++    .await
++    .expect("concurrent compressed uploads must make progress")?;
++    // Single-message compressed uploads, including both sides of the exact
++    // partition boundary. These large logical blobs have tiny wire sizes.
++    for size in [1024, 1_048_575, 1_048_576, 1_048_577] {
++        hub_compressed_upload_and_read(&mut client, 100, &vec![b'x'; size]).await?;
++    }
++    Ok(())
++}
++
++async fn hub_compressed_upload_and_read(
++    client: &mut ByteStreamClient<Channel>,
++    upload: u32,
++    raw: &[u8],
++) -> Result<(), Box<dyn core::error::Error>> {
++    let hash = sha256_hex(raw);
++    let size = raw.len();
++    let compressed = zstd::stream::encode_all(raw, 3)?;
++    // Bazel 9.1 Chunker/ByteStreamUploader: 16 KiB compressed chunks, logical
++    // digest size in the URI, resource_name only on the first request,
++    // compressed offsets, finish_write on the last request, then half-close.
++    let resource =
++        format!("uploads/00000000-0000-0000-0000-{upload:012}/compressed-blobs/zstd/{hash}/{size}");
++    let requests: Vec<_> = compressed
++        .chunks(16 * 1024)
++        .enumerate()
++        .map(|(chunk, data)| WriteRequest {
++            resource_name: if chunk == 0 {
++                resource.clone()
++            } else {
++                String::new()
++            },
++            write_offset: i64::try_from(chunk * 16 * 1024).unwrap(),
++            finish_write: (chunk + 1) * 16 * 1024 >= compressed.len(),
++            data: Bytes::copy_from_slice(data),
++        })
++        .collect();
++    let response = client
++        .write(tokio_stream::iter(requests))
++        .await?
++        .into_inner();
++    assert_eq!(
++        response.committed_size,
++        i64::try_from(compressed.len()).unwrap()
++    );
++    for (kind, expected) in [
++        ("compressed-blobs/zstd", compressed.as_slice()),
++        ("blobs", raw),
++    ] {
++        let mut stream = client
++            .read(ReadRequest {
++                resource_name: format!("{kind}/{hash}/{size}"),
++                read_offset: 0,
++                read_limit: 0,
++            })
++            .await?
++            .into_inner();
++        let mut actual = Vec::new();
++        while let Some(message) = stream.message().await? {
++            actual.extend_from_slice(&message.data);
++        }
++        assert_eq!(
++            actual, expected,
++            "{kind} read must preserve the uploaded representation"
++        );
++    }
++    Ok(())
++}
