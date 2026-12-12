@@ -13,12 +13,14 @@ import SwiftUI
 ///   --capture-to /tmp/gatekeeper-window.png
 /// ```
 /// Scenes: `window` (default, full window with expanded before/after event),
+/// `window-collapsed` (full window with every event card collapsed),
 /// `popover` (normal toolbar button + summary popover), and `degraded`
 /// (orange degraded-passthrough toolbar button + popover).
 @MainActor
 enum BossGatekeeperDigestCapture {
     enum Scene: String {
         case window
+        case windowCollapsed = "window-collapsed"
         case popover
         case degraded
     }
@@ -62,12 +64,15 @@ enum BossGatekeeperDigestCapture {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             let (rect, rootView): (NSRect, AnyView)
             switch captureScene {
-            case .window:
-                rect = NSRect(x: 0, y: 0, width: 1020, height: 1500)
+            case .window, .windowCollapsed:
+                let expandedIDs: Set<String> = captureScene == .windowCollapsed
+                    ? []
+                    : ["gk_forwarded_1", "gk_answered_1", "gk_pushback_1"]
+                rect = NSRect(x: 0, y: 0, width: 1020, height: captureScene == .windowCollapsed ? 1100 : 1500)
                 rootView = AnyView(
                     GatekeeperDigestWindow(
                         initialWindow: .hours24,
-                        initialExpandedEventIDs: ["gk_forwarded_1", "gk_answered_1", "gk_pushback_1"],
+                        initialExpandedEventIDs: expandedIDs,
                         initialNotesExpanded: true,
                         now: now,
                         skipLifecycleFetch: true

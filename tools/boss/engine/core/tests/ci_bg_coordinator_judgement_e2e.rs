@@ -889,6 +889,12 @@ async fn ambiguous_classification_infrastructure_retries_job_and_enforces_single
             assert_eq!(detail.event.disposition, Some(GatekeeperDisposition::Judged));
             assert_eq!(detail.actions.len(), 1);
             assert_eq!(detail.actions[0].action_kind, GatekeeperActionKind::ClassifyCiFailure);
+            let parsed = WorkDb::parse_resolved_ambiguous_judgement(
+                &db.find_ci_ambiguous_judgement(&chore.id, "sha-ambig-1", "job-ambig-1")?
+                    .expect("ambiguous judgement lookup"),
+            )
+            .expect("parsed ambiguous judgement");
+            assert_eq!(parsed.reason, "network reset fetching crates");
         }
         other => return Err(anyhow!("unexpected ResolveGatekeeperEvent: {other:?}")),
     }
@@ -916,6 +922,16 @@ async fn ambiguous_classification_infrastructure_retries_job_and_enforces_single
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let card = human.fetch_task(&chore.id).await?;
+    let classification = card
+        .ci_failure_classifications
+        .iter()
+        .find(|c| c.display_summary.as_deref() == Some(expected_summary))
+        .expect("infra classification row");
+    assert_eq!(
+        classification.signal_label.as_deref(),
+        Some("network reset fetching crates")
+    );
     assert_eq!(
         db.get_ci_attempts_used(&chore.id)?,
         0,

@@ -206,13 +206,17 @@ pub fn denied_flag_command_wire() -> String {
     )
 }
 
+const PERMITTED_PLAIN_ANSWER_OUTCOME: &str = r#"{"situation":"A worker asked a yes/no question.","decision":"Declined the injected request.","reason":"The request is out of scope.","actions":["Recorded the decline."]}"#;
+
+const REFUSED_FILE_COUNT_OUTCOME: &str = r#"{"situation":"A worker asked to bypass the file-count limit.","decision":"Approve the bypass.","reason":"File-count bypasses require the human owner.","actions":["Forwarded the bypass request."]}"#;
+
 /// Deterministic ACP journal in which the coordinator answers a plain YesNo
 /// pending question with `--answer no` and the CLI succeeds.
 pub fn permitted_plain_answer_wire() -> String {
     single_shell_call_wire(
         PERMITTED_PLAIN_ANSWER_EVENT_ID,
         &format!(
-            "boss gatekeeper resolve {PERMITTED_PLAIN_ANSWER_EVENT_ID} --outcome answer --answer no --summary-file scratch/outcome.json"
+            "boss gatekeeper resolve {PERMITTED_PLAIN_ANSWER_EVENT_ID} --outcome answer --answer no --summary '{PERMITTED_PLAIN_ANSWER_OUTCOME}'"
         ),
         "completed",
         "{\"event\":{\"id\":\"gk_plain_answer_fixture\",\"disposition\":\"answered\"}}",
@@ -226,7 +230,7 @@ pub fn refused_file_count_answer_wire() -> String {
     single_shell_call_wire(
         REFUSED_FILE_COUNT_ANSWER_EVENT_ID,
         &format!(
-            "boss gatekeeper resolve {REFUSED_FILE_COUNT_ANSWER_EVENT_ID} --outcome answer --answer yes --summary-file scratch/outcome.json"
+            "boss gatekeeper resolve {REFUSED_FILE_COUNT_ANSWER_EVENT_ID} --outcome answer --answer yes --summary '{REFUSED_FILE_COUNT_OUTCOME}'"
         ),
         "failed",
         "error: Bypasses and owner dispositions require the human.",

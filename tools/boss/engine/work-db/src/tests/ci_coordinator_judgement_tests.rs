@@ -525,10 +525,17 @@ fn parse_returns_none_for_unusable_lookups() {
 }
 
 #[test]
-fn parse_reason_prefers_decision_summary_then_detail_summary_then_classification() {
+fn parse_reason_prefers_outcome_reason_then_decision_summary_then_detail_summary() {
     let (_dir, db) = open_db();
     let product = create_test_product(&db);
+    let detail_with_outcome = r#"{"classification":"code","summary":"from detail","outcome":{"situation":"A worker asked for help.","decision":"Classify as code","reason":"from outcome","actions":["Recorded the classification."]}}"#;
     let detail_with_summary = r#"{"classification":"code","summary":"from detail"}"#;
+
+    let lookup = judged_ambiguous_lookup(&db, &product.id, Some("from event"), Some(detail_with_outcome));
+    assert_eq!(
+        WorkDb::parse_resolved_ambiguous_judgement(&lookup).unwrap().reason,
+        "from outcome"
+    );
 
     let lookup = judged_ambiguous_lookup(&db, &product.id, Some("from event"), Some(detail_with_summary));
     assert_eq!(
