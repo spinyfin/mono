@@ -4,6 +4,10 @@ use super::post_merge_review::maybe_trigger_post_merge_review;
 use super::*;
 use boss_engine_storage_values::attention_kinds::PR_BASE_REFUSED;
 
+#[path = "merged_transition.rs"]
+mod merged_transition;
+pub(crate) use merged_transition::run as complete_merged_transition;
+
 /// Cancel pending reviews of a PR on its first terminal (`Merged` or
 /// `ClosedUnmerged`) observation: live review-guide attempts, single-reviewer
 /// `pr_review` executions, and live pre-merge review batches.
@@ -283,7 +287,19 @@ pub async fn reconcile_batch(
     // dequeue/eviction signal is owned by the Trunk queue poller, not
     // GitHub's merge-queue timeline. Bounded dequeue batches cover the
     // due set, exactly like the full sweep's.
-    run_merge_queue_rebounce_pass(work_db, publisher, &in_review, &blocked_ci, None, &mut outcome).await;
+    run_merge_queue_rebounce_pass_with_context(
+        work_db,
+        publisher,
+        &in_review,
+        &blocked_ci,
+        None,
+        crate::merge_queue::QueueExitContext {
+            completion_handler,
+            host,
+        },
+        &mut outcome,
+    )
+    .await;
 
     let reviewer_stale_secs: u64 = 10 * 60;
     let skip_unbatched_review_holds = completion_handler.is_some();
@@ -914,64 +930,16 @@ pub(crate) async fn sweep_one(
     };
     match &probe_result.state {
         PrLifecycleState::Merged => {
-            let _ = work_db.clear_ci_merge_rebase(&candidate.work_item_id);
-            match work_db.retire_github_merge_intent(&candidate.work_item_id, &candidate.pr_url, "merged") {
-                Ok(true) => tracing::info!(
-                    work_item_id = %candidate.work_item_id,
-                    pr_url = %candidate.pr_url,
-                    "merge poller: retired GitHub merge intent after observed merge",
-                ),
-                Ok(false) => {}
-                Err(err) => tracing::warn!(
-                    work_item_id = %candidate.work_item_id,
-                    pr_url = %candidate.pr_url,
-                    ?err,
-                    "merge poller: failed to retire GitHub merge intent after observed merge",
-                ),
-            }
-            end_conflict_deferral(work_db, candidate, crate::work::ConflictDeferralEnd::PrMerged);
-            if mark_merged(work_db, publisher, host, candidate, &probe_result).await {
-                outcome.merged += 1;
-                // Clean up any pending/running ci_remediations rows and emit
-                // CiFailureCleared so the macOS kanban clears the "ci failing"
-                // badge. Without this, a task that was blocked on CI when its
-                // PR merged leaves a pending row that causes the badge to
-                // reappear on every app restart / list-refresh.
-                ci_watch::on_pr_merged(work_db, publisher, candidate).await;
-            }
-            // Invalidate any in-flight revision executions whose parent
-            // just merged.  `block_pending_revisions_on_parent_close`
-            // already ran inside `mark_chore_pr_merged`'s transaction;
-            // here we force-release their cube leases and mark them
-            // terminal so the scheduler doesn't try to redispatch.
-            stop_active_revision_executions(work_db, publisher, completion_handler, &candidate.work_item_id, outcome)
-                .await;
-            // Cancel live review guides on the first terminal observation for
-            // this PR (including rows that stay `in_review`, such as
-            // human-driven rows or merges into a non-default base). Explicit
-            // Generate/Retry attempts created after the terminal observation
-            // must stay live on later passes.
-            stop_live_review_guides(
+            complete_merged_transition(
                 work_db,
+                publisher,
                 completion_handler,
-                &candidate.work_item_id,
-                &candidate.pr_url,
-                "parent PR merged",
+                host,
+                candidate,
+                &probe_result,
+                outcome,
             )
             .await;
-            // Deep-production eligibility + merge-SHA batch creation for the
-            // landed-code post-merge review. Independent of `mark_merged`'s
-            // own bookkeeping outcome (a human-driven row that stays in
-            // Review still merged its PR) and of `stored_pr_number` above —
-            // this is a fixed-cost DB check plus, at most, one cheap insert
-            // and a scheduler kick, never a worker spawn, so it cannot make
-            // the merge poller's sweep pass block on the reviewer actually
-            // running.
-            //
-            // Runs for a parked row too: the merge is a terminal fact, the row
-            // is `done` now and no later path would trigger this review, so
-            // skipping it would drop the review permanently.
-            maybe_trigger_post_merge_review(work_db, publisher, candidate, &probe_result, host).await;
         }
         // Only parked rows probed in full reach this arm (blocked, or with a
         // merge in flight). Parked `in_review` rows without a merge in flight
