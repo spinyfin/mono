@@ -7,11 +7,18 @@
 //! live Kiro executions, then lowers it further on later signals, never
 //! below 1. After a configurable quiet interval with no signal, the cap
 //! steps up additively and is lifted once it passes the occupancy observed
-//! at the last signal.
+//! at the last signal. Decrease, increase, and quiet interval are stored
+//! together in `kiro_concurrency_config`.
+//!
+//! Caps are applied only from real signal events, each once. Reads never
+//! invent a cap from an exhaustion row.
 //!
 //! This is Kiro-only. Other drivers are not capped, and the configured
 //! traffic share is not rewritten: work that hashes to Kiro while the cap
-//! is full overflows onto the remaining eligible drivers.
+//! is full overflows onto the remaining eligible drivers. A credit-rate
+//! signal does not exclude Kiro engine-wide; the throttled attempt itself
+//! still waits until the provider retry/reset (or a default backoff)
+//! before that successor may launch.
 
 use boss_protocol::{DRIVER_SLUG_KIRO, DriverTrafficSplit, KiroConcurrencyLimit};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -26,10 +33,17 @@ const CONFIG_KEY: &str = "kiro_concurrency_config";
 pub const DEFAULT_QUIET_INTERVAL_SECS: i64 = 10 * 60;
 /// Additive increase applied after each quiet interval.
 pub const DEFAULT_INCREASE_STEP: u32 = 1;
+/// Subtracted from occupancy (first signal) or the current cap (later
+/// signals). Floor is still 1.
+pub const DEFAULT_DECREASE_STEP: u32 = 1;
 /// Recheck parked overflow-holds so occupancy dropping can admit work
 /// before the next step-up.
 pub const RECHECK_SECS: i64 = 60;
 const LAST_SIGNAL_MAX_BYTES: usize = 512;
+
+fn default_decrease_step() -> u32 {
+    DEFAULT_DECREASE_STEP
+}
 
 const LIVE_KIRO_STATUSES: &str = "'claimed','running','waiting_human'";
 
@@ -37,6 +51,8 @@ const LIVE_KIRO_STATUSES: &str = "'claimed','running','waiting_human'";
 pub struct KiroConcurrencyConfig {
     pub quiet_interval_secs: i64,
     pub increase_step: u32,
+    #[serde(default = "default_decrease_step")]
+    pub decrease_step: u32,
 }
 
 impl Default for KiroConcurrencyConfig {
@@ -44,6 +60,7 @@ impl Default for KiroConcurrencyConfig {
         Self {
             quiet_interval_secs: DEFAULT_QUIET_INTERVAL_SECS,
             increase_step: DEFAULT_INCREASE_STEP,
+            decrease_step: DEFAULT_DECREASE_STEP,
         }
     }
 }
@@ -53,6 +70,7 @@ impl KiroConcurrencyConfig {
         Self {
             quiet_interval_secs: self.quiet_interval_secs.max(1),
             increase_step: self.increase_step.max(1),
+            decrease_step: self.decrease_step.max(1),
         }
     }
 }
@@ -66,13 +84,14 @@ struct StoredLimit {
     last_signal: String,
 }
 
-/// Lower the cap to just below live occupancy, and at least one below the
-/// current cap when already limited. Floor is 1.
-pub(crate) fn decrease_limit(current: Option<u32>, occupancy: u32) -> u32 {
-    let below_occupancy = occupancy.saturating_sub(1).max(1);
+/// Lower the cap by `step` from live occupancy, and at least `step` below
+/// the current cap when already limited. Floor is 1.
+pub(crate) fn decrease_limit(current: Option<u32>, occupancy: u32, step: u32) -> u32 {
+    let step = step.max(1);
+    let below_occupancy = occupancy.saturating_sub(step).max(1);
     match current {
         None => below_occupancy,
-        Some(limit) => limit.saturating_sub(1).min(below_occupancy).max(1),
+        Some(limit) => limit.saturating_sub(step).min(below_occupancy).max(1),
     }
 }
 
@@ -185,31 +204,6 @@ fn snapshot(state: &StoredLimit, occupancy: u32) -> KiroConcurrencyLimit {
     }
 }
 
-fn bootstrap_from_credit_rate_hold(
-    conn: &Connection,
-    now: i64,
-    config: &KiroConcurrencyConfig,
-) -> Result<Option<StoredLimit>> {
-    let entries = super::driver_exhaustion::load_exhaustion(conn)?;
-    let Some(entry) = entries.get(DRIVER_SLUG_KIRO) else {
-        return Ok(None);
-    };
-    if !is_kiro_credit_rate_entry(DRIVER_SLUG_KIRO, entry) {
-        return Ok(None);
-    }
-    if entry.until_epoch_s <= now && entry.active_refusal_until().is_none_or(|until| until <= now) {
-        return Ok(None);
-    }
-    let occupancy = kiro_occupancy(conn, None)?.max(1);
-    Ok(Some(apply_signal_state(
-        None,
-        occupancy,
-        now,
-        entry.effective_refusal_message(),
-        config,
-    )))
-}
-
 fn apply_signal_state(
     current: Option<&StoredLimit>,
     occupancy: u32,
@@ -219,7 +213,7 @@ fn apply_signal_state(
 ) -> StoredLimit {
     let occupancy = occupancy.max(1);
     StoredLimit {
-        limit: decrease_limit(current.map(|state| state.limit), occupancy),
+        limit: decrease_limit(current.map(|state| state.limit), occupancy, config.decrease_step),
         occupancy_at_signal: occupancy,
         last_signal_epoch_s: now,
         next_increase_epoch_s: now.saturating_add(config.quiet_interval_secs.max(1)),
@@ -228,11 +222,14 @@ fn apply_signal_state(
 }
 
 /// Persist recovered step-ups. Returns the live cap, or `None` when unlimited.
+/// Reads never invent a cap from an exhaustion row: only `observe_in` writes
+/// one, so a lifted cap stays lifted even while a credit-rate hold is still
+/// on the row.
 fn load_recovered(conn: &Connection, now: i64) -> Result<Option<StoredLimit>> {
     let config = load_config(conn)?;
     let recovered = match load_state(conn)? {
         Some(state) => recover(state, now, &config),
-        None => bootstrap_from_credit_rate_hold(conn, now, &config)?,
+        None => None,
     };
     let stored = load_state(conn)?;
     if stored.as_ref() != recovered.as_ref() {
@@ -241,16 +238,51 @@ fn load_recovered(conn: &Connection, now: i64) -> Result<Option<StoredLimit>> {
     Ok(recovered)
 }
 
-/// Whether `driver`'s exhaustion row is a Kiro credit-rate hold rather than
-/// balance/quota exhaustion. Allocation must not fully exclude Kiro for it.
+/// Whether the *active until hold* is a Kiro credit-rate / 429 hold rather
+/// than balance/quota exhaustion. Allocation must not fully exclude Kiro
+/// for those holds, but a longer quota/balance `provider_message` still
+/// blocks. Refusal text alone does not flip the row.
 pub(crate) fn is_kiro_credit_rate_entry(driver: &str, entry: &super::driver_exhaustion::DriverExhaustion) -> bool {
-    driver == DRIVER_SLUG_KIRO
-        && (boss_engine_driver::kiro::credit_rate_limit::is_credit_rate_limit(&entry.provider_message)
-            || boss_engine_driver::kiro::credit_rate_limit::is_credit_rate_limit(entry.effective_refusal_message()))
+    is_kiro_concurrency_hold_text(driver, &entry.provider_message)
 }
 
 pub(crate) fn is_kiro_credit_rate_text(driver: &str, text: &str) -> bool {
     driver == DRIVER_SLUG_KIRO && boss_engine_driver::kiro::credit_rate_limit::is_credit_rate_limit(text)
+}
+
+fn is_kiro_http_429(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("http 429") || lower.contains("code 429") || lower.contains("status 429")
+}
+
+pub(crate) fn is_kiro_concurrency_hold_text(driver: &str, text: &str) -> bool {
+    is_kiro_credit_rate_text(driver, text) || (driver == DRIVER_SLUG_KIRO && is_kiro_http_429(text))
+}
+
+/// Mid-session credit-rate text, a Kiro HTTP 429, or `CREDIT_CONSUMPTION_RATE_EXCEEDED`.
+pub(crate) fn signals_kiro_concurrency_cap(driver: &str, signal: &boss_engine_driver::ProviderLimitSignal) -> bool {
+    driver == DRIVER_SLUG_KIRO
+        && (boss_engine_driver::kiro::credit_rate_limit::is_credit_rate_limit(&signal.provider_message)
+            || signal.kind == boss_engine_driver::ProviderLimitKind::RateLimit
+            || is_kiro_http_429(&signal.provider_message))
+}
+
+/// Successor launch time for a throttled Kiro attempt: provider retry/reset,
+/// or a default backoff when the provider omitted one. New admissions of
+/// *other* work still follow the cap rather than this per-attempt hold.
+pub(crate) fn successor_not_before(signal: &boss_engine_driver::ProviderLimitSignal, now: i64) -> i64 {
+    let default = if signal.worker_error_class(now) == boss_engine_driver::WorkerErrorClass::QuotaExhausted {
+        super::driver_exhaustion::DRIVER_REPROBE_SECS
+    } else {
+        60
+    };
+    now.saturating_add(
+        signal
+            .wait_secs(now)
+            .and_then(|secs| i64::try_from(secs).ok())
+            .filter(|secs| *secs > 0)
+            .unwrap_or(default),
+    )
 }
 
 /// Current Kiro cap for traffic-split and conditions. Recovers elapsed
@@ -329,7 +361,9 @@ pub(crate) fn wait_for_headroom(split: Option<DriverTrafficSplit>, now: i64) -> 
 
 #[work_db_boundary::instrument]
 impl WorkDb {
-    /// Record a Kiro credit-rate signal and lower the adaptive cap.
+    /// Standalone wrapper around [`observe_in`]. Production paths call
+    /// `observe_in` inside the transaction that already holds the signal
+    /// (live refusal, exhaustion, or provider-limit requeue).
     pub fn observe_kiro_credit_rate_limit(
         &self,
         execution_id: &str,
@@ -364,17 +398,19 @@ mod aimd_tests {
 
     #[test]
     fn no_prior_cap_sits_just_below_occupancy() {
-        assert_eq!(decrease_limit(None, 8), 7);
-        assert_eq!(decrease_limit(None, 1), 1);
-        assert_eq!(decrease_limit(None, 0), 1);
+        assert_eq!(decrease_limit(None, 8, 1), 7);
+        assert_eq!(decrease_limit(None, 1, 1), 1);
+        assert_eq!(decrease_limit(None, 0, 1), 1);
+        assert_eq!(decrease_limit(None, 8, 2), 6);
     }
 
     #[test]
     fn further_signals_lower_the_cap_and_never_go_below_one() {
-        assert_eq!(decrease_limit(Some(7), 8), 6);
-        assert_eq!(decrease_limit(Some(2), 8), 1);
-        assert_eq!(decrease_limit(Some(1), 8), 1);
-        assert_eq!(decrease_limit(Some(7), 3), 2);
+        assert_eq!(decrease_limit(Some(7), 8, 1), 6);
+        assert_eq!(decrease_limit(Some(2), 8, 1), 1);
+        assert_eq!(decrease_limit(Some(1), 8, 1), 1);
+        assert_eq!(decrease_limit(Some(7), 3, 1), 2);
+        assert_eq!(decrease_limit(Some(7), 8, 2), 5);
     }
 
     #[test]
@@ -382,6 +418,7 @@ mod aimd_tests {
         let config = KiroConcurrencyConfig {
             quiet_interval_secs: 60,
             increase_step: 1,
+            decrease_step: 1,
         };
         let start = StoredLimit {
             limit: 3,

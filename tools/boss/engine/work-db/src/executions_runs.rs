@@ -626,6 +626,14 @@ impl WorkDb {
                     now.saturating_add(i64::try_from(signal.wait_secs(now).unwrap_or(60)).unwrap_or(60));
                 source = boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT;
             }
+            if super::kiro_concurrency::signals_kiro_concurrency_cap(driver, signal) {
+                // Per-attempt retry hold. Allocation still admits other Kiro
+                // work up to the cap; this source is not cleared when that
+                // allocation succeeds.
+                dispatch_not_before_epoch = super::kiro_concurrency::successor_not_before(signal, now);
+                source = boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT;
+                super::kiro_concurrency::observe_in(&tx, dead_execution_id, &signal.provider_message, now)?;
+            }
             tx.execute(
                 "UPDATE work_executions SET terminal_cause='provider_limit', last_error=?2 WHERE id=?1",
                 params![dead_execution_id, reason],

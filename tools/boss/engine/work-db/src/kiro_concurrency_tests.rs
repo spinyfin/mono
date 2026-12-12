@@ -2,7 +2,10 @@ use super::*;
 use crate::test_support::{create_ready_chore_execution, create_test_chore, create_test_product, open_db};
 use crate::{REASON_ALLOCATION, REASON_ALLOCATION_OVERFLOW, REASON_ALLOCATION_WAIT, REASON_EXPLICIT, WorkDb};
 use boss_engine_driver::kiro::credit_rate_limit::MESSAGE;
-use boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_KIRO_CONCURRENCY;
+use boss_engine_driver::{AgentDriver, kiro::KiroDriver};
+use boss_engine_storage_values::dispatch_wait::{
+    DISPATCH_WAIT_REASON_KIRO_CONCURRENCY, DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
+};
 use boss_protocol::{DRIVER_SLUG_CLAUDE, DRIVER_SLUG_KIRO, DriverTrafficSplit, KiroConcurrencyLimit};
 
 fn fund(db: &WorkDb, kiro: u8, claude: u8) {
@@ -116,6 +119,7 @@ fn quiet_interval_steps_the_limit_up_and_then_lifts_it() {
     db.set_kiro_concurrency_config(KiroConcurrencyConfig {
         quiet_interval_secs: 60,
         increase_step: 1,
+        decrease_step: 1,
     })
     .unwrap();
     fund(&db, 100, 0);
@@ -215,4 +219,180 @@ fn terminal_credit_rate_counts_a_finished_signaller() {
     let status = signal(&db, &live[0], now());
     assert_eq!(status.occupancy, 2);
     assert_eq!(status.limit, 1);
+}
+
+fn credit_rate_signal(observed: i64, retry_after_ms: Option<u64>) -> boss_engine_driver::ProviderLimitSignal {
+    let hint = retry_after_ms
+        .map(|ms| format!(", retryAfterHintMs: {ms}"))
+        .unwrap_or_default();
+    let raw = format!(
+        "[ACPEventAdapter] warning\nhooks.trigger.sessionEndSemanticsChanged\nHTTP 429 ThrottlingException: ClientThrottleError: Too many requests, reason: CREDIT_CONSUMPTION_RATE_EXCEEDED{hint}"
+    );
+    KiroDriver::default().extract_provider_limit(&raw, observed).unwrap()
+}
+
+fn plain_429_signal(observed: i64) -> boss_engine_driver::ProviderLimitSignal {
+    KiroDriver::default()
+        .extract_provider_limit(
+            "HTTP 429 ThrottlingException: ClientThrottleError: Too many requests",
+            observed,
+        )
+        .unwrap()
+}
+
+fn requeue(
+    db: &WorkDb,
+    execution_id: &str,
+    signal: &boss_engine_driver::ProviderLimitSignal,
+    observed: i64,
+) -> crate::WorkExecution {
+    db.requeue_provider_limit(
+        execution_id,
+        DRIVER_SLUG_KIRO,
+        signal,
+        observed,
+        &signal.provider_message,
+    )
+    .unwrap()
+    .successor()
+    .unwrap()
+}
+
+fn not_before_source(db: &WorkDb, execution_id: &str) -> Option<String> {
+    db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT dispatch_not_before_source FROM work_executions WHERE id=?1",
+            [execution_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn requeue_credit_rate_with_eight_live_sets_limit_to_seven() {
+    let (_dir, db) = open_db();
+    fund(&db, 100, 0);
+    let product = create_test_product(&db);
+    let live = seed_live_kiro(&db, &product.id, 8);
+    let observed = now();
+    let signal = credit_rate_signal(observed, Some(3_600_000));
+    assert!(signals_kiro_concurrency_cap(DRIVER_SLUG_KIRO, &signal));
+    requeue(&db, &live[0], &signal, observed);
+    let cap = db.kiro_concurrency_status().unwrap().unwrap();
+    assert_eq!(cap.limit, 7);
+    assert!(
+        cap.last_signal.to_ascii_lowercase().contains("http 429"),
+        "{}",
+        cap.last_signal
+    );
+}
+
+#[test]
+fn requeue_plain_kiro_429_applies_the_cap() {
+    let (_dir, db) = open_db();
+    fund(&db, 100, 0);
+    let product = create_test_product(&db);
+    let live = seed_live_kiro(&db, &product.id, 8);
+    let observed = now();
+    let signal = plain_429_signal(observed);
+    assert!(signals_kiro_concurrency_cap(DRIVER_SLUG_KIRO, &signal));
+    let successor = requeue(&db, &live[0], &signal, observed);
+    let cap = db.kiro_concurrency_status().unwrap().unwrap();
+    assert_eq!(cap.limit, 7);
+    assert_eq!(cap.last_signal, signal.provider_message);
+    assert!(
+        matches!(
+            not_before_source(&db, &successor.id).as_deref(),
+            Some(DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT) | Some(DISPATCH_WAIT_REASON_KIRO_CONCURRENCY)
+        ),
+        "{:?}",
+        not_before_source(&db, &successor.id)
+    );
+}
+
+#[test]
+fn requeue_replay_does_not_lower_the_cap_again() {
+    let (_dir, db) = open_db();
+    fund(&db, 100, 0);
+    let product = create_test_product(&db);
+    let live = seed_live_kiro(&db, &product.id, 8);
+    let observed = now();
+    let signal = credit_rate_signal(observed, Some(3_600_000));
+    let first = requeue(&db, &live[0], &signal, observed);
+    let second = db
+        .requeue_provider_limit(
+            &live[0],
+            DRIVER_SLUG_KIRO,
+            &signal,
+            observed + 1,
+            &signal.provider_message,
+        )
+        .unwrap()
+        .successor()
+        .unwrap();
+    assert_eq!(first.id, second.id);
+    assert_eq!(db.kiro_concurrency_status().unwrap().unwrap().limit, 7);
+}
+
+#[test]
+fn live_refusal_then_hold_refresh_does_not_double_decrement() {
+    let (_dir, db) = open_db();
+    fund(&db, 100, 0);
+    let product = create_test_product(&db);
+    let live = seed_live_kiro(&db, &product.id, 8);
+    let observed = 1_700_000_000;
+    db.record_live_provider_refusal(DRIVER_SLUG_KIRO, &live[0], MESSAGE, observed + 300, observed, true)
+        .unwrap();
+    let first = status(&db.connect().unwrap(), observed).unwrap().unwrap();
+    assert_eq!(first.limit, 7);
+    assert_eq!(first.last_signal, MESSAGE);
+    db.record_live_provider_refusal(
+        DRIVER_SLUG_KIRO,
+        &live[0],
+        MESSAGE,
+        observed + 600,
+        observed + 300,
+        false,
+    )
+    .unwrap();
+    let second = status(&db.connect().unwrap(), observed + 300).unwrap().unwrap();
+    assert_eq!(second.limit, 7);
+    assert_eq!(second.next_increase_epoch_s, first.next_increase_epoch_s);
+    assert_eq!(second.last_signal_epoch_s, first.last_signal_epoch_s);
+}
+
+#[test]
+fn lifting_the_cap_does_not_reimpose_it_from_an_active_hold() {
+    let (_dir, db) = open_db();
+    db.set_kiro_concurrency_config(KiroConcurrencyConfig {
+        quiet_interval_secs: 60,
+        increase_step: 1,
+        decrease_step: 1,
+    })
+    .unwrap();
+    fund(&db, 100, 0);
+    let product = create_test_product(&db);
+    let live = seed_live_kiro(&db, &product.id, 8);
+    db.record_live_provider_refusal(DRIVER_SLUG_KIRO, &live[0], MESSAGE, 1000 + 3600, 1000, true)
+        .unwrap();
+    assert_eq!(status(&db.connect().unwrap(), 1000).unwrap().unwrap().limit, 7);
+    assert!(status(&db.connect().unwrap(), 1000 + 60 * 8).unwrap().is_none());
+    assert!(db.list_driver_exhaustion().unwrap()[DRIVER_SLUG_KIRO].until_epoch_s > 1000 + 60 * 8);
+}
+
+#[test]
+fn configured_decrease_step_is_used() {
+    let (_dir, db) = open_db();
+    db.set_kiro_concurrency_config(KiroConcurrencyConfig {
+        quiet_interval_secs: 60,
+        increase_step: 1,
+        decrease_step: 2,
+    })
+    .unwrap();
+    fund(&db, 100, 0);
+    let product = create_test_product(&db);
+    let live = seed_live_kiro(&db, &product.id, 8);
+    assert_eq!(signal(&db, &live[0], now()).limit, 6);
+    assert_eq!(signal(&db, &live[1], now() + 1).limit, 4);
 }

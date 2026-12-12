@@ -716,7 +716,7 @@ async fn live_kiro_credit_rate_refusal_is_visible_as_a_driver_condition() {
     let evidence = boss_engine_driver::kiro::credit_rate_limit::MESSAGE;
     state
         .work_db
-        .record_live_provider_refusal("kiro", "live-worker", evidence, now + 300, now)
+        .record_live_provider_refusal("kiro", "live-worker", evidence, now + 300, now, true)
         .unwrap();
     let conditions = build_current_conditions(&state);
     let condition = conditions
