@@ -97,6 +97,15 @@ impl CiLogReader for StubCiLogReader {
     }
 }
 
+fn placeholder_outcome(decision: &str) -> Value {
+    json!({
+        "situation": "A worker requested help.",
+        "decision": decision,
+        "reason": "The recorded evidence supports this resolution.",
+        "actions": ["Applied the resolution."]
+    })
+}
+
 fn failing_probe(pr_url: &str, head_sha: &str, failures: Vec<RequiredCheckFailure>) -> PrLifecycleProbe {
     PrLifecycleProbe::builder()
         .url(pr_url)
@@ -371,7 +380,7 @@ async fn confinement_allows_bg_read_and_infra_retry_records_audit_and_allows_res
         .send(json!({
             "type": "resolve_gatekeeper_event",
             "event_id": "gk_ci",
-            "decision_summary": "Retried disk-full Buildkite job",
+            "outcome": placeholder_outcome("Retried disk-full Buildkite job"),
             "resolution": {"outcome": "answer"}
         }))
         .await;
@@ -622,7 +631,7 @@ mod retry_safety {
     }
 
     async fn resolve(fx: &BgCiFixture) -> Value {
-        fx.send(json!({"type": "resolve_gatekeeper_event", "event_id": "gk_ci", "decision_summary": "Retry handled CI", "resolution": {"outcome": "answer"}})).await
+        fx.send(json!({"type": "resolve_gatekeeper_event", "event_id": "gk_ci", "outcome": placeholder_outcome("Retry handled CI"), "resolution": {"outcome": "answer"}})).await
     }
 
     fn retry_status(fx: &BgCiFixture) -> String {

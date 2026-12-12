@@ -46,8 +46,22 @@ async fn request(state: &Arc<ServerState>, mut payload: Value) -> Value {
     child_requests(state.clone(), &[payload]).await.remove(0)["payload"].clone()
 }
 
+fn placeholder_outcome(decision: &str) -> Value {
+    json!({
+        "situation": "A worker requested help.",
+        "decision": decision,
+        "reason": "The recorded evidence supports this resolution.",
+        "actions": ["Applied the resolution."]
+    })
+}
+
 fn resolution(value: Value) -> Value {
-    json!({"type": "resolve_gatekeeper_event", "event_id": "gk_test", "decision_summary": "Reviewed the worker evidence", "resolution": value})
+    json!({
+        "type": "resolve_gatekeeper_event",
+        "event_id": "gk_test",
+        "outcome": placeholder_outcome("Reviewed the worker evidence"),
+        "resolution": value
+    })
 }
 
 fn question(state: &ServerState, item: &Task, answer_type: Value) -> String {

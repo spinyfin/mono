@@ -579,6 +579,17 @@ impl CiTestRig {
     }
 }
 
+/// A structured coordinator outcome whose diagnostic lives in `reason`, as the
+/// coordinator contract requires.
+fn outcome(decision: impl Into<String>, reason: impl Into<String>) -> boss_protocol::GatekeeperOutcome {
+    boss_protocol::GatekeeperOutcome {
+        situation: "A worker requested help.".into(),
+        decision: decision.into(),
+        reason: reason.into(),
+        actions: vec!["Applied the resolution.".into()],
+    }
+}
+
 async fn connect_paused_human(engine: &TestEngine) -> Result<HumanPeer> {
     let mut human = HumanPeer::connect(&engine.socket_path).await?;
     match human
@@ -835,7 +846,7 @@ async fn ambiguous_classification_infrastructure_retries_job_and_enforces_single
     match bg
         .send_request(&FrontendRequest::ResolveGatekeeperEvent {
             event_id: event_id.clone(),
-            decision_summary: "wrong action".into(),
+            outcome: outcome("Judge the CI failure", "wrong action"),
             resolution: GatekeeperResolution::CiRefund { refund: true },
         })
         .await?
@@ -852,7 +863,7 @@ async fn ambiguous_classification_infrastructure_retries_job_and_enforces_single
     match human
         .send_request(&FrontendRequest::ResolveGatekeeperEvent {
             event_id: event_id.clone(),
-            decision_summary: "human attempt".into(),
+            outcome: outcome("Judge the CI failure", "human attempt"),
             resolution: GatekeeperResolution::CiClassify {
                 classification: CiCoordinatorClassification::Infrastructure,
             },
@@ -867,7 +878,7 @@ async fn ambiguous_classification_infrastructure_retries_job_and_enforces_single
     match bg
         .send_request(&FrontendRequest::ResolveGatekeeperEvent {
             event_id: event_id.clone(),
-            decision_summary: "network reset fetching crates".into(),
+            outcome: outcome("Judge the CI failure", "network reset fetching crates"),
             resolution: GatekeeperResolution::CiClassify {
                 classification: CiCoordinatorClassification::Infrastructure,
             },
@@ -878,6 +889,12 @@ async fn ambiguous_classification_infrastructure_retries_job_and_enforces_single
             assert_eq!(detail.event.disposition, Some(GatekeeperDisposition::Judged));
             assert_eq!(detail.actions.len(), 1);
             assert_eq!(detail.actions[0].action_kind, GatekeeperActionKind::ClassifyCiFailure);
+            let parsed = WorkDb::parse_resolved_ambiguous_judgement(
+                &db.find_ci_ambiguous_judgement(&chore.id, "sha-ambig-1", "job-ambig-1")?
+                    .expect("ambiguous judgement lookup"),
+            )
+            .expect("parsed ambiguous judgement");
+            assert_eq!(parsed.reason, "network reset fetching crates");
         }
         other => return Err(anyhow!("unexpected ResolveGatekeeperEvent: {other:?}")),
     }
@@ -905,6 +922,16 @@ async fn ambiguous_classification_infrastructure_retries_job_and_enforces_single
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let card = human.fetch_task(&chore.id).await?;
+    let classification = card
+        .ci_failure_classifications
+        .iter()
+        .find(|c| c.display_summary.as_deref() == Some(expected_summary))
+        .expect("infra classification row");
+    assert_eq!(
+        classification.signal_label.as_deref(),
+        Some("network reset fetching crates")
+    );
     assert_eq!(
         db.get_ci_attempts_used(&chore.id)?,
         0,
@@ -975,7 +1002,10 @@ async fn fair_test_judgement_refunds_attempt_when_followup_build_is_unclear() ->
     let mut bg = BossClient::connect_socket(rig.engine.socket_str()).await?;
     bg.send_request(&FrontendRequest::ResolveGatekeeperEvent {
         event_id: event_1,
-        decision_summary: "timeout during artifact upload; cannot confirm infra retry safety".into(),
+        outcome: outcome(
+            "Judge the CI failure",
+            "timeout during artifact upload; cannot confirm infra retry safety",
+        ),
         resolution: GatekeeperResolution::CiClassify {
             classification: CiCoordinatorClassification::Unclear,
         },
@@ -994,7 +1024,7 @@ async fn fair_test_judgement_refunds_attempt_when_followup_build_is_unclear() ->
     match bg
         .send_request(&FrontendRequest::ResolveGatekeeperEvent {
             event_id: event_2.clone(),
-            decision_summary: "prior fix never got a clean test run".into(),
+            outcome: outcome("Judge the CI failure", "prior fix never got a clean test run"),
             resolution: GatekeeperResolution::CiRefund { refund: true },
         })
         .await?
@@ -1074,7 +1104,7 @@ async fn fair_test_judgement_refunds_attempt_when_followup_build_is_unclear() ->
     let (host, req_3, event_3, _) = rig.wait_for_turn(3).await?;
     bg.send_request(&FrontendRequest::ResolveGatekeeperEvent {
         event_id: event_3,
-        decision_summary: "same timeout again".into(),
+        outcome: outcome("Judge the CI failure", "same timeout again"),
         resolution: GatekeeperResolution::CiClassify {
             classification: CiCoordinatorClassification::Unclear,
         },
@@ -1088,7 +1118,7 @@ async fn fair_test_judgement_refunds_attempt_when_followup_build_is_unclear() ->
     );
     bg.send_request(&FrontendRequest::ResolveGatekeeperEvent {
         event_id: event_4,
-        decision_summary: "refund again".into(),
+        outcome: outcome("Judge the CI failure", "refund again"),
         resolution: GatekeeperResolution::CiRefund { refund: true },
     })
     .await?;
@@ -1132,7 +1162,7 @@ async fn ambiguous_classification_code_spawns_normal_fix_without_fair_test_quest
     let mut bg = BossClient::connect_socket(rig.engine.socket_str()).await?;
     bg.send_request(&FrontendRequest::ResolveGatekeeperEvent {
         event_id: event_id.clone(),
-        decision_summary: "the PR's own change hangs this test".into(),
+        outcome: outcome("Judge the CI failure", "the PR's own change hangs this test"),
         resolution: GatekeeperResolution::CiClassify {
             classification: CiCoordinatorClassification::Code,
         },
@@ -1236,7 +1266,7 @@ async fn exhausted_budget_grants_at_most_one_extra_attempt_seeds_focus_and_prese
     match bg
         .send_request(&FrontendRequest::ResolveGatekeeperEvent {
             event_id: event_1.clone(),
-            decision_summary: "prior two attempts missed Linux MAX_ARG_STRLEN".into(),
+            outcome: outcome("Judge the CI failure", "prior two attempts missed Linux MAX_ARG_STRLEN"),
             resolution: GatekeeperResolution::CiGrantExtraAttempt {
                 grant: true,
                 focus: Some(focus_line.to_owned()),

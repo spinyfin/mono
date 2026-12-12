@@ -881,3 +881,37 @@ struct GatekeeperActionDetailPresentation: Equatable, Sendable {
         return trimmed.isEmpty ? nil : trimmed
     }
 }
+
+/// Structured outcomes live in the resolution audit; legacy summary text is untouched.
+struct GatekeeperOutcomePresentation {
+    struct Section: Equatable {
+        let label: String
+        let text: String
+    }
+
+    private struct Outcome: Decodable {
+        let situation: String
+        let decision: String
+        let reason: String
+        let actions: [String]
+    }
+
+    private struct Resolution: Decodable {
+        let outcome: Outcome
+    }
+
+    static func sections(_ summary: String, actionDetails: [String] = []) -> [Section] {
+        let outcome = actionDetails.reversed().compactMap { detail -> Outcome? in
+            guard let data = detail.data(using: .utf8) else { return nil }
+            return (try? JSONDecoder().decode(Resolution.self, from: data))?.outcome
+        }.first
+        guard let outcome else {
+            return [Section(label: "", text: summary)]
+        }
+        return [
+            Section(label: "Situation", text: outcome.situation),
+            Section(label: "Decision and reason", text: outcome.decision + "\n\n" + outcome.reason),
+            Section(label: "Actions", text: outcome.actions.map { "- " + $0 }.joined(separator: "\n")),
+        ]
+    }
+}

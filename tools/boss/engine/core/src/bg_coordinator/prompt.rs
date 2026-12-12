@@ -233,8 +233,7 @@ pub fn compose_turn_prompt(
                  PR's changes — the engine will dispatch a normal CI-fix attempt), or `unclear` \
                  (insufficient signal to retry Buildkite).\n\
                  Single allowed mutation command:\n\
-                 `boss gatekeeper resolve {id} --outcome ci-classify --classification <infrastructure|code|unclear> --summary \"<concise reason>\"` \
-                 (or `--summary-file scratch/reason.txt`).",
+                 `boss gatekeeper resolve {id} --outcome ci-classify --classification <infrastructure|code|unclear> --summary-file scratch/outcome.json`.",
                 id = event.id
             ),
             boss_protocol::GatekeeperTriggerKind::CiFairTestJudgement => format!(
@@ -244,8 +243,7 @@ pub fn compose_turn_prompt(
                  was prevented from getting a fair test by unrelated/ambient failure, or `--refund no` if \
                  the attempt should remain counted against the PR's CI-repair budget.\n\
                  Single allowed mutation command:\n\
-                 `boss gatekeeper resolve {id} --outcome ci-refund --refund <yes|no> --summary \"<concise reason>\"` \
-                 (or `--summary-file scratch/reason.txt`).",
+                 `boss gatekeeper resolve {id} --outcome ci-refund --refund <yes|no> --summary-file scratch/outcome.json`.",
                 id = event.id
             ),
             boss_protocol::GatekeeperTriggerKind::CiExhaustedBudget => format!(
@@ -256,8 +254,8 @@ pub fn compose_turn_prompt(
                  scratch/focus.txt`) is seeded directly into the next CI-fix revision brief so the worker \
                  knows what earlier attempts missed.\n\
                  Single allowed mutation command:\n\
-                 `boss gatekeeper resolve {id} --outcome ci-extra-attempt --grant <yes|no> [--focus \"<single-line diagnosis>\"] --summary \"<concise reason>\"` \
-                 (or `--focus-file` / `--summary-file` under `scratch/`).",
+                 `boss gatekeeper resolve {id} --outcome ci-extra-attempt --grant <yes|no> [--focus \"<single-line diagnosis>\"] --summary-file scratch/outcome.json` \
+                 (or `--focus-file scratch/focus.txt` for the focus).",
                 id = event.id
             ),
             _ => unreachable!("checked is_ci_judgement()"),
@@ -312,8 +310,8 @@ pub fn compose_turn_prompt(
          verifying each proposal against current source and existing work items first. Before accept or forward, \
          assess PR and changed-file counts using product guidance, reshape multi-PR or oversized work as a project \
          and single-PR projects as chores, and supply the required shape assessment flags. Include each shape check \
-         in the decision summary, then close the event with \
-         `boss gatekeeper resolve <event-id> --outcome answer --summary \"...\"`."
+         in the outcome reason, then close the event with \
+         `boss gatekeeper resolve <event-id> --outcome answer --summary-file scratch/outcome.json`."
     } else {
         "Evaluate this event and resolve it through boss gatekeeper resolve."
     };

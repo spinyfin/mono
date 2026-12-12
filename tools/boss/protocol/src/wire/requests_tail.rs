@@ -235,7 +235,7 @@ macro_rules! remaining_requests {
 
             ResolveGatekeeperEvent {
                 event_id: String,
-                decision_summary: String,
+                outcome: crate::GatekeeperOutcome,
                 resolution: crate::GatekeeperResolution,
             },
 

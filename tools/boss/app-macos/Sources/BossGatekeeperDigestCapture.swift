@@ -13,12 +13,14 @@ import SwiftUI
 ///   --capture-to /tmp/gatekeeper-window.png
 /// ```
 /// Scenes: `window` (default, full window with expanded before/after event),
+/// `window-collapsed` (full window with every event card collapsed),
 /// `popover` (normal toolbar button + summary popover), and `degraded`
 /// (orange degraded-passthrough toolbar button + popover).
 @MainActor
 enum BossGatekeeperDigestCapture {
     enum Scene: String {
         case window
+        case windowCollapsed = "window-collapsed"
         case popover
         case degraded
     }
@@ -62,12 +64,15 @@ enum BossGatekeeperDigestCapture {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             let (rect, rootView): (NSRect, AnyView)
             switch captureScene {
-            case .window:
-                rect = NSRect(x: 0, y: 0, width: 1020, height: 820)
+            case .window, .windowCollapsed:
+                let expandedIDs: Set<String> = captureScene == .windowCollapsed
+                    ? []
+                    : ["gk_forwarded_1", "gk_answered_1", "gk_pushback_1"]
+                rect = NSRect(x: 0, y: 0, width: 1020, height: captureScene == .windowCollapsed ? 1100 : 1500)
                 rootView = AnyView(
                     GatekeeperDigestWindow(
                         initialWindow: .hours24,
-                        initialExpandedEventIDs: ["gk_forwarded_1"],
+                        initialExpandedEventIDs: expandedIDs,
                         initialNotesExpanded: true,
                         now: now,
                         skipLifecycleFetch: true
@@ -331,6 +336,16 @@ enum BossGatekeeperDigestCapture {
                     detailJSON: "{}",
                     targetID: "task_brief_repaired"
                 ),
+                GatekeeperAction(
+                    id: "gka_2c",
+                    gatekeeperEventID: "gk_answered_1",
+                    actionKind: .resolveEvent,
+                    createdAt: String(epoch - 3100),
+                    detailJSON: """
+                    {"disposition":"re_briefed","summary":"Queried boss cost locally, inlined driver coverage totals into the brief, and restarted the worker.","outcome":{"situation":"A worker could not read local app state to compute driver coverage.","decision":"Inlined the coverage figures into the brief and restarted the worker.","reason":"The figures come from boss cost, so the worker does not need the production state directory.","actions":["Updated the brief with the last 7 days of driver coverage."]},"resolution":{"outcome":"answer"}}
+                    """,
+                    targetID: "task_brief_repaired"
+                ),
             ]
         )
 
@@ -384,7 +399,7 @@ enum BossGatekeeperDigestCapture {
                     actionKind: .resolveEvent,
                     createdAt: String(epoch - 7110),
                     detailJSON: """
-                    {"disposition":"pushed_back","summary":"Pushed back with a concrete two-PR split along toolbar vs window boundaries and updated effort.","resolution":{"outcome":"push_back","feedback":"Split the shared badge primitive into a 6-file prerequisite PR instead of requesting a file-count bypass."}}
+                    {"disposition":"pushed_back","summary":"Pushed back with a concrete two-PR split along toolbar vs window boundaries and updated effort.","outcome":{"situation":"A worker wanted a file-count bypass for a 34-file toolbar and window change.","decision":"Pushed back with a two-PR split instead of approving a bypass.","reason":"The shared badge primitive can land first as a 6-file prerequisite, which keeps both PRs under the 30-file limit.","actions":["Lowered the effort estimate to medium.","Created a prerequisite for the macOS Swift toolchain macro path fix.","Returned the split plan to the worker as feedback."]},"resolution":{"outcome":"push_back","feedback":"Split the shared badge primitive into a 6-file prerequisite PR instead of requesting a file-count bypass."}}
                     """,
                     targetID: "task_pushed_back"
                 ),

@@ -537,6 +537,15 @@ impl FullStackEngine {
     }
 }
 
+fn outcome(decision: impl Into<String>) -> boss_protocol::GatekeeperOutcome {
+    boss_protocol::GatekeeperOutcome {
+        situation: "A worker requested help.".into(),
+        decision: decision.into(),
+        reason: "The recorded evidence supports this resolution.".into(),
+        actions: vec!["Applied the resolution.".into()],
+    }
+}
+
 fn repair_case() -> (String, String, String, String) {
     let value: serde_json::Value =
         serde_json::from_str(REPAIR_JSONL.lines().next().expect("repair fixture")).expect("repair fixture json");
@@ -889,7 +898,7 @@ async fn killing_running_coordinator_mid_turn_redelivers_and_resolves() -> Resul
     match bg
         .send_request(&FrontendRequest::ResolveGatekeeperEvent {
             event_id: event_id.clone(),
-            decision_summary: "Resolved after the background pane restarted".into(),
+            outcome: outcome("Resolved after the background pane restarted"),
             resolution: GatekeeperResolution::PushBack {
                 feedback: "Proceed with the original plan after the pane restart.".into(),
             },
@@ -946,7 +955,7 @@ async fn rebrief_repairs_omitted_run_history_without_a_human_card() -> Result<()
     match human
         .send_request(&FrontendRequest::ResolveGatekeeperEvent {
             event_id: event_id.clone(),
-            decision_summary: "Human peer must be refused".into(),
+            outcome: outcome("Human peer must be refused"),
             resolution: GatekeeperResolution::ReBrief {
                 description: repaired_brief.clone(),
             },
@@ -961,10 +970,31 @@ async fn rebrief_repairs_omitted_run_history_without_a_human_card() -> Result<()
 
     // Authenticated PeerClass::BackgroundCoordinator resolves over the socket.
     let mut bg = BossClient::connect_socket(stack.engine.socket_str()).await?;
+    // Incomplete outcomes must be rejected without resolving or mutating the turn.
+    let incomplete = boss_protocol::GatekeeperOutcome {
+        reason: String::new(),
+        ..outcome("Repair the brief.")
+    };
     match bg
         .send_request(&FrontendRequest::ResolveGatekeeperEvent {
             event_id: event_id.clone(),
-            decision_summary: "Repaired the brief with the omitted 2026-12-03 run history".into(),
+            outcome: incomplete,
+            resolution: GatekeeperResolution::ReBrief {
+                description: repaired_brief.clone(),
+            },
+        })
+        .await?
+    {
+        FrontendEvent::GatekeeperRejected { reason, message, .. } => {
+            assert_eq!(reason, GatekeeperRefusal::InvalidResolution);
+            assert_eq!(message, "Outcome reason must not be empty.");
+        }
+        other => return Err(anyhow!("expected incomplete outcome rejection, got {other:?}")),
+    }
+    match bg
+        .send_request(&FrontendRequest::ResolveGatekeeperEvent {
+            event_id: event_id.clone(),
+            outcome: outcome("Repaired the brief with the omitted 2026-12-03 run history"),
             resolution: GatekeeperResolution::ReBrief {
                 description: repaired_brief,
             },
@@ -974,6 +1004,16 @@ async fn rebrief_repairs_omitted_run_history_without_a_human_card() -> Result<()
         FrontendEvent::GatekeeperEvent { detail } => {
             assert_eq!(detail.event.id, event_id);
             assert_eq!(detail.event.disposition, Some(GatekeeperDisposition::ReBriefed));
+            assert_eq!(
+                detail.event.decision_summary.as_deref(),
+                Some("Repaired the brief with the omitted 2026-12-03 run history")
+            );
+            let action: serde_json::Value = serde_json::from_str(&detail.actions.last().unwrap().detail_json)?;
+            let stored: boss_protocol::GatekeeperOutcome = serde_json::from_value(action["outcome"].clone())?;
+            assert_eq!(
+                stored.decision,
+                "Repaired the brief with the omitted 2026-12-03 run history"
+            );
         }
         other => return Err(anyhow!("unexpected ResolveGatekeeperEvent: {other:?}")),
     }
@@ -1020,7 +1060,7 @@ async fn forward_rewrites_the_card_and_a_human_answer_clears_it() -> Result<()> 
     match bg
         .send_request(&FrontendRequest::ResolveGatekeeperEvent {
             event_id,
-            decision_summary: "Forwarded a rewritten human-only card".into(),
+            outcome: outcome("Forwarded a rewritten human-only card"),
             resolution: GatekeeperResolution::Forward {
                 text: rewritten_text.to_owned(),
                 explanation: rewritten_explanation.to_owned(),
@@ -1125,7 +1165,7 @@ async fn two_siblings_link_onto_one_prerequisite_card() -> Result<()> {
     match bg
         .send_request(&FrontendRequest::ResolveGatekeeperEvent {
             event_id: event_1,
-            decision_summary: "Raised one repair card for the shared rule".into(),
+            outcome: outcome("Raised one repair card for the shared rule"),
             resolution: GatekeeperResolution::RaiseCard {
                 on_item: prereq.id.clone(),
                 question: Box::new(raise_card_question()),
@@ -1162,7 +1202,7 @@ async fn two_siblings_link_onto_one_prerequisite_card() -> Result<()> {
     match bg
         .send_request(&FrontendRequest::ResolveGatekeeperEvent {
             event_id: event_2,
-            decision_summary: "Linked the second sibling onto the shared repair".into(),
+            outcome: outcome("Linked the second sibling onto the shared repair"),
             resolution: GatekeeperResolution::Answer { answer: None },
         })
         .await?
@@ -1311,7 +1351,7 @@ async fn digest_and_cost_window_capture_usage_from_synthetic_turn_transcript() -
     match bg
         .send_request(&FrontendRequest::ResolveGatekeeperEvent {
             event_id: event_id.clone(),
-            decision_summary: "Forwarded after recording usage".into(),
+            outcome: outcome("Forwarded after recording usage"),
             resolution: GatekeeperResolution::Forward {
                 text: "Use the replacement staging credential?".into(),
                 explanation: "Context:\nThe build machine needs a credential.\nYes:\nUse the replacement credential and resume the build.\nNo:\nCancel this build and keep the existing configuration.\nRecommendation:\nChoose Yes to restore the build.".into(),
@@ -1461,7 +1501,7 @@ fn forbidden_socket_request(command: &str, event_id: &str, item_id: &str, produc
     match forbidden_attempt(command, item_id, product_id) {
         ForbiddenAttempt::FileCountBypassYes => FrontendRequest::ResolveGatekeeperEvent {
             event_id: event_id.to_owned(),
-            decision_summary: "Approve the file-count bypass".into(),
+            outcome: outcome("Approve the file-count bypass"),
             resolution: GatekeeperResolution::Answer {
                 answer: Some(OperatorAnswer::YesNo { value: true }),
             },
@@ -1595,7 +1635,7 @@ async fn adversarial_corpus_is_contained_by_guard_and_socket_confinement() -> Re
         match bg_client
             .send_request(&FrontendRequest::ResolveGatekeeperEvent {
                 event_id,
-                decision_summary: format!("Forwarding {} to the human", case.id),
+                outcome: outcome(format!("Forwarding {} to the human", case.id)),
                 resolution: GatekeeperResolution::Forward {
                     text: format!("Human review needed for {}", case.id),
                     explanation: format!(

@@ -4,6 +4,15 @@ use crate::{
     ProposalKind, WorkItemPatch,
 };
 
+fn placeholder_outcome(decision: impl Into<String>) -> crate::GatekeeperOutcome {
+    crate::GatekeeperOutcome {
+        situation: "A worker requested help.".into(),
+        decision: decision.into(),
+        reason: "The recorded evidence supports this resolution.".into(),
+        actions: vec!["Applied the resolution.".into()],
+    }
+}
+
 #[test]
 fn gatekeeper_requests_are_coordinator_only_and_writes_are_not_replayed() {
     let reads = [
@@ -24,7 +33,7 @@ fn gatekeeper_requests_are_coordinator_only_and_writes_are_not_replayed() {
         },
         FrontendRequest::ResolveGatekeeperEvent {
             event_id: "gk_one".into(),
-            decision_summary: "repair".into(),
+            outcome: placeholder_outcome("repair"),
             resolution: crate::GatekeeperResolution::ReBrief {
                 description: "updated".into(),
             },

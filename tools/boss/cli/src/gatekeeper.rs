@@ -166,8 +166,10 @@ pub(crate) struct ResolveArgs {
     event: String,
     #[arg(long)]
     outcome: Outcome,
+    /// JSON outcome with situation, decision, reason, and actions (a list of Markdown strings).
     #[arg(long)]
     summary: Option<String>,
+    /// File containing the same structured JSON outcome accepted by --summary.
     #[arg(long)]
     summary_file: Option<std::path::PathBuf>,
     /// Yes/no, or an existing multiple-choice option label verbatim.
@@ -226,7 +228,7 @@ fn parse_bool_choice(raw: &str, flag: &str) -> Result<bool, CliError> {
 
 impl ResolveArgs {
     fn request(self) -> Result<FrontendRequest, CliError> {
-        let decision_summary = match (self.summary, self.summary_file) {
+        let raw_outcome = match (self.summary, self.summary_file) {
             (Some(_), Some(_)) => {
                 return Err(CliError::usage("Pass either --summary or --summary-file, not both."));
             }
@@ -234,6 +236,9 @@ impl ResolveArgs {
             (None, Some(path)) => read_file(&path)?.trim().to_owned(),
             (None, None) => return Err(CliError::usage("Pass --summary or --summary-file.")),
         };
+        let outcome: boss_protocol::GatekeeperOutcome = serde_json::from_str(&raw_outcome)
+            .map_err(|error| CliError::usage(format!("Invalid outcome JSON: {error}")))?;
+        outcome.validate().map_err(CliError::usage)?;
         let resolution = match self.outcome {
             Outcome::Answer => {
                 let answer = self.answer.map(|value| match value.as_str() {
@@ -318,7 +323,7 @@ impl ResolveArgs {
         };
         Ok(FrontendRequest::ResolveGatekeeperEvent {
             event_id: self.event,
-            decision_summary,
+            outcome,
             resolution,
         })
     }
@@ -472,6 +477,8 @@ mod tests {
     use super::*;
     use clap::Parser;
 
+    const OUTCOME_JSON: &str = r#"{"situation":"A worker asked for help.","decision":"Repair the brief.","reason":"The brief was incomplete.","actions":["Updated the brief."]}"#;
+
     #[test]
     fn digest_reports_withdrawal_with_plain_reason_and_no_passthrough() {
         let event = boss_protocol::GatekeeperEvent::builder()
@@ -521,7 +528,7 @@ mod tests {
             "--outcome",
             "answer",
             "--summary",
-            "Linked prerequisite",
+            OUTCOME_JSON,
         ]) else {
             panic!("resolve")
         };
@@ -540,7 +547,7 @@ mod tests {
             "--outcome",
             "answer",
             "--summary",
-            "Evidence supplied",
+            OUTCOME_JSON,
             "--answer",
             "yes",
         ]) else {
@@ -615,7 +622,7 @@ mod tests {
             "--outcome",
             "re-brief",
             "--summary",
-            "Evidence supplied",
+            OUTCOME_JSON,
             "--brief-file",
             file.path().to_str().unwrap(),
         ]) else {
@@ -632,7 +639,7 @@ mod tests {
             "--outcome",
             "forward",
             "--summary",
-            "Human decision",
+            OUTCOME_JSON,
             "--question",
             "Continue?",
             "--explanation-file",
@@ -777,7 +784,7 @@ mod tests {
             "--classification",
             "infrastructure",
             "--summary",
-            "network reset fetching crates",
+            OUTCOME_JSON,
         ]) else {
             panic!("ci-classify")
         };
@@ -801,7 +808,7 @@ mod tests {
             "--refund",
             "yes",
             "--summary",
-            "runner OOM did not test fix",
+            OUTCOME_JSON,
         ]) else {
             panic!("ci-refund")
         };
@@ -825,7 +832,7 @@ mod tests {
             "--focus",
             "Linux-only: argv over 128 KiB in permissions_tests.rs:1274; pass the policy path instead of inlining it",
             "--summary",
-            "prior attempts missed Linux argv cap",
+            OUTCOME_JSON,
         ]) else {
             panic!("ci-extra-attempt")
         };
@@ -850,7 +857,7 @@ mod tests {
             "--grant",
             "yes",
             "--summary",
-            "missing focus",
+            OUTCOME_JSON,
         ]) else {
             panic!("ci-extra-attempt missing focus")
         };

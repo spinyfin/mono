@@ -665,10 +665,35 @@ impl WorkDb {
         })
     }
 
+    pub fn resolve_structured_gatekeeper_event(
+        &self,
+        binding: &GatekeeperBinding,
+        outcome: &boss_protocol::GatekeeperOutcome,
+        resolution: GatekeeperResolution,
+    ) -> Result<GatekeeperEventDetail> {
+        outcome
+            .validate()
+            .map_err(|message| refuse(Refusal::InvalidResolution, message))?;
+        if serde_json::to_vec(outcome)?.len() > 8192 {
+            return Err(refuse(Refusal::InvalidResolution, "Outcome must be at most 8 KiB."));
+        }
+        self.resolve_gatekeeper_outcome(binding, &outcome.decision, Some(outcome), resolution)
+    }
+
     pub fn resolve_gatekeeper_event(
         &self,
         binding: &GatekeeperBinding,
         summary: &str,
+        resolution: GatekeeperResolution,
+    ) -> Result<GatekeeperEventDetail> {
+        self.resolve_gatekeeper_outcome(binding, summary, None, resolution)
+    }
+
+    fn resolve_gatekeeper_outcome(
+        &self,
+        binding: &GatekeeperBinding,
+        summary: &str,
+        outcome: Option<&boss_protocol::GatekeeperOutcome>,
         resolution: GatekeeperResolution,
     ) -> Result<GatekeeperEventDetail> {
         if summary.trim().is_empty() || summary.len() > 8192 {
@@ -677,12 +702,18 @@ impl WorkDb {
                 "A nonempty decision summary of at most 8 KiB is required.",
             ));
         }
+        // CI machinery records the coordinator's diagnostic reason, not the
+        // decision, as its classification reason.
+        let ci_reason = outcome
+            .map(|o| o.reason.trim())
+            .filter(|r| !r.is_empty())
+            .unwrap_or(summary);
         self.gatekeeper_transaction(binding, |tx, pending, event| {
             let now = now_string();
             let resolution_detail = serde_json::to_value(&resolution)?;
             if event.trigger_kind.is_ci_judgement() {
                 let (disposition, result_question, kind, target) =
-                    resolve_ci_judgement_in_tx(tx, pending, event, summary, &resolution, &now)?;
+                    resolve_ci_judgement_in_tx(tx, pending, event, ci_reason, &resolution, &now)?;
                 tx.execute(
                     "UPDATE gatekeeper_events SET state = 'resolved', disposition = ?2, decision_summary = ?3, result_question_id = ?4, resolved_at = ?5 WHERE id = ?1",
                     params![event.id, disposition.as_str(), summary.trim(), result_question, now],
@@ -691,7 +722,7 @@ impl WorkDb {
                     (),
                     kind,
                     target,
-                    serde_json::json!({"disposition": disposition, "summary": summary.trim(), "resolution": resolution_detail}),
+                    serde_json::json!({"disposition": disposition, "summary": summary.trim(), "outcome": outcome, "resolution": resolution_detail}),
                 ));
             }
             let autonomous = matches!(resolution, GatekeeperResolution::Answer { .. } | GatekeeperResolution::PushBack { .. } | GatekeeperResolution::ReBrief { .. });
@@ -988,8 +1019,8 @@ impl WorkDb {
             }
             };
             tx.execute("UPDATE gatekeeper_events SET state = 'resolved', disposition = ?2, decision_summary = ?3, result_question_id = ?4, resolved_at = ?5 WHERE id = ?1",
-                params![event.id, disposition.as_str(), summary, result_question, now])?;
-            Ok(((), kind, target, serde_json::json!({"disposition": disposition, "summary": summary, "resolution": resolution_detail})))
+                params![event.id, disposition.as_str(), summary.trim(), result_question, now])?;
+            Ok(((), kind, target, serde_json::json!({"disposition": disposition, "summary": summary, "outcome": outcome, "resolution": resolution_detail})))
         })?;
         self.gatekeeper_event_detail(&binding.event_id)
     }

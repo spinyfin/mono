@@ -31,11 +31,20 @@ use boss_github::trees::{BlobFetch, RepoTree, TreeApiError, TreeApiErrorKind};
 use boss_protocol::{GatekeeperDisposition, GatekeeperTriggerKind, Product};
 use boss_work_db::MAX_GATEKEEPER_NOTES_BYTES;
 use boss_work_db::gatekeeper_guard::GatekeeperBinding;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::background_confinement::{child_requests, snapshot};
 use super::*;
 use crate::app::coordinator_handoff;
+
+fn placeholder_outcome(decision: &str) -> Value {
+    json!({
+        "situation": "A worker requested help.",
+        "decision": decision,
+        "reason": "The recorded evidence supports this resolution.",
+        "actions": ["Applied the resolution."]
+    })
+}
 
 struct ScriptedGuidanceSource {
     sha: Mutex<Result<String, TreeApiError>>,
@@ -669,7 +678,7 @@ async fn background_notes_and_actions_surface_in_interactive_reads_without_touch
             json!({
                 "type": "resolve_gatekeeper_event",
                 "event_id": "gk_sync",
-                "decision_summary": "Linked asking item to shared Bazel rule prerequisite",
+                "outcome": placeholder_outcome("Linked asking item to shared Bazel rule prerequisite"),
                 "resolution": {"outcome": "answer"}
             }),
         ],
