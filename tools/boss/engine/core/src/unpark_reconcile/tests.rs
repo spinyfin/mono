@@ -26,8 +26,8 @@ use crate::conflict_remediation::{ConflictRemediationJob, ConflictRemediationQue
 use crate::merge_poller_adapters::CoreSweepHost;
 use crate::test_support::*;
 use crate::work::{
-    ConflictResolution, CreateExecutionInput, CreateProjectInput, CreateTaskInput, ExecutionStatus,
-    FinishExecutionRunInput, PendingMergeCheck, Task, TaskStatus, WorkDb, WorkItem, WorkItemPatch,
+    ConflictResolution, CreateProjectInput, CreateTaskInput, ExecutionStatus, FinishExecutionRunInput,
+    PendingMergeCheck, Task, TaskStatus, WorkDb, WorkItem, WorkItemPatch,
 };
 use crate::worker_readoption::NoopLiveWorkerConvergence;
 
@@ -312,17 +312,7 @@ impl Fixture {
         let product =
             create_test_product_with_repo(&self.db, &format!("Prod-{label}"), Some("git@github.com:foo/bar.git"));
         let chore = create_test_chore_manual(&self.db, product.id.clone(), format!("Chore-{label}"));
-        let execution = self
-            .db
-            .create_execution(
-                CreateExecutionInput::builder()
-                    .work_item_id(chore.id.clone())
-                    .kind(boss_protocol::ExecutionKind::ChoreImplementation)
-                    .status(ExecutionStatus::Ready)
-                    .repo_remote_url("git@github.com:foo/bar.git")
-                    .build(),
-            )
-            .unwrap();
+        let execution = crate::test_support::request_manual_execution(&self.db, chore.id.clone());
         let (execution, run) = self
             .db
             .start_execution_run(

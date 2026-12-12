@@ -99,6 +99,8 @@ impl Harness {
     }
 
     fn ready_execution(&self, work_item_id: &str, kind: ExecutionKind) -> String {
+        // Exercise focus and pause admission with otherwise schedulable work.
+        enable_autostart(&self.db, work_item_id);
         self.db
             .create_execution(
                 CreateExecutionInput::builder()

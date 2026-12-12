@@ -681,16 +681,7 @@ mod tests {
                     .build(),
             )
             .unwrap();
-        let exec = db
-            .create_execution(
-                CreateExecutionInput::builder()
-                    .work_item_id(task.id.clone())
-                    .kind(ExecutionKind::ChoreImplementation)
-                    .status(ExecutionStatus::Ready)
-                    .repo_remote_url(REPO)
-                    .build(),
-            )
-            .unwrap();
+        let exec = crate::test_support::request_manual_execution(db, task.id.clone());
         let (exec, run) = db
             .start_execution_run(&exec.id, "agent-1", "repo-1", "lease-1", "ws-1", "/workspaces/ws-1")
             .unwrap();

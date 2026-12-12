@@ -1516,9 +1516,8 @@ async fn revision_implementation_execution_advances_past_worker_claimed_to_lease
     let dir = tempdir().unwrap();
     let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
-    // autostart=false so the reconcile sweep never enqueues a second
-    // execution in parallel — only the one we inject reaches the dispatcher.
-    let chore = create_test_chore_manual(&db, product.id.clone(), "Impl chore");
+    // Seed an automatically admitted implementation for the dispatch timeline.
+    let chore = create_test_chore(&db, product.id.clone(), "Impl chore");
     let impl_exec = db
         .create_execution(
             CreateExecutionInput::builder()
@@ -2242,6 +2241,7 @@ async fn lease_failure_retries_clean_scratch_even_with_old_preference() {
     db.request_execution(
         RequestExecutionInput::builder()
             .work_item_id(chore.id.clone())
+            .explicit_start(true)
             .preferred_workspace_id("mono-agent-003")
             .build(),
     )
@@ -2908,12 +2908,9 @@ async fn a_repeat_pane_spawn_failure_does_not_resolve_the_previous_signal() {
     wait_for_execution_status(db.as_ref(), &first, ExecutionStatus::Failed).await;
     wait_for_spawn_dispatch_finished(&coordinator).await;
 
-    // The operator (or the reconciler) puts the item back in flight; the
-    // host precondition is still broken, so it fails identically.
-    let second = db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
-        .unwrap()
-        .id;
+    // The operator explicitly retries the item; the host precondition is
+    // still broken, so it fails identically.
+    let second = request_manual_execution(&db, chore.id.clone()).id;
     assert_ne!(second, first);
     coordinator.kick();
     wait_for_execution_status(db.as_ref(), &second, ExecutionStatus::Failed).await;

@@ -14,7 +14,7 @@ async fn deterministic_positioning_refusal_holds_once_and_manual_launch_recovers
     let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let (product_id, root) = make_pr_review_fixture(&db, Some("https://github.com/spinyfin/mono/pull/99"));
-    let item = create_test_chore_manual(&db, product_id.clone(), "Revise PR").id;
+    let item = create_test_chore(&db, product_id.clone(), "Revise PR").id;
     db.connect()
         .unwrap()
         .execute(

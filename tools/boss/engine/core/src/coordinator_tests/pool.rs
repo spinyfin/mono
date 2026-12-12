@@ -775,16 +775,7 @@ async fn heal_ghost_active_demotes_chores_without_run_history() {
     // mimicking a crashed-mid-flight chore. heal must NOT touch
     // this — `reconcile_active_dispatch` redispatches it.
     let real = create_test_chore_manual(&db, product.id.clone(), "Real worker");
-    let real_exec = db
-        .create_execution(
-            CreateExecutionInput::builder()
-                .work_item_id(real.id.clone())
-                .kind(ExecutionKind::ChoreImplementation)
-                .status(ExecutionStatus::Ready)
-                .repo_remote_url("git@github.com:spinyfin/mono.git")
-                .build(),
-        )
-        .unwrap();
+    let real_exec = request_manual_execution(&db, real.id.clone());
     db.start_execution_run(
         &real_exec.id,
         "worker-1",

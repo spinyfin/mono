@@ -9,8 +9,7 @@ fn seed_resume_pair(db: &Arc<WorkDb>) -> (String, WorkExecution) {
     let product = create_test_product(db);
     let chore = create_test_chore_manual(db, product.id.clone(), "Recover me");
     db.reconcile_product_executions(&product.id).unwrap();
-    db.request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
-        .unwrap();
+    request_manual_execution(db, chore.id.clone());
     let dead_id = db.list_executions(Some(&chore.id)).unwrap()[0].id.clone();
     db.start_execution_run(
         &dead_id,
@@ -378,9 +377,7 @@ async fn recovery_is_a_no_op_for_a_non_resume_dispatch() {
     std::fs::write(&patch, "unrelated evidence").unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id, "Fresh work");
-    let fresh = db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id).build())
-        .unwrap();
+    let fresh = request_manual_execution(&db, chore.id);
     let coordinator = recovery_coordinator(db);
     let restored = coordinator
         .recover_execution_bookmark_for_test(
@@ -407,8 +404,7 @@ async fn resume_does_not_reclaim_stale_lease_for_recovery() {
     db.reconcile_product_executions(&product.id).unwrap();
     // autostart=false means reconcile won't auto-create an execution;
     // request one explicitly to seed the dead-predecessor record.
-    db.request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
-        .unwrap();
+    request_manual_execution(&db, chore.id.clone());
 
     // Dead predecessor: started a run on mono-agent-003 with
     // lease-dead, then orphaned (lease columns preserved).
@@ -532,8 +528,7 @@ async fn lease_falls_back_when_no_prefer_and_first_workspace_refused() {
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Cleanup");
     db.reconcile_product_executions(&product.id).unwrap();
-    db.request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
-        .unwrap();
+    request_manual_execution(&db, chore.id.clone());
 
     // First lease call fails (simulating a workspace with uncommitted
     // work refusing the reset); second call succeeds on a different
@@ -643,8 +638,7 @@ async fn lease_fallback_failure_transitions_execution_to_failed() {
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Cleanup");
     db.reconcile_product_executions(&product.id).unwrap();
-    db.request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
-        .unwrap();
+    request_manual_execution(&db, chore.id.clone());
 
     let cube = Arc::new(FakeCubeClient {
         fail_lease: true,
@@ -813,8 +807,7 @@ async fn resume_pane_spawn_reenters_the_runner_for_a_running_leased_execution() 
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "stranded");
     db.reconcile_product_executions(&product.id).unwrap();
-    db.request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
-        .unwrap();
+    request_manual_execution(&db, chore.id.clone());
     let exec = db.list_executions(Some(&chore.id)).unwrap().into_iter().next().unwrap();
     let (exec, _run) = db
         .start_execution_run(
@@ -893,8 +886,7 @@ async fn resume_pane_spawn_continues_when_the_recorded_heads_are_missing() {
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "stranded-missing-heads");
     db.reconcile_product_executions(&product.id).unwrap();
-    db.request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
-        .unwrap();
+    request_manual_execution(&db, chore.id.clone());
     let exec = db.list_executions(Some(&chore.id)).unwrap().into_iter().next().unwrap();
     let (exec, _run) = db
         .start_execution_run(
@@ -941,8 +933,7 @@ async fn resume_pane_spawn_still_reenters_when_the_bookmark_is_present() {
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "stranded-with-bookmark");
     db.reconcile_product_executions(&product.id).unwrap();
-    db.request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
-        .unwrap();
+    request_manual_execution(&db, chore.id.clone());
     let exec = db.list_executions(Some(&chore.id)).unwrap().into_iter().next().unwrap();
     let (exec, _run) = db
         .start_execution_run(

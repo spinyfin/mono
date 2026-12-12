@@ -1025,7 +1025,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use boss_github::gh_runner::GhResponse;
-    use boss_protocol::{CreateExecutionInput, ExecutionKind, ExecutionStatus, FinishExecutionRunInput};
+    use boss_protocol::{ExecutionStatus, FinishExecutionRunInput};
 
     use super::*;
     use crate::dispatch_events::{NoopDispatchEventSink, RecordingDispatchEventSink};
@@ -1040,16 +1040,7 @@ mod tests {
     fn make_candidate_chore(db: &WorkDb, label: &str) -> (String, String) {
         let product = create_test_product_with_repo(db, label, Some("git@github.com:foo/bar.git"));
         let chore = create_test_chore_manual(db, product.id.clone(), format!("Chore-{label}"));
-        let exec = db
-            .create_execution(
-                CreateExecutionInput::builder()
-                    .work_item_id(chore.id.clone())
-                    .kind(ExecutionKind::ChoreImplementation)
-                    .status(ExecutionStatus::Ready)
-                    .repo_remote_url("git@github.com:foo/bar.git")
-                    .build(),
-            )
-            .unwrap();
+        let exec = crate::test_support::request_manual_execution(db, chore.id.clone());
         let (exec, run) = db
             .start_execution_run(&exec.id, "agent-1", "repo-1", "lease-1", "ws-1", "/workspaces/ws-1")
             .unwrap();
@@ -1091,16 +1082,7 @@ mod tests {
     /// double-spawn shape [`dedup_by_work_item`] must collapse into a
     /// single candidate.
     fn add_second_candidate_execution(db: &WorkDb, chore_id: &str, younger_by_secs: i64) -> String {
-        let exec = db
-            .create_execution(
-                CreateExecutionInput::builder()
-                    .work_item_id(chore_id.to_owned())
-                    .kind(ExecutionKind::ChoreImplementation)
-                    .status(ExecutionStatus::Ready)
-                    .repo_remote_url("git@github.com:foo/bar.git")
-                    .build(),
-            )
-            .unwrap();
+        let exec = crate::test_support::request_manual_execution(db, chore_id.to_owned());
         let (exec, run) = db
             .start_execution_run(&exec.id, "agent-2", "repo-1", "lease-2", "ws-2", "/workspaces/ws-2")
             .unwrap();

@@ -316,6 +316,7 @@ async fn schedule_execution_rejects_gated_ready_execution() {
 
     // Simulate the race: directly insert a `ready` execution as if the
     // autostart flip and reconcile ran before the dep edge committed.
+    enable_autostart(&db, &dep.id);
     let execution = create_ready_chore_execution(&db, dep.id.clone());
 
     let cube = Arc::new(FakeCubeClient::default());
@@ -1054,6 +1055,7 @@ async fn redundant_spawn_guard_emits_terminal_host_selected_error() {
         .unwrap();
 
     // A second, redundant `ready` execution arrives (the one under test).
+    enable_autostart(&db, &chore.id);
     let redundant_exec = create_ready_chore_execution(&db, chore.id.clone());
 
     let cube = Arc::new(FakeCubeClient::default());
@@ -1142,7 +1144,7 @@ async fn redundant_spawn_guard_reconciles_lost_workspace_zombie_and_proceeds() {
     // The "live" blocker: a running execution with a real run on the local
     // host, but whose workspace directory no longer exists on disk — a
     // dead pane the engine never reaped (no Stop hook).
-    let zombie = create_ready_chore_execution(&db, chore.id.clone());
+    let zombie = request_manual_execution(&db, chore.id.clone());
     db.start_execution_run(
         &zombie.id,
         "worker-1",
@@ -1169,7 +1171,9 @@ async fn redundant_spawn_guard_reconciles_lost_workspace_zombie_and_proceeds() {
     )
     .unwrap();
 
-    // The new execution the scheduler wants to spawn.
+    // Keep the historical concurrent-worker shape: a normal request would reuse
+    // the zombie instead of inserting the distinct execution under test.
+    enable_autostart(&db, &chore.id);
     let fresh = create_ready_chore_execution(&db, chore.id.clone());
 
     let cube = Arc::new(FakeCubeClient::default());
@@ -1599,6 +1603,7 @@ async fn gating_prereqs_guard_emits_terminal_host_selected_error() {
     .unwrap();
 
     // Simulate the timing race: a `ready` execution created before the dep edge committed.
+    enable_autostart(&db, &dep.id);
     let gated_exec = create_ready_chore_execution(&db, dep.id.clone());
 
     let cube = Arc::new(FakeCubeClient::default());
