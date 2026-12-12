@@ -1090,7 +1090,7 @@ impl WorkerCompletionHandler {
     /// 3. Applies the engine severity gate: any `critical`/`high` finding, or an
     ///    always-on category finding at medium severity or above, warrants a
     ///    revision. Lower always-on findings are posted as one PR comment.
-    ///    An explicitly launched family keeps the previous gate.
+    ///    An explicitly launched family uses the any-severity gate (`AlwaysOnCategoryBar::Any`).
     ///    `revision_warranted = false` alone does not suppress the gate.
     ///    4a. If the gate passes: creates a revision task on the producing task
     ///    with the rendered findings as `revision_instructions`, `source =
