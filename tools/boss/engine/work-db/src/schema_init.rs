@@ -19,6 +19,10 @@ mod legacy_sql;
 use legacy_sql::*;
 #[path = "schema_cancel_provenance.rs"]
 mod cancel_provenance;
+#[path = "schema_candidate_closures.rs"]
+pub(super) mod candidate_closures;
+#[path = "schema_candidate_tasks.rs"]
+pub(super) mod candidate_tasks;
 #[path = "schema_migrations.rs"]
 mod migrations;
 #[path = "schema_migration_registry.rs"]
@@ -1742,6 +1746,14 @@ mod floor_tests {
         steps.push((
             super::super::deferred_scope_triage::MIGRATION_ID,
             Box::new(|c| super::super::deferred_scope_triage::migrate(c).unwrap()),
+        ));
+        steps.push((
+            candidate_tasks::MIGRATION_ID,
+            Box::new(|c| candidate_tasks::migrate(c).unwrap()),
+        ));
+        steps.push((
+            candidate_closures::MIGRATION_ID,
+            Box::new(|c| candidate_closures::migrate(c).unwrap()),
         ));
         steps.sort_by_key(|(id, _)| *id);
         for (_, apply) in steps {

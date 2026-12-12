@@ -340,6 +340,16 @@ pub(super) fn all() -> Vec<Migration> {
             apply: cancel_provenance::migrate,
         },
         Migration {
+            id: candidate_closures::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: candidate_closures::migrate,
+        },
+        Migration {
+            id: candidate_tasks::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: candidate_tasks::migrate,
+        },
+        Migration {
             id: ci_coordinator_judgement::MIGRATION_ID.into(),
             legacy_version: None,
             apply: ci_coordinator_judgement::migrate,
