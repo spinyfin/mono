@@ -52,14 +52,33 @@ pub(crate) fn due_urls(probe: &dyn MergeProbe) -> Vec<String> {
         .unwrap_or_default()
 }
 
+pub(crate) fn due_within(probe: &dyn MergeProbe, window: Duration) -> Vec<String> {
+    probe
+        .ci_observations()
+        .map(|service| service.due_within(window))
+        .unwrap_or_default()
+}
+
+/// How long [`wait_for_due`] sleeps before the next interest batch, stretched
+/// by the same GitHub-quota throttle as the full sweep and adaptive arm.
+pub(crate) fn interest_wait(service: &CiObservations) -> Option<Duration> {
+    let remaining = service
+        .next_due()?
+        .saturating_duration_since(tokio::time::Instant::now());
+    let throttle = crate::poll_metrics::rate_limit_throttle_factor();
+    Some(if throttle > 1.0 {
+        remaining.mul_f64(throttle)
+    } else {
+        remaining
+    })
+}
+
 pub(crate) async fn wait_for_due(probe: &dyn MergeProbe) {
     let Some(service) = probe.ci_observations() else {
         return std::future::pending().await;
     };
     loop {
-        let wait = service
-            .next_due()
-            .map(|due| due.saturating_duration_since(tokio::time::Instant::now()));
+        let wait = interest_wait(service);
         tokio::select! {
             _ = service.notified() => {},
             _ = async {
