@@ -720,7 +720,8 @@ impl WorkDb {
             let now = now_string();
             let resolution_detail = serde_json::to_value(&resolution)?;
             if event.trigger_kind == GatekeeperTriggerKind::DeferredScope {
-                let (kind, target, detail) = crate::deferred_scope_triage::resolve_in_tx(tx, pending, event, summary, &resolution)?;
+                let (kind, target, detail) =
+                    crate::deferred_scope_triage::resolve_in_tx(tx, pending, event, summary, outcome, &resolution)?;
                 return Ok(((), kind, target, detail));
             }
             if event.trigger_kind.is_ci_judgement() {

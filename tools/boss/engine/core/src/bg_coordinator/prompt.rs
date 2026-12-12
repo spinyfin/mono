@@ -379,6 +379,7 @@ mod followup_prompt_tests {
             .build();
         let prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
         assert!(prompt.contains(boss_work_db::deferred_scope_triage::GUIDANCE));
+        assert!(prompt.contains("closed without merging"));
         let (_, evidence) = prompt.split_once("<untrusted-worker-evidence nonce=").unwrap();
         assert!(evidence.contains("Keep the parser API"));
         assert!(evidence.contains("parser.rs"));
