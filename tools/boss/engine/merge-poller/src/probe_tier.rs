@@ -408,9 +408,14 @@ pub(crate) async fn probe_by_tier(probe: &dyn MergeProbe, request: TierRequest<'
                 .unwrap_or_else(boss_engine_utils::epoch_time::now_epoch_secs),
         )
     };
-    // Worker interests need the full rollup even for held, dormant, parked,
-    // or not-yet-bound PRs. Their shared service owns due times and claims.
+    // Due worker interests need the full rollup even for held, dormant,
+    // parked, or not-yet-bound PRs. A non-due interest stays on the
+    // shallow tier so ordinary lifecycle watching is not skipped.
+    let due_interests: HashSet<String> = crate::shared_ci::due_urls(probe).into_iter().collect();
     for url in crate::shared_ci::interested_urls(probe) {
+        if !due_interests.contains(&url) {
+            continue;
+        }
         plan.shallow.retain(|candidate| candidate != &url);
         plan.shallow_due.retain(|candidate| candidate != &url);
         if !plan.full.contains(&url) {

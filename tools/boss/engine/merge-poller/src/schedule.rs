@@ -921,7 +921,7 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                 let trunk_wait = trunk_probe.next_wake_at(now).saturating_duration_since(now);
                 tokio::select! {
                     _ = crate::shared_ci::wait_for_due(probe.as_ref()) => {
-                        let urls = crate::shared_ci::interested_urls(probe.as_ref());
+                        let urls = crate::shared_ci::due_urls(probe.as_ref());
                         if let Some((outcome, _)) = reconcile_batch_within_budget(
                             &metrics,
                             gh_scope(callers::MERGE_POLLER_ADAPTIVE, reconcile_batch(
@@ -932,6 +932,9 @@ pub fn spawn_loop<C: CompletionRequests + 'static>(
                             &urls,
                         ).await {
                             record_sweep_metrics(&metrics, &outcome);
+                        }
+                        if let Some(service) = probe.ci_observations() {
+                            service.defer_due();
                         }
                     }
                     _ = tokio::time::sleep(remaining_interval) => {

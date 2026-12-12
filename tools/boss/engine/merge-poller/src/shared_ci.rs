@@ -45,6 +45,13 @@ pub(crate) fn interested_urls(probe: &dyn MergeProbe) -> Vec<String> {
         .unwrap_or_default()
 }
 
+pub(crate) fn due_urls(probe: &dyn MergeProbe) -> Vec<String> {
+    probe
+        .ci_observations()
+        .map(CiObservations::due_urls)
+        .unwrap_or_default()
+}
+
 pub(crate) async fn wait_for_due(probe: &dyn MergeProbe) {
     let Some(service) = probe.ci_observations() else {
         return std::future::pending().await;
@@ -65,13 +72,27 @@ pub(crate) async fn wait_for_due(probe: &dyn MergeProbe) {
     }
 }
 
-/// Omit active interests that are already being fetched or not due. In
-/// particular do not replay cached lifecycle results with a fresh timestamp.
+/// Probe every requested URL. A worker interest publishes only when its
+/// claim succeeds; an in-flight claim is not duplicated.
+///
+/// Interest-only URLs (worker subscriptions with no live merge-poller
+/// candidate) wait for a claim. Lifecycle candidates are always probed so
+/// merge/close/conflict reaction is not throttled to the CI cadence; a
+/// successful claim still publishes opportunistically.
 pub(crate) async fn probe_full_batch(
     probe: &dyn MergeProbe,
     urls: &[String],
 ) -> HashMap<String, Result<PrLifecycleProbe, String>> {
+    probe_full_batch_with_lifecycle(probe, urls, urls).await
+}
+
+pub(crate) async fn probe_full_batch_with_lifecycle(
+    probe: &dyn MergeProbe,
+    urls: &[String],
+    lifecycle_urls: &[String],
+) -> HashMap<String, Result<PrLifecycleProbe, String>> {
     let interested = interested_urls(probe);
+    let lifecycle: std::collections::HashSet<&str> = lifecycle_urls.iter().map(String::as_str).collect();
     let mut claims = HashMap::new();
     let mut seen = std::collections::HashSet::new();
     let urls: Vec<_> = urls
@@ -81,11 +102,16 @@ pub(crate) async fn probe_full_batch(
             if !interested.contains(url) {
                 return true;
             }
-            if let Some(claim) = probe.ci_observations().and_then(|service| service.claim(url)) {
+            let Some(service) = probe.ci_observations() else {
+                return true;
+            };
+            if let Some(claim) = service.claim(url) {
                 claims.insert((*url).clone(), claim);
                 true
-            } else {
+            } else if service.is_in_flight(url) {
                 false
+            } else {
+                lifecycle.contains(url.as_str())
             }
         })
         .cloned()

@@ -291,6 +291,48 @@ async fn worker_interest_is_observed_even_without_any_lifecycle_candidates() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn non_due_interest_does_not_drop_an_active_product_full_probe() {
+    use boss_observation_contracts::ci_observations::CiObservations;
+    let (_dir, db) = open_db();
+    let mono = product(&db, "Mono");
+    row(&db, &mono, 1);
+    let service = CiObservations::default();
+    let _interest = service.subscribe(&pr(1));
+    let upstream = TierProbe::new();
+    let mut probe_value = PrLifecycleProbe::builder()
+        .url(pr(1))
+        .state(PrLifecycleState::Open(OpenPrStatus::clean()))
+        .labels(Vec::new())
+        .review(PrReviewState::Unknown)
+        .build();
+    probe_value.head_ref_oid = Some("head".to_owned());
+    probe_value.ci_checks = crate::probe::parse_probe_json(
+        &pr(1),
+        &serde_json::json!({
+            "state":"OPEN", "headRefOid":"head", "ciRollupComplete":true,
+            "statusCheckRollup":[{"name":"ci", "conclusion":"SUCCESS"}],
+        })
+        .to_string(),
+        None,
+    )
+    .unwrap()
+    .ci_checks;
+    upstream.stub.set_probe(&pr(1), probe_value);
+    let probe = CiObservationProbe::new(upstream.clone(), service);
+    let state = PassState::default();
+    state.set_active_products(active(&[&mono]));
+    pass(&db, &probe, &state).await;
+    assert_eq!(upstream.take(), (set_of(&[1]), HashSet::new()));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    pass(&db, &probe, &state).await;
+    assert_eq!(
+        upstream.take(),
+        (set_of(&[1]), HashSet::new()),
+        "an active-product lifecycle candidate is still fully probed while its CI interest is not due"
+    );
+}
+
 /// A row in the active product gets the full probe on every pass; a row in
 /// another product is probed only for merge or close, and only when due.
 #[tokio::test(start_paused = true)]

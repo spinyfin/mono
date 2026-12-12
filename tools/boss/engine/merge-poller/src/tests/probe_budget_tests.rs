@@ -117,7 +117,16 @@ async fn combined_status_deadline_preserves_completed_siblings_and_trace() {
     };
     let results = bounded.probe_batch(&urls()[..2]).await;
     assert!(results[&urls()[0]].is_ok());
-    assert!(results[&urls()[1]].is_err());
+    let open = results[&urls()[1]]
+        .as_ref()
+        .expect("a deadline on commit-status lookup must not drop mergeability, review, or labels");
+    assert!(matches!(
+        open.state,
+        PrLifecycleState::Open(OpenPrStatus {
+            ci: OpenPrCiStatus::Clean,
+            ..
+        })
+    ));
     let timing = state.trace.timings();
     let combined = &timing.probe_work["probe_combined_status"];
     assert_eq!(combined.attempted, 1);
@@ -171,14 +180,20 @@ async fn successful_batches_preserve_terminal_tail_and_rotate_deferred_status_ca
             PrLifecycleState::Merged
         ));
         assert!(results[&urls()[3]].is_ok(), "populated rollup survives deadline");
-        assert!(results[&urls()[0]].is_err());
-        assert!(results[&urls()[1]].is_err());
+        assert!(
+            results[&urls()[0]].is_ok(),
+            "a deadline on commit-status lookup must not drop the rest of the probe"
+        );
+        assert!(
+            results[&urls()[1]].is_ok(),
+            "a deadline on commit-status lookup must not drop the rest of the probe"
+        );
         let next = state.probe_order.lock().unwrap().order(&urls());
         assert_eq!(next[0], urls()[2], "known terminal stays first");
         assert_eq!(
             next[1],
             urls()[if pass % 2 == 0 { 1 } else { 0 }],
-            "unstarted status call leads open work"
+            "unstarted status call leads open work even when the rest of the probe succeeded"
         );
     }
     assert_eq!(

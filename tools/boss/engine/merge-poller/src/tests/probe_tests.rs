@@ -248,6 +248,10 @@ fn flatten_batched_pr_node_matches_gh_pr_view_shape() {
 
     let probe = parse_probe_json("https://github.com/o/r/pull/1", &flat.to_string(), None).unwrap();
     assert_eq!(probe.state, PrLifecycleState::Open(OpenPrStatus::clean()));
+    assert!(
+        probe.ci_checks.as_ref().unwrap().settled(),
+        "a verified complete green rollup settles"
+    );
     assert_eq!(
         probe.labels,
         vec!["needs-review".to_owned(), "boss/no-auto-rebase".to_owned()]
@@ -542,10 +546,10 @@ fn parse_probe_covers_ci_leaf_set_matrix() {
     };
     let cases = [
         Case {
-            label: "no rollup, no combined state → InFlight (missing CI evidence)",
+            label: "no rollup, no combined state → Clean (no CI configured)",
             rollup: serde_json::json!([]),
             combined_state: None,
-            expect_ci: OpenPrCiStatus::InFlight,
+            expect_ci: OpenPrCiStatus::Clean,
         },
         Case {
             label: "no rollup + combined pending → InFlight (EXPECTED checks not yet submitted)",
@@ -554,13 +558,13 @@ fn parse_probe_covers_ci_leaf_set_matrix() {
             expect_ci: OpenPrCiStatus::InFlight,
         },
         Case {
-            label: "no rollup + combined success → InFlight (no per-check evidence)",
+            label: "no rollup + combined success → Clean (no required checks)",
             rollup: serde_json::json!([]),
             combined_state: Some("success"),
-            expect_ci: OpenPrCiStatus::InFlight,
+            expect_ci: OpenPrCiStatus::Clean,
         },
         Case {
-            label: "no rollup + combined failure → InFlight (conservative; no check details yet)",
+            label: "no rollup + combined failure → InFlight (EXPECTED checks not yet submitted)",
             rollup: serde_json::json!([]),
             combined_state: Some("failure"),
             expect_ci: OpenPrCiStatus::InFlight,
@@ -937,7 +941,45 @@ fn parse_probe_covers_ci_leaf_set_matrix() {
             other => panic!("case `{}`: expected Open, got {other:?}", case.label),
         };
         assert_eq!(actual_ci, case.expect_ci, "case `{}`: CI status mismatch", case.label,);
+        if matches!(case.expect_ci, OpenPrCiStatus::Clean) && case.rollup.as_array().is_some_and(|r| r.is_empty()) {
+            let checks = probe.ci_checks.as_ref().expect(case.label);
+            assert!(!checks.settled(), "case `{}`: empty rollup must not settle", case.label);
+        }
     }
+}
+
+/// `probe_via_cli` / `probe_each_individually` parse `gh pr view --json`
+/// without `ciRollupComplete`. Lifecycle `ci` stays on the classifier;
+/// the observation must not settle from an unproven page.
+#[test]
+fn cli_fallback_green_rollup_keeps_lifecycle_clean_without_settling() {
+    let body = serde_json::json!({
+        "state": "OPEN",
+        "headRefOid": "head",
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "CLEAN",
+        "statusCheckRollup": [{
+            "name": "build",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+        }],
+    })
+    .to_string();
+    let probe = parse_probe_json("https://example.test/pr/cli", &body, None).unwrap();
+    match &probe.state {
+        PrLifecycleState::Open(OpenPrStatus {
+            ci: OpenPrCiStatus::Clean,
+            ..
+        }) => {}
+        other => panic!("expected lifecycle Clean, got {other:?}"),
+    }
+    let checks = probe.ci_checks.unwrap();
+    assert_ne!(
+        checks.completeness,
+        boss_observation_contracts::ci_observations::CiCompleteness::Complete
+    );
+    assert!(!checks.settled());
+    assert_eq!(checks.required_status, OpenPrCiStatus::InFlight);
 }
 
 /// GitHub's `commits/{sha}/status` endpoint returns `state:"pending"`
@@ -983,6 +1025,22 @@ fn parse_combined_status_handles_missing_or_empty_fields() {
 
     // Malformed JSON → None.
     assert_eq!(parse_combined_status_response("not json"), None);
+}
+
+#[test]
+fn combined_state_lookup_propagates_rate_limit_and_swallows_other_errors() {
+    use crate::probe::combined_state_lookup_outcome;
+    assert!(combined_state_lookup_outcome(Err("GitHub API rate limit exceeded".into())).is_err());
+    assert_eq!(
+        combined_state_lookup_outcome(Err("connection reset".into())).unwrap(),
+        None
+    );
+    assert_eq!(
+        combined_state_lookup_outcome(Ok(Some("pending".into())))
+            .unwrap()
+            .as_deref(),
+        Some("pending")
+    );
 }
 
 // ── ETag conditional-request plumbing ─────────────────────────────

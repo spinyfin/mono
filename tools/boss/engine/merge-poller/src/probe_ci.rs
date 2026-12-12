@@ -19,7 +19,7 @@ pub(crate) fn capture_checks(root: &Value, owner: &str, status: OpenPrCiStatus) 
         },
         Some(_) => CiCompleteness::Complete,
     };
-    let checks = latest_check_leaves(leaves.map(Vec::as_slice).unwrap_or_default())
+    let checks: Vec<CiCheck> = latest_check_leaves(leaves.map(Vec::as_slice).unwrap_or_default())
         .into_iter()
         .map(|(name, leaf)| {
             let role = if leaf_matches_check_name(leaf, review_signal_checks_for_owner(owner)) {
@@ -50,11 +50,16 @@ pub(crate) fn capture_checks(root: &Value, owner: &str, status: OpenPrCiStatus) 
                 .build()
         })
         .collect();
-    let required_status = if completeness != CiCompleteness::Complete && status == OpenPrCiStatus::Clean {
-        OpenPrCiStatus::InFlight
-    } else {
-        status
-    };
+    let has_ci_leaf = checks.iter().any(|c| c.role == CheckRole::Ci);
+    // Observation consumers must not treat an incomplete rollup or a
+    // review/queue-only page as successful CI. Lifecycle `ci` keeps the
+    // classified status; this field is the stricter observation view.
+    let required_status =
+        if status == OpenPrCiStatus::Clean && (completeness != CiCompleteness::Complete || !has_ci_leaf) {
+            OpenPrCiStatus::InFlight
+        } else {
+            status
+        };
     CiChecks {
         checks,
         completeness,

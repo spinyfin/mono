@@ -1,5 +1,6 @@
 use super::*;
 use crate::shared_ci::probe_full_batch;
+use crate::work::{TaskStatus, WorkItem};
 use boss_observation_contracts::ci_observations::{
     CI_FRESHNESS, CiCompleteness, CiObservations, CiReading, MAX_CI_INTERVAL, MIN_CI_INTERVAL,
 };
@@ -106,7 +107,7 @@ async fn concurrent_consumers_and_overlapping_passes_share_one_fetch() {
         a.result.as_ref().unwrap().checks[0].details_url.as_deref(),
         Some("https://buildkite.com/org/repo/builds/12")
     );
-    assert!(probe_full_batch(probe.as_ref(), &[PR.to_owned()]).await.is_empty());
+    assert!(service.claim(PR).is_none());
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
 }
 
@@ -145,7 +146,7 @@ async fn long_running_checks_back_off_with_a_bound_and_progress_resets_cadence()
         assert!(wait <= MAX_CI_INTERVAL);
         assert!(!read(&interest, "head").result.as_ref().unwrap().settled());
         tokio::time::advance(wait - Duration::from_secs(1)).await;
-        assert!(probe_full_batch(&probe, &[PR.to_owned()]).await.is_empty());
+        assert!(service.claim(PR).is_none(), "cadence still owns the next publish");
         tokio::time::advance(Duration::from_secs(1)).await;
     }
     upstream.set_probe(PR, observed("head", "SUCCESS"));
@@ -330,4 +331,124 @@ async fn late_consumer_does_not_reset_backoff_or_an_announced_newer_head() {
     tokio::time::advance(MIN_CI_INTERVAL).await;
     assert!(service.claim(PR).unwrap().publish(&Ok(observed("new", "SUCCESS"))));
     assert!(read(&third, "new").result.as_ref().unwrap().settled());
+}
+
+fn open_ci(url: &str, rollup: serde_json::Value, complete: bool) -> PrLifecycleProbe {
+    crate::probe::parse_probe_json(
+        url,
+        &serde_json::json!({
+            "state": "OPEN",
+            "headRefOid": "head",
+            "ciRollupComplete": complete,
+            "mergeable": "MERGEABLE",
+            "statusCheckRollup": rollup,
+        })
+        .to_string(),
+        None,
+    )
+    .unwrap()
+}
+
+fn lifecycle_ci(probe: &PrLifecycleProbe) -> &OpenPrCiStatus {
+    match &probe.state {
+        PrLifecycleState::Open(OpenPrStatus { ci, .. }) => ci,
+        other => panic!("expected Open, got {other:?}"),
+    }
+}
+
+#[test]
+fn review_or_queue_only_rollups_do_not_settle_until_a_ci_check_arrives() {
+    use boss_observation_contracts::ci_observations::CheckRole;
+    let url = "https://github.com/linkedin-eng/repo/pull/18";
+    let review = serde_json::json!([{"context": "Owner Approval", "state": "SUCCESS"}]);
+    let review_only = open_ci(url, review.clone(), true);
+    assert_eq!(lifecycle_ci(&review_only), &OpenPrCiStatus::Clean);
+    let checks = review_only.ci_checks.as_ref().unwrap();
+    assert_eq!(checks.checks[0].role, CheckRole::Review);
+    assert_eq!(checks.required_status, OpenPrCiStatus::InFlight);
+    assert!(!checks.settled());
+
+    let pending_review = open_ci(
+        url,
+        serde_json::json!([{"context": "Owner Approval", "state": "PENDING"}]),
+        true,
+    );
+    assert!(!pending_review.ci_checks.as_ref().unwrap().settled());
+    assert_eq!(
+        pending_review.ci_checks.as_ref().unwrap().required_status,
+        OpenPrCiStatus::InFlight
+    );
+
+    let queue = serde_json::json!([{"name": "Trunk Merge Queue (main)", "conclusion": "SUCCESS"}]);
+    let queue_only = open_ci(PR, queue, true);
+    assert_eq!(lifecycle_ci(&queue_only), &OpenPrCiStatus::Clean);
+    let checks = queue_only.ci_checks.as_ref().unwrap();
+    assert_eq!(checks.checks[0].role, CheckRole::MergeQueue);
+    assert_eq!(checks.required_status, OpenPrCiStatus::InFlight);
+    assert!(!checks.settled());
+
+    let pending_queue = open_ci(
+        PR,
+        serde_json::json!([{"name": "Trunk Merge Queue (main)", "status": "IN_PROGRESS"}]),
+        true,
+    );
+    assert!(!pending_queue.ci_checks.as_ref().unwrap().settled());
+
+    let with_ci = open_ci(
+        url,
+        serde_json::json!([
+            {"context": "Owner Approval", "state": "SUCCESS"},
+            {"name": "build", "conclusion": "SUCCESS"}
+        ]),
+        true,
+    );
+    let checks = with_ci.ci_checks.as_ref().unwrap();
+    assert_eq!(lifecycle_ci(&with_ci), &OpenPrCiStatus::Clean);
+    assert_eq!(checks.required_status, OpenPrCiStatus::Clean);
+    assert!(checks.settled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn targeted_reconcile_probes_a_lifecycle_candidate_even_when_its_ci_interest_is_not_due() {
+    let (_dir, db) = open_db();
+    let (_product, chore) = make_chore_in_review(&db, "C18", PR);
+    let service = CiObservations::default();
+    let _interest = service.subscribe(PR);
+    let upstream = StubProbe::new();
+    upstream.set_probe(PR, observed("head", "SUCCESS"));
+    let probe = CiObservationProbe::new(upstream.clone(), service.clone());
+    let publisher = RecordingPublisher::default();
+    reconcile_batch(&db, &probe, &publisher, None, None, None, &[PR.to_owned()]).await;
+    assert_eq!(upstream.call_count(PR), 1);
+    assert!(service.claim(PR).is_none());
+
+    upstream.set(PR, PrLifecycleState::Merged);
+    reconcile_batch(&db, &probe, &publisher, None, None, None, &[PR.to_owned()]).await;
+    assert_eq!(
+        upstream.call_count(PR),
+        2,
+        "a not-due interest must not skip a targeted lifecycle probe"
+    );
+    match db.get_work_item(&chore).unwrap() {
+        WorkItem::Chore(task) => assert_eq!(task.status, TaskStatus::Done),
+        other => panic!("expected chore, got {other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn defer_due_prevents_an_unclaimed_interest_from_firing_immediately() {
+    let service = CiObservations::default();
+    let _interest = service.subscribe(PR);
+    assert_eq!(service.next_due().unwrap(), tokio::time::Instant::now());
+    assert_eq!(service.due_urls(), vec![PR.to_owned()]);
+    service.defer_due();
+    assert_eq!(
+        service.next_due().unwrap() - tokio::time::Instant::now(),
+        MIN_CI_INTERVAL
+    );
+    assert!(service.due_urls().is_empty());
+    assert!(service.claim(PR).is_none());
+    tokio::time::advance(MIN_CI_INTERVAL).await;
+    assert_eq!(service.due_urls(), vec![PR.to_owned()]);
+    assert!(service.claim(PR).is_some());
 }

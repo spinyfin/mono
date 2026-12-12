@@ -59,11 +59,12 @@ pub struct CiChecks {
 }
 
 impl CiChecks {
-    /// An empty or partial response cannot authorize completion. A failure may
-    /// still be reported while another check runs; that is not a settled run.
+    /// An empty or partial response cannot authorize completion. Review and
+    /// merge-queue leaves are kept for diagnostics and never count as CI
+    /// evidence: success requires at least one CI-role check.
     pub fn settled(&self) -> bool {
         self.completeness == CiCompleteness::Complete
-            && !self.checks.is_empty()
+            && self.checks.iter().any(|c| c.role == CheckRole::Ci)
             && !matches!(self.required_status, OpenPrCiStatus::InFlight)
             && self
                 .checks
@@ -178,6 +179,42 @@ impl CiObservations {
             .filter(|e| e.updates.receiver_count() != 0 && !e.in_flight)
             .map(|e| e.due)
             .min()
+    }
+
+    /// Interests whose cadence has elapsed and that are not already in flight.
+    pub fn due_urls(&self) -> Vec<String> {
+        let mut state = self.state.lock().unwrap();
+        state.entries.retain(|_, e| e.updates.receiver_count() != 0);
+        let now = Instant::now();
+        let mut urls: Vec<_> = state
+            .entries
+            .iter()
+            .filter(|(_, e)| !e.in_flight && e.due <= now)
+            .map(|(url, _)| url.clone())
+            .collect();
+        urls.sort();
+        urls
+    }
+
+    /// Push idle due interests forward so a missed claim cannot spin a waiter.
+    pub fn defer_due(&self) {
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        let later = now + MIN_CI_INTERVAL;
+        for entry in state.entries.values_mut() {
+            if entry.updates.receiver_count() != 0 && !entry.in_flight && entry.due <= now {
+                entry.due = later;
+            }
+        }
+    }
+
+    pub fn is_in_flight(&self, pr_url: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .get(pr_url)
+            .is_some_and(|e| e.in_flight)
     }
 
     pub async fn notified(&self) {
@@ -317,5 +354,51 @@ impl Drop for CiFetch {
             })));
             self.service.wake.notify_one();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(name: &str, role: CheckRole, verdict: LeafVerdict, required: bool) -> CiCheck {
+        CiCheck::builder()
+            .name(name)
+            .verdict(verdict)
+            .required(required)
+            .role(role)
+            .build()
+    }
+
+    #[test]
+    fn settled_requires_a_complete_ci_role_leaf() {
+        let review_only = CiChecks {
+            checks: vec![check("Owner Approval", CheckRole::Review, LeafVerdict::Pass, true)],
+            completeness: CiCompleteness::Complete,
+            required_status: OpenPrCiStatus::Clean,
+        };
+        assert!(!review_only.settled());
+
+        let queue_only = CiChecks {
+            checks: vec![check(
+                "Trunk Merge Queue (main)",
+                CheckRole::MergeQueue,
+                LeafVerdict::Pass,
+                true,
+            )],
+            completeness: CiCompleteness::Complete,
+            required_status: OpenPrCiStatus::Clean,
+        };
+        assert!(!queue_only.settled());
+
+        let with_ci = CiChecks {
+            checks: vec![
+                check("Owner Approval", CheckRole::Review, LeafVerdict::Pass, true),
+                check("build", CheckRole::Ci, LeafVerdict::Pass, true),
+            ],
+            completeness: CiCompleteness::Complete,
+            required_status: OpenPrCiStatus::Clean,
+        };
+        assert!(with_ci.settled());
     }
 }
