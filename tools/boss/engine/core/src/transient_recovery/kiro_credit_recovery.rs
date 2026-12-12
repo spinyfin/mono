@@ -59,19 +59,17 @@ pub(super) async fn recover(
     };
     let watermark = progress(&inspection.lines);
     let key = format!("kiro_credit_recovery.{}", execution.id);
-    let mut recovery: Option<Recovery> =
-        cx.work_db
-            .get_metadata(&key)?
-            .and_then(|raw| match serde_json::from_str(&raw) {
-                Ok(recovery) => Some(recovery),
-                Err(error) => {
-                    tracing::warn!(execution_id = execution.id, %error, "discarding corrupt Kiro recovery state");
-                    None
-                }
-            });
-    if recovery.is_none() {
-        cx.work_db.delete_metadata(&key)?;
-    }
+    let mut recovery: Option<Recovery> = match cx.work_db.get_metadata(&key)? {
+        Some(raw) => match serde_json::from_str(&raw) {
+            Ok(recovery) => Some(recovery),
+            Err(error) => {
+                tracing::warn!(execution_id = execution.id, %error, "discarding corrupt Kiro recovery state");
+                cx.work_db.delete_metadata(&key)?;
+                None
+            }
+        },
+        None => None,
+    };
     // Structured, flagged provider errors take precedence. Pane matching is
     // only a fallback when the native tail supplies no error at all.
     let evidence = match inspection.trailing_error.as_deref() {
