@@ -9,6 +9,9 @@ pub(crate) const MAX_REVIEW_ATTEMPTS: i64 = 8;
 pub(crate) const QUESTION_KIND_WORKER: &str = "worker";
 pub(crate) const QUESTION_KIND_CANDIDATE_REVIEW: &str = "candidate_review";
 
+/// Open/pending worker cards, including rows from before `question_kind`.
+pub(crate) const WORKER_QUESTION_PREDICATE_SQL: &str = "COALESCE(question_kind, 'worker') = 'worker'";
+
 /// SQL predicate: the prior event's `resolved_at` is old enough for another
 /// attempt, using exponential backoff capped at one hour. Aliases `e` (event)
 /// and `r` (review row with `attempts`).

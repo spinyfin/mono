@@ -2388,9 +2388,10 @@ fn parse_choice_answer(value: String) -> boss_protocol::OperatorAnswer {
     boss_protocol::OperatorAnswer::MultipleChoice { value }
 }
 
-/// Select the same question `answer_operator_question` targets: open first,
-/// else the latest question by `(asked_at, id)`, matched by question id when
-/// `selector` is an `oq_` id or by work-item id otherwise.
+/// Select the same question `answer_operator_question` targets: open worker
+/// first, then an open candidate Raise, else the latest question by
+/// `(asked_at, id)`. Matched by question id when `selector` is an `oq_` id
+/// or by work-item id otherwise.
 fn select_target_question<'a>(
     selector: &str,
     questions: &'a [boss_protocol::OperatorQuestionRecord],
@@ -2414,8 +2415,12 @@ fn select_target_question<'a>(
     matching.into_iter().max_by(|a, b| {
         let a_open = a.status == boss_protocol::OperatorQuestionStatus::Open;
         let b_open = b.status == boss_protocol::OperatorQuestionStatus::Open;
-        (a_open, a.question.asked_at.as_str(), a.question.id.as_str()).cmp(&(
+        // Candidate Raises are inserted without an execution; worker cards always have one.
+        let a_worker = !a.question.execution_id.is_empty();
+        let b_worker = !b.question.execution_id.is_empty();
+        (a_open, a_worker, a.question.asked_at.as_str(), a.question.id.as_str()).cmp(&(
             b_open,
+            b_worker,
             b.question.asked_at.as_str(),
             b.question.id.as_str(),
         ))
@@ -2737,6 +2742,36 @@ mod scope_choice_tests {
             bulk,
             OperatorAnswer::MultipleChoice {
                 value: "Accept all".into()
+            }
+        );
+
+        // 7. Answering by work-item id prefers the open worker card over a newer Raise.
+        let worker = question_record(
+            "oq_worker_card",
+            "chore_1",
+            OperatorQuestionStatus::Open,
+            "100",
+            per_item_type(),
+        );
+        let mut raise = question_record(
+            "oq_raise_card",
+            "chore_1",
+            OperatorQuestionStatus::Open,
+            "200",
+            OperatorAnswerType::YesNo,
+        );
+        raise.question.execution_id.clear();
+        let FrontendRequest::AnswerOperatorQuestion { answer, .. } = answer_for_questions(
+            choice_args("chore_1", "C1=In scope;C2=Out of scope"),
+            &[worker, raise],
+            false,
+        ) else {
+            panic!("expected worker card");
+        };
+        assert_eq!(
+            answer,
+            OperatorAnswer::PerItemChoice {
+                choices: BTreeMap::from([("C1".into(), "In scope".into()), ("C2".into(), "Out of scope".into()),])
             }
         );
     }

@@ -76,10 +76,18 @@ pub(crate) fn migrate_operator_questions(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Newest open worker question, then an open candidate Raise, then history.
+pub(crate) const SELECT_OPEN_QUESTION_BY_ITEM_ORDER_SQL: &str =
+    "(status = 'open') DESC, (COALESCE(question_kind, 'worker') = 'worker') DESC, created_at DESC, id DESC";
+
 pub(crate) fn withdraw_questions(conn: &Connection, work_item_id: &str, reason: &str) -> Result<()> {
     conn.execute(
-        "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = ?2
-         WHERE work_item_id = ?1 AND status IN ('open', 'pending_gatekeeper')",
+        &format!(
+            "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = ?2
+             WHERE work_item_id = ?1 AND status IN ('open', 'pending_gatekeeper')
+               AND {worker}",
+            worker = crate::review_retry::WORKER_QUESTION_PREDICATE_SQL
+        ),
         params![work_item_id, reason],
     )?;
     crate::question_dedup::withdraw_links(conn, work_item_id, reason)?;
@@ -275,7 +283,7 @@ impl WorkDb {
             .query_row(
                 &format!(
                     "{OPERATOR_QUESTION_RECORD_SELECT} WHERE id = ?1 OR work_item_id = ?1
-                     ORDER BY (status = 'open') DESC, created_at DESC, id DESC LIMIT 1"
+                     ORDER BY {SELECT_OPEN_QUESTION_BY_ITEM_ORDER_SQL} LIMIT 1"
                 ),
                 [id],
                 map_question,

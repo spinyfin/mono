@@ -45,7 +45,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             reason TEXT,
             decided_at TEXT,
             attempts INTEGER NOT NULL DEFAULT 0,
-            owner_decision TEXT CHECK (owner_decision IN ('YES', 'NO')),
+            owner_decision TEXT CHECK (owner_decision IN ('YES', 'NO', 'DISMISSED')),
             stalled_at TEXT
          );
          CREATE INDEX IF NOT EXISTS candidate_reviews_pending
@@ -67,103 +67,93 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
 /// ordinary origin status changes, and project onto the origin card without a
 /// hold. Worker questions keep the existing one-open-worker-card index.
 fn install_candidate_question_surface(conn: &Connection) -> Result<()> {
-    let engine = boss_protocol::LAST_STATUS_ACTOR_ENGINE;
-    conn.execute_batch(&format!(
-        "DROP TRIGGER IF EXISTS operator_questions_task_override;
-         CREATE TRIGGER operator_questions_task_override
-         AFTER UPDATE OF status, blocked_reason, deleted_at ON tasks
-         WHEN NOT EXISTS (SELECT 1 FROM gatekeeper_mutation_context)
-           AND (NEW.deleted_at IS NOT OLD.deleted_at
-             OR NEW.status IS NOT OLD.status
-             OR NEW.blocked_reason IS NOT OLD.blocked_reason)
-         BEGIN
-             UPDATE operator_questions
-             SET status = 'withdrawn', withdrawn_reason = CASE
-                 WHEN NEW.deleted_at IS NOT NULL THEN 'task_deleted'
-                 WHEN NEW.status != 'blocked' THEN 'status_edited'
-                 ELSE 'reason_edited' END
-             WHERE work_item_id = NEW.id
-               AND status IN ('open', 'pending_gatekeeper')
-               AND (NEW.deleted_at IS NOT NULL
-                    OR COALESCE(question_kind, 'worker') != 'candidate_review')
-               AND (status = 'open'
-                 OR NEW.deleted_at IS NOT NULL
-                 OR COALESCE((SELECT actor FROM task_status_audit_context), '{engine}') != '{engine}')
-               AND (NEW.deleted_at IS NOT NULL
-                 OR (NEW.status IS NOT OLD.status AND NEW.status != 'blocked')
-                 OR (NEW.blocked_reason IS NOT OLD.blocked_reason
-                     AND ((status = 'open' AND NEW.blocked_reason IS NOT 'awaiting_operator_answer')
-                       OR (status = 'pending_gatekeeper' AND NEW.blocked_reason IS NOT 'awaiting_gatekeeper'))));
-         END;
-
-         DROP INDEX IF EXISTS operator_questions_one_open_per_item;
+    crate::schema_gatekeeper::install_operator_questions_task_override(
+        conn,
+        Some("COALESCE(question_kind, 'worker') != 'candidate_review'"),
+    )?;
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS operator_questions_one_open_per_item;
          DROP INDEX IF EXISTS operator_questions_one_open_per_item_kind;
          CREATE UNIQUE INDEX operator_questions_one_open_per_item_kind
-             ON operator_questions(work_item_id, question_kind) WHERE status = 'open';
-
-         DROP VIEW IF EXISTS open_operator_questions;
-         CREATE VIEW open_operator_questions AS
-             SELECT
-                 oq.work_item_id,
-                 json_patch(
-                     oq.question_json,
-                     json_object(
-                         'id', oq.id,
-                         'asked_at', oq.created_at,
-                         'execution_id', COALESCE(oq.execution_id, ''),
-                         'run_summary', (
-                             SELECT json_extract(wp.payload_json, '$.summary')
-                             FROM worker_proposals wp
-                             WHERE wp.id = oq.proposal_id
-                         ),
-                         'provenance', CASE
-                             WHEN oq.gatekeeper_event_id IS NULL THEN NULL
-                             ELSE (
-                                 SELECT json_object(
-                                     'gatekeeper_event_id', ge.id,
-                                     'origin', CASE ge.disposition
-                                         WHEN 'forwarded' THEN 'rewritten'
-                                         WHEN 'raised_card' THEN 'raised_by_coordinator'
-                                         WHEN 'superseded_by_newer_event' THEN 'superseded_by_newer_event'
-                                         WHEN 'passthrough_unavailable' THEN 'passthrough_unavailable'
-                                         WHEN 'passthrough_timeout' THEN 'passthrough_timeout'
-                                         WHEN 'passthrough_loop_cap' THEN 'passthrough_loop_cap'
-                                         WHEN 'passthrough_rate_limit' THEN 'passthrough_rate_limit'
-                                         ELSE 'passthrough_unavailable'
-                                     END,
-                                     'decision_summary', ge.decision_summary,
-                                     'original_question', CASE
-                                         WHEN oq.original_question_json IS NULL THEN NULL
-                                         ELSE json_object(
-                                             'text', COALESCE(json_extract(oq.original_question_json, '$.text'), ''),
-                                             'explanation', COALESCE(json_extract(oq.original_question_json, '$.explanation'), ''),
-                                             'run_summary', (
-                                                 SELECT json_extract(wp2.payload_json, '$.summary')
-                                                 FROM worker_proposals wp2
-                                                 WHERE wp2.id = oq.proposal_id
-                                             )
-                                         )
-                                     END
-                                 )
-                                 FROM gatekeeper_events ge
-                                 WHERE ge.id = oq.gatekeeper_event_id
-                             )
-                         END
-                     )
-                 ) AS view_json
-             FROM operator_questions oq
-             WHERE oq.status = 'open'
-               AND oq.id = COALESCE(
-                   (SELECT id FROM operator_questions
-                    WHERE work_item_id = oq.work_item_id AND status = 'open' AND question_kind = 'worker'),
-                   (SELECT id FROM operator_questions
-                    WHERE work_item_id = oq.work_item_id AND status = 'open'
-                      AND question_kind = 'candidate_review')
-               );",
-    ))?;
+             ON operator_questions(work_item_id, question_kind) WHERE status = 'open';",
+    )?;
+    crate::schema_gatekeeper::install_open_operator_questions_view(
+        conn,
+        Some(crate::schema_gatekeeper::OPEN_OPERATOR_QUESTIONS_WORKER_PREFERENCE_SQL),
+    )?;
+    crate::question_dedup::install_canonical_withdrawn_trigger(
+        conn,
+        "q2.status = 'open' AND COALESCE(q2.question_kind, 'worker') = 'worker'",
+    )?;
+    install_candidate_raise_origin_deleted_trigger(conn)?;
     // Recreate the event-override trigger after this questions trigger so
     // human/boss origin edits still resolve as superseded_by_operator.
     crate::schema_gatekeeper::install_followup_proposals_trigger(conn, true)?;
+    Ok(())
+}
+
+/// Move an open Raise to another live origin, or reset the review when none remains.
+fn install_candidate_raise_origin_deleted_trigger(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS candidate_raise_origin_deleted;
+         CREATE TRIGGER candidate_raise_origin_deleted
+         AFTER UPDATE OF deleted_at ON tasks
+         WHEN NEW.deleted_at IS NOT NULL AND OLD.deleted_at IS NULL
+         BEGIN
+             UPDATE operator_questions
+             SET work_item_id = (
+                 SELECT t.id
+                 FROM candidate_reviews r
+                 JOIN candidate_origins o ON o.candidate_id = r.candidate_id
+                 JOIN tasks t ON t.id = o.work_item_id
+                 WHERE r.event_id = operator_questions.gatekeeper_event_id
+                   AND t.deleted_at IS NULL
+                   AND t.id != NEW.id
+                   AND NOT EXISTS (
+                       SELECT 1 FROM operator_questions other
+                       WHERE other.work_item_id = t.id
+                         AND other.status = 'open'
+                         AND COALESCE(other.question_kind, 'worker') = 'candidate_review'
+                   )
+                 ORDER BY o.created_at, o.source_key
+                 LIMIT 1
+             )
+             WHERE work_item_id = NEW.id
+               AND status IN ('open', 'pending_gatekeeper')
+               AND COALESCE(question_kind, 'worker') = 'candidate_review'
+               AND EXISTS (
+                   SELECT 1
+                   FROM candidate_reviews r
+                   JOIN candidate_origins o ON o.candidate_id = r.candidate_id
+                   JOIN tasks t ON t.id = o.work_item_id
+                   WHERE r.event_id = operator_questions.gatekeeper_event_id
+                     AND t.deleted_at IS NULL
+                     AND t.id != NEW.id
+                     AND NOT EXISTS (
+                         SELECT 1 FROM operator_questions other
+                         WHERE other.work_item_id = t.id
+                           AND other.status = 'open'
+                           AND COALESCE(other.question_kind, 'worker') = 'candidate_review'
+                     )
+               );
+             UPDATE candidate_reviews
+             SET verdict = NULL, reason = NULL, decided_at = NULL, owner_decision = NULL
+             WHERE verdict = 'RAISE'
+               AND owner_decision IS NULL
+               AND event_id IN (
+                   SELECT q.gatekeeper_event_id FROM operator_questions q
+                   WHERE q.work_item_id = NEW.id
+                     AND COALESCE(q.question_kind, 'worker') = 'candidate_review'
+                     AND q.status IN ('open', 'pending_gatekeeper')
+                     AND q.gatekeeper_event_id IS NOT NULL
+               );
+             UPDATE operator_questions
+             SET status = 'withdrawn', withdrawn_reason = 'task_deleted'
+             WHERE work_item_id = NEW.id
+               AND status IN ('open', 'pending_gatekeeper')
+               AND COALESCE(question_kind, 'worker') = 'candidate_review';
+         END;",
+    )?;
     Ok(())
 }
 
@@ -494,7 +484,7 @@ pub(crate) fn answer_raise_in_tx(
 }
 
 /// Dismissal of a candidate RAISE does not grant Yes or No. The question
-/// closes and the candidate returns to unreviewed so retry can continue.
+/// closes; the RAISE stays visible and is excluded from automatic re-review.
 pub(crate) fn dismiss_raise_in_tx(tx: &Connection, question_id: &str, origin_id: &str) -> Result<bool> {
     let held: Option<String> = tx
         .query_row(
@@ -509,8 +499,7 @@ pub(crate) fn dismiss_raise_in_tx(tx: &Connection, question_id: &str, origin_id:
         return Ok(false);
     };
     tx.execute(
-        "UPDATE candidate_reviews SET verdict = NULL, reason = NULL, decided_at = NULL, owner_decision = NULL
-         WHERE candidate_id = ?1",
+        "UPDATE candidate_reviews SET owner_decision = 'DISMISSED', stalled_at = NULL WHERE candidate_id = ?1",
         params![candidate_id],
     )?;
     crate::dispatch_helpers::resolve_attention_kind_in_tx(tx, origin_id, CANDIDATE_REVIEW_STALLED_ATTENTION_KIND)?;

@@ -1,6 +1,8 @@
 use super::*;
 use crate::gatekeeper_guard::GatekeeperBinding;
-use crate::test_support::{create_active_chore, create_execution_started_now, create_product, open_db};
+use crate::test_support::{
+    create_active_chore, create_execution_started_now, create_product, open_db, request_manual_execution,
+};
 use boss_protocol::{
     CandidateRejectReason, CandidateReviewVerdict as Verdict, FrontendRequest, GatekeeperEventState,
     GatekeeperResolution, GatekeeperTriggerKind, OperatorAnswerType, OperatorQuestion, ProposalKind, WorkItemPatch,
@@ -536,6 +538,14 @@ fn raise_shares_the_origin_with_a_worker_question_in_both_orderings() {
     let binding = claim(&db, &origin);
     db.resolve_gatekeeper_event(&binding, "Owner must choose", raise_resolution())
         .unwrap();
+    crate::task_status_audit::execute(
+        &db.connect().unwrap(),
+        "gatekeeper_hold",
+        "engine",
+        "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer' WHERE id = ?1",
+        [&origin],
+    )
+    .unwrap();
     let questions = db.list_operator_questions(&origin).unwrap();
     assert_eq!(
         questions
@@ -544,7 +554,23 @@ fn raise_shares_the_origin_with_a_worker_question_in_both_orderings() {
             .count(),
         2
     );
-    let raise_id = questions
+    db.answer_operator_question(&origin, boss_protocol::OperatorAnswer::YesNo { value: true })
+        .unwrap();
+    let after_item = db.list_operator_questions(&origin).unwrap();
+    assert!(
+        after_item
+            .iter()
+            .any(|q| q.status == boss_protocol::OperatorQuestionStatus::Answered
+                && q.question.text.contains("Approve expanding"))
+    );
+    assert!(
+        after_item
+            .iter()
+            .any(|q| q.status == boss_protocol::OperatorQuestionStatus::Open
+                && q.question.text.contains("parser repair"))
+    );
+    assert_eq!(candidate(&db, &candidate_id).state, "unreviewed");
+    let raise_id = after_item
         .iter()
         .find(|q| q.question.text.contains("parser repair"))
         .unwrap()
@@ -554,13 +580,6 @@ fn raise_shares_the_origin_with_a_worker_question_in_both_orderings() {
     db.answer_operator_question(&raise_id, boss_protocol::OperatorAnswer::YesNo { value: true })
         .unwrap();
     assert_eq!(candidate(&db, &candidate_id).state, "kept");
-    assert!(
-        db.list_operator_questions(&origin)
-            .unwrap()
-            .iter()
-            .any(|q| q.status == boss_protocol::OperatorQuestionStatus::Open
-                && q.question.text.contains("Approve expanding"))
-    );
 
     let other = create_active_chore(&db, &product, "Second origin");
     let exec = create_execution_started_now(&db, &other);
@@ -750,5 +769,122 @@ fn flag_off_preserves_attention_member_intake() {
             .unwrap()
             .iter()
             .all(|event| event.trigger_kind != GatekeeperTriggerKind::CandidateReview)
+    );
+}
+
+#[test]
+fn raise_survives_origin_start_and_stays_answerable() {
+    let (_dir, db, origin, candidate_id, _product) = fixture();
+    let binding = claim(&db, &origin);
+    db.resolve_gatekeeper_event(&binding, "Owner must choose", raise_resolution())
+        .unwrap();
+    request_manual_execution(&db, &origin);
+    let open = db
+        .list_operator_questions(&origin)
+        .unwrap()
+        .into_iter()
+        .filter(|q| q.status == boss_protocol::OperatorQuestionStatus::Open)
+        .count();
+    assert_eq!(open, 1);
+    db.answer_operator_question(&origin, boss_protocol::OperatorAnswer::YesNo { value: true })
+        .unwrap();
+    assert_eq!(candidate(&db, &candidate_id).state, "kept");
+}
+
+#[test]
+fn origin_with_only_a_candidate_raise_stays_eligible_for_progression() {
+    let (_dir, db, origin, _candidate_id, _product) = fixture();
+    let binding = claim(&db, &origin);
+    db.resolve_gatekeeper_event(&binding, "Owner must choose", raise_resolution())
+        .unwrap();
+    let clauses = db.progression_clauses(&origin).unwrap().unwrap();
+    assert!(clauses.eligible_item, "{clauses:?}");
+}
+
+#[test]
+fn dismissed_raise_is_not_re_reviewed() {
+    let (_dir, db, origin, candidate_id, _product) = fixture();
+    let binding = claim(&db, &origin);
+    db.resolve_gatekeeper_event(&binding, "Owner must choose", raise_resolution())
+        .unwrap();
+    let question_id = db.list_operator_questions(&origin).unwrap()[0].question.id.clone();
+    db.dismiss_operator_question_from(&question_id, None, Some("not now"), "human", None)
+        .unwrap();
+    let (verdict, owner): (Option<String>, Option<String>) = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT verdict, owner_decision FROM candidate_reviews WHERE candidate_id = ?1",
+            [&candidate_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(verdict.as_deref(), Some("RAISE"));
+    assert_eq!(owner.as_deref(), Some("DISMISSED"));
+    age_out(&db, &origin);
+    db.enqueue_candidate_reviews().unwrap();
+    assert!(db.get_active_gatekeeper_event_for_item(&origin).unwrap().is_none());
+    assert!(
+        db.list_operator_questions(&origin)
+            .unwrap()
+            .iter()
+            .all(|q| q.status != boss_protocol::OperatorQuestionStatus::Open)
+    );
+}
+
+#[test]
+fn deleting_an_origin_moves_an_open_raise_to_another_live_origin() {
+    let (_dir, db, origin, candidate_id, product) = fixture();
+    let other = create_active_chore(&db, &product, "Follow-on investigation");
+    let exec = create_execution_started_now(&db, &other);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = 'https://github.com/spinyfin/mono/pull/95' WHERE id = ?1",
+            [&other],
+        )
+        .unwrap();
+    let merged = submit(&db, &other, &exec, "followup-move", &parser_body(), flags());
+    assert_eq!(merged.proposal.applied_ref.as_deref(), Some(candidate_id.as_str()));
+    let binding = claim(&db, &origin);
+    db.resolve_gatekeeper_event(&binding, "Owner must choose", raise_resolution())
+        .unwrap();
+    db.delete_work_item(&origin).unwrap();
+    let moved = db.list_operator_questions(&other).unwrap();
+    assert_eq!(
+        moved
+            .iter()
+            .filter(|q| q.status == boss_protocol::OperatorQuestionStatus::Open)
+            .count(),
+        1
+    );
+    db.answer_operator_question(&other, boss_protocol::OperatorAnswer::YesNo { value: true })
+        .unwrap();
+    assert_eq!(candidate(&db, &candidate_id).state, "kept");
+}
+
+#[test]
+fn deleting_the_last_origin_resets_an_open_raise() {
+    let (_dir, db, origin, candidate_id, _product) = fixture();
+    let binding = claim(&db, &origin);
+    db.resolve_gatekeeper_event(&binding, "Owner must choose", raise_resolution())
+        .unwrap();
+    db.delete_work_item(&origin).unwrap();
+    let (verdict, owner): (Option<String>, Option<String>) = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT verdict, owner_decision FROM candidate_reviews WHERE candidate_id = ?1",
+            [&candidate_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(verdict.is_none());
+    assert!(owner.is_none());
+    assert!(
+        db.list_operator_questions(&origin)
+            .unwrap()
+            .iter()
+            .all(|q| q.status != boss_protocol::OperatorQuestionStatus::Open)
     );
 }

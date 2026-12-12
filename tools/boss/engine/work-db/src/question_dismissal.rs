@@ -30,7 +30,7 @@ impl WorkDb {
                 &format!(
                     "{OPERATOR_QUESTION_RECORD_SELECT}
                 WHERE (id = ?1 OR work_item_id = ?1) AND (?2 IS NULL OR id = ?2)
-                ORDER BY (status = 'open') DESC, created_at DESC, id DESC LIMIT 1"
+                ORDER BY {SELECT_OPEN_QUESTION_BY_ITEM_ORDER_SQL} LIMIT 1"
                 ),
                 params![id, question_id],
                 map_question,
