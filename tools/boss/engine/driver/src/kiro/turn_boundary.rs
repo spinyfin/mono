@@ -6,11 +6,36 @@ use anyhow::{bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// KAS persists session_pause before turn_end. Cancellation can leave only the
+/// first record, and recovered boundaries may carry executionId without turnId.
+/// Both readers must recognize the same correlated terminal evidence.
+pub(super) fn terminal_reason(payload: &Value) -> Option<&str> {
+    match payload["type"].as_str()? {
+        "turn_end" => payload["stopReason"].as_str(),
+        "session_event" if payload["category"] == "session_pause" => match payload["context"]["status"].as_str()? {
+            "aborted" => Some("cancelled"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub(super) fn turn_id(payload: &Value) -> Option<&str> {
+    let identity = if payload["type"] == "session_event" {
+        &payload["context"]
+    } else {
+        payload
+    };
+    identity["turnId"].as_str().or_else(|| identity["executionId"].as_str())
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct TurnLedger {
     pub turns: BTreeMap<String, u64>,
     pub ended: BTreeSet<String>,
     pub active: Option<String>,
+    #[serde(default)]
+    pub execution_turns: BTreeMap<String, Option<String>>,
 }
 
 impl TurnLedger {
@@ -18,15 +43,34 @@ impl TurnLedger {
     /// never allocate or settle generations.
     pub fn observe(&mut self, payload: &Value) -> anyhow::Result<bool> {
         let kind = payload["type"].as_str().unwrap_or_default();
-        if !matches!(kind, "turn_start" | "turn_end") {
+        let terminal = terminal_reason(payload).is_some();
+        if !matches!(kind, "turn_start" | "turn_end") && !terminal {
             return Ok(false);
         }
-        let Some(turn) = payload["turnId"].as_str().filter(|id| !id.is_empty()) else {
+        let Some(identity) = turn_id(payload).filter(|id| !id.is_empty()) else {
             if matches!(kind, "turn_start" | "turn_end") {
                 bail!("Kiro native {kind} has no turn id");
             }
             return Ok(false);
         };
+        let explicit_turn = if kind == "session_event" {
+            payload["context"]["turnId"].as_str()
+        } else {
+            payload["turnId"].as_str()
+        };
+        // If Kiro reuses an execution across turns, an execution-only record
+        // cannot tell a late boundary from the current turn's boundary.
+        if explicit_turn.is_none() && self.execution_turns.get(identity) == Some(&None) {
+            return Ok(false);
+        }
+        let turn = explicit_turn
+            .or_else(|| self.execution_turns.get(identity).and_then(|turn| turn.as_deref()))
+            .unwrap_or(identity)
+            .to_owned();
+        let turn = turn.as_str();
+        if kind == "turn_end" {
+            ensure!(terminal, "Kiro boundary has no stop reason");
+        }
         match kind {
             "turn_start" if !self.turns.contains_key(turn) => {
                 ensure!(
@@ -35,14 +79,26 @@ impl TurnLedger {
                 );
                 self.turns.insert(turn.to_owned(), self.turns.len() as u64 + 1);
                 self.active = Some(turn.to_owned());
+                if let Some(execution) = payload["executionId"].as_str() {
+                    self.execution_turns
+                        .entry(execution.to_owned())
+                        .and_modify(|prior| {
+                            if prior.as_deref() != Some(turn) {
+                                *prior = None;
+                            }
+                        })
+                        .or_insert_with(|| Some(turn.to_owned()));
+                }
                 Ok(true)
             }
-            "turn_end" if !self.ended.contains(turn) => {
+            _ if terminal && !self.ended.contains(turn) => {
+                if kind == "session_event" && self.active.as_deref() != Some(turn) {
+                    return Ok(false);
+                }
                 ensure!(
                     self.active.as_deref() == Some(turn),
                     "Kiro boundary does not match the active generation"
                 );
-                ensure!(payload["stopReason"].is_string(), "Kiro boundary has no stop reason");
                 self.ended.insert(turn.to_owned());
                 self.active = None;
                 Ok(true)
@@ -91,4 +147,55 @@ pub(super) fn record_key(raw: &Value) -> String {
         .as_str()
         .map(str::to_owned)
         .unwrap_or_else(|| boss_engine_codex_hook_trust::sha256_hex_prefixed(raw.to_string().as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn non_cancelled_pauses_do_not_settle_a_turn() {
+        for status in ["success", "failed", "waiting"] {
+            let mut ledger = TurnLedger::default();
+            ledger.observe(&json!({"type":"turn_start", "turnId":"turn"})).unwrap();
+            assert!(
+                !ledger
+                    .observe(&json!({"type":"session_event", "category":"session_pause",
+                "context":{"turnId":"turn", "status":status}}))
+                    .unwrap()
+            );
+            assert_eq!(ledger.active.as_deref(), Some("turn"));
+            assert!(!ledger.settled());
+        }
+    }
+
+    #[test]
+    fn execution_only_completion_cannot_settle_a_reused_execution() {
+        let mut ledger = TurnLedger::default();
+        for turn in ["old", "current"] {
+            ledger
+                .observe(&json!({"type":"turn_start", "turnId":turn, "executionId":"shared"}))
+                .unwrap();
+            if turn == "old" {
+                ledger
+                    .observe(&json!({"type":"turn_end", "turnId":turn, "stopReason":"end_turn"}))
+                    .unwrap();
+            }
+        }
+        assert!(
+            !ledger
+                .observe(&json!({"type":"session_event", "category":"session_pause",
+            "context":{"executionId":"shared", "status":"aborted"}}))
+                .unwrap()
+        );
+        assert_eq!(ledger.active.as_deref(), Some("current"));
+        assert!(
+            ledger
+                .observe(&json!({"type":"session_event", "category":"session_pause",
+            "context":{"executionId":"shared", "turnId":"current", "status":"aborted"}}))
+                .unwrap()
+        );
+        assert!(ledger.settled());
+    }
 }

@@ -123,7 +123,6 @@ impl BoundaryControl for KiroControl {
                 state.permitted = None;
                 state.deadline_ms = None;
                 state.reserved_digest = None;
-                state.rejection = None;
             }
             Ok(())
         })
@@ -147,20 +146,14 @@ impl BoundaryControl for KiroControl {
             if state.permitted.is_none() && turns >= state.admitted {
                 state.deadline_ms = None;
                 state.reserved_digest = None;
-                state.rejection = None;
             }
-            if state.rejection.is_some()
-                || state
-                    .deadline_ms
-                    .is_some_and(|d| boss_engine_utils::epoch_time::now_epoch_ms() as i64 >= d)
+            if state
+                .deadline_ms
+                .is_some_and(|d| boss_engine_utils::epoch_time::now_epoch_ms() as i64 >= d)
             {
                 let detail = format!(
-                    "Kiro prompt admission failed for digest {}: {}",
-                    state.reserved_digest.as_deref().unwrap_or("unknown"),
-                    state
-                        .rejection
-                        .as_deref()
-                        .unwrap_or("no native turn_start within 45 seconds")
+                    "Kiro prompt admission failed for digest {}: no native turn_start within 45 seconds",
+                    state.reserved_digest.as_deref().unwrap_or("unknown")
                 );
                 state.stopped = true;
                 state.permitted = None;
@@ -172,6 +165,10 @@ impl BoundaryControl for KiroControl {
             anyhow::bail!(failure)
         }
         Ok(())
+    }
+
+    fn completion_generation(&self) -> anyhow::Result<Option<u64>> {
+        native_records::read(&self.0, |records, _| Ok(Some(records.ledger.turns.len() as u64)))
     }
 
     fn completion_ready(&self) -> anyhow::Result<bool> {
@@ -226,6 +223,22 @@ impl BoundaryControl for KiroControl {
                 .as_ref()
                 .and_then(|turn| records.ledger.turns.get(turn))
                 .copied())
+        })
+    }
+
+    fn unsettled_detail(&self) -> anyhow::Result<String> {
+        pending_input::inspect(&home::control_dir_for_run(&self.0)?, |state| {
+            native_records::read(&self.0, |records, complete| {
+                Ok(format!(
+                    "active turn: {:?}; native turns: {}; ended turns: {}; admitted prompts: {}; pending user record: {}; transcript complete: {}",
+                    records.ledger.active,
+                    records.ledger.turns.len(),
+                    records.ledger.ended.len(),
+                    state.admitted,
+                    records.pending_user,
+                    complete
+                ))
+            })
         })
     }
 

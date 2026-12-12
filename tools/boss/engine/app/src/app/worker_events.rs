@@ -231,6 +231,9 @@ pub(super) async fn dispatch_staged_worker_event_fanout(
     if server_state.reject_invalid_native_boundary(incoming).await {
         return;
     }
+    if server_state.defer_native_boundary(incoming) {
+        return;
+    }
     let fanout_seq = server_state.next_fanout_seq();
     // Audit *before* the live-state fan-out
     // so an engine-side mismatch in the

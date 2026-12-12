@@ -39,14 +39,73 @@ impl ServerState {
                     return;
                 };
                 if execution.status.is_terminal() {
+                    state
+                        .deferred_native_boundaries
+                        .lock()
+                        .expect("native boundaries mutex poisoned")
+                        .remove(&run_id);
                     return;
                 }
                 if let Err(error) = control.check_health() {
                     state.fail_native_control(&run_id, &format!("{error:#}")).await;
                     return;
                 }
+                state.retry_native_boundary(&run_id).await;
+                // Re-attempt queued delivery each tick after completion. A Stop
+                // may race the final JSONL flush or an input fence, and no
+                // further Stop is guaranteed from an already idle composer.
+                if state.pending_probe_count(&run_id) > 0 && control.input_ready().unwrap_or(false) {
+                    super::worker_events::dispatch_probe_now(&state, &run_id).await;
+                }
             }
         });
+    }
+
+    /// Hold the entire boundary fanout until native evidence is complete, so
+    /// completion-generated probes retain their ordinary ordering.
+    pub(super) fn defer_native_boundary(
+        &self,
+        incoming: &boss_engine_runtime::events_socket::IncomingHookEvent,
+    ) -> bool {
+        let Some(run) = incoming.run_id.as_deref().filter(|_| incoming.is_turn_boundary()) else {
+            return false;
+        };
+        let Some(control) = self.boundary_control_for_run(run) else {
+            return false;
+        };
+        if control.completion_ready().unwrap_or(false) {
+            return false;
+        }
+        if let Ok(Some(generation)) = control.completion_generation() {
+            self.deferred_native_boundaries
+                .lock()
+                .expect("native boundaries mutex poisoned")
+                .insert(run.to_owned(), (generation, incoming.clone()));
+        }
+        true
+    }
+
+    pub(super) async fn retry_native_boundary(self: &Arc<Self>, run: &str) {
+        let Some(control) = self.boundary_control_for_run(run) else {
+            return;
+        };
+        let Ok(Some(current)) = control.completion_generation() else {
+            return;
+        };
+        let ready = control.completion_ready().unwrap_or(false);
+        let pending = {
+            let mut pending = self
+                .deferred_native_boundaries
+                .lock()
+                .expect("native boundaries mutex poisoned");
+            if pending.get(run).is_some_and(|(generation, _)| *generation != current) {
+                pending.remove(run);
+            }
+            if ready { pending.remove(run) } else { None }
+        };
+        if let Some((_, incoming)) = pending {
+            super::worker_events::dispatch_worker_event_fanout(self, &incoming).await;
+        }
     }
 
     pub(super) fn native_boundary_ready(&self, run_id: &str) -> bool {

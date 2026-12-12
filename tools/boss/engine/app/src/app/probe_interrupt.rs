@@ -309,15 +309,12 @@ pub(super) async fn deliver_reserved_probe_interrupting(
             return settle_interrupt_failure(server_state, run_id, probe, failure).await;
         }
         _ => {
-            // Native cancellation closes admission before its pane capture.
-            // If the acceptance deadline wins before a key, reopen that fence.
-            if !budget.started()
-                && let Some(control) = server_state.boundary_control_for_run(run_id)
+            // A timed-out confirmation must not leave admission closed or
+            // terminate the worker, regardless of whether Escape reached it.
+            if let Some(control) = server_state.boundary_control_for_run(run_id)
                 && let Err(error) = control.abort_interrupt()
             {
-                server_state
-                    .fail_native_control(run_id, &format!("could not cancel unstarted interrupt: {error}"))
-                    .await;
+                tracing::warn!(run_id, %error, "could not reopen admission after interrupt timeout; worker retained");
             }
             return InterruptingDelivery {
                 state: server_state.expire_probe_after_operation(run_id, &probe_id).await,

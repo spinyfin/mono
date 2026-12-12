@@ -1,7 +1,7 @@
 //! Admission bookkeeping for prompts held in Boss's existing probe queue.
 //!
-//! The UserPromptSubmit hook consumes one exact prompt permit. Closing that
-//! permit during cancellation also rejects text left in Kiro's native queue;
+//! Engine input consumes one exact prompt permit; unreserved pane input is
+//! human steering. Closing admission during cancellation rejects native input;
 //! admissions that already passed the hook must acquire a native turn boundary.
 
 use std::fs::{self, OpenOptions};
@@ -26,8 +26,6 @@ pub(super) struct InputAdmission {
     pub deadline_ms: Option<i64>,
     #[serde(default)]
     pub reserved_digest: Option<String>,
-    #[serde(default)]
-    pub rejection: Option<String>,
 }
 
 pub(super) fn update<T>(control: &Path, f: impl FnOnce(&mut InputAdmission) -> anyhow::Result<T>) -> anyhow::Result<T> {
@@ -90,5 +88,4 @@ pub(super) fn reserve(state: &mut InputAdmission, text: &str) {
     state.permitted = Some(digest.clone());
     state.reserved_digest = Some(digest);
     state.deadline_ms = Some(boss_engine_utils::epoch_time::now_epoch_ms() as i64 + 45_000);
-    state.rejection = None;
 }

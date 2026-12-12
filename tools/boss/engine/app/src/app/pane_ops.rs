@@ -517,12 +517,16 @@ impl ServerState {
         budget: Option<&super::probe_interrupt::InterruptBudget<'_>>,
     ) -> Result<(u8, u8), InterruptPaneError> {
         let result = self.interrupt_native_generation(run_id, control, budget).await;
-        if let Err(error) = &result
-            && !matches!(error, InterruptPaneError::DeadlineExceeded)
-            && self.worker_registry.slot_for_run(run_id).is_some()
-        {
-            self.fail_native_control(run_id, &format!("Kiro native interrupt failed: {error}"))
-                .await;
+        if let Err(error) = &result {
+            // Failure to confirm cancellation is not evidence of worker death.
+            // Restore admission even after a key was sent: native turn evidence
+            // still gates delivery, while typed steering remains available.
+            if let Err(recovery) = control.abort_interrupt() {
+                return Err(InterruptPaneError::Boundary(anyhow::anyhow!(
+                    "{error}; could not reopen prompt admission: {recovery:#}"
+                )));
+            }
+            tracing::warn!(run_id, %error, "native interrupt unconfirmed; worker retained");
         }
         result
     }
@@ -558,16 +562,8 @@ impl ServerState {
             let generation = control.interrupt_generation().map_err(InterruptPaneError::Boundary)?;
             self.deliver_interrupt_gesture_with_budget(run_id, Some(&plan), budget)
                 .await?;
-            // Drain only after the first key has been permitted and sent. A
-            // refused pre-key budget check aborts the interrupt and the turn
-            // continues, so queued probes must still be waiting.
-            if attempt == 0 {
-                self.drain_pending_probes(
-                    run_id,
-                    ProbeDeliveryState::Dropped,
-                    "discarded by native turn cancellation",
-                );
-            }
+            // Keep queued probes until cancellation is confirmed. An
+            // unconfirmed interrupt leaves the worker and its queue intact.
             let deadline = tokio::time::Instant::now() + plan.confirm_window;
             while tokio::time::Instant::now() < deadline {
                 if self.worker_registry.slot_for_run(run_id) != Some(slot) {
@@ -590,8 +586,11 @@ impl ServerState {
             }
         }
         let detail = format!(
-            "Escape did not settle the active generation and pending admissions after {} attempts; run failed",
-            plan.max_attempts
+            "Escape did not settle the active generation and pending admissions after {} attempts; {}; worker left running",
+            plan.max_attempts,
+            control
+                .unsettled_detail()
+                .unwrap_or_else(|error| format!("could not read native state: {error:#}"))
         );
         Err(InterruptPaneError::Boundary(anyhow::anyhow!(detail)))
     }

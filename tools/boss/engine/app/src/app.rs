@@ -880,6 +880,9 @@ struct ServerState {
     /// is the safe direction.
     #[builder(default)]
     post_hoc_interception_warned: StdMutex<std::collections::HashSet<String>>,
+    /// Native boundaries waiting for the final transcript row to flush.
+    #[builder(default)]
+    deferred_native_boundaries: StdMutex<HashMap<String, (u64, boss_engine_runtime::events_socket::IncomingHookEvent)>>,
     /// Snapshot of the Anthropic API key captured at engine startup.
     /// Reported (as a presence bit only) by the health verb and the
     /// live-status debug verb. The engine's own inference calls no longer
