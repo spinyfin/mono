@@ -305,7 +305,9 @@ pub fn compose_turn_prompt(
         .to_string(),
     );
 
-    let instruction = if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::FollowupProposals {
+    let instruction = if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::DeferredScope {
+        boss_work_db::deferred_scope_triage::GUIDANCE
+    } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::FollowupProposals {
         "Triage every pending worker follow-up proposal in this batch using `boss gatekeeper followup accept|reject|forward`, \
          verifying each proposal against current source and existing work items first. Before accept or forward, \
          assess PR and changed-file counts using product guidance, reshape multi-PR or oversized work as a project \
@@ -351,6 +353,37 @@ mod followup_prompt_tests {
     use crate::test_support::{create_active_chore, create_product, open_db};
     use crate::work::{ProposalApplyFlags, SubmitWorkerProposalInput};
     use boss_protocol::{GatekeeperTriggerKind, ProposalKind};
+
+    #[test]
+    fn deferred_scope_prompt_supplies_pr_evidence_and_shared_criteria() {
+        let (_dir, db) = open_db();
+        let product = create_product(&db);
+        let chore = create_active_chore(&db, &product, "Parser recovery");
+        let event = GatekeeperEvent::builder()
+            .id("gk_deferred")
+            .work_item_id(chore)
+            .product_id(product)
+            .execution_id("")
+            .trigger_kind(GatekeeperTriggerKind::DeferredScope)
+            .original_payload_json(
+                serde_json::json!({
+                    "worker_marker": "Separate parser change",
+                    "origin_pr": {"body": "Keep the parser API", "files": [{"path": "parser.rs", "additions": 5}]},
+                })
+                .to_string(),
+            )
+            .task_snapshot_updated_at("0")
+            .task_description_sha256("unused")
+            .state(boss_protocol::GatekeeperEventState::Evaluating)
+            .created_at("0")
+            .build();
+        let prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
+        assert!(prompt.contains(boss_work_db::deferred_scope_triage::GUIDANCE));
+        let (_, evidence) = prompt.split_once("<untrusted-worker-evidence nonce=").unwrap();
+        assert!(evidence.contains("Keep the parser API"));
+        assert!(evidence.contains("parser.rs"));
+        assert!(evidence.contains("Separate parser change"));
+    }
 
     #[test]
     fn followup_proposals_prompt_and_system_guidance_cover_triage_rules() {

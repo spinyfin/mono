@@ -144,6 +144,7 @@ pub(crate) enum NotesCommand {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Outcome {
+    DeferredScope,
     Answer,
     PushBack,
     ReBrief,
@@ -166,6 +167,9 @@ pub(crate) struct ResolveArgs {
     event: String,
     #[arg(long)]
     outcome: Outcome,
+    /// Deferred-scope verdict: start, keep, reject, or raise.
+    #[arg(long, value_parser = ["start", "keep", "reject", "raise"])]
+    verdict: Option<String>,
     /// JSON outcome with situation, decision, reason, and actions (a list of Markdown strings).
     #[arg(long)]
     summary: Option<String>,
@@ -240,6 +244,31 @@ impl ResolveArgs {
             .map_err(|error| CliError::usage(format!("Invalid outcome JSON: {error}")))?;
         outcome.validate().map_err(CliError::usage)?;
         let resolution = match self.outcome {
+            Outcome::DeferredScope => {
+                use boss_protocol::DeferredScopeVerdict;
+                let verdict = match required(self.verdict, "verdict")?.as_str() {
+                    "start" => DeferredScopeVerdict::Start,
+                    "keep" => DeferredScopeVerdict::Keep,
+                    "reject" => DeferredScopeVerdict::Reject,
+                    "raise" => DeferredScopeVerdict::Raise,
+                    _ => return Err(CliError::usage("Invalid deferred-scope verdict")),
+                };
+                let question = if verdict == DeferredScopeVerdict::Raise {
+                    let question = OperatorQuestion {
+                        text: required(self.question, "question")?,
+                        explanation: read_file(&required(self.explanation_file, "explanation-file")?)?,
+                        answer_type: OperatorAnswerType::YesNo,
+                    };
+                    boss_protocol::validate_gatekeeper_card(&question).map_err(CliError::usage)?;
+                    Some(Box::new(question))
+                } else {
+                    if self.question.is_some() || self.explanation_file.is_some() {
+                        return Err(CliError::usage("Only RAISE accepts an owner question"));
+                    }
+                    None
+                };
+                GatekeeperResolution::DeferredScope { verdict, question }
+            }
             Outcome::Answer => {
                 let answer = self.answer.map(|value| match value.as_str() {
                     "yes" => OperatorAnswer::YesNo { value: true },
@@ -770,6 +799,49 @@ mod tests {
                 && member_id == "prp_3"
                 && question.text == "Approve changing the retention policy follow-up?"
         ));
+    }
+
+    #[test]
+    fn deferred_scope_verdict_parses_and_raise_requires_question() {
+        let GatekeeperCommand::Resolve(start) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_scope",
+            "--outcome",
+            "deferred-scope",
+            "--verdict",
+            "start",
+            "--summary",
+            OUTCOME_JSON,
+        ]) else {
+            panic!("expected resolve")
+        };
+        assert!(matches!(
+            start.request().unwrap(),
+            FrontendRequest::ResolveGatekeeperEvent {
+                resolution: GatekeeperResolution::DeferredScope {
+                    verdict: boss_protocol::DeferredScopeVerdict::Start,
+                    question: None
+                },
+                ..
+            }
+        ));
+        let GatekeeperCommand::Resolve(raise) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_scope",
+            "--outcome",
+            "deferred-scope",
+            "--verdict",
+            "raise",
+            "--summary",
+            OUTCOME_JSON,
+        ]) else {
+            panic!("expected resolve")
+        };
+        assert!(raise.request().unwrap_err().to_string().contains("question"));
     }
 
     #[test]

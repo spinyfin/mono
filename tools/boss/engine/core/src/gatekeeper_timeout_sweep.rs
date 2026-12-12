@@ -279,6 +279,11 @@ impl GatekeeperTimeoutSweep {
             }
         } else {
             let mut promoted = self.promote_disabled_feature_events();
+            if self.is_feature_enabled(GatekeeperTriggerKind::DeferredScope)
+                && let Err(error) = self.work_db.enqueue_deferred_scope_reviews()
+            {
+                tracing::warn!(%error, "Could not enqueue held deferred scope reviews");
+            }
             let (basis, queued_bound, evaluation_deadline) = self.deadlines();
             match self.work_db.promote_overdue_gatekeeper_events_with_basis(
                 now_epoch,

@@ -618,6 +618,18 @@ fn migration_preserves_existing_operator_questions_and_foreign_key_links() {
         let conn = db.connect().unwrap();
         conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
         crate::progression_candidates::drop_views(&conn).unwrap();
+        // Remove the later review schema before reconstructing the pre-gatekeeper database.
+        conn.execute_batch(
+            "DROP TRIGGER deferred_scope_task_hold;
+             DROP TRIGGER deferred_scope_execution_hold;
+             DROP TABLE deferred_scope_reviews;",
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE id = ?1",
+            [crate::deferred_scope_triage::MIGRATION_ID],
+        )
+        .unwrap();
         conn.execute_batch(
             "DROP TRIGGER IF EXISTS gatekeeper_events_task_override;
              DROP TRIGGER IF EXISTS gatekeeper_operator_dep_insert;

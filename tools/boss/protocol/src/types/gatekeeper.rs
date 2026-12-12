@@ -74,11 +74,37 @@ impl std::str::FromStr for CiCoordinatorClassification {
     }
 }
 
+/// Coordinator judgement of a held deferred-scope work item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeferredScopeVerdict {
+    Start,
+    Keep,
+    Reject,
+    Raise,
+}
+
+impl DeferredScopeVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "START",
+            Self::Keep => "KEEP",
+            Self::Reject => "REJECT",
+            Self::Raise => "RAISE",
+        }
+    }
+}
+
 /// A resolution can change presentation, but cannot replace a stored answer's
 /// options or bound actions. Raising a new card is a separate operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GatekeeperResolution {
+    DeferredScope {
+        verdict: DeferredScopeVerdict,
+        #[serde(default)]
+        question: Option<Box<super::proposal::OperatorQuestion>>,
+    },
     Answer {
         /// Omit only when an audited dependency link has handled a bare blocker.
         #[serde(default)]
@@ -375,6 +401,7 @@ pub enum GatekeeperTriggerKind {
     CiFairTestJudgement,
     CiExhaustedBudget,
     FollowupProposals,
+    DeferredScope,
 }
 
 impl GatekeeperTriggerKind {
@@ -388,6 +415,7 @@ impl GatekeeperTriggerKind {
         Self::CiFairTestJudgement,
         Self::CiExhaustedBudget,
         Self::FollowupProposals,
+        Self::DeferredScope,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -401,6 +429,7 @@ impl GatekeeperTriggerKind {
             Self::CiFairTestJudgement => "ci_fair_test_judgement",
             Self::CiExhaustedBudget => "ci_exhausted_budget",
             Self::FollowupProposals => "followup_proposals",
+            Self::DeferredScope => "deferred_scope",
         }
     }
 
@@ -436,6 +465,7 @@ impl std::str::FromStr for GatekeeperTriggerKind {
             "ci_fair_test_judgement" => Ok(Self::CiFairTestJudgement),
             "ci_exhausted_budget" => Ok(Self::CiExhaustedBudget),
             "followup_proposals" => Ok(Self::FollowupProposals),
+            "deferred_scope" => Ok(Self::DeferredScope),
             other => Err(format!("unknown gatekeeper trigger_kind `{other}`")),
         }
     }

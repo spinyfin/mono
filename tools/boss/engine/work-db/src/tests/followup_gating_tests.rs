@@ -409,7 +409,7 @@ fn file_deferred_scope(db: &WorkDb, execution_id: &str, summary: &str) -> WorkAt
 }
 
 #[test]
-fn deferred_scope_create_task_from_in_review_origin_waits_until_done() {
+fn deferred_scope_create_task_from_in_review_origin_waits_for_triage_even_after_origin_done() {
     let db = WorkDb::open(temp_db_path("deferred-scope-in-review")).unwrap();
     let product = create_test_product(&db);
     let origin = origin_task(&db, &product.id, "Origin chore");
@@ -426,13 +426,11 @@ fn deferred_scope_create_task_from_in_review_origin_waits_until_done() {
     db.reconcile_product_executions(&product.id).unwrap();
 
     let created = task(&db, &created.id);
-    assert_eq!(created.status, TaskStatus::Blocked);
-    assert_eq!(created.blocked_reason.as_deref(), Some("dependency"));
+    assert_eq!(created.status, TaskStatus::Todo);
+    assert!(!created.autostart);
+    assert_eq!(created.blocked_reason, None);
     assert_eq!(prerequisite_ids(&db, &created.id), vec![origin.id.clone()]);
-    assert_eq!(
-        db.latest_execution_for_work_item(&created.id).unwrap().unwrap().status,
-        ExecutionStatus::WaitingDependency
-    );
+    assert!(db.latest_execution_for_work_item(&created.id).unwrap().is_none());
 
     db.update_work_item(
         &origin.id,
@@ -443,10 +441,7 @@ fn deferred_scope_create_task_from_in_review_origin_waits_until_done() {
     )
     .unwrap();
     assert_eq!(task(&db, &created.id).status, TaskStatus::Todo);
-    assert_eq!(
-        db.latest_execution_for_work_item(&created.id).unwrap().unwrap().status,
-        ExecutionStatus::Ready
-    );
+    assert!(db.latest_execution_for_work_item(&created.id).unwrap().is_none());
 }
 
 #[test]
@@ -505,8 +500,9 @@ fn deferred_scope_create_task_from_revision_origin_gates_on_chain_root() {
         vec![root.id.clone()],
         "deferred-scope follow-up from a revision must gate on the PR-owning chain root",
     );
-    assert_eq!(task(&db, &created.id).status, TaskStatus::Blocked);
-    assert_eq!(task(&db, &created.id).blocked_reason.as_deref(), Some("dependency"));
+    assert_eq!(task(&db, &created.id).status, TaskStatus::Todo);
+    assert!(!task(&db, &created.id).autostart);
+    assert_eq!(task(&db, &created.id).blocked_reason, None);
 }
 
 // ── Scope-gate "follow up" choice end-to-end gating ─────────────────────────

@@ -130,7 +130,7 @@ fn drops_untracked_work(answer_type: &OperatorAnswerType, answer: &OperatorAnswe
     }
 }
 
-fn publish_card(conn: &Connection, item: &str, text: &str, now: &str) -> Result<()> {
+pub(crate) fn publish_card(conn: &Connection, item: &str, text: &str, now: &str) -> Result<()> {
     crate::task_status_audit::execute(
         conn,
         "gatekeeper_card",
@@ -711,6 +711,10 @@ impl WorkDb {
         self.gatekeeper_transaction(binding, |tx, pending, event| {
             let now = now_string();
             let resolution_detail = serde_json::to_value(&resolution)?;
+            if event.trigger_kind == GatekeeperTriggerKind::DeferredScope {
+                let (kind, target, detail) = crate::deferred_scope_triage::resolve_in_tx(tx, pending, event, summary, &resolution)?;
+                return Ok(((), kind, target, detail));
+            }
             if event.trigger_kind.is_ci_judgement() {
                 let (disposition, result_question, kind, target) =
                     resolve_ci_judgement_in_tx(tx, pending, event, ci_reason, &resolution, &now)?;
@@ -1008,7 +1012,8 @@ impl WorkDb {
                     self.gatekeeper_rebrief_in_tx(tx, pending, event, description)?;
                     (Disposition::ReBriefed, None, Kind::ResolveEvent, event.work_item_id.clone())
                 }
-                GatekeeperResolution::CiClassify { .. }
+                GatekeeperResolution::DeferredScope { .. }
+                | GatekeeperResolution::CiClassify { .. }
                 | GatekeeperResolution::CiRefund { .. }
                 | GatekeeperResolution::CiGrantExtraAttempt { .. } => {
                     return Err(refuse(

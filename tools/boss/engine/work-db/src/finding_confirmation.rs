@@ -1715,6 +1715,8 @@ fn followup_status_label(task: &Task) -> String {
         }
     } else if task.status == TaskStatus::Todo && task.autostart {
         "ready, autostart on".into()
+    } else if task.status == TaskStatus::Todo && !task.autostart {
+        "Backlog, autostart off".into()
     } else {
         task.status.as_str().to_owned()
     }
@@ -1779,9 +1781,18 @@ fn linked_followups(conn: &Connection, work_item_id: &str, finding_id: &str, evi
     Ok(tasks)
 }
 
-/// Whether `task` is still scheduled to do the deferred work.
-fn is_scheduled_followup(task: &Task) -> bool {
-    !matches!(task.status, TaskStatus::Archived | TaskStatus::Done) && task.pr_url.is_none() && task.autostart
+/// Held triage candidates still track scope; rejected or closed work does not.
+fn is_tracked_followup(conn: &Connection, task: &Task) -> Result<bool> {
+    if matches!(task.status, TaskStatus::Archived | TaskStatus::Done) || task.pr_url.is_some() {
+        return Ok(false);
+    }
+    if task.autostart {
+        return Ok(true);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM deferred_scope_reviews WHERE task_id = ?1 AND (verdict IS NULL OR verdict IN ('KEEP', 'RAISE')))",
+        [&task.id], |row| row.get(0),
+    )?)
 }
 
 #[derive(bon::Builder)]
@@ -1795,7 +1806,7 @@ struct ScopeFollowup<'a> {
     evidence: &'a str,
 }
 
-/// File the gated, autostarting follow-up for one deferred finding unless one
+/// File the gated, triage-held follow-up for one deferred finding unless one
 /// is already linked to it.
 fn ensure_scope_followup_in_tx(
     conn: &Connection,
@@ -1898,7 +1909,7 @@ fn resolve_scope_deferral_records(
     {
         let mut covered = false;
         for task in linked_followups(conn, work_item_id, &finding.finding_id, &finding.evidence)? {
-            if is_scheduled_followup(&task) {
+            if is_tracked_followup(conn, &task)? {
                 covered = true;
                 push_task_record(&mut records, &mut seen, &task);
             }
@@ -2147,7 +2158,7 @@ fn build_confirm_and_reject_effects(
     let list = format_record_list(records);
     let pronoun = if records.len() == 1 { "it" } else { "them" };
     let confirm_effect =
-        format!("Tracked in {list}. Choosing \"{accept}\" leaves {pronoun} scheduled with the status shown above.");
+        format!("Tracked in {list}. Choosing \"{accept}\" leaves {pronoun} tracked with the status shown above.");
     let reject_effect = format!(
         "Choosing \"{fix}\" archives {list} with the reason recorded and resumes the revision to fix the finding in this PR."
     );
@@ -2386,7 +2397,7 @@ fn attach_run_followups(
     let mut records = Vec::new();
     let mut seen = HashSet::new();
     for task in chain_followups(conn, &root)? {
-        if task.created_via.starts_with(&own_run) && is_scheduled_followup(&task) {
+        if task.created_via.starts_with(&own_run) && is_tracked_followup(conn, &task)? {
             push_task_record(&mut records, &mut seen, &task);
         }
     }
@@ -2466,8 +2477,8 @@ pub(crate) struct ScopeDecisionAnswerInput<'a> {
 
 /// Apply the follow-up lifecycle side effect of answering a scope-disposition
 /// question:
-/// - `Confirm` leaves the gated, autostarting engine-created follow-up work
-///   items as-is so they run automatically once the originating PR merges.
+/// - `Confirm` leaves the gated, triage-held engine-created follow-up work
+///   items as-is; triage and the originating PR merge still govern scheduling.
 /// - `Reject` archives the unshipped follow-ups recorded on the card (and no
 ///   others) with the reason recorded, and stamps `archived_task_ids` onto the
 ///   stored question.
