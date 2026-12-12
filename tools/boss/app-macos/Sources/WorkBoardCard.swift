@@ -589,6 +589,7 @@ struct WorkBoardCardView: View, @MainActor Equatable {
             .equatable()
             WorkBoardCardStatusRow(
                 statuses: snap.statuses,
+                onRequestMerge: isRequestingMerge ? nil : onMergeWhenReady,
                 repairReviewActions: repairReviewActions,
                 onCheckWorker: onCheckWorker,
                 onFocusAgent: onFocusAgent,

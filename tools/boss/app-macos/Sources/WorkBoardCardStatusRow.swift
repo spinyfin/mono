@@ -24,6 +24,7 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
     let statuses: [WorkCardStatus]
     var style: Style = .regular
     var trailingSpacer: Bool = true
+    var onRequestMerge: (() -> Void)? = nil
     var repairReviewActions: MergeRepairReviewActions? = nil
     var onCheckWorker: ((WorkCardStatus) -> Void)? = nil
     var onFocusAgent: ((String) -> Void)? = nil
@@ -42,6 +43,7 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
         lhs.statuses == rhs.statuses
             && lhs.style == rhs.style
             && lhs.trailingSpacer == rhs.trailingSpacer
+            && (lhs.onRequestMerge != nil) == (rhs.onRequestMerge != nil)
             && lhs.repairReviewActions?.workItemID == rhs.repairReviewActions?.workItemID
     }
 
@@ -49,7 +51,7 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
         HStack(spacing: style == .compact ? 4 : 12) {
             ForEach(statuses) { status in
                 WorkBoardCardStatusButton(
-                    status: status, style: style, repairReviewActions: repairReviewActions, isPresented: presented == status.id, presented: $presented,
+                    status: status, style: style, onRequestMerge: onRequestMerge, repairReviewActions: repairReviewActions, isPresented: presented == status.id, presented: $presented,
                     onCheckWorker: onCheckWorker, onFocusAgent: onFocusAgent, onRevealFindings: onRevealFindings,
                     onRevealRevision: onRevealRevision, onRevisionHover: onRevisionHover,
                     onGrantCiFixAttempt: onGrantCiFixAttempt,
@@ -69,6 +71,7 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
 /// on a kanban card or in the Navigator. One factory so new actions and
 /// changed gating reach both surfaces; only select-revision and hover differ.
 struct WorkCardPopoverActions {
+    let onRequestMerge: (() -> Void)?
     let repairReviewActions: MergeRepairReviewActions?
     let onCheckWorker: (WorkCardStatus) -> Void
     let onFocusAgent: (String) -> Void
@@ -84,6 +87,8 @@ struct WorkCardPopoverActions {
         let hasFindings = task.aiReviewState == "reviewed_with_findings"
             || task.aiReviewBadge?.findingsMarkdown != nil
         return WorkCardPopoverActions(
+            onRequestMerge: showsMergeWhenReady && !isRequestingMerge
+                ? { model.mergeWhenReady(for: task) } : nil,
             repairReviewActions: showsMergeWhenReady && !isRequestingMerge
                 ? model.repairReviewActions(for: task) : nil,
             onCheckWorker: { model.recheckWorker($0) },
@@ -122,6 +127,7 @@ extension WorkBoardCardStatusRow {
             statuses: statuses,
             style: style,
             trailingSpacer: trailingSpacer,
+            onRequestMerge: actions.onRequestMerge,
             repairReviewActions: actions.repairReviewActions,
             onCheckWorker: actions.onCheckWorker,
             onFocusAgent: actions.onFocusAgent,
@@ -144,6 +150,7 @@ extension WorkBoardCardStatusRow {
 private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
     let status: WorkCardStatus
     let style: WorkBoardCardStatusRow.Style
+    var onRequestMerge: (() -> Void)? = nil
     var repairReviewActions: MergeRepairReviewActions? = nil
     let isPresented: Bool
     @Binding var presented: WorkCardStatus.Kind?
@@ -161,6 +168,7 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
         lhs.status == rhs.status
             && lhs.style == rhs.style
             && lhs.isPresented == rhs.isPresented
+            && (lhs.onRequestMerge != nil) == (rhs.onRequestMerge != nil)
             && lhs.repairReviewActions?.workItemID == rhs.repairReviewActions?.workItemID
     }
 
@@ -196,7 +204,8 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
             set: { if !$0 { presented = nil } }
         )) {
             WorkCardStatusPopoverContent(
-                status: status, repairReviewActions: repairReviewActions,
+                status: status, onRequestMerge: onRequestMerge.map { action in { presented = nil; action() } },
+                repairReviewActions: repairReviewActions,
                 onFocusAgent: onFocusAgent.map { action in { runId in presented = nil; action(runId) } },
                 onRevealFindings: onRevealFindings.map { action in { presented = nil; action() } },
                 onRevealRevision: onRevealRevision.map { action in { presented = nil; action() } },
@@ -212,6 +221,7 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
 
 struct WorkCardStatusPopoverContent: View {
     let status: WorkCardStatus
+    var onRequestMerge: (() -> Void)? = nil
     var repairReviewActions: MergeRepairReviewActions? = nil
     var detailsExpanded: Bool = false
     var onFocusAgent: ((String) -> Void)? = nil
@@ -234,6 +244,9 @@ struct WorkCardStatusPopoverContent: View {
                 }
             } else {
                 WorkCardStatusDetail(status: status, detailsExpanded: detailsExpanded, repairReviewActions: repairReviewActions)
+            }
+            if status.requestMerge, let onRequestMerge {
+                Button("Request merge", action: onRequestMerge)
             }
             ForEach(status.blockerLinks, id: \.url) { blocker in
                 Link(blocker.name, destination: blocker.url)

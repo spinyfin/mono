@@ -364,3 +364,24 @@ fn finished_findings_badge_does_not_replace_live_rebase() {
     assert!(!step.contains("Fix findings"));
     assert!(!step.contains("done"));
 }
+
+#[test]
+fn cleared_blocker_ends_failure_presentation_but_keeps_request_again_action() {
+    let mut task = card();
+    task.merge_intent = Some(ended(
+        MERGE_INTENT_INVALIDATED,
+        Some(boss_protocol::MERGE_INTENT_REASON_BLOCKED),
+        None,
+    ));
+    task.status = TaskStatus::Blocked;
+    let blocked = resolve(&task, None).unwrap();
+    assert_eq!(blocked.kind, MERGE_BLOCKING_KIND_MERGE_BLOCKED);
+    assert!(blocked.next_step.unwrap().contains("unblock"));
+    task.status = TaskStatus::InReview;
+    let cleared = resolve(&task, None).unwrap();
+    assert_eq!(cleared.kind, MERGE_BLOCKING_KIND_MERGE_PAUSED);
+    assert_eq!(cleared.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
+    assert!(cleared.tooltip.contains("blocker has since been resolved"));
+    assert!(cleared.next_step.unwrap().contains("request the merge again"));
+    assert!(!task.merge_intent.as_ref().unwrap().is_active());
+}

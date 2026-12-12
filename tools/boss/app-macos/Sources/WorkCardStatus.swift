@@ -171,6 +171,7 @@ struct WorkCardStatus: Equatable, Identifiable {
     var builds: [BuildLink] = []
     /// Concrete blocking PR links (e.g. a dependency PR a revision waits on).
     var blockerLinks: [BuildLink] = []
+    var requestMerge: Bool = false
     var linkTitle: String = "Open pull request"
     var secondaryLink: URL? = nil
     var secondaryLinkTitle: String? = nil
@@ -644,6 +645,7 @@ struct WorkCardStatus: Equatable, Identifiable {
             let tone: Tone = switch status.tone {
             case "good": .good
             case "attention": .attention
+            case "pending": .pending
             case "progress": .progress
             default: .neutral
             }
@@ -658,6 +660,7 @@ struct WorkCardStatus: Equatable, Identifiable {
             var result = Self(id: .merge, tone: tone, symbol: symbol,
                               summary: status.summary, detail: sanitizedDetail,
                               repairReview: status.repairReview, link: pr)
+            result.requestMerge = status.requestMerge
             let queue = MergeQueueDetail.parse(task.mergeQueueDetail)
             if (task.mergeQueueState == "queued" || task.mergeQueueState == "auto_merge_enabled"
                 || task.mergeIntent?.isActive == true), task.mergeQueueState != "merged",

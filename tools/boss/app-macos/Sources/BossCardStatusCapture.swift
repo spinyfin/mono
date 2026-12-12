@@ -381,6 +381,26 @@ enum BossCardStatusCapture {
             popoverTitle: "Merge blocked"
         )
 
+        var endedBlocked = baseTask(id: "ended-blocked", name: "Ended merge; item still blocked", number: 42)
+        endedBlocked.status = "blocked"
+        endedBlocked.blockedReason = "owner_question"
+        endedBlocked.mergeIntent = WorkMergeIntent(status: "invalidated", reason: "blocked")
+        endedBlocked.mergePopoverStatus = WorkMergePopoverStatus(
+            summary: "Merge: request ended",
+            detail: "The merge request ended because this item became blocked.\nRead the blocking question or failure on this card and its revision. Unblock this item after resolving that issue, then request the merge again.",
+            tone: "attention"
+        )
+        var endedCleared = endedBlocked
+        endedCleared.name = "Ended merge; blocker resolved"
+        endedCleared.status = "in_review"
+        endedCleared.blockedReason = nil
+        endedCleared.mergePopoverStatus = WorkMergePopoverStatus(
+            requestMerge: true,
+            summary: "Merge: request again",
+            detail: "The merge request ended because this item became blocked.\nThe blocker has since been resolved. Request the merge again when ready.",
+            tone: "pending"
+        )
+
         let defaultContext = WorkCardSnapshotContext(
             column: .review, projectName: "Boss", showsTerminalButton: true, showsMergeWhenReady: true
         )
@@ -394,12 +414,20 @@ enum BossCardStatusCapture {
             ("6. Long merge-gate finding (collapsed & expanded)", WorkCardSnapshot.build(task: longGate, context: longGateContext)),
             ("7. Ended merge; review revision running (not red)", WorkCardSnapshot.build(task: endedInFlight, context: endedInFlightContext)),
             ("8. Ended merge; no revision running (your move)", WorkCardSnapshot.build(task: endedIdle, context: defaultContext)),
+            ("Blocker still present", WorkCardSnapshot.build(task: endedBlocked, context: defaultContext)),
+            ("Blocker resolved", WorkCardSnapshot.build(task: endedCleared, context: defaultContext)),
         ]
     }
 
     static func startMergePopover(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
-        let items = mergePopoverFixtures()
+        let blockerState = CommandLine.arguments.first { $0.hasPrefix("--capture-ended-blocker=") }
+            .map { String($0.dropFirst("--capture-ended-blocker=".count)) }
+        let items = mergePopoverFixtures().filter { heading, _ in
+            guard let blockerState else { return true }
+            return heading == (blockerState == "resolved" ? "Blocker resolved" : "Blocker still present")
+        }
+        let captureHeight: CGFloat = blockerState == nil ? 2100 : 430
         let view = VStack(alignment: .leading, spacing: 18) {
             Text("Kanban card & Merge status popover review states").font(.title2.bold())
             ForEach(Array(items.enumerated()), id: \.offset) { index, pair in
@@ -411,7 +439,7 @@ enum BossCardStatusCapture {
                         WorkBoardCardView(snapshot: snap, onOpenTerminal: {}, onMergeWhenReady: {})
                             .frame(width: 310)
                     }
-                    WorkCardStatusPopoverContent(status: mergeStatus)
+                    WorkCardStatusPopoverContent(status: mergeStatus, onRequestMerge: {})
                         .background(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .fill(Color(nsColor: .controlBackgroundColor))
@@ -422,7 +450,7 @@ enum BossCardStatusCapture {
                         )
                         .padding(.top, 20)
                     if index == items.count - 1 {
-                        WorkCardStatusPopoverContent(status: mergeStatus, detailsExpanded: true)
+                        WorkCardStatusPopoverContent(status: mergeStatus, onRequestMerge: {}, detailsExpanded: true)
                             .background(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                                     .fill(Color(nsColor: .controlBackgroundColor))
@@ -438,10 +466,10 @@ enum BossCardStatusCapture {
             Spacer(minLength: 0)
         }
         .padding(24)
-        .frame(width: 1280, height: 1680, alignment: .topLeading)
+        .frame(width: 1280, height: captureHeight, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
         let captureWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 1680),
+            contentRect: NSRect(x: 0, y: 0, width: 1280, height: captureHeight),
             styleMask: [.titled], backing: .buffered, defer: false
         )
         captureWindow.contentView = NSHostingView(rootView: view)
