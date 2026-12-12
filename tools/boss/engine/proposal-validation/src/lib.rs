@@ -579,9 +579,9 @@ pub fn derive_idempotency_key(execution_id: &str, kind: ProposalKind, canonical_
 /// engine and any spoke-local gateway.
 ///
 /// A caller-supplied key (blank counts as absent, since an unset shell variable
-/// expands to an empty string) is validated and replays. A keyless `Wait` gets
-/// a fresh identity from `unique` so re-running it renews the deadline instead
-/// of replaying the original row. Every other keyless submission derives its
+/// expands to an empty string) is validated and replays. Keyless waits and project
+/// plans get a fresh identity from `unique` so re-running renews the deadline or
+/// replaces the current plan instead of replaying an older row. Other submissions derive their
 /// key from the content, so a retried command is replay-safe.
 pub fn select_idempotency_key(
     execution_id: &str,

@@ -1809,7 +1809,22 @@ mod project_plan_submission_tests {
                 .pid(1_u64)
                 .driver_id("claude")
                 .build();
-            let stamp = v1::Stamp::default();
+            gateway
+                .journal
+                .lock()
+                .unwrap()
+                .save_execution(
+                    &execution.run_id,
+                    &execution.spawn_token,
+                    &serde_json::to_vec(&execution).unwrap(),
+                )
+                .unwrap();
+            let stamp = v1::Stamp {
+                boot_id: "boot".into(),
+                wall_unix_ms: 1234,
+                awake_ns: 1,
+                elapsed_ns: 1,
+            };
             let payload = json!({"entries": [{"title": "Storage", "kind": "project_task",
                 "deliverables": ["Persist"], "likely_changed_files": ["src/lib.rs"],
                 "estimated_changed_files": 1, "estimated_changed_lines": 100,
@@ -1828,6 +1843,9 @@ mod project_plan_submission_tests {
             assert!(receipt.id.starts_with("auto:project_plan:execution:"));
             gateway
                 .apply(&v1::Command {
+                    sequence: 1,
+                    command_id: "decision".into(),
+                    not_after_unix_ms: 99999,
                     run: Some(identity(&execution)),
                     body: Some(command::Body::ProposalDecision(v1::ProposalDecision {
                         proposal_id: receipt.id,
