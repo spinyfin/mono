@@ -184,7 +184,7 @@ fn execution_durations_keep_actual_driver_and_unpublished_executions_separate_fr
             experiment: "alpha",
             focus: None,
             family_enrolments: &enrolments,
-            off_stage_executions: 0,
+            off_stage_executions: Some(0),
         },
     );
     let codex = report
@@ -684,7 +684,7 @@ fn historical_codex_family_matches_usage_report_after_driver_resolution() {
 }
 
 #[test]
-fn large_duration_ledgers_count_off_stage_and_missing_review_members() {
+fn duration_ledgers_report_unknown_counts_and_count_missing_review_members() {
     let (_dir, db) = open_db();
     let product = create_product(&db);
     let f = family(&db, &product, "unassigned review", "claude", TREATED);
@@ -697,6 +697,10 @@ fn large_duration_ledgers_count_off_stage_and_missing_review_members() {
             .usage_duration_records_for_window(100, 101, false, Some("alpha"), Some(stage), &refs)
             .unwrap();
         assert!(records.duration_executions.is_empty(), "{stage}");
-        assert_eq!(off_stage, 1, "{stage}");
+        assert_eq!(off_stage, None, "{stage}");
+        let (_, small_count) = db
+            .usage_duration_records_for_window(100, 101, false, Some("alpha"), Some(stage), &[])
+            .unwrap();
+        assert_eq!(small_count, Some(1), "{stage}");
     }
 }

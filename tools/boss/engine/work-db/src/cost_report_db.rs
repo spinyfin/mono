@@ -675,7 +675,7 @@ fn duration_window_from_sql(
 
 /// Family ledgers this large already spend the comparison's remaining VM
 /// budget on the recorded-key duration seek. Key-less member seeks run only
-/// for smaller ledgers; recorded-key off-stage counts remain available at any size.
+/// for smaller ledgers; larger ledgers return an unknown off-stage count.
 const DURATION_LEDGER_DETAIL_MAX_FAMILIES: usize = 256;
 
 #[derive(bon::Builder)]
@@ -1101,7 +1101,7 @@ impl WorkDb {
         experiment_key: Option<&str>,
         primary_stage: Option<&str>,
         family_roots: &[&str],
-    ) -> Result<(UsageWindowRecords, u64)> {
+    ) -> Result<(UsageWindowRecords, Option<u64>)> {
         self.usage_window_records(UsageWindowSpec {
             since_epoch_s,
             until_epoch_s,
@@ -1113,7 +1113,7 @@ impl WorkDb {
         })
     }
 
-    fn usage_window_records(&self, spec: UsageWindowSpec<'_>) -> Result<(UsageWindowRecords, u64)> {
+    fn usage_window_records(&self, spec: UsageWindowSpec<'_>) -> Result<(UsageWindowRecords, Option<u64>)> {
         let UsageWindowSpec {
             since_epoch_s,
             until_epoch_s,
@@ -1199,28 +1199,29 @@ impl WorkDb {
                 }
                 executions
             };
-            off_stage_executions =
-                if restrict_families && primary_stage.and_then(duration_stage_predicate_sql).is_some() {
-                    let recorded: u64 = tx.query_row(
-                        DURATION_RECORDED_COUNT_SQL,
-                        rusqlite::params_from_iter(off_stage_bind.iter()),
-                        |row| row.get(0),
-                    )?;
-                    let selected = duration_executions
-                        .iter()
-                        .filter(|execution| {
-                            execution
-                                .experiment_arms
-                                .as_deref()
-                                .and_then(|arms| serde_json::from_str::<serde_json::Value>(arms).ok())
-                                .and_then(|arms| experiment_key.and_then(|key| arms.get(key).cloned()))
-                                .is_some_and(|arm| !arm.is_null())
-                        })
-                        .count() as u64;
-                    recorded - selected
-                } else {
-                    0
-                };
+            off_stage_executions = if !include_member_arm && restrict_families {
+                None
+            } else if restrict_families && primary_stage.and_then(duration_stage_predicate_sql).is_some() {
+                let recorded: u64 = tx.query_row(
+                    DURATION_RECORDED_COUNT_SQL,
+                    rusqlite::params_from_iter(off_stage_bind.iter()),
+                    |row| row.get(0),
+                )?;
+                let selected = duration_executions
+                    .iter()
+                    .filter(|execution| {
+                        execution
+                            .experiment_arms
+                            .as_deref()
+                            .and_then(|arms| serde_json::from_str::<serde_json::Value>(arms).ok())
+                            .and_then(|arms| experiment_key.and_then(|key| arms.get(key).cloned()))
+                            .is_some_and(|arm| !arm.is_null())
+                    })
+                    .count() as u64;
+                Some(recorded - selected)
+            } else {
+                Some(0)
+            };
             timing_since = read_metadata_epoch(&tx, crate::HOST_TIMING_SINCE_METADATA_KEY)?;
             let mut timing_indices = Vec::new();
             let mut timing_windows = Vec::new();
