@@ -74,6 +74,82 @@ final class NavigatorAgentTabTests: XCTestCase {
         ), workspace: workspace, connectingTimeout: connectingTimeout)
     }
 
+    // MARK: Hosted connecting timeout
+
+    /// Hosts `WorkNavigatorAgent` directly and re-renders it when the model or
+    /// live-worker store changes, the same inputs the app's detail stack feeds
+    /// it. The injected timeout is the only substituted part.
+    private struct HostedAgentProbe: View {
+        @ObservedObject var model: ChatViewModel
+        @ObservedObject var liveWorkers: LiveWorkerStateStore
+        let workspace: WorkersWorkspaceModel?
+        let connectingTimeout: Duration
+
+        var body: some View {
+            WorkNavigatorAgent(
+                context: NavigatorDetailContext(
+                    model: model, root: model.navigatorSelectedTask!, ask: nil, isReadOnly: false
+                ),
+                workspace: workspace,
+                connectingTimeout: connectingTimeout
+            )
+        }
+    }
+
+    private func liveWorker(executionID: String, activity: WorkerActivity = .working) -> WorkerLiveState {
+        WorkerLiveState(
+            name: "Riker", slotId: 3, runId: executionID, model: "claude-opus", shellPid: 0,
+            lastEventAt: nil, currentTool: nil, lastToolEndedAt: nil, activity: activity,
+            liveStatus: nil, liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true, hostId: nil
+        )
+    }
+
+    private func hostedAgent(
+        _ model: ChatViewModel, workspace: WorkersWorkspaceModel?,
+        connectingTimeout: Duration
+    ) -> NSHostingView<HostedAgentProbe> {
+        let host = NSHostingView(rootView: HostedAgentProbe(
+            model: model,
+            liveWorkers: model.liveWorkerStates,
+            workspace: workspace,
+            connectingTimeout: connectingTimeout
+        ))
+        host.frame = NSRect(x: 0, y: 0, width: 700, height: 500)
+        host.layoutSubtreeIfNeeded()
+        return host
+    }
+
+    private func spin(_ host: NSView, for interval: TimeInterval) {
+        let deadline = Date().addingTimeInterval(interval)
+        while Date() < deadline {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: min(Date().addingTimeInterval(0.01), deadline))
+        }
+    }
+
+    @discardableResult
+    private func waitUntil(
+        _ timeout: TimeInterval, host: NSView, _ condition: () -> Bool
+    ) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            host.layoutSubtreeIfNeeded()
+            if condition() { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        return condition()
+    }
+
+    private func agentShows(_ host: NSView, _ text: String) -> Bool {
+        AccessibilityTestHelpers.findFirst(in: host) { node in
+            (AccessibilityTestHelpers.value(of: node) as? String)?.contains(text) == true
+        } != nil
+    }
+
+    private func withEnhancedAccessibility<T>(_ body: () throws -> T) rethrows -> T {
+        try AccessibilityTestHelpers.withAccessibilityTree(body)
+    }
+
     // MARK: Default tab
 
     func testWorkingRootsOpenOnAgentAndOthersKeepTheirDefault() {
@@ -200,6 +276,84 @@ final class NavigatorAgentTabTests: XCTestCase {
         inputs.failedWait = true
         guard case .failed = NavigatorAgentState.resolve(inputs) else {
             return XCTFail("A failed wait outranks the connecting timeout")
+        }
+    }
+
+    func testConnectingTimeoutExitsConnectingStateInAHostedView() {
+        let model = model(root(section: "working"))
+        let host = hostedAgent(model, workspace: nil, connectingTimeout: .milliseconds(250))
+        withExtendedLifetime(host) {
+            withEnhancedAccessibility {
+                XCTAssertTrue(
+                    agentShows(host, "Connecting to the agent pane"),
+                    "A listed run with no worker starts connecting"
+                )
+                XCTAssertTrue(
+                    waitUntil(2, host: host) { self.agentShows(host, "Agent pane unavailable") },
+                    "The injected timeout must fire and leave the connecting state"
+                )
+                XCTAssertTrue(
+                    agentShows(host, "no live worker"),
+                    "The unavailable state explains that no live worker reported"
+                )
+            }
+        }
+    }
+
+    func testLiveWorkerBeforeConnectingDeadlineStaysLive() {
+        let workspace = WorkersWorkspaceModel()
+        var requested: [String] = []
+        workspace.onViewerAttachRequested = { requested.append($0) }
+        let model = model(root(section: "working"))
+        model.navigationMode = .work
+        model.navigator.tab = .agent
+        let host = hostedAgent(model, workspace: workspace, connectingTimeout: .milliseconds(150))
+        withExtendedLifetime(host) {
+            spin(host, for: 0.03)
+            model.applyEventForTest(.workerLiveStatesList(states: [liveWorker(executionID: "exec_local")]))
+            model.presentationUpdates.flush()
+            XCTAssertTrue(
+                waitUntil(1, host: host) { requested.contains("exec_local") },
+                "The live worker must mount the pane and attach on the execution id"
+            )
+            XCTAssertTrue(
+                requested.allSatisfy { $0 == "exec_local" },
+                "Attach requests must never fall back to the work-run row id"
+            )
+            spin(host, for: 0.2)
+            withEnhancedAccessibility {
+                XCTAssertFalse(
+                    agentShows(host, "Agent pane unavailable"),
+                    "A worker that arrived before the deadline must not be timed out"
+                )
+            }
+        }
+    }
+
+    func testSelectionChangeBeforeDeadlineStartsAFreshConnectingAttempt() {
+        let twoRuns = root(section: "working", activities: [
+            ["execution_id": "exec_a", "task_id": "root", "run_id": "run_a"],
+            ["execution_id": "exec_b", "task_id": "root", "run_id": "run_b"],
+        ])
+        let model = model(twoRuns)
+        let host = hostedAgent(model, workspace: nil, connectingTimeout: .milliseconds(400))
+        withExtendedLifetime(host) {
+            spin(host, for: 0.1)
+            model.setNavigatorActivity(executionID: "exec_b", rootID: "root")
+            model.presentationUpdates.flush()
+            // Past exec_a's original deadline, before exec_b's restarted one.
+            spin(host, for: 0.33)
+            withEnhancedAccessibility {
+                XCTAssertTrue(
+                    agentShows(host, "Connecting to the agent pane"),
+                    "A stale timer for the previous execution must not time out the new selection"
+                )
+                XCTAssertFalse(agentShows(host, "Agent pane unavailable"))
+                XCTAssertTrue(
+                    waitUntil(2, host: host) { self.agentShows(host, "Agent pane unavailable") },
+                    "The new execution's own deadline must still fire"
+                )
+            }
         }
     }
 

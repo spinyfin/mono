@@ -24,12 +24,14 @@ enum NavigatorAgentState: Equatable {
     /// How long a listed running execution may have no live-worker entry before
     /// the Agent tab stops claiming it is still connecting.
     ///
-    /// A normal attach is the engine's `start_worker` viewer round trip, capped
-    /// at 30 seconds in `pane_spawn.rs`. Typical attaches are sub-second (the
-    /// app-engine request audit settles `list_worker_live_states` in the first
-    /// 10 s, and `worker-prompt-delivery.md` records `viewer_attach_ms` as that
-    /// round trip). Twice the 30 s ceiling leaves room for a contended attach
-    /// and still exits the spinner if no live worker ever reports.
+    /// This is a spinner bound, not a measured attach latency. No headless
+    /// measurement of a normal attach was available, so no representative
+    /// `viewer_attach_ms` sample backs it. It is derived from the engine's 30 s
+    /// per-attempt attach ceiling in `pane_spawn.rs`, doubled so one attach has
+    /// more than a single ceiling to report. Attaches are serialized across
+    /// concurrent spawns (`worker-prompt-delivery.md`), so a queued attach can
+    /// exceed one 30 s window; the bound does not guarantee that every queued
+    /// attach has landed, only that the spinner ends.
     static let connectingTimeoutSeconds = 60
     static let connectingTimeout: Duration = .seconds(connectingTimeoutSeconds)
 
