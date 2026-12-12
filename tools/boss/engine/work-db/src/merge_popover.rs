@@ -24,7 +24,9 @@ use boss_protocol::{
 use std::collections::HashMap;
 
 fn is_review_fix_review(card: &Task) -> bool {
-    card.merge_intent.as_ref().and_then(|intent| intent.detail.as_deref())
+    card.merge_intent
+        .as_ref()
+        .and_then(|intent| intent.detail.as_deref())
         .is_some_and(|detail| detail.starts_with(crate::merge_intent_continuation::REVIEW_FIX_REVIEW_PREFIX))
 }
 

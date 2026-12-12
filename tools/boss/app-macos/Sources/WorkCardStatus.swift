@@ -670,6 +670,7 @@ struct WorkCardStatus: Equatable, Identifiable {
             result.nextStep = status.nextStep
             result.waitsOnPerson = status.nextActor == "human"
             result.mergeAction = status.action.flatMap(WorkMergePopoverAction.init(rawValue:))
+                ?? (status.requestMerge ? .requestMerge : nil)
             let queue = MergeQueueDetail.parse(task.mergeQueueDetail)
             if (task.mergeQueueState == "queued" || task.mergeQueueState == "auto_merge_enabled"
                 || task.mergeIntent?.isActive == true), task.mergeQueueState != "merged",
