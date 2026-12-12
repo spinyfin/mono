@@ -366,7 +366,7 @@ mod tests {
         };
         db.submit_worker_proposal(SubmitWorkerProposalInput {
             execution_id,
-            work_item_id: design_task_id,
+            work_item_id: &db.get_execution(execution_id).unwrap().work_item_id,
             kind: ProposalKind::ProjectPlan,
             payload_json: &serde_json::to_string(&payload).unwrap(),
             idempotency_key: key,
@@ -497,6 +497,7 @@ mod tests {
             .create_task(
                 boss_protocol::CreateTaskInput::builder()
                     .product_id(task(&db, &design).product_id)
+                    .project_id(task(&db, &design).project_id.unwrap())
                     .name("Revise design")
                     .build(),
             )
@@ -556,11 +557,14 @@ mod tests {
         let e = make_task("E", owner.project_id.clone().unwrap());
         let f = make_task("F", owner.project_id.unwrap());
         let x = make_task("X", other.id);
-        let conn = db.connect().unwrap();
         for (dependent, prerequisite) in [(&e.id, &x.id), (&x.id, &f.id)] {
-            conn.execute("INSERT INTO work_item_dependencies (dependent_id, prerequisite_id, relation) VALUES (?1, ?2, 'blocks')", params![dependent, prerequisite]).unwrap();
+            db.add_dependency(boss_protocol::AddDependencyInput {
+                dependent: dependent.clone(),
+                prerequisite: prerequisite.clone(),
+                relation: None,
+            })
+            .unwrap();
         }
-        drop(conn);
         let mut cyclic = plan("N");
         cyclic.edges = vec![
             ProposedEdge {
