@@ -53,6 +53,7 @@ impl NativeRecords {
         let mut line = Vec::new();
         while reader.read_until(b'\n', &mut line)? != 0 {
             if !line.ends_with(b"\n") {
+                self.ledger.apply_credit_refusals(&binding.0)?;
                 return Ok(false);
             }
             let count = line.len() as u64;
@@ -72,7 +73,6 @@ impl NativeRecords {
                     let payload = &raw["payload"];
                     self.approvals.observe(&raw, self.ledger.active.as_deref())?;
                     let boundary = self.ledger.observe(payload)?;
-                    self.ledger.apply_credit_refusals(&binding.0)?;
                     match payload["type"].as_str() {
                         Some("user") => self.pending_user = true,
                         Some("turn_start") if boundary => self.pending_user = false,
@@ -86,6 +86,7 @@ impl NativeRecords {
             }
             self.offset += count;
         }
+        self.ledger.apply_credit_refusals(&binding.0)?;
         ensure!(
             reader.get_ref().metadata()?.ino() == identity.1,
             "Kiro native descriptor changed"

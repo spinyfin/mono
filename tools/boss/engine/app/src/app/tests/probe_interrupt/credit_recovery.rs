@@ -6,6 +6,7 @@ use boss_engine_transient_error::RecoveryPolicy;
 async fn pass(state: &Arc<ServerState>, now: i64) -> boss_engine_runtime::transient_recovery::TransientRecoveryOutcome {
     let sink = RecordingDispatchEventSink::new();
     let hosts = state.execution_coordinator.host_adapter_provider();
+    let throttle = std::sync::Mutex::new(boss_engine_runtime::transient_recovery::CreditRecoveryThrottle::default());
     let cx = RecoveryContext {
         work_db: &state.work_db,
         live_states: &state.live_worker_states,
@@ -16,6 +17,7 @@ async fn pass(state: &Arc<ServerState>, now: i64) -> boss_engine_runtime::transi
         reaper: state.as_ref(),
         cube_client: state.cube_client.as_ref(),
         host_adapters: hosts.as_ref(),
+        throttle: &throttle,
     };
     run_one_pass(&cx, &mut std::collections::HashSet::new(), now).await
 }

@@ -2322,10 +2322,26 @@ impl boss_engine_runtime::transient_recovery::WorkerNudger for ServerState {
             .boundary_control_for_run(run_id)
             .ok_or("no native boundary control")?;
         if !control.input_ready().map_err(|error| error.to_string())? {
-            let pane = self.capture_worker(run_id).await?;
+            let mut pane = self.capture_worker(run_id).await?;
+            if boss_engine_driver::kiro::credit_rate_limit::from_pane(&pane).is_none() {
+                self.interrupt_worker_pane(run_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if control.input_ready().map_err(|error| error.to_string())? {
+                    return self.nudge_worker(run_id, text).await;
+                }
+                pane = self.capture_worker(run_id).await?;
+            }
             control.prepare_credit_retry(&pane).map_err(|error| error.to_string())?;
         }
         self.nudge_worker(run_id, text).await
+    }
+
+    async fn interrupt_credit_worker(&self, run_id: &str) -> Result<(), String> {
+        self.interrupt_worker_pane(run_id)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 
     async fn capture_worker(&self, run_id: &str) -> Result<String, String> {

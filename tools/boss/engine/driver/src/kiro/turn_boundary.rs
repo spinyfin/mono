@@ -114,13 +114,16 @@ impl TurnLedger {
             return Ok(());
         }
         let path = super::home::control_dir_for_run(run)?.join("credit-refused-turns.json");
-        super::home::check_private_entry(&path)?;
+        if super::home::check_private_entry(&path).is_err() {
+            return Ok(());
+        }
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
+            Err(_) => return Ok(()),
         };
-        let refused: BTreeSet<String> = serde_json::from_slice(&bytes)?;
+        let Ok(refused) = serde_json::from_slice::<BTreeSet<String>>(&bytes) else {
+            return Ok(());
+        };
         if let Some(turn) = self.active.clone().filter(|turn| refused.contains(turn)) {
             self.ended.insert(turn);
             self.active = None;

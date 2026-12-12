@@ -1138,25 +1138,11 @@ pub fn verify_session_json(manifest: &KiroIntegrityManifest) -> anyhow::Result<O
 /// Verify `kiro.log` (same-major CLI/KAS versions at or above their qualified floors,
 /// persistence under `KIRO_HOME`, no `agent.userConfigDir.ignored`) and launcher auto-update suppression log.
 pub fn verify_kas_and_launcher_logs(manifest: &KiroIntegrityManifest) -> anyhow::Result<bool> {
-    let logs_root = manifest.kiro_home.join("logs");
-    if !logs_root.is_dir() {
-        return Ok(false);
-    }
-
-    let mut kiro_logs = Vec::new();
-    for entry in fs::read_dir(&logs_root)? {
-        let entry = entry?;
-        let candidate = entry.path().join("kiro.log");
-        if candidate.is_file() {
-            kiro_logs.push(candidate);
-        }
-    }
-    kiro_logs.sort();
-    let Some(latest_log_path) = kiro_logs.last() else {
+    let Some(latest_log_path) = super::home::latest_kiro_log(&manifest.kiro_home)? else {
         return Ok(false);
     };
 
-    let log_text = fs::read_to_string(latest_log_path)?;
+    let log_text = fs::read_to_string(&latest_log_path)?;
     if log_text.contains("agent.userConfigDir.ignored") {
         bail!(
             "kiro configuration integrity mismatch: KAS ignored KIRO_HOME (logged agent.userConfigDir.ignored in {})",

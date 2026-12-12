@@ -704,6 +704,23 @@ fn invalid_run_refuses_progress_observation_without_panicking() {
 }
 
 #[tokio::test]
+async fn unreadable_credit_refusal_ack_does_not_fail_progress_refresh() {
+    let fx = NativeFixture::new("credit-refusal-bad-ack").await;
+    fs::write(fx.control.join("credit-refused-turns.json"), "not-json").unwrap();
+    let first = record("turn_start", "open");
+    fx.append(&first);
+    let mut reader = fx.reader();
+    reader.normalize_progress_events(&first).unwrap();
+    assert!(
+        !KiroDriver::default()
+            .boundary_control(&fx.run)
+            .unwrap()
+            .input_ready()
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn corroborated_credit_refusal_survives_reader_restart_without_a_synthetic_stop() {
     let fx = NativeFixture::new("credit-refusal-replay").await;
     let first = record("turn_start", "refused");
