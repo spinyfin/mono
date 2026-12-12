@@ -1338,8 +1338,8 @@ fn experiment_family_enrolment_records_include_launches_outside_an_execution_win
     let later = create_ready_chore_execution(&db, &revision.id);
     launch(&db, &later, "claude", Some(ALPHA_TREATED));
     set_times(&db, &later.id, 100);
-    let in_window = db
-        .usage_duration_records_for_window(100, 101, true, None, None)
+    let (in_window, _) = db
+        .usage_duration_records_for_window(100, 101, true, None, None, &[])
         .unwrap();
     assert_eq!(in_window.duration_executions.len(), 1);
     assert_eq!(in_window.duration_executions[0].execution_id, later.id);
@@ -1375,14 +1375,15 @@ fn duration_records_attach_a_review_guide_to_its_owner_family() {
     let product = create_product(&db);
     let (root, first) = family(&db, &product, "guide family", Some(ALPHA_TREATED));
     set_times(&db, &first.id, 100);
+    let revision = make_revision(&db, &product, &root.id, "source series");
     let guide = create_ready_chore_execution(&db, &root.id);
     sql(
         &db,
         "UPDATE work_executions SET kind='pr_review_guide', work_item_id='comparison-gone', owner_task_id=?2, created_at='100', started_at='100' WHERE id=?1",
-        [&guide.id, &root.id],
+        [&guide.id, &revision.id],
     );
-    let records = db
-        .usage_duration_records_for_window(100, 101, false, None, None)
+    let (records, _) = db
+        .usage_duration_records_for_window(100, 101, false, None, None, &[])
         .unwrap();
     let guide_row = records
         .duration_executions

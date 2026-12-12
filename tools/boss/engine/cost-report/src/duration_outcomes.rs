@@ -43,6 +43,10 @@ pub struct ExperimentExecutionCohort<'a> {
     pub experiment: &'a str,
     pub focus: Option<ExperimentFocus>,
     pub family_enrolments: &'a [FamilyEnrolmentRecord],
+    /// Executions the duration window dropped as outside the affected stage.
+    /// Counted here so the SQL load can stay on the selected stage without
+    /// losing the named exclusion.
+    pub off_stage_executions: u64,
 }
 
 #[derive(Default)]
@@ -95,7 +99,7 @@ fn ratio(numerator: u64, denominator: u64) -> Option<f64> {
     (denominator > 0).then(|| numerator as f64 / denominator as f64)
 }
 
-fn record_exclusion(
+fn record_excluded_execution(
     exclusions: &mut BTreeMap<&'static str, ExclusionTally>,
     reason: &'static str,
     family_root: Option<&str>,
@@ -105,6 +109,20 @@ fn record_exclusion(
         tally.families.insert(root.to_owned());
     }
     tally.executions += 1;
+}
+
+/// A family with no selected-window execution row. Execution counts stay
+/// the selected-window rows that did not enter a duration group.
+fn record_excluded_family(
+    exclusions: &mut BTreeMap<&'static str, ExclusionTally>,
+    reason: &'static str,
+    family_root: &str,
+) {
+    exclusions
+        .entry(reason)
+        .or_default()
+        .families
+        .insert(family_root.to_owned());
 }
 
 fn finish_exclusions(
@@ -199,33 +217,33 @@ pub fn build_experiment_execution_outcomes(
     let mut selected_executions = Vec::new();
     for execution in &records.duration_executions {
         let Some(family_root) = execution.experiment_family_root.as_deref() else {
-            record_exclusion(&mut exclusions, FAMILY_NOT_RECORDED, None);
+            record_excluded_execution(&mut exclusions, FAMILY_NOT_RECORDED, None);
             continue;
         };
         let Some(enrolment) = enrolments.get(family_root) else {
-            record_exclusion(&mut exclusions, FAMILY_NOT_RECORDED, Some(family_root));
+            record_excluded_execution(&mut exclusions, FAMILY_NOT_RECORDED, Some(family_root));
             continue;
         };
         let arm = match enrolment {
             Enrolment::Arm(arm) if matches!(*arm, "treatment" | "control") => *arm,
             Enrolment::Arm(_) | Enrolment::Mixed => {
-                record_exclusion(&mut exclusions, FAMILY_MIXED, Some(family_root));
+                record_excluded_execution(&mut exclusions, FAMILY_MIXED, Some(family_root));
                 continue;
             }
             Enrolment::Stopped => {
-                record_exclusion(&mut exclusions, FAMILY_STOPPED, Some(family_root));
+                record_excluded_execution(&mut exclusions, FAMILY_STOPPED, Some(family_root));
                 continue;
             }
             Enrolment::NotApplicable => {
-                record_exclusion(&mut exclusions, FAMILY_NOT_APPLICABLE, Some(family_root));
+                record_excluded_execution(&mut exclusions, FAMILY_NOT_APPLICABLE, Some(family_root));
                 continue;
             }
             Enrolment::NotEnrolled => {
-                record_exclusion(&mut exclusions, FAMILY_NOT_ENROLLED, Some(family_root));
+                record_excluded_execution(&mut exclusions, FAMILY_NOT_ENROLLED, Some(family_root));
                 continue;
             }
             Enrolment::NotRecorded => {
-                record_exclusion(&mut exclusions, FAMILY_NOT_RECORDED, Some(family_root));
+                record_excluded_execution(&mut exclusions, FAMILY_NOT_RECORDED, Some(family_root));
                 continue;
             }
         };
@@ -237,7 +255,7 @@ pub fn build_experiment_execution_outcomes(
                 task.and_then(|task| task.created_via.as_deref()),
             );
             if stage != focus.primary_stage {
-                record_exclusion(&mut exclusions, STAGE_NOT_AFFECTED, Some(family_root));
+                record_excluded_execution(&mut exclusions, STAGE_NOT_AFFECTED, Some(family_root));
                 continue;
             }
             if focus.run_predicate.is_some() {
@@ -246,11 +264,11 @@ pub fn build_experiment_execution_outcomes(
                 match predicate_match(runs, cohort.experiment) {
                     PredicateMatch::Matched => {}
                     PredicateMatch::NotMatched => {
-                        record_exclusion(&mut exclusions, PREDICATE_NOT_MATCHED, Some(family_root));
+                        record_excluded_execution(&mut exclusions, PREDICATE_NOT_MATCHED, Some(family_root));
                         continue;
                     }
                     PredicateMatch::Unknown => {
-                        record_exclusion(&mut exclusions, PREDICATE_NOT_RECORDED, Some(family_root));
+                        record_excluded_execution(&mut exclusions, PREDICATE_NOT_RECORDED, Some(family_root));
                         continue;
                     }
                 }
@@ -287,7 +305,10 @@ pub fn build_experiment_execution_outcomes(
             Enrolment::NotEnrolled => FAMILY_NOT_ENROLLED,
             Enrolment::NotRecorded => FAMILY_NOT_RECORDED,
         };
-        record_exclusion(&mut exclusions, reason, Some(root));
+        record_excluded_family(&mut exclusions, reason, root);
+    }
+    if cohort.off_stage_executions > 0 {
+        exclusions.entry(STAGE_NOT_AFFECTED).or_default().executions += cohort.off_stage_executions;
     }
     let mut selected_records = records.clone();
     selected_records.duration_executions = selected_executions;
@@ -586,6 +607,7 @@ mod tests {
                 experiment: "alpha",
                 focus: None,
                 family_enrolments: &family_enrolments,
+                off_stage_executions: 0,
             },
         )
     }
@@ -738,6 +760,7 @@ mod tests {
             experiment: "alpha",
             focus: None,
             family_enrolments: &family_enrolments,
+            off_stage_executions: 0,
         };
         let r = build_experiment_execution_outcomes(&q, &records, Some(100), &events, cohort);
         let g = &r
@@ -906,6 +929,7 @@ mod tests {
                 experiment: "alpha",
                 focus: None,
                 family_enrolments: &enrolments,
+                off_stage_executions: 0,
             },
         );
         assert!(r.groups.is_empty());
@@ -975,6 +999,7 @@ mod tests {
                 experiment: "alpha",
                 focus: Some(focus),
                 family_enrolments: &family_enrolments,
+                off_stage_executions: 0,
             },
         );
         assert_eq!(r.groups.len(), 2);
@@ -992,5 +1017,44 @@ mod tests {
         // CI-fix execution, so they add executions but not excluded families.
         assert_eq!(exclusions[STAGE_NOT_AFFECTED], (0, 2));
         assert!(r.report.notes.iter().any(|note| note.code == PREDICATE_NOT_RECORDED));
+    }
+
+    #[test]
+    fn sql_counted_off_stage_executions_are_named_without_inventing_families() {
+        let records = cohort();
+        let family_enrolments = family_enrolments(&records);
+        let r = report_with_cohort(
+            &records,
+            ExperimentExecutionCohort {
+                experiment: "alpha",
+                focus: None,
+                family_enrolments: &family_enrolments,
+                off_stage_executions: 4,
+            },
+        );
+        assert_eq!(exclusion_counts(&r)[STAGE_NOT_AFFECTED], (0, 4));
+        assert_eq!(r.report.wall.coverage.measured, 40);
+    }
+
+    #[test]
+    fn a_family_excluded_with_no_loaded_execution_does_not_invent_one() {
+        let records = cohort();
+        let mut enrolments = family_enrolments(&records);
+        enrolments.push(FamilyEnrolmentRecord {
+            family_root: "outside-window".into(),
+            first_driver: Some("claude".into()),
+            launch_arms: vec![RecordedLaunchArm::NotEnrolled],
+        });
+        let r = report_with_cohort(
+            &records,
+            ExperimentExecutionCohort {
+                experiment: "alpha",
+                focus: None,
+                family_enrolments: &enrolments,
+                off_stage_executions: 0,
+            },
+        );
+        assert_eq!(exclusion_counts(&r)[FAMILY_NOT_ENROLLED], (1, 0));
+        assert_eq!(r.report.wall.coverage.measured, 40);
     }
 }

@@ -505,14 +505,16 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             .capture_start_epoch_s(boss_engine_runtime::cost_report::TOKEN_CAPTURE_START_EPOCH_S)
             .retention_max_age_secs(boss_work_db::DEFAULT_RETENTION_MAX_AGE_SECS)
             .build();
-        let duration_records = match work_db.usage_duration_records_for_window(
+        let family_roots: Vec<&str> = records.iter().map(|family| family.family_root.as_str()).collect();
+        let (duration_records, off_stage_executions) = match work_db.usage_duration_records_for_window(
             duration_query.since_epoch_s,
             duration_query.until_epoch_s,
             run_predicate.is_some(),
             Some(key),
             spec.map(|spec| spec.focus.primary_stage),
+            &family_roots,
         ) {
-            Ok(records) => records,
+            Ok(pair) => pair,
             Err(err) => return send_work_error(&sink, &request_id, &err),
         };
         // The family report above already read every launch of the families it
@@ -572,6 +574,7 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
                     experiment: key,
                     focus: spec.map(|spec| spec.focus),
                     family_enrolments: &family_enrolments,
+                    off_stage_executions,
                 },
             ),
         );
@@ -1673,6 +1676,12 @@ mod tests {
         assert_eq!(group.duration.wall.median_ms, Some(60_000.0));
         let reasons: Vec<&str> = durations.exclusions.iter().map(|e| e.reason.as_str()).collect();
         assert!(reasons.contains(&"execution_predicate_not_matched"), "{reasons:?}");
+        let outside_stage = durations
+            .exclusions
+            .iter()
+            .find(|exclusion| exclusion.reason == "execution_outside_affected_stage")
+            .expect("filed-work execution is a named exclusion");
+        assert_eq!(outside_stage.executions, 1);
         assert!(
             durations
                 .groups
