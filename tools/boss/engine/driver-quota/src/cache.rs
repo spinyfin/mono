@@ -374,12 +374,27 @@ impl QuotaCache {
                     entries.extend(expanded);
                     progress(partial);
                 }
-                // A panicking probe must not take the whole cycle down; it
-                // simply contributes nothing, and the driver is then absent
-                // from the snapshot — which the UI renders as "no result",
-                // not as zero.
+                // A panicking probe must not take the whole cycle down.
+                // Missing outcomes become explicit failures below, so an old
+                // cached reading cannot masquerade as a successful check.
                 Err(err) => tracing::error!(?err, "driver_quota: probe task failed"),
             }
+        }
+        let missing: Vec<_> = drivers
+            .iter()
+            .filter(|driver| !entries.iter().any(|entry| entry.driver == **driver))
+            .map(|driver| DriverQuotaEntry {
+                driver: driver.clone(),
+                observed_at_epoch_s: now_epoch_s(),
+                outcome: DriverQuotaOutcome::Unavailable {
+                    kind: DriverQuotaFailureKind::ProbeFailed,
+                    reason: "quota check failed unexpectedly".into(),
+                },
+            })
+            .collect();
+        if !missing.is_empty() {
+            self.record_landed(&missing).await;
+            entries.extend(missing);
         }
         sort_for_display(&mut entries);
 

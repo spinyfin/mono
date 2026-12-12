@@ -129,3 +129,50 @@ async fn shared_provider_retry_preserves_its_recent_successful_row() {
     assert_eq!(result.refreshed, vec!["agy-3p"]);
     assert_eq!(result.checked_recently, vec!["agy"]);
 }
+
+struct CrashingProbe;
+
+#[async_trait]
+impl DriverQuotaProbe for CrashingProbe {
+    fn driver(&self) -> &'static str {
+        "claude"
+    }
+    async fn probe(&self) -> DriverQuotaOutcome {
+        panic!("probe crashed")
+    }
+}
+
+#[tokio::test]
+async fn a_crashed_probe_replaces_old_success_and_respects_failure_backoff() {
+    let cache = QuotaCache::new(vec![Arc::new(CrashingProbe)]);
+    let old_reading = Probe {
+        driver: "claude",
+        calls: AtomicUsize::new(0),
+        failed: false,
+    }
+    .probe()
+    .await;
+    cache
+        .locks
+        .state
+        .lock()
+        .unwrap()
+        .snapshot
+        .entries
+        .push(DriverQuotaEntry {
+            driver: "claude".into(),
+            observed_at_epoch_s: now_epoch_s() - 120,
+            outcome: old_reading,
+        });
+    let snapshot = cache.snapshot(true).await;
+    assert!(matches!(
+        snapshot.entries[0].outcome,
+        DriverQuotaOutcome::Unavailable {
+            kind: DriverQuotaFailureKind::ProbeFailed,
+            ..
+        }
+    ));
+    let retry = cache.lookup(true).await;
+    assert!(!retry.should_probe);
+    assert_eq!(retry.snapshot.refresh_result.unwrap().retry_backoff, vec!["claude"]);
+}
