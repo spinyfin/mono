@@ -10,26 +10,6 @@ fn python3_available() -> bool {
         .unwrap_or(false)
 }
 
-const OWNER_PYTHON_CASES: &[&str] = &[
-    "CredentialOwnerTests.test_concurrent_owners_and_worker_refreshes_preserve_shared_item",
-    "CredentialOwnerTests.test_keyring_encodings_and_invalid_tokens",
-    "CredentialOwnerTests.test_refuses_symlinks_and_hardlinks_without_changing_target",
-    "CredentialOwnerTests.test_failed_owner_does_not_publish_a_seed",
-    "CredentialOwnerTests.test_owner_fallback_is_copied_and_never_shared",
-    "CredentialOwnerTests.test_accessor_is_read_only_and_errors_do_not_echo_credentials",
-    "CredentialOwnerTests.test_timeout_kills_keychain_writing_descendant",
-    "CredentialOwnerTests.test_keychain_wins_over_stale_fallback",
-    "CredentialOwnerTests.test_skips_vendor_when_expiry_is_far",
-    "CredentialOwnerTests.test_runs_vendor_when_expiry_is_near",
-    "CredentialOwnerTests.test_exit_codes_name_stages_without_secrets",
-    "CredentialOwnerTests.test_parses_go_shaped_expiry_and_skips_vendor",
-    "CredentialOwnerTests.test_missing_host_item_and_failed_vendor_is_keychain_item",
-    "CredentialOwnerTests.test_queued_owner_waits_out_a_slow_vendor",
-    "CredentialOwnerTests.test_sigkill_helper_reaps_vendor_and_releases_lock",
-    "CredentialOwnerTests.test_nonzero_vendor_exit_kills_descendant_and_releases_lock",
-    "CredentialOwnerTests.test_filesystem_and_lock_errors_map_to_stage_codes",
-];
-
 #[test]
 fn credential_owner_serializes_host_refresh_and_isolates_concurrent_workers() {
     if !python3_available() {
@@ -40,21 +20,17 @@ fn credential_owner_serializes_host_refresh_and_isolates_concurrent_workers() {
     let tests = tmp.path().join("credential_owner_tests.py");
     fs::write(&helper, OWNER_SCRIPT).unwrap();
     fs::write(&tests, include_str!("credential_owner_tests.py")).unwrap();
-    let mut failures = Vec::new();
-    for case in OWNER_PYTHON_CASES {
-        let mut command = std::process::Command::new("python3");
-        command.arg("-I").arg(&tests).arg(&helper).arg(case);
-        let output =
-            super::super::environment::run_agy_bounded(&mut command, std::time::Duration::from_secs(60)).unwrap();
-        if !output.status.success() {
-            failures.push(format!(
-                "{case}: {}\n{}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    // unittest discovers the suite in one interpreter, sharing imports and
+    // including new Python cases without a second, manually maintained list.
+    let mut command = std::process::Command::new("python3");
+    command.arg("-I").arg(&tests).arg(&helper).arg("-v");
+    let output = super::super::environment::run_agy_bounded(&mut command, std::time::Duration::from_secs(60)).unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
