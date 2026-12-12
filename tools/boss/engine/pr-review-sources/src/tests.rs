@@ -98,6 +98,7 @@ fn packet() -> SourcePacket {
         probe_base_sha: None,
         merge_base_sha: "b".repeat(40),
         head_sha: "c".repeat(40),
+        commits: None,
         files: vec![SourceFile {
             path: "src/with space.rs".to_owned(),
             previous_path: None,
@@ -494,4 +495,59 @@ fn rendered_navigation_defaults_to_an_explicit_pinned_fallback() {
         ),
         RenderedTarget::PinnedFallback { .. }
     ));
+}
+
+fn commit_entry(sha: &str, message: &str) -> boss_github::pr_files::PrCommitInventoryEntry {
+    boss_github::pr_files::PrCommitInventoryEntry {
+        sha: sha.to_owned(),
+        message: message.to_owned(),
+    }
+}
+
+#[test]
+fn capture_commits_splits_headline_and_body_and_caps_a_long_message() {
+    let (commits, omission) = capture_commits(vec![
+        commit_entry("aa", "Fix retry\n\nRegression from #12."),
+        commit_entry("bb", &format!("Huge\n{}", "x".repeat(MAX_COMMIT_MESSAGE_BYTES))),
+    ]);
+    assert!(omission.is_none());
+    assert_eq!(commits[0].headline, "Fix retry");
+    assert_eq!(commits[0].body.as_deref(), Some("Regression from #12."));
+    assert!(!commits[0].truncated);
+    assert_eq!(commits[1].headline, "Huge");
+    assert!(commits[1].truncated);
+    assert!(
+        commits[1]
+            .body
+            .as_ref()
+            .is_some_and(|body| body.len() < MAX_COMMIT_MESSAGE_BYTES)
+    );
+}
+
+#[test]
+fn capture_commits_keeps_the_most_recent_when_over_the_count_cap() {
+    let entries: Vec<_> = (0..MAX_CAPTURED_COMMITS + 3)
+        .map(|i| commit_entry(&format!("sha{i}"), &format!("commit {i}")))
+        .collect();
+    let (commits, omission) = capture_commits(entries);
+    assert_eq!(commits.len(), MAX_CAPTURED_COMMITS);
+    assert_eq!(commits[0].headline, format!("commit {}", 3));
+    assert_eq!(
+        commits.last().unwrap().headline,
+        format!("commit {}", MAX_CAPTURED_COMMITS + 2)
+    );
+    let reason = omission.expect("count cap records an omission").reason;
+    assert!(reason.contains("most recent"));
+    assert!(reason.contains(&format!("captured {MAX_CAPTURED_COMMITS} of")));
+}
+
+#[test]
+fn v3_packets_deserialize_without_commits() {
+    let mut packet = packet();
+    packet.schema_version = 3;
+    packet.commits = None;
+    let mut value = serde_json::to_value(&packet).unwrap();
+    value.as_object_mut().unwrap().remove("commits");
+    let restored: SourcePacket = serde_json::from_value(value).unwrap();
+    assert_eq!(restored.commits, None);
 }

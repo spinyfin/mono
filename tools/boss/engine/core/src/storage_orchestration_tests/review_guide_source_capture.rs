@@ -23,6 +23,7 @@ fn packet(base: &str, head: &str) -> SourcePacket {
         probe_base_sha: None,
         merge_base_sha: "merge-base".to_owned(),
         head_sha: head.to_owned(),
+        commits: None,
         files: vec![SourceFile {
             path: "src/lib.rs".to_owned(),
             previous_path: None,

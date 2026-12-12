@@ -13,16 +13,28 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Version 3 records REST `observed_base_sha` as the comparison identity
-/// (the base that determined `merge_base_sha`) and optional `probe_base_sha`
-/// for a GraphQL `baseRefOid` that was allowed to differ. Per-side
-/// `terminal` on omissions makes retryability data rather than a substring
-/// of `reason`.
-const PACKET_SCHEMA_VERSION: u32 = 3;
+/// Version 4 adds size-capped PR commit headlines and bodies so both
+/// review-guide generator arms can draw a trigger from them. Version 3
+/// records REST `observed_base_sha` as the comparison identity (the base
+/// that determined `merge_base_sha`) and optional `probe_base_sha` for a
+/// GraphQL `baseRefOid` that was allowed to differ. Per-side `terminal` on
+/// omissions makes retryability data rather than a substring of `reason`.
+const PACKET_SCHEMA_VERSION: u32 = 4;
 
 /// Per-file capture budget. A single side larger than this is recorded as a
 /// [`SourceOmission`] instead of being inlined into the packet.
 pub const MAX_PINNED_SOURCE_BYTES: u64 = 1_048_576;
+
+/// Per-commit headline-plus-body budget. A longer message is stored truncated.
+pub const MAX_COMMIT_MESSAGE_BYTES: usize = 1_024;
+
+/// Upper bound on how many commits a packet retains. GitHub's PR commits
+/// endpoint itself stops at 250; this is a tighter prompt-size cap. When a
+/// PR has more, the packet keeps the most recent.
+pub const MAX_CAPTURED_COMMITS: usize = 40;
+
+/// Combined budget for stored commit text (SHAs plus headlines plus bodies).
+pub const MAX_COMMIT_CAPTURE_BYTES: usize = 16_384;
 
 const BINARY_SOURCE_OMISSION: &str =
     "pinned source is binary or non-UTF-8; raw-byte SHA-256 was recorded without lossy decoding";
@@ -61,6 +73,25 @@ pub struct SourcePacket {
     pub head_sha: String,
     pub files: Vec<SourceFile>,
     pub omissions: Vec<SourceOmission>,
+    /// Size-capped commit headlines and bodies on this PR, oldest first among
+    /// those kept. `None` on packets deserialized from schema v3, which lacked
+    /// the field (not captured). `Some([])` means the collector ran and GitHub
+    /// reported no commits.
+    #[serde(default)]
+    pub commits: Option<Vec<PrCommit>>,
+}
+
+/// One PR commit as stored in a source packet. Headlines and bodies are
+/// already size-capped; [`Self::truncated`] is true when either was cut.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct PrCommit {
+    pub sha: String,
+    pub headline: String,
+    pub body: Option<String>,
+    #[serde(default)]
+    #[builder(default)]
+    pub truncated: bool,
 }
 
 impl SourcePacket {
@@ -604,6 +635,11 @@ trait SourceTransport {
         path: &str,
         sha: &str,
     ) -> impl std::future::Future<Output = Result<Option<Vec<u8>>>> + Send;
+    fn fetch_complete_pr_commit_inventory(
+        &self,
+        repository: &str,
+        number: u64,
+    ) -> impl std::future::Future<Output = Result<Vec<boss_github::pr_files::PrCommitInventoryEntry>>> + Send;
 }
 
 #[derive(Clone)]
@@ -643,6 +679,14 @@ impl SourceTransport for LiveSourceTransport {
 
     async fn fetch_repo_file_bytes(&self, owner: &str, repo: &str, path: &str, sha: &str) -> Result<Option<Vec<u8>>> {
         boss_github::contents::fetch_repo_file_bytes(owner, repo, path, sha).await
+    }
+
+    async fn fetch_complete_pr_commit_inventory(
+        &self,
+        repository: &str,
+        number: u64,
+    ) -> Result<Vec<boss_github::pr_files::PrCommitInventoryEntry>> {
+        boss_github::pr_files::fetch_complete_pr_commit_inventory(repository, number).await
     }
 }
 
@@ -876,6 +920,15 @@ async fn collect_pinned_source_packet_with_transport<T: SourceTransport + Sync +
         });
     }
 
+    let (commits, commit_omission) = capture_commits(
+        transport
+            .fetch_complete_pr_commit_inventory(&metadata.base_repository, metadata.number)
+            .await?,
+    );
+    if let Some(omission) = commit_omission {
+        omissions.push(omission);
+    }
+
     Ok(SourcePacket {
         schema_version: PACKET_SCHEMA_VERSION,
         canonical_pr_url: pr_url.to_owned(),
@@ -890,7 +943,87 @@ async fn collect_pinned_source_packet_with_transport<T: SourceTransport + Sync +
         head_sha: observed.head_sha.clone(),
         files,
         omissions,
+        commits: Some(commits),
     })
+}
+
+/// Split and size-cap GitHub commit messages. When the PR has more commits
+/// than [`MAX_CAPTURED_COMMITS`] or the combined text exceeds
+/// [`MAX_COMMIT_CAPTURE_BYTES`], the most recent commits are kept and a
+/// packet-level omission records the truncation.
+fn capture_commits(
+    entries: Vec<boss_github::pr_files::PrCommitInventoryEntry>,
+) -> (Vec<PrCommit>, Option<SourceOmission>) {
+    let total = entries.len();
+    let start = total.saturating_sub(MAX_CAPTURED_COMMITS);
+    let mut captured = Vec::new();
+    let mut used = 0usize;
+    let mut budget_cut = false;
+    for entry in &entries[start..] {
+        let commit = captured_commit(&entry.sha, &entry.message);
+        let size = commit.sha.len() + commit.headline.len() + commit.body.as_ref().map(String::len).unwrap_or(0);
+        if !captured.is_empty() && used.saturating_add(size) > MAX_COMMIT_CAPTURE_BYTES {
+            budget_cut = true;
+            break;
+        }
+        used = used.saturating_add(size);
+        captured.push(commit);
+    }
+    let omission = if start > 0 || budget_cut {
+        Some(SourceOmission {
+            path: None,
+            side: None,
+            reason: format!(
+                "commit messages truncated: captured {} of {total} commits (most recent)",
+                captured.len()
+            ),
+            terminal: true,
+        })
+    } else {
+        None
+    };
+    (captured, omission)
+}
+
+fn captured_commit(sha: &str, message: &str) -> PrCommit {
+    let (headline_raw, body_raw) = match message.split_once('\n') {
+        Some((headline, rest)) => (
+            headline.trim().to_owned(),
+            Some(rest.trim()).filter(|body| !body.is_empty()).map(str::to_owned),
+        ),
+        None => (message.trim().to_owned(), None),
+    };
+    let (headline, headline_truncated) = cap_commit_text(&headline_raw, MAX_COMMIT_MESSAGE_BYTES);
+    let remaining = MAX_COMMIT_MESSAGE_BYTES.saturating_sub(headline.len());
+    let (body, body_truncated) = match body_raw {
+        Some(body) if remaining > 0 => {
+            let (capped, truncated) = cap_commit_text(&body, remaining);
+            (if capped.is_empty() { None } else { Some(capped) }, truncated)
+        }
+        Some(_) => (None, true),
+        None => (None, false),
+    };
+    PrCommit {
+        sha: sha.to_owned(),
+        headline,
+        body,
+        truncated: headline_truncated || body_truncated,
+    }
+}
+
+fn cap_commit_text(text: &str, limit: usize) -> (String, bool) {
+    if text.len() <= limit {
+        return (text.to_owned(), false);
+    }
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = match text[..end].rfind('\n') {
+        Some(newline) if newline > 0 => newline,
+        _ => end,
+    };
+    (text[..cut].trim_end().to_owned(), true)
 }
 
 struct SourceTarget {

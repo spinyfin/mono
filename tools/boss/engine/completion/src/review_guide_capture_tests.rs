@@ -412,6 +412,7 @@ async fn execution_reconciler_persists_a_revision_capture_on_its_canonical_root(
         head_sha: "head".to_owned(),
         files: Vec::new(),
         omissions: Vec::new(),
+        commits: None,
     };
     let fixture_packet = packet.clone();
     let collect: PacketCollectFn = Arc::new(move |url, observed, expected_head_branch, _metadata| {

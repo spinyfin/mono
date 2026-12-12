@@ -200,6 +200,7 @@ pub fn source_capture_packet(pr_url: &str, base_sha: &str, head_sha: &str) -> So
         head_sha: head_sha.to_owned(),
         files: Vec::new(),
         omissions: Vec::new(),
+        commits: None,
     }
 }
 
