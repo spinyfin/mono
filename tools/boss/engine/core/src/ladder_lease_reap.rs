@@ -405,6 +405,10 @@ mod tests {
     }
 
     crate::stub_cube_client! { DelayedReapCube {
+        async fn force_release_lease(&self, _lease_id: &str, _reason: Option<&str>) -> anyhow::Result<()> {
+            self.force_releases.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
         async fn list_workspaces(&self) -> anyhow::Result<Vec<boss_host_execution::types::CubeWorkspaceStatus>> {
             self.listed.notify_one();
             self.release.notified().await;
@@ -422,10 +426,6 @@ mod tests {
                     .build()]);
             }
             Ok(vec![])
-        }
-        async fn force_release_lease(&self, _lease_id: &str, _reason: Option<&str>) -> anyhow::Result<()> {
-            self.force_releases.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(())
         }
     } }
 
