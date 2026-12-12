@@ -9,7 +9,9 @@
 //!
 //! Runtime and GitHub tracker code must stay on the `boss_credential_store`
 //! contract; only the app composition root and the Trunk token store
-//! (`boss_trunk_auth`) depend on this native implementation.
+//! (`boss_trunk_auth`) depend on this native implementation. A source change
+//! in this crate is a native leaf: it must not appear in runtime,
+//! runtime_test_support, or engine_lib_test compile inputs.
 
 pub use boss_credential_store::{CredentialStore, CredentialStoreError};
 
