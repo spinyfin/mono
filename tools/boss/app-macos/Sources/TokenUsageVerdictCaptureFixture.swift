@@ -1,10 +1,12 @@
 import Foundation
 
 extension ExperimentComparisonBuilder {
-    /// Representative report data rendered by the production experiment view.
-    /// The same scenarios are used for before/after hierarchy captures.
+    /// Representative report data for the clear, early, incomplete, expanded,
+    /// and inapplicable scenarios, rendered by the production experiment view
+    /// in offscreen render tests.
     static func previewSnapshotForVerdict(_ scenario: String) -> ExperimentComparisonSnapshot {
         let early = scenario == "early"
+        let incomplete = scenario == "incomplete"
         let treatmentCount: UInt64 = early ? 8 : 40
         let controlCount: UInt64 = early ? 6 : 36
         func armHealth(_ arm: String, _ count: UInt64) -> ExperimentArmHealth {
@@ -21,12 +23,13 @@ extension ExperimentComparisonBuilder {
             treatmentFamilies: treatmentCount, controlFamilies: controlCount,
             expectedTreatmentShare: 0.5, twoSidedPValue: 0.731009, warning: false),
             arms: [armHealth("treatment", treatmentCount), armHealth("control", controlCount)], excluded: [])
-        overall.verdict = ExperimentVerdict(state: early ? "too_early" : "promising",
-            metric: "filed work · mean tokens / run", treatment: 80_000, control: 100_000,
+        overall.verdict = ExperimentVerdict(state: early ? "too_early" : incomplete ? "no_clear_difference" : "promising",
+            metric: "filed work · mean tokens / finished family", treatment: 80_000, control: 100_000,
             delta: early ? nil : -20_000, intervalLow: early ? nil : -28_000,
             intervalHigh: early ? nil : -12_000,
             treatmentMeasuredFamilies: treatmentCount, controlMeasuredFamilies: controlCount,
             detail: early ? "Need at least 15 comparison families and 15 measured families per arm."
+                : incomplete ? "Incomplete token coverage (treatment: 1 run unmeasured/credit-billed, 0 families unmeasured merged, 1 run partially measured; control: 0 runs unmeasured/credit-billed, 0 families unmeasured merged, 0 runs partially measured); measured-only interval cannot establish a clear signal."
                 : "Approximate 95% interval, clustered by family. Token signal only; review quality guardrails. Repeated looks are not an adoption test.")
         var claude = overall
         claude.driver = "claude"

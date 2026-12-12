@@ -9,7 +9,7 @@ import XCTest
 final class TokenUsageExperimentDeltaRenderTests: XCTestCase {
     func testRendersExperimentVerdictScenarios() throws {
         let destinations = try outputDirectory()
-        for scenario in ["clear", "early", "expanded", "inapplicable"] {
+        for scenario in ["clear", "early", "incomplete", "expanded", "inapplicable"] {
             let rep = try render(snapshot: ExperimentComparisonBuilder.previewSnapshotForVerdict(scenario),
                 appearance: .aqua, healthExpanded: scenario == "expanded" || scenario == "inapplicable")
             XCTAssertFalse(isUniformlyBlank(rep), "Expected the experiment view for \(scenario)")

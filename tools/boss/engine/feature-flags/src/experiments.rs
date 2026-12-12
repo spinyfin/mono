@@ -210,6 +210,27 @@ impl QualificationSource {
     }
 }
 
+/// Token statistic an experiment's headline outcome uses.
+///
+/// Most treatments act before merge, so the report's primary comparison is
+/// that stage's tokens per finished (merged) family. A stage that happens only
+/// after merge has no pre-merge family total and keeps a per-run comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExperimentPrimaryMetric {
+    TokensPerFinishedFamily,
+    TokensPerRun,
+}
+
+/// Select the headline metric from the stage's position in the family
+/// lifecycle. Keeping this in the engine registry layer makes the choice
+/// explicit for every experiment whose focus names a primary stage.
+pub fn primary_metric_for_stage(stage: &str) -> ExperimentPrimaryMetric {
+    match stage {
+        "post_merge_review" | "post_merge_follow_up" => ExperimentPrimaryMetric::TokensPerRun,
+        _ => ExperimentPrimaryMetric::TokensPerFinishedFamily,
+    }
+}
+
 /// Where an experiment's treatment takes effect, grouped so the registry
 /// entry stays small and a const-constructible literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +249,15 @@ pub struct ExperimentFocus {
     /// Optional run-level predicate narrowing the affected runs within
     /// `primary_stage`. `None` means every run in `primary_stage` is affected.
     pub run_predicate: Option<ExperimentRunPredicate>,
+}
+
+impl ExperimentFocus {
+    /// The primary outcome statistic used by experiment verdicts for this
+    /// focus. Per-run is reserved for stages that cannot be represented in
+    /// the report's pre-merge per-finished-family stage totals.
+    pub fn primary_metric(&self) -> ExperimentPrimaryMetric {
+        primary_metric_for_stage(self.primary_stage)
+    }
 }
 
 /// Name of the flag that switches `key` between half of families and all.

@@ -561,6 +561,34 @@ fn registry_experiment_keys_are_unique() {
     }
 }
 
+#[test]
+fn verdict_metric_uses_finished_family_totals_except_for_post_merge_stages() {
+    assert_eq!(
+        primary_metric_for_stage("review_finding_revision"),
+        ExperimentPrimaryMetric::TokensPerFinishedFamily
+    );
+    assert_eq!(
+        primary_metric_for_stage("pre_merge_review"),
+        ExperimentPrimaryMetric::TokensPerFinishedFamily
+    );
+    assert_eq!(
+        primary_metric_for_stage("post_merge_review"),
+        ExperimentPrimaryMetric::TokensPerRun
+    );
+    assert_eq!(
+        primary_metric_for_stage("post_merge_follow_up"),
+        ExperimentPrimaryMetric::TokensPerRun
+    );
+
+    let revision_gate = experiment_spec("revision_gate_bar").expect("registered experiment");
+    assert_eq!(
+        revision_gate.focus.primary_metric(),
+        ExperimentPrimaryMetric::TokensPerFinishedFamily
+    );
+    let post_merge = experiment_spec("post_merge_review_sonnet").expect("registered experiment");
+    assert_eq!(post_merge.focus.primary_metric(), ExperimentPrimaryMetric::TokensPerRun);
+}
+
 const COORD_ALPHA: ExperimentSpec = ExperimentSpec {
     key: "coord_alpha",
     lane: Some(ExperimentLane::CoordinatorContext),

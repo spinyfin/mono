@@ -6,9 +6,32 @@ import XCTest
 /// transitions to Breakdown and Over time.
 final class TokenUsageExperimentTests: XCTestCase {
 
+    func testVerdictTitlesCoverEveryWireStateAndUnknownFallback() throws {
+        let cases = [
+            ("too_early", "Too early"),
+            ("no_clear_difference", "No clear difference yet"),
+            ("promising", "Promising"),
+            ("not_promising", "Not promising"),
+            ("future_state", "No clear difference yet"),
+        ]
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        for (state, expectedTitle) in cases {
+            let json = """
+            {"state":"\(state)","metric":"filed work · mean tokens / finished family",
+             "treatment":80000,"control":100000,"delta":-20000,
+             "interval_low":-28000,"interval_high":-12000,
+             "treatment_measured_families":40,"control_measured_families":36,"detail":"Token signal only"}
+            """
+            let verdict = try decoder.decode(ExperimentVerdict.self, from: Data(json.utf8))
+            XCTAssertEqual(verdict.state, state)
+            XCTAssertEqual(verdict.title, expectedTitle)
+        }
+    }
+
     func testVerdictWireValuesAndUncertaintySurviveSnapshot() throws {
         let json = """
-        {"state":"promising","metric":"filed work · mean tokens / run",
+        {"state":"promising","metric":"filed work · mean tokens / finished family",
          "treatment":80000,"control":100000,"delta":-20000,
          "interval_low":-28000,"interval_high":-12000,
          "treatment_measured_families":40,"control_measured_families":36,"detail":"Token signal only"}

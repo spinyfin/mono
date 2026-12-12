@@ -8,6 +8,9 @@ use boss_protocol::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Two-sided sample-ratio p-value below which the cohort is flagged.
+const SAMPLE_RATIO_WARNING_P_VALUE: f64 = 0.01;
+
 /// Exact probability-ordering two-sided binomial test. Starting at the mode
 /// keeps the recurrence stable even when the endpoint probability underflows.
 fn binomial_p(treatment: u64, control: u64, p: f64) -> Option<f64> {
@@ -343,20 +346,16 @@ fn cohort(
         .expected_treatment_share
         .unwrap_or(f64::from(boss_feature_flags::TREATMENT_BUCKET_LIMIT) / 100.0);
     let p_value = binomial_p(counts[0], counts[1], p);
+    let ratio_warning = p_value.is_some_and(|p| p < SAMPLE_RATIO_WARNING_P_VALUE);
     ExperimentCohortHealth {
-        verdict: Some(super::verdict::build(
-            families,
-            options,
-            scope,
-            p_value.is_some_and(|p| p < 0.01),
-        )),
+        verdict: Some(super::verdict::build(families, options, scope, ratio_warning)),
         driver: driver.map(str::to_owned),
         sample_ratio: ExperimentSampleRatio {
             treatment_families: counts[0],
             control_families: counts[1],
             expected_treatment_share: p,
             two_sided_p_value: p_value,
-            warning: p_value.is_some_and(|p| p < 0.01),
+            warning: ratio_warning,
         },
         arms,
         excluded: excluded
