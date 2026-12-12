@@ -123,7 +123,7 @@ async fn pane_refusal_holds_dispatch_then_resumes_the_same_worker() {
         .kiro_concurrency
         .expect("credit-rate applies the adaptive cap");
     assert_eq!(cap.limit, 1);
-    assert!(cap.last_signal.contains("example-request") || cap.last_signal.contains(MESSAGE));
+    assert_eq!(cap.last_signal, format!("{MESSAGE} (Request ID: example-request)"));
     assert_eq!(f.pass(&nudger, 299).await.nudged, 0);
     assert_eq!(
         f.db.list_driver_exhaustion().unwrap()["kiro"].until_epoch_s,

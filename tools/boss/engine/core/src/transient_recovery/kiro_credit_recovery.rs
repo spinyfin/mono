@@ -145,10 +145,18 @@ pub(super) async fn recover(
             })
             .unwrap_or(now + BACKOFF_SECS)
             .max(now + 1);
-        // Use the existing refusal hold: conditions and allocation both read
-        // it. The credit balance probe cannot erase an observed live refusal.
-        cx.work_db
-            .record_live_provider_refusal("kiro", &execution.id, &signal.provider_message, retry_at, now)?;
+        // Record the live refusal for in-place resume backoff. Allocation no
+        // longer excludes Kiro for a credit-rate hold; the adaptive cap is
+        // applied from this signal instead. The credit balance probe cannot
+        // erase an observed live refusal.
+        cx.work_db.record_live_provider_refusal(
+            "kiro",
+            &execution.id,
+            &signal.provider_message,
+            retry_at,
+            now,
+            true,
+        )?;
         tracing::info!(
             execution_id = execution.id,
             retry_at,
@@ -195,8 +203,14 @@ pub(super) async fn recover(
     if recovery.requeue_at.is_none() {
         recovery.requeue_at = Some(now);
         cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
-        cx.work_db
-            .record_live_provider_refusal("kiro", &execution.id, &recovery.evidence, now + BACKOFF_SECS, now)?;
+        cx.work_db.record_live_provider_refusal(
+            "kiro",
+            &execution.id,
+            &recovery.evidence,
+            now + BACKOFF_SECS,
+            now,
+            false,
+        )?;
     }
     let signal = ProviderLimitSignal {
         kind: ProviderLimitKind::RateLimit,

@@ -285,10 +285,11 @@ pub(crate) fn record_exhaustion(
     let reset_reported = longer.map_or(reset.is_some(), |old| old.reset_reported);
     let window_label = longer.and_then(|old| old.window_label.clone());
     let until = longer.map_or(refusal_until, |old| old.until_epoch_s);
+    let provider_message = preserved_non_credit_rate_hold(driver, longer, &signal.provider_message);
     entries.insert(
         driver.to_owned(),
         DriverExhaustion::builder()
-            .provider_message(signal.provider_message.clone())
+            .provider_message(provider_message)
             .until_epoch_s(until)
             .source(DriverExhaustionSource::FailedRun {
                 execution_id: execution_id.to_owned(),
@@ -303,6 +304,21 @@ pub(crate) fn record_exhaustion(
             .build(),
     );
     store(conn, &entries)
+}
+
+/// Keep a longer balance/quota `provider_message` so a later credit-rate
+/// refusal cannot make [`super::kiro_concurrency::is_kiro_credit_rate_entry`]
+/// skip that hold.
+fn preserved_non_credit_rate_hold(driver: &str, longer: Option<&DriverExhaustion>, new_message: &str) -> String {
+    match longer {
+        Some(old)
+            if !super::kiro_concurrency::is_kiro_concurrency_hold_text(driver, &old.provider_message)
+                && super::kiro_concurrency::is_kiro_concurrency_hold_text(driver, new_message) =>
+        {
+            old.provider_message.clone()
+        }
+        _ => new_message.to_owned(),
+    }
 }
 
 /// Record a hard spawn/run-time driver refusal (hard rate limit, auth failure,
@@ -325,10 +341,11 @@ pub(crate) fn record_hard_driver_refusal_in(
     let reset_reported = longer.map_or(reset.is_some(), |old| old.reset_reported);
     let window_label = longer.and_then(|old| old.window_label.clone());
     let until = longer.map_or(refusal_until, |old| old.until_epoch_s);
+    let provider_message = preserved_non_credit_rate_hold(driver, longer, &refusal.reason);
     entries.insert(
         driver.to_owned(),
         DriverExhaustion::builder()
-            .provider_message(refusal.reason.clone())
+            .provider_message(provider_message)
             .until_epoch_s(until)
             .source(DriverExhaustionSource::FailedRun {
                 execution_id: execution_id.to_owned(),
@@ -1135,6 +1152,10 @@ impl WorkDb {
 
     /// Hold dispatch after a live provider refusal without ending its worker.
     /// Unlike balance exhaustion, this also admits short credit-rate limits.
+    ///
+    /// `observe_kiro_concurrency` applies the adaptive cap for a real signal.
+    /// Replays that only refresh the hold (failed in-place resume, then
+    /// requeue) must pass `false` so one stall is not counted twice.
     pub fn record_live_provider_refusal(
         &self,
         driver: &str,
@@ -1142,6 +1163,7 @@ impl WorkDb {
         evidence: &str,
         retry_at: i64,
         now: i64,
+        observe_kiro_concurrency: bool,
     ) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1155,7 +1177,7 @@ impl WorkDb {
             },
             now,
         )?;
-        if super::kiro_concurrency::is_kiro_credit_rate_text(driver, evidence) {
+        if observe_kiro_concurrency && super::kiro_concurrency::is_kiro_credit_rate_text(driver, evidence) {
             super::kiro_concurrency::observe_in(&tx, execution_id, evidence, now)?;
         }
         let mut pending = PendingEvents::new();
@@ -1176,7 +1198,7 @@ impl WorkDb {
     ) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if super::kiro_concurrency::is_kiro_credit_rate_text(driver, &signal.provider_message) {
+        if super::kiro_concurrency::signals_kiro_concurrency_cap(driver, signal) {
             super::kiro_concurrency::observe_in(&tx, execution_id, &signal.provider_message, now)?;
         }
         record_exhaustion(&tx, driver, execution_id, signal, now)?;
