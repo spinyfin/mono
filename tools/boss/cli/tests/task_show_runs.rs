@@ -513,7 +513,7 @@ async fn handoff_show_and_task_show_surface_background_activity_and_notes() -> R
             [&chore.id],
         )?;
         conn.execute(
-            "INSERT INTO metadata (key, value) VALUES ('bg_coordinator.notes', '- Shared test fixture needs refresh')
+            "INSERT INTO metadata (key, value) VALUES ('bg_coordinator.notes', '- gk_cli_1: Shared test fixture needs refresh')
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [],
         )?;
@@ -523,9 +523,12 @@ async fn handoff_show_and_task_show_surface_background_activity_and_notes() -> R
     let handoff_json = run_boss(engine.socket_str(), &["handoff", "show"])?;
     assert_eq!(handoff_json["handoff"]["body"], "- staging deploy frozen");
     assert_eq!(handoff_json["background_activity"]["authored_by"], "bg_coordinator");
-    assert_eq!(
-        handoff_json["background_activity"]["notes"],
-        "- Shared test fixture needs refresh"
+    let notes = handoff_json["background_activity"]["notes"].as_str().unwrap();
+    let (scratchpad, outcomes) = notes.split_once("\n\n## Engine-recorded event outcomes\n").unwrap();
+    assert_eq!(scratchpad, "- gk_cli_1: Shared test fixture needs refresh");
+    assert!(
+        outcomes.ends_with(&format!("- gk_cli_1 ({}): re_briefed\n", chore.id)),
+        "{notes}"
     );
     assert_eq!(
         handoff_json["background_activity"]["events"].as_array().map(Vec::len),
@@ -557,10 +560,7 @@ async fn handoff_show_and_task_show_surface_background_activity_and_notes() -> R
         task_json["background_activity"]["events"].as_array().map(Vec::len),
         Some(1)
     );
-    assert_eq!(
-        task_json["background_activity"]["notes"],
-        "- Shared test fixture needs refresh"
-    );
+    assert_eq!(task_json["background_activity"]["notes"], notes);
     assert!(!task_json.to_string().contains("bg-secret-token"));
     let task_human = run_boss_human(engine.socket_str(), &["task", "show", &chore.id])?;
     assert!(
