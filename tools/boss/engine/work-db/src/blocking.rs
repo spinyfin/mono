@@ -1200,6 +1200,8 @@ impl WorkDb {
     }
 
     /// Read the current `ci_attempts_used` counter for a work item.
+    /// Superseded revisions without a confirmed fix push refund their charge
+    /// atomically when abandoned; real failed fixes retain theirs.
     /// Defaults to 0 when the row or column is missing (the budget
     /// kicks in only when the parent first enters the CI-failure
     /// flow, so legacy in-flight rows return 0 here).
@@ -2186,6 +2188,9 @@ impl WorkDb {
                 AND status IN ('pending', 'running')",
             params![attempt_id, reason, now, head_sha_after],
         )?;
+        if rows > 0 {
+            crate::ci_superseded_budget::refund_in_tx(&tx, attempt_id)?;
+        }
         let abandoned = finish_attempt_update(tx, rows, attempt_id, query_ci_remediation)?;
         if let Some(attempt) = abandoned.as_ref() {
             log_ci_remediation_abandoned(attempt, reason);

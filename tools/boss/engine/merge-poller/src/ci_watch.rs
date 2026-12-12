@@ -2229,7 +2229,8 @@ pub async fn on_ci_in_flight(
 ///   * Unlike `on_ci_resolved`, we do NOT reset the CI budget counter:
 ///     the run has not passed yet, so a subsequent failure must keep
 ///     consuming the remaining budget. Only a confirmed Clean transition
-///     earns a fresh budget.
+///     earns a fresh budget. An abandoned revision that never pushed refunds
+///     only its own reservation; confirmed fix pushes remain charged.
 ///
 /// `current_head_sha` is the probe's `head_ref_oid` for the current
 /// polling cycle. Pass `None` when the head SHA is unavailable — the

@@ -1848,6 +1848,7 @@ pub(crate) fn copy_revision_produced_commit_onto_ended_attempts(
     let Some(head) = produced_commit.map(str::trim).filter(|h| !h.is_empty()) else {
         return Ok(());
     };
+    crate::ci_superseded_budget::restore_push_in_tx(conn, revision_task_id, head)?;
     for table in ["conflict_resolutions", "ci_remediations"] {
         conn.execute(
             &format!(
