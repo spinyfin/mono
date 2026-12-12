@@ -4,7 +4,7 @@ The Bazel graph in ``argv[1]`` is produced by the
 ``credential_compile_boundary_graph`` genquery in ``core/BUILD.bazel``.  The
 query emits the *full* dependency closure of the runtime and app roots; this
 test deliberately walks only compile attributes (``deps``, ``proc_macro_deps``,
-``srcs``, ``compile_data`` and the inherited ``crate``), never ``data``.
+``srcs``, ``compile_data``, ``crate``, ``crate_root`` and alias ``actual``), never ``data``.
 
 That distinction is load-bearing: app tests legitimately carry ``bossctl`` in
 ``data``, which reaches the native facade, without making native keychain
@@ -12,15 +12,15 @@ source an input of the app test's Rustc action.  Following ``data`` would
 reject a valid graph; ignoring compile attributes would let a fixture alias,
 test dependency, or source glob silently re-expose the native implementation.
 
-For this first credential cut:
+Invariants:
 
 * runtime, its ``runtime_test_support`` fixture, and the runtime unit-test
   crate must be free of ``//tools/boss/keychain``; the native-free
   ``//tools/boss/credential-store`` contract must be present, proving the
   check has teeth;
 * app remains a native consumer, so the app roots must still reach keychain
-  (positive control for the composition path).  The later app-composition
-  cut flips this assertion.
+  (positive control for the composition path). If native construction moves
+  above app, invert this assertion.
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ CONTRACT_SOURCE = "//tools/boss/credential-store:src/lib.rs"
 # Attributes whose labels are inputs to the Rustc action.  ``data`` is
 # deliberately absent: it stages runfiles and does not recompile the crate.
 COMPILE_LIST_ATTRS = ("deps", "proc_macro_deps", "srcs", "compile_data")
-COMPILE_LABEL_ATTRS = ("crate", "crate_root")
+COMPILE_LABEL_ATTRS = ("crate", "crate_root", "actual")
 
 
 def canonical_label(label: str) -> str:
@@ -88,7 +88,9 @@ def is_native(label: str) -> bool:
     # canonical @@rules_rs++crate+... labels). Catch a direct native crate
     # dependency too, not only the repository's keychain wrapper.
     if label.startswith("@") or "++crate+" in label:
-        native_crates = ("keyring", "security-framework", "security_framework")
+        # security-framework also provides TLS certificate verification;
+        # only credential persistence is forbidden by this boundary.
+        native_crates = ("keyring",)
         return any(native in label for native in native_crates)
     return False
 
@@ -273,6 +275,51 @@ def verify_guard() -> None:
     )
     if boundary_violations(data_only):
         raise AssertionError("guard treated a runfiles-only data edge as compile input")
+
+    # Exercise query XML parsing as well as traversal: aliases can hide a
+    # native dependency behind a harmless name, including registry hub aliases.
+    for attribute in (*COMPILE_LIST_ATTRS, *COMPILE_LABEL_ATTRS, "data"):
+        query = ET.Element("query")
+        for name, node in base.items():
+            rule = ET.SubElement(query, "rule", name=name)
+            deps = ET.SubElement(rule, "list", name="deps")
+            for dependency in node["compile"]:
+                ET.SubElement(deps, "label", value=dependency)
+            if name == RUNTIME_ROOTS[0]:
+                if attribute in COMPILE_LABEL_ATTRS:
+                    ET.SubElement(rule, "label", name=attribute, value="//fixture:alias")
+                else:
+                    listing = ET.SubElement(rule, "list", name=attribute)
+                    ET.SubElement(listing, "label", value="//fixture:alias")
+        alias = ET.SubElement(query, "rule", name="//fixture:alias", **{"class": "alias"})
+        ET.SubElement(alias, "label", name="actual", value="@hub//:credentials")
+        hub = ET.SubElement(query, "rule", name="@hub//:credentials", **{"class": "alias"})
+        ET.SubElement(hub, "label", name="actual", value="@@//fixture:library")
+        library = ET.SubElement(query, "rule", name="@@//fixture:library")
+        deps = ET.SubElement(library, "list", name="deps")
+        ET.SubElement(deps, "label", value=NATIVE_PACKAGE + ":keychain")
+        # Certificate verification is permitted even through the same aliases.
+        native_dependency = deps.find("label")
+        assert native_dependency is not None
+        for certificate_label in (
+            "@hub//:security-framework",
+            "@@rules_rs++crate+mono_crates_rs//security-framework-3.7.0:security-framework-3.7.0",
+            "@hub//:security_framework",
+        ):
+            native_dependency.set("value", certificate_label)
+            certificate_errors = boundary_violations(
+                parse_graph(ET.tostring(query, encoding="unicode"))
+            )
+            if certificate_errors:
+                raise AssertionError(f"guard rejected certificate verification: {certificate_errors}")
+        native_dependency.set("value", NATIVE_PACKAGE + ":keychain")
+        errors = boundary_violations(parse_graph(ET.tostring(query, encoding="unicode")))
+        native_errors = [error for error in errors if "runtime compile closure contains native" in error]
+        if attribute == "data":
+            if errors:
+                raise AssertionError(f"guard rejected a data-only alias: {errors}")
+        elif not native_errors:
+            raise AssertionError(f"guard missed native alias through {attribute}: {errors}")
 
 
 def main() -> int:

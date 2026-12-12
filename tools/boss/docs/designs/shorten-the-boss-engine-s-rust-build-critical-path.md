@@ -1,8 +1,8 @@
 # Isolate native credentials to shorten the Boss Rust build path
 
 - Date: 2026-12-02; GitHub storage-boundary implementation recorded 2026-12-11.
-- Status: GitHub storage boundary implemented against main `65e6bdc5f0dc`. Elapsed-time claims remain CI measurements, not design-time results.
-- Source snapshot: `ac975404b35a`; historical census: `64070cc858e7` from Buildkite 30812; implementation base: `65e6bdc5f0dc`.
+- Status: GitHub storage boundary implemented against main `2bf98e9b3457`. Elapsed-time claims remain CI measurements, not design-time results.
+- Source snapshot: `ac975404b35a`; historical census: `64070cc858e7` from Buildkite 30812; implementation base: `2bf98e9b3457`.
 - Evidence: 100 merged PRs, 310 completed branch CI jobs, their uploaded execution logs, and the Rust module and Bazel dependency graphs.
 - Related: [app/runtime extraction](https://github.com/spinyfin/mono/pull/3448), [native test sharding](../../../../docs/investigations/rust-test-sharding-engine-lib-test.md), [cache investigation](../../../../docs/investigations/nativelink-action-cache-hit-rate-2026-11-23.md).
 
@@ -258,11 +258,11 @@ The first PR has a partial graph gate; it cannot certify the second PR's propert
 
 ### GitHub storage boundary — implementation record
 
-Implemented against main `65e6bdc5f0dc`. Native keychain construction for GitHub OAuth now lives in the app composition root. `github_tracker`, runtime, `runtime_test_support`, and `engine_lib_test` compile against `tools/boss/credential-store` only. Storage coordinates, JSON token records, `gh` fallback, disconnect deletion, and error-message prefixes are unchanged. There is no process-global provider.
+Implemented against main `2bf98e9b3457`. Native keychain construction for GitHub OAuth now lives in the app composition root. `github_tracker`, runtime, `runtime_test_support`, and `engine_lib_test` compile against `tools/boss/credential-store` only. Storage coordinates, JSON token records, `gh` fallback, disconnect deletion, and error-message prefixes are unchanged. There is no process-global provider.
 
-The persistent guard is `//tools/boss/engine/core:credential_compile_boundary_test`. It walks compile attributes of the declared genquery graph (`deps`, `proc_macro_deps`, `srcs`, `compile_data`, `crate`) and ignores `data`, so a runfiles-only `bossctl` edge cannot masquerade as a compile-input regression. App is the positive control: it must still reach `//tools/boss/keychain`.
+The persistent guard is `//tools/boss/engine/core:credential_compile_boundary_test`. It walks compile attributes of the declared genquery graph (`deps`, `proc_macro_deps`, `srcs`, `compile_data`, `crate`, `crate_root`, `actual`) and ignores `data`, so a runfiles-only `bossctl` edge cannot masquerade as a compile-input regression. App is the positive control: it must still reach `//tools/boss/keychain`.
 
-Configured `aquery` of the Darwin `fastbuild` Rustc actions on this checkout (`65e6bdc5f0dc` plus the GitHub storage-boundary change):
+Configured `aquery` of the Darwin `fastbuild` Rustc actions previously inspected on main `65e6bdc5f0dc` plus the GitHub storage-boundary change (structural evidence, not a CI cache measurement):
 
 | Rustc action                             | `credential-store` rlib | `keychain` rlib | `keyring` crate |
 | ---------------------------------------- | ----------------------- | --------------- | --------------- |
@@ -272,7 +272,20 @@ Configured `aquery` of the Darwin `fastbuild` Rustc actions on this checkout (`6
 | `github_tracker` / `github_tracker_test` | present                 | absent          | absent          |
 | `app:app` / `app:app_test`               | present                 | present         | present         |
 
-That is the first-cut structural result: a native-only edit still invalidates app, and no longer invalidates runtime, its fixture, or its unit-test binary. The implementing change's own bazel-build-test job (Buildkite [35083](https://buildkite.com/flunge/mono/builds/35083)) finished in 18 minutes 1 second. That job is expected to recompile runtime because it also edits `github_tracker`; it is not the native-only leaf-edit forecast of about 139 s → 115–130 s against [30407](https://buildkite.com/flunge/mono/builds/30407). The second cut is what removes app from the invalidation set.
+The action-input inspection supports the expected boundary: a native-only edit should still invalidate app while leaving runtime, its fixture, and its unit-test binary unaffected. It does not demonstrate cache outcomes or elapsed-time savings.
+
+Implementation CI attempts (both change `github_tracker`, so both can recompile runtime):
+
+| Build                                                   | Head           | bazel-build-test full job | Interpretation                                                  |
+| ------------------------------------------------------- | -------------- | ------------------------- | --------------------------------------------------------------- |
+| [35083](https://buildkite.com/flunge/mono/builds/35083) | `e997247c2445` | 18m01s                    | Implementation attempt; not a native-only experiment            |
+| [35137](https://buildkite.com/flunge/mono/builds/35137) | `39300cad5bff` | 19m18s                    | Subsequent implementation attempt; not a native-only experiment |
+
+The revision merge base is `2bf98e9b3457fa1bdaad835eeae44f507caeeec6`. The aquery above predates that rebase. Following alias `actual` edges in the persistent guard exposes `reqwest → rustls-platform-verifier → security-framework` in both runtime and github_tracker. The guard permits this TLS certificate-verification path while forbidding keychain and keyring credential storage, including through aliases. This narrower boundary was approved by the repo owner on 2026-12-12; existing macOS certificate trust behavior is preserved. The table does not establish the absence of all transitive platform frameworks.
+
+**Measurement deferred, explicitly recorded:** the native-only baseline/leaf-edit CI experiment is recorded as deferred scope for review finding C1 on [PR #4709](https://github.com/spinyfin/mono/pull/4709). The revision is restricted to updating that PR and cannot create the separate stacked PR requested for the experiment. After the boundary merges, a separate ordinary-CI PR containing only a behavior-preserving comment edit in `tools/boss/keychain/src/lib.rs` can isolate the effect. This measurement is incomplete, and the approximately 139 s → 115–130 s forecast against [30407](https://buildkite.com/flunge/mono/builds/30407) remains unverified; neither implementation duration is evidence for that forecast.
+
+The outstanding experiment must record the baseline, base and head SHAs; every build attempt; runtime, runtime_test_support and engine_lib_test Rustc action digests and cache/runner outcomes; app as the positive control; build/test critical paths; and full-job duration against the forecast, with unchanged cache settings. No qualifying baseline/leaf-edit pair or action-digest comparison has yet been collected.
 
 ## Risks / open questions
 

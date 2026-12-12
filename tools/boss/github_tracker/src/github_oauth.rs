@@ -999,7 +999,7 @@ pub enum TokenStoreError {
 /// The store is the lower-level [`CredentialStore`] contract; native
 /// construction (macOS Data Protection Keychain vs. dev-build file fallback vs.
 /// plain `keyring` elsewhere) lives in the app composition root. Production
-/// code constructs this with [`KeychainTokenStore::new`]; tests supply a
+/// code shares the native store with [`KeychainTokenStore::from_shared`]; tests supply a
 /// [`FakeStore`] via [`KeychainTokenStore::with_backend`].
 pub struct KeychainTokenStore {
     inner: Arc<dyn CredentialStore>,

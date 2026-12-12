@@ -363,15 +363,15 @@ impl KeychainStore {
 
 impl CredentialStore for KeychainStore {
     fn get_raw(&self) -> Result<Option<String>, CredentialStoreError> {
-        self.backend.get_raw()
+        KeychainStore::get_raw(self)
     }
 
     fn set_raw(&self, value: &str) -> Result<(), CredentialStoreError> {
-        self.backend.set_raw(value)
+        KeychainStore::set_raw(self, value)
     }
 
     fn delete_raw(&self) -> Result<(), CredentialStoreError> {
-        self.backend.delete_raw()
+        KeychainStore::delete_raw(self)
     }
 }
 

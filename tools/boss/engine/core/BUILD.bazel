@@ -1167,8 +1167,8 @@ sh_test(
 # ── Native credential compile-input boundary ────────────────────────────────
 #
 # The GitHub tracker and runtime consume the lower-level credential-store
-# contract. Native keychain construction belongs to the app composition root
-# for this first cut, so runtime, its test-support fixture, its unit-test
+# contract. Native keychain construction belongs to the app composition root,
+# so runtime, its test-support fixture, its unit-test
 # binary, and the tracker must not see //tools/boss/keychain in any compile
 # attribute. App must still reach it: that positive control proves native
 # construction remains exercised rather than silently dropping credential

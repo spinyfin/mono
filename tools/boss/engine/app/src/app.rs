@@ -69,13 +69,12 @@ use tokio::time::{Duration, timeout};
 /// the claim sweep can reconcile it.
 const PANE_RELEASE_ACK_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Builds the GitHub OAuth token store over the native OS credential store.
+/// Builds the native OS credential store shared by GitHub OAuth consumers.
 ///
 /// Native keychain construction lives in the app composition root so the
 /// runtime's GitHub tracker depends only on the `credential-store` contract.
-/// App remains a native consumer for this cut.
-fn native_github_oauth_token_store() -> KeychainTokenStore {
-    KeychainTokenStore::new(boss_keychain::KeychainStore::new(
+fn native_github_credential_store() -> Arc<boss_keychain::KeychainStore> {
+    Arc::new(boss_keychain::KeychainStore::new(
         KEYCHAIN_SERVICE,
         KEYCHAIN_ACCOUNT,
         FILE_FALLBACK_NAME,
@@ -1530,9 +1529,10 @@ impl ServerState {
         // GitHub OAuth device-flow controller (single per-host: github.com).
         // Backed by the OS keychain; the forwarder spawned in `serve` restores
         // any persisted token at boot and pushes state transitions to the app.
+        let github_credential_store = native_github_credential_store();
         let (github_auth_controller, _github_auth_rx) = GitHubAuthController::with_store(
             DeviceFlow::production(github_auth::github_oauth_http_client()),
-            Arc::new(native_github_oauth_token_store()),
+            Arc::new(KeychainTokenStore::from_shared(github_credential_store.clone())),
         );
         let github_auth_for_state = Arc::new(github_auth_controller);
 
@@ -1567,8 +1567,8 @@ impl ServerState {
         let tracker_credential_resolver: Arc<
             dyn boss_engine_runtime::external_tracker::credentials::TrackerCredentialResolver,
         > = Arc::new(
-            boss_engine_runtime::external_tracker::credentials::KeychainOAuthResolver::new(
-                native_github_oauth_token_store(),
+            boss_engine_runtime::external_tracker::credentials::KeychainOAuthResolver::from_credential_store(
+                github_credential_store,
             ),
         );
         let ci_probe: Arc<dyn MergeProbe> = merge_probe_override.unwrap_or_else(|| Arc::new(CommandMergeProbe::new()));
