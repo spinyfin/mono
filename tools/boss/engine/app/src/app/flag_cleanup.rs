@@ -13,7 +13,7 @@ struct Target {
 }
 
 impl Target {
-    fn resolve(name: &str) -> anyhow::Result<Self> {
+    fn resolve(name: &str, flags: &FeatureFlagsStore) -> anyhow::Result<Self> {
         if name == APP_STALL_FLAG {
             return Ok(Self {
                 name: name.into(),
@@ -22,12 +22,14 @@ impl Target {
                 experiment: None,
             });
         }
-        let experiment = boss_feature_flags::EXPERIMENT_REGISTRY
+        let experiment = flags
+            .experiment_specs()
             .iter()
             .find(|spec| spec.key == name || (spec.splits && ab_split_flag_name(spec.key) == name))
             .copied();
         let name = experiment.map_or(name, |spec| spec.key);
-        let spec = boss_feature_flags::REGISTRY
+        let spec = flags
+            .flag_specs()
             .iter()
             .find(|spec| spec.name == name)
             .ok_or_else(|| anyhow::anyhow!("Unknown flag: {name}"))?;
@@ -156,10 +158,13 @@ fn prepare(ctx: &Dispatch, name: &str, keep: Option<bool>, local: Option<bool>) 
             .is_enabled("coordinator.direct_developer_mode"),
         "Flag cleanup is available only in Direct Boss developer mode"
     );
-    let target = Target::resolve(name)?;
+    let target = Target::resolve(name, &ctx.server_state.feature_flags)?;
     let (mut current_state, mut suggested_enabled) = target.state(&ctx.server_state.feature_flags, local)?;
     if suggested_enabled == Some(true)
-        && boss_feature_flags::REGISTRY
+        && ctx
+            .server_state
+            .feature_flags
+            .flag_specs()
             .iter()
             .find(|spec| spec.name == target.name)
             .and_then(|spec| spec.capability_id)

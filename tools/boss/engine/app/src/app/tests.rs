@@ -55,6 +55,16 @@ pub(super) fn test_server_state() -> (Arc<ServerState>, tempfile::TempDir) {
     test_server_state_with_overrides(ServerStateOverrides::default())
 }
 
+pub(super) fn test_server_state_with_flag_registries(
+    flags: Vec<boss_feature_flags::FeatureFlagSpec>,
+    experiments: Vec<boss_feature_flags::ExperimentSpec>,
+) -> (Arc<ServerState>, tempfile::TempDir) {
+    test_server_state_with_overrides(ServerStateOverrides {
+        feature_flag_registries: Some((flags, experiments)),
+        ..Default::default()
+    })
+}
+
 pub(super) fn test_server_state_with_overrides(
     mut overrides: ServerStateOverrides,
 ) -> (Arc<ServerState>, tempfile::TempDir) {

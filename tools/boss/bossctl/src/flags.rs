@@ -272,17 +272,39 @@ mod tests {
     use std::sync::Arc;
 
     use boss_engine::feature_flags::FeatureFlagsStore;
+    use boss_engine::feature_flags::test_support::{self, experiment};
     use boss_protocol::{FrontendEventEnvelope, FrontendRequestEnvelope};
     use clap::Parser;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     use super::*;
 
+    const LOCAL_EXPERIMENT: &str = "local_experiment";
+    const LOCAL_EXPERIMENT_SPLIT: &str = "local_experiment_ab_split";
+
     /// Serve the three flag RPCs from a real [`FeatureFlagsStore`], the way
     /// the engine does, and return it so a test can read it as the engine's
     /// own consumers do.
     fn spawn_engine(dir: &tempfile::TempDir) -> (Option<String>, Arc<FeatureFlagsStore>) {
-        let store = Arc::new(FeatureFlagsStore::new(dir.path().join("feature-flags.toml")));
+        spawn_engine_store(dir, FeatureFlagsStore::new(dir.path().join("feature-flags.toml")))
+    }
+
+    fn spawn_local_engine(dir: &tempfile::TempDir) -> (Option<String>, Arc<FeatureFlagsStore>) {
+        spawn_engine_store(
+            dir,
+            FeatureFlagsStore::with_registries(
+                dir.path().join("feature-flags.toml"),
+                test_support::splitting_experiment_flags(LOCAL_EXPERIMENT, LOCAL_EXPERIMENT_SPLIT),
+                vec![experiment(LOCAL_EXPERIMENT, None)],
+            ),
+        )
+    }
+
+    fn spawn_engine_store(
+        dir: &tempfile::TempDir,
+        store: FeatureFlagsStore,
+    ) -> (Option<String>, Arc<FeatureFlagsStore>) {
+        let store = Arc::new(store);
         store.load().unwrap();
         let socket = dir.path().join("flags.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -436,22 +458,22 @@ mod tests {
     #[tokio::test]
     async fn set_is_read_back_by_the_engine_store_and_moves_the_experiment_state() {
         let dir = tempfile::tempdir().unwrap();
-        let (socket, store) = spawn_engine(&dir);
+        let (socket, store) = spawn_local_engine(&dir);
 
         run(
             &socket,
             false,
             FlagsAction::Set {
-                key: "blocking_waits".into(),
+                key: LOCAL_EXPERIMENT.into(),
                 value: true,
             },
         )
         .await
         .unwrap();
         // The engine's own reader — what consumers of the flag call.
-        assert!(store.is_enabled("blocking_waits"));
+        assert!(store.is_enabled(LOCAL_EXPERIMENT));
         assert_eq!(
-            store.experiment_state("blocking_waits"),
+            store.experiment_state(LOCAL_EXPERIMENT),
             boss_engine::feature_flags::ExperimentState::Split
         );
 
@@ -459,22 +481,22 @@ mod tests {
             &socket,
             false,
             FlagsAction::Set {
-                key: "blocking_waits_ab_split".into(),
+                key: LOCAL_EXPERIMENT_SPLIT.into(),
                 value: false,
             },
         )
         .await
         .unwrap();
         assert_eq!(
-            store.experiment_state("blocking_waits"),
+            store.experiment_state(LOCAL_EXPERIMENT),
             boss_engine::feature_flags::ExperimentState::All
         );
 
         // A fresh store on the same file (the engine after a restart) agrees.
-        let reloaded = FeatureFlagsStore::new(store.path().to_owned());
+        let reloaded = store.with_path(store.path().to_owned());
         reloaded.load().unwrap();
-        assert!(reloaded.is_enabled("blocking_waits"));
-        assert!(!reloaded.is_enabled("blocking_waits_ab_split"));
+        assert!(reloaded.is_enabled(LOCAL_EXPERIMENT));
+        assert!(!reloaded.is_enabled(LOCAL_EXPERIMENT_SPLIT));
 
         // `unset` hands the split flag back to its default (on) and the
         // experiment returns to a half-and-half split.
@@ -482,15 +504,15 @@ mod tests {
             &socket,
             false,
             FlagsAction::Unset {
-                key: "blocking_waits_ab_split".into(),
+                key: LOCAL_EXPERIMENT_SPLIT.into(),
             },
         )
         .await
         .unwrap();
-        assert!(store.is_enabled("blocking_waits_ab_split"));
-        assert_eq!(store.is_overridden("blocking_waits_ab_split"), Some(false));
+        assert!(store.is_enabled(LOCAL_EXPERIMENT_SPLIT));
+        assert_eq!(store.is_overridden(LOCAL_EXPERIMENT_SPLIT), Some(false));
         assert_eq!(
-            store.experiment_state("blocking_waits"),
+            store.experiment_state(LOCAL_EXPERIMENT),
             boss_engine::feature_flags::ExperimentState::Split
         );
     }
@@ -498,10 +520,10 @@ mod tests {
     #[tokio::test]
     async fn set_refuses_an_unknown_key_without_writing_anything() {
         let dir = tempfile::tempdir().unwrap();
-        let (socket, store) = spawn_engine(&dir);
+        let (socket, store) = spawn_local_engine(&dir);
         for action in [
             FlagsAction::Set {
-                key: "blocking_waits_ab_spit".into(),
+                key: "local_experiment_ab_spit".into(),
                 value: true,
             },
             FlagsAction::Unset {
@@ -517,7 +539,7 @@ mod tests {
             &socket,
             false,
             FlagsAction::Set {
-                key: "blocking_waits_ab".into(),
+                key: "local_experiment_ab".into(),
                 value: true,
             },
         )
@@ -525,7 +547,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(
-            err.contains("did you mean:") && err.contains("blocking_waits_ab_split"),
+            err.contains("did you mean:") && err.contains(LOCAL_EXPERIMENT_SPLIT),
             "{err}"
         );
     }
@@ -533,42 +555,37 @@ mod tests {
     #[test]
     fn change_output_names_the_transition_and_the_experiment_state() {
         let flags = |enabled: bool, overridden: bool| -> Vec<FeatureFlagSnapshot> {
-            [
-                "token_experiments",
-                "claude_lean_environment_v2",
-                "claude_lean_environment_v2_ab_split",
-            ]
-            .iter()
-            .map(|name| FeatureFlagSnapshot {
-                name: (*name).to_owned(),
-                description: String::new(),
-                category: "experiments".to_owned(),
-                default_enabled: *name != "claude_lean_environment_v2",
-                enabled: if *name == "claude_lean_environment_v2" {
-                    enabled
-                } else {
-                    true
-                },
-                capability_present: None,
-                overridden: overridden && *name == "claude_lean_environment_v2",
-            })
-            .collect()
+            ["token_experiments", LOCAL_EXPERIMENT, LOCAL_EXPERIMENT_SPLIT]
+                .iter()
+                .map(|name| FeatureFlagSnapshot {
+                    name: (*name).to_owned(),
+                    description: String::new(),
+                    category: "experiments".to_owned(),
+                    default_enabled: *name != LOCAL_EXPERIMENT,
+                    enabled: if *name == LOCAL_EXPERIMENT { enabled } else { true },
+                    capability_present: None,
+                    overridden: overridden && *name == LOCAL_EXPERIMENT,
+                })
+                .collect()
         };
         let before = flags(false, false).remove(1);
         let after_flags = flags(true, true);
         let after = FlagsSnapshot {
-            experiments: fallback_experiment_entries(&after_flags),
+            experiments: vec![
+                ExperimentListEntry::builder()
+                    .key(LOCAL_EXPERIMENT)
+                    .state("split")
+                    .splits(true)
+                    .build(),
+            ],
             flags: after_flags,
         };
         let text = render_change(&before, &after, false).unwrap();
         assert!(
-            text.contains("claude_lean_environment_v2: off -> on (default off, set)"),
+            text.contains("local_experiment: off -> on (default off, set)"),
             "{text}"
         );
-        assert!(
-            text.contains("experiment claude_lean_environment_v2 is now: split"),
-            "{text}"
-        );
+        assert!(text.contains("experiment local_experiment is now: split"), "{text}");
         let value: serde_json::Value = serde_json::from_str(&render_change(&before, &after, true).unwrap()).unwrap();
         assert_eq!(value["previous"], false);
         assert_eq!(value["enabled"], true);
@@ -581,7 +598,7 @@ mod tests {
     fn list_reuses_cost_experiment_state_wording() {
         let snapshot = FlagsSnapshot {
             flags: vec![FeatureFlagSnapshot {
-                name: "blocking_waits".into(),
+                name: LOCAL_EXPERIMENT.into(),
                 description: String::new(),
                 category: EXPERIMENT_FLAG_CATEGORY.into(),
                 default_enabled: false,
@@ -591,7 +608,7 @@ mod tests {
             }],
             experiments: vec![
                 ExperimentListEntry::builder()
-                    .key("blocking_waits")
+                    .key(LOCAL_EXPERIMENT)
                     .state("waiting")
                     .splits(true)
                     .waiting_on(vec!["prereq_flag".into()])

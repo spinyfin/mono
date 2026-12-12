@@ -656,6 +656,12 @@ struct ServerStateOverrides {
     skip_hub_installation: bool,
     /// Fake utility-model provider. `None` uses `cfg.utility_model()`.
     utility_model: Option<Arc<dyn boss_engine_utility_model::UtilityModel>>,
+    /// Local flag and experiment registries for tests that must not borrow
+    /// production entries as fixtures. `None` uses the compiled-in registries.
+    feature_flag_registries: Option<(
+        Vec<boss_feature_flags::FeatureFlagSpec>,
+        Vec<boss_feature_flags::ExperimentSpec>,
+    )>,
 }
 
 #[derive(bon::Builder)]
@@ -1261,6 +1267,7 @@ impl ServerState {
             coordinator_working_directory: coordinator_working_directory_override,
             skip_hub_installation,
             utility_model: utility_model_override,
+            feature_flag_registries: feature_flag_registries_override,
         } = overrides;
         // Constructed here (rather than left to `ServerState::builder`'s
         // default) so it can be injected into `work_db` via
@@ -1442,9 +1449,13 @@ impl ServerState {
         // Load the feature-flags store from disk. A missing or unreadable file is
         // logged but does not block startup: flags fall back to registry defaults,
         // as on a fresh install. Persist failures in `set` are caught by the RPC handler.
-        let feature_flags = Arc::new(boss_feature_flags::FeatureFlagsStore::new(
-            boss_feature_flags::FeatureFlagsStore::default_path(&state_root),
-        ));
+        let flags_path = boss_feature_flags::FeatureFlagsStore::default_path(&state_root);
+        let feature_flags = Arc::new(match feature_flag_registries_override {
+            Some((flags, experiments)) => {
+                boss_feature_flags::FeatureFlagsStore::with_registries(flags_path, flags, experiments)
+            }
+            None => boss_feature_flags::FeatureFlagsStore::new(flags_path),
+        });
         if let Err(err) = feature_flags.load() {
             tracing::warn!(
                 ?err,

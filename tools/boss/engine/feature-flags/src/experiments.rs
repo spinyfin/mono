@@ -801,13 +801,13 @@ impl<K: Into<String>> FromIterator<(K, ExperimentArm)> for ExperimentArmSet {
 impl FeatureFlagsStore {
     /// What `key` is doing right now, from the live flag values.
     pub fn experiment_state(&self, key: &str) -> ExperimentState {
-        experiment_state(&EXPERIMENT_REGISTRY, key, &|name| self.is_enabled(name))
+        experiment_state(self.experiment_specs(), key, &|name| self.is_enabled(name))
     }
 
     /// Every registered experiment and where it stands right now, from the
     /// live flag values.
     pub fn list_experiments(&self) -> Vec<ExperimentListing> {
-        list_experiments(&EXPERIMENT_REGISTRY, &|name| self.is_enabled(name))
+        list_experiments(self.experiment_specs(), &|name| self.is_enabled(name))
     }
 
     /// Whether a family whose bucket for `key` is `bucket` is treated by `key`
@@ -822,7 +822,7 @@ impl FeatureFlagsStore {
     /// The arm set a family launches under right now, without filtering by
     /// driver. `bucket_for_key` is the family's bucket for one experiment key.
     pub fn resolve_experiment_arms(&self, bucket_for_key: impl Fn(&str) -> u8) -> ExperimentArmSet {
-        resolve_arms(&EXPERIMENT_REGISTRY, &|name| self.is_enabled(name), &bucket_for_key)
+        resolve_arms(self.experiment_specs(), &|name| self.is_enabled(name), &bucket_for_key)
     }
 
     /// The arm set a family whose first launch runs on `driver` launches under
@@ -835,7 +835,7 @@ impl FeatureFlagsStore {
         bucket_for_key: impl Fn(&str) -> u8,
     ) -> ExperimentArmSet {
         resolve_arms_for_driver(
-            &EXPERIMENT_REGISTRY,
+            self.experiment_specs(),
             Some(driver),
             &|name| self.is_enabled(name),
             &bucket_for_key,
@@ -846,7 +846,7 @@ impl FeatureFlagsStore {
     /// Coordinator-lane experiments only; all-or-nothing (treatment or off).
     /// See [`resolve_coordinator_arms`].
     pub fn resolve_coordinator_experiment_arms(&self) -> ExperimentArmSet {
-        resolve_coordinator_arms(&EXPERIMENT_REGISTRY, &|name| self.is_enabled(name))
+        resolve_coordinator_arms(self.experiment_specs(), &|name| self.is_enabled(name))
     }
 
     /// Rewrite every key of `arms` whose experiment is not running now to
