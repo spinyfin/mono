@@ -692,6 +692,15 @@ impl WorkDb {
         Ok(recorded)
     }
 
+    /// Update protection shared by live wait holders without creating a new generation.
+    pub fn update_declared_wait_deadline(&self, wait_id: &str, deadline: i64, granted_secs: u64) -> Result<()> {
+        self.connect()?.execute(
+            "UPDATE execution_declared_waits SET expires_at = ?2, granted_secs = ?3 WHERE id = ?1 AND state = 'active'",
+            params![wait_id, deadline, granted_secs],
+        )?;
+        Ok(())
+    }
+
     /// Atomically transition one durable wait from `active` to `expired` if its
     /// deadline has been reached at `observed_at` and its execution did not
     /// already terminate before the deadline. Idempotent across repeated polls

@@ -501,6 +501,7 @@ fn is_priority_event(payload: &FrontendEvent) -> bool {
 #[derive(Default)]
 struct SinkWakers {
     writer: Notify,
+    closed: Notify,
     drained: Notify,
 }
 
@@ -665,7 +666,9 @@ impl SessionSink {
     /// disconnect, writer failure, or an explicit shutdown).
     pub(super) async fn closed(&self) {
         loop {
-            let notified = self.wakers.writer.notified();
+            let notified = self.wakers.closed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.is_closed() {
                 return;
             }
@@ -679,6 +682,7 @@ impl SessionSink {
             q.closed = true;
         }
         self.wakers.writer.notify_one();
+        self.wakers.closed.notify_waiters();
     }
 
     /// Record `reason` unless an earlier shutdown already did.

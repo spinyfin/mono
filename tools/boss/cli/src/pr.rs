@@ -145,9 +145,10 @@ async fn run_pr_checks_command(ctx: &RunContext, args: PrChecksArgs) -> Result<(
                 PrChecksOutcome::Error => Err(CliError::application(
                     checks.error.unwrap_or_else(|| "CI observation error".to_owned()),
                 )),
-                PrChecksOutcome::NoData => Err(CliError::application(
-                    "no complete CI observation for the announced head yet — pass --wait to hold until it settles",
-                )),
+                PrChecksOutcome::NoData => Err(CliError::application(checks.error.unwrap_or_else(|| {
+                    "no complete CI observation for the announced head yet — pass --wait to hold until it settles"
+                        .to_owned()
+                }))),
                 PrChecksOutcome::NoPr => Err(CliError::application("no PR bound to this work item yet")),
                 PrChecksOutcome::Pending => Err(CliError::application("CI is still pending")),
             }

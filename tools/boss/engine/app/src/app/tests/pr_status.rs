@@ -1168,6 +1168,7 @@ async fn checks_snapshot_of_incomplete_or_error_is_explicit() {
 #[tokio::test]
 async fn checks_wait_times_out_without_data() {
     let fx = PrFixture::new();
+    fx.server_state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD);
     let view = checks_view(
         tokio::time::timeout(
             tokio::time::Duration::from_secs(5),
@@ -1490,12 +1491,12 @@ async fn checks_snapshot_waits_briefly_for_the_first_announced_reading() {
 }
 
 #[tokio::test]
-async fn checks_wait_without_announced_head_times_out_even_if_a_probe_lands() {
+async fn checks_wait_without_announced_head_explains_how_to_publish() {
     let fx = PrFixture::new();
     let waiter = tokio::spawn({
         let state = fx.server_state.clone();
         let execution_id = fx.execution_id.clone();
-        async move { call_checks(&state, Some(self_pid()), &execution_id, true, Some(1)).await }
+        async move { call_checks(&state, Some(self_pid()), &execution_id, true, Some(120)).await }
     });
     wait_until_declared(&fx.server_state, &fx.execution_id).await;
     if let Some(fetch) = fx.server_state.ci_observations.claim(&fx.pr_url) {
@@ -1512,7 +1513,14 @@ async fn checks_wait_without_announced_head_times_out_even_if_a_probe_lands() {
             .expect("timeout path must finish")
             .unwrap(),
     );
-    assert_eq!(view.outcome, PrChecksOutcome::Timeout);
+    assert_eq!(view.outcome, PrChecksOutcome::NoData);
+    assert!(view.error.as_deref().unwrap().contains("cube pr update"));
+    assert!(
+        fx.server_state
+            .wait_registry
+            .active(&fx.execution_id, boss_engine_utils::epoch_time::now_epoch_secs())
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -1611,4 +1619,129 @@ async fn peer_disconnect_during_pr_checks_wait_clears_the_nudge_hold() {
         fx.server_state.wait_registry.active(&fx.execution_id, now).is_none(),
         "disconnect must release the CI wait hold"
     );
+}
+
+#[tokio::test]
+async fn checks_wait_reads_terminal_pr_observations() {
+    for state in [PrLifecycleState::Merged, PrLifecycleState::ClosedUnmerged] {
+        let fx = PrFixture::new();
+        fx.server_state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD);
+        let waiter = tokio::spawn({
+            let server = fx.server_state.clone();
+            let execution = fx.execution_id.clone();
+            async move { call_checks(&server, Some(self_pid()), &execution, true, Some(120)).await }
+        });
+        wait_until_declared(&fx.server_state, &fx.execution_id).await;
+        let mut probe = settled_probe(
+            &fx.pr_url,
+            CHECKS_HEAD,
+            OpenPrCiStatus::Clean,
+            vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::Pass, true)],
+        );
+        probe.state = state;
+        publish_for(&fx.server_state, &fx.pr_url, probe);
+        let view = checks_view(
+            tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+                .await
+                .expect("terminal probe must wake the waiter")
+                .unwrap(),
+        );
+        assert_eq!(view.outcome, PrChecksOutcome::Pass);
+    }
+}
+
+#[tokio::test]
+async fn ending_an_extended_ci_wait_restores_the_durable_original_deadline() {
+    let fx = PrFixture::new();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let original = fx
+        .server_state
+        .wait_registry
+        .declare(&fx.execution_id, "short job".into(), None, 60, now)
+        .unwrap();
+    let waiter = tokio::spawn({
+        let state = fx.server_state.clone();
+        let execution = fx.execution_id.clone();
+        async move { call_checks(&state, Some(self_pid()), &execution, true, Some(120)).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if fx
+                .server_state
+                .wait_registry
+                .active(&fx.execution_id, now)
+                .unwrap()
+                .holders
+                == 2
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let durable_deadline = || {
+        fx.server_state
+            .work_db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT expires_at FROM execution_declared_waits WHERE id = ?1",
+                rusqlite::params![original.wait_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert!(durable_deadline() >= now + 120);
+    waiter.abort();
+    let _ = waiter.await;
+    assert_eq!(durable_deadline(), original.expires_at_epoch);
+    assert_eq!(
+        fx.server_state
+            .wait_registry
+            .active(&fx.execution_id, now)
+            .unwrap()
+            .expires_at_epoch,
+        original.expires_at_epoch
+    );
+    assert_eq!(fx.server_state.wait_registry.total_granted_secs(&fx.execution_id), 60);
+}
+
+#[tokio::test]
+async fn closure_waiters_do_not_consume_writer_wakeups() {
+    use std::future::Future;
+    let sink = make_session_sink();
+    let a = sink.closed();
+    let b = sink.closed();
+    let writer = async {
+        let next = sink.next();
+        tokio::pin!(next);
+        std::future::poll_fn(|cx| {
+            assert!(next.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        sink.enqueue(FrontendEventEnvelope::response(
+            "delivered",
+            FrontendEvent::PrChecksResult {
+                checks: PrChecksView::builder().outcome(PrChecksOutcome::Pending).build(),
+            },
+        ));
+        assert_eq!(next.await.unwrap().request_id.as_deref(), Some("delivered"));
+        let next = sink.next();
+        tokio::pin!(next);
+        std::future::poll_fn(|cx| {
+            assert!(next.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        sink.close();
+        assert!(next.await.is_none());
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(a, b, writer);
+    })
+    .await
+    .expect("all closure listeners and the writer must finish");
 }

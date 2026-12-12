@@ -589,14 +589,14 @@ struct DeclaredWaitGuard {
     registry: Arc<boss_engine_completion::wait_registry::WaitRegistry>,
     server_state: Arc<ServerState>,
     execution_id: String,
-    generation: u64,
+    holder_id: u64,
 }
 
 impl Drop for DeclaredWaitGuard {
     fn drop(&mut self) {
         self.registry.release(
             &self.execution_id,
-            self.generation,
+            self.holder_id,
             boss_engine_utils::epoch_time::now_epoch_secs(),
             "pr_checks_wait_ended",
         );
@@ -703,18 +703,20 @@ pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
     };
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let unknown_head_deadline =
+        tokio::time::Instant::now() + Duration::from_secs(3).min(Duration::from_secs(timeout_secs));
     let mut last_view: Option<PrChecksView> = None;
     loop {
         let announced = server_state.ci_observations.announced_head(&pr_url);
         match announced.as_deref() {
             None => {
-                if !waiting {
+                if !waiting || tokio::time::Instant::now() >= unknown_head_deadline {
                     drop(wait_guard);
                     return send_response(
                         &sink,
                         &request_id,
                         FrontendEvent::PrChecksResult {
-                            checks: no_data_view(&pr_url),
+                            checks: unknown_head_view(&pr_url),
                         },
                     );
                 }
@@ -744,7 +746,12 @@ pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
             },
         }
 
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let next_deadline = if announced.is_none() {
+            deadline.min(unknown_head_deadline)
+        } else {
+            deadline
+        };
+        let remaining = next_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             drop(wait_guard);
             return send_response(
@@ -783,6 +790,7 @@ pub(super) async fn handle_get_pr_checks(ctx: Dispatch, req: FrontendRequest) {
                 );
             }
             _ = tokio::time::sleep(remaining) => {
+                if announced.is_none() { continue; }
                 drop(wait_guard);
                 return send_response(
                     &sink,
@@ -833,7 +841,7 @@ fn declare_pr_checks_wait(
                 registry: server_state.wait_registry.clone(),
                 server_state,
                 execution_id: execution_id.to_owned(),
-                generation: record.generation,
+                holder_id: record.holder_id,
             })
         }
         Err(err) => {
@@ -925,6 +933,14 @@ fn completeness_reason(completeness: &CiCompleteness) -> Option<String> {
         CiCompleteness::Incomplete { reason } => Some(reason.clone()),
         _ => None,
     }
+}
+
+fn unknown_head_view(pr_url: &str) -> PrChecksView {
+    PrChecksView::builder()
+        .outcome(PrChecksOutcome::NoData)
+        .error("The latest pushed PR head is unknown. Publish with cube pr update or cube pr push, then retry.")
+        .pr_url(pr_url)
+        .build()
 }
 
 fn no_data_view(pr_url: &str) -> PrChecksView {

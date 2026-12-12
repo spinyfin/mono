@@ -77,6 +77,9 @@ pub struct WaitRecord {
     /// decrements and only clears the wait at 0.
     #[builder(default = 1)]
     pub holders: u32,
+    /// Identity of the individual holder returned to its caller.
+    #[builder(default)]
+    pub holder_id: u64,
     /// When true, [`WaitRegistry::release`] refunds unused remaining seconds.
     #[builder(default)]
     pub refund_unused: bool,
@@ -123,10 +126,13 @@ impl std::fmt::Display for WaitDeclareError {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, bon::Builder)]
+#[builder(on(String, into))]
 struct WaitState {
     active: Option<WaitRecord>,
     total_granted_secs: u64,
+    holders: HashMap<u64, (i64, bool)>,
+    next_holder_id: u64,
     expiry_logged: bool,
     expiry_persisted: bool,
     /// Incremented on each accepted declaration so park/resume bookkeeping
@@ -289,17 +295,24 @@ impl WaitRegistry {
                 && let Some(record) = state.active.as_mut()
                 && record.expires_at_epoch > input.now_epoch_secs
             {
-                if record.expires_at_epoch >= needed_until {
-                    record.holders = record.holders.max(1).saturating_add(1);
-                    return Ok(record.clone());
+                let extra = needed_until.saturating_sub(record.expires_at_epoch).max(0) as u64;
+                if extra > 0 {
+                    Self::validate(extra, state.total_granted_secs)?;
+                    if let (Some(db), Some(id)) = (&self.work_db, &record.wait_id) {
+                        db.update_declared_wait_deadline(id, needed_until, record.granted_secs + extra)
+                            .map_err(|err| WaitDeclareError::Persistence(err.to_string()))?;
+                    }
+                    state.total_granted_secs += extra;
+                    record.expires_at_epoch = needed_until;
+                    record.granted_secs += extra;
                 }
-                let extra = (needed_until - record.expires_at_epoch) as u64;
-                Self::validate(extra, state.total_granted_secs)?;
-                state.total_granted_secs = state.total_granted_secs.saturating_add(extra);
-                record.expires_at_epoch = needed_until;
-                record.granted_secs = record.granted_secs.saturating_add(extra);
-                record.holders = record.holders.max(1).saturating_add(1);
-                return Ok(record.clone());
+                state.next_holder_id += 1;
+                let holder_id = state.next_holder_id;
+                state.holders.insert(holder_id, (needed_until, input.refund_unused));
+                record.holders = state.holders.len() as u32;
+                let mut shared = record.clone();
+                shared.holder_id = holder_id;
+                return Ok(shared);
             }
         }
         self.declare_with_locked(input)
@@ -342,6 +355,11 @@ impl WaitRegistry {
         let durable_generation = wait_id.as_ref().map(|_| generation);
         let generation = generation.max(state.generation.saturating_add(1));
 
+        state.next_holder_id += 1;
+        state.holders.clear();
+        state
+            .holders
+            .insert(state.next_holder_id, (expires_at_epoch, refund_unused));
         let record = WaitRecord::builder()
             .reason(reason)
             .maybe_waiting_on(waiting_on)
@@ -353,6 +371,7 @@ impl WaitRegistry {
             .maybe_durable_generation(durable_generation)
             .generation(generation)
             .holders(1)
+            .holder_id(state.next_holder_id)
             .refund_unused(refund_unused)
             .build();
         state.total_granted_secs = state.total_granted_secs.saturating_add(duration_secs);
@@ -489,43 +508,60 @@ impl WaitRegistry {
         }
     }
 
-    /// Drop one holder of the live wait identified by `generation`. The wait
-    /// stays until the last holder releases. When the record was declared with
-    /// `refund_unused`, unused remaining seconds are returned to the budget.
-    /// No-op when a newer wait has already replaced it.
-    pub fn release(&self, execution_id: &str, generation: u64, now_epoch_secs: i64, reason: &str) -> bool {
-        let matched = {
-            let mut guard = self.inner.lock().expect("WaitRegistry mutex poisoned");
-            let Some(state) = guard.get_mut(execution_id) else {
-                return false;
-            };
-            if state.generation != generation || state.active.is_none() {
-                return false;
-            }
-            if let Some(record) = state.active.as_mut() {
-                record.holders = record.holders.saturating_sub(1);
-                if record.holders > 0 {
-                    return true;
-                }
-            }
-            if let Some(record) = state.active.as_ref()
-                && record.refund_unused
-            {
-                let remaining = record.expires_at_epoch.saturating_sub(now_epoch_secs).max(0) as u64;
-                state.total_granted_secs = state
-                    .total_granted_secs
-                    .saturating_sub(remaining.min(record.granted_secs));
-            }
-            state.active = None;
-            true
+    /// Release one holder, restoring the maximum remaining holder deadline and
+    /// refunding only unused protection supplied by a refundable holder.
+    pub fn release(&self, execution_id: &str, holder_id: u64, now_epoch_secs: i64, reason: &str) -> bool {
+        let declaration_lock = self.declaration_lock(execution_id);
+        let _declaration_guard = declaration_lock
+            .lock()
+            .expect("WaitRegistry declaration mutex poisoned");
+        let mut guard = self.inner.lock().expect("WaitRegistry mutex poisoned");
+        let Some(state) = guard.get_mut(execution_id) else {
+            return false;
         };
-        if matched
-            && let Some(work_db) = &self.work_db
-            && let Err(err) = work_db.settle_active_waits_for_execution(execution_id, now_epoch_secs, reason)
-        {
-            tracing::warn!(execution_id, reason, ?err, "failed to settle durable wait on release");
+        let Some(record) = state.active.as_mut() else {
+            return false;
+        };
+        let Some((_, refundable)) = state.holders.get(&holder_id).copied() else {
+            return false;
+        };
+        let deadline = state
+            .holders
+            .iter()
+            .filter(|(id, _)| **id != holder_id)
+            .map(|(_, (deadline, _))| *deadline)
+            .max()
+            .unwrap_or(now_epoch_secs);
+        let refund = if refundable {
+            record
+                .expires_at_epoch
+                .saturating_sub(deadline.max(now_epoch_secs))
+                .max(0) as u64
+        } else {
+            0
         }
-        matched
+        .min(record.granted_secs);
+        let granted = record.granted_secs - refund;
+        if let (Some(db), Some(id)) = (&self.work_db, &record.wait_id)
+            && let Err(err) = db.update_declared_wait_deadline(id, deadline, granted)
+        {
+            tracing::warn!(execution_id, ?err, "failed to persist released wait deadline");
+        }
+        state.holders.remove(&holder_id);
+        state.total_granted_secs = state.total_granted_secs.saturating_sub(refund);
+        if !state.holders.is_empty() {
+            record.holders = state.holders.len() as u32;
+            record.expires_at_epoch = deadline;
+            record.granted_secs = granted;
+            return true;
+        }
+        state.active = None;
+        if let Some(db) = &self.work_db
+            && let Err(err) = db.settle_active_waits_for_execution(execution_id, now_epoch_secs, reason)
+        {
+            tracing::warn!(execution_id, ?err, "failed to settle durable wait on release");
+        }
+        true
     }
 
     /// End the live wait identified by `generation` without wiping the
@@ -916,7 +952,7 @@ mod tests {
         assert_eq!(shared.generation, first.generation);
         assert_eq!(shared.reason, "waiting on a long job");
         assert_eq!(registry.total_granted_secs("exec_a"), 120);
-        assert!(registry.release("exec_a", shared.generation, 1_001, "pr_checks_wait_ended"));
+        assert!(registry.release("exec_a", shared.holder_id, 1_001, "pr_checks_wait_ended"));
         assert!(registry.active("exec_a", 1_001).is_some());
         assert_eq!(registry.total_granted_secs("exec_a"), 120);
     }
@@ -938,6 +974,9 @@ mod tests {
             .unwrap();
         assert_eq!(extended.expires_at_epoch, 1_060);
         assert_eq!(registry.total_granted_secs("exec_a"), 60);
+        assert!(registry.release("exec_a", extended.holder_id, 1_005, "done"));
+        assert_eq!(registry.active("exec_a", 1_005).unwrap().expires_at_epoch, 1_010);
+        assert_eq!(registry.total_granted_secs("exec_a"), 10);
     }
 
     #[test]
@@ -954,7 +993,7 @@ mod tests {
                     .build(),
             )
             .unwrap();
-        assert!(registry.release("exec_a", record.generation, 1_010, "pr_checks_wait_ended"));
+        assert!(registry.release("exec_a", record.holder_id, 1_010, "pr_checks_wait_ended"));
         assert!(registry.active("exec_a", 1_010).is_none());
         assert_eq!(registry.total_granted_secs("exec_a"), 10);
     }
@@ -985,9 +1024,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(first.generation, second.generation);
-        assert!(registry.release("exec_a", first.generation, 1, "first"));
+        assert!(registry.release("exec_a", first.holder_id, 1, "first"));
         assert!(registry.active("exec_a", 1).is_some());
-        assert!(registry.release("exec_a", second.generation, 1, "second"));
+        assert!(registry.release("exec_a", second.holder_id, 1, "second"));
         assert!(registry.active("exec_a", 1).is_none());
     }
 
