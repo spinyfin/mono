@@ -1500,6 +1500,11 @@ impl WorkDb {
             );
         }
 
+        let mut pending = PendingEvents::new();
+        if crate::dispatch_claim::hold_unadmitted_execution(&tx, &mut pending, execution_id)? {
+            commit_and_publish(tx, pending, self.event_bus())?;
+            return Err(WorkItemDispatchHold.into());
+        }
         let now = now_string();
         let updated = tx.execute(
             "UPDATE work_executions
@@ -1533,7 +1538,6 @@ impl WorkDb {
         let execution = query_execution(&tx, execution_id).require("execution", execution_id)?;
         let overflow = personas::allocate(&tx, &run_id)?;
         let run = query_run(&tx, &run_id)?.with_context(|| format!("missing run after insert: {run_id}"))?;
-        let mut pending = PendingEvents::new();
         crate::exec_status_helpers::stage_execution_status_changed(&mut pending, &execution);
         commit_and_publish(tx, pending, self.event_bus())?;
         self.record_persona_overflow(u64::from(overflow));

@@ -1049,7 +1049,7 @@ pub use critical_priority::{
 pub use decision_terminal::DecisionAuditContext;
 pub use dep_helpers::*;
 pub use dispatch::{BoardExecutionPreparation, BoardExecutionRollback, ReviewBatchDispatchFailure};
-pub use dispatch_claim::PrerequisiteDispatchHold;
+pub use dispatch_claim::{PrerequisiteDispatchHold, WorkItemDispatchHold};
 pub use dispatch_class::DispatchClass;
 pub use dispatch_helpers::*;
 pub use driver_allocation::*;

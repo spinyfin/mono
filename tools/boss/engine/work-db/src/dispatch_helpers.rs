@@ -2379,6 +2379,7 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
         return query_execution(conn, &existing.id).require("execution", &existing.id);
     }
 
+    let mut continuation_admitted = false;
     if let Some(existing) = governing {
         if !existing.status.is_terminal() {
             // Existing non-terminal row. Three cases:
@@ -2512,6 +2513,18 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
                 );
                 return query_execution(conn, &existing.id).require("execution", &existing.id);
             } else {
+                // Carry an already-admitted run through crash recovery. A
+                // pause revokes this marker on the old and replacement rows,
+                // so a fresh never-started row cannot evade a later pause.
+                continuation_admitted = conn
+                    .query_row(
+                        "SELECT e.continuation_admitted = 1 AND t.status = 'active'
+                     FROM work_executions e JOIN tasks t ON t.id = e.work_item_id WHERE e.id = ?1",
+                        [&existing.id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
                 tracing::info!(
                     work_item_id = %work_item_id,
                     governing_execution_id = %existing.id,
@@ -2597,7 +2610,7 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
         && (preferred_workspace_id.is_none() || preferred_workspace_id == blocked_workspace);
     let preferred_workspace_id = preferred_workspace_id.or(blocked_workspace);
 
-    insert_execution(
+    let execution = insert_execution(
         conn,
         CreateExecutionInput::builder()
             .work_item_id(work_item_id)
@@ -2610,7 +2623,14 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
             .allow_dirty(allow_dirty || recovering_blocked)
             .prefer_is_soft(recovering_blocked)
             .build(),
-    )
+    )?;
+    if continuation_admitted {
+        conn.execute(
+            "UPDATE work_executions SET continuation_admitted = 1 WHERE id = ?1",
+            [&execution.id],
+        )?;
+    }
+    Ok(execution)
 }
 
 /// Legacy admission was refused because the batch retains the review hold.

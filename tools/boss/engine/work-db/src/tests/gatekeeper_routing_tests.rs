@@ -40,6 +40,8 @@ pub(super) fn start_chore_execution(db: &WorkDb, chore_id: &str) -> String {
     // Historical concurrent and PR-bound workers must remain distinct: a start
     // request would reuse a live execution or resolve its unanswered question.
     let exec = create_ready_chore_execution(db, chore_id.to_owned());
+    // Model the historical owner-authorized launch without reusing another worker.
+    crate::dispatch_helpers::stamp_owner_or_board_start(&db.connect().unwrap(), &exec.id).unwrap();
     db.start_execution_run(&exec.id, "w", "s", "lease", "ws", "/tmp/ws")
         .unwrap();
     exec.id

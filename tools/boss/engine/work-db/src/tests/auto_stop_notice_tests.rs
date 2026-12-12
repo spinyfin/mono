@@ -293,7 +293,7 @@ fn a_previous_run_does_not_hide_an_engine_autostart_off() {
     let first = stop_notice(&db, &acked.id).unwrap();
     assert!(acknowledge(&db, &acked.id, first.audit_id).auto_stop_notice.is_none());
 
-    let replacement = ready_execution(&db, &started.id);
+    let replacement = request_manual_execution(&db, &started.id);
     db.start_execution_run(&replacement.id, "worker-1", "mono", "lease-1", "ws-1", "/tmp/ws")
         .unwrap();
     assert_eq!(stop_notice(&db, &started.id), None);
@@ -315,7 +315,7 @@ fn a_previous_run_does_not_hide_an_unreplaced_abandonment() {
     assert!(stop_notice(&db, &started.id).is_some());
 
     assert!(acknowledge(&db, &acked.id, first.audit_id).auto_stop_notice.is_none());
-    let replacement = ready_execution(&db, &started.id);
+    let replacement = request_manual_execution(&db, &started.id);
     db.start_execution_run(&replacement.id, "worker-1", "mono", "lease-1", "ws-1", "/tmp/ws")
         .unwrap();
     assert_eq!(stop_notice(&db, &started.id), None);
@@ -349,7 +349,7 @@ fn starting_a_run_clears_a_notice_by_itself() {
     let product = create_test_product_named(&db, "Auto stop clears");
     let (item, _) = ghost_demoted(&db, &product.id, "Ghost");
     assert!(stop_notice(&db, &item).is_some());
-    let replacement = ready_execution(&db, &item);
+    let replacement = request_manual_execution(&db, &item);
     db.start_execution_run(&replacement.id, "worker-1", "mono", "lease-1", "ws-1", "/tmp/ws")
         .unwrap();
     assert_eq!(stop_notice(&db, &item), None);
@@ -505,7 +505,7 @@ fn board_reads_agree_with_a_full_rebuild_across_every_transition() {
     assert!(on_board(&db, 106, &mut model).is_some());
     check(&db, &product.id, &mut model, 107);
 
-    let started = ready_execution(&db, &item);
+    let started = request_manual_execution(&db, &item);
     db.start_execution_run(&started.id, "worker-1", "mono", "lease-1", "ws-1", "/tmp/ws")
         .unwrap();
     assert_eq!(on_board(&db, 108, &mut model), None);

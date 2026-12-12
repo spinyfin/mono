@@ -1021,6 +1021,7 @@ impl WorkDb {
              FROM work_executions we \
              LEFT JOIN tasks t ON t.id = we.work_item_id \
              WHERE we.status = 'ready' \
+               AND {work_item_admission} \
                AND (we.dispatch_not_before IS NULL \
                     OR CAST(we.dispatch_not_before AS INTEGER) <= CAST(strftime('%s', 'now') AS INTEGER)) \
                AND NOT EXISTS ( \
@@ -1033,6 +1034,7 @@ impl WorkDb {
                       {class_case} ASC, we.priority DESC, we.created_at ASC, we.id ASC",
             critical = super::critical_priority::PRIORITY_CRITICAL,
             EXECUTION_COLUMNS = EXECUTION_COLUMNS,
+            work_item_admission = super::dispatch_claim::work_item_admission_sql("we", "t"),
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], map_execution)?;
@@ -1545,6 +1547,10 @@ impl WorkDb {
         }
 
         let mut pending = PendingEvents::new();
+        if super::dispatch_claim::hold_unadmitted_execution(&tx, &mut pending, execution_id)? {
+            commit_and_publish(tx, pending, self.event_bus())?;
+            return Err(WorkItemDispatchHold.into());
+        }
         if super::dispatch_claim::demote_gated_execution(&tx, &mut pending, execution_id)? {
             commit_and_publish(tx, pending, self.event_bus())?;
             return Err(PrerequisiteDispatchHold.into());
@@ -1562,6 +1568,7 @@ impl WorkDb {
                  workspace_path = ?5,
                  host_id = ?7,
                  started_at = COALESCE(started_at, ?6),
+                 continuation_admitted = 1,
                  dispatch_wait_reason = NULL,
                  dispatch_wait_since = NULL,
                  dispatch_wait_blocker_id = NULL,
