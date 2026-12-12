@@ -114,6 +114,10 @@ pub fn compose_bg_start_brief(inputs: BgStartBriefInputs<'_>) -> String {
          `boss gatekeeper notes write` replaces the entire `bg_coordinator.notes` document. Before \
          rewriting, read and merge with any existing observations below (or run `boss gatekeeper notes show` \
          to re-read the latest stored notes) so prior generations' observations are not silently dropped.\n\
+         Engine-recorded event outcomes and engine annotations are read-only sections added on read. \
+         They are removed automatically on notes writes and regenerated from the ledger. The rendered \
+         additions have a separate 8 KiB cap. Include the event id in any outcome claim; only the \
+         engine-recorded disposition establishes what actually happened.\n\
          Per-generation notes write credential: {notes_credential}\n\
          During an active evaluating gatekeeper event, write a scratch file under `scratch/` (at most \
          {MAX_GATEKEEPER_NOTES_BYTES} bytes) and run:\n\
