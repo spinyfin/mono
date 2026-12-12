@@ -1302,6 +1302,8 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertEqual(rows[3].treatment.annotation, "lower bound")
         XCTAssertEqual(rows[3].control.text, "0.400%")
         XCTAssertNil(rows[3].control.annotation)
+        XCTAssertTrue(rows[3].delta?.isUnknown == true)
+        XCTAssertEqual(rows[3].delta?.annotation, "the treatment arm has Kiro runs without recorded main credits")
         XCTAssertFalse(rows.contains { $0.metric.lowercased().contains("total") })
         XCTAssertEqual(rows.filter { $0.metric.contains("claude") }.count, 2)
 

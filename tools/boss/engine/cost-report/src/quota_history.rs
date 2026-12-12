@@ -70,13 +70,11 @@ impl<'a> WindowPoint<'a> {
         }
     }
 
-    fn is_summary(self) -> bool {
+    fn covers_all_models(self) -> bool {
         match self {
-            Self::Limit(limit) => limit.is_summary,
-            // Legacy summary-only snapshots are the driver's headline
-            // figure, so they keep the all-models behaviour they had before
-            // per-window limits were stored.
-            Self::Summary(_) => true,
+            Self::Limit(limit) => limit.covers_all_models,
+            // Legacy headline snapshots contain no provider-derived model scope.
+            Self::Summary(_) => false,
         }
     }
 }
@@ -153,7 +151,7 @@ pub fn build_quota_history(
                         .maybe_limit_id(point.limit_id())
                         .maybe_limit_label(point.limit_label())
                         .maybe_model_group(point.model_group())
-                        .is_summary(point.is_summary())
+                        .covers_all_models(point.covers_all_models())
                         .tokens_unknown(tokens_unknown)
                         .crossed_reset(crossed_reset(start_point, point, sample.observed_at_epoch_s))
                         .by_model(finish_buckets(by_model))
@@ -328,6 +326,32 @@ mod tests {
             .cache_read_tokens(cache_read)
             .finished(finished)
             .build()
+    }
+
+    #[test]
+    fn history_carries_all_models_independently_of_summary() {
+        let mut samples = vec![
+            weekly_reading(1, "codex", 100, 3.0),
+            weekly_reading(2, "codex", 200, 4.0),
+        ];
+        for sample in &mut samples {
+            let DriverQuotaOutcome::Reading(reading) = &mut sample.entry.outcome else {
+                unreachable!()
+            };
+            reading.windows = vec![
+                DriverQuotaLimit::builder()
+                    .id("codex:secondary")
+                    .label("secondary")
+                    .applies_to_dispatch(true)
+                    .covers_all_models(true)
+                    .used_percent(reading.used_percent)
+                    .window(DriverQuotaWindow::Weekly)
+                    .source("test")
+                    .build(),
+            ];
+        }
+        let history = build_quota_history(&samples, &BTreeMap::new());
+        assert!(history.intervals[0].covers_all_models);
     }
 
     #[test]

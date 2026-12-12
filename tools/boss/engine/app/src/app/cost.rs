@@ -469,13 +469,7 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
         });
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let quota_calibration = super::quota_calibration::load_stored(&work_db);
-    let kiro = match super::quota_calibration::kiro_pool(&server_state, &work_db, now).await {
-        Ok(pool) => Some(pool),
-        Err(err) => {
-            tracing::warn!(?err, "experiment outcomes: assembling the Kiro credit pool failed");
-            None
-        }
-    };
+    let kiro = super::quota_calibration::kiro_allowance(&server_state, &work_db);
     let mut outcomes = boss_engine_runtime::cost_report::outcomes::build_experiment_outcomes_with_options(
         &records,
         &boss_engine_runtime::cost_report::outcomes::ExperimentOutcomesOptions {
@@ -493,7 +487,7 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             since_epoch_s,
             until_epoch_s,
             quota_calibration: quota_calibration.as_ref(),
-            kiro: kiro.as_ref(),
+            kiro: Some(&kiro),
         },
     );
     if expected_treatment_share.is_some_and(|p| p == 0.0 || p == 1.0) {
