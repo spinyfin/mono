@@ -8,6 +8,16 @@ pub(crate) const ANNOTATIONS_HEADER: &str = "## Engine annotations on model-auth
 
 pub(crate) const OUTCOMES_HEADER: &str = "## Engine-recorded event outcomes";
 
+const OUTCOMES_INTRO: &str = "These records override conflicting claims in the model-authored notes above. This section is rendered by the engine and removed on notes writes.";
+
+const OMISSION_NOTICE: &str = "- Additional engine records omitted; inspect event details.";
+
+const OUTCOME_CLAIMS: [&str; 5] = ["answered", "forwarded", "pushed_back", "re_briefed", "raised_card"];
+
+/// Bound the unreferenced remainder of the outcomes list. Referenced events are
+/// included in addition to this window.
+const RECENT_RESOLVED_OUTCOMES: i64 = 20;
+
 fn claim_sources(conn: &Connection) -> Result<std::collections::BTreeMap<String, String>> {
     let json: Option<String> = conn
         .query_row("SELECT value FROM metadata WHERE key = ?1", [NOTES_EVENTS_KEY], |row| {
@@ -51,24 +61,85 @@ pub(crate) fn record_sources(conn: &Connection, event_id: &str, body: &str) -> R
 }
 
 /// Engine sections are always regenerated, never stored as scratchpad text.
-pub(crate) fn scratchpad(body: &str) -> &str {
-    let end = body
-        .match_indices("## ")
-        .find(|(index, _)| {
-            (*index == 0 || body.as_bytes()[index - 1] == b'\n')
-                && [OUTCOMES_HEADER, ANNOTATIONS_HEADER]
-                    .iter()
-                    .any(|header| body[*index..].lines().next() == Some(*header))
-        })
-        .map_or(body.len(), |(index, _)| {
-            // render inserts precisely two newlines before its first section.
-            if body[..index].ends_with("\n\n") {
-                index - 2
-            } else {
-                index.saturating_sub(1)
+/// Strip only those generated spans so text before, between, or after them is kept.
+pub(crate) fn scratchpad(body: &str) -> String {
+    let lines: Vec<&str> = body.lines().collect();
+    let mut kept = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        if is_engine_header(lines[index]) {
+            while kept.last().is_some_and(|line: &&str| line.is_empty()) {
+                kept.pop();
             }
-        });
-    &body[..end]
+            index += 1;
+            while index < lines.len() && is_engine_section_line(lines[index]) {
+                index += 1;
+            }
+            continue;
+        }
+        kept.push(lines[index]);
+        index += 1;
+    }
+    kept.join("\n")
+}
+
+fn is_engine_header(line: &str) -> bool {
+    line == ANNOTATIONS_HEADER || line == OUTCOMES_HEADER
+}
+
+fn is_engine_section_line(line: &str) -> bool {
+    line.is_empty()
+        || line == OUTCOMES_INTRO
+        || line == OMISSION_NOTICE
+        || (line.starts_with("- Line ") && line.contains("outcome claim"))
+        || is_rendered_outcome_line(line)
+}
+
+fn is_rendered_outcome_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("- ") else {
+        return false;
+    };
+    let Some((id, rest)) = rest.split_once(" (") else {
+        return false;
+    };
+    id.starts_with("gk_") && rest.contains("): ")
+}
+
+fn strip_list_bullet(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .unwrap_or(trimmed)
+        .trim_start()
+}
+
+fn starts_with_outcome_word(content: &str) -> bool {
+    let lower = content.to_ascii_lowercase();
+    OUTCOME_CLAIMS.iter().any(|word| {
+        lower.starts_with(word)
+            && lower
+                .as_bytes()
+                .get(word.len())
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+    })
+}
+
+fn has_uppercase_outcome_token(content: &str) -> bool {
+    content
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|token| !token.is_empty())
+        .any(|token| {
+            let lower = token.to_ascii_lowercase();
+            token.chars().any(|c| c.is_ascii_uppercase()) && OUTCOME_CLAIMS.contains(&lower.as_str())
+        })
+}
+
+/// Attributed lines are ledger claims when they use `->`, start with an outcome
+/// word, or contain an uppercase outcome token. Ordinary prose stays unflagged.
+fn attributed_claim_line(line: &str) -> bool {
+    let content = strip_list_bullet(line);
+    content.contains("->") || starts_with_outcome_word(content) || has_uppercase_outcome_token(content)
 }
 
 pub(crate) fn render(conn: &Connection, product_id: Option<&str>, work_item_id: Option<&str>) -> Result<String> {
@@ -86,25 +157,64 @@ pub(crate) fn render(conn: &Connection, product_id: Option<&str>, work_item_id: 
         .filter(|word| word.starts_with("gk_"))
         .chain(sources.values().map(String::as_str))
         .collect();
-    let mut statement = conn.prepare(
-        "SELECT e.id, e.work_item_id, e.disposition FROM gatekeeper_events e
+    // Claim checks use every referenced record. Product and work-item filters
+    // apply only to the rendered outcomes list (plus the recent-events window).
+    let mut referenced_statement = conn.prepare(
+        "SELECT e.id, e.work_item_id, e.disposition, CAST(e.resolved_at AS INTEGER),
+                ((?2 IS NULL OR e.product_id = ?2)
+                 AND (?3 IS NULL OR e.work_item_id = ?3 OR EXISTS (
+                     SELECT 1 FROM gatekeeper_actions a
+                     WHERE a.gatekeeper_event_id = e.id AND a.target_id = ?3)))
+         FROM gatekeeper_events e
          WHERE e.id IN (SELECT value FROM json_each(?1))
-           AND e.disposition IS NOT NULL AND e.state IN ('resolved', 'passthrough')
-           AND (?2 IS NULL OR e.product_id = ?2)
-           AND (?3 IS NULL OR e.work_item_id = ?3 OR EXISTS (
-               SELECT 1 FROM gatekeeper_actions a
-               WHERE a.gatekeeper_event_id = e.id AND a.target_id = ?3))
-         ORDER BY CAST(e.resolved_at AS INTEGER) DESC, e.id",
+           AND e.disposition IS NOT NULL AND e.state IN ('resolved', 'passthrough')",
     )?;
-    let outcomes = statement
+    let referenced = referenced_statement
         .query_map(params![serde_json::to_string(&ids)?, product_id, work_item_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                row.get::<_, i64>(4)? != 0,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut recent_statement = conn.prepare(
+        "SELECT e.id, e.work_item_id, e.disposition, CAST(e.resolved_at AS INTEGER)
+         FROM gatekeeper_events e
+         WHERE e.disposition IS NOT NULL AND e.state IN ('resolved', 'passthrough')
+           AND (?1 IS NULL OR e.product_id = ?1)
+           AND (?2 IS NULL OR e.work_item_id = ?2 OR EXISTS (
+               SELECT 1 FROM gatekeeper_actions a
+               WHERE a.gatekeeper_event_id = e.id AND a.target_id = ?2))
+         ORDER BY CAST(e.resolved_at AS INTEGER) DESC, e.id
+         LIMIT ?3",
+    )?;
+    let recent = recent_statement
+        .query_map(params![product_id, work_item_id, RECENT_RESOLVED_OUTCOMES], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut listed = std::collections::BTreeMap::new();
+    for (id, item, disposition, resolved_at, in_scope) in &referenced {
+        if *in_scope {
+            listed.insert(id.clone(), (item.clone(), disposition.clone(), *resolved_at));
+        }
+    }
+    for (id, item, disposition, resolved_at) in recent {
+        listed.entry(id).or_insert((item, disposition, resolved_at));
+    }
+    let mut outcomes: Vec<_> = listed
+        .into_iter()
+        .map(|(id, (item, disposition, resolved_at))| (id, item, disposition, resolved_at))
+        .collect();
+    outcomes.sort_by(|left, right| right.3.cmp(&left.3).then(left.0.cmp(&right.0)));
     let mut notes = body.clone();
     let mut warnings = Vec::new();
     for (index, line) in body.lines().enumerate() {
@@ -116,7 +226,7 @@ pub(crate) fn render(conn: &Connection, product_id: Option<&str>, work_item_id: 
                 .collect::<Vec<_>>()
                 .join("_")
         );
-        let claims: Vec<_> = ["answered", "forwarded", "pushed_back", "re_briefed", "raised_card"]
+        let claims: Vec<_> = OUTCOME_CLAIMS
             .into_iter()
             .filter(|claim| normalized.contains(&format!("_{claim}_")))
             .collect();
@@ -127,26 +237,35 @@ pub(crate) fn render(conn: &Connection, product_id: Option<&str>, work_item_id: 
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
             .collect();
         let explicit = words.iter().any(|word| word.starts_with("gk_"));
-        // Ordinary prose is not a ledger assertion. Implicit attribution is only
-        // useful for structured outcome markers, not descriptions of old work.
-        let marker = line.contains("->") || line.trim_start().starts_with("ANSWERED;");
-        if !(explicit || marker && sources.contains_key(line)) {
+        // Ordinary prose is not a ledger assertion. Implicit attribution is
+        // only useful for structured outcome claims, not descriptions of old work.
+        if !(explicit || attributed_claim_line(line) && sources.contains_key(line)) {
             continue;
         }
-        let mut referenced: Vec<_> = outcomes
+        let mut matched: Vec<_> = referenced
             .iter()
-            .filter(|(id, _, _)| words.contains(id.as_str()))
+            .filter(|(id, _, _, _, _)| words.contains(id.as_str()))
             .collect();
-        if referenced.is_empty() && !explicit {
-            referenced.extend(outcomes.iter().filter(|(id, _, _)| sources.get(line) == Some(id)));
+        if matched.is_empty() && !explicit {
+            matched.extend(
+                referenced
+                    .iter()
+                    .filter(|(id, _, _, _, _)| sources.get(line) == Some(id)),
+            );
         }
-        if referenced.is_empty() {
+        if matched.is_empty() {
             warnings.push(format!(
                 "- Line {}: unverified outcome claim; no resolved event id on this line matches an engine record.",
                 index + 1
             ));
         } else {
-            for (id, _, disposition) in referenced {
+            for (id, _, disposition, _, in_scope) in matched {
+                // Scoped reads still verify against the full ledger so matching
+                // out-of-scope claims are not marked unverified; annotations stay
+                // on in-scope events.
+                if !*in_scope {
+                    continue;
+                }
                 if claims.iter().any(|claim| *claim != disposition) {
                     warnings.push(format!(
                         "- Line {}: contradicted outcome claim for {id}; engine recorded {disposition}.",
@@ -162,8 +281,8 @@ pub(crate) fn render(conn: &Connection, product_id: Option<&str>, work_item_id: 
         engine.push_str(&warnings.join("\n"));
     }
     if !outcomes.is_empty() {
-        engine.push_str(&format!("\n\n{OUTCOMES_HEADER}\nThese records override conflicting claims in the model-authored notes above. This section is rendered by the engine and removed on notes writes.\n"));
-        for (id, item, disposition) in outcomes {
+        engine.push_str(&format!("\n\n{OUTCOMES_HEADER}\n{OUTCOMES_INTRO}\n"));
+        for (id, item, disposition, _) in outcomes {
             engine.push_str(&format!("- {id} ({item}): {disposition}\n"));
         }
     }
@@ -179,7 +298,7 @@ pub(crate) fn render(conn: &Connection, product_id: Option<&str>, work_item_id: 
             .last()
             .unwrap_or(0);
         engine.truncate(end);
-        engine.push_str("\n- Additional engine records omitted; inspect event details.\n");
+        engine.push_str(&format!("\n{OMISSION_NOTICE}\n"));
     }
     notes.push_str(&engine);
     Ok(notes)
@@ -216,12 +335,22 @@ mod tests {
         ).unwrap();
         let notes = render(&conn, None, None).unwrap();
         assert!(notes.contains("engine recorded forwarded"));
-        assert!(!notes.contains("gk_old_"));
-        assert!(notes.len() < 1024);
+        let old_mentions = notes.matches("gk_old_").count();
+        assert!(
+            (1..=RECENT_RESOLVED_OUTCOMES as usize).contains(&old_mentions),
+            "{old_mentions} {}",
+            notes
+        );
+        assert!(notes.len() < crate::MAX_GATEKEEPER_NOTES_BYTES);
         for (product, item) in [(Some("other_product"), None), (None, Some("other"))] {
             let scoped = render(&conn, product, item).unwrap();
             assert!(!scoped.contains("engine recorded forwarded"));
-            assert!(!scoped.contains(OUTCOMES_HEADER));
+            assert!(!scoped.contains("- gk_relevant ("));
+            assert!(scoped.contains(OUTCOMES_HEADER), "{scoped}");
+            assert!(
+                (1..=RECENT_RESOLVED_OUTCOMES as usize).contains(&scoped.matches("gk_old_").count()),
+                "{scoped}"
+            );
         }
         conn.execute("INSERT INTO gatekeeper_actions VALUES ('gk_relevant', 'target')", [])
             .unwrap();
@@ -266,5 +395,85 @@ mod tests {
         assert!(rendered.contains("Additional engine records omitted"));
         assert!(rendered.len() <= body.len() + crate::MAX_GATEKEEPER_NOTES_BYTES);
         assert_eq!(scratchpad(&rendered), body);
+    }
+
+    #[test]
+    fn writeback_keeps_text_appended_after_engine_sections() {
+        let body = "keep this observation";
+        let conn = fixture(body);
+        conn.execute(
+            "INSERT INTO gatekeeper_events VALUES ('gk_1', 'item', 'product', 'answered', 'resolved', '1')",
+            [],
+        )
+        .unwrap();
+        let rendered = render(&conn, None, None).unwrap();
+        assert!(rendered.contains(OUTCOMES_HEADER));
+        assert_eq!(
+            scratchpad(&format!("{rendered}\n- new observation")),
+            format!("{body}\n- new observation")
+        );
+        let model_header = format!("{body}\n{OUTCOMES_HEADER}\nthis is still model text");
+        assert_eq!(scratchpad(&model_header), format!("{body}\nthis is still model text"));
+    }
+
+    #[test]
+    fn matching_out_of_scope_claim_is_not_marked_unverified() {
+        let conn = fixture("gk_relevant -> FORWARDED");
+        conn.execute(
+            "INSERT INTO gatekeeper_events VALUES ('gk_relevant', 'item', 'product', 'forwarded', 'resolved', '1')",
+            [],
+        )
+        .unwrap();
+        let scoped = render(&conn, Some("other_product"), None).unwrap();
+        assert_eq!(scoped, "gk_relevant -> FORWARDED");
+        assert!(!scoped.contains("unverified"));
+        assert!(!scoped.contains(OUTCOMES_HEADER));
+    }
+
+    #[test]
+    fn recent_resolved_events_remain_after_rewording() {
+        let original = "gk_old -> ANSWERED";
+        let conn = fixture(original);
+        record_sources(&conn, "gk_old", original).unwrap();
+        conn.execute_batch(
+            "INSERT INTO gatekeeper_events VALUES ('gk_old', 'item', 'product', 'forwarded', 'resolved', '1');
+             INSERT INTO gatekeeper_events VALUES ('gk_new', 'item', 'product', 'answered', 'resolved', '2');
+             INSERT INTO gatekeeper_events VALUES ('gk_silent', 'item', 'product', 'raised_card', 'resolved', '3');",
+        )
+        .unwrap();
+        let reworded = "earlier question resolved as answered";
+        record_sources(&conn, "gk_new", reworded).unwrap();
+        conn.execute(
+            "UPDATE metadata SET value = ?1 WHERE key = ?2",
+            params![reworded, BG_COORDINATOR_NOTES_KEY],
+        )
+        .unwrap();
+        let notes = render(&conn, None, None).unwrap();
+        assert!(notes.contains("- gk_old (item): forwarded"), "{notes}");
+        assert!(notes.contains("- gk_new (item): answered"), "{notes}");
+        assert!(notes.contains("- gk_silent (item): raised_card"), "{notes}");
+    }
+
+    #[test]
+    fn bulleted_attributed_outcome_claim_is_checked() {
+        for body in ["- ANSWERED; Rebase+fix", "- Answered the rebase question: Rebase+fix"] {
+            let conn = fixture("");
+            record_sources(&conn, "gk_old", body).unwrap();
+            conn.execute(
+                "UPDATE metadata SET value = ?1 WHERE key = ?2",
+                params![body, BG_COORDINATOR_NOTES_KEY],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO gatekeeper_events VALUES ('gk_old', 'item', 'product', 'forwarded', 'resolved', '1')",
+                [],
+            )
+            .unwrap();
+            let notes = render(&conn, None, None).unwrap();
+            assert!(
+                notes.contains("contradicted outcome claim for gk_old; engine recorded forwarded"),
+                "{body}: {notes}"
+            );
+        }
     }
 }
