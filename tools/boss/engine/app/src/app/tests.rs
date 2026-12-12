@@ -790,6 +790,20 @@ impl boss_engine_completion::BranchVerifier for PerPrHeadRefVerifier {
     }
 }
 
+impl boss_work_db::PrStateChecker for PerPrHeadRefVerifier {
+    fn check(&self, _: &str) -> anyhow::Result<boss_work_db::PrOpenState> {
+        Ok(boss_work_db::PrOpenState::Open)
+    }
+    fn inspect(&self, url: &str) -> anyhow::Result<boss_work_db::PrInspect> {
+        let number = boss_github::pr_url::pr_number_from_url(url).unwrap();
+        Ok(boss_work_db::PrInspect {
+            open_state: boss_work_db::PrOpenState::Open,
+            head_sha: None,
+            head_ref_name: self.0.lock().unwrap().get(&number).cloned(),
+        })
+    }
+}
+
 /// The incident path end to end through the hook dispatcher: a publish
 /// command whose output cites the origin PR BEFORE the new PR's URL must
 /// stage both, and the capture-time branch check must pick the new PR (the
@@ -802,11 +816,18 @@ async fn publish_output_citing_the_origin_pr_first_binds_the_pr_on_the_execution
     let heads = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<u64, String>::new()));
     let (server_state, _dir) = test_server_state_with_fakes_branch_verifier_and_pr_state(
         Arc::new(PerPrHeadRefVerifier(heads.clone())),
-        Some(Arc::new(boss_work_db::FakePrStateChecker::always(
-            boss_work_db::PrOpenState::Open,
-        ))),
+        Some(Arc::new(PerPrHeadRefVerifier(heads.clone()))),
     );
     let (execution_id, chore_id) = spawned_source_capture_worker(&server_state);
+    server_state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET kind = 'followup', origin_pr_number = 9 WHERE id = ?1",
+            [&chore_id],
+        )
+        .unwrap();
     {
         let mut heads = heads.lock().unwrap();
         heads.insert(9, "boss/exec_some_other_execution".into());
@@ -833,11 +854,8 @@ async fn publish_output_citing_the_origin_pr_first_binds_the_pr_on_the_execution
     );
     dispatch_worker_event_fanout(&server_state, &event).await;
     for _ in 0..200 {
-        if server_state
-            .background
-            .staged_pr_urls
-            .get_entry(&execution_id)
-            .is_some_and(|e| e.branch_verified)
+        if matches!(server_state.work_db.get_work_item(&chore_id).unwrap(),
+            boss_protocol::WorkItem::Task(t) | boss_protocol::WorkItem::Chore(t) if t.pr_url.as_deref() == Some(SOURCE_CAPTURE_PR_URL))
         {
             break;
         }
@@ -850,6 +868,30 @@ async fn publish_output_citing_the_origin_pr_first_binds_the_pr_on_the_execution
         !entry.candidates().contains(&ORIGIN_URL.to_owned()),
         "the origin PR must be evicted: {:?}",
         entry.candidates()
+    );
+
+    let published = server_state.work_db.get_work_item(&chore_id).unwrap();
+    let (boss_protocol::WorkItem::Task(task) | boss_protocol::WorkItem::Chore(task)) = published else {
+        panic!("expected follow-up")
+    };
+    assert_eq!(task.kind, boss_protocol::TaskKind::Followup);
+    assert_eq!(
+        task.pr_url.as_deref(),
+        Some(SOURCE_CAPTURE_PR_URL),
+        "publish binds before review outcomes or run_done"
+    );
+    assert_eq!(
+        task.status,
+        boss_protocol::TaskStatus::Active,
+        "binding must not finish the worker"
+    );
+    assert!(
+        server_state
+            .work_db
+            .get_execution(&execution_id)
+            .unwrap()
+            .status
+            .is_live()
     );
 
     // The dispatcher's staged cache drives the finalizer: the new PR binds,

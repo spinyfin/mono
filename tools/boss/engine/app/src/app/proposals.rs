@@ -671,6 +671,23 @@ pub(super) async fn submit_for_caller(
         }
     }
 
+    if kind == ProposalKind::ReviewOutcomes
+        && work_db
+            .review_remediation_needs_pr(&caller.execution_id)
+            .map_err(|err| ProposalSubmissionError::new(ProposalErrorCode::Internal, err.to_string()))?
+    {
+        server_state
+            .completion_handler
+            .bind_published_pr_before_outcomes(&caller.execution_id)
+            .await
+            .map_err(|err| {
+                ProposalSubmissionError::new(
+                    ProposalErrorCode::Internal,
+                    format!("Could not bind published PR: {err:#}"),
+                )
+            })?;
+    }
+
     // Validate the wait read-only first so a duration/cap refusal never
     // leaves an `applied` audit row. The grant itself is committed only after
     // the row is freshly accepted (below). The budget check applies only to

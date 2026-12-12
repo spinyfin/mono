@@ -7,7 +7,12 @@ use rusqlite::params;
 use serde_json::{Value, json};
 
 fn fixture() -> (Arc<ServerState>, tempfile::TempDir, Task) {
-    let (state, dir) = test_server_state();
+    fixture_with_server(test_server_state())
+}
+
+fn fixture_with_server(
+    (state, dir): (Arc<ServerState>, tempfile::TempDir),
+) -> (Arc<ServerState>, tempfile::TempDir, Task) {
     let product = create_test_product(&state.work_db);
     let item = create_test_chore_manual(&state.work_db, product.id, "Asking item");
     let execution = state
@@ -1699,4 +1704,54 @@ async fn boss_bug_filing_uses_live_developer_mode_and_bound_background_identity(
     };
     assert!(created.autostart);
     assert_eq!(created.name, "Correct superseded repair accounting");
+}
+
+#[tokio::test]
+async fn pr_binding_kill_switch_and_combined_updates_leave_the_item_unchanged() {
+    let (state, _dir, item) = fixture();
+    state.feature_flags.set("bg_coordinator_pr_binding", false).unwrap();
+    let before = snapshot(&state);
+    let reply = request(
+        &state,
+        json!({"type":"update_work_item", "id":item.id, "patch":{"pr_url":"https://github.com/example/repo/pull/42"}}),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_rejected", "{reply}");
+    assert!(reply["message"].as_str().unwrap().contains("disabled"));
+    assert_eq!(snapshot(&state), before);
+    state.feature_flags.set("bg_coordinator_pr_binding", true).unwrap();
+    let reply = request(&state, json!({"type":"update_work_item", "id":item.id, "patch":{"pr_url":"https://github.com/example/repo/pull/42", "description":"Replace brief"}})).await;
+    assert_eq!(reply["type"], "gatekeeper_rejected", "{reply}");
+    assert!(reply["message"].as_str().unwrap().contains("combined"));
+    assert_eq!(snapshot(&state), before);
+}
+
+#[tokio::test]
+async fn pr_binding_from_the_background_socket_uses_owned_execution_evidence() {
+    let heads = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<u64, String>::new()));
+    let (state, _dir, item) = fixture_with_server(test_server_state_with_fakes_branch_verifier_and_pr_state(
+        Arc::new(PerPrHeadRefVerifier(heads.clone())),
+        Some(Arc::new(PerPrHeadRefVerifier(heads.clone()))),
+    ));
+    let event = state.work_db.get_gatekeeper_event("gk_test").unwrap().unwrap();
+    heads.lock().unwrap().insert(42, format!("boss/{}", event.execution_id));
+    let url = "https://github.com/spinyfin/mono/pull/42";
+    let reply = request(
+        &state,
+        json!({"type":"update_work_item", "id":item.id, "patch":{"pr_url":url}}),
+    )
+    .await;
+    assert_eq!(reply["type"], "work_item_updated", "{reply}");
+    let (WorkItem::Task(bound) | WorkItem::Chore(bound)) = state.work_db.get_work_item(&item.id).unwrap() else {
+        panic!("expected task")
+    };
+    assert_eq!(bound.pr_url.as_deref(), Some(url));
+    assert_eq!(bound.status, boss_protocol::TaskStatus::Blocked);
+    let detail = state.work_db.gatekeeper_event_detail("gk_test").unwrap();
+    assert!(
+        detail
+            .actions
+            .iter()
+            .any(|action| action.action_kind == boss_protocol::GatekeeperActionKind::BindPr)
+    );
 }

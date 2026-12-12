@@ -160,6 +160,9 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
         return;
     }
     let result = match request {
+        FrontendRequest::UpdateWorkItem { id, patch } if patch.pr_url.is_some() => {
+            bind_published_pr(&ctx, &binding, &id, *patch).await
+        }
         request @ FrontendRequest::ProbeRun { .. } => {
             let FrontendRequest::ProbeRun { ref run_id, .. } = request else {
                 unreachable!()
@@ -317,4 +320,50 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
             }
         }
     }
+}
+
+/// Keep the generic patch allowlist closed. Only a PR-only patch may enter
+/// this network-verified, transactionally audited recovery route.
+async fn bind_published_pr(
+    ctx: &Dispatch,
+    binding: &boss_work_db::gatekeeper_guard::GatekeeperBinding,
+    id: &str,
+    patch: boss_protocol::WorkItemPatch,
+) -> anyhow::Result<FrontendEvent> {
+    use boss_work_db::gatekeeper_guard::GatekeeperError;
+    let refuse = |message: &str| {
+        anyhow::Error::new(GatekeeperError {
+            reason: GatekeeperRefusal::Scope,
+            message: message.to_owned(),
+        })
+    };
+    if !ctx.server_state.feature_flags.is_enabled("bg_coordinator_pr_binding") {
+        return Err(refuse(
+            "Background PR binding is disabled (bg_coordinator_pr_binding is off).",
+        ));
+    }
+    let only_pr = boss_protocol::WorkItemPatch {
+        pr_url: patch.pr_url.clone(),
+        ..Default::default()
+    };
+    if serde_json::to_value(&patch)? != serde_json::to_value(&only_pr)? {
+        return Err(refuse("PR binding cannot be combined with other updates."));
+    }
+    let proof = ctx
+        .work_db
+        .verify_published_pr(
+            id,
+            patch.pr_url.as_deref().unwrap_or_default(),
+            true,
+            ctx.server_state.pr_state_checker.clone(),
+        )
+        .await
+        .map_err(|error| refuse(&format!("PR binding refused: {error:#}")))?;
+    // Recheck the kill switch after the network read.
+    if !ctx.server_state.feature_flags.is_enabled("bg_coordinator_pr_binding") {
+        return Err(refuse("Background PR binding was disabled during verification."));
+    }
+    ctx.work_db
+        .bind_gatekeeper_pr(binding, &proof)
+        .map(|item| FrontendEvent::WorkItemUpdated { item })
 }

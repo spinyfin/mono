@@ -862,3 +862,35 @@ async fn pr_created_proposal_for_revision_falls_through_when_the_contribution_ga
         other => panic!("expected revision task, got {other:?}"),
     }
 }
+
+/// A follow-up must bind before it can report fixed review findings; run_done
+/// itself requires those outcomes, so completion cannot supply the first link.
+#[tokio::test]
+async fn followup_publication_binds_before_outcomes_even_when_the_hook_was_missed() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _product, task, execution) = fixture(workspace.path());
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET kind = 'followup', origin_pr_number = 9 WHERE id = ?1",
+            [&task],
+        )
+        .unwrap();
+    let url = "https://github.com/spinyfin/mono/pull/500";
+    let detector = StubPrDetector::ok(Some(url));
+    let TestHarness { handler, .. } = TestHarness::new(db.clone(), detector.clone());
+    let handler = handler.with_pr_state_checker(Arc::new(
+        crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open)
+            .with_head_ref_name(format!("boss/{execution}")),
+    ));
+    handler.bind_published_pr_before_outcomes(&execution).await.unwrap();
+    let (WorkItem::Task(task) | WorkItem::Chore(task)) = db.get_work_item(&task).unwrap() else {
+        panic!("expected follow-up")
+    };
+    assert_eq!(task.pr_url.as_deref(), Some(url));
+    assert_eq!(task.status, TaskStatus::Active);
+    assert!(db.get_execution(&execution).unwrap().status.is_live());
+    assert_eq!(detector.call_count(), 1);
+    handler.bind_published_pr_before_outcomes(&execution).await.unwrap();
+    assert_eq!(detector.call_count(), 1, "already-bound retries need no lookup");
+}
