@@ -347,13 +347,14 @@ The reviewer emits a single structured `ReviewResult`
 ```
 
 - `revision_warranted` is computed by the reviewer but **gated by the
-  engine** (`passes_severity_gate` in `pr_review/parsing.rs`): a revision
-  is created iff at least one finding is `critical`/`high`, **or** any
-  finding has category `regression`, `duplication`, `deferred_scope`, or
-  `agent_isms` (the latter three added post-design by operator directive
-  — they mark defects severity alone under-weights). The gate governs in
-  both directions: a `revision_warranted: true` with only medium
-  readability findings creates no revision.
+  engine** (`passes_severity_gate_with_bar` in `pr_review/parsing.rs`). On
+  automatic pre-merge reviews, a revision is created iff at least one finding
+  is `critical`/`high`, or a finding in `regression`, `duplication`,
+  `deferred_scope`, or `agent_isms` is medium or above. Lower findings in
+  those four categories are posted as a comment. Explicit manual reviews
+  use the any-severity category gate; post-merge reviews use their own gate.
+  A `revision_warranted: true` with only medium readability findings creates
+  no revision.
 - _Divergence (robustness):_ the plan made `regression_check` mandatory
   ("must be present, `performed` must be true"). In practice reviewers
   sometimes omitted or malformed it and strict parsing discarded whole
