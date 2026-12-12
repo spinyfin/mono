@@ -1021,6 +1021,11 @@ async fn dispatch_live_worker_state_outcome(
                         }
                     };
                     if !candidates.is_empty() {
+                        if let Some(head) = pr_status::parse_published_head(&feed.output_text) {
+                            for url in &candidates {
+                                server_state.ci_observations.announce_head(url, &head);
+                            }
+                        }
                         let finalization_armed =
                             boss_engine_completion::pr_url_capture::is_pr_url_finalization_command_str(&feed.command);
                         let outcome = server_state.background.staged_pr_urls.record_command_observations(

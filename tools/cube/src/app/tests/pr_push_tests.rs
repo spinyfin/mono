@@ -107,6 +107,7 @@ fn pr_push_happy_path_advance() {
     runner.assert_exhausted();
     assert_eq!(result.payload["action"], "pushed");
     assert_eq!(result.payload["number"], 42);
+    assert_eq!(result.payload["head"], "deadbeef");
     assert!(result.payload["url"].as_str().unwrap().contains("/pull/42"));
 }
 
@@ -155,6 +156,7 @@ fn pr_push_noop_idempotency() {
     runner.assert_exhausted();
     assert_eq!(result.payload["action"], "noop");
     assert_eq!(result.payload["number"], 42);
+    assert_eq!(result.payload["head"], "abc123");
 }
 
 #[test]

@@ -731,6 +731,11 @@ pub(crate) enum PrCommand {
     /// `--json` output means no baseline was snapshotted for this
     /// execution — see the human-readable output for what that implies.
     Body,
+    /// Shared CI observation for your own PR: head SHA, observed_at, and
+    /// per-check outcomes from the merge poller. Never a per-worker GitHub
+    /// fetch. A snapshot fails explicitly when data is missing, stale, or
+    /// incomplete; `--wait` holds until CI settles or the timeout elapses.
+    Checks(PrChecksArgs),
 }
 
 #[derive(Debug, Clone, Args)]
@@ -742,6 +747,18 @@ pub(crate) struct PrStatusArgs {
     /// exhausted; never blocks or errors on throttling.
     #[arg(long)]
     pub(crate) refresh: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct PrChecksArgs {
+    /// Hold until required CI on the announced head settles, or until
+    /// `--timeout` elapses (default 2h).
+    #[arg(long)]
+    pub(crate) wait: bool,
+    /// Bound a wait (`30s`, `5m`, `2h`, or a bare second count). Implies
+    /// `--wait`. Capped at 2 hours.
+    #[arg(long, value_name = "DURATION")]
+    pub(crate) timeout: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]

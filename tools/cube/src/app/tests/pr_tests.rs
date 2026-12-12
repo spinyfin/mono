@@ -190,6 +190,7 @@ fn ensure_pr_created_json_has_action_url_number() {
     assert_eq!(result.payload["action"], "created");
     assert_eq!(result.payload["url"], "https://github.com/spinyfin/mono/pull/42");
     assert_eq!(result.payload["number"], 42);
+    assert_eq!(result.payload["head"], "abc123");
     assert!(
         result.payload.get("pr_bookmark").is_none(),
         "publication writes no pr/<n> alias: {}",
@@ -260,6 +261,7 @@ fn ensure_pr_exists_json_has_action_url_number() {
     assert_eq!(result.payload["action"], "exists");
     assert_eq!(result.payload["url"], "https://github.com/spinyfin/mono/pull/7");
     assert_eq!(result.payload["number"], 7);
+    assert_eq!(result.payload["head"], "abc123");
     assert!(
         result.payload.get("pr_bookmark").is_none(),
         "publication writes no pr/<n> alias: {}",
@@ -802,6 +804,7 @@ fn pr_create_opens_pr_when_none_exists() {
     assert_eq!(result.message, "https://github.com/spinyfin/mono/pull/42");
     assert_eq!(result.payload["action"], "created");
     assert_eq!(result.payload["number"], 42);
+    assert_eq!(result.payload["head"], "abc123");
     assert!(
         result.payload.get("pr_bookmark").is_none(),
         "publication writes no pr/<n> alias: {}",
@@ -852,6 +855,7 @@ fn pr_create_is_idempotent_when_pr_already_exists() {
     assert_eq!(result.message, "https://github.com/spinyfin/mono/pull/7");
     assert_eq!(result.payload["action"], "already_exists");
     assert_eq!(result.payload["number"], 7);
+    assert_eq!(result.payload["head"], "published");
     assert!(
         result.payload.get("pr_bookmark").is_none(),
         "publication writes no pr/<n> alias: {}",
@@ -961,6 +965,7 @@ fn pr_update_pushes_when_stacked_pr_exists() {
     assert_eq!(result.message, "https://github.com/spinyfin/mono/pull/7");
     assert_eq!(result.payload["action"], "updated");
     assert_eq!(result.payload["number"], 7);
+    assert_eq!(result.payload["head"], "abc123");
     assert!(
         result.payload.get("pr_bookmark").is_none(),
         "publication writes no pr/<n> alias: {}",

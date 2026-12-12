@@ -433,6 +433,29 @@ impl WaitRegistry {
             tracing::warn!(execution_id, reason, ?err, "failed to settle durable wait on forget");
         }
     }
+
+    /// End the live wait identified by `generation` without wiping the
+    /// per-execution budget. A later `declare` still charges against
+    /// `total_granted_secs`. No-op when a newer wait has already replaced it.
+    pub fn cancel(&self, execution_id: &str, generation: u64, now_epoch_secs: i64, reason: &str) -> bool {
+        let matched = {
+            let mut guard = self.inner.lock().expect("WaitRegistry mutex poisoned");
+            let Some(state) = guard.get_mut(execution_id) else {
+                return false;
+            };
+            if state.generation != generation || state.active.is_none() {
+                return false;
+            }
+            state.active = None;
+            true
+        };
+        if let Some(work_db) = &self.work_db
+            && let Err(err) = work_db.settle_active_waits_for_execution(execution_id, now_epoch_secs, reason)
+        {
+            tracing::warn!(execution_id, reason, ?err, "failed to settle durable wait on cancel");
+        }
+        matched
+    }
 }
 
 impl boss_engine_live_worker_state::DeclaredWaitSource for WaitRegistry {
@@ -558,6 +581,36 @@ mod tests {
         registry
             .declare("exec_a", "fresh".into(), None, WAIT_MAX_DURATION_SECS, 0)
             .expect("forgetting must restore the full budget");
+    }
+
+    #[test]
+    fn cancel_clears_the_active_wait_without_wiping_budget() {
+        let registry = WaitRegistry::new();
+        let record = registry.declare("exec_a", "ci".into(), None, 60, 0).unwrap();
+        assert!(registry.cancel("exec_a", record.generation, 10, "pr_checks_wait_ended"));
+        assert!(registry.active("exec_a", 10).is_none());
+        assert_eq!(registry.total_granted_secs("exec_a"), 60);
+        assert!(
+            !registry.cancel("exec_a", record.generation, 11, "pr_checks_wait_ended"),
+            "a second cancel of the same generation is a no-op"
+        );
+        registry
+            .declare("exec_a", "again".into(), None, WAIT_MAX_DURATION_SECS, 20)
+            .expect("cancel must leave remaining budget usable");
+        assert_eq!(registry.total_granted_secs("exec_a"), 60 + WAIT_MAX_DURATION_SECS);
+        let err = registry
+            .declare("exec_a", "third".into(), None, WAIT_MAX_DURATION_SECS, 30)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                WaitDeclareError::CapExhausted {
+                    used,
+                    ..
+                } if used == 60 + WAIT_MAX_DURATION_SECS
+            ),
+            "cancel must keep the charged budget: {err:?}"
+        );
     }
 
     #[test]

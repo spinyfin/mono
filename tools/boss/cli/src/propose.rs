@@ -1570,7 +1570,7 @@ fn nonempty_flag(value: Option<String>) -> Option<String> {
 
 /// Parse `--duration` into seconds. Accepts a bare integer or a compact
 /// duration (`30s`, `5m`, `2h`, `1h30m`); the engine enforces the upper bound.
-fn parse_wait_duration_secs(raw: &str) -> Result<u64, String> {
+pub(crate) fn parse_wait_duration_secs(raw: &str) -> Result<u64, String> {
     let trimmed = raw.trim();
     let secs = if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
         trimmed

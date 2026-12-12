@@ -105,6 +105,10 @@ struct Entry {
 #[derive(Default)]
 struct State {
     entries: HashMap<String, Entry>,
+    /// Authoritative latest-push SHA per PR, retained even with no interest
+    /// so a push that lands before the first `boss pr checks` subscribe is
+    /// not forgotten. Never sourced from a cached observation or DB head.
+    latest_heads: HashMap<String, String>,
     generation: u64,
 }
 
@@ -123,9 +127,11 @@ impl CiObservations {
         let mut state = self.state.lock().unwrap();
         state.generation += 1;
         let generation = state.generation;
+        let latest = state.latest_heads.get(pr_url).cloned();
         let entry = state.entries.entry(pr_url.to_owned()).or_insert_with(|| {
             Entry::builder()
                 .generation(generation)
+                .maybe_head(latest)
                 .in_flight(false)
                 .due(Instant::now())
                 .interval(MIN_CI_INTERVAL)
@@ -143,14 +149,20 @@ impl CiObservations {
 
     /// Call after an authoritative push/head announcement, never from a cached
     /// consumer request. Invalidates observations AND already-started fetches.
-    /// No retained interest means no cached result exists to invalidate.
+    /// The SHA is retained even with no current interest so a later subscribe
+    /// does not treat an older observed head as the latest push.
     pub fn announce_head(&self, pr_url: &str, head_sha: &str) {
         let mut state = self.state.lock().unwrap();
+        let previous = state.latest_heads.insert(pr_url.to_owned(), head_sha.to_owned());
+        if previous.as_deref() == Some(head_sha) {
+            if let Some(entry) = state.entries.get_mut(pr_url) {
+                entry.head = Some(head_sha.to_owned());
+            }
+            return;
+        }
         state.generation += 1;
         let generation = state.generation;
-        if let Some(entry) = state.entries.get_mut(pr_url)
-            && entry.head.as_deref() != Some(head_sha)
-        {
+        if let Some(entry) = state.entries.get_mut(pr_url) {
             entry.generation = generation;
             entry.head = Some(head_sha.to_owned());
             entry.in_flight = false;
@@ -160,6 +172,12 @@ impl CiObservations {
             entry.updates.send_replace(CiReading::Pending);
             self.wake.notify_one();
         }
+    }
+
+    /// Latest push SHA announced for `pr_url`, if any. Independent of whether
+    /// an interest currently exists.
+    pub fn announced_head(&self, pr_url: &str) -> Option<String> {
+        self.state.lock().unwrap().latest_heads.get(pr_url).cloned()
     }
 
     pub fn interested_urls(&self) -> Vec<String> {
@@ -268,6 +286,19 @@ impl CiInterest {
             }
             _ => CiReading::Pending,
         }
+    }
+
+    /// Freshness-checked latest reading without requiring an announced head.
+    /// Used only after this interest has observed a post-subscribe publish.
+    pub fn latest(&self) -> CiReading {
+        let state = self.service.state.lock().unwrap();
+        let Some(entry) = state.entries.get(&self.pr_url) else {
+            return CiReading::Pending;
+        };
+        if entry.observed.is_some_and(|at| at.elapsed() >= CI_FRESHNESS) {
+            return CiReading::Stale;
+        }
+        entry.updates.borrow().clone()
     }
 
     /// Notification only: always use `current` to validate head and freshness.
@@ -400,5 +431,32 @@ mod tests {
             required_status: OpenPrCiStatus::Clean,
         };
         assert!(with_ci.settled());
+    }
+
+    #[test]
+    fn announce_before_subscribe_is_remembered() {
+        let service = CiObservations::default();
+        service.announce_head("https://github.com/foo/bar/pull/1", "new");
+        assert_eq!(
+            service.announced_head("https://github.com/foo/bar/pull/1").as_deref(),
+            Some("new")
+        );
+        let interest = service.subscribe("https://github.com/foo/bar/pull/1");
+        assert_eq!(interest.current("new"), CiReading::Pending);
+        assert_eq!(interest.current("old"), CiReading::Pending);
+    }
+
+    #[test]
+    fn newer_announce_invalidates_an_older_observation() {
+        let service = CiObservations::default();
+        let interest = service.subscribe("https://github.com/foo/bar/pull/1");
+        service.announce_head("https://github.com/foo/bar/pull/1", "old");
+        service.announce_head("https://github.com/foo/bar/pull/1", "new");
+        assert_eq!(
+            service.announced_head("https://github.com/foo/bar/pull/1").as_deref(),
+            Some("new")
+        );
+        assert_eq!(interest.current("old"), CiReading::Pending);
+        assert_eq!(interest.current("new"), CiReading::Pending);
     }
 }

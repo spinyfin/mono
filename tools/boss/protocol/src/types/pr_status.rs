@@ -1,7 +1,8 @@
-//! Types for `boss pr status` and `boss pr body` — bounded, read-only
-//! worker verbs over PR state Boss already has stored (the merge poller's
-//! last probe, and the execution-start PR snapshot), so a worker does not
-//! need to shell out to `gh pr view` / `gh pr edit --body` just to *read*
+//! Types for `boss pr status`, `boss pr body`, and `boss pr checks` —
+//! bounded, read-only worker verbs over PR state Boss already has stored
+//! (the merge poller's last probe, the execution-start PR snapshot, and
+//! shared PR-head CI observations), so a worker does not need to shell out
+//! to `gh pr view` / `gh pr edit --body` / `gh pr checks` just to *read*
 //! what Boss already knows.
 //!
 //! Design: `tools/boss/docs/designs/worker-proposal-api-replace-fragile-worker-to-engine-seams.md`
@@ -83,4 +84,57 @@ pub struct PrBodyView {
     /// description is stored as `Some("")`, not `None`. See `boss pr body
     /// --help` for what to do in the `None` case.
     pub body: Option<String>,
+}
+
+/// Terminal or non-terminal outcome of `boss pr checks`. Snapshot calls
+/// report [`Self::NoData`] / [`Self::Error`] / [`Self::NoPr`] instead of
+/// blocking; `--wait` reports [`Self::Pass`] / [`Self::Fail`] when CI
+/// settles, or [`Self::Timeout`] / [`Self::Cancelled`] / [`Self::Error`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PrChecksOutcome {
+    Pass,
+    Fail,
+    Pending,
+    Timeout,
+    Cancelled,
+    Error,
+    NoData,
+    NoPr,
+}
+
+/// One check-rollup leaf in a [`PrChecksView`]. Review and merge-queue
+/// leaves are included for diagnostics and never authorize a pass.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct PrCheckView {
+    pub name: String,
+    pub required: bool,
+    /// `"ci"`, `"review"`, or `"merge_queue"`.
+    pub role: String,
+    /// `"pass"`, `"fail"`, or `"in_flight"`.
+    pub verdict: String,
+    pub conclusion: Option<String>,
+    pub details_url: Option<String>,
+    pub status: Option<String>,
+}
+
+/// The sanitized reply to `boss pr checks`: the caller's own PR's CI
+/// observation as the shared merge-poller last published it for the
+/// announced head. Never a per-worker GitHub fetch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
+pub struct PrChecksView {
+    pub outcome: PrChecksOutcome,
+    #[serde(default)]
+    #[builder(default)]
+    pub checks: Vec<PrCheckView>,
+    pub completeness: Option<String>,
+    pub completeness_reason: Option<String>,
+    pub error: Option<String>,
+    pub head_sha: Option<String>,
+    /// Unix epoch seconds (decimal string) of the observation this
+    /// response reflects. `None` when no observation has been published.
+    pub observed_at: Option<String>,
+    pub pr_url: Option<String>,
 }
