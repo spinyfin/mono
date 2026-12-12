@@ -5,6 +5,9 @@
 
 use std::path::Path;
 
+#[cfg(test)]
+pub(crate) mod python_batch;
+
 use async_trait::async_trait;
 use boss_engine_structured_output::StructuredOutputKind;
 use boss_engine_structured_output::fallback::FallbackCandidate;

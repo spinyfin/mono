@@ -169,14 +169,12 @@ fn authorize(process_home: &Path, payload: &Value) -> (i32, Value, String) {
     authorize_with_env(process_home, payload, &[])
 }
 
-fn authorize_with_env(process_home: &Path, payload: &Value, env: &[(&str, &str)]) -> (i32, Value, String) {
-    let adapter = adapter_path(process_home);
+fn adapter_command(process_home: &Path, env: &[(&str, &str)]) -> Command {
     let policy = policy_path(process_home);
     let policy_doc: Value = serde_json::from_str(&fs::read_to_string(&policy).unwrap()).unwrap();
     let run_id = policy_doc["run_id"].as_str().unwrap();
     let mut cmd = Command::new("python3");
-    cmd.arg(&adapter)
-        .env("BOSS_AGY_POLICY", &policy)
+    cmd.env("BOSS_AGY_POLICY", &policy)
         .env("BOSS_AGY_FORWARDER", policy_doc["forwarder"].as_str().unwrap())
         .env("BOSS_RUN_ID", run_id)
         .env_remove("BOSS_STRUCTURED_OUTPUT")
@@ -187,6 +185,12 @@ fn authorize_with_env(process_home: &Path, payload: &Value, env: &[(&str, &str)]
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    cmd
+}
+
+fn authorize_with_env(process_home: &Path, payload: &Value, env: &[(&str, &str)]) -> (i32, Value, String) {
+    let mut cmd = adapter_command(process_home, env);
+    cmd.arg(adapter_path(process_home));
     let mut child = cmd.spawn().expect("spawn python3 adapter");
     child
         .stdin
@@ -199,6 +203,51 @@ fn authorize_with_env(process_home: &Path, payload: &Value, env: &[(&str, &str)]
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let body = serde_json::from_str(stdout.trim()).unwrap_or_else(|_| json!({"raw": stdout}));
     (output.status.code().unwrap_or(-1), body, stderr)
+}
+
+fn authorize_batch(process_home: &Path, payloads: &[Value], env: &[(&str, &str)]) -> Vec<(i32, Value, String)> {
+    crate::test_support::python_batch::run(
+        &mut adapter_command(process_home, env),
+        &adapter_path(process_home),
+        payloads,
+    )
+    .into_iter()
+    .map(|(status, stdout, stderr)| {
+        let body = serde_json::from_str(stdout.trim()).unwrap_or_else(|_| json!({"raw": stdout}));
+        (status, body, stderr)
+    })
+    .collect()
+}
+
+#[test]
+fn batched_adapter_calls_match_fresh_process_decisions_and_forward_every_payload() {
+    let fx = Fixture::new("run-batched-adapter");
+    let forwarded = fx.tmp.path().join("forwarded.jsonl");
+    // Verify every main() still invokes the forwarder, including denied calls.
+    let quoted = boss_ssh_transport::shell_quote(&forwarded.display().to_string());
+    write_exec(
+        &fx.forwarder(),
+        &format!("#!/bin/sh\ncat >> {quoted}\nprintf '\\n' >> {quoted}\n"),
+    );
+    fx.install(WorkerKind::Standard);
+    let payloads: Vec<_> = ["pwd", "sudo -n true", "pwd"]
+        .into_iter()
+        .map(run_command_payload)
+        .collect();
+    let batch = authorize_batch(&fx.process_home, &payloads, &[]);
+    assert_eq!(
+        batch.iter().map(|(_, body, _)| decision(body)).collect::<Vec<_>>(),
+        ["auto_approve", "deny", "auto_approve"]
+    );
+    let observed: Vec<Value> = fs::read_to_string(&forwarded)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(observed, payloads);
+    for (payload, result) in payloads.iter().zip(batch) {
+        assert_eq!(result, authorize(&fx.process_home, payload));
+    }
 }
 
 fn decision(body: &Value) -> &str {

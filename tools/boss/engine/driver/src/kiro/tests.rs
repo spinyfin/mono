@@ -1610,114 +1610,135 @@ async fn assert_real_entry_point_delivers_brief(mode: &str) {
     );
 }
 
-#[tokio::test]
-async fn startup_failures_withhold_brief_through_real_entry_point_and_launcher() {
-    // Failure 1: Signed-out TUI dialog ("You are not logged in. Login now?") -> BlockingDialogOnScreen, never answered!
-    // Failure 2: Foreign hook in KIRO_DUMP_CONFIGURATION -> integrity check fails before handshake or brief!
-    // Failure 3: UserPromptSubmit hook fails to block check line -> post-handshake check sees turn_start and aborts before brief!
-    for (mode, expected_substr) in [
-        ("tui_signed_out", "BlockingDialogOnScreen"),
-        ("tui_v3_launch_prompt", "matched marker 'Kiro CLI 3.0 is here.'"),
-        ("dump_foreign_hook", "unexpected hook resource"),
-        ("skip_prompt_hook", "check line started a model turn"),
-        ("kas_below_floor", "unsupported Kiro/KAS version"),
-        ("wrong_kas", "unsupported Kiro/KAS version"),
-        ("cli_below_floor", "unsupported Kiro/KAS version"),
-        ("cli_other_major", "unsupported Kiro/KAS version"),
-        ("cli_malformed", "unsupported Kiro/KAS version"),
-        ("cli_missing", "unsupported Kiro/KAS version"),
-        ("cli_duplicate", "unsupported Kiro/KAS version"),
-        ("kas_missing", "unsupported Kiro/KAS version"),
-        ("kas_duplicate", "unsupported Kiro/KAS version"),
-        ("kas_suffix", "unsupported Kiro/KAS version"),
-        ("user_config_dir_ignored", "agent.userConfigDir.ignored"),
-        (
-            "wrong_home_path",
-            "did not initialize session persistence under private KIRO_HOME",
-        ),
-        ("missing_chat_log", "waiting for kiro-chat.log"),
-    ] {
-        let fx = KiroTestFixture::new(Some(mode), true);
-        let driver = KiroDriver::default();
-        let run_id = format!("run-fail-{mode}");
-        let secret_brief = "PRIVATE_NEVER_DELIVERED_BRIEF_4419";
+// Each scenario keeps a private fixture and is a separate test so Bazel can
+// distribute them across shards.
+mod startup_failures {
+    use super::*;
 
-        let state = driver
-            .provision_workspace(&fx.workspace, secret_brief, &run_id)
-            .await
-            .unwrap()
-            .unwrap();
-        let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
-        driver
-            .write_permission_config(
-                &fx.permission_input(&run_id, WorkerKind::Standard, false),
-                fx._temp.path(),
-            )
-            .await
-            .unwrap();
+    macro_rules! startup_failure {
+        ($name:ident, $diagnostic:literal) => {
+            #[tokio::test]
+            async fn $name() {
+                assert_startup_failure(stringify!($name), $diagnostic).await;
+            }
+        };
+    }
 
-        let plan = driver.spawn_invocation(
-            SpawnRequest::builder()
-                .model(KIRO_SONNET_MODEL)
-                .effort("low")
-                .non_opus_auto_mode(false)
-                .run_id(&run_id)
-                .build(),
-        );
-        let output = execute_spawn_plan(&plan, &fx.workspace, &[]);
-        assert_eq!(
-            output.status.code(),
-            Some(initial_prompt::BRIEF_NOT_DELIVERED_EXIT),
-            "mode={mode} stderr={}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let delivery_home = driver.delivery_home(&fx.workspace, &run_id);
-        assert!(!initial_prompt::delivered_marker_present(&delivery_home), "mode={mode}");
+    startup_failure!(tui_signed_out, "BlockingDialogOnScreen");
+    startup_failure!(tui_v3_launch_prompt, "matched marker 'Kiro CLI 3.0 is here.'");
+    startup_failure!(dump_foreign_hook, "unexpected hook resource");
+    startup_failure!(skip_prompt_hook, "check line started a model turn");
+    startup_failure!(kas_below_floor, "unsupported Kiro/KAS version");
+    startup_failure!(wrong_kas, "unsupported Kiro/KAS version");
+    startup_failure!(cli_below_floor, "unsupported Kiro/KAS version");
+    startup_failure!(cli_other_major, "unsupported Kiro/KAS version");
+    startup_failure!(cli_malformed, "unsupported Kiro/KAS version");
+    startup_failure!(cli_missing, "unsupported Kiro/KAS version");
+    startup_failure!(cli_duplicate, "unsupported Kiro/KAS version");
+    startup_failure!(kas_missing, "unsupported Kiro/KAS version");
+    startup_failure!(kas_duplicate, "unsupported Kiro/KAS version");
+    startup_failure!(kas_suffix, "unsupported Kiro/KAS version");
+    startup_failure!(user_config_dir_ignored, "agent.userConfigDir.ignored");
+    startup_failure!(
+        wrong_home_path,
+        "did not initialize session persistence under private KIRO_HOME"
+    );
+    startup_failure!(missing_chat_log, "waiting for kiro-chat.log");
+}
+
+async fn assert_startup_failure(mode: &str, expected_substr: &str) {
+    let fx = KiroTestFixture::new(Some(mode), true);
+    let driver = KiroDriver::default();
+    let run_id = format!("run-fail-{mode}");
+    let secret_brief = "PRIVATE_NEVER_DELIVERED_BRIEF_4419";
+
+    let state = driver
+        .provision_workspace(&fx.workspace, secret_brief, &run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
+    driver
+        .write_permission_config(
+            &fx.permission_input(&run_id, WorkerKind::Standard, false),
+            fx._temp.path(),
+        )
+        .await
+        .unwrap();
+
+    let plan = driver.spawn_invocation(
+        SpawnRequest::builder()
+            .model(KIRO_SONNET_MODEL)
+            .effort("low")
+            .non_opus_auto_mode(false)
+            .run_id(&run_id)
+            .build(),
+    );
+    if mode == "missing_chat_log" {
+        // This stand-in never creates the log. Shorten the shared launcher
+        // deadline (composer-ready, setup, pre-check, and chat-log wait) so
+        // the timeout path is exercised without the production 30s window.
+        // 5s leaves headroom for earlier stages on a loaded executor.
+        // All other startup scenarios retain the production timeout.
+        let launcher = driver.delivery_home(&fx.workspace, &run_id).join("initial-prompt.py");
+        let source = fs::read_to_string(&launcher).unwrap();
+        let default_timeout = "readiness_timeout=30,";
+        assert_eq!(source.matches(default_timeout).count(), 1);
+        fs::write(&launcher, source.replace(default_timeout, "readiness_timeout=5,")).unwrap();
+    }
+    let output = execute_spawn_plan(&plan, &fx.workspace, &[]);
+    assert_eq!(
+        output.status.code(),
+        Some(initial_prompt::BRIEF_NOT_DELIVERED_EXIT),
+        "mode={mode} stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let delivery_home = driver.delivery_home(&fx.workspace, &run_id);
+    assert!(!initial_prompt::delivered_marker_present(&delivery_home), "mode={mode}");
+    assert!(
+        initial_prompt::undelivered_marker_present(&delivery_home),
+        "mode={mode}"
+    );
+    assert!(
+        initial_prompt::is_brief_not_delivered(output.status.code(), Some(&delivery_home), None),
+        "mode={mode}"
+    );
+
+    let diag = initial_prompt::startup_failure_diagnostics(&delivery_home).unwrap();
+    assert!(diag.contains(expected_substr), "mode={mode} diag={diag}");
+    let launch_refusal = super::classify_error::launch_refusal_from_diagnostics(&diag);
+    assert_eq!(
+        launch_refusal.is_some_and(|error| error.requires_launch_verification),
+        mode.starts_with("kas_") || mode == "wrong_kas",
+        "mode={mode} diag={diag}"
+    );
+
+    if mode == "tui_signed_out" {
+        assert!(diag.contains("kiro-cli login"), "login remedy missing: {diag}");
         assert!(
-            initial_prompt::undelivered_marker_present(&delivery_home),
-            "mode={mode}"
+            !runtime.tmp_dir.join("dialog-received-input").exists(),
+            "signed-out login prompt must never receive any keystroke"
+        );
+    }
+    if mode == "tui_v3_launch_prompt" {
+        assert_eq!(
+            initial_prompt::blocking_dialog_marker(&delivery_home).as_deref(),
+            Some(super::V3_LAUNCH_PROMPT_MARKER),
+            "the engine must be able to name the prompt"
         );
         assert!(
-            initial_prompt::is_brief_not_delivered(output.status.code(), Some(&delivery_home), None),
-            "mode={mode}"
+            diag.contains("Stay on V2, remind me later"),
+            "the screen is reported: {diag}"
         );
-
-        let diag = initial_prompt::startup_failure_diagnostics(&delivery_home).unwrap();
-        assert!(diag.contains(expected_substr), "mode={mode} diag={diag}");
-        let launch_refusal = super::classify_error::launch_refusal_from_diagnostics(&diag);
-        assert_eq!(
-            launch_refusal.is_some_and(|error| error.requires_launch_verification),
-            mode.starts_with("kas_") || mode == "wrong_kas",
-            "mode={mode} diag={diag}"
+        assert!(
+            !runtime.tmp_dir.join("dialog-received-input").exists(),
+            "the agent-version menu must never receive any keystroke"
         );
-
-        if mode == "tui_signed_out" {
-            assert!(diag.contains("kiro-cli login"), "login remedy missing: {diag}");
-            assert!(
-                !runtime.tmp_dir.join("dialog-received-input").exists(),
-                "signed-out login prompt must never receive any keystroke"
-            );
-        }
-        if mode == "tui_v3_launch_prompt" {
-            assert_eq!(
-                initial_prompt::blocking_dialog_marker(&delivery_home).as_deref(),
-                Some(super::V3_LAUNCH_PROMPT_MARKER),
-                "the engine must be able to name the prompt"
-            );
-            assert!(
-                diag.contains("Stay on V2, remind me later"),
-                "the screen is reported: {diag}"
-            );
-            assert!(
-                !runtime.tmp_dir.join("dialog-received-input").exists(),
-                "the agent-version menu must never receive any keystroke"
-            );
-        }
-        let delivered_file = runtime.tmp_dir.join("delivered-prompts.txt");
-        if delivered_file.exists() {
-            let text = fs::read_to_string(&delivered_file).unwrap();
-            assert!(!text.contains(secret_brief), "mode={mode} leaked brief: {text}");
-        }
+    }
+    let delivered_file = runtime.tmp_dir.join("delivered-prompts.txt");
+    if delivered_file.exists() {
+        let text = fs::read_to_string(&delivered_file).unwrap();
+        assert!(!text.contains(secret_brief), "mode={mode} leaked brief: {text}");
     }
 }
 

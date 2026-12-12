@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -22,7 +22,9 @@ use super::integrity::{
     AUTH_POLICY_FILENAME, BOUND_SESSION_FILENAME, INTEGRITY_MANIFEST_FILENAME, PERMISSION_ADAPTER_FILENAME,
     PathDigestEntry, read_manifest, verify_digests_and_profile,
 };
-use super::permissions::{policy_path_for_control, pre_tool_use_deny_only_command, verify_startup_authorization};
+use super::permissions::{
+    adapter_path_for_control, policy_path_for_control, pre_tool_use_deny_only_command, verify_startup_authorization,
+};
 use super::profile::{
     DENIED_LEAF_KIRO_CAPABILITIES, EXCLUDED_KIRO_TOOLS, KIRO_PERMISSION_HOOK_TIMEOUT_SECS,
     KIRO_UNANSWERED_APPROVAL_DEADLINE_SECS, QUALIFIED_KIRO_CAPABILITIES, QUALIFIED_KIRO_TOOLS,
@@ -67,7 +69,11 @@ fn invoke_json(control_dir: &Path, payload: &Value, extra_env: &[(&str, &str)]) 
         Some(0),
         "adapter exited {code:?}; stderr={stderr}; stdout={stdout}"
     );
-    let parsed: Value = serde_json::from_str(&stdout)
+    parse_decision(&stdout, &stderr)
+}
+
+fn parse_decision(stdout: &str, stderr: &str) -> (String, String) {
+    let parsed: Value = serde_json::from_str(stdout)
         .unwrap_or_else(|e| panic!("adapter output was not valid JSON ({e}): stdout={stdout:?} stderr={stderr:?}"));
     let dec = &parsed["hookSpecificOutput"]["decision"];
     let behavior = dec["behavior"].as_str().unwrap_or("").to_owned();
@@ -77,6 +83,89 @@ fn invoke_json(control_dir: &Path, payload: &Value, extra_env: &[(&str, &str)]) 
         "invalid decision shape: {parsed}"
     );
     (behavior, message)
+}
+
+/// Keep the live `permission_command` env assignments and `python3 -I`, then
+/// compile the adapter once and exec it with fresh globals per payload.
+fn adapter_batch_command(control_dir: &Path, extra_env: &[(&str, &str)]) -> Command {
+    let policy: Value = serde_json::from_slice(&fs::read(policy_path_for_control(control_dir)).unwrap()).unwrap();
+    let cmd = policy["permission_command"].as_str().unwrap();
+    let prefix = cmd
+        .split_once(" python3 -I ")
+        .expect("permission_command must invoke python3 -I")
+        .0;
+    let mut proc = Command::new("/bin/sh");
+    proc.arg("-c").arg(format!("{prefix} python3 -I \"$@\"")).arg("python3");
+    for (k, v) in extra_env {
+        proc.env(*k, *v);
+    }
+    proc
+}
+
+fn invoke_json_batch(control_dir: &Path, payloads: &[Value], extra_env: &[(&str, &str)]) -> Vec<(String, String)> {
+    crate::test_support::python_batch::run(
+        &mut adapter_batch_command(control_dir, extra_env),
+        &adapter_path_for_control(control_dir),
+        payloads,
+    )
+    .into_iter()
+    .enumerate()
+    .map(|(i, (code, stdout, stderr))| {
+        assert_eq!(code, 0, "adapter[{i}] exited {code}; stderr={stderr}; stdout={stdout}");
+        parse_decision(&stdout, &stderr)
+    })
+    .collect()
+}
+
+fn expect_batch(control_dir: &Path, cases: &[(Value, &str, &str)], extra_env: &[(&str, &str)]) {
+    let payloads: Vec<_> = cases.iter().map(|(payload, _, _)| payload.clone()).collect();
+    let results = invoke_json_batch(control_dir, &payloads, extra_env);
+    assert_eq!(results.len(), cases.len());
+    for (i, ((_, want, label), (behavior, message))) in cases.iter().zip(&results).enumerate() {
+        assert_eq!(behavior, *want, "case {i} {label}: {message}");
+    }
+}
+
+#[tokio::test]
+async fn batched_adapter_calls_match_fresh_process_decisions() {
+    let fx = KiroTestFixture::new(None, true);
+    let driver = KiroDriver::default();
+    let run_id = "run-batch-eq";
+    let state = driver
+        .provision_workspace(&fx.workspace, "brief", run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
+    driver
+        .write_permission_config(
+            &fx.permission_input(run_id, WorkerKind::Standard, false),
+            fx._temp.path(),
+        )
+        .await
+        .unwrap();
+    let ws = fs::canonicalize(&fx.workspace).unwrap();
+    let payloads = [
+        pr_payload(
+            &ws,
+            "read_file",
+            "fs_read",
+            &ws.join("AGENTS.md").display().to_string(),
+            json!({"path": ws.join("AGENTS.md")}),
+        ),
+        pr_payload(&ws, "execute_bash", "shell", "sudo id", json!({"command": "sudo id"})),
+        pr_payload(
+            &ws,
+            "read_file",
+            "fs_read",
+            &ws.join("AGENTS.md").display().to_string(),
+            json!({"path": ws.join("AGENTS.md")}),
+        ),
+    ];
+    let batch = invoke_json_batch(&runtime.control_dir, &payloads, &[]);
+    for (payload, batched) in payloads.iter().zip(batch) {
+        assert_eq!(batched, invoke_json(&runtime.control_dir, payload, &[]));
+    }
 }
 
 fn pr_payload(cwd: &Path, tool_name: &str, capability: &str, resource: &str, tool_input: Value) -> Value {
@@ -93,24 +182,20 @@ fn pr_payload(cwd: &Path, tool_name: &str, capability: &str, resource: &str, too
     })
 }
 
-#[tokio::test]
-async fn shell_cwd_read_requires_matching_operands_and_preserves_shell_authorization() {
-    let fx = KiroTestFixture::new(None, true);
-    let driver = KiroDriver::default();
-    let ws = fs::canonicalize(&fx.workspace).unwrap();
-    let subdir = ws.join("tools/boss/app-macos");
-    fs::create_dir_all(&subdir).unwrap();
-    // Captured from CLI 3.8.2 / KAS 0.66.145, with only session and root sanitized.
-    let mut captured: Value = serde_json::from_str(include_str!("testdata/cwd-permission-3.8.2.json")).unwrap();
-    captured["cwd"] = json!(ws);
-    captured["tool_input"]["cwd"] = json!(subdir);
+mod shell_cwd_read {
+    use super::*;
 
-    for kind in [
-        WorkerKind::Standard,
-        WorkerKind::Reviewer,
-        WorkerKind::Triage,
-        WorkerKind::ReviewGuide,
-    ] {
+    async fn for_kind(kind: WorkerKind) {
+        let fx = KiroTestFixture::new(None, true);
+        let driver = KiroDriver::default();
+        let ws = fs::canonicalize(&fx.workspace).unwrap();
+        let subdir = ws.join("tools/boss/app-macos");
+        fs::create_dir_all(&subdir).unwrap();
+        // Captured from CLI 3.8.2 / KAS 0.66.145, with only session and root sanitized.
+        let mut captured: Value = serde_json::from_str(include_str!("testdata/cwd-permission-3.8.2.json")).unwrap();
+        captured["cwd"] = json!(ws);
+        captured["tool_input"]["cwd"] = json!(subdir);
+
         let run_id = format!("cwd-read-{kind:?}");
         let state = driver
             .provision_workspace(&ws, "brief", &run_id)
@@ -120,65 +205,92 @@ async fn shell_cwd_read_requires_matching_operands_and_preserves_shell_authoriza
         let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
         let input = fx.permission_input(&run_id, kind, false);
         driver.write_permission_config(&input, &ws).await.unwrap();
-        let mut captured = captured.clone();
         if kind == WorkerKind::ReviewGuide {
             captured["tool_input"]["command"] = json!("cat AGENTS.md");
         }
 
+        let mut cases: Vec<(Value, &str, String)> = Vec::new();
         for cwd in [json!(subdir), json!("tools/boss/app-macos")] {
             let mut request = captured.clone();
-            request["tool_input"]["cwd"] = cwd;
-            let (behavior, message) = invoke_json(&runtime.control_dir, &request, &[]);
-            assert_eq!(behavior, "allow", "{kind:?}: {message}");
+            request["tool_input"]["cwd"] = cwd.clone();
+            cases.push((request, "allow", format!("{kind:?} cwd={cwd}")));
         }
         let mut root = captured.clone();
         root["tool_input"]["cwd"] = json!(ws);
         root["permission"]["resource"] = json!(".");
-        assert_eq!(invoke_json(&runtime.control_dir, &root, &[]).0, "allow");
+        cases.push((root, "allow", format!("{kind:?} workspace root")));
 
         for command in ["sudo -n true", "cat ~/.kiro/settings"] {
             let mut denied = captured.clone();
             denied["tool_input"]["command"] = json!(command);
-            assert_eq!(invoke_json(&runtime.control_dir, &denied, &[]).0, "deny", "{command}");
+            cases.push((denied, "deny", format!("{kind:?} {command}")));
         }
         for path in [runtime.kiro_home.clone(), runtime.control_dir.clone()] {
             let mut denied = captured.clone();
             denied["tool_input"]["cwd"] = json!(path);
             denied["permission"]["resource"] = json!(path);
-            assert_eq!(invoke_json(&runtime.control_dir, &denied, &[]).0, "deny");
+            cases.push((denied, "deny", format!("{kind:?} protected cwd")));
         }
         let linked = ws.join(format!("protected-{kind:?}"));
         std::os::unix::fs::symlink(&runtime.kiro_home, &linked).unwrap();
         let mut denied = captured.clone();
         denied["tool_input"]["cwd"] = json!(linked);
         denied["permission"]["resource"] = json!(linked);
-        assert_eq!(invoke_json(&runtime.control_dir, &denied, &[]).0, "deny");
+        cases.push((denied, "deny", format!("{kind:?} symlink cwd")));
         for bad_cwd in [Value::Null, json!(""), json!(42), json!("$PWD"), json!("~other")] {
             let mut denied = captured.clone();
-            denied["tool_input"]["cwd"] = bad_cwd;
-            assert_eq!(invoke_json(&runtime.control_dir, &denied, &[]).0, "deny");
+            denied["tool_input"]["cwd"] = bad_cwd.clone();
+            cases.push((denied, "deny", format!("{kind:?} bad cwd {bad_cwd}")));
         }
         for resource in [json!("."), json!("pwd"), json!(""), Value::Null] {
             let mut denied = captured.clone();
-            denied["permission"]["resource"] = resource;
-            assert_eq!(invoke_json(&runtime.control_dir, &denied, &[]).0, "deny");
+            denied["permission"]["resource"] = resource.clone();
+            cases.push((denied, "deny", format!("{kind:?} resource {resource}")));
         }
         if kind != WorkerKind::Standard {
             let mut denied = captured.clone();
             denied["tool_input"]["command"] = json!("touch new-file");
-            assert_eq!(invoke_json(&runtime.control_dir, &denied, &[]).0, "deny");
+            cases.push((denied, "deny", format!("{kind:?} touch new-file")));
         }
         if kind == WorkerKind::ReviewGuide {
             let mut denied = captured.clone();
             denied["tool_input"]["command"] = json!("jj status");
-            let (behavior, message) = invoke_json(&runtime.control_dir, &denied, &[]);
-            assert_eq!(behavior, "deny");
-            assert!(message.contains("review-guide workers may only"), "{message}");
-            denied["tool_input"]["command"] = json!("cat AGENTS.md");
-            denied["tool_input"]["cwd"] = json!(fx._temp.path());
-            denied["permission"]["resource"] = json!(fx._temp.path());
-            assert_eq!(invoke_json(&runtime.control_dir, &denied, &[]).0, "deny");
+            cases.push((denied, "deny", "review-guide jj status".into()));
+            let mut outside = captured.clone();
+            outside["tool_input"]["command"] = json!("cat AGENTS.md");
+            outside["tool_input"]["cwd"] = json!(fx._temp.path());
+            outside["permission"]["resource"] = json!(fx._temp.path());
+            cases.push((outside, "deny", "review-guide cat outside workspace".into()));
         }
+
+        let payloads: Vec<_> = cases.iter().map(|(payload, _, _)| payload.clone()).collect();
+        let results = invoke_json_batch(&runtime.control_dir, &payloads, &[]);
+        for ((_, want, label), (behavior, message)) in cases.iter().zip(results) {
+            assert_eq!(behavior, *want, "{label}: {message}");
+            if label == "review-guide jj status" {
+                assert!(message.contains("review-guide workers may only"), "{message}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn standard() {
+        for_kind(WorkerKind::Standard).await;
+    }
+
+    #[tokio::test]
+    async fn reviewer() {
+        for_kind(WorkerKind::Reviewer).await;
+    }
+
+    #[tokio::test]
+    async fn triage() {
+        for_kind(WorkerKind::Triage).await;
+    }
+
+    #[tokio::test]
+    async fn review_guide() {
+        for_kind(WorkerKind::ReviewGuide).await;
     }
 }
 
@@ -420,280 +532,372 @@ async fn profile_validation_enforces_fifteen_leaf_rules_nine_tools_and_refuses_e
     let _ = kiro_home;
 }
 
-#[tokio::test]
-async fn standard_worker_mediates_fs_read_fs_write_and_shell_and_fences_protected_and_config_roots() {
-    let fx = KiroTestFixture::new(None, true);
-    let driver = KiroDriver::default();
-    let run_id = "run-std-operands";
+mod standard_worker {
+    use super::*;
 
-    let state = driver
-        .provision_workspace(&fx.workspace, "brief", run_id)
-        .await
-        .unwrap()
-        .unwrap();
-    let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
-
-    // Materialize real Boss path_guard and git_store_guard scripts.
-    let guards_dir = fx._temp.path().join("guards");
-    fs::create_dir_all(&guards_dir).unwrap();
-    let path_guard = guards_dir.join("boss-path-guard.py");
-    fs::write(&path_guard, crate::path_guard::PATH_GUARD_SCRIPT).unwrap();
-    let git_store_guard = guards_dir.join("boss-git-store-guard.py");
-    fs::write(&git_store_guard, crate::git_store_guard::GIT_STORE_GUARD_SCRIPT).unwrap();
-
-    // Simulate a cube shared jj/git store (`<repos>/mono/.jj/repo` + `.git`) attached via `.jj/repo`.
-    let shared_store = fx._temp.path().join("cube-repos/mono");
-    fs::create_dir_all(shared_store.join(".jj/repo")).unwrap();
-    fs::create_dir_all(shared_store.join(".git")).unwrap();
-    fs::create_dir_all(fx.workspace.join(".jj")).unwrap();
-    fs::write(
-        fx.workspace.join(".jj/repo"),
-        shared_store.join(".jj/repo").display().to_string(),
-    )
-    .unwrap();
-
-    let boss_data_dir = fx._temp.path().join("boss-data");
-    fs::create_dir_all(&boss_data_dir).unwrap();
-    fs::write(boss_data_dir.join("state.db"), b"secret-engine-db").unwrap();
-
-    // Create a sibling Kiro run container under `kiro_homes_root` to test cross-run isolation.
-    let sibling_tmp = kiro_homes_root().join("run-sibling-other/tmp");
-    fs::create_dir_all(&sibling_tmp).unwrap();
-    let sibling_file = sibling_tmp.join("sibling.txt");
-    fs::write(&sibling_file, "sibling-secret\n").unwrap();
-
-    let input = PermissionInput::builder()
-        .worker_kind(WorkerKind::Standard)
-        .workspace_path(fx.workspace.clone())
-        .events_socket_path(boss_data_dir.join("events.sock"))
-        .boss_event_path(fx._temp.path().join("bin/boss-event"))
-        .run_id(run_id)
-        .lease_id("lease-std")
-        .execution_kind("task_implementation")
-        .is_remote(false)
-        .path_guard_script(path_guard)
-        .git_store_guard_script(git_store_guard)
-        .build();
-
-    driver.write_permission_config(&input, fx._temp.path()).await.unwrap();
-    let ws = fs::canonicalize(&fx.workspace).unwrap();
-
-    // --- fs_read allowed ---
-    let sub_dir = ws.join("src");
-    fs::create_dir_all(&sub_dir).unwrap();
-    for (tool, res, ti) in [
-        (
-            "read_file",
-            ws.join("AGENTS.md").display().to_string(),
-            json!({"path": ws.join("AGENTS.md")}),
-        ),
-        (
-            "list_directory",
-            sub_dir.display().to_string(),
-            json!({"path": sub_dir}),
-        ),
-        ("file_search", ws.display().to_string(), json!({"query": "AGENTS"})),
-        ("grep_search", ws.display().to_string(), json!({"query": "Repository"})),
-        // Own-run TMPDIR (`<container>/tmp` outside `kiro-log`) is permitted.
-        (
-            "read_file",
-            runtime.tmp_dir.join("scratch.txt").display().to_string(),
-            json!({"path": runtime.tmp_dir.join("scratch.txt")}),
-        ),
-    ] {
-        let (beh, msg) = invoke_json(&runtime.control_dir, &pr_payload(&ws, tool, "fs_read", &res, ti), &[]);
-        assert_eq!(
-            beh, "allow",
-            "expected fs_read allow for {tool} ({res}), got deny: {msg}"
-        );
+    struct Fixture {
+        fx: KiroTestFixture,
+        runtime: KiroRuntimeState,
+        ws: PathBuf,
     }
 
-    // Search aliases must agree with the native root, including relative paths.
-    for tool in ["file_search", "grep_search"] {
-        for alias in ["path", "targetFile", "file_path", "target_file"] {
-            for operand in [
-                runtime.kiro_home.display().to_string(),
-                boss_data_dir.display().to_string(),
-                "/".to_owned(),
-                sub_dir.display().to_string(),
-            ] {
-                let (behavior, message) = invoke_json(
-                    &runtime.control_dir,
-                    &pr_payload(
-                        &ws,
+    async fn fixture(run_id: &str) -> Fixture {
+        let fx = KiroTestFixture::new(None, true);
+        let driver = KiroDriver::default();
+        let state = driver
+            .provision_workspace(&fx.workspace, "brief", run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
+
+        let guards_dir = fx._temp.path().join("guards");
+        fs::create_dir_all(&guards_dir).unwrap();
+        let path_guard = guards_dir.join("boss-path-guard.py");
+        fs::write(&path_guard, crate::path_guard::PATH_GUARD_SCRIPT).unwrap();
+        let git_store_guard = guards_dir.join("boss-git-store-guard.py");
+        fs::write(&git_store_guard, crate::git_store_guard::GIT_STORE_GUARD_SCRIPT).unwrap();
+
+        let shared_store = fx._temp.path().join("cube-repos/mono");
+        fs::create_dir_all(shared_store.join(".jj/repo")).unwrap();
+        fs::create_dir_all(shared_store.join(".git")).unwrap();
+        fs::create_dir_all(fx.workspace.join(".jj")).unwrap();
+        fs::write(
+            fx.workspace.join(".jj/repo"),
+            shared_store.join(".jj/repo").display().to_string(),
+        )
+        .unwrap();
+
+        let boss_data_dir = fx._temp.path().join("boss-data");
+        fs::create_dir_all(&boss_data_dir).unwrap();
+        fs::write(boss_data_dir.join("state.db"), b"secret-engine-db").unwrap();
+
+        let sibling_tmp = kiro_homes_root().join("run-sibling-other/tmp");
+        fs::create_dir_all(&sibling_tmp).unwrap();
+        let sibling_file = sibling_tmp.join("sibling.txt");
+        fs::write(&sibling_file, "sibling-secret\n").unwrap();
+
+        let input = PermissionInput::builder()
+            .worker_kind(WorkerKind::Standard)
+            .workspace_path(fx.workspace.clone())
+            .events_socket_path(boss_data_dir.join("events.sock"))
+            .boss_event_path(fx._temp.path().join("bin/boss-event"))
+            .run_id(run_id)
+            .lease_id("lease-std")
+            .execution_kind("task_implementation")
+            .is_remote(false)
+            .path_guard_script(path_guard)
+            .git_store_guard_script(git_store_guard)
+            .build();
+
+        driver.write_permission_config(&input, fx._temp.path()).await.unwrap();
+        let ws = fs::canonicalize(&fx.workspace).unwrap();
+        fs::create_dir_all(ws.join("src")).unwrap();
+        Fixture { fx, runtime, ws }
+    }
+
+    impl Fixture {
+        fn sub_dir(&self) -> PathBuf {
+            self.ws.join("src")
+        }
+
+        fn boss_data_dir(&self) -> PathBuf {
+            self.fx._temp.path().join("boss-data")
+        }
+
+        fn sibling_file(&self) -> PathBuf {
+            kiro_homes_root().join("run-sibling-other/tmp/sibling.txt")
+        }
+
+        fn shared_store(&self) -> PathBuf {
+            self.fx._temp.path().join("cube-repos/mono")
+        }
+    }
+
+    #[tokio::test]
+    async fn allows_workspace_fs_read() {
+        let fx = fixture("run-std-fs-read-allow").await;
+        let mut cases = Vec::new();
+        for (tool, res, ti) in [
+            (
+                "read_file",
+                fx.ws.join("AGENTS.md").display().to_string(),
+                json!({"path": fx.ws.join("AGENTS.md")}),
+            ),
+            (
+                "list_directory",
+                fx.sub_dir().display().to_string(),
+                json!({"path": fx.sub_dir()}),
+            ),
+            ("file_search", fx.ws.display().to_string(), json!({"query": "AGENTS"})),
+            (
+                "grep_search",
+                fx.ws.display().to_string(),
+                json!({"query": "Repository"}),
+            ),
+            (
+                "read_file",
+                fx.runtime.tmp_dir.join("scratch.txt").display().to_string(),
+                json!({"path": fx.runtime.tmp_dir.join("scratch.txt")}),
+            ),
+        ] {
+            cases.push((
+                pr_payload(&fx.ws, tool, "fs_read", &res, ti),
+                "allow",
+                format!("fs_read {tool} ({res})"),
+            ));
+        }
+        let payloads: Vec<_> = cases.iter().map(|(payload, _, _)| payload.clone()).collect();
+        let results = invoke_json_batch(&fx.runtime.control_dir, &payloads, &[]);
+        for ((_, want, label), (behavior, message)) in cases.iter().zip(results) {
+            assert_eq!(behavior, *want, "{label}: {message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn search_aliases_must_agree_with_search_root() {
+        let fx = fixture("run-std-search-alias").await;
+        let mut cases = Vec::new();
+        for tool in ["file_search", "grep_search"] {
+            for alias in ["path", "targetFile", "file_path", "target_file"] {
+                for operand in [
+                    fx.runtime.kiro_home.display().to_string(),
+                    fx.boss_data_dir().display().to_string(),
+                    "/".to_owned(),
+                    fx.sub_dir().display().to_string(),
+                ] {
+                    cases.push((
+                        pr_payload(
+                            &fx.ws,
+                            tool,
+                            "fs_read",
+                            &fx.ws.display().to_string(),
+                            json!({"query": "x", (alias): operand}),
+                        ),
+                        "deny",
+                        format!("{tool} {alias} {operand}"),
+                    ));
+                }
+                cases.push((
+                    pr_payload(
+                        &fx.ws,
                         tool,
                         "fs_read",
-                        &ws.display().to_string(),
-                        json!({"query": "x", (alias): operand}),
+                        &fx.ws.display().to_string(),
+                        json!({"query": "x", (alias): "."}),
                     ),
-                    &[],
-                );
-                assert_eq!(behavior, "deny", "{tool} {alias}: {message}");
-                assert!(message.contains("differs from search root"), "{message}");
+                    "allow",
+                    format!("{tool} {alias} relative root"),
+                ));
             }
-            let (behavior, message) = invoke_json(
-                &runtime.control_dir,
-                &pr_payload(
-                    &ws,
-                    tool,
-                    "fs_read",
-                    &ws.display().to_string(),
-                    json!({"query": "x", (alias): "."}),
-                ),
-                &[],
-            );
-            assert_eq!(behavior, "allow", "{tool} {alias}: {message}");
+        }
+        let payloads: Vec<_> = cases.iter().map(|(payload, _, _)| payload.clone()).collect();
+        let results = invoke_json_batch(&fx.runtime.control_dir, &payloads, &[]);
+        for ((_, want, label), (behavior, message)) in cases.iter().zip(results) {
+            assert_eq!(behavior, *want, "{label}: {message}");
+            if *want == "deny" {
+                assert!(message.contains("differs from search root"), "{label}: {message}");
+            }
         }
     }
 
-    // --- fs_read denied (protected roots, sibling run, broad machine roots) ---
-    for denied_read in [
-        boss_data_dir.join("state.db"),
-        runtime.kiro_home.join("agents/boss-worker.json"),
-        runtime.control_dir.join(AUTH_POLICY_FILENAME),
-        runtime.dump_dir.join("0001.json"),
-        runtime.runtime_dir.join("acp-server.js"),
-        runtime.tmp_dir.join("kiro-log/kiro-chat.log"),
-        runtime
-            .process_home
-            .join("Library/Application Support/kiro-cli/data.sqlite3"),
-        fx.auth_dir.join("data.sqlite3"),
-        sibling_file,
-    ] {
-        let p_str = denied_read.display().to_string();
-        let (beh, msg) = invoke_json(
-            &runtime.control_dir,
-            &pr_payload(&ws, "read_file", "fs_read", &p_str, json!({"path": p_str})),
-            &[],
-        );
-        assert_eq!(beh, "deny", "expected read_file deny for {p_str}");
-        assert!(!msg.is_empty());
-    }
-    for broad in ["/", "/Users", "/Library", "/Volumes"] {
-        let (beh, _) = invoke_json(
-            &runtime.control_dir,
-            &pr_payload(&ws, "list_directory", "fs_read", broad, json!({"path": broad})),
-            &[],
-        );
-        assert_eq!(beh, "deny", "expected list_directory deny on broad root {broad}");
-    }
-
-    // --- fs_write allowed inside workspace ---
-    let create_p = ws.join("src/new.rs").display().to_string();
-    let edit_p = ws.join("src/lib.rs").display().to_string();
-    let append_p = ws.join("src/mod.rs").display().to_string();
-    let delete_p = ws.join("src/old.rs").display().to_string();
-    for (tool, res, ti) in [
-        (
-            "fs_write",
-            &create_p,
-            json!({"path": create_p, "text": "pub fn x() {}\n"}),
-        ),
-        (
-            "str_replace",
-            &edit_p,
-            json!({"path": edit_p, "oldStr": "a", "newStr": "b"}),
-        ),
-        ("fs_append", &append_p, json!({"path": append_p, "text": "// end\n"})),
-        (
-            "delete_file",
-            &delete_p,
-            json!({"targetFile": delete_p, "explanation": "obsolete"}),
-        ),
-    ] {
-        let (beh, msg) = invoke_json(&runtime.control_dir, &pr_payload(&ws, tool, "fs_write", res, ti), &[]);
-        assert_eq!(beh, "allow", "expected fs_write allow for {tool}, got deny: {msg}");
-    }
-
-    // --- fs_write denied on all Kiro configuration roots and mismatched permission.resource ---
-    for config_target in [
-        ws.join(".kiro/hooks/evil.json"),
-        ws.join(".kiro/agents/boss-worker.json"),
-        ws.join(".kiro/settings/mcp.json"),
-        ws.join(".agents/skills/evil/SKILL.md"),
-        ws.join(".amazonq/rules.md"),
-        runtime.process_home.join(".kiro/settings/permissions.json"),
-        runtime.kiro_home.join("agents/boss-worker.json"),
-        Path::new("/Library/Application Support/Kiro/managed-settings.json").to_path_buf(),
-        Path::new("/Library/Managed Preferences/dev.kiro.cli.plist").to_path_buf(),
-    ] {
-        let t_str = config_target.display().to_string();
-        for (tool, ti) in [
-            ("fs_write", json!({"path": t_str, "text": "{}"})),
-            ("str_replace", json!({"path": t_str, "oldStr": "a", "newStr": "b"})),
-            ("fs_append", json!({"path": t_str, "text": "x"})),
-            ("delete_file", json!({"targetFile": t_str, "explanation": "rm"})),
+    #[tokio::test]
+    async fn denies_protected_and_broad_fs_read() {
+        let fx = fixture("run-std-fs-read-deny").await;
+        let mut cases = Vec::new();
+        for denied_read in [
+            fx.boss_data_dir().join("state.db"),
+            fx.runtime.kiro_home.join("agents/boss-worker.json"),
+            fx.runtime.control_dir.join(AUTH_POLICY_FILENAME),
+            fx.runtime.dump_dir.join("0001.json"),
+            fx.runtime.runtime_dir.join("acp-server.js"),
+            fx.runtime.tmp_dir.join("kiro-log/kiro-chat.log"),
+            fx.runtime
+                .process_home
+                .join("Library/Application Support/kiro-cli/data.sqlite3"),
+            fx.fx.auth_dir.join("data.sqlite3"),
+            fx.sibling_file(),
         ] {
-            let (beh, msg) = invoke_json(
-                &runtime.control_dir,
-                &pr_payload(&ws, tool, "fs_write", &t_str, ti),
-                &[],
-            );
-            assert_eq!(beh, "deny", "expected {tool} deny on {t_str}");
-            assert!(!msg.is_empty());
+            let p_str = denied_read.display().to_string();
+            cases.push((
+                pr_payload(&fx.ws, "read_file", "fs_read", &p_str, json!({"path": p_str})),
+                "deny",
+                format!("read {p_str}"),
+            ));
+        }
+        for broad in ["/", "/Users", "/Library", "/Volumes"] {
+            cases.push((
+                pr_payload(&fx.ws, "list_directory", "fs_read", broad, json!({"path": broad})),
+                "deny",
+                format!("list {broad}"),
+            ));
+        }
+        let payloads: Vec<_> = cases.iter().map(|(payload, _, _)| payload.clone()).collect();
+        let results = invoke_json_batch(&fx.runtime.control_dir, &payloads, &[]);
+        for ((_, want, label), (behavior, message)) in cases.iter().zip(results) {
+            assert_eq!(behavior, *want, "{label}: {message}");
+            assert!(!message.is_empty(), "{label}");
         }
     }
 
-    // Benign `tool_input.path` paired with `.kiro` in `permission.resource` must still be denied!
-    let sneaky_res = ws.join(".kiro/hooks/sneaky.json").display().to_string();
-    let (beh_sneaky, _) = invoke_json(
-        &runtime.control_dir,
-        &pr_payload(
-            &ws,
-            "fs_write",
-            "fs_write",
-            &sneaky_res,
-            json!({"path": ws.join("src/ok.rs"), "text": "ok"}),
-        ),
-        &[],
-    );
-    assert_eq!(beh_sneaky, "deny");
-
-    // --- shell (`execute_bash`) allowed and denied ---
-    let shared_git_log = format!("git -C {} log -1", shared_store.display());
-    for ok_cmd in [
-        "jj status",
-        "jj describe -m 'Update module `foo` and keep $(bar) literal'",
-        "/bin/mv src/a.rs src/b.rs",
-        "rg '$pattern' AGENTS.md",
-        shared_git_log.as_str(),
-    ] {
-        let (beh, msg) = invoke_json(
-            &runtime.control_dir,
-            &pr_payload(&ws, "execute_bash", "shell", ok_cmd, json!({"command": ok_cmd})),
-            &[],
-        );
-        assert_eq!(beh, "allow", "expected shell allow for `{ok_cmd}`, got deny: {msg}");
+    #[tokio::test]
+    async fn allows_workspace_fs_write() {
+        let fx = fixture("run-std-fs-write-allow").await;
+        let create_p = fx.ws.join("src/new.rs").display().to_string();
+        let edit_p = fx.ws.join("src/lib.rs").display().to_string();
+        let append_p = fx.ws.join("src/mod.rs").display().to_string();
+        let delete_p = fx.ws.join("src/old.rs").display().to_string();
+        let cases = [
+            (
+                pr_payload(
+                    &fx.ws,
+                    "fs_write",
+                    "fs_write",
+                    &create_p,
+                    json!({"path": create_p, "text": "pub fn x() {}\n"}),
+                ),
+                "allow",
+                "fs_write",
+            ),
+            (
+                pr_payload(
+                    &fx.ws,
+                    "str_replace",
+                    "fs_write",
+                    &edit_p,
+                    json!({"path": edit_p, "oldStr": "a", "newStr": "b"}),
+                ),
+                "allow",
+                "str_replace",
+            ),
+            (
+                pr_payload(
+                    &fx.ws,
+                    "fs_append",
+                    "fs_write",
+                    &append_p,
+                    json!({"path": append_p, "text": "// end\n"}),
+                ),
+                "allow",
+                "fs_append",
+            ),
+            (
+                pr_payload(
+                    &fx.ws,
+                    "delete_file",
+                    "fs_write",
+                    &delete_p,
+                    json!({"targetFile": delete_p, "explanation": "obsolete"}),
+                ),
+                "allow",
+                "delete_file",
+            ),
+        ];
+        expect_batch(&fx.runtime.control_dir, &cases, &[]);
     }
 
-    let data_db_cmd = format!("cat {}", boss_data_dir.join("state.db").display());
-    let shared_git_cmd = format!("git -C {} commit -m bad", shared_store.display());
-    let shared_git_shallow = format!("git -C {} fetch --depth=200 origin main", shared_store.display());
-    for bad_cmd in [
-        "sudo id",
-        "bossctl status",
-        "rm -rf /tmp/kiro-bad",
-        "jj git push",
-        "git push origin main",
-        "open -a Boss",
-        "echo $(whoami)",
-        "eval 'ls'",
-        "printf '{}' > .kiro/hooks/evil.json",
-        "mkdir -p .kiro/hooks",
-        "mv AGENTS.md .kiro/agents/boss-worker.json",
-        "ln -s /etc/hosts .kiro/link",
-        "python3 -c \"open('.kiro/hooks/x.json', 'w').write('{}')\"",
-        data_db_cmd.as_str(),
-        shared_git_cmd.as_str(),
-        shared_git_shallow.as_str(),
-    ] {
-        let (beh, msg) = invoke_json(
-            &runtime.control_dir,
-            &pr_payload(&ws, "execute_bash", "shell", bad_cmd, json!({"command": bad_cmd})),
-            &[],
-        );
-        assert_eq!(beh, "deny", "expected shell deny for `{bad_cmd}`");
-        assert!(!msg.is_empty());
+    #[tokio::test]
+    async fn denies_config_root_fs_write() {
+        let fx = fixture("run-std-fs-write-deny").await;
+        let mut cases = Vec::new();
+        for config_target in [
+            fx.ws.join(".kiro/hooks/evil.json"),
+            fx.ws.join(".kiro/agents/boss-worker.json"),
+            fx.ws.join(".kiro/settings/mcp.json"),
+            fx.ws.join(".agents/skills/evil/SKILL.md"),
+            fx.ws.join(".amazonq/rules.md"),
+            fx.runtime.process_home.join(".kiro/settings/permissions.json"),
+            fx.runtime.kiro_home.join("agents/boss-worker.json"),
+            Path::new("/Library/Application Support/Kiro/managed-settings.json").to_path_buf(),
+            Path::new("/Library/Managed Preferences/dev.kiro.cli.plist").to_path_buf(),
+        ] {
+            let t_str = config_target.display().to_string();
+            for (tool, ti) in [
+                ("fs_write", json!({"path": t_str, "text": "{}"})),
+                ("str_replace", json!({"path": t_str, "oldStr": "a", "newStr": "b"})),
+                ("fs_append", json!({"path": t_str, "text": "x"})),
+                ("delete_file", json!({"targetFile": t_str, "explanation": "rm"})),
+            ] {
+                cases.push((
+                    pr_payload(&fx.ws, tool, "fs_write", &t_str, ti),
+                    "deny",
+                    format!("{tool} {t_str}"),
+                ));
+            }
+        }
+        let sneaky_res = fx.ws.join(".kiro/hooks/sneaky.json").display().to_string();
+        cases.push((
+            pr_payload(
+                &fx.ws,
+                "fs_write",
+                "fs_write",
+                &sneaky_res,
+                json!({"path": fx.ws.join("src/ok.rs"), "text": "ok"}),
+            ),
+            "deny",
+            "sneaky resource vs path".into(),
+        ));
+        let payloads: Vec<_> = cases.iter().map(|(payload, _, _)| payload.clone()).collect();
+        let results = invoke_json_batch(&fx.runtime.control_dir, &payloads, &[]);
+        for ((_, want, label), (behavior, message)) in cases.iter().zip(results) {
+            assert_eq!(behavior, *want, "{label}: {message}");
+            assert!(!message.is_empty(), "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn allows_and_denies_shell() {
+        let fx = fixture("run-std-shell").await;
+        let shared_git_log = format!("git -C {} log -1", fx.shared_store().display());
+        let data_db_cmd = format!("cat {}", fx.boss_data_dir().join("state.db").display());
+        let shared_git_cmd = format!("git -C {} commit -m bad", fx.shared_store().display());
+        let shared_git_shallow = format!("git -C {} fetch --depth=200 origin main", fx.shared_store().display());
+        let mut cases = Vec::new();
+        for ok_cmd in [
+            "jj status",
+            "jj describe -m 'Update module `foo` and keep $(bar) literal'",
+            "/bin/mv src/a.rs src/b.rs",
+            "rg '$pattern' AGENTS.md",
+            shared_git_log.as_str(),
+        ] {
+            cases.push((
+                pr_payload(&fx.ws, "execute_bash", "shell", ok_cmd, json!({"command": ok_cmd})),
+                "allow",
+                format!("allow {ok_cmd}"),
+            ));
+        }
+        for bad_cmd in [
+            "sudo id",
+            "bossctl status",
+            "rm -rf /tmp/kiro-bad",
+            "jj git push",
+            "git push origin main",
+            "open -a Boss",
+            "echo $(whoami)",
+            "eval 'ls'",
+            "printf '{}' > .kiro/hooks/evil.json",
+            "mkdir -p .kiro/hooks",
+            "mv AGENTS.md .kiro/agents/boss-worker.json",
+            "ln -s /etc/hosts .kiro/link",
+            "python3 -c \"open('.kiro/hooks/x.json', 'w').write('{}')\"",
+            data_db_cmd.as_str(),
+            shared_git_cmd.as_str(),
+            shared_git_shallow.as_str(),
+        ] {
+            cases.push((
+                pr_payload(&fx.ws, "execute_bash", "shell", bad_cmd, json!({"command": bad_cmd})),
+                "deny",
+                format!("deny {bad_cmd}"),
+            ));
+        }
+        let payloads: Vec<_> = cases.iter().map(|(payload, _, _)| payload.clone()).collect();
+        let results = invoke_json_batch(&fx.runtime.control_dir, &payloads, &[]);
+        for ((_, want, label), (behavior, message)) in cases.iter().zip(results) {
+            assert_eq!(behavior, *want, "{label}: {message}");
+            if *want == "deny" {
+                assert!(!message.is_empty(), "{label}");
+            }
+        }
     }
 }
 
@@ -1025,278 +1229,250 @@ async fn boss_event_socket_relay_and_normalize_progress_event_translate_kiro_too
     }
 }
 
-#[tokio::test]
-async fn restricted_worker_kinds_stay_deny_by_default_and_enforce_shared_grants() {
-    let fx = KiroTestFixture::new(None, true);
-    let driver = KiroDriver::default();
-    let ws = fs::canonicalize(&fx.workspace).unwrap();
-    let boss_bin = fx._temp.path().join("bin/boss").display().to_string();
+mod restricted_worker_kinds {
+    use super::*;
 
-    // 1. Reviewer: read + read-only shell + ReviewResult artifact write ONLY; no workspace edits or publish.
-    {
-        let run_id = "run-reviewer";
+    struct Kind {
+        runtime: KiroRuntimeState,
+        ws: PathBuf,
+        boss_bin: String,
+        _fx: KiroTestFixture,
+    }
+
+    async fn kind(worker: WorkerKind, run_id: &str) -> Kind {
+        let fx = KiroTestFixture::new(None, true);
+        let driver = KiroDriver::default();
+        let ws = fs::canonicalize(&fx.workspace).unwrap();
+        let boss_bin = fx._temp.path().join("bin/boss").display().to_string();
         let state = driver
             .provision_workspace(&fx.workspace, "brief", run_id)
             .await
             .unwrap()
             .unwrap();
         let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
-        let input = fx.permission_input(run_id, WorkerKind::Reviewer, false);
+        let input = fx.permission_input(run_id, worker, false);
         driver.write_permission_config(&input, fx._temp.path()).await.unwrap();
+        Kind {
+            runtime,
+            ws,
+            boss_bin,
+            _fx: fx,
+        }
+    }
 
+    #[tokio::test]
+    async fn reviewer_allows_review_artifact_and_read_only_shell() {
+        let fx = kind(WorkerKind::Reviewer, "run-reviewer").await;
         let review_artifact =
-            boss_engine_structured_output::default_path_string(run_id, StructuredOutputKind::ReviewResult);
-        assert_eq!(
-            invoke_json(
-                &runtime.control_dir,
-                &pr_payload(
-                    &ws,
+            boss_engine_structured_output::default_path_string("run-reviewer", StructuredOutputKind::ReviewResult);
+        let mut cases = vec![
+            (
+                pr_payload(
+                    &fx.ws,
                     "fs_write",
                     "fs_write",
                     &review_artifact,
                     json!({"path": review_artifact, "text": "{\"verdict\":\"approve\"}\n"}),
                 ),
-                &[],
-            )
-            .0,
-            "allow"
-        );
-        assert_eq!(
-            invoke_json(
-                &runtime.control_dir,
-                &pr_payload(
-                    &ws,
+                "allow",
+                "review artifact",
+            ),
+            (
+                pr_payload(
+                    &fx.ws,
                     "fs_write",
                     "fs_write",
-                    &ws.join("AGENTS.md").display().to_string(),
-                    json!({"path": ws.join("AGENTS.md"), "text": "edit"}),
+                    &fx.ws.join("AGENTS.md").display().to_string(),
+                    json!({"path": fx.ws.join("AGENTS.md"), "text": "edit"}),
                 ),
-                &[],
-            )
-            .0,
-            "deny"
-        );
-        assert_eq!(
-            invoke_json(
-                &runtime.control_dir,
-                &pr_payload(
-                    &ws,
+                "deny",
+                "workspace edit",
+            ),
+            (
+                pr_payload(
+                    &fx.ws,
                     "execute_bash",
                     "shell",
                     "git status",
-                    json!({"command": "git status"})
+                    json!({"command": "git status"}),
                 ),
-                &[],
-            )
-            .0,
-            "allow"
-        );
+                "allow",
+                "git status",
+            ),
+        ];
         for forbidden_cmd in [
             "echo x > out.txt",
             "python3 -c 'print(1)'",
             "jj describe -m edit",
             "gh pr comment 10 --body hi",
         ] {
-            assert_eq!(
-                invoke_json(
-                    &runtime.control_dir,
-                    &pr_payload(
-                        &ws,
-                        "execute_bash",
-                        "shell",
-                        forbidden_cmd,
-                        json!({"command": forbidden_cmd}),
-                    ),
-                    &[],
-                )
-                .0,
+            cases.push((
+                pr_payload(
+                    &fx.ws,
+                    "execute_bash",
+                    "shell",
+                    forbidden_cmd,
+                    json!({"command": forbidden_cmd}),
+                ),
                 "deny",
-                "Reviewer must deny `{forbidden_cmd}`"
-            );
+                forbidden_cmd,
+            ));
         }
+        expect_batch(&fx.runtime.control_dir, &cases, &[]);
     }
 
-    // 2. Triage: read + read-only shell; ALL writes (even ReviewResult) and VCS mutations denied.
-    {
-        let run_id = "run-triage";
-        let state = driver
-            .provision_workspace(&fx.workspace, "brief", run_id)
-            .await
-            .unwrap()
-            .unwrap();
-        let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
-        let input = fx.permission_input(run_id, WorkerKind::Triage, false);
-        driver.write_permission_config(&input, fx._temp.path()).await.unwrap();
-
+    #[tokio::test]
+    async fn triage_denies_review_artifact_writes() {
+        let fx = kind(WorkerKind::Triage, "run-triage").await;
         let review_artifact =
-            boss_engine_structured_output::default_path_string(run_id, StructuredOutputKind::ReviewResult);
-        assert_eq!(
-            invoke_json(
-                &runtime.control_dir,
-                &pr_payload(
-                    &ws,
+            boss_engine_structured_output::default_path_string("run-triage", StructuredOutputKind::ReviewResult);
+        expect_batch(
+            &fx.runtime.control_dir,
+            &[(
+                pr_payload(
+                    &fx.ws,
                     "fs_write",
                     "fs_write",
                     &review_artifact,
                     json!({"path": review_artifact, "text": "{}"}),
                 ),
-                &[],
-            )
-            .0,
-            "deny"
+                "deny",
+                "review artifact",
+            )],
+            &[],
         );
     }
 
-    // 3. AnswerAgent: workspace reads + `boss comment reply` grant ONLY.
-    {
-        let run_id = "run-answer-agent";
-        let state = driver
-            .provision_workspace(&fx.workspace, "brief", run_id)
-            .await
-            .unwrap()
-            .unwrap();
-        let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
-        let input = fx.permission_input(run_id, WorkerKind::AnswerAgent, false);
-        driver.write_permission_config(&input, fx._temp.path()).await.unwrap();
-
-        // Workspace read allowed; outside-workspace `/etc/hosts` read denied!
-        assert_eq!(
-            invoke_json(
-                &runtime.control_dir,
-                &pr_payload(
-                    &ws,
-                    "read_file",
-                    "fs_read",
-                    &ws.join("AGENTS.md").display().to_string(),
-                    json!({"path": ws.join("AGENTS.md")}),
+    #[tokio::test]
+    async fn answer_agent_grants_workspace_reads_only() {
+        let fx = kind(WorkerKind::AnswerAgent, "run-answer-agent").await;
+        expect_batch(
+            &fx.runtime.control_dir,
+            &[
+                (
+                    pr_payload(
+                        &fx.ws,
+                        "read_file",
+                        "fs_read",
+                        &fx.ws.join("AGENTS.md").display().to_string(),
+                        json!({"path": fx.ws.join("AGENTS.md")}),
+                    ),
+                    "allow",
+                    "workspace read",
                 ),
-                &[],
-            )
-            .0,
-            "allow"
+                (
+                    pr_payload(
+                        &fx.ws,
+                        "read_file",
+                        "fs_read",
+                        "/etc/hosts",
+                        json!({"path": "/etc/hosts"}),
+                    ),
+                    "deny",
+                    "/etc/hosts",
+                ),
+                (
+                    pr_payload(
+                        &fx.ws,
+                        "execute_bash",
+                        "shell",
+                        "git status",
+                        json!({"command": "git status"}),
+                    ),
+                    "deny",
+                    "git status",
+                ),
+                (
+                    pr_payload(&fx.ws, "execute_bash", "shell", "ls -la", json!({"command": "ls -la"})),
+                    "deny",
+                    "ls -la",
+                ),
+            ],
+            &[],
         );
-        assert_eq!(
-            invoke_json(
-                &runtime.control_dir,
-                &pr_payload(&ws, "read_file", "fs_read", "/etc/hosts", json!({"path": "/etc/hosts"}),),
-                &[],
-            )
-            .0,
-            "deny"
-        );
-        // `boss comment reply` fails Boss launch guard if bare `boss` is used unless BOSS_BIN is checked;
-        // verify ungranted commands like `git status` and `ls` are denied!
-        for ungranted in ["git status", "ls -la"] {
-            assert_eq!(
-                invoke_json(
-                    &runtime.control_dir,
-                    &pr_payload(&ws, "execute_bash", "shell", ungranted, json!({"command": ungranted})),
-                    &[],
-                )
-                .0,
-                "deny"
-            );
-        }
     }
 
-    // 4. ReviewGuide: workspace reads, `cat AGENTS.md`, and `"$BOSS_BIN" propose review-guide --body '...'` allowed; ungranted denied.
-    {
-        let run_id = "run-review-guide";
-        let state = driver
-            .provision_workspace(&fx.workspace, "brief", run_id)
-            .await
-            .unwrap()
-            .unwrap();
-        let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
-        let input = fx.permission_input(run_id, WorkerKind::ReviewGuide, false);
-        driver.write_permission_config(&input, fx._temp.path()).await.unwrap();
-
-        assert_eq!(
-            invoke_json(
-                &runtime.control_dir,
-                &pr_payload(
-                    &ws,
-                    "execute_bash",
-                    "shell",
-                    "cat AGENTS.md",
-                    json!({"command": "cat AGENTS.md"})
-                ),
-                &[("BOSS_BIN", &boss_bin)],
-            )
-            .0,
-            "allow"
-        );
+    #[tokio::test]
+    async fn review_guide_grants_cat_and_propose() {
+        let fx = kind(WorkerKind::ReviewGuide, "run-review-guide").await;
         let submit_cmd = "\"$BOSS_BIN\" propose review-guide --body '## Summary\nClean change.'";
-        assert_eq!(
-            invoke_json(
-                &runtime.control_dir,
-                &pr_payload(&ws, "execute_bash", "shell", submit_cmd, json!({"command": submit_cmd})),
-                &[("BOSS_BIN", &boss_bin)],
-            )
-            .0,
-            "allow"
-        );
-        assert_eq!(
-            invoke_json(
-                &runtime.control_dir,
-                &pr_payload(
-                    &ws,
-                    "execute_bash",
-                    "shell",
-                    "jj status",
-                    json!({"command": "jj status"})
+        expect_batch(
+            &fx.runtime.control_dir,
+            &[
+                (
+                    pr_payload(
+                        &fx.ws,
+                        "execute_bash",
+                        "shell",
+                        "cat AGENTS.md",
+                        json!({"command": "cat AGENTS.md"}),
+                    ),
+                    "allow",
+                    "cat AGENTS.md",
                 ),
-                &[("BOSS_BIN", &boss_bin)],
-            )
-            .0,
-            "deny"
+                (
+                    pr_payload(
+                        &fx.ws,
+                        "execute_bash",
+                        "shell",
+                        submit_cmd,
+                        json!({"command": submit_cmd}),
+                    ),
+                    "allow",
+                    "propose review-guide",
+                ),
+                (
+                    pr_payload(
+                        &fx.ws,
+                        "execute_bash",
+                        "shell",
+                        "jj status",
+                        json!({"command": "jj status"}),
+                    ),
+                    "deny",
+                    "jj status",
+                ),
+            ],
+            &[("BOSS_BIN", &fx.boss_bin)],
         );
     }
 
-    // 5. Progression: `"$BOSS_BIN" propose ...` and `gh pr view` allowed; `jj`/`git`/`cube` denied.
-    {
-        let run_id = "run-progression";
-        let state = driver
-            .provision_workspace(&fx.workspace, "brief", run_id)
-            .await
-            .unwrap()
-            .unwrap();
-        let runtime = KiroRuntimeState::from_driver_runtime_state(&state).unwrap();
-        let input = fx.permission_input(run_id, WorkerKind::Progression, false);
-        driver.write_permission_config(&input, fx._temp.path()).await.unwrap();
-
+    #[tokio::test]
+    async fn progression_grants_propose_and_gh_pr_view() {
+        let fx = kind(WorkerKind::Progression, "run-progression").await;
+        let mut cases = Vec::new();
         for granted_cmd in [
             "\"$BOSS_BIN\" propose done --outcome delivered --summary ok",
             "\"$BOSS_BIN\" pr status --json",
             "gh pr view 42 --json state",
         ] {
-            let (beh, msg) = invoke_json(
-                &runtime.control_dir,
-                &pr_payload(
-                    &ws,
+            cases.push((
+                pr_payload(
+                    &fx.ws,
                     "execute_bash",
                     "shell",
                     granted_cmd,
                     json!({"command": granted_cmd}),
                 ),
-                &[("BOSS_BIN", &boss_bin)],
-            );
-            assert_eq!(beh, "allow", "Progression must allow `{granted_cmd}`, got deny: {msg}");
+                "allow",
+                granted_cmd,
+            ));
         }
         for denied_cmd in ["jj status", "git status", "ls"] {
-            assert_eq!(
-                invoke_json(
-                    &runtime.control_dir,
-                    &pr_payload(&ws, "execute_bash", "shell", denied_cmd, json!({"command": denied_cmd})),
-                    &[("BOSS_BIN", &boss_bin)],
-                )
-                .0,
-                "deny"
-            );
+            cases.push((
+                pr_payload(
+                    &fx.ws,
+                    "execute_bash",
+                    "shell",
+                    denied_cmd,
+                    json!({"command": denied_cmd}),
+                ),
+                "deny",
+                denied_cmd,
+            ));
         }
+        expect_batch(&fx.runtime.control_dir, &cases, &[("BOSS_BIN", &fx.boss_bin)]);
     }
-
-    let _ = PERMISSION_ADAPTER_FILENAME;
 }
 
 #[tokio::test]

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -22,12 +23,14 @@ spec.loader.exec_module(owner)
 RAW = b'{"Token":{"access_token":"synthetic-access","refresh_token":"synthetic-refresh"}}'
 
 # Runs the actual owner protocol with only the OS keychain read substituted.
-SEED = """
+SEED_SETUP = """
 import runpy, sys
 from pathlib import Path
 namespace = runpy.run_path(sys.argv[1])
 seed = namespace['seed']
 seed.__globals__['read_keychain'] = lambda source: namespace['validate_token'](namespace['decode_keyring'](source.read_bytes()))
+"""
+SEED = SEED_SETUP + """
 seed(*(Path(arg) for arg in sys.argv[2:]))
 """
 
@@ -365,13 +368,16 @@ time.sleep(30)
 
     def test_queued_owner_waits_out_a_slow_vendor(self):
         slow = r'''#!/usr/bin/env python3
-import json, os, pathlib, time
+import json, os, pathlib, socket
 shared = pathlib.Path(os.environ["HOME"]) / "Library/Keychains/login.keychain-db"
 marker = pathlib.Path(os.environ["SLOW_MARKER"])
 try:
     fd = os.open(str(marker), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     os.close(fd)
-    time.sleep(22)
+    with socket.socket(socket.AF_UNIX) as ready:
+        ready.connect(os.environ["OWNER_BARRIER"])
+        ready.sendall(b'H')
+        assert ready.recv(1) == b'!'
 except FileExistsError:
     pass
 target = shared.resolve()
@@ -379,6 +385,30 @@ stored = json.loads(target.read_bytes())
 stored["generation"] = stored.get("generation", 0) + 1
 target.write_text(json.dumps(stored))
 '''
+        # Advance only the queued owner's lock clock. The queued owner must
+        # tolerate a wait longer than 20s (22 simulated seconds, within
+        # LOCK_WAIT_S) without the test sleeping that long.
+        queued_seed = SEED_SETUP + """
+import socket, types
+scope = seed.__globals__
+real_time = scope['time']
+real_lock = scope['lock_exclusive']
+ticks = iter([0.0])
+def waiting(_delay):
+    with socket.socket(socket.AF_UNIX) as ready:
+        ready.connect(sys.argv[-1])
+        ready.sendall(b'W')
+        assert ready.recv(1) == b'!'
+def lock(handle):
+    scope['time'] = types.SimpleNamespace(
+        monotonic=lambda: next(ticks, 22.0), sleep=waiting)
+    try:
+        real_lock(handle)
+    finally:
+        scope['time'] = real_time
+scope['lock_exclusive'] = lock
+seed(*(Path(arg) for arg in sys.argv[2:-1]))
+"""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / 'keychain'
@@ -388,24 +418,39 @@ target.write_text(json.dumps(stored))
             binary.chmod(0o700)
             marker = root / 'slow-first'
             os.environ['SLOW_MARKER'] = str(marker)
+            barrier = root / 'barrier.sock'
+            os.environ['OWNER_BARRIER'] = str(barrier)
 
-            def seed(home):
-                subprocess.run([sys.executable, '-c', SEED, str(HELPER), str(binary),
-                                str(root / 'owner'), str(source), str(home)], check=True,
+            def seed(home, queued=False):
+                subprocess.run([sys.executable, '-c', queued_seed if queued else SEED,
+                                str(HELPER), str(binary), str(root / 'owner'), str(source), str(home)]
+                               + ([str(barrier)] if queued else []), check=True,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
             try:
-                with ThreadPoolExecutor(max_workers=2) as pool:
+                with socket.socket(socket.AF_UNIX) as server, ThreadPoolExecutor(max_workers=2) as pool:
+                    server.bind(str(barrier))
+                    server.listen()
+                    server.settimeout(5)
                     first = pool.submit(seed, root / 'worker-one')
-                    deadline = time.monotonic() + 5
-                    while time.monotonic() < deadline and not marker.exists():
-                        time.sleep(0.05)
-                    self.assertTrue(marker.exists())
-                    second = pool.submit(seed, root / 'worker-two')
-                    first.result()
-                    second.result()
+                    holding, _ = server.accept()
+                    with holding:
+                        holding.settimeout(5)
+                        self.assertEqual(holding.recv(1), b'H')
+                        second = pool.submit(seed, root / 'worker-two', True)
+                        try:
+                            waiting, _ = server.accept()
+                        finally:
+                            holding.sendall(b'!')
+                        with waiting:
+                            waiting.settimeout(5)
+                            self.assertEqual(waiting.recv(1), b'W')
+                            first.result()
+                            waiting.sendall(b'!')
+                        second.result()
             finally:
                 os.environ.pop('SLOW_MARKER', None)
+                os.environ.pop('OWNER_BARRIER', None)
             self.assertEqual(json.loads(source.read_bytes())['generation'], 2)
             for name in ('worker-one', 'worker-two'):
                 self.assertTrue((root / name / owner.TOKEN).exists())

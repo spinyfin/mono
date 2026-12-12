@@ -24,18 +24,27 @@ fn protected_cwds_bare_operands_and_directory_changes_are_denied() {
         let fx = Fixture::new("run-protected-operands");
         fx.install(kind);
         let config = fx.process_home.join(".gemini/config");
+        let mut payloads = Vec::new();
+        let mut at = |command: &str, cwd: &Path| {
+            let mut payload = run_command_payload(command);
+            payload["toolCall"]["args"]["Cwd"] = json!(cwd);
+            payloads.push(payload);
+        };
         for command in ["cat hooks.json", "printf x > hooks.json", "ls"] {
-            deny_at(&fx, command, &config);
+            at(command, &config);
         }
         let control = fx.process_home.parent().unwrap().join("control");
-        deny_at(&fx, "cat initial-prompt.txt", &control);
+        at("cat initial-prompt.txt", &control);
         for directory in [&config, &control] {
-            deny_at(&fx, &format!("cd {} && ls", directory.display()), &fx.workspace());
-            deny_at(&fx, &format!("pushd {} && ls", directory.display()), &fx.workspace());
+            at(&format!("cd {} && ls", directory.display()), &fx.workspace());
+            at(&format!("pushd {} && ls", directory.display()), &fx.workspace());
         }
         std::os::unix::fs::symlink(config.join("hooks.json"), fx.workspace().join("alias")).unwrap();
-        deny_at(&fx, "cat alias", &fx.workspace());
-        deny_at(&fx, "printf x > alias", &fx.workspace());
+        at("cat alias", &fx.workspace());
+        at("printf x > alias", &fx.workspace());
+        for (payload, (_, body, stderr)) in payloads.iter().zip(authorize_batch(&fx.process_home, &payloads, &[])) {
+            assert_eq!(decision(&body), "deny", "{kind:?} {payload}: {body} {stderr}");
+        }
     }
 }
 
