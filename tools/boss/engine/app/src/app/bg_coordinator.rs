@@ -166,6 +166,7 @@ impl ServerState {
                 .maybe_queued_deadline_secs(overrides.queued_deadline_secs)
                 .maybe_queue_bound_secs(overrides.queue_bound_secs)
                 .maybe_evaluation_deadline_secs(overrides.evaluation_deadline_secs)
+                .maybe_pause_overdue_promotion(overrides.pause_overdue_promotion)
                 .build(),
         );
         let mut slot = self

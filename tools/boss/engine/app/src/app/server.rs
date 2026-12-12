@@ -388,6 +388,10 @@ pub struct BgCoordinatorOverrides {
     pub queue_bound_secs: Option<i64>,
     /// Override the evaluating fail-open deadline in seconds.
     pub evaluation_deadline_secs: Option<i64>,
+    /// When set and true, the timeout sweep skips overdue promotion so a test
+    /// can wait for ACP prompt delivery before a short integer-second deadline
+    /// fires during session setup.
+    pub pause_overdue_promotion: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// Optional `serve` collaborators tests inject instead of production ones.

@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -39,8 +39,8 @@ use boss_engine_coordinator_chat_mock_host::MockHost;
 use boss_protocol::{
     CiCoordinatorClassification, CiPrDiffSummary, CreateChoreInput, CreateProductInput, FrontendEvent,
     FrontendEventEnvelope, FrontendRequest, FrontendRequestEnvelope, GatekeeperActionKind, GatekeeperDisposition,
-    GatekeeperRefusal, GatekeeperResolution, GatekeeperTriggerKind, Task, TaskKind, TaskStatus, WorkItem,
-    WorkItemPatch,
+    GatekeeperEventState, GatekeeperRefusal, GatekeeperResolution, GatekeeperTriggerKind, Task, TaskKind, TaskStatus,
+    WorkItem, WorkItemPatch,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
@@ -568,9 +568,9 @@ impl CiTestRig {
 
     async fn wait_for_turn(&self, expected_count: usize) -> Result<(Arc<MockHost>, i64, String, String)> {
         let host = self.tmux.wait_for_host().await;
-        let prompts = tokio::time::timeout(Duration::from_secs(20), host.wait_for_prompt_count(expected_count))
-            .await
-            .map_err(|_| anyhow!("timed out waiting for prompt #{expected_count}"))?;
+        let prompts = host
+            .wait_for_prompt_count_within(expected_count, Duration::from_secs(20))
+            .await;
         let (req_id, text) = prompts[expected_count - 1].clone();
         let event_id = prompt_event_id(&text)
             .ok_or_else(|| anyhow!("ACP prompt missing gatekeeper event header: {text}"))?
@@ -1467,12 +1467,19 @@ async fn unavailable_and_timeout_fall_back_to_deterministic_behaviour_never_pass
 
     // Part B: Coordinator evaluation times out (`evaluation_deadline_secs = 1`) -> `GatekeeperTimeoutSweep`
     // promotes to `passthrough_timeout` and `merge_poller` falls back to `blocked: ci_failure_exhausted`.
+    //
+    // Deadlines are whole epoch seconds, so a 1s bound can fire during lazy
+    // session launch before the mock host sees `session/prompt`. Hold overdue
+    // promotion until that prompt is in, then release so the sweep still
+    // exercises the timeout disposition.
     {
+        let pause_overdue_promotion = Arc::new(AtomicBool::new(true));
         let rig = CiTestRig::spawn(
             BgCoordinatorOverrides {
                 queued_deadline_secs: Some(1),
                 evaluation_deadline_secs: Some(1),
                 sweep_interval: Some(Duration::from_millis(80)),
+                pause_overdue_promotion: Some(pause_overdue_promotion.clone()),
                 ..Default::default()
             },
             true,
@@ -1530,6 +1537,11 @@ async fn unavailable_and_timeout_fall_back_to_deterministic_behaviour_never_pass
         );
 
         let (_host, _req_id, event_id, _) = rig.wait_for_turn(1).await?;
+        assert_eq!(
+            db.get_gatekeeper_event(&event_id)?.expect("timeout event").state,
+            GatekeeperEventState::Evaluating
+        );
+        pause_overdue_promotion.store(false, Ordering::Release);
         // Deliberately do NOT resolve — let `GatekeeperTimeoutSweep` expire the turn.
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
