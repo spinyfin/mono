@@ -53,6 +53,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         private var observers: [NSObjectProtocol] = []
         private var committed: Layout?
         private var scheduled = false
+        private var frameChangedSinceCommit = false
         private var isLiveScrolling = false
 
         init(follow: CoordinatorChatFollowState) { self.follow = follow }
@@ -68,6 +69,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             self.scroll = scroll
             document = scroll?.documentView
             committed = nil
+            frameChangedSinceCommit = false
             isLiveScrolling = false
             follow.setNativeLiveScrolling(false)
             guard let scroll, let document else { return }
@@ -76,7 +78,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                 observers.append(NotificationCenter.default.addObserver(
                     forName: NSView.frameDidChangeNotification, object: view, queue: .main
                 ) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.scheduleIfChanged() }
+                    MainActor.assumeIsolated { self?.frameChanged() }
                 })
             }
             scroll.contentView.postsBoundsChangedNotifications = true
@@ -149,14 +151,30 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             follow.nativeLiveScrolled(geometry)
         }
 
+        private func frameChanged() {
+            frameChangedSinceCommit = true
+            scheduleIfChanged()
+        }
+
         private func scheduleIfChanged() {
-            guard layout != committed, !scheduled else { return }
+            guard layout != committed || frameChangedSinceCommit, !scheduled else { return }
             scheduled = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.scheduled = false
+                let frameChanged = self.frameChangedSinceCommit
+                self.frameChangedSinceCommit = false
                 self.recordRestingGeometry()
-                guard let layout = self.layout, layout != self.committed else { return }
+                guard let layout = self.layout else { return }
+                if layout == self.committed {
+                    // The document can shrink and grow back before this pass:
+                    // a new Textual row first lays out without its text, so a
+                    // finished reply briefly measures as its header alone.
+                    // The clip view is clamped to the shorter document and
+                    // stays there, leaving the reply below the fold even though
+                    // the net size is unchanged. Catch up only in that case.
+                    guard frameChanged, self.currentGeometry?.isAtBottom == false else { return }
+                }
                 self.committed = layout
                 self.follow.layoutChanged?()
             }

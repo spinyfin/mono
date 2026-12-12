@@ -326,6 +326,7 @@ _COMMENTS_TRANSCRIPT_SHARD_SRCS = [
 _COORDINATOR_CHAT_FOLLOW_SHARD_SRCS = [
     "Tests/BossTests/CoordinatorChatFollowTests.swift",
     "Tests/BossTests/CoordinatorChatResizeTests.swift",
+    "Tests/BossTests/CoordinatorChatTurnEndFollowTests.swift",
 ]
 
 _SHARD1_SRCS = [
