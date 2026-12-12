@@ -41,6 +41,14 @@ async fn experiment_comparison_rpc_at_scale() {
             panic!("expected experiment comparison");
         };
         assert_eq!(report.outcomes.arms.len(), 2);
+        let durations = report.outcomes.execution_durations.as_ref().unwrap();
+        assert!(
+            durations
+                .report
+                .notes
+                .iter()
+                .any(|note| note.code == "duration_ledger_detail_unavailable")
+        );
         // 5,000 seeded families open one per `i % 365` day bucket; arms alternate by parity.
         let expected: u64 = if since.is_some() { 111 } else { 5_000 };
         let total: u64 = report.outcomes.arms.iter().map(|arm| arm.outcomes.families).sum();
