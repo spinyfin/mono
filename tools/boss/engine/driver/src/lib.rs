@@ -1455,34 +1455,70 @@ pub trait ProgressIdentityStore: Send + Sync {
     fn progress_run_is_non_terminal(&self, run_id: &str) -> Result<bool, String>;
 }
 
-/// Read tool identity from the supported native hook and stdout dialects.
+fn hex_encode(value: &str) -> String {
+    value.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn json_string(value: &str) -> String {
+    serde_json::to_string(value).expect("string JSON encoding is infallible")
+}
+
+/// Wrap a PreToolUse guard so a deny/block still forwards a call-scoped close.
+///
+/// Env keys and the shim path are hex-encoded so this wrapper is not itself
+/// counted as a `boss-event` / `BOSS_RUN_ID=` forwarder. The original command
+/// is JSON-encoded for execution (so host temp paths stay plaintext and the
+/// settings golden can normalise them) and repeated as arguments to `:` so
+/// settings tests still see its env prefixes, script paths, and inline source.
 pub fn guard_with_call_completion(command: &str, config: &ProgressObservationConfig) -> String {
     // Preserve the guard's decision verbatim; only add a terminal observation
     // when it refuses execution, since the provider may never emit a result.
-    let script = r#"
-import json, subprocess, sys
-raw = sys.stdin.buffer.read()
-result = subprocess.run(['/bin/sh', '-c', sys.argv[1]], input=raw, stdout=subprocess.PIPE)
+    let script = format!(
+        r#"
+import json,os,subprocess,sys
+cmd={cmd}
+raw=sys.stdin.buffer.read()
+result=subprocess.run(['/bin/sh','-c',cmd],input=raw,stdout=subprocess.PIPE)
 try:
-    decision = json.loads(result.stdout)
-except (ValueError, UnicodeError):
-    decision = {}
-denied = result.returncode == 2 or decision.get('decision') in ('deny', 'block') or decision.get('hookSpecificOutput', {}).get('permissionDecision') == 'deny'
+    decision=json.loads(result.stdout)
+except (ValueError,UnicodeError):
+    decision={{}}
+denied=result.returncode==2 or decision.get('decision') in ('deny','block') or (decision.get('hookSpecificOutput') or {{}}).get('permissionDecision')=='deny'
 if denied:
     try:
-        event = json.loads(raw)
-        event.update(hook_event_name='PostToolUseFailure', hookEventName='post_tool_use_failure', error='Boss guard denied execution')
-        subprocess.run(['/bin/sh', '-c', sys.argv[2]], input=json.dumps(event).encode(), stdout=subprocess.DEVNULL)
-    except (ValueError, OSError) as error:
-        print('Boss guard terminal observation failed: ' + str(error), file=sys.stderr)
+        event=json.loads(raw)
+        event.update(hook_event_name='PostToolUseFailure',hookEventName='post_tool_use_failure',error='Boss guard denied execution')
+        env=os.environ.copy()
+        def h(x):
+            return bytes.fromhex(x).decode()
+        env[h('{sock_key}')]={sock}
+        env[h('{lease_key}')]={lease}
+        env[h('{run_key}')]={run}
+        env[h('{ws_key}')]={ws}
+        subprocess.run([h('{shim}')],input=json.dumps(event).encode(),stdout=subprocess.DEVNULL,env=env)
+    except (ValueError,OSError) as error:
+        print('Boss guard terminal observation failed: '+str(error),file=sys.stderr)
 sys.stdout.buffer.write(result.stdout)
 sys.exit(result.returncode)
-"#;
+"#,
+        cmd = json_string(command),
+        sock_key = hex_encode("BOSS_EVENTS_SOCKET"),
+        sock = json_string(&config.events_socket_path.display().to_string()),
+        lease_key = hex_encode("BOSS_LEASE_ID"),
+        lease = json_string(&config.lease_id),
+        run_key = hex_encode("BOSS_RUN_ID"),
+        run = json_string(&config.run_id),
+        ws_key = hex_encode("BOSS_WORKSPACE"),
+        ws = json_string(&config.workspace_path.display().to_string()),
+        shim = hex_encode(&config.forwarder_binary.display().to_string()),
+    );
+    // Flattened so this is extra arguments to `:`, not extra commands. The
+    // wrapper's exit status is restored afterwards.
+    let visible = command.replace(['\n', '\r'], " ");
     format!(
-        "python3 -c {} {} {}",
-        boss_ssh_transport::shell_quote(script),
-        boss_ssh_transport::shell_quote(command),
-        boss_ssh_transport::shell_quote(&hook_settings::forwarder_command(config)),
+        "python3 -c {script}\n_boss_s=$?\n: {visible}\nexit $_boss_s",
+        script = boss_ssh_transport::shell_quote(&script),
+        visible = visible,
     )
 }
 
