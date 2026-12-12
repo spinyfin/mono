@@ -1455,12 +1455,30 @@ pub trait ProgressIdentityStore: Send + Sync {
     fn progress_run_is_non_terminal(&self, run_id: &str) -> Result<bool, String>;
 }
 
+/// Read tool identity from the supported native hook and stdout dialects.
+pub fn hook_tool_call_id(raw: &serde_json::Value) -> Option<String> {
+    ["tool_use_id", "toolUseId", "toolCallId"]
+        .iter()
+        .find_map(|key| raw.get(key).and_then(serde_json::Value::as_str))
+        .or_else(|| raw.pointer("/toolCall/id").and_then(serde_json::Value::as_str))
+        .or_else(|| raw.pointer("/payload/toolCallId").and_then(serde_json::Value::as_str))
+        .or_else(|| raw.pointer("/item/id").and_then(serde_json::Value::as_str))
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
 /// Mutable normalizer owned by one progress ingress.
 ///
 /// A registry driver may be shared by concurrent readers; implementations of
 /// this trait are not shared. The reader invokes both methods in stream order,
 /// so sticky session identity and transcript discovery cannot cross streams.
 pub trait ProgressSessionNormalizer: Send {
+    /// Identity of the tool boundary just normalized, including continuation
+    /// correlation when a result belongs to an earlier command.
+    fn tool_call_id(&self, raw: &serde_json::Value) -> Option<String> {
+        hook_tool_call_id(raw)
+    }
+
     /// Whether the last decoded envelope came from a child of the claimed session.
     /// Applies to the envelope's entire fanout; unknown origins default to main.
     fn last_event_from_subagent(&self) -> bool {

@@ -435,6 +435,7 @@ async fn poll_source(journal: &SharedJournal, execution: &ExecutionRecord, stamp
             }
             for envelope in normalize_line(frame, driver.as_ref(), &mut session, config, &mut stats) {
                 let mut wire = worker_event::to_wire(&envelope.event);
+                wire.tool_call_id = envelope.tool_call_id;
                 if let Some(Event::Stop(stop)) = &mut wire.event {
                     turn_stopped = true;
                     stop.transcript_generation = generation.clone();

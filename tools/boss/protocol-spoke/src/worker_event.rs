@@ -92,6 +92,7 @@ pub fn to_wire(event: &Domain) -> v1::WorkerEvent {
         Domain::SessionEnd { session_id, reason } => (session_id, Event::SessionEnd(reason.clone())),
     };
     v1::WorkerEvent {
+        tool_call_id: None,
         from_subagent: false,
         session_id: session_id.clone(),
         event: Some(event),
@@ -109,6 +110,7 @@ pub fn to_wire(event: &Domain) -> v1::WorkerEvent {
 pub struct DecodedEvent {
     pub event: Domain,
     pub from_subagent: bool,
+    pub tool_call_id: Option<String>,
 }
 
 /// Decodes a wire event, failing closed on a missing body, an empty session id
@@ -116,7 +118,12 @@ pub struct DecodedEvent {
 /// subagent progress cannot finish a parent turn.
 pub fn from_wire(wire: v1::WorkerEvent) -> Result<DecodedEvent, ConversionError> {
     let from_subagent = wire.from_subagent;
-    decode_event(wire).map(|event| DecodedEvent { event, from_subagent })
+    let tool_call_id = wire.tool_call_id.clone();
+    decode_event(wire).map(|event| DecodedEvent {
+        event,
+        from_subagent,
+        tool_call_id,
+    })
 }
 
 fn decode_event(wire: v1::WorkerEvent) -> Result<Domain, ConversionError> {
@@ -285,7 +292,9 @@ mod tests {
             tool_name: "Read".into(),
             tool_input: serde_json::Value::Null,
         };
-        let wire = to_wire(&event);
+        let mut wire = to_wire(&event);
+        wire.tool_call_id = Some("call-a".into());
+        assert_eq!(from_wire(wire.clone()).unwrap().tool_call_id.as_deref(), Some("call-a"));
         let Some(Event::PreToolUse(tool)) = &wire.event else {
             panic!("wrong variant")
         };
@@ -297,6 +306,7 @@ mod tests {
     fn unknown_stop_reasons_never_become_completion() {
         for raw in [0, 99, -1] {
             let wire = v1::WorkerEvent {
+                tool_call_id: None,
                 from_subagent: false,
                 session_id: "s".into(),
                 event: Some(Event::Stop(v1::TurnStop {
@@ -319,6 +329,7 @@ mod tests {
     fn unknown_start_sources_decode_as_other() {
         for raw in [0, 99] {
             let wire = v1::WorkerEvent {
+                tool_call_id: None,
                 from_subagent: false,
                 session_id: "s".into(),
                 event: Some(Event::SessionStart(v1::SessionStart {
@@ -340,6 +351,7 @@ mod tests {
     #[test]
     fn malformed_events_are_errors() {
         let no_body = v1::WorkerEvent {
+            tool_call_id: None,
             from_subagent: false,
             session_id: "s".into(),
             event: None,
@@ -347,6 +359,7 @@ mod tests {
         assert_eq!(from_wire(no_body), Err(ConversionError::MissingEvent));
 
         let no_session = v1::WorkerEvent {
+            tool_call_id: None,
             from_subagent: false,
             session_id: String::new(),
             event: Some(Event::UserPrompt("x".into())),
@@ -354,6 +367,7 @@ mod tests {
         assert_eq!(from_wire(no_session), Err(ConversionError::MissingSessionId));
 
         let bad_json = v1::WorkerEvent {
+            tool_call_id: None,
             from_subagent: false,
             session_id: "s".into(),
             event: Some(Event::PostToolUse(v1::ToolUse {

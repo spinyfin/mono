@@ -102,7 +102,8 @@ const MAX_DELIVERY_LEDGER: usize = 8192;
 /// [`Self::turn_boundary`] instead of matching [`WorkerEvent::Stop`], so
 /// "what counts as a turn ending" is the driver's answer rather than a
 /// Claude-shaped assumption baked into the dispatchers.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
 pub struct IncomingHookEvent {
     /// What the socket connection itself told us, independent of the
     /// payload. See [`HookConnection`].
@@ -110,6 +111,7 @@ pub struct IncomingHookEvent {
     pub run_id: Option<String>,
     pub transcript_path: Option<String>,
     pub event: WorkerEvent,
+    pub tool_call_id: Option<String>,
     driver_resolution: DriverHookResolution,
 }
 
@@ -197,6 +199,7 @@ impl IncomingHookEvent {
             run_id,
             transcript_path,
             event,
+            tool_call_id: None,
             driver_resolution,
         }
     }
@@ -726,6 +729,10 @@ fn decode_incoming_event(
     }
     let mut incoming = IncomingHookEvent::resolve(driver.as_ref(), event, run_id, transcript_path, peer_pid_value)
         .with_subagent_origin(from_subagent);
+    incoming.tool_call_id = session.as_ref().map_or_else(
+        || crate::driver::hook_tool_call_id(&raw),
+        |session| session.tool_call_id(&raw),
+    );
     incoming.driver_resolution.preceding_events = events;
     Ok(Some(incoming))
 }

@@ -837,7 +837,7 @@ async fn dispatch_live_worker_state_outcome(
     // Applied in the worker's emission order (`ingress_seq`), so a `Stop`
     // whose ingress task was slower than the next turn's `PreToolUse`
     // cannot land second and rewind the slot to Idle mid-tool-call.
-    let applied = server_state.live_worker_states.apply_hook_event(
+    let applied = server_state.live_worker_states.apply_tool_hook_event(
         slot_id,
         HookOrigin {
             ingress_seq: incoming.connection.ingress_seq,
@@ -845,6 +845,7 @@ async fn dispatch_live_worker_state_outcome(
             observed_at_ms: incoming.connection.observed_at_ms,
         },
         &incoming.event,
+        incoming.tool_call_id.as_deref(),
     );
     persist_applied_semantic_progress(server_state, run_id, slot_id, incoming, &applied.outcome);
     if applied.outcome == ApplyEventOutcome::ObservedDead {

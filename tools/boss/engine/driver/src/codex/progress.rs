@@ -515,6 +515,10 @@ impl CodexRolloutProgressSession {
 }
 
 impl ProgressSessionNormalizer for CodexRolloutProgressSession {
+    fn tool_call_id(&self, _raw: &Value) -> Option<String> {
+        self.calls.last_call_id.clone()
+    }
+
     fn normalize_progress_event(&mut self, raw: &Value) -> Result<WorkerEvent, NormalizeError> {
         self.normalize_events(raw)?
             .pop()

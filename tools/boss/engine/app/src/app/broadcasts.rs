@@ -28,9 +28,25 @@ impl ServerState {
                     guard
                 }
             };
-            server.refresh_hung_workers(&mut previous)
+            let before = previous.clone();
+            let changed = server.refresh_hung_workers(&mut previous);
+            let newly_hung = previous
+                .iter()
+                .filter(|(run, (_, since))| since.is_some() && before.get(*run).is_none_or(|(_, old)| old.is_none()))
+                .map(|(run, (item, _))| (run.clone(), item.clone()))
+                .collect::<Vec<_>>();
+            (changed, newly_hung)
         })
         .await;
+        let hung_result = match hung_result {
+            Ok((changed, newly_hung)) => {
+                for (run, item) in newly_hung {
+                    self.probe_hung_worker(&run, &item).await;
+                }
+                Ok(changed)
+            }
+            Err(error) => Err(error),
+        };
         self.sweep_waits_and_combine_liveness(hung_result).await
     }
 
