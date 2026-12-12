@@ -88,6 +88,7 @@ def runtime_libraries():
             "src/run_cost/testdata/*.jsonl",
             "src/bg_coordinator/testdata/*.jsonl",
         ]) + [
+            "src/bg_coordinator/classification_rules.md",
             "src/bg_coordinator/guard.py",
             "//tools/boss/event-shim:src/main.rs",
             "//tools/boss/engine/driver:agy_blocked_marker_capture",

@@ -12,6 +12,14 @@ filegroup(
     visibility = ["//tools/boss/cli:__pkg__"],
 )
 
+# Canonical effort/reasoning classification rules. The background coordinator
+# embeds this markdown via include_str!; the macOS app generates Swift from it.
+filegroup(
+    name = "coordinator_classification_rules_md",
+    srcs = ["src/bg_coordinator/classification_rules.md"],
+    visibility = ["//tools/boss/app-macos:__pkg__"],
+)
+
 runtime_libraries()
 
 rust_library(
