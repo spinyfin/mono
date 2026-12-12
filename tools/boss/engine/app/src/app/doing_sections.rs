@@ -35,6 +35,7 @@ impl ServerState {
         let doing_sections = classify_doing_sections(&inputs.doing, &states);
         let queued_dispatch = self.published_queued_dispatch.lock().unwrap().clone();
         FrontendEvent::WorkerLiveStatesList {
+            sequence: 0,
             states,
             doing_sections,
             queued_dispatch,

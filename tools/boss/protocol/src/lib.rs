@@ -29,6 +29,7 @@ mod work_item_id;
 pub mod work_tree_delta;
 mod worker_event;
 pub mod worker_identity;
+pub mod worker_live_delta;
 mod worker_names;
 
 pub use board_population::*;
