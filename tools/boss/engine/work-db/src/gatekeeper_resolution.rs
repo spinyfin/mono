@@ -1036,10 +1036,11 @@ impl WorkDb {
                         finish_dependency_gate(tx, pending, event, &now)?;
                     }
                     if complete_item_on_yes {
-                        let ran: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM work_executions WHERE work_item_id = ?1)", [&id], |row| row.get(0))?;
-                        if id == event.work_item_id || task.kind != TaskKind::Chore || ran || question.answer_type != OperatorAnswerType::YesNo {
-                            return Err(refuse(Refusal::InvalidResolution, "Complete-on-yes requires an unrun prerequisite chore and a yes/no card."));
+                        if question.answer_type != OperatorAnswerType::YesNo {
+                            return Err(refuse(Refusal::InvalidResolution, "Complete-on-yes requires a yes/no card."));
                         }
+                        crate::question_completion::validate_target(tx, &task)
+                            .map_err(|e| refuse(Refusal::InvalidResolution, e.to_string()))?;
                     }
                     let existing: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status IN ('open', 'pending_gatekeeper'))", [&id], |row| row.get(0))?;
                     if existing { return Err(refuse(Refusal::HumanOnly, "The item already has a decision card.")); }

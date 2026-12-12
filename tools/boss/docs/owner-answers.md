@@ -63,6 +63,16 @@ The item is then unblocked and given a run, which for conflict work is the rebas
 
 An answer that binds no change grants no authority to reorder dependencies. The next run uses its own verbs under their normal checks; a refused dependency drop still requires a new question with an explicit bound action.
 
+## Closing already-satisfied chores
+
+A background coordinator asking whether a chore should close uses `boss gatekeeper resolve <event-id> --outcome raise-card --on-item <item-id> --complete-on-yes` with a yes/no card. The chore may have previous completed or failed executions. It must have no owned pull request and no unfinished executions; the engine checks these conditions both when creating the card and when recording the owner's Yes.
+
+Yes records the owner's decision in the description and status audit, marks the chore done, and releases dependents without creating another execution. No records the declined closure and resumes work. Only the human owner can authorize closure; the coordinator still cannot set status or answer its own close card. Ordinary yes/no cards retain their resume behavior and must not promise closure.
+
+The binding is validated in `question_completion.rs` and `gatekeeper_resolution.rs` and applied by `question_dedup.rs`. An owner-confirmed closure needs no worker no-op declaration or pull request.
+
+For workers that independently establish no changes are needed, completion still verifies the workspace. `CommandWorkspaceDiffVerifier` in `completion/src/lib.rs` snapshots and compares the whole contribution from `fork_point(@ | trunk())` to `@`. This includes changes committed below an empty working copy, while excluding upstream changes fetched by another workspace after the worker's own clean-tree check. A tree already identical to trunk also remains a verified no-op, including work incorporated by a squash merge. A command error or remaining contribution still refuses completion; an earlier clean result cannot hide later edits.
+
 ## What a question may not say
 
 A progression question is refused when its question text, an option label, or the part of the explanation that says what an answer does is worded so that the owner would make the change. For a yes/no question that is everything but `Context:` and `Details:`. For a multiple-choice question `Context:` is kept, because that is where each option's outcome is described:

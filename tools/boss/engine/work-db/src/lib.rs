@@ -941,6 +941,7 @@ mod proposals;
 mod provider_credits;
 mod published_pr;
 mod query_ensure;
+mod question_completion;
 mod question_dedup;
 pub mod queue_ci_evidence;
 pub mod queue_ci_success;

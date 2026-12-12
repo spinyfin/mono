@@ -435,13 +435,14 @@ pub trait PrDetector: Send + Sync {
 /// A no-op marker is a statement about the workspace, not merely about the
 /// absence of a PR. The check is kept behind a trait so the Stop-boundary
 /// gate can fail closed on command errors while unit tests remain
-/// deterministic. The production implementation compares `main@origin` to
-/// `@`, so committed changes below an otherwise-empty working-copy commit
-/// are still a non-empty workspace contribution.
+/// deterministic. The production implementation compares the common ancestor
+/// of trunk and `@` to `@`, so upstream advances are not mistaken for worker
+/// edits and committed changes below an empty working copy are still checked.
+/// A tree already identical to trunk is also a verified no-op.
 #[async_trait]
 pub trait WorkspaceDiffVerifier: Send + Sync {
     /// Returns `true` only when the workspace has no contribution beyond
-    /// `main@origin`.
+    /// its common ancestor with trunk.
     /// Errors mean the workspace could not be verified and must refuse a
     /// no-op completion.
     async fn is_workspace_contribution_empty(&self, workspace_path: &Path) -> Result<bool>;
@@ -461,36 +462,30 @@ const WORKSPACE_CONTRIBUTION_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 #[async_trait]
 impl WorkspaceDiffVerifier for CommandWorkspaceDiffVerifier {
     async fn is_workspace_contribution_empty(&self, workspace_path: &Path) -> Result<bool> {
-        let command = "jj diff --from main@origin --to @ --summary";
-        let output = tokio::time::timeout(
-            WORKSPACE_CONTRIBUTION_CHECK_TIMEOUT,
-            tokio::process::Command::new("jj")
-                .args(["diff", "--from", "main@origin", "--to", "@", "--summary"])
-                .current_dir(workspace_path)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true)
-                .output(),
-        )
+        use boss_engine_recovery::execution_bookmark::{Jj, LocalJj};
+
+        // The remote-tracking tip moves when any sibling workspace fetches.
+        // Compare only this workspace's contribution, not missing upstream edits.
+        // LocalJj also uses the engine's configured jj and version compatibility.
+        tokio::time::timeout(WORKSPACE_CONTRIBUTION_CHECK_TIMEOUT, async {
+            let contribution = LocalJj
+                .run(
+                    workspace_path,
+                    &["diff", "--from", "fork_point(@ | trunk())", "--to", "@", "--summary"],
+                )
+                .await?;
+            if contribution.trim().is_empty() {
+                return Ok(true);
+            }
+            // Keep accepting work already incorporated upstream (for example
+            // by a squash merge), even when its commit ancestry differs.
+            let remaining = LocalJj
+                .run(workspace_path, &["diff", "--from", "trunk()", "--to", "@", "--summary"])
+                .await?;
+            Ok(remaining.trim().is_empty())
+        })
         .await
-        .map_err(|_| {
-            anyhow!(
-                "`{command}` timed out after {} seconds in {}",
-                WORKSPACE_CONTRIBUTION_CHECK_TIMEOUT.as_secs(),
-                workspace_path.display(),
-            )
-        })?
-        .with_context(|| format!("failed to run `{command}` in {}", workspace_path.display()))?;
-        if !output.status.success() {
-            anyhow::bail!(
-                "`{command}` exited with {} in {}: {}",
-                output.status,
-                workspace_path.display(),
-                String::from_utf8_lossy(&output.stderr).trim(),
-            );
-        }
-        Ok(output.stdout.iter().all(u8::is_ascii_whitespace))
+        .context("workspace contribution check timed out")?
     }
 }
 
