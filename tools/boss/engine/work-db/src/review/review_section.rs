@@ -127,6 +127,10 @@ fn attach_review_card(task: &mut Task, ci_budget: Option<i64>) {
     task.review_blocked_reason = task
         .review_section
         .and_then(|_| crate::review_section_reason::card_reason(task, ci_budget));
+    task.review_card_summary = task
+        .review_blocked_reason
+        .as_ref()
+        .map(|_| crate::review_section_reason::card_summary(task));
 }
 
 /// Set `pr_updated_at` on every Review-lane card from `tasks.pr_updated_at`
@@ -160,7 +164,7 @@ pub fn attach_pr_updated_at(conn: &Connection, tasks: &mut [Task], chores: &mut 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::*;
 
     /// A Review-lane card that is ready by every measure: open PR, CI green,
     /// mergeable, nothing running. Each test perturbs one fact from here.
@@ -686,6 +690,88 @@ mod tests {
             attach_review_card(&mut task, budget);
             assert_eq!(task.review_section, Some(ReviewSection::Ready));
         }
+    }
+
+    #[test]
+    fn card_summary_keeps_long_review_and_concurrent_blocks_in_details() {
+        let mut task = ready_card();
+        let detail = format!(
+            "Review before merging: {}",
+            ["Changed request behavior in src/driver.rs."; 80].join("\n")
+        );
+        task.merge_intent = Some(
+            boss_protocol::MergeIntent::builder()
+                .id("intent")
+                .work_item_id(&task.id)
+                .pr_url(task.pr_url.as_ref().unwrap())
+                .status(boss_protocol::MERGE_INTENT_NEEDS_REVIEW)
+                .detail(&detail)
+                .requested_at("1")
+                .build(),
+        );
+        task.ci_required_state = Some("fail".into());
+        attach_review_card(&mut task, None);
+        assert_eq!(task.review_section, Some(ReviewSection::Ready));
+        let summary = task.review_card_summary.as_deref().unwrap();
+        assert!(summary.starts_with("Review before merging:"));
+        assert!(summary.len() < 100);
+        let full = task.review_blocked_reason.as_deref().unwrap();
+        assert!(full.contains(&detail));
+        assert!(full.contains("Required CI failing"));
+        task.merge_intent = None;
+        task.ci_required_state = Some("success".into());
+        attach_review_card(&mut task, None);
+        assert_eq!(task.review_card_summary, None);
+    }
+
+    #[test]
+    fn card_summary_uses_structured_unique_files_without_copying_model_prose() {
+        let mut task = ready_card();
+        task.merge_intent = Some(
+            boss_protocol::MergeIntent::builder()
+                .id("intent")
+                .work_item_id(&task.id)
+                .pr_url(task.pr_url.as_ref().unwrap())
+                .status(boss_protocol::MERGE_INTENT_NEEDS_REVIEW)
+                .detail("Review before merging: old unstructured explanation")
+                .requested_at("1")
+                .build(),
+        );
+        task.merge_popover_status = Some(
+            boss_protocol::MergePopoverStatus::builder()
+                .request_merge(false)
+                .summary("Merge: review needed")
+                .detail("Full explanation")
+                .tone("attention")
+                .repair_review(boss_protocol::MergeRepairReview {
+                    summary: "A verbose model summary".repeat(50),
+                    primary_concern: None,
+                    items: ["src/driver.rs", "src/quota.rs", "src/driver.rs"]
+                        .into_iter()
+                        .map(|file| boss_protocol::MergeRepairReviewItem {
+                            file: file.into(),
+                            description: "Changed request handling".into(),
+                        })
+                        .collect(),
+                    detail: "Full structured explanation".into(),
+                })
+                .build(),
+        );
+        attach_review_card(&mut task, None);
+        assert_eq!(
+            task.review_card_summary.as_deref(),
+            Some("Review before merging: check changes in 2 files")
+        );
+        assert_eq!(
+            task.merge_popover_status
+                .as_ref()
+                .unwrap()
+                .repair_review
+                .as_ref()
+                .unwrap()
+                .detail,
+            "Full structured explanation"
+        );
     }
 
     #[test]

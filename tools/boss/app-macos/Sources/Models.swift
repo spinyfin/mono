@@ -269,8 +269,9 @@ struct WorkTask: Identifiable, Hashable {
     /// order. Mirrors `Task.pr_updated_at` on the wire.
     var prUpdatedAt: String? = nil
     /// Engine-written owner action and concurrent blocking facts. The full
-    /// text is visible on the card. Mirrors `Task.review_blocked_reason`.
+    /// text is available from the card subtitle. Mirrors `Task.review_blocked_reason`.
     var reviewBlockedReason: String? = nil
+    var reviewCardSummary: String? = nil
     /// Machine key for `reviewBlockedReason`. Mirrors
     /// `Task.review_blocked_category`.
     var reviewBlockedCategory: String? = nil

@@ -378,6 +378,7 @@ pub(crate) fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         // Derived; the blocked-PR sweep's attach step from the
         // `pr_blocked_diagnoses` side table lands with #3242.
         review_blocked_reason: None,
+        review_card_summary: None,
         review_blocked_category: None,
         // Derived; populated after mapping by ci_failure_classifications::attach.
         ci_failure_classifications: Vec::new(),

@@ -1494,9 +1494,13 @@ pub struct Task {
     /// Visible Review-card action and blocking facts, computed with the section.
     /// Owner review requests precede any concurrent CI or revision failures.
     /// Every Blocked section has a nonempty reason explaining what clears it;
-    /// clients render the full text without reconstructing it from badges.
+    /// clients show the full text in details without reconstructing it from badges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_blocked_reason: Option<String>,
+
+    /// Compact card subtitle; the complete explanation remains in review_blocked_reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_card_summary: Option<String>,
 
     /// Machine key for `review_blocked_reason` (`ci_transient_retrying`,
     /// `merge_conflict_no_remediation`, `revision_dead`, …), so a client can

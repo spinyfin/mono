@@ -116,6 +116,70 @@ pub(crate) fn card_reason(task: &Task, ci_budget: Option<i64>) -> Option<String>
     }
 }
 
+/// Card copy is bounded by categories and structured file counts, never model prose.
+/// Keep card_reason intact for the details surface and for section classification.
+pub(crate) fn card_summary(task: &Task) -> String {
+    if task.operator_question.is_some() {
+        return "Answer needed to continue".into();
+    }
+    if let Some(intent) = task
+        .merge_intent
+        .as_ref()
+        .filter(|intent| intent.status == MERGE_INTENT_NEEDS_REVIEW)
+    {
+        let fallback = task
+            .merge_popover_status
+            .is_none()
+            .then(|| crate::merge_popover::resolve_ended_intent(task, intent, None, "attention"));
+        if let Some(review) = task
+            .merge_popover_status
+            .as_ref()
+            .or(fallback.as_ref())
+            .and_then(|status| status.repair_review.as_ref())
+        {
+            let count = review
+                .items
+                .iter()
+                .map(|item| &item.file)
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            if count > 0 {
+                return format!(
+                    "Review before merging: check changes in {count} {}",
+                    if count == 1 { "file" } else { "files" }
+                );
+            }
+        }
+        return "Review before merging: changes need your review".into();
+    }
+    if task.ci_required_state.as_deref() == Some("fail") {
+        return if task.has_in_progress_ci_fix_revision {
+            "CI failing: repair running"
+        } else {
+            "CI failing: action needed"
+        }
+        .into();
+    }
+    if task
+        .merge_blocking_state
+        .as_ref()
+        .is_some_and(|state| state.blocks_review_progress())
+    {
+        return "Merge blocked: action needed".into();
+    }
+    if task.has_in_progress_revision && task.in_revision_blocked_only {
+        return "Revision blocked: action needed".into();
+    }
+    match task.blocked_reason.as_deref() {
+        Some("merge_conflict") => "Merge conflict: action needed",
+        Some("review_feedback") => "Reviewer requested changes",
+        Some("dependency") => "Waiting on prerequisites",
+        Some("ci_failure" | "ci_failure_exhausted") => "CI failing: action needed",
+        _ => "Blocked: action needed",
+    }
+    .into()
+}
+
 /// One budget read for the affected products; never query once per card.
 pub(crate) fn product_ci_budgets(
     conn: &crate::Connection,
