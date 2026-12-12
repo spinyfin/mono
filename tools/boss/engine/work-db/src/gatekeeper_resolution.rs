@@ -371,7 +371,7 @@ impl WorkDb {
                     "CI judgement turns allow only their single resolution action.",
                 ));
             }
-            crate::gatekeeper_notes::record_sources(tx, &event.id, body)?;
+            crate::gatekeeper_notes::record_sources(tx, &event.id, &body)?;
             tx.execute(
                 "INSERT INTO metadata (key, value) VALUES (?1, ?2)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
