@@ -99,6 +99,12 @@ struct Entry {
     due: Instant,
     interval: Duration,
     observed: Option<Instant>,
+    /// First time a GitHub head disagreed with the announced one. Cleared
+    /// when they match. [`CiInterest::current`] turns a waiter of the
+    /// announced head from Pending to Stale once this outlives
+    /// [`CI_FRESHNESS`], so a head that moved without `announce_head`
+    /// cannot hang waiters while polling continues.
+    mismatch_since: Option<Instant>,
     updates: watch::Sender<CiReading>,
 }
 
@@ -157,6 +163,7 @@ impl CiObservations {
             entry.due = Instant::now();
             entry.interval = MIN_CI_INTERVAL;
             entry.observed = None;
+            entry.mismatch_since = None;
             entry.updates.send_replace(CiReading::Pending);
             self.wake.notify_one();
         }
@@ -183,16 +190,34 @@ impl CiObservations {
 
     /// Interests whose cadence has elapsed and that are not already in flight.
     pub fn due_urls(&self) -> Vec<String> {
+        self.due_within(Duration::ZERO)
+    }
+
+    /// Interests due now, plus those due within `window`. URLs still in the
+    /// future are pulled forward to now so a following [`Self::claim`] can
+    /// take them in the same batch — the coalescing the poller applies to
+    /// staggered adaptive timers.
+    pub fn due_within(&self, window: Duration) -> Vec<String> {
         let mut state = self.state.lock().unwrap();
         state.entries.retain(|_, e| e.updates.receiver_count() != 0);
         let now = Instant::now();
+        let cutoff = now + window;
         let mut urls: Vec<_> = state
             .entries
             .iter()
-            .filter(|(_, e)| !e.in_flight && e.due <= now)
+            .filter(|(_, e)| !e.in_flight && e.due <= cutoff)
             .map(|(url, _)| url.clone())
             .collect();
         urls.sort();
+        if !window.is_zero() {
+            for url in &urls {
+                if let Some(entry) = state.entries.get_mut(url)
+                    && entry.due > now
+                {
+                    entry.due = now;
+                }
+            }
+        }
         urls
     }
 
@@ -259,6 +284,13 @@ impl CiInterest {
         if entry.observed.is_some_and(|at| at.elapsed() >= CI_FRESHNESS) {
             return CiReading::Stale;
         }
+        // Announced head never arrived; GitHub has been on a different head
+        // long enough that waiting further cannot help this consumer.
+        if entry.head.as_deref() == Some(expected_head)
+            && entry.mismatch_since.is_some_and(|at| at.elapsed() >= CI_FRESHNESS)
+        {
+            return CiReading::Stale;
+        }
         match &*entry.updates.borrow() {
             CiReading::Observed(observation)
                 if observation.head_sha.as_deref() == Some(expected_head)
@@ -285,8 +317,15 @@ pub struct CiFetch {
 }
 
 impl CiFetch {
-    /// Returns false when invalidated, including an old-head response arriving
-    /// after a newer announcement. Such a response must not reach lifecycle writes.
+    /// Returns false only when this fetch was invalidated by a newer
+    /// `announce_head` (generation changed). That response must not reach
+    /// lifecycle writes.
+    ///
+    /// A GitHub head that differs from the announced one is still published,
+    /// tagged with GitHub's head. [`CiInterest::current`] rejects it for a
+    /// consumer expecting the announced head, the normal unchanged-result
+    /// backoff applies, and waiters of the announced head become Stale once
+    /// the mismatch outlives [`CI_FRESHNESS`].
     pub fn publish(self, result: &Result<PrLifecycleProbe, String>) -> bool {
         let mut state = self.service.state.lock().unwrap();
         let Some(entry) = state.entries.get_mut(&self.pr_url) else {
@@ -297,11 +336,11 @@ impl CiFetch {
         }
         let head = result.as_ref().ok().and_then(|p| p.head_ref_oid.clone());
         if entry.head.is_some() && head.is_some() && entry.head != head {
-            // The expected head may be newer than GitHub's eventually consistent
-            // response. Keep it authoritative until a matching response arrives.
-            entry.in_flight = false;
-            entry.due = Instant::now() + MIN_CI_INTERVAL;
-            return false;
+            if entry.mismatch_since.is_none() {
+                entry.mismatch_since = Some(self.started);
+            }
+        } else {
+            entry.mismatch_since = None;
         }
         let result = result.as_ref().map_err(Clone::clone).and_then(|p| {
             if p.head_ref_oid.is_none() {
