@@ -1791,9 +1791,9 @@ mod project_plan_submission_tests {
             let root = tempfile::tempdir().unwrap();
             let gateway = Gateway {
                 journal: Arc::new(Mutex::new(
-                    Journal::open(root.path(), "host", Default::default()).unwrap(),
+                    Journal::open(&root.path().join("state"), "host", Default::default()).unwrap(),
                 )),
-                state_dir: root.path().to_path_buf(),
+                state_dir: root.path().join("state"),
                 probe: Arc::new(|_| Box::pin(async { Ok(("source".into(), 0)) })),
             };
             let execution = ExecutionRecord::builder()

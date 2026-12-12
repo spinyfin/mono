@@ -498,9 +498,14 @@ mod tests {
                 boss_protocol::CreateTaskInput::builder()
                     .product_id(task(&db, &design).product_id)
                     .name("Revise design")
-                    .kind(TaskKind::Revision)
-                    .parent_task_id(design.clone())
                     .build(),
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET kind = 'revision', parent_task_id = ?2 WHERE id = ?1",
+                params![revision.id, design],
             )
             .unwrap();
         let revision_execution = db
