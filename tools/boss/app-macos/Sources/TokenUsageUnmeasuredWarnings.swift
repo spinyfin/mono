@@ -12,7 +12,7 @@ struct UnmeasuredCoordinatorGroup: Identifiable, Equatable {
                 || reason.hasPrefix("Coordinator transcript directory not found") {
                 return "transcript not found"
             }
-            return reason
+            return Self.stripUsageUnknownSuffix(reason)
         })
         let reason = reasons.count == 1 ? (reasons.first ?? "capture unavailable") : "multiple capture issues"
         return "\(rows.count) \(noun) \(rows.count == 1 ? "session" : "sessions") unmeasured: \(reason). Usage unknown, not ranked."
@@ -28,8 +28,18 @@ struct UnmeasuredCoordinatorGroup: Identifiable, Equatable {
 
     static func detail(_ row: CostUnmeasuredCoordinatorRow) -> String {
         var sentence = "\(row.label) (\(row.status)): usage unknown, not ranked"
-        if let reason = row.reason, !reason.isEmpty { sentence += " — \(reason)" }
+        if let reason = row.reason, !reason.isEmpty {
+            sentence += " — \(stripUsageUnknownSuffix(reason))"
+        }
         return sentence
+    }
+
+    /// Journal-capture reasons used to end in "; usage unknown", which then
+    /// collided with the disclosure's own "Usage unknown, not ranked." clause.
+    static func stripUsageUnknownSuffix(_ reason: String) -> String {
+        let suffix = "; usage unknown"
+        guard reason.lowercased().hasSuffix(suffix) else { return reason }
+        return String(reason.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
     }
 }
 

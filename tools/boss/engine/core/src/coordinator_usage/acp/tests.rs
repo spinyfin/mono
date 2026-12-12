@@ -143,12 +143,14 @@ async fn absent_usage_and_missing_classes_stay_unknown_without_using_context_as_
     let mut capture = Capture::new(temp.path(), owner());
     let missing = capture.snapshot(false, None);
     assert!(missing.facts.as_ref().unwrap()["usage-status"].input_tokens.is_none());
+    let missing_reason = missing.facts.as_ref().unwrap()["usage-status"]
+        .usage_unavailable
+        .as_ref()
+        .unwrap();
+    assert!(missing_reason.contains("no established driver session"));
     assert!(
-        missing.facts.as_ref().unwrap()["usage-status"]
-            .usage_unavailable
-            .as_ref()
-            .unwrap()
-            .contains("no established driver session")
+        !missing_reason.contains("usage unknown"),
+        "journal-capture reasons must not repeat the app's 'usage unknown' clause: {missing_reason}"
     );
     append(temp.path(), 3601, json!({"result":{"sessionId":"claude-session"}}));
     append(temp.path(), 3602, result("a", json!({"opus":counters(100)})));

@@ -390,9 +390,9 @@ impl Capture {
             facts.insert("usage-status".into(), status_fact);
         } else {
             let reason = if self.session.is_none() {
-                "Background coordinator launch has no established driver session; usage unknown"
+                "Background coordinator launch has no established driver session"
             } else {
-                "Background coordinator driver has not reported token usage; usage unknown"
+                "Background coordinator driver has not reported token usage"
             };
             let mut slice = self.slice(self.owner.started_at);
             slice.status = status.to_owned();

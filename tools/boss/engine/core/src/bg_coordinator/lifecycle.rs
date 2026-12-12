@@ -171,6 +171,10 @@ impl Host {
         if let Some(previous) = self.db.bg_coordinator_record()? {
             // Recovery can reach launch without a live Session to retire. Stop
             // its writer and capture the preserved journal before pruning it.
+            // Flush must precede create_generation: retention can remove the
+            // previous journal, and historically the husk-pane sweep killed
+            // this session about every two minutes before a Claude transcript
+            // existed (fixed in #4376 by spawn-token ownership).
             if let Some(token) = self.tmux.show_environment(SESSION, "BOSS_SPAWN_TOKEN").await? {
                 self.tmux.kill_session_verified(SESSION, &token).await?;
             }
