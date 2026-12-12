@@ -142,7 +142,7 @@ fn finishes_active_run_into_waiting_human_with_attention() {
                 .attention(CreateAttentionItemInput {
                     execution_id: Some(execution.id.clone()),
                     work_item_id: None,
-                    kind: "review_required".to_owned(),
+                    kind: "worker_escalation".to_owned(),
                     status: None,
                     title: "Review implementation output for Cleanup".to_owned(),
                     body_markdown: "Review requested.".to_owned(),
@@ -161,7 +161,7 @@ fn finishes_active_run_into_waiting_human_with_attention() {
     assert!(run.error_text.is_none());
     assert!(run.finished_at.is_some());
     let attention = attention.expect("attention item should be created");
-    assert_eq!(attention.kind, "review_required");
+    assert_eq!(attention.kind, "worker_escalation");
     assert_eq!(db.list_attention_items(&execution.id).unwrap().len(), 1);
 
     let _ = std::fs::remove_file(path);

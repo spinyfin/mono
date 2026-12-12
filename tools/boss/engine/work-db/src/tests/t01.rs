@@ -662,7 +662,7 @@ fn creates_and_lists_execution_entities() {
         .create_attention_item(CreateAttentionItemInput {
             execution_id: Some(execution.id.clone()),
             work_item_id: None,
-            kind: "decision_required".to_owned(),
+            kind: "worker_escalation".to_owned(),
             status: Some("open".to_owned()),
             title: "Need product call".to_owned(),
             body_markdown: "Please decide.".to_owned(),

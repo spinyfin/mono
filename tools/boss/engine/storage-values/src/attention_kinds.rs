@@ -18,7 +18,7 @@ macro_rules! declare_attention_kinds {
         pub const ALL_ATTENTION_KINDS: &[&str] = &[$($name),*];
 
         /// Every attention kind with its clearing rule and rationale.
-        /// Filing paths warn through `work::warn_if_lifecycle_undeclared` when
+        /// Write paths reject through `work::require_registered_attention_kind` when
         /// given a kind not declared here.
         pub const ATTENTION_LIFECYCLES: &[AttentionLifecycle] = &[
             $(AttentionLifecycle {
@@ -166,12 +166,36 @@ declare_attention_kinds! {
         ClearedBy::ProducerReconciles,
         "Conflict remediation clears the signal after workspace preparation succeeds, a retry resumes, or the PR becomes clean.";
 
+    CUBE_CHANGE_CREATE_FAILED_ATTENTION_KIND = "cube_change_create_failed",
+        ClearedBy::WorkResumed,
+        "Creating the execution change failed before a worker could start. A later run starting for the item proves workspace preparation no longer blocks it.";
+
+    CUBE_REPO_ENSURE_FAILED_ATTENTION_KIND = "cube_repo_ensure_failed",
+        ClearedBy::WorkResumed,
+        "Preparing the repository failed before a worker could start. A later run starting for the item proves repository preparation no longer blocks it.";
+
+    CUBE_WORKSPACE_LEASE_FAILED_ATTENTION_KIND = "cube_workspace_lease_failed",
+        ClearedBy::WorkResumed,
+        "Dispatch exhausted workspace lease retries. A later run starting for the item proves workspace allocation no longer blocks it.";
+
+    CUBE_WORKSPACE_OCCUPIED_ATTENTION_KIND = "cube_workspace_occupied",
+        ClearedBy::WorkResumed,
+        "The leased workspace was occupied by a live worker. A later run starting for the item proves it obtained usable workspace custody.";
+
+    CUBE_WORKSPACE_POSITIONING_FAILED_ATTENTION_KIND = "cube_workspace_positioning_failed",
+        ClearedBy::WorkResumed,
+        "Preparing the execution workspace revision failed. A later run starting for the item proves workspace positioning no longer blocks it.";
+
     /// Engine-owned `work_attention_items.kind` for a filed `[deferred-scope]` signal.
     DEFERRED_SCOPE_ATTENTION_KIND = "deferred_scope",
         ClearedBy::HumanDecision,
         "The deferred remainder still exists after any number of successful runs. Closing it is a \
          decision (spin up a followup, or accept the gap) with its own verb, \
          `resolve_deferred_scope_attention`.";
+
+    DESIGN_DOC_POINTER_CONFLICT_ATTENTION_KIND = "design_doc_pointer_conflict",
+        ClearedBy::HumanDecision,
+        "The approved document pointer differs from the project pointer. A human must choose which document to use; a later run cannot settle that choice.";
 
     /// `work_attention_items.kind` filed when a `direct`-mechanism merge is
     /// rejected by a push restriction / rule violation rather than an ordinary
@@ -304,6 +328,10 @@ declare_attention_kinds! {
         ClearedBy::ProducerReconciles,
         "Archiving writes this informational note already resolved. Durable archive references retain the preserved commits independently of later pruning.";
 
+    EXECUTION_RUN_START_FAILED_ATTENTION_KIND = "execution_run_start_failed",
+        ClearedBy::WorkResumed,
+        "Dispatch could not record a run start. A later run starting for the item proves that bookkeeping failure no longer blocks it.";
+
     /// Product-scoped external-tracker fetch failures, resolved by the
     /// reconcile loop on the next successful fetch. The reconcile loop
     /// (`external_tracker::reconcile::logic`) both raises and resolves against
@@ -346,6 +374,18 @@ declare_attention_kinds! {
     FOREIGN_PR_REFUSED_ATTENTION_KIND = "foreign_pr_binding_refused",
         ClearedBy::HumanDecision,
         "A PR belongs to another work item; a later run starting does not prove that the conflicting binding was repaired.";
+
+    GITHUB_OAUTH_ORG_UNAPPROVED_ATTENTION_KIND = "github_oauth_org_unapproved",
+        ClearedBy::ProducerReconciles,
+        "The GitHub organization probe raises this while app approval is missing and resolves it once approval is granted or SSO becomes the remaining requirement.";
+
+    GITHUB_OAUTH_SSO_REQUIRED_ATTENTION_KIND = "github_oauth_sso_required",
+        ClearedBy::ProducerReconciles,
+        "The GitHub organization probe raises this while token SSO authorization is missing and resolves it after authorization or when organization approval becomes the remaining requirement.";
+
+    HOST_ADAPTER_UNAVAILABLE_ATTENTION_KIND = "host_adapter_unavailable",
+        ClearedBy::WorkResumed,
+        "Dispatch could not construct the host adapter. A later run start proves the item can be dispatched again.";
 
     HUNG_WORKER_ATTENTION_KIND = "hung_worker",
         ClearedBy::ProducerReconciles,
@@ -397,6 +437,10 @@ declare_attention_kinds! {
          filed, so no later run of it can supply contradicting evidence; whether the lost work needs \
          redoing is the operator's call, same reasoning as `revision_no_changes_needed`.";
 
+    NO_ELIGIBLE_HOST_ATTENTION_KIND = "no_eligible_host",
+        ClearedBy::WorkResumed,
+        "Dispatch found no eligible host. A later run starting for the same item proves host selection no longer blocks it.";
+
     /// Attention-item `kind` filed when the auto-nudge circuit breaker
     /// parks an execution. Distinct kind so the coordinator/UI can surface
     /// "worker parked: nudge loop bounded" separately from other attention
@@ -434,6 +478,10 @@ declare_attention_kinds! {
     POOL_CLAIM_TEARDOWN_ATTENTION_KIND = "pool_claim_teardown_pending",
         ClearedBy::ProducerReconciles,
         "The pool-claim sweep retries process and viewer teardown and resolves this signal when both are confirmed.";
+
+    POSITIONED_COMMIT_CAPTURE_FAILED_ATTENTION_KIND = "positioned_commit_capture_failed",
+        ClearedBy::WorkResumed,
+        "Capturing the positioned workspace baseline failed before dispatch. A later run start proves the item passed workspace preparation.";
 
     /// A PR the engine will not bind or count as landed because it targets a
     /// branch other than the repository default branch.
@@ -507,6 +555,11 @@ declare_attention_kinds! {
          inert, releasing a global pool reservation. That abandonment already happened; a later \
          successful review of a different PR does not un-do it.";
 
+    /// The automated reviewer exhausted its cycle limit with findings remaining.
+    PR_REVIEW_CYCLE_BOUND_ATTENTION_KIND = "pr_review_cycle_bound",
+        ClearedBy::HumanDecision,
+        "The PR advances to human review with unresolved findings. A later run does not prove those findings were addressed; the human must inspect them.";
+
     /// Attention-item kind filed when a dead review is auto-refired — lets the
     /// kanban surface and `bossctl attentions` distinguish "review died, was
     /// auto-recovered" from a clean pass with no findings.
@@ -539,6 +592,10 @@ declare_attention_kinds! {
          released to `in_review`, when the revision leaves `active` (manual move, archive, or \
          delete), or when the PR merges or closes. A later unrelated run start proves nothing about \
          whether a review can find this revision.";
+
+    PR_REVIEW_QUORUM_FAILED_ATTENTION_KIND = "pr_review_quorum_failed",
+        ClearedBy::HumanDecision,
+        "The review batch failed to produce a quorum. A human must inspect the failure or explicitly restore review; a later unrelated execution does not establish a valid review verdict.";
 
     /// `work_attention_items.kind` filed when an accepted review report still
     /// owns a live execution. Report acceptance must immediately terminalize the
@@ -641,6 +698,10 @@ declare_attention_kinds! {
         "Asserts progress for a specific run could not be ingested. A later run supersedes that \
          run entirely, and brings its own ingress.";
 
+    PROGRESSION_SCRATCH_FAILED_ATTENTION_KIND = "progression_scratch_failed",
+        ClearedBy::WorkResumed,
+        "Creating the progression execution scratch directory failed. A later run starting for the item proves scratch preparation no longer blocks it.";
+
     /// `work_attention_items.kind` for a filed proposal-channel-error
     /// attention. Mirrors `deferred_scope::DEFERRED_SCOPE_ATTENTION_KIND`'s
     /// pattern of one constant per marker-class attention kind.
@@ -687,6 +748,10 @@ declare_attention_kinds! {
          redispatch that reap made room for; if the underlying host problem persists the next death files a \
          fresh item, so nothing is lost by clearing this one.";
 
+    REPO_COLD_POOL_ATTENTION_KIND = "repo_cold_pool",
+        ClearedBy::HumanDecision,
+        "An advisory that the repository used its initial worker pool. The operator decides whether to customize the pool; dispatch alone does not make that decision.";
+
     /// `work_attention_items.kind` for the sticky item raised when a work item
     /// has no repo resolution. Shared by storage, its producer and the lifecycle
     /// registry. `record_repo_unresolved_attention` binds *this* constant rather than
@@ -697,6 +762,10 @@ declare_attention_kinds! {
         "Asserts the item has no repo resolution. `ensure_dispatch_repo_resolvable` is a hard gate \
          on every dispatch path, so an execution that reached a run start necessarily resolved a \
          repo — the condition cannot still hold.";
+
+    REQUESTED_HOST_DISPATCH_FAILED_ATTENTION_KIND = "requested_host_dispatch_failed",
+        ClearedBy::HumanDecision,
+        "Dispatch on the explicitly requested host failed and the execution was cancelled. A human must inspect the failure and decide how to retry without silently changing the host constraint.";
 
     /// Work-item-scoped: the review-brief assembler could not fetch or resolve
     /// the project's design doc. Filed and cleared by `runner::review_brief` on
@@ -814,6 +883,10 @@ declare_attention_kinds! {
         ClearedBy::HumanDecision,
         "The run ended without declaring an outcome. A later run cannot establish what that earlier run delivered.";
 
+    SCHEDULE_EXECUTION_ERROR_ATTENTION_KIND = "schedule_execution_error",
+        ClearedBy::WorkResumed,
+        "Scheduling failed after claiming an execution. A later run starting for the item proves dispatch no longer blocks it.";
+
     /// Filed against an execution whose spoke lease or spawn has gone unanswered
     /// past the bounded wait, or whose spawn settled as uncertain. The host may
     /// have granted the lease or started the worker, so the execution keeps its
@@ -894,6 +967,10 @@ declare_attention_kinds! {
         ClearedBy::HumanDecision,
         "A rejected credential: nothing the engine can observe replaces a token, and a work item \
          starting a run says nothing about whether the Trunk token is valid again.";
+
+    WORK_ITEM_UNRESOLVED_ATTENTION_KIND = "work_item_unresolved",
+        ClearedBy::WorkResumed,
+        "Dispatch could not resolve the execution work item. A later run starting for that item proves dispatch can proceed.";
 
     /// Default kind for an `attention` proposal that names none. Re-exported
     /// from the work database crate as `ATTENTION_PROPOSAL_DEFAULT_KIND`.

@@ -312,12 +312,15 @@ fn releasing_a_long_manual_start_hold_starts_a_fresh_conflict_episode() {
 
 #[test]
 fn resolving_a_long_trunk_queue_hold_starts_a_fresh_conflict_episode() {
+    use boss_engine_storage_values::attention_kinds::TRUNK_QUEUE_RESUBMIT_STALLED_ATTENTION_KIND;
+
     let f = fixture();
     let id = review_conflict_since(&f, "Trunk queue then conflict", 4);
     let opened = now() - 3 * HOUR;
     let closed = now() - 60;
-    let attention = open_attention_at(&f, &id, "trunk_queue_waiting", opened);
-    resolve_attention_at(&f, &id, "trunk_queue_waiting", &attention, closed);
+    let kind = TRUNK_QUEUE_RESUBMIT_STALLED_ATTENTION_KIND;
+    let attention = open_attention_at(&f, &id, kind, opened);
+    resolve_attention_at(&f, &id, kind, &attention, closed);
     assert_eq!(f.clauses(&id).stuck_kind.as_deref(), Some("S5_merge_conflict"));
     assert!((f.clauses(&id).stuck_since - closed).abs() < 5);
     f.assert_candidate(&id, false);

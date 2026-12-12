@@ -837,10 +837,10 @@ impl WorkDb {
     /// existing or newly-created item's id. Used by the transient-recovery
     /// sweep to escalate non-retryable / retry-exhausted workers.
     ///
-    /// Filing runs [`warn_if_lifecycle_undeclared`]: a signal the engine can
+    /// Filing runs [`require_registered_attention_kind`]: a signal the engine can
     /// raise but has not declared a way to lower is the defect
     /// `boss_engine::attention_lifecycle` exists to prevent, so an unregistered
-    /// kind is surfaced in the trace rather than passing silently.
+    /// kind is rejected with a typed error.
     ///
     /// Deduping onto the open row stamps its `last_raised_at`
     /// ([`reraise_open_work_item_attention`]) so a condition that trips
@@ -853,7 +853,7 @@ impl WorkDb {
         title: &str,
         body_markdown: &str,
     ) -> Result<String> {
-        warn_if_lifecycle_undeclared(kind);
+        require_registered_attention_kind(kind)?;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let _ = product_id_for_work_item(&tx, work_item_id)?;
@@ -881,6 +881,7 @@ impl WorkDb {
     /// underlying subsystem reports healthy again). Returns the resolved rows
     /// so callers can push live updates when needed.
     pub fn resolve_open_work_item_attention_kind(&self, kind: &str) -> Result<Vec<WorkAttentionItem>> {
+        require_registered_attention_kind(kind)?;
         let mut conn = self.connect()?;
         let has_open: bool = conn.query_row(
             "SELECT EXISTS(
@@ -2280,7 +2281,7 @@ impl WorkDb {
 
             // Routed through `insert_attention_item_row` (rather than a
             // bespoke raw INSERT) so this filer gets the same
-            // `warn_if_lifecycle_undeclared` coverage and `last_raised_at`
+            // `require_registered_attention_kind` coverage and `last_raised_at`
             // stamping as every other path — see `work/attention_filing.rs`.
             let resolved_input = CreateAttentionItemInput {
                 execution_id: Some(execution_id.to_owned()),

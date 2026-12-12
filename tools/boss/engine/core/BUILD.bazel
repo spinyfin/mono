@@ -4,6 +4,7 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tools/test-sandbox:defs.bzl", "network_enabled_rust_test", "network_enabled_twin_test", "twin_test")
 load(":engine_binary.bzl", "ENGINE_BINARY_NAME")
 load(":runtime.bzl", "CORE_TEST_ALIASES", "CORE_TEST_DEPS", "runtime_libraries")
+load(":tests/attention_sources.bzl", "attention_sources")
 
 filegroup(
     name = "handoff_reset_prompt_source",
@@ -1168,4 +1169,20 @@ filegroup(
     name = "kiro_credit_fixture",
     srcs = ["src/run_cost/testdata/kiro.jsonl"],
     visibility = ["//tools/boss/engine/core:__pkg__"],
+)
+
+# Scan the actual engine dependency graph so new producer crates join automatically.
+attention_sources(
+    name = "attention_kind_sources",
+    deps = [":engine_lib"],
+)
+
+sh_test(
+    name = "attention_kinds_test",
+    size = "small",
+    srcs = ["tests/attention_kinds_test.sh"],
+    data = [
+        "tests/attention_kinds_test.py",
+        ":attention_kind_sources",
+    ],
 )

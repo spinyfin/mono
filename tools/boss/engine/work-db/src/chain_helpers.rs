@@ -836,7 +836,7 @@ pub fn record_revision_archived_attention(
     body: &str,
 ) -> Result<()> {
     let kind = boss_engine_storage_values::attention_kinds::REVISION_ARCHIVED_ATTENTION_KIND;
-    warn_if_lifecycle_undeclared(kind);
+    require_registered_attention_kind(kind)?;
     if reraise_open_work_item_attention(conn, revision_id, kind)?.is_some() {
         return Ok(());
     }
