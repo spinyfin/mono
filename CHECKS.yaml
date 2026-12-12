@@ -159,6 +159,22 @@ checks:
     policy:
       severity: error
 
+  # Added raster files belong only in runtime asset roots, never screenshot evidence.
+  - id: boss-ism/committed-screenshots
+    check: file/forbidden-path
+    policy:
+      severity: error
+      allow_bypass: false
+    exclude:
+      # Bundled runtime icon atlas, consumed by TrekIconAssets.swift.
+      - "tools/boss/app-macos/Sources/Resources/TrekIcons/**"
+    config:
+      rules:
+        - when: [added]
+          patterns:
+            - "**/*.{[pP][nN][gG],[jJ][pP][gG],[jJ][pP][eE][gG],[gG][iI][fF],[wW][eE][bB][pP]}"
+          remediation: 'Do not commit screenshots to embed them in the PR description. Screenshots are not shown in the PR description; attach them with boss attach --caption "<what it shows>" and mention the captions in the PR body. See tools/boss/docs/designs/worker-screenshot-evidence-attachments.md. New raster images must live in a declared runtime asset root.'
+
   # Deterministic catch for Boss-internal review vocabulary leaking into
   # PR-visible text (title/description) or commit messages — the automated
   # PR reviewer was flagging these downstream on every occurrence, which is

@@ -1486,6 +1486,7 @@ include!("tests_fix_multipass.rs");
 include!("tests_fix_suggested.rs");
 include!("tests_changeset_scope.rs");
 include!("tests_removed_scope.rs");
+include!("tests_committed_screenshots.rs");
 
 // ── change-scope finding filter ─────────────────────────────────────────────────
 

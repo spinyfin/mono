@@ -304,6 +304,7 @@ musl_binary(
 # cause — three tests were calling `compile_component` directly instead of
 # going through the AOT cache, each paying a ~35-45 s debug-mode JIT compile).
 _CHECKLEFT_LIB_TEST_COMPILE_DATA = [
+    "//:CHECKS.yaml",
     # The yaml files are the canonical first-party check definitions; the fixtures
     # back the hermetic parity test in src/external/declarative/parity_e2e.rs;
     # check.wit is the WIT contract consumed by wasmtime::component::bindgen! at
