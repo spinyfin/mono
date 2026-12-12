@@ -32,7 +32,8 @@ Do not turn a permanent worker limitation into another autonomous task. Use
 RAISE only for an actionable owner decision, not a request to repeat unavailable
 verification. Keep only coherent units of later work a worker can actually do.
 Resolve with boss gatekeeper resolve <event-id> --outcome deferred-scope
---verdict <start|keep|reject|raise> --summary "<reason and evidence>".
+--verdict <start|keep|reject|raise> with --summary or --summary-file giving a
+JSON outcome (situation, decision, reason and evidence, actions).
 RAISE additionally requires --question and --explanation-file scratch/....
 Do not mutate the item separately or use another resolution to release it.
 "#;

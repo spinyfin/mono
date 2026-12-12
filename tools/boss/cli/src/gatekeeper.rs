@@ -813,7 +813,7 @@ mod tests {
             "--verdict",
             "start",
             "--summary",
-            "Small correctness fix",
+            OUTCOME_JSON,
         ]) else {
             panic!("expected resolve")
         };
@@ -837,7 +837,7 @@ mod tests {
             "--verdict",
             "raise",
             "--summary",
-            "Owner choice",
+            OUTCOME_JSON,
         ]) else {
             panic!("expected resolve")
         };
