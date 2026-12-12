@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 mod agy_review_loop;
 mod gated_answer;
 mod gatekeeper_supersession;
+mod project_plans;
 mod review_guide_loop;
 
 fn operator_question_payload() -> Value {

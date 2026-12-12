@@ -10,7 +10,7 @@ use boss_protocol::{
     EffortLevel, ProjectPlan, ProjectPlanValidationContext, ProposalFieldError, ProposedEdge, TaskKind,
 };
 
-use super::{DEFAULT_MAX_TASKS, detect_cycle, footprint::parse_task_footprint};
+use super::{DEFAULT_MAX_TASKS, detect_cycle, footprint::validate_task_footprint};
 
 /// Validate every rule of the project-plan contract, accumulating all
 /// violations so a design worker can fix the whole plan in one retry.
@@ -21,6 +21,12 @@ use super::{DEFAULT_MAX_TASKS, detect_cycle, footprint::parse_task_footprint};
 pub fn validate_project_plan(plan: &ProjectPlan, context: &ProjectPlanValidationContext) -> Vec<ProposalFieldError> {
     let mut errors = Vec::new();
 
+    if plan.notes.trim().is_empty() {
+        errors.push(ProposalFieldError::new(
+            "notes",
+            "provide the breakdown size justification",
+        ));
+    }
     if plan.entries.is_empty() {
         errors.push(ProposalFieldError::new(
             "entries",
@@ -125,11 +131,13 @@ pub fn validate_project_plan(plan: &ProjectPlan, context: &ProjectPlanValidation
         // Reuse the planner's exact per-entry footprint checks: numbered
         // major deliverables, explicit file list, and the 3 / 25 / 1,500
         // limits with generated-deletion handling.
-        if let Err(reason) = parse_task_footprint(&entry.render_footprint_markdown()) {
-            errors.push(ProposalFieldError::new(
-                format!("entries[{index}]"),
-                format!("{}: {reason}", if title.is_empty() { "entry" } else { title }),
-            ));
+        if let Err(reasons) = validate_task_footprint(&entry.render_footprint_markdown()) {
+            for reason in reasons {
+                errors.push(ProposalFieldError::new(
+                    format!("entries[{index}]"),
+                    format!("{}: {reason}", if title.is_empty() { "entry" } else { title }),
+                ));
+            }
         }
     }
 
@@ -273,6 +281,7 @@ mod tests {
             likely_changed_files: vec!["src/lib.rs".to_owned()],
             estimated_changed_files: 1,
             estimated_changed_lines: 100,
+            generated_deletions: None,
             effort: EffortLevel::Small,
             reasoning: "One reviewable unit.".to_owned(),
             description: "Implement the unit.".to_owned(),
@@ -319,7 +328,7 @@ mod tests {
             }],
             merge_order_hints: vec![],
             confidence: Default::default(),
-            notes: String::new(),
+            notes: "One bounded unit per entry.".to_owned(),
         };
         assert!(validate_project_plan(&plan, &context(&[])).is_empty());
 
@@ -337,7 +346,7 @@ mod tests {
             edges: vec![],
             merge_order_hints: vec![],
             confidence: Default::default(),
-            notes: String::new(),
+            notes: "One bounded unit per entry.".to_owned(),
         };
         let errors = validate_project_plan(&plan, &context(&[("task_existing", "Existing task")]));
         assert!(message(&errors, "entries[1].title").contains("duplicate title"));
@@ -351,7 +360,7 @@ mod tests {
             edges: vec![],
             merge_order_hints: vec![],
             confidence: Default::default(),
-            notes: String::new(),
+            notes: "One bounded unit per entry.".to_owned(),
         };
         let errors = validate_project_plan(&plan, &context(&[]));
         assert!(message(&errors, "entries").contains("at least one"));
@@ -366,7 +375,7 @@ mod tests {
             edges: vec![],
             merge_order_hints: vec![],
             confidence: Default::default(),
-            notes: String::new(),
+            notes: "One bounded unit per entry.".to_owned(),
         };
         let errors = validate_project_plan(&plan, &context(&[]));
         assert!(message(&errors, "entries").contains("planner maximum is 30"));
@@ -381,7 +390,7 @@ mod tests {
             edges: vec![],
             merge_order_hints: vec![],
             confidence: Default::default(),
-            notes: String::new(),
+            notes: "One bounded unit per entry.".to_owned(),
         };
         let errors = validate_project_plan(&plan, &context(&[]));
         assert!(message(&errors, "entries[0]").contains("major deliverables exceeds limit of 3"));
@@ -393,7 +402,7 @@ mod tests {
             edges: vec![],
             merge_order_hints: vec![],
             confidence: Default::default(),
-            notes: String::new(),
+            notes: "One bounded unit per entry.".to_owned(),
         };
         let errors = validate_project_plan(&plan, &context(&[]));
         assert!(message(&errors, "entries[0]").contains("exceeds limit of 25 files"));
@@ -405,7 +414,7 @@ mod tests {
             edges: vec![],
             merge_order_hints: vec![],
             confidence: Default::default(),
-            notes: String::new(),
+            notes: "One bounded unit per entry.".to_owned(),
         };
         let errors = validate_project_plan(&plan, &context(&[]));
         assert!(message(&errors, "entries[0]").contains("exceeds limit"));
@@ -420,7 +429,7 @@ mod tests {
             edges: vec![],
             merge_order_hints: vec![],
             confidence: Default::default(),
-            notes: String::new(),
+            notes: "One bounded unit per entry.".to_owned(),
         };
         let errors = validate_project_plan(&plan, &context(&[]));
         assert!(message(&errors, "entries[0]").contains("positive integers"));
@@ -450,7 +459,7 @@ mod tests {
             ],
             merge_order_hints: vec![],
             confidence: Default::default(),
-            notes: String::new(),
+            notes: "One bounded unit per entry.".to_owned(),
         };
         let errors = validate_project_plan(&plan, &context(&[]));
         assert!(fields(&errors).contains(&"edges[0].prerequisite"));
@@ -480,7 +489,7 @@ mod tests {
             ],
             merge_order_hints: vec![],
             confidence: Default::default(),
-            notes: String::new(),
+            notes: "One bounded unit per entry.".to_owned(),
         };
         let mut context = context(&[("task_e", "Existing E"), ("task_f", "Existing F")]);
         context.existing_tasks[0].prerequisite_task_ids = vec!["task_f".to_owned()];
@@ -501,8 +510,57 @@ mod tests {
             }],
             merge_order_hints: vec![],
             confidence: Default::default(),
-            notes: String::new(),
+            notes: "One bounded unit per entry.".to_owned(),
         };
         assert!(validate_project_plan(&plan, &context(&[])).is_empty());
+    }
+    #[test]
+    fn simultaneous_footprint_errors_are_reported_in_one_submission() {
+        let mut invalid = entry("Wide");
+        invalid.deliverables = vec!["a".into(), "b".into(), "c".into(), "d".into()];
+        invalid.likely_changed_files = vec!["src/*".into()];
+        invalid.estimated_changed_files = 26;
+        invalid.estimated_changed_lines = 1_501;
+        let plan = ProjectPlan {
+            entries: vec![invalid],
+            edges: vec![],
+            merge_order_hints: vec![],
+            confidence: Default::default(),
+            notes: "One unit.".into(),
+        };
+        let messages = validate_project_plan(&plan, &context(&[]))
+            .iter()
+            .map(|e| e.message.clone())
+            .collect::<Vec<_>>()
+            .join("; ");
+        for expected in ["major deliverables", "file glob", "25 files", "1500 changed lines"] {
+            assert!(messages.contains(expected), "missing {expected}: {messages}");
+        }
+    }
+
+    #[test]
+    fn generated_lockfile_deletions_render_and_validate() {
+        let mut deletion = entry("Delete obsolete lockfile");
+        deletion.likely_changed_files = vec!["Cargo.lock (delete)".into()];
+        deletion.generated_deletions = Some(boss_protocol::ProjectPlanGeneratedDeletions {
+            lines: 10_000,
+            paths: vec!["Cargo.lock".into()],
+        });
+        let plan = ProjectPlan {
+            entries: vec![deletion],
+            edges: vec![],
+            merge_order_hints: vec![],
+            confidence: Default::default(),
+            notes: "Remove obsolete generated data.".into(),
+        };
+        assert!(validate_project_plan(&plan, &context(&[])).is_empty());
+        assert!(
+            plan.render_markdown()
+                .contains("Generated deletions: ~10000 lines (Cargo.lock)")
+        );
+        assert!(
+            plan.render_markdown()
+                .contains("Breakdown size: 1 entries (1 in-scope, 0 deferred) — Remove obsolete generated data.")
+        );
     }
 }

@@ -1003,7 +1003,8 @@ pub(super) fn count_proposals_in_tx(
 ) -> Result<ProposalCounts> {
     let (total, for_kind): (i64, i64) = conn.query_row(
         "SELECT COUNT(*), COALESCE(SUM(kind = ?2), 0)
-         FROM worker_proposals WHERE execution_id = ?1",
+         FROM worker_proposals WHERE execution_id = ?1
+           AND NOT (kind = 'project_plan' AND state = 'superseded')",
         params![execution_id, kind.as_str()],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;

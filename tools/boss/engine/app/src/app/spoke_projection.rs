@@ -521,7 +521,8 @@ impl ObservationApplier for ServerApplier {
 /// key for a different submission.
 fn key_is_acceptable(execution_id: &str, kind: ProposalKind, canonical_json: &str, key: &str) -> bool {
     key == derive_idempotency_key(execution_id, kind, canonical_json)
-        || (kind == ProposalKind::Wait && key.starts_with(&format!("auto:wait:{execution_id}:")))
+        || (matches!(kind, ProposalKind::Wait | ProposalKind::ProjectPlan)
+            && key.starts_with(&format!("auto:{kind}:{execution_id}:")))
         || validate_caller_idempotency_key(key).is_ok()
 }
 

@@ -96,8 +96,7 @@ pub(crate) fn work_proposals_show(json: bool, state_root: Option<PathBuf>, id: &
 }
 
 /// `bossctl work project-plan <design-task>` — the latest validated plan
-/// stored against a design task, rendered from the same JSON the planner will
-/// consume. Reads `state.db` directly like the other proposal inspection verbs.
+/// stored against a design task. Reads `state.db` directly like the other proposal inspection verbs.
 pub(crate) fn work_project_plan(json: bool, state_root: Option<PathBuf>, design_task_id: &str) -> Result<()> {
     let db = open_state_db_read_only(state_root)?;
     let design_task_id = db

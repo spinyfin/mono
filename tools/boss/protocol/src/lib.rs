@@ -50,8 +50,9 @@ pub use live_worker_state::*;
 pub use metrics_wire::*;
 pub use planner::{
     ApplyResult, Confidence, DocRef, PlannerInput, PlannerOutput, ProductContext, ProjectContext, ProjectPlan,
-    ProjectPlanEntry, ProjectPlanExistingTask, ProjectPlanProposalPayload, ProjectPlanRecord,
-    ProjectPlanValidationContext, ProposedEdge, ProposedMergeOrderHint, ProposedTask, TaskBrief, planner_output_schema,
+    ProjectPlanEntry, ProjectPlanExistingTask, ProjectPlanGeneratedDeletions, ProjectPlanProposalPayload,
+    ProjectPlanRecord, ProjectPlanValidationContext, ProposedEdge, ProposedMergeOrderHint, ProposedTask, TaskBrief,
+    planner_output_schema,
 };
 pub use queued_dispatch::*;
 pub use request_contract::{

@@ -592,7 +592,9 @@ pub fn select_idempotency_key(
 ) -> Result<String, ProposalFieldError> {
     match supplied.map(str::trim).filter(|key| !key.is_empty()) {
         Some(key) => validate_caller_idempotency_key(key).map(|()| key.to_owned()),
-        None if kind == ProposalKind::Wait => Ok(format!("auto:wait:{execution_id}:{unique}")),
+        None if matches!(kind, ProposalKind::Wait | ProposalKind::ProjectPlan) => {
+            Ok(format!("auto:{kind}:{execution_id}:{unique}"))
+        }
         None => Ok(derive_idempotency_key(execution_id, kind, canonical_json)),
     }
 }
