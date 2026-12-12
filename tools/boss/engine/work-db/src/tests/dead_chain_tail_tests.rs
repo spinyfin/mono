@@ -297,9 +297,12 @@ fn later_revision_dispatches_past_dead_writer_when_parent_ci_is_red() {
     let _ = ready_revision_execution(&db, &later.id);
     assert_eq!(
         parent_review_section(&db, &product_id, &parent_id),
-        Some(boss_protocol::ReviewSection::Blocked),
-        "red CI still places the parent in Review ▸ Blocked"
+        Some(boss_protocol::ReviewSection::InRevision),
+        "the queued revision takes precedence over red CI"
     );
+    let tree = db.get_work_tree(&product_id).unwrap();
+    let parent = tree.chores.iter().find(|task| task.id == parent_id).unwrap();
+    assert!(parent.review_blocked_reason.as_deref().unwrap().contains("CI failing"));
 }
 
 /// A dead writer is skipped when the parent has no recorded CI state.

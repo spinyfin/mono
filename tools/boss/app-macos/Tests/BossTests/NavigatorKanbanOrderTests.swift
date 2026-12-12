@@ -66,6 +66,25 @@ final class NavigatorKanbanOrderTests: XCTestCase {
         return task
     }
 
+    func testReviewSubgroupsKeepReadyFirstAndRevisionInReviewColumn() {
+        let ready = Self.makeTask(id: "ready", name: "Ready", status: "in_review",
+                                  navigatorSection: "ready", sortKey: "3", reviewSection: .ready)
+        var revising = Self.makeTask(id: "revising", name: "Revising", status: "in_review",
+                                     navigatorSection: "working", sortKey: "1", reviewSection: .inRevision)
+        revising.hasInProgressRevision = true
+        revising.mergeIntent = WorkMergeIntent(status: "needs_review", detail: "Review the conflict fix before merging")
+        revising.reviewBlockedReason = "Review the conflict fix before merging"
+        let review = Self.makeTask(id: "owner", name: "Owner review", status: "in_review",
+                                   navigatorSection: "needs_attention", sortKey: "2", reviewSection: .review)
+        let model = NavigatorTestFixture.model([revising, review, ready])
+        let sections = model.workSections(in: .review)
+        XCTAssertEqual(sections.first?.items.map(\.id), [ready.id])
+        XCTAssertEqual(sections.first { $0.title == "In Revision" }?.items.map(\.id), [revising.id])
+        XCTAssertEqual(model.navigatorSections.first { $0.section == .ready }?.rows.map(\.id),
+                       sections.flatMap { $0.items.map(\.id) })
+        XCTAssertTrue(model.workItems(in: .doing).isEmpty)
+    }
+
     func testEveryNavigatorSectionMatchesCorrespondingKanbanLaneOrderIncludingTies() throws {
         // Ready (Review ▸ Ready): newest createdAt first, ties by name ascending, then id ascending.
         // `sort_key` is intentionally inverted so any reliance on engine sort_key fails.

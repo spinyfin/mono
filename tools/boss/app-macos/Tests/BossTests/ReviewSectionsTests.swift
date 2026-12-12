@@ -18,14 +18,15 @@ final class ReviewSectionsTests: XCTestCase {
             makeReviewItem(id: "ai", section: .aiReview),
             makeReviewItem(id: "revision", section: .inRevision),
             makeReviewItem(id: "ready", section: .ready),
+            makeReviewItem(id: "review", section: .review),
         ]]
 
         let sections = model.workSections(in: .review)
 
-        XCTAssertEqual(sections.map(\.title), ["Ready", "In Revision", "AI Review", "Pending", "Blocked"])
+        XCTAssertEqual(sections.map(\.title), ["Ready", "Review", "In Revision", "AI Review", "Pending", "Blocked"])
         XCTAssertEqual(
             sections.map { $0.items.map(\.id) },
-            [["ready"], ["revision"], ["ai"], ["pending"], ["blocked"]]
+            [["ready"], ["review"], ["revision"], ["ai"], ["pending"], ["blocked"]]
         )
     }
 
@@ -44,6 +45,20 @@ final class ReviewSectionsTests: XCTestCase {
                 let name = previous ? "review-sections-before.png" : "review-sections-after.png"
                 try png.write(to: URL(fileURLWithPath: output).appendingPathComponent(name))
             }
+        }
+    }
+
+    func testRevisionLifecycleRendersWithoutOpeningAWindow() throws {
+        let host = NSHostingView(rootView: BossReviewSectionCapture.revisionView())
+        host.appearance = NSAppearance(named: .aqua)
+        host.frame = NSRect(x: 0, y: 0, width: 988, height: 1000)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertNil(host.window)
+        let image = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: image)
+        let png = try XCTUnwrap(image.representation(using: .png, properties: [:]))
+        if let output = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"] {
+            try png.write(to: URL(fileURLWithPath: output).appendingPathComponent("review-revision-lifecycle.png"))
         }
     }
 

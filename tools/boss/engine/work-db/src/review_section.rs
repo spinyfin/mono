@@ -24,9 +24,9 @@ use super::{
 /// parent's card as an inline revision line. Its own `in_review` status
 /// describes that fold, not a place on the board.
 ///
-/// Owner decisions take precedence over named blocks, then running revisions,
-/// AI review, readiness and pending work. A card cannot be Blocked without a
-/// visible reason. Run after revision, CI, merge and status projections.
+/// Running or queued revisions take precedence over owner decisions and named
+/// blocks, then AI review, readiness and pending work. A card cannot be Blocked
+/// without a visible reason. Run after revision, CI, merge and status projections.
 pub fn classify_review_section(task: &Task) -> Option<ReviewSection> {
     if task.kind == TaskKind::Revision {
         return None;
@@ -43,6 +43,9 @@ pub fn classify_review_section(task: &Task) -> Option<ReviewSection> {
         return None;
     }
 
+    if task.has_in_progress_revision && !task.in_revision_blocked_only {
+        return Some(ReviewSection::InRevision);
+    }
     if super::review_section_reason::owner_action(task).is_some() {
         return Some(ReviewSection::Review);
     }
@@ -521,10 +524,10 @@ mod tests {
     // ── precedence between overlapping states ───────────────────────────────
 
     #[test]
-    fn failing_ci_outranks_in_revision() {
+    fn in_revision_outranks_failing_ci() {
         let mut t = in_revision(ready_card());
         t.ci_required_state = Some("fail".to_owned());
-        assert_eq!(classify_review_section(&t), Some(ReviewSection::Blocked));
+        assert_eq!(classify_review_section(&t), Some(ReviewSection::InRevision));
     }
 
     #[test]
@@ -638,6 +641,14 @@ mod tests {
                 failing
             );
             assert!(!reason.contains("lint"));
+            let reason = task.review_blocked_reason.clone();
+            task.has_in_progress_revision = true;
+            attach_review_card(&mut task, budget);
+            assert_eq!(task.review_section, Some(ReviewSection::InRevision));
+            assert_eq!(task.review_blocked_reason, reason);
+            task.has_in_progress_revision = false;
+            attach_review_card(&mut task, budget);
+            assert_eq!(task.review_section, Some(ReviewSection::Review));
         }
     }
 

@@ -77,6 +77,49 @@ enum BossReviewSectionCapture {
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
+    /// Lifecycle payloads from the engine's shared Review-section classifier.
+    static func revisionView() -> some View {
+        HStack(alignment: .top, spacing: 20) {
+            ForEach(["Revision running", "Revision finished", "Empty"], id: \.self) { phase in
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(phase).font(.title2.bold())
+                    ForEach(ChatViewModel.reviewSections(items: revisionFixtures(phase: phase))) { section in
+                        Text("\(section.title) (\(section.items.count))").font(.headline)
+                        ForEach(section.items) { task in
+                            WorkBoardCardView(
+                                snapshot: WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review)),
+                                onFocusAgent: { _ in }, onOpenTerminal: {}
+                            )
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }.frame(width: 300, alignment: .topLeading)
+            }
+        }
+        .padding(24)
+        .frame(width: 988, height: 1000, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    static func revisionFixtures(phase: String) -> [WorkTask] {
+        guard phase != "Empty" else { return [] }
+        var owner = fixtures()[0]
+        owner.name = "Conflict fix needs owner review"
+        owner.hasInProgressRevision = phase == "Revision running"
+        owner.reviewSection = owner.hasInProgressRevision ? .inRevision : .review
+        var ready = fixtures()[5]
+        ready.name = "Ready to merge"
+        ready.reviewSection = .ready
+        ready.reviewBlockedReason = nil
+        ready.mergeIntent = nil
+        ready.hasInProgressRevision = false
+        var second = fixtures()[1]
+        second.hasInProgressRevision = owner.hasInProgressRevision
+        second.reviewSection = owner.reviewSection
+        second.name = "CI fix needs owner review"
+        return [owner, ready, second]
+    }
+
     static func start(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let captureWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 988, height: 850),

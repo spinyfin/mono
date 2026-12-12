@@ -11,11 +11,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewSection {
-    /// The owner has a review or decision to make, even if CI also fails.
-    Review,
     /// Nothing is left for an agent to do; only review / merge remains.
     /// Separate from owner decisions that may coexist with failing checks.
     Ready,
+    /// The owner has a review or decision to make, even if CI also fails.
+    Review,
     /// A revision is running or queued on the PR (the orange "in revision"
     /// badge).
     InRevision,
