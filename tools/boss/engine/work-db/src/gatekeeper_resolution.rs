@@ -8,14 +8,14 @@ use boss_protocol::{
     OperatorQuestion, OperatorQuestionStatus,
 };
 
-/// Metadata / feature-flag key mirrored from `bg_coordinator_resume_answers`.
-pub const BG_COORDINATOR_RESUME_ANSWERS_FLAG: &str = "bg_coordinator_resume_answers";
+/// Metadata key mirroring the `bg_coordinator_resume_answers` feature flag.
+const RESUME_ANSWERS_METADATA_KEY: &str = "bg_coordinator_resume_answers";
 
 fn resume_answers_enabled(conn: &Connection) -> Result<bool> {
     let value: Option<String> = conn
         .query_row(
             "SELECT value FROM metadata WHERE key = ?1",
-            [BG_COORDINATOR_RESUME_ANSWERS_FLAG],
+            [RESUME_ANSWERS_METADATA_KEY],
             |row| row.get(0),
         )
         .optional()?;
@@ -29,7 +29,7 @@ fn resume_answers_enabled(conn: &Connection) -> Result<bool> {
 /// non-resume option is refused (the behaviour introduced in mono#4252).
 /// With the flag on, only the *chosen* option's effect class matters:
 /// resume-type answers (rebase and fix, retry, continue) are allowed;
-/// park, archive, and discard stay refused.
+/// park, archive, discard, and remove-dependency stay refused.
 fn owner_disposition_requires_human(
     conn: &Connection,
     answer_type: &OperatorAnswerType,
@@ -323,7 +323,7 @@ impl WorkDb {
         conn.execute(
             "INSERT INTO metadata(key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![BG_COORDINATOR_RESUME_ANSWERS_FLAG, enabled.to_string()],
+            params![RESUME_ANSWERS_METADATA_KEY, enabled.to_string()],
         )?;
         Ok(())
     }
@@ -1034,8 +1034,12 @@ impl WorkDb {
                     tx.execute("UPDATE operator_questions SET status = 'answered', answer_json = ?2, answered_by = ?3, answered_at = ?4 WHERE id = ?1",
                         params![record.question.id, serde_json::to_string(&answer)?, ACTOR, now])?;
                     let answered_at = chrono::DateTime::from_timestamp(now.parse()?, 0).context("invalid answer time")?;
+                    let disposition = match &answer {
+                        OperatorAnswer::MultipleChoice { value } => answer_type.choice_disposition(value),
+                        _ => None,
+                    };
                     let ctx = crate::question_dedup::ItemAnswerContext::builder().pr_checker(self.pr_state_checker.as_ref())
-                        .chosen(&answer).answered_at(answered_at).now(&now).actor(ACTOR).provenance(&event.id).decision_note(summary)
+                        .chosen(&answer).maybe_disposition(disposition).answered_at(answered_at).now(&now).actor(ACTOR).provenance(&event.id).decision_note(summary)
                         .suppress_start(true).background_admission(true).is_canonical(true).build();
                     let effect = crate::question_dedup::apply_item_answer_in_tx(self, pending, tx,
                         crate::question_dedup::ItemAnswerTarget { task: &task, question: &record, proposal_id: event.proposal_id.as_deref().unwrap_or_default() }, &ctx)?;

@@ -330,20 +330,74 @@ fn enable_resume_answers(state: &ServerState) {
     state.work_db.set_bg_coordinator_resume_answers(true).unwrap();
 }
 
+fn explanation_for(answer_type: &Value) -> String {
+    let choices = answer_type["choices"]
+        .as_array()
+        .expect("multiple-choice card lists choices");
+    let mut body = String::from("Context:\nThe work needs a decision.\n");
+    for choice in choices {
+        let label = choice.as_str().expect("choice label");
+        body.push_str(label);
+        body.push_str(":\nTake this option.\n");
+    }
+    body.push_str("Recommendation:\n");
+    body.push_str(choices[0].as_str().expect("first choice"));
+    body.push_str(" to continue the work.");
+    body
+}
+
+async fn refuse_then_forward(state: &Arc<ServerState>, item: &Task, answer_type: Value, choice: &str) {
+    let original = question(state, item, answer_type.clone());
+    let before = snapshot(state);
+    let reply = request(
+        state,
+        resolution(json!({"outcome": "answer", "answer": {"kind": "multiple_choice", "value": choice}})),
+    )
+    .await;
+    assert_eq!(reply["reason"], "human_only", "{choice}: {reply}");
+    assert_eq!(snapshot(state), before, "{choice}");
+    let explanation = explanation_for(&answer_type);
+    let reply = request(
+        state,
+        resolution(json!({"outcome": "forward", "text": "Proceed?", "explanation": explanation})),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_event", "{choice}: {reply}");
+    assert_eq!(
+        reply["detail"]["event"]["disposition"], "forwarded",
+        "{choice}: {reply}"
+    );
+    let stored = state.work_db.list_operator_questions(&item.id).unwrap();
+    assert_eq!(
+        stored[0].status,
+        boss_protocol::OperatorQuestionStatus::Open,
+        "{choice}"
+    );
+    let stored_json: Value = serde_json::from_str(
+        &state
+            .work_db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT question_json FROM operator_questions WHERE id = 'oq_test'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stored_json["answer_type"], answer_type, "{choice}");
+    let original_json: Value = serde_json::from_str(&original).unwrap();
+    assert_eq!(
+        stored_json["answer_type"]["options"], original_json["answer_type"]["options"],
+        "{choice}"
+    );
+}
+
 #[tokio::test]
 async fn resume_answers_stay_forwarded_while_the_flag_is_off() {
     let (state, _dir, item) = fixture();
-    question(&state, &item, verbs_exhausted_card());
-    let before = snapshot(&state);
-    let reply = request(
-        &state,
-        resolution(
-            json!({"outcome": "answer", "answer": {"kind": "multiple_choice", "value": "Rebase and fix findings"}}),
-        ),
-    )
-    .await;
-    assert_eq!(reply["reason"], "human_only", "{reply}");
-    assert_eq!(snapshot(&state), before);
+    refuse_then_forward(&state, &item, verbs_exhausted_card(), "Rebase and fix findings").await;
 }
 
 #[tokio::test]
@@ -410,18 +464,268 @@ async fn park_archive_and_discard_answers_stay_human_only_with_the_flag_on() {
             }),
             "Drop this revision",
         ),
+        (
+            json!({
+                "kind": "multiple_choice",
+                "choices": ["Remove the wait", "Keep waiting"],
+                "options": [
+                    {"label": "Remove the wait", "disposition": "remove_dependency", "target": "task_prereq"},
+                    {"label": "Keep waiting", "disposition": "resume"}
+                ]
+            }),
+            "Remove the wait",
+        ),
     ] {
         let (state, _dir, item) = fixture();
         enable_resume_answers(&state);
-        question(&state, &item, answer_type);
-        let before = snapshot(&state);
-        let reply = request(
-            &state,
-            resolution(json!({"outcome": "answer", "answer": {"kind": "multiple_choice", "value": choice}})),
+        refuse_then_forward(&state, &item, answer_type, choice).await;
+    }
+}
+
+#[tokio::test]
+async fn restart_answer_clears_dispatch_failed_stamps() {
+    let (state, _dir, item) = fixture();
+    enable_resume_answers(&state);
+    question(
+        &state,
+        &item,
+        json!({
+            "kind": "multiple_choice",
+            "choices": ["Start it again", "Hold this work"],
+            "options": [
+                {"label": "Start it again", "disposition": "restart"},
+                {"label": "Hold this work", "disposition": "park"}
+            ]
+        }),
+    );
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET dispatch_failed_reason = 'cube_workspace_lease_failed',
+             dispatch_failed_error = 'spawn failed', dispatch_failed_at = '1' WHERE id = ?1",
+            [&item.id],
         )
-        .await;
-        assert_eq!(reply["reason"], "human_only", "{choice}: {reply}");
-        assert_eq!(snapshot(&state), before, "{choice}");
+        .unwrap();
+    let reply = request(
+        &state,
+        resolution(json!({"outcome": "answer", "answer": {"kind": "multiple_choice", "value": "Start it again"}})),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_event", "{reply}");
+    assert_eq!(reply["detail"]["event"]["disposition"], "answered", "{reply}");
+    let WorkItem::Chore(updated) = state.work_db.get_work_item(&item.id).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(updated.last_status_actor, "bg_coordinator");
+    assert!(updated.dispatch_failed_reason.is_none(), "{updated:?}");
+    assert!(updated.dispatch_failed_error.is_none(), "{updated:?}");
+    assert!(updated.dispatch_failed_at.is_none(), "{updated:?}");
+    assert_eq!(updated.status, boss_protocol::TaskStatus::Todo);
+    assert!(updated.autostart);
+    let execs = state.work_db.list_executions(Some(&item.id)).unwrap();
+    assert!(
+        execs.iter().any(|execution| !execution.status.is_terminal()),
+        "restart must queue a continuation: {execs:?}"
+    );
+}
+
+#[tokio::test]
+async fn retry_ci_answer_resets_ci_attempts() {
+    let (state, _dir, item) = fixture();
+    enable_resume_answers(&state);
+    question(
+        &state,
+        &item,
+        json!({
+            "kind": "multiple_choice",
+            "choices": ["Retry CI", "Hold this work"],
+            "options": [
+                {"label": "Retry CI", "disposition": "retry_ci"},
+                {"label": "Hold this work", "disposition": "park"}
+            ]
+        }),
+    );
+    let conn = state.work_db.connect().unwrap();
+    conn.execute("UPDATE tasks SET ci_attempts_used = 3 WHERE id = ?1", [&item.id])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO task_blocked_signals(work_item_id, reason, created_at) VALUES (?1, 'ci_failure_exhausted', '1')",
+        [&item.id],
+    )
+    .unwrap();
+    drop(conn);
+    let reply = request(
+        &state,
+        resolution(json!({"outcome": "answer", "answer": {"kind": "multiple_choice", "value": "Retry CI"}})),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_event", "{reply}");
+    assert_eq!(reply["detail"]["event"]["disposition"], "answered", "{reply}");
+    let WorkItem::Chore(updated) = state.work_db.get_work_item(&item.id).unwrap() else {
+        panic!("expected chore");
+    };
+    assert_eq!(updated.ci_attempts_used, 0, "{updated:?}");
+    let open_signals: i64 = state
+        .work_db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM task_blocked_signals WHERE work_item_id = ?1 AND reason = 'ci_failure_exhausted'
+             AND cleared_at IS NULL",
+            [&item.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(open_signals, 0, "CI exhaustion must be cleared");
+}
+
+#[tokio::test]
+async fn resume_type_answer_on_a_failed_revision_queues_a_new_execution() {
+    let (state, _dir) = test_server_state();
+    enable_resume_answers(&state);
+    let product = create_test_product(&state.work_db);
+    let parent = create_test_chore_manual(&state.work_db, product.id, "PR owner");
+    state
+        .work_db
+        .update_task(
+            &parent.id,
+            WorkItemPatch::builder()
+                .status("in_review")
+                .pr_url("https://github.com/spinyfin/mono/pull/4749")
+                .build(),
+            "engine",
+        )
+        .unwrap();
+    let revision = state
+        .work_db
+        .create_revision_as_actor(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(&parent.id)
+                .description("Review revision")
+                .autostart(false)
+                .build(),
+            &boss_work_db::StaticPrStateChecker(boss_work_db::PrOpenState::Open),
+            "engine",
+        )
+        .unwrap();
+    let asking = state
+        .work_db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(&revision.id)
+                .kind(boss_protocol::ExecutionKind::RevisionImplementation)
+                .status(boss_protocol::ExecutionStatus::Failed)
+                .build(),
+        )
+        .unwrap()
+        .id;
+    {
+        let conn = state.work_db.connect().unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status = 'failed' WHERE work_item_id = ?1 AND id != ?2",
+            params![revision.id, asking],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_gatekeeper',
+             dispatch_failed_reason = 'cube_workspace_lease_failed',
+             dispatch_failed_error = 'spawn failed', dispatch_failed_at = '1' WHERE id = ?1",
+            [&revision.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO gatekeeper_events (id, work_item_id, product_id, execution_id, trigger_kind, original_payload_json, task_snapshot_updated_at, task_description_sha256, state, coordinator_spawn_token, created_at, started_at)
+             VALUES ('gk_test', ?1, ?2, ?3, 'declared_blocked', '{}', ?4, ?5, 'evaluating', 'spawn-secret', strftime('%s', 'now'), strftime('%s', 'now'))",
+            params![
+                revision.id,
+                revision.product_id,
+                asking,
+                revision.updated_at,
+                boss_work_db::gatekeeper::task_description_sha256(&revision.description)
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO work_attention_items (id, execution_id, kind, status, title, body_markdown, created_at)
+             VALUES ('atn_park', ?1, 'run_done_declared_blocked', 'open', 'Parked', 'Held after spawn failure', '1')",
+            [&asking],
+        )
+        .unwrap();
+    }
+    state.set_bg_coordinator_pid(Some(std::process::id() as libc::pid_t));
+    state.bind_gatekeeper_event(Some(GatekeeperBinding {
+        event_id: "gk_test".into(),
+        spawn_token: "spawn-secret".into(),
+    }));
+    question(&state, &revision, verbs_exhausted_card());
+    let reply = request(
+        &state,
+        resolution(
+            json!({"outcome": "answer", "answer": {"kind": "multiple_choice", "value": "Rebase and fix findings"}}),
+        ),
+    )
+    .await;
+    assert_eq!(reply["type"], "gatekeeper_event", "{reply}");
+    assert_eq!(reply["detail"]["event"]["disposition"], "answered", "{reply}");
+    let WorkItem::Task(updated) = state.work_db.get_work_item(&revision.id).unwrap() else {
+        panic!("expected revision task");
+    };
+    assert_eq!(updated.status, boss_protocol::TaskStatus::Todo);
+    assert!(updated.autostart);
+    let open_park: i64 = state
+        .work_db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM work_attention_items WHERE id = 'atn_park' AND status = 'open'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        open_park, 1,
+        "background admission does not resolve deliberate-park attention"
+    );
+    let execs = state.work_db.list_executions(Some(&revision.id)).unwrap();
+    assert!(
+        execs.iter().any(|execution| {
+            execution.id != asking
+                && execution.kind == boss_protocol::ExecutionKind::RevisionImplementation
+                && !execution.status.is_terminal()
+        }),
+        "resume-type answer must queue a revision continuation: {execs:?}"
+    );
+    // `restart_after_answer_from` with background admission leaves the spawn-failure
+    // stamps in place; a later `start_execution_run` on the continuation may
+    // clear them. Read the column after the answer rather than assuming either.
+    let stamp: Option<String> = state
+        .work_db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT dispatch_failed_reason FROM tasks WHERE id = ?1",
+            [&revision.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let continuation_started = execs.iter().any(|execution| {
+        execution.id != asking
+            && execution.kind == boss_protocol::ExecutionKind::RevisionImplementation
+            && execution.status.is_live()
+    });
+    if continuation_started {
+        assert!(
+            stamp.is_none(),
+            "a started continuation clears spawn-failure stamps: {stamp:?} {execs:?}"
+        );
+    } else {
+        assert_eq!(
+            stamp.as_deref(),
+            Some("cube_workspace_lease_failed"),
+            "queued continuation keeps spawn-failure stamps: {updated:?} {execs:?}"
+        );
     }
 }
 

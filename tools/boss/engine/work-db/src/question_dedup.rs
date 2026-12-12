@@ -878,6 +878,7 @@ pub(super) fn apply_item_answer_in_tx(
         now: ctx.now,
         answered_at: &ctx.answered_at,
         suppress_start,
+        background_admission: ctx.background_admission,
         attribution,
     };
     let raise_answer = match ctx.chosen {

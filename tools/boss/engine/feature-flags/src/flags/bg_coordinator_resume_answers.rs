@@ -12,10 +12,10 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: BG_COORDINATOR_RESUME_ANSWERS_FLAG,
     description: "Allow the unattended background coordinator to answer resume-type \
          multiple-choice options (rebase and fix, retry, continue the same work) on \
-         owner-disposition cards. Park, archive, and discard stay owner-only. DEFAULT OFF: \
-         when off, any card that offers a non-resume disposition is refused as human-only \
-         and must be forwarded. Kill switch: set false to restore that forwarding \
-         behaviour immediately (`bossctl flags set bg_coordinator_resume_answers off`).",
+         owner-disposition cards. Park, archive, discard, and remove-dependency stay \
+         owner-only. DEFAULT OFF: when off, any card that offers a non-resume disposition \
+         is refused as human-only and must be forwarded. Kill switch: set false to restore \
+         that forwarding behaviour immediately (`bossctl flags set bg_coordinator_resume_answers off`).",
     category: "coordinator",
     default_enabled: false,
     capability_id: None,

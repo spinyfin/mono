@@ -1921,10 +1921,13 @@ impl ChoiceDisposition {
     /// itself rather than from the option's label text.
     pub const fn effect(self) -> ChoiceDispositionEffect {
         match self {
-            Self::Resume | Self::Restart | Self::RetryCi | Self::RemoveDependency => ChoiceDispositionEffect::Resume,
-            Self::Park | Self::Archive | Self::ArchiveRevision | Self::ForceMerge | Self::RewriteOntoBase => {
-                ChoiceDispositionEffect::OwnerOnly
-            }
+            Self::Resume | Self::Restart | Self::RetryCi => ChoiceDispositionEffect::Resume,
+            Self::Park
+            | Self::Archive
+            | Self::ArchiveRevision
+            | Self::ForceMerge
+            | Self::RewriteOntoBase
+            | Self::RemoveDependency => ChoiceDispositionEffect::OwnerOnly,
         }
     }
 }
@@ -1935,7 +1938,8 @@ impl ChoiceDisposition {
 pub enum ChoiceDispositionEffect {
     /// Continue or retry the same work (rebase and fix, retry, keep going).
     Resume,
-    /// Park, archive, or discard. The background coordinator may not pick these.
+    /// Park, archive, discard, or drop a recorded dependency. The background
+    /// coordinator may not pick these.
     OwnerOnly,
 }
 

@@ -193,8 +193,8 @@ owner-only: if that is your best choice, forward the card. The engine refuses
 those answers from you. If an answer is refused as human-only, forward.
 
 Human-only decisions include merges, security/check exceptions, feature flags,
-traffic allocation, dispatch pause overrides, park/archive/discard, and critical
-priority. Never approve these yourself. Ordinary repairs may create at most one
+traffic allocation, dispatch pause overrides, destructive actions (including
+park/archive/discard), and critical priority. Never approve these yourself. Ordinary repairs may create at most one
 item per event; follow-up triage and the Boss-bug path have their own limits.
 only a prerequisite that blocks the asking item or a developer-mode Boss bug
 filed through the dedicated bug path may start automatically.

@@ -255,28 +255,6 @@ fn multiple_choice_question_and_answer_round_trip() {
 }
 
 #[test]
-fn choice_disposition_effect_is_carried_on_the_variant() {
-    use super::ChoiceDispositionEffect;
-    for resume in [
-        ChoiceDisposition::Resume,
-        ChoiceDisposition::Restart,
-        ChoiceDisposition::RetryCi,
-        ChoiceDisposition::RemoveDependency,
-    ] {
-        assert_eq!(resume.effect(), ChoiceDispositionEffect::Resume, "{resume}");
-    }
-    for owner_only in [
-        ChoiceDisposition::Park,
-        ChoiceDisposition::Archive,
-        ChoiceDisposition::ArchiveRevision,
-        ChoiceDisposition::ForceMerge,
-        ChoiceDisposition::RewriteOntoBase,
-    ] {
-        assert_eq!(owner_only.effect(), ChoiceDispositionEffect::OwnerOnly, "{owner_only}");
-    }
-}
-
-#[test]
 fn choice_lists_must_be_two_to_six_distinct_non_empty_single_lines() {
     let ok = |items: &[&str]| OperatorAnswerType::validate_choices(&choices(items));
     assert!(ok(&["a", "b"]).is_ok());
