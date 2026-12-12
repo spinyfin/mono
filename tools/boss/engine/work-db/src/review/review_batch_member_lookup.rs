@@ -3,8 +3,8 @@
 
 use boss_protocol::ReviewBatchMember;
 
-use super::review_batches::map_review_batch_member;
-use super::*;
+use crate::review_batches::map_review_batch_member;
+use crate::*;
 
 #[work_db_boundary::instrument]
 impl WorkDb {

@@ -19,7 +19,7 @@ use boss_protocol::{
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use super::{
+use crate::{
     CreateExecutionInput, DeadPrReviewCandidate, PendingEvents, WorkDb, WorkExecution, commit_and_publish,
     existing_nonterminal_pr_review_execution, insert_execution, next_id, now_string, query_execution,
     stage_execution_terminal,
@@ -130,7 +130,7 @@ pub const REVIEW_BATCH_STALE_SECS: u64 = 10 * 60;
 /// this.
 pub const MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS: i64 = 2;
 
-use super::review_recovery_eligibility::failed_batch_is_remintable_in;
+use crate::review_recovery_eligibility::failed_batch_is_remintable_in;
 
 pub(crate) fn has_live_pre_merge_review_batch_in(conn: &Connection, cycle_root_id: &str) -> Result<bool> {
     let found: Option<()> = conn
@@ -177,7 +177,7 @@ pub(crate) fn pre_merge_batch_owns_review_recovery_sql(cycle_root_expr: &str) ->
     )
 }
 
-pub(crate) use super::review_recovery_eligibility::pre_merge_review_needs_readmission_sql;
+pub(crate) use crate::review_recovery_eligibility::pre_merge_review_needs_readmission_sql;
 
 /// Grace window for [`file_reported_live_review_batch_member_attentions`]'s
 /// reporting-member exemption: any member (leaf or supervisor) that just
@@ -200,10 +200,10 @@ pub const PRE_MERGE_BATCH_RESERVATION_UNITS: i64 = 4;
 
 /// Reservation weight of one non-terminal post-merge batch: a single
 /// safety-net reviewer against the already-landed tree.
-pub(super) const POST_MERGE_BATCH_RESERVATION_UNITS: i64 = 1;
+pub(crate) const POST_MERGE_BATCH_RESERVATION_UNITS: i64 = 1;
 
-pub use super::review_batch_solo::can_admit_review_batch_in_tx;
-use super::review_batch_solo::{
+pub use crate::review_batch_solo::can_admit_review_batch_in_tx;
+use crate::review_batch_solo::{
     can_admit_review_batch_for_units_in_tx, reservation_capacity, reserved_batch_count_in_tx,
 };
 
@@ -240,13 +240,13 @@ fn parse_classification(row: &Row<'_>, index: usize) -> rusqlite::Result<ReviewC
     serde_json::from_str(&value).map_err(|error| conversion_error(index, error))
 }
 
-pub(super) const REVIEW_BATCH_COLUMNS: &str = "id, cycle_root_id, base_sha, classification_json, created_at, \
+pub(crate) const REVIEW_BATCH_COLUMNS: &str = "id, cycle_root_id, base_sha, classification_json, created_at, \
      phase, pr_number, pr_url, status, target_sha, updated_at, \
      completed_at, final_verdict_proposal_id, merge_sha, generation, explicit, \
      producing_work_item_id, single_reviewer, delta_rereview_arm, \
      quota_parked_reason, quota_parked_until";
 
-pub(super) fn map_review_batch(row: &Row<'_>) -> rusqlite::Result<ReviewBatch> {
+pub(crate) fn map_review_batch(row: &Row<'_>) -> rusqlite::Result<ReviewBatch> {
     Ok(ReviewBatch {
         id: row.get(0)?,
         generation: row.get(14)?,
@@ -272,7 +272,7 @@ pub(super) fn map_review_batch(row: &Row<'_>) -> rusqlite::Result<ReviewBatch> {
     })
 }
 
-pub(super) fn map_review_batch_member(row: &Row<'_>) -> rusqlite::Result<ReviewBatchMember> {
+pub(crate) fn map_review_batch_member(row: &Row<'_>) -> rusqlite::Result<ReviewBatchMember> {
     Ok(ReviewBatchMember {
         id: row.get(0)?,
         batch_id: row.get(1)?,
@@ -609,7 +609,7 @@ fn batch_executions_in_tx(tx: &rusqlite::Transaction<'_>, batch_id: &str) -> Res
         .collect()
 }
 
-pub(super) fn review_batch_by_id_in(conn: &rusqlite::Connection, batch_id: &str) -> Result<Option<ReviewBatch>> {
+pub(crate) fn review_batch_by_id_in(conn: &rusqlite::Connection, batch_id: &str) -> Result<Option<ReviewBatch>> {
     conn.query_row(
         &format!("SELECT {REVIEW_BATCH_COLUMNS} FROM pr_review_batches WHERE id = ?1"),
         params![batch_id],
@@ -619,7 +619,7 @@ pub(super) fn review_batch_by_id_in(conn: &rusqlite::Connection, batch_id: &str)
     .map_err(Into::into)
 }
 
-pub(super) fn review_batch_members_in(conn: &rusqlite::Connection, batch_id: &str) -> Result<Vec<ReviewBatchMember>> {
+pub(crate) fn review_batch_members_in(conn: &rusqlite::Connection, batch_id: &str) -> Result<Vec<ReviewBatchMember>> {
     let mut statement = conn.prepare(
         "SELECT id, batch_id, attempt, created_at, provider_effort,
                 requested_driver, resolved_model, role, status, updated_at,
@@ -649,7 +649,7 @@ const LEAF_REVIEWER_ROLES: [ReviewBatchMemberRole; 4] = [
 /// one retry, so `attempt >= 2` while `Failed` is terminal). Shared by the
 /// leaf-quorum walk and the supervising-state walk so the bound lives in
 /// one place.
-pub(super) fn member_attempt_is_settled(member: &ReviewBatchMember) -> bool {
+pub(crate) fn member_attempt_is_settled(member: &ReviewBatchMember) -> bool {
     match member.status {
         ReviewBatchMemberStatus::Reported => true,
         ReviewBatchMemberStatus::Failed => member.attempt >= 2,
@@ -672,7 +672,7 @@ fn retryable_batch_member_role(role: ReviewBatchMemberRole) -> bool {
 /// The latest (highest-attempt) row for `role` among `members`, or `None` if
 /// the role has no row at all (should not happen for a `collecting` batch,
 /// but a caller must not panic on a data inconsistency).
-pub(super) fn latest_attempt_for_role(
+pub(crate) fn latest_attempt_for_role(
     members: &[ReviewBatchMember],
     role: ReviewBatchMemberRole,
 ) -> Option<&ReviewBatchMember> {
@@ -735,7 +735,7 @@ pub enum RetryDeadReviewBatchMember {
 }
 
 /// SQL predicate shared by attention and badge queries; the batch alias is `b`.
-pub(super) const NO_BATCH_MEMBER_STARTED: &str = "NOT EXISTS (SELECT 1 FROM pr_review_batch_members m
+pub(crate) const NO_BATCH_MEMBER_STARTED: &str = "NOT EXISTS (SELECT 1 FROM pr_review_batch_members m
                  JOIN work_executions we ON we.id = m.execution_id
                  WHERE m.batch_id = b.id AND we.started_at IS NOT NULL)";
 
@@ -771,7 +771,7 @@ fn reviews_held_by_persisted_pause_on(conn: &Connection) -> Result<bool> {
 /// matches the coordinator's restore: holding every review because the
 /// persisted value cannot be parsed would be the worse failure.
 fn load_focus_or_off(conn: &Connection) -> boss_protocol::DispatchFocus {
-    super::dispatch_focus::load_dispatch_focus_on(conn).unwrap_or_else(|err| {
+    crate::dispatch_focus::load_dispatch_focus_on(conn).unwrap_or_else(|err| {
         static WARN_ONCE: std::sync::Once = std::sync::Once::new();
         WARN_ONCE.call_once(|| {
             tracing::warn!(?err, "persisted dispatch focus is unreadable; treating focus as off");
@@ -790,7 +790,7 @@ fn load_focus_or_off(conn: &Connection) -> boss_protocol::DispatchFocus {
 /// so a revision that is in scope on its own account (it was explicitly
 /// launched) has its push reviewed even though the root that owns the PR is
 /// not: see `dispatch_focus`.
-pub(super) fn pre_merge_dispatch_hold_on(
+pub(crate) fn pre_merge_dispatch_hold_on(
     conn: &Connection,
     cycle_root_id: &str,
     producing_work_item_id: Option<&str>,
@@ -799,7 +799,7 @@ pub(super) fn pre_merge_dispatch_hold_on(
         return Ok(Some("dispatch_paused"));
     }
     let focus = load_focus_or_off(conn);
-    if !super::dispatch_focus::pre_merge_review_in_dispatch_focus_on(
+    if !crate::dispatch_focus::pre_merge_review_in_dispatch_focus_on(
         conn,
         cycle_root_id,
         producing_work_item_id,
@@ -822,10 +822,10 @@ fn admission_deferred_attention_text(
     work_item_id: &str,
     pr_url: &str,
 ) -> Result<(&'static str, String)> {
-    let root = super::chain_helpers::chain_root(conn, work_item_id)?;
+    let root = crate::chain_helpers::chain_root(conn, work_item_id)?;
     let (title, remediation) = match pre_merge_dispatch_hold_on(conn, &root, Some(work_item_id))? {
         Some("focus_mode") => {
-            let command = super::dispatch::parent_review_command(conn, &root, Some(pr_url))?;
+            let command = crate::dispatch::parent_review_command(conn, &root, Some(pr_url))?;
             (
                 "Automated reviewer: held by focus mode",
                 format!(
@@ -852,11 +852,11 @@ fn admission_deferred_attention_text(
 
 fn file_admission_deferred_attention_in_tx(tx: &Transaction<'_>, work_item_id: &str, pr_url: &str) -> Result<()> {
     // Deleted roots and producing tasks no longer need an admission marker.
-    if super::query_task(tx, work_item_id)?.is_none_or(|task| task.deleted_at.is_some()) {
+    if crate::query_task(tx, work_item_id)?.is_none_or(|task| task.deleted_at.is_some()) {
         return Ok(());
     }
     let (title, body) = admission_deferred_attention_text(tx, work_item_id, pr_url)?;
-    super::workitems::upsert_refreshing_work_item_attention_in_tx(
+    crate::workitems::upsert_refreshing_work_item_attention_in_tx(
         tx,
         work_item_id,
         PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
@@ -913,7 +913,7 @@ fn record_awaited_review_head_in_tx(tx: &Transaction<'_>, revision_id: &str, tar
     )?;
     if changed > 0 && !target_sha.is_empty() {
         // The head is recorded now, so a review can find the revision.
-        super::held_revision_release::resolve_unplaceable_attention_in_tx(tx, revision_id)?;
+        crate::held_revision_release::resolve_unplaceable_attention_in_tx(tx, revision_id)?;
     }
     Ok(())
 }
@@ -929,12 +929,12 @@ fn record_awaited_review_head_in_tx(tx: &Transaction<'_>, revision_id: &str, tar
 /// revision with no recorded head is resolved too: an explicit
 /// `bossctl review start` is admitted against the root while the marker sits
 /// on a revision admission never got to stamp.
-pub(super) fn resolve_admission_deferred_attention_for_cycle_in_tx(
+pub(crate) fn resolve_admission_deferred_attention_for_cycle_in_tx(
     tx: &Transaction<'_>,
     cycle_root_id: &str,
     target_sha: &str,
 ) -> Result<()> {
-    let ids = super::chain_helpers::collect_chain_revision_ids_including_deleted(tx, cycle_root_id)?;
+    let ids = crate::chain_helpers::collect_chain_revision_ids_including_deleted(tx, cycle_root_id)?;
     for id in ids {
         let awaited: Option<String> = tx
             .query_row(
@@ -950,10 +950,10 @@ pub(super) fn resolve_admission_deferred_attention_for_cycle_in_tx(
             .as_deref()
             .is_none_or(|head| head.is_empty() || head == target_sha)
         {
-            super::resolve_attention_kind_in_tx(tx, &id, PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)?;
+            crate::resolve_attention_kind_in_tx(tx, &id, PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)?;
         }
     }
-    super::resolve_attention_kind_in_tx(tx, cycle_root_id, PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)?;
+    crate::resolve_attention_kind_in_tx(tx, cycle_root_id, PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)?;
     Ok(())
 }
 
@@ -1006,7 +1006,7 @@ fn release_unstartable_pre_merge_review_reservations_in_tx(
     let mut released = Vec::new();
     for (batch_id, cycle_root_id, pr_url, producing_work_item_id) in rows {
         if !reviews_held
-            && super::dispatch_focus::pre_merge_review_in_dispatch_focus_on(
+            && crate::dispatch_focus::pre_merge_review_in_dispatch_focus_on(
                 tx,
                 &cycle_root_id,
                 producing_work_item_id.as_deref(),
@@ -1170,7 +1170,7 @@ fn insufficient_quorum_attention(
 /// attention. Used by every terminal-failure destination of the quorum
 /// machine (insufficient leaf reports, exhausted supervisor, moved head)
 /// so they stay on one kind and one write path.
-pub(super) fn fail_review_batch_with_attention(
+pub(crate) fn fail_review_batch_with_attention(
     pending: &mut PendingEvents,
     tx: &Transaction<'_>,
     batch: &ReviewBatch,
@@ -1182,7 +1182,7 @@ pub(super) fn fail_review_batch_with_attention(
         "UPDATE pr_review_batches SET status = 'failed', completed_at = ?2, updated_at = ?2, quota_parked_reason = NULL, quota_parked_until = NULL WHERE id = ?1",
         params![batch.id, now],
     )?;
-    super::workitems::insert_attention_item_row(
+    crate::workitems::insert_attention_item_row(
         tx,
         &CreateAttentionItemInput::builder()
             .work_item_id(batch.cycle_root_id.clone())
@@ -1204,7 +1204,7 @@ pub(super) fn fail_review_batch_with_attention(
     for released_id in
         release_held_revision_after_terminal_batch_in_tx(tx, &batch.cycle_root_id, &batch.target_sha, now)?
     {
-        super::cascade_dependents_after_prereq_status_change(pending, tx, &released_id, "in_review", now)?;
+        crate::cascade_dependents_after_prereq_status_change(pending, tx, &released_id, "in_review", now)?;
     }
     Ok(())
 }
@@ -1223,21 +1223,21 @@ fn release_held_revision_after_terminal_batch_in_tx(
     // Every revision held for this head: admission can point more than one
     // at it (see `record_awaited_review_head_in_tx`).
     let mut released = Vec::new();
-    for revision_id in super::held_revision_release::held_revision_ids_for_head_in_tx(tx, cycle_root_id, target_sha)? {
+    for revision_id in crate::held_revision_release::held_revision_ids_for_head_in_tx(tx, cycle_root_id, target_sha)? {
         if WorkDb::advance_held_pending_review_task_to_in_review_in_tx(tx, &revision_id, now)? {
             // The review this revision was held for has reached its decision.
-            super::resolve_attention_kind_in_tx(tx, &revision_id, PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)?;
+            crate::resolve_attention_kind_in_tx(tx, &revision_id, PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND)?;
             released.push(revision_id);
         }
     }
     // Log every revision left held `active`, raise an attention item on any
     // with no recorded head, and reconcile any open item on revisions that are
     // no longer unplaceable.
-    super::held_revision_release::report_revisions_left_held_in_tx(
+    crate::held_revision_release::report_revisions_left_held_in_tx(
         tx,
         cycle_root_id,
         target_sha,
-        super::held_revision_release::HeldRevisionDecision::BatchTerminal,
+        crate::held_revision_release::HeldRevisionDecision::BatchTerminal,
     )?;
     Ok(released)
 }
@@ -1326,7 +1326,7 @@ fn file_reported_live_review_batch_member_attentions(conn: &mut Connection) -> R
     };
     for work_item_id in previously_open {
         if !still_flagged.contains(work_item_id.as_str()) {
-            super::dispatch_helpers::resolve_attention_kind_in_tx(
+            crate::dispatch_helpers::resolve_attention_kind_in_tx(
                 &tx,
                 &work_item_id,
                 PR_REVIEW_REPORTED_MEMBER_LIVE_ATTENTION_KIND,
@@ -1335,15 +1335,15 @@ fn file_reported_live_review_batch_member_attentions(conn: &mut Connection) -> R
     }
 
     for (cycle_root_id, batch_id, execution_id) in reported_live_members {
-        super::attention_filing::require_registered_attention_kind(PR_REVIEW_REPORTED_MEMBER_LIVE_ATTENTION_KIND)?;
-        if super::attention_filing::reraise_open_work_item_attention(
+        crate::attention_filing::require_registered_attention_kind(PR_REVIEW_REPORTED_MEMBER_LIVE_ATTENTION_KIND)?;
+        if crate::attention_filing::reraise_open_work_item_attention(
             &tx,
             &cycle_root_id,
             PR_REVIEW_REPORTED_MEMBER_LIVE_ATTENTION_KIND,
         )?
         .is_none()
         {
-            super::workitems::insert_attention_item_row(
+            crate::workitems::insert_attention_item_row(
                 &tx,
                 &CreateAttentionItemInput::builder()
                     .work_item_id(cycle_root_id)
@@ -1441,7 +1441,7 @@ pub(crate) fn try_advance_review_batch_quorum_in_tx(
             }
         }
         ReviewBatchStatus::Collecting if batch.single_reviewer => {
-            super::review_batch_solo::try_advance_solo_pre_merge_quorum_in_tx(tx, &batch, &members, &now, pending)
+            crate::review_batch_solo::try_advance_solo_pre_merge_quorum_in_tx(tx, &batch, &members, &now, pending)
         }
         ReviewBatchStatus::Collecting => {
             let mut reported = 0usize;
@@ -1485,7 +1485,7 @@ pub(crate) fn try_advance_review_batch_quorum_in_tx(
                     "UPDATE pr_review_batches SET status = 'supervising', updated_at = ?2 WHERE id = ?1",
                     params![batch_id, now],
                 )?;
-                super::review_batch_quota::reconcile_single_review_batch_for_quota_in_tx(tx, batch_id, pending)?;
+                crate::review_batch_quota::reconcile_single_review_batch_for_quota_in_tx(tx, batch_id, pending)?;
                 Ok(ReviewBatchQuorumOutcome::SupervisorDispatched)
             } else {
                 let (title, body) = insufficient_quorum_attention(tx, &batch, &members)?;
@@ -1659,7 +1659,7 @@ impl WorkDb {
     pub fn settle_revision_review_hold(&self, revision_id: &str, target_sha: &str) -> Result<ReviewHoldSettlement> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let cycle_root_id = super::chain_helpers::chain_root(&tx, revision_id)?;
+        let cycle_root_id = crate::chain_helpers::chain_root(&tx, revision_id)?;
         if cycle_root_id == revision_id {
             return Ok(ReviewHoldSettlement::NotHeld);
         }
@@ -1677,7 +1677,7 @@ impl WorkDb {
         let mut pending = PendingEvents::new();
         let released = release_held_revision_after_terminal_batch_in_tx(&tx, &cycle_root_id, target_sha, &now)?;
         for released_id in &released {
-            super::cascade_dependents_after_prereq_status_change(&mut pending, &tx, released_id, "in_review", &now)?;
+            crate::cascade_dependents_after_prereq_status_change(&mut pending, &tx, released_id, "in_review", &now)?;
         }
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(if released.iter().any(|id| id == revision_id) {
@@ -1719,7 +1719,7 @@ impl WorkDb {
         };
         let mut pending = PendingEvents::new();
         if released {
-            super::cascade_dependents_after_prereq_status_change(&mut pending, &tx, work_item_id, "in_review", &now)?;
+            crate::cascade_dependents_after_prereq_status_change(&mut pending, &tx, work_item_id, "in_review", &now)?;
         }
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(released)
@@ -1731,7 +1731,7 @@ impl WorkDb {
     pub fn review_pool_reserved_units(&self) -> Result<(i64, i64)> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let pre = super::review_batch_solo::reserved_pre_merge_units_in_tx(&tx)?;
+        let pre = crate::review_batch_solo::reserved_pre_merge_units_in_tx(&tx)?;
         let post = reserved_batch_count_in_tx(&tx, ReviewBatchPhase::PostMerge)? * POST_MERGE_BATCH_RESERVATION_UNITS;
         Ok((pre, post))
     }
@@ -1819,14 +1819,14 @@ impl WorkDb {
         }
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if super::parking::is_parked(&tx, &input.cycle_root_id)? {
+        if crate::parking::is_parked(&tx, &input.cycle_root_id)? {
             bail!(
                 "cannot review {}: item is parked; un-park it first",
                 input.cycle_root_id
             );
         }
         if explicit {
-            let task = super::query_task(&tx, &input.cycle_root_id)?
+            let task = crate::query_task(&tx, &input.cycle_root_id)?
                 .filter(|task| task.deleted_at.is_none())
                 .ok_or_else(|| anyhow::anyhow!("unknown task: {}", input.cycle_root_id))?;
             if task.status.is_terminal() {
@@ -1837,7 +1837,7 @@ impl WorkDb {
             }
         }
         if explicit {
-            super::dispatch_focus::record_explicit_launch_on(&tx, &input.cycle_root_id)?;
+            crate::dispatch_focus::record_explicit_launch_on(&tx, &input.cycle_root_id)?;
         }
         // Every outcome below that commits leaves the revision findable by
         // the head it is held for, including a deferral that creates nothing.
@@ -1894,7 +1894,7 @@ impl WorkDb {
                 input.legacy_task_id = batch.producing_work_item_id.clone();
             }
         }
-        if explicit && let Some(live) = super::query_live_execution_for_work_item(&tx, &input.cycle_root_id)? {
+        if explicit && let Some(live) = crate::query_live_execution_for_work_item(&tx, &input.cycle_root_id)? {
             bail!(
                 "cannot review {}: execution {} ({}) is already live",
                 input.cycle_root_id,
@@ -1938,7 +1938,7 @@ impl WorkDb {
         // outstanding. Checked inside this transaction so it sees the same
         // snapshot the ExistingBatch/LegacyExecution reads above did.
         // A requested review keeps its origin through automatic retries.
-        let suppress_skip = !explicit_origin && super::review_skip_policy::enabled(&tx)?;
+        let suppress_skip = !explicit_origin && crate::review_skip_policy::enabled(&tx)?;
         let already_reviewed = !explicit
             && (WorkDb::already_reviewed_at_head_in_tx(&tx, &input.cycle_root_id, &input.target_sha)?
                 || (suppress_skip
@@ -1964,7 +1964,7 @@ impl WorkDb {
             return Ok(ReviewBatchDispatch::AdmissionDeferred);
         }
         let units_needed = if input.single_reviewer_light {
-            super::review_batch_solo::SOLO_PRE_MERGE_BATCH_RESERVATION_UNITS
+            crate::review_batch_solo::SOLO_PRE_MERGE_BATCH_RESERVATION_UNITS
         } else {
             PRE_MERGE_BATCH_RESERVATION_UNITS
         };
@@ -1989,7 +1989,7 @@ impl WorkDb {
         }
         let repo_remote_url = match repo_remote_url {
             Some(repo) => repo.to_owned(),
-            None => super::resolve_repo_for_work_item(&tx, &input.cycle_root_id)?
+            None => crate::resolve_repo_for_work_item(&tx, &input.cycle_root_id)?
                 .ok_or_else(|| anyhow::anyhow!("cannot start review batch: repository is unresolved"))?,
         };
         // Light single-reviewer batches always use Claude, so the configured
@@ -1997,7 +1997,7 @@ impl WorkDb {
         let pair = if input.single_reviewer_light {
             None
         } else {
-            Some(super::review_drivers::load_review_drivers_conn(&tx)?)
+            Some(crate::review_drivers::load_review_drivers_conn(&tx)?)
         };
         let member_count = pair.as_ref().map_or(1, |pair| pair.drivers.len());
         let executions = (0..member_count)
@@ -2020,7 +2020,7 @@ impl WorkDb {
         let members = match &pair {
             None => {
                 let registry = boss_engine_driver::DriverRegistry::default();
-                vec![super::review_batch_solo::solo_pre_merge_member_input(
+                vec![crate::review_batch_solo::solo_pre_merge_member_input(
                     &registry,
                     execution_ids[0].clone(),
                 )?]
@@ -2029,11 +2029,11 @@ impl WorkDb {
         };
         let (batch, _) = create_review_batch_in_tx(&tx, input, &members, generation, explicit_origin)?;
         let mut pending = PendingEvents::new();
-        super::review_batch_quota::reconcile_single_review_batch_for_quota_in_tx(&tx, &batch.id, &mut pending)?;
+        crate::review_batch_quota::reconcile_single_review_batch_for_quota_in_tx(&tx, &batch.id, &mut pending)?;
         let batch = review_batch_by_id_in(&tx, &batch.id)?.unwrap_or(batch);
         resolve_admission_deferred_attention_for_cycle_in_tx(&tx, &batch.cycle_root_id, &batch.target_sha)?;
         if explicit {
-            super::resolve_attention_kind_in_tx(&tx, &batch.cycle_root_id, super::CHURN_GUARD_PARKED_ATTENTION_KIND)?;
+            crate::resolve_attention_kind_in_tx(&tx, &batch.cycle_root_id, crate::CHURN_GUARD_PARKED_ATTENTION_KIND)?;
         }
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(ReviewBatchDispatch::Created { batch, executions })
@@ -2087,7 +2087,7 @@ impl WorkDb {
         let member = post_merge_member_input(&registry, &input.classification, execution.id.clone())?;
         let (batch, _) = create_review_batch_in_tx(&tx, input, std::slice::from_ref(&member), 1, false)?;
         let mut pending = PendingEvents::new();
-        super::review_batch_quota::reconcile_single_review_batch_for_quota_in_tx(&tx, &batch.id, &mut pending)?;
+        crate::review_batch_quota::reconcile_single_review_batch_for_quota_in_tx(&tx, &batch.id, &mut pending)?;
         let batch = review_batch_by_id_in(&tx, &batch.id)?.unwrap_or(batch);
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(ReviewBatchDispatch::Created {
@@ -2130,7 +2130,7 @@ impl WorkDb {
     /// `bossctl review batches`) must resolve through here first.
     pub fn resolve_review_cycle_root(&self, task_id: &str) -> Result<String> {
         let conn = self.connect()?;
-        super::chain_helpers::chain_root(&conn, task_id)
+        crate::chain_helpers::chain_root(&conn, task_id)
     }
 
     /// Whether a pre-merge review batch of `cycle_root_id` owns review
@@ -2321,10 +2321,10 @@ impl WorkDb {
     /// the batch is `failed` it drops out via `batch.status NOT IN (...)`.
     pub fn list_dead_review_batch_member_candidates(&self) -> Result<Vec<DeadPrReviewCandidate>> {
         let conn = self.connect()?;
-        let unproductive_completed = super::review_verdicts::unproductive_completed_pr_review_sql();
-        let upkeep = super::parking::upkeep_eligible_task_sql("task");
+        let unproductive_completed = crate::review_verdicts::unproductive_completed_pr_review_sql();
+        let upkeep = crate::parking::upkeep_eligible_task_sql("task");
         // A refused start is held, not dead: the role resumes only after the hold clears.
-        let not_held = super::dispatch_helpers::not_positioning_held_sql("task");
+        let not_held = crate::dispatch_helpers::not_positioning_held_sql("task");
         let sql = format!(
             "SELECT we.work_item_id, we.id, we.status
              FROM pr_review_batch_members member
@@ -2381,7 +2381,7 @@ impl WorkDb {
     /// life of the (already-closed) work item.
     pub fn list_dead_post_merge_review_batch_member_candidates(&self) -> Result<Vec<DeadPrReviewCandidate>> {
         let conn = self.connect()?;
-        let unproductive_completed = super::review_verdicts::unproductive_completed_pr_review_sql();
+        let unproductive_completed = crate::review_verdicts::unproductive_completed_pr_review_sql();
         let sql = format!(
             "SELECT we.work_item_id, we.id, we.status
              FROM pr_review_batch_members member
@@ -2436,7 +2436,7 @@ impl WorkDb {
         let work_item_id =
             crate::query_ensure::RequireRow::require(query_execution(&tx, execution_id), "execution", execution_id)?
                 .work_item_id;
-        if super::dispatch_helpers::positioning_hold_active(&tx, &work_item_id)? {
+        if crate::dispatch_helpers::positioning_hold_active(&tx, &work_item_id)? {
             tx.commit()?;
             return Ok(RetryDeadReviewBatchMember::NotRetried);
         }
@@ -2497,7 +2497,7 @@ impl WorkDb {
             .build();
         insert_batch_member_in_tx(&tx, &member.batch_id, &member_input, &now)?;
         let mut pending = PendingEvents::new();
-        super::review_batch_quota::reconcile_single_review_batch_for_quota_in_tx(&tx, &member.batch_id, &mut pending)?;
+        crate::review_batch_quota::reconcile_single_review_batch_for_quota_in_tx(&tx, &member.batch_id, &mut pending)?;
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(RetryDeadReviewBatchMember::Retried(Box::new(retry)))
     }
@@ -2618,7 +2618,7 @@ impl WorkDb {
         let cutoff = (boss_engine_utils::epoch_time::now_epoch_secs() as u64)
             .saturating_sub(stale_secs)
             .to_string();
-        let unproductive_completed = super::review_verdicts::unproductive_completed_pr_review_sql();
+        let unproductive_completed = crate::review_verdicts::unproductive_completed_pr_review_sql();
         let sql = format!(
             "SELECT b.id, b.cycle_root_id, b.pr_url, t.deleted_at
              FROM pr_review_batches b
@@ -2762,7 +2762,7 @@ impl WorkDb {
                 for released_id in
                     release_held_revision_after_terminal_batch_in_tx(&tx, &cycle_root_id, &target_sha, &now)?
                 {
-                    super::cascade_dependents_after_prereq_status_change(
+                    crate::cascade_dependents_after_prereq_status_change(
                         &mut pending,
                         &tx,
                         &released_id,
@@ -2825,7 +2825,7 @@ impl WorkDb {
                 params![batch_id, now],
             )?;
             if deleted_at.is_none() && !pr_ended {
-                super::workitems::insert_attention_item_row(
+                crate::workitems::insert_attention_item_row(
                     &tx,
                     &CreateAttentionItemInput::builder()
                         .work_item_id(cycle_root_id)

@@ -1,6 +1,6 @@
 //! Shared attempt cap, backoff, and yes/no question insert for coordinator
 //! review paths (deferred-scope triage and stored candidate review).
-use super::*;
+use crate::*;
 use boss_protocol::OperatorQuestion;
 
 /// Review attempts after which automatic retries stop.

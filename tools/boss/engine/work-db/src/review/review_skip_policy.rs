@@ -1,5 +1,5 @@
 //! Transactional projection of the runtime skipped-review kill switch.
-use super::*;
+use crate::*;
 
 pub(crate) const ENABLED_SQL: &str =
     "COALESCE((SELECT value != 'false' FROM metadata WHERE key = 'review_skip_settlement'), 1)";

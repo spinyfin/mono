@@ -1,4 +1,4 @@
-use super::*;
+use crate::*;
 
 enum SkipRecording<'a> {
     Legacy,
@@ -8,7 +8,7 @@ enum SkipRecording<'a> {
 pub(crate) const HELD_BACK_FINDING_IDS_MIGRATION_ID: &str = "20261201_1800_held_back_finding_ids";
 
 pub(crate) fn migrate_held_back_finding_ids(conn: &Connection) -> Result<()> {
-    if !super::schema_init::table_has_column(conn, "pr_review_verdicts", "held_back_finding_ids_json")? {
+    if !crate::schema_init::table_has_column(conn, "pr_review_verdicts", "held_back_finding_ids_json")? {
         conn.execute_batch(
             "ALTER TABLE pr_review_verdicts ADD COLUMN held_back_finding_ids_json TEXT NOT NULL DEFAULT '[]';",
         )?;
@@ -229,8 +229,8 @@ pub(crate) fn dead_pr_review_candidate_where_sql(task: &str, exec: &str, later: 
 /// act on it — live, not done/archived, not parked, not held by a positioning
 /// refusal, and not routed through batch admission by a deferred marker.
 pub(crate) fn dead_review_recovery_eligible_sql(task: &str) -> String {
-    let upkeep = super::parking::upkeep_eligible_task_sql(task);
-    let not_held = super::dispatch_helpers::not_positioning_held_sql(task);
+    let upkeep = crate::parking::upkeep_eligible_task_sql(task);
+    let not_held = crate::dispatch_helpers::not_positioning_held_sql(task);
     format!(
         "({task}.deleted_at IS NULL
           AND {task}.status NOT IN ('done', 'archived')
@@ -477,7 +477,7 @@ impl WorkDb {
         if gate_outcome == REVIEW_GATE_OUTCOME_SKIPPED_NOOP
             && let SkipRecording::Settled(Some(baseline)) = recording
             && matches!(
-                super::review_badge::gate_outcome_at_head(&tx, cycle_root_id, baseline)?.as_deref(),
+                crate::review_badge::gate_outcome_at_head(&tx, cycle_root_id, baseline)?.as_deref(),
                 Some(REVIEW_GATE_OUTCOME_COMPLETED_CLEAN | REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN)
             )
         {
@@ -521,7 +521,7 @@ impl WorkDb {
         if matches!(recording, SkipRecording::Settled(_))
             && let Some(head) = resolved_head.as_deref()
         {
-            super::review_batches::resolve_admission_deferred_attention_for_cycle_in_tx(&tx, cycle_root_id, head)?;
+            crate::review_batches::resolve_admission_deferred_attention_for_cycle_in_tx(&tx, cycle_root_id, head)?;
         }
         tx.commit()?;
         Ok(())
@@ -666,8 +666,8 @@ impl WorkDb {
         exclude_batch_id: Option<&str>,
     ) -> Result<Option<boss_pr_review::PriorReviewRound>> {
         let conn = self.connect()?;
-        let root = super::chain_helpers::chain_root(&conn, cycle_root_id)?;
-        let mut family_ids = super::chain_helpers::collect_chain_revision_ids_including_deleted(&conn, &root)?;
+        let root = crate::chain_helpers::chain_root(&conn, cycle_root_id)?;
+        let mut family_ids = crate::chain_helpers::collect_chain_revision_ids_including_deleted(&conn, &root)?;
         family_ids.push(root);
         let id_placeholders = vec!["?"; family_ids.len()].join(", ");
         let informative_outcomes = INFORMATIVE_GATE_OUTCOMES
