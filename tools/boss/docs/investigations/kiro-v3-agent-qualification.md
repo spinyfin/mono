@@ -3,17 +3,41 @@
 - Date: 2026-12-11 UTC.
 - Kiro CLI: `kiro-cli 3.8.2` at `/Users/brianduff/.local/bin/kiro-cli`, SHA-256 `0b0e049ba806d02b7e9f40aa97db5eb14774c1b52aaccc34cf02a6ea22fa9bb7`, user agent `KiroCLI/3.8.2 KAS/0.66.145`. This is also the driver's admitted CLI floor since [mono#4674](https://github.com/spinyfin/mono/pull/4674).
 - Repository baseline: `fe61d401`.
-- Verdict: Boss's Kiro workers already run the V3 agent and are unaffected by the owner's V2 choice. V2's removal breaks only the Kiro credit probe.
+- Update (2026-12-11, after this report): the credit probe now launches V3's local `/usage` panel in a private PTY (`KiroQuotaProbe`). V3 headless `/usage` is not used, and KAS's ACP `initialize` on 3.10.2 advertises no account-usage extension method (its `_meta.kiro.extensionMethods` list was inspected with `--auth-method client`). The V2 evidence below is the baseline that motivated the replacement.
+- Verdict: Boss's Kiro workers already run the V3 agent and are unaffected by the owner's V2 choice. V2's removal would have broken only the Kiro credit probe; the V3 replacement above removes that dependency.
 - Related: [Kiro driver design](../designs/add-kiro-kiro-cli-as-a-worker-driver.md), [3.8.1 qualification](kiro-driver-qualification.md), [hook and accounting follow-up](kiro-hook-and-accounting-followup.md), [acceptance ledger](../designs/kiro-driver-acceptance-ledger.md).
 
 `kiro-cli` 3.8.2 shows an interactive chooser between its V2 engine and the V3 agent when nothing on the command line or in settings picks one. The repo owner chose V2 for their own terminal on 2026-12-11. V2 "will be removed in January". This report checks what that choice and that removal mean for Boss's Kiro driver.
+
+## Credit-probe replacement measurements
+
+These measurements were taken on the repo owner's signed-in Mac on 2026-12-11. Boss workers cannot read the Mac's Kiro login store, so the signed-in-only paths were measured on the host and recorded here rather than in a worker.
+
+- V2 `kiro-cli chat --v2 --no-interactive --trust-tools= /usage` still exited 0 on 3.8.2 and printed the plan report.
+- V3 headless `kiro-cli chat --v3 --no-interactive --trust-tools= /usage` sent `/usage` to the model, spent credits, and returned prose saying it is a Kiro CLI slash command. It is not a usage source.
+- `kiro-cli whoami --format json` returned only login information, and `kiro-cli --help` has no usage or account subcommand.
+- V3 interactive `kiro-cli chat --v3 --trust-workspace --trust-tools=` rendered the local `/usage` panel in a private tmux pane, with no model turn and no credits spent. Its relevant lines were:
+
+  ```text
+  Estimated Usage | resets on 2027-01-01 | KIRO POWER
+  Credits (2597.52 of 9326 covered in plan)
+  ███…███ 27.9%
+  Additional credits
+  Add-on credits available for purchase
+  Bonus credits
+  Trial credits: 0/500 credits used, expires in 356 days
+  ```
+
+- On 3.10.2, `kiro-cli acp --agent-engine v3 --auth-method client --workspace-trust untrusted` with a private `KIRO_HOME` answered `initialize`. Its `_meta.kiro.extensionMethods` list contains no account or usage method; the related `_kiro/auth/getAccessToken` only asks the ACP client for a token. KAS does not expose the usage report without the TUI.
+
+The replacement therefore uses the V3 TUI. `KiroQuotaProbe` starts `kiro-cli chat --v3 --trust-workspace --trust-tools=` in a private PTY with a private `KIRO_HOME`, waits for the composer, submits `/usage`, and reads the rendered panel. The parser accepts both the V2 layout and the V3 layout, whose percentage is on the bar line. The interaction has a deadline and kills its private process group. An unreadable, malformed, or model-generated report remains `Unavailable`, never zero.
 
 ## Verdict
 
 1. **Worker panes have always launched V3.** `build_kiro_pane_command` in `engine/driver/src/kiro/pane_command.rs` passes `chat --v3` explicitly, as it has since the launcher landed in [mono#4240](https://github.com/spinyfin/mono/pull/4240). The driver was designed and qualified against V3: the design says "Target explicit V3 on a local Mac", and the 3.8.1 stream envelope reported `engine=v3`. There is no V2 worker launch to keep or to move.
 2. **The owner's V2 choice does not reach workers.** An explicit `--v3` wins over settings, each worker reads a private `KIRO_HOME` whose settings file may contain only `app.disableAutoupdates`, the environment variables that select an engine are stripped, and the pre-brief gate requires evidence that only the V3 agent writes. Details are [below](#why-the-owners-choice-does-not-reach-workers).
-3. **The only V2 launch is the credit probe.** `KiroQuotaProbe` (`engine/driver/src/kiro/quota.rs`, [mono#4491](https://github.com/spinyfin/mono/pull/4491)) runs `kiro-cli chat --v2 --no-interactive --trust-tools= /usage`. Once V2 is removed, Kiro plan-credit readings stop. Dispatch does not change, because the reading is display-only (`applies_to_dispatch: false`). The probe reports `Unavailable`, never a zero reading. Routing designs that plan to use the plan-credit reading lose that input.
-4. **No per-launch V2/V3 setting was added.** A V2 default would move every live worker onto an engine the driver does not support, and the one V2 launch has no measured V3 replacement for a setting to select. See [why there is no engine setting](#why-there-is-no-engine-setting).
+3. **At the time of this report, the only V2 launch was the credit probe.** `KiroQuotaProbe` (`engine/driver/src/kiro/quota.rs`, [mono#4491](https://github.com/spinyfin/mono/pull/4491)) ran `kiro-cli chat --v2 --no-interactive --trust-tools= /usage`. Without a replacement, removing V2 would have stopped Kiro plan-credit readings. Dispatch does not change, because the reading is display-only (`applies_to_dispatch: false`). The probe reports `Unavailable`, never a zero reading. Routing designs that plan to use the plan-credit reading would have lost that input; the V3 replacement in the update above preserves it.
+4. **No per-launch V2/V3 setting was added.** A V2 default would move every live worker onto an engine the driver does not support, and at the time of this report the one V2 launch had no measured V3 replacement for a setting to select. Once the V3 TUI probe was measured, that launch moved to V3 instead of gaining a setting. See [why there is no engine setting](#why-there-is-no-engine-setting).
 5. **One V3 tool gap was observed.** `execute_bash` with a `cwd` argument is always denied, without a prompt. See [findings](#findings).
 
 ## Engine selection in kiro-cli 3.8.2
@@ -100,15 +124,15 @@ Run-row finish times are not session durations, so none are reported here. This 
 
 - **A V2 default would move live workers.** Every Kiro worker runs V3 today. A setting that defaults to V2 would switch them to an engine the driver was never built for. `--trust-workspace` is V3-only. The gate, the permission adapter, the transcript normaliser and credit capture all read V3 records: `kiro.log`'s `userAgent.gate.decided`, `session.json`, `messages.jsonl` and V3 `PermissionRequest` payloads. With the gate as written, a V2 pane would never receive its brief.
 - **A V3 default with a V2 option** would add an unqualified path that stops working in January.
-- **The credit probe has nothing to select yet.** V3 headless `/usage` was measured on 3.8.1 as an ordinary model prompt: it charges credits and returns prose ([qualification trial matrix](kiro-driver-qualification.md#trial-matrix)). A V3 option for the probe would be unmeasured.
+- **At the time of this report, the credit probe had nothing to select.** V3 headless `/usage` was measured on 3.8.1 as an ordinary model prompt: it charges credits and returns prose ([qualification trial matrix](kiro-driver-qualification.md#trial-matrix)). A V3 option for the probe was unmeasured then; the update above records the later TUI and ACP measurements.
 
-Moving the credit probe off V2 is the work the January removal requires. It is listed below.
+Moving the credit probe off V2 was the work the January removal required. It is recorded below as completed.
 
 ## Findings
 
-### Credit probe depends on V2
+### Credit probe depended on V2 (historical)
 
-`kiro-cli chat --v2 --no-interactive --trust-tools= /usage` is the only V2 invocation in Boss. The formatter that prints `Estimated Usage | resets on …` and `Credits (… covered in plan), …` is in the Rust CLI, which also carries the `GetUsageLimits` service client. Both are still present in 3.8.2 and in the staged 3.10.2 binary described below. When V2 is removed, `KiroQuotaProbe` fails as `ProbeFailed` or `Unparseable`, and the snapshot shows Kiro credits as unavailable.
+`kiro-cli chat --v2 --no-interactive --trust-tools= /usage` was the only V2 invocation in Boss. The formatter that prints `Estimated Usage | resets on …` and `Credits (… covered in plan), …` is in the Rust CLI, which also carries the `GetUsageLimits` service client. Both were still present in 3.8.2 and in the staged 3.10.2 binary described below. Without the replacement, removing V2 would have made `KiroQuotaProbe` fail as `ProbeFailed` or `Unparseable`, and the snapshot would have shown Kiro credits as unavailable. The probe now reads V3's local `/usage` panel in a private PTY, as described in the update at the top.
 
 ### `execute_bash` with `cwd` is denied
 
@@ -120,7 +144,7 @@ When this report's worker called `execute_bash` with a `cwd` argument (the works
 
 ## Remaining work
 
-1. **Replace the V2 credit probe before January.** Candidate V3 sources to measure with the Mac's signed-in account, in order of expected cost: V3 headless `/usage` on the installed CLI (3.8.1 sent it to the model; recheck on 3.8.2 and 3.10.2); V3 terminal `/usage` in a private PTY, as the existing probes do; and an ACP request to `kiro-cli acp --agent-engine v3` if KAS exposes account usage. Whichever works replaces `--v2` in `quota.rs`, the `SOURCE` string in `engine/driver-quota/src/kiro.rs`, and the source label in the macOS app's quota capture fixture and its test. If none works, the probe should be retired rather than left to fail every cycle.
+1. **Replace the V2 credit probe before January.** Done. The V3 TUI `/usage` panel is the source, using the measurements and the ACP check above. `KiroQuotaProbe`, the `SOURCE` string in `engine/driver-quota/src/kiro.rs`, and the macOS app's quota capture fixture and test now name the private-PTY V3 probe. The parser keeps the V2 layout as a regression fixture so both layouts are covered, and an unreadable probe remains `Unavailable`, never zero.
 2. **Accept the working-directory request for `execute_bash` with `cwd`.** Capture the adapter's input for one such call, then extend `canonicalise_permission_request` to evaluate it as a directory read through the shared path policy, with a live regression in `shell_approval_test`.
 3. **Re-run the opt-in live regressions on the next CLI.** Before or right after 3.10.2 is installed, run `shell_approval_test` and the [terminal probes](kiro-driver-artifacts/README.md) against it. This needs the Mac's Kiro login, which workers cannot read.
 4. **Measure what this report could not:** context usage, transcripts and session end on 3.8.2, and the rate-limit and auth-expiry paths. A captured V3 rate-limit record would also give `extract_kiro_provider_limit` its first Kiro-specific regression.

@@ -32,7 +32,7 @@ final class DriverQuotaSectionTests: XCTestCase {
             "entries": [["driver": "kiro", "observed_at_epoch_s": 1000,
                 "outcome": ["state": "reading", "used_percent": 0.2,
                     "window": ["kind": "other", "minutes": 0], "resets_at_text": "2027-01-01",
-                    "source": "kiro-cli chat --v2 --no-interactive /usage",
+                    "source": "kiro-cli chat --v3 /usage (private PTY)",
                     "display_only_reason": "Plan credits only; trial and add-on credits may extend usage."]]],
         ])
         let entry = DriverQuotaSection.roster(from: decoded).first { $0.driver == "kiro" }!
