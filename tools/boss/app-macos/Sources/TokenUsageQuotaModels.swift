@@ -47,6 +47,28 @@ struct UsageQuotaBucket: Codable, Equatable, Hashable, Sendable, Identifiable {
     }
 }
 
+enum UsageQuotaMarker: Equatable {
+    case none, unknown, reset, gap, resetAndGap
+
+    static func of(_ bucket: UsageQuotaBucket) -> Self {
+        switch (bucket.hasGap, bucket.crossedReset) {
+        case (true, true): return .resetAndGap
+        case (true, false): return .gap
+        case (false, true): return .reset
+        case (false, false): return bucket.usedPercentChange == nil ? .unknown : .none
+        }
+    }
+
+    var annotation: String? {
+        switch self {
+        case .none, .unknown: return nil
+        case .reset: return "↻"
+        case .gap: return "×"
+        case .resetAndGap: return "↻×"
+        }
+    }
+}
+
 struct UsageQuotaMapper {
     let buckets: [UsageQuotaBucket]
 
@@ -61,15 +83,41 @@ struct UsageQuotaMapper {
         return buckets.filter { $0.series == key }.sorted { $0.startEpochS < $1.startEpochS }
     }
 
+    func matching(driver: String?, limitId: String?) -> UsageQuotaBucket.Series? {
+        series.first { $0.driver == driver && $0.limitId == limitId }?.series
+            ?? series.first { $0.driver == driver }?.series
+    }
+
     static func change(_ bucket: UsageQuotaBucket) -> String {
+        let flags: String?
+        switch (bucket.hasGap, bucket.crossedReset) {
+        case (true, true): flags = "reset and snapshot gap"
+        case (true, false): flags = "snapshot gap"
+        case (false, true): flags = "reset"
+        case (false, false): flags = nil
+        }
+        if let value = bucket.usedPercentChange {
+            let amount = String(format: "%+.2f pp", value)
+            return flags.map { "\(amount) · \($0)" } ?? amount
+        }
         if bucket.hasGap { return bucket.crossedReset ? "Reset · snapshot gap" : "Snapshot gap · unknown" }
         if bucket.crossedReset { return "Reset · change unknown" }
-        guard let value = bucket.usedPercentChange else { return "Unknown · needs two snapshots" }
-        return String(format: "%+.2f pp", value)
+        return "Unknown · needs two snapshots"
     }
 
     static func tokens(_ value: Int64?) -> String {
         guard let value else { return "unknown" }
-        return value.formatted(.number)
+        return TokenUsageFormatter.grouped(value)
+    }
+
+    static func gapCaption(maxGapSeconds: Int64?) -> String {
+        let seconds = maxGapSeconds ?? 1_800
+        if seconds % 60 == 0 { return "\(seconds / 60) minutes" }
+        return "\(seconds) seconds"
+    }
+
+    static func retentionCaption(days: Int64?) -> String {
+        let days = days ?? 30
+        return days == 1 ? "1 day" : "\(days) days"
     }
 }

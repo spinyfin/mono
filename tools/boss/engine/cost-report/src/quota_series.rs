@@ -33,10 +33,13 @@ fn empty(
 
 /// Attribute whole observed pairs to the bucket containing their endpoint.
 /// Splitting a pair would invent the timing of quota burn and tokens.
-/// Failed probes or intervals longer than
-/// twice the sampler cadence invalidate the bucket, including token totals.
-/// Resets invalidate quota deltas but preserve measured tokens. Missing token
-/// classes remain unknown even when other intervals report that class.
+/// A gap or failed probe is excluded from that bucket's sums; a reset is
+/// excluded from the quota delta and keeps measured tokens. Other intervals
+/// in the same bucket still contribute. `has_gap` / `crossed_reset` mark the
+/// bucket so the card can show those intervals without blanking the rest.
+/// An idle measured interval (`runs_total == 0`, both captures present)
+/// contributes zero of every class. Missing classes, unmeasured runs and
+/// credit-billed / gross intervals stay unknown and do not become zero.
 pub fn build_quota_usage_buckets(
     history: &DriverQuotaHistory,
     width: UsageBucketWidth,
@@ -111,13 +114,16 @@ pub fn build_quota_usage_buckets(
             .expect("inserted bucket");
         let first = bucket.observed_seconds == 0;
         bucket.observed_seconds += interval.end_epoch_s - interval.start_epoch_s;
-        let delta = interval.end_used_percent - interval.start_used_percent;
-        if delta.is_finite() {
-            *bucket.used_percent_change.get_or_insert(0.0) += delta;
-        } else {
-            bucket.has_gap = true;
+        if !interval.crossed_reset {
+            let delta = interval.end_used_percent - interval.start_used_percent;
+            if delta.is_finite() {
+                *bucket.used_percent_change.get_or_insert(0.0) += delta;
+            } else {
+                bucket.has_gap = true;
+            }
         }
         let tokens = &interval.tokens;
+        let idle = !interval.tokens_unknown && tokens.runs_total == 0;
         let unknown = interval.tokens_unknown || tokens.runs_unmeasured > 0 || tokens.contains_gross;
         for (total, value) in [
             (&mut bucket.input_tokens, tokens.input_tokens),
@@ -125,7 +131,11 @@ pub fn build_quota_usage_buckets(
             (&mut bucket.cache_creation_tokens, tokens.cache_creation_tokens),
             (&mut bucket.cache_read_tokens, tokens.cache_read_tokens),
         ] {
-            let value = (!unknown).then_some(value).flatten();
+            let value = if idle {
+                Some(0)
+            } else {
+                (!unknown).then_some(value).flatten()
+            };
             *total = if first {
                 value
             } else {
@@ -156,22 +166,7 @@ pub fn build_quota_usage_buckets(
                 .has_gap = true;
         }
     }
-    buckets
-        .into_values()
-        .map(|mut bucket| {
-            if bucket.has_gap || bucket.crossed_reset {
-                bucket.used_percent_change = None;
-            }
-            if bucket.has_gap {
-                bucket.input_tokens = None;
-                bucket.output_tokens = None;
-                bucket.cache_creation_tokens = None;
-                bucket.cache_read_tokens = None;
-                bucket.observed_seconds = 0;
-            }
-            bucket
-        })
-        .collect()
+    buckets.into_values().collect()
 }
 
 #[cfg(test)]

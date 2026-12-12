@@ -18,6 +18,9 @@ final class TokenUsageQuotaTests: XCTestCase {
         XCTAssertEqual(mapper.selected(nil).map(\.startEpochS), [0, 3600])
         XCTAssertEqual(UsageQuotaMapper(buckets: [weekly]).selected(codex.series), [weekly])
         XCTAssertTrue(UsageQuotaMapper(buckets: []).selected(session.series).isEmpty)
+        XCTAssertEqual(mapper.matching(driver: "codex", limitId: nil), codex.series)
+        XCTAssertEqual(mapper.matching(driver: "claude", limitId: "session"), session.series)
+        XCTAssertNil(UsageQuotaMapper(buckets: []).matching(driver: "claude", limitId: nil))
     }
 
     func testFormatterDistinguishesZeroMissingResetAndGap() {
@@ -33,6 +36,25 @@ final class TokenUsageQuotaTests: XCTestCase {
         XCTAssertEqual(UsageQuotaMapper.change(value), "Reset · snapshot gap")
         XCTAssertEqual(UsageQuotaMapper.tokens(nil), "unknown")
         XCTAssertEqual(UsageQuotaMapper.tokens(0), "0")
+        XCTAssertEqual(UsageQuotaMapper.tokens(1_500), "1,500")
+        value.hasGap = false
+        value.crossedReset = false
+        value.usedPercentChange = 2.5
+        value.hasGap = true
+        XCTAssertEqual(UsageQuotaMapper.change(value), "+2.50 pp · snapshot gap")
+        value.crossedReset = true
+        XCTAssertEqual(UsageQuotaMapper.change(value), "+2.50 pp · reset and snapshot gap")
+        value.hasGap = false
+        XCTAssertEqual(UsageQuotaMapper.change(value), "+2.50 pp · reset")
+        XCTAssertEqual(UsageQuotaMarker.of(value), .reset)
+        value.hasGap = true
+        XCTAssertEqual(UsageQuotaMarker.of(value), .resetAndGap)
+        value.crossedReset = false
+        value.usedPercentChange = nil
+        XCTAssertEqual(UsageQuotaMarker.of(value), .gap)
+        XCTAssertEqual(UsageQuotaMapper.gapCaption(maxGapSeconds: 1_800), "30 minutes")
+        XCTAssertEqual(UsageQuotaMapper.retentionCaption(days: 30), "30 days")
+        XCTAssertEqual(UsageQuotaMapper.retentionCaption(days: 1), "1 day")
     }
 
     func testWireDecodingPreservesEngineValuesAndNulls() throws {
@@ -52,5 +74,27 @@ final class TokenUsageQuotaTests: XCTestCase {
         XCTAssertEqual(value.tokens(.output), 0)
         XCTAssertNil(value.tokens(.cacheWrite))
         XCTAssertEqual(value.tokens(.cacheRead), 123)
+    }
+
+    func testSeriesReplyDecodesQuotaHistoryErrorAndThresholds() throws {
+        let extra = """
+        , "quota_history_error": "quota tables could not be read",
+          "max_gap_seconds": 1800, "retention_days": 30
+        """
+        let json = """
+        {
+          "bucket_secs": 86400, "bucket_width": "day", "capture_start_epoch_s": 5,
+          "coverage": {"by_caveat": [], "notes": [], "runs_excluded_from_active_hour": 0,
+                       "data_from_epoch_s": null, "dimension_from_epoch_s": null},
+          "generated_at_epoch_s": 9, "since_epoch_s": 1, "spans_capture_boundary": false,
+          "until_epoch_s": 9, "groups": ["(all)"], "pricing_gaps": [], "buckets": []
+          \(extra)
+        }
+        """
+        let parsed = try XCTUnwrap(TokenUsageSeriesReport.parse(JSONSerialization.jsonObject(with: Data(json.utf8))))
+        XCTAssertEqual(parsed.quotaHistoryError, "quota tables could not be read")
+        XCTAssertEqual(parsed.maxGapSeconds, 1_800)
+        XCTAssertEqual(parsed.retentionDays, 30)
+        XCTAssertTrue(parsed.quotaBuckets.isEmpty)
     }
 }

@@ -1,5 +1,6 @@
 use super::*;
 use boss_protocol::{CostMeasurement, DriverQuotaEntry, DriverQuotaFailureKind, DriverQuotaHistoryInterval};
+use boss_usage_report::RunFold;
 
 fn interval(start: i64, end: i64, change: f64) -> DriverQuotaHistoryInterval {
     DriverQuotaHistoryInterval::builder()
@@ -25,6 +26,18 @@ fn interval(start: i64, end: i64, change: f64) -> DriverQuotaHistoryInterval {
         .build()
 }
 
+fn idle_interval(start: i64, end: i64, change: f64) -> DriverQuotaHistoryInterval {
+    DriverQuotaHistoryInterval::builder()
+        .driver("claude")
+        .start_epoch_s(start)
+        .end_epoch_s(end)
+        .start_used_percent(10.0)
+        .end_used_percent(10.0 + change)
+        .window(DriverQuotaWindow::Weekly)
+        .tokens(RunFold::default().finish())
+        .build()
+}
+
 fn buckets(intervals: Vec<DriverQuotaHistoryInterval>) -> Vec<DriverQuotaUsageBucket> {
     build_quota_usage_buckets(
         &DriverQuotaHistory {
@@ -32,6 +45,17 @@ fn buckets(intervals: Vec<DriverQuotaHistoryInterval>) -> Vec<DriverQuotaUsageBu
             samples: vec![],
         },
         UsageBucketWidth::Hour,
+        1800,
+    )
+}
+
+fn day_buckets(intervals: Vec<DriverQuotaHistoryInterval>) -> Vec<DriverQuotaUsageBucket> {
+    build_quota_usage_buckets(
+        &DriverQuotaHistory {
+            intervals,
+            samples: vec![],
+        },
+        UsageBucketWidth::Day,
         1800,
     )
 }
@@ -136,6 +160,63 @@ fn trailing_failure_has_a_visible_gap_without_a_later_reading() {
     assert_eq!(missing.used_percent_change, None);
     assert_eq!(missing.input_tokens, None);
     assert_eq!(missing.observed_seconds, 0);
+}
+
+#[test]
+fn idle_intervals_contribute_measured_zero_without_erasing_other_classes() {
+    let idle = idle_interval(100, 1000, 0.0);
+    assert_eq!(idle.tokens.runs_total, 0);
+    assert!(idle.tokens.input_tokens.is_none());
+    let mixed = buckets(vec![idle.clone(), interval(1000, 1900, 3.0)]);
+    assert_eq!(mixed[0].used_percent_change, Some(3.0));
+    assert_eq!(mixed[0].input_tokens, Some(100));
+    assert_eq!(mixed[0].output_tokens, Some(20));
+    let all_idle = buckets(vec![idle, idle_interval(1000, 1900, 1.0)]);
+    assert_eq!(all_idle[0].used_percent_change, Some(1.0));
+    assert_eq!(all_idle[0].input_tokens, Some(0));
+    assert_eq!(all_idle[0].output_tokens, Some(0));
+    assert_eq!(all_idle[0].cache_creation_tokens, Some(0));
+    assert_eq!(all_idle[0].cache_read_tokens, Some(0));
+}
+
+#[test]
+fn idle_zero_does_not_override_an_unknown_class() {
+    let mut unknown = interval(100, 1000, 2.0);
+    unknown.tokens_unknown = true;
+    let result = buckets(vec![unknown, idle_interval(1000, 1900, 1.0)]);
+    assert_eq!(result[0].used_percent_change, Some(3.0));
+    assert_eq!(result[0].input_tokens, None);
+}
+
+#[test]
+fn day_buckets_keep_clean_sums_when_a_reset_or_gap_is_also_present() {
+    let mut reset = interval(1000, 1900, -9.0);
+    reset.crossed_reset = true;
+    let gap = interval(1900, 4000, 8.0);
+    let result = day_buckets(vec![interval(100, 1000, 2.0), reset, gap]);
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].start_epoch_s, 0);
+    assert!(result[0].crossed_reset);
+    assert!(result[0].has_gap);
+    assert_eq!(result[0].used_percent_change, Some(2.0));
+    assert_eq!(result[0].input_tokens, Some(200));
+    assert_eq!(result[0].observed_seconds, 1800);
+}
+
+#[test]
+fn a_day_bucket_with_only_gaps_or_resets_stays_unknown() {
+    let mut reset = interval(100, 1000, -9.0);
+    reset.crossed_reset = true;
+    let gap = interval(1900, 4000, 8.0);
+    let only_reset = day_buckets(vec![reset.clone()]);
+    assert!(only_reset[0].crossed_reset);
+    assert_eq!(only_reset[0].used_percent_change, None);
+    assert_eq!(only_reset[0].input_tokens, Some(100));
+    let only_gap = day_buckets(vec![gap]);
+    assert!(only_gap[0].has_gap);
+    assert_eq!(only_gap[0].used_percent_change, None);
+    assert_eq!(only_gap[0].input_tokens, None);
+    assert_eq!(only_gap[0].observed_seconds, 0);
 }
 
 #[test]

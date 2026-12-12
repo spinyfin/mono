@@ -739,18 +739,40 @@ pub(super) async fn handle_get_token_usage_series(ctx: Dispatch, req: FrontendRe
         Err(err) => return send_work_error(&sink, &request_id, &err),
     };
     let mut report = build_usage_series_report(&query, &records, estimate_usd.then_some(&RateTableUsdEstimator));
-    match super::engine_meta::load_quota_history(&work_db, Some(since_epoch_s), Some(until_epoch_s)).await {
+    attach_quota_history(
+        &mut report,
+        super::engine_meta::load_quota_history(&work_db, Some(since_epoch_s), Some(until_epoch_s)).await,
+    );
+    send_response(&sink, &request_id, FrontendEvent::TokenUsageSeries { report });
+}
+
+fn quota_series_max_gap_seconds() -> i64 {
+    (boss_work_db::DRIVER_QUOTA_SAMPLE_INTERVAL.as_secs() * 2) as i64
+}
+
+/// Attach quota snapshot buckets to an already-built usage series. A load
+/// failure leaves the token / USD / ratio cards intact and records why
+/// quota history is missing instead of failing the whole reply.
+fn attach_quota_history(
+    report: &mut boss_protocol::TokenUsageSeriesReport,
+    history: anyhow::Result<Option<boss_protocol::DriverQuotaHistory>>,
+) {
+    report.max_gap_seconds = Some(quota_series_max_gap_seconds());
+    report.retention_days = Some(boss_work_db::DRIVER_QUOTA_RETENTION_DAYS);
+    match history {
         Ok(Some(history)) => {
             report.quota_buckets = boss_engine_runtime::cost_report::build_quota_usage_buckets(
                 &history,
                 report.bucket_width,
-                (boss_work_db::DRIVER_QUOTA_SAMPLE_INTERVAL.as_secs() * 2) as i64,
+                quota_series_max_gap_seconds(),
             );
         }
         Ok(None) => {}
-        Err(err) => return send_work_error(&sink, &request_id, &err),
+        Err(err) => {
+            tracing::warn!(error = %format!("{err:#}"), "quota history unavailable for usage series");
+            report.quota_history_error = Some(err.to_string());
+        }
     }
-    send_response(&sink, &request_id, FrontendEvent::TokenUsageSeries { report });
 }
 
 /// Default window when `GetRunHistory` is called with neither `since` nor a
@@ -1078,6 +1100,9 @@ mod tests {
         assert_eq!(cell.distinct_prs, 1);
         assert_eq!(cell.tasks_completed, 1);
         assert_eq!(report.coverage.runs_excluded_from_active_hour, 1);
+        assert_eq!(report.max_gap_seconds, Some(quota_series_max_gap_seconds()));
+        assert_eq!(report.retention_days, Some(boss_work_db::DRIVER_QUOTA_RETENTION_DAYS));
+        assert!(report.quota_history_error.is_none());
         // Active hour restricts numerator to r1 (1800 tokens / 1h = 1800.0).
         assert!((cell.ratios.tokens_per_active_hour.unwrap() - 1800.0).abs() < 1e-6);
 
@@ -1093,6 +1118,28 @@ mod tests {
             panic!("expected WorkError, got {payload:?}");
         };
         assert!(message.contains("until_epoch_s"), "{message}");
+    }
+
+    #[test]
+    fn a_quota_history_load_error_keeps_the_series_and_records_why() {
+        let mut report = boss_protocol::TokenUsageSeriesReport::builder()
+            .bucket_secs(86_400)
+            .bucket_width(boss_protocol::UsageBucketWidth::Day)
+            .capture_start_epoch_s(0)
+            .coverage(boss_protocol::UsageSeriesCoverage::builder().build())
+            .generated_at_epoch_s(1)
+            .since_epoch_s(0)
+            .spans_capture_boundary(false)
+            .until_epoch_s(86_400)
+            .build();
+        attach_quota_history(&mut report, Err(anyhow::anyhow!("quota tables could not be read")));
+        assert_eq!(
+            report.quota_history_error.as_deref(),
+            Some("quota tables could not be read")
+        );
+        assert!(report.quota_buckets.is_empty());
+        assert_eq!(report.max_gap_seconds, Some(quota_series_max_gap_seconds()));
+        assert_eq!(report.retention_days, Some(boss_work_db::DRIVER_QUOTA_RETENTION_DAYS));
     }
 
     #[tokio::test]

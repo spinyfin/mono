@@ -20,6 +20,8 @@ struct TokenUsageOverTimeInitial: Equatable, Sendable {
     var workMetric: UsageWorkMetric?
     var tokensByClass = true
     var hover: TokenUsageHover?
+    var quotaDriver: String? = nil
+    var quotaLimitId: String? = nil
 }
 
 private struct UsageChartSeriesItem: Equatable, Sendable {
@@ -27,7 +29,7 @@ private struct UsageChartSeriesItem: Equatable, Sendable {
     let label: String
 }
 
-private enum UsageChartPalette {
+enum UsageChartPalette {
     static let categorical: [Color] = [
         Color(red: 0.00, green: 0.45, blue: 0.70),
         Color(red: 0.90, green: 0.62, blue: 0.00),
@@ -65,6 +67,8 @@ struct TokenUsageOverTimeView: View {
     let connected: Bool
     /// The toolbar's group-by, which changes before the next reply arrives.
     let requestedGroupBy: UsageDimension?
+    private let initialQuotaDriver: String?
+    private let initialQuotaLimitId: String?
 
     @State private var tokensByClass: Bool
     @State private var workMetric: UsageWorkMetric?
@@ -85,6 +89,8 @@ struct TokenUsageOverTimeView: View {
         self.estimateUsd = estimateUsd
         self.connected = connected
         self.requestedGroupBy = requestedGroupBy
+        self.initialQuotaDriver = initial.quotaDriver
+        self.initialQuotaLimitId = initial.quotaLimitId
         _tokensByClass = State(initialValue: initial.tokensByClass)
         _workMetric = State(initialValue: initial.workMetric)
         _normalizer = State(initialValue: initial.normalizer)
@@ -110,7 +116,11 @@ struct TokenUsageOverTimeView: View {
                             captureBanner(report)
                         }
                         UsageChartGrid {
-                            TokenUsageQuotaView(report: report)
+                            TokenUsageQuotaView(
+                                report: report,
+                                initialDriver: initialQuotaDriver,
+                                initialLimitId: initialQuotaLimitId
+                            )
                         }
                         if mapper.isEmpty {
                             Text("No runs, executions or completed tasks in this range.")

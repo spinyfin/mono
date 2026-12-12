@@ -219,6 +219,7 @@ enum TokenUsageCapture {
                 report.untilEpochS = Int64(Calendar.current.dateInterval(of: .day, for: start)!.end.timeIntervalSince1970)
                 report.buckets[0].startEpochS = report.sinceEpochS
             }
+            let quotaState = quotaHistoryState()
             captureWindow.contentView = NSHostingView(
                 rootView: TokenUsageOverTimeView(
                     report: report,
@@ -229,7 +230,8 @@ enum TokenUsageCapture {
                     initial: TokenUsageOverTimeInitial(
                         workMetric: CommandLine.arguments.contains("--capture-local-days") ? .distinctPrs : nil,
                         tokensByClass: false,
-                        hover: TokenUsageHover(bucketIndex: 0, card: CommandLine.arguments.contains("--capture-local-days") ? .work : .usd)
+                        hover: TokenUsageHover(bucketIndex: 0, card: CommandLine.arguments.contains("--capture-local-days") ? .work : .usd),
+                        quotaDriver: quotaState == "codex" ? "codex" : nil
                     )
                 )
                 .frame(width: 1180, height: 1200)
@@ -415,12 +417,18 @@ enum TokenUsageCapture {
         }
     }
 
-    nonisolated private static func quotaFixtureReport() -> TokenUsageSeriesReport {
+    nonisolated private static func quotaHistoryState() -> String {
         let prefix = "--capture-quota-history="
         guard let argument = CommandLine.arguments.first(where: { $0.hasPrefix(prefix) }) else {
-            return agy3pFixtureReport()
+            return ""
         }
-        return TokenUsageQuotaCapture.report(agy3pFixtureReport(), state: String(argument.dropFirst(prefix.count)))
+        return String(argument.dropFirst(prefix.count))
+    }
+
+    nonisolated private static func quotaFixtureReport() -> TokenUsageSeriesReport {
+        let state = quotaHistoryState()
+        guard !state.isEmpty else { return agy3pFixtureReport() }
+        return TokenUsageQuotaCapture.report(agy3pFixtureReport(), state: state)
     }
 
     /// Host the PR Family Outcomes table with a fixture snapshot so delta

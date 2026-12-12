@@ -290,6 +290,13 @@ enum UsageSeriesGeometry {
         }
     }
 
+    /// Plot-calendar midpoint of a bucket, used for flags that sit on the bar.
+    static func plotMid(startEpochS: Int64, width: UsageBucketWidth, bucketSecs: Int64, calendar: Calendar) -> Date {
+        let start = plotDate(date(startEpochS), in: calendar)
+        let end = plotDate(bucketEnd(startEpochS: startEpochS, width: width, bucketSecs: bucketSecs), in: calendar)
+        return start.addingTimeInterval(end.timeIntervalSince(start) / 2)
+    }
+
     static func bucketLabel(_ start: Date, width: UsageBucketWidth, timeZone: TimeZone? = nil) -> String {
         let style: Date.FormatStyle
         switch width {
