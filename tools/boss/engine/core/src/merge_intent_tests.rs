@@ -609,7 +609,7 @@ async fn a_deferred_conflict_without_a_merge_request_labels_the_card_and_stays_r
 }
 
 #[tokio::test]
-async fn a_needs_review_card_stays_ready_with_an_informational_label() {
+async fn a_needs_review_card_requests_owner_review_with_a_visible_action() {
     let f = fixture(APPROVED);
     let id = &f.candidate.work_item_id;
     let intent = f.db.record_merge_intent(id, PR, Some(APPROVED)).unwrap();
@@ -625,7 +625,11 @@ async fn a_needs_review_card_stays_ready_with_an_informational_label() {
     .unwrap();
     match f.db.get_work_item(id).unwrap() {
         WorkItem::Task(task) | WorkItem::Chore(task) => {
-            assert_eq!(task.review_section, Some(ReviewSection::Ready));
+            assert_eq!(task.review_section, Some(ReviewSection::Review));
+            assert_eq!(
+                task.review_blocked_reason.as_deref(),
+                Some("Review the change, then merge again.")
+            );
             assert!(task.ready_for_review);
             let blocking = task
                 .merge_blocking_state
