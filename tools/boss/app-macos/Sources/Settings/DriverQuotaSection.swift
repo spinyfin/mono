@@ -180,11 +180,30 @@ struct DriverQuotaSnapshot: Equatable, Sendable {
     /// Drivers whose probe is still running for the request this snapshot
     /// answers. Empty means nothing is left to wait for.
     var pendingDrivers: [String] = []
+    var refreshResult: DriverQuotaRefreshResult?
 
     static let empty = DriverQuotaSnapshot()
 
     /// `true` before the engine has ever answered with a completed cycle.
     var neverChecked: Bool { generatedAtEpochS == nil }
+}
+
+/// Engine scheduling decisions for the most recent Refresh or Retry.
+struct DriverQuotaRefreshResult: Equatable, Sendable {
+    var refreshed: [String] = []
+    var checkedRecently: [String] = []
+    var retryBackoff: [String] = []
+
+    var text: String {
+        func names(_ drivers: [String]) -> String {
+            drivers.map { DriverSlug(rawValue: $0)?.displayName ?? $0 }.joined(separator: ", ")
+        }
+        var parts: [String] = []
+        if !refreshed.isEmpty { parts.append("Refreshed \(names(refreshed))") }
+        if !checkedRecently.isEmpty { parts.append(refreshed.isEmpty ? "Checked very recently" : "others checked recently") }
+        if !retryBackoff.isEmpty { parts.append("Retry \(names(retryBackoff)) in a few seconds") }
+        return parts.isEmpty ? "No quota probe available" : parts.joined(separator: "; ")
+    }
 }
 
 // MARK: - Decoding
@@ -203,7 +222,12 @@ extension DriverQuotaSnapshot {
             entries: rawEntries.compactMap(DriverQuotaEntry.decode),
             generatedAtEpochS: (payload["generated_at_epoch_s"] as? NSNumber)?.intValue,
             refreshThrottled: (payload["refresh_throttled"] as? NSNumber)?.boolValue ?? false,
-            pendingDrivers: payload["pending_drivers"] as? [String] ?? []
+            pendingDrivers: payload["pending_drivers"] as? [String] ?? [],
+            refreshResult: (payload["refresh_result"] as? [String: Any]).map {
+                DriverQuotaRefreshResult(refreshed: $0["refreshed"] as? [String] ?? [],
+                    checkedRecently: $0["checked_recently"] as? [String] ?? [],
+                    retryBackoff: $0["retry_backoff"] as? [String] ?? [])
+            }
         )
     }
 }
@@ -351,6 +375,11 @@ extension DriverQuotaSnapshot {
         return "Checked \(Self.ageText(seconds: age))"
     }
 
+    func footerText(now: Date) -> String {
+        guard let refreshResult else { return checkedText(now: now) }
+        return "\(checkedText(now: now)) · \(refreshResult.text)"
+    }
+
     static func ageText(seconds: Int) -> String {
         if seconds < 5 { return "just now" }
         if seconds < 90 { return "\(seconds)s ago" }
@@ -403,16 +432,18 @@ struct DriverQuotaSection: View {
                 DriverQuotaRow(
                     entry: entry,
                     now: now,
-                    checking: chatModel.driverQuota.pendingDrivers.contains(entry.driver)
+                    checking: chatModel.driverQuota.pendingDrivers.contains(entry.driver),
+                    retry: { chatModel.refreshDriverQuota(force: true, driver: entry.driver) }
                 )
             }
             HStack(spacing: 8) {
                 Text(chatModel.isRefreshingDriverQuota
                      ? "Checking…"
-                     : chatModel.driverQuota.checkedText(now: now))
+                     : chatModel.driverQuota.footerText(now: now))
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                if chatModel.driverQuota.refreshThrottled {
+                    .fixedSize(horizontal: false, vertical: true)
+                if chatModel.driverQuota.refreshThrottled && chatModel.driverQuota.refreshResult == nil {
                     Text("· refresh declined, checked very recently")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -441,11 +472,8 @@ struct DriverQuotaSection: View {
     /// How old a row's own reading has to be, in absolute wall-clock terms,
     /// before it is flagged as stale — hours, not minutes, so the normal
     /// ~15-minute refresh cadence never trips it. Measured against `now`
-    /// rather than against the rest of the roster: every entry in one
-    /// snapshot is stamped with the same `observed_at_epoch_s` by the
-    /// engine's `run_cycle` (each probe bounded by a ~25s timeout), so a
-    /// roster-relative lag can never exceed a few seconds and would never
-    /// fire. An absolute-age check does fire, and for the case that matters:
+    /// rather than against the rest of the roster: partial refreshes preserve
+    /// each cached reading and its own observation time. The case that matters:
     /// the engine has stopped refreshing and this reading is genuinely old.
     static let staleThreshold: TimeInterval = 2 * 60 * 60
 
@@ -491,6 +519,7 @@ struct DriverQuotaRow: View {
     let entry: DriverQuotaEntry
     let now: Date
     let checking: Bool
+    var retry: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -517,6 +546,11 @@ struct DriverQuotaRow: View {
                     Text(entry.outcome.headline(checking: checking))
                         .font(.body)
                         .foregroundStyle(.orange)
+                    if let retry {
+                        Button("Retry", action: retry)
+                            .disabled(checking)
+                            .accessibilityLabel("Retry \(entry.displayName) quota check")
+                    }
                 case .pending:
                     Text(entry.outcome.headline(checking: checking))
                         .font(.body)
@@ -566,7 +600,7 @@ struct DriverQuotaRow: View {
             }
         }
         .padding(.vertical, 2)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("\(entry.displayName) quota")
         .accessibilityValue(accessibilityValue)
     }

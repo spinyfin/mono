@@ -126,8 +126,10 @@ extension EngineClient {
     /// refresh; the engine still enforces a floor between cycles
     /// and reports a declined refresh as `refresh_throttled` rather than as
     /// an error. Replies with `driver_quota_usage_result`.
-    func sendGetDriverQuotaUsage(refresh: Bool = false) {
-        sendLine(["type": "get_driver_quota_usage", "refresh": refresh], queueIfDisconnected: true)
+    func sendGetDriverQuotaUsage(refresh: Bool = false, driver: String? = nil) {
+        var request: [String: Any] = ["type": "get_driver_quota_usage", "refresh": refresh]
+        if let driver { request["driver"] = driver }
+        sendLine(request, queueIfDisconnected: true)
     }
 
     /// Ask the engine for its user-visible configuration health.

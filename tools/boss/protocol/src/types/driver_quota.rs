@@ -223,8 +223,12 @@ pub struct DriverQuotaEntry {
 
 /// Everything the Preferences pane renders: one entry per implemented
 /// driver, plus when the last probe cycle ran.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
 pub struct DriverQuotaSnapshot {
+    /// Scheduling result for an explicit refresh, including partially accepted requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_result: Option<DriverQuotaRefreshResult>,
     /// One entry per driver, in [`DRIVER_QUOTA_ORDER`]. Empty only before
     /// the first probe cycle has ever run, which is exactly the state
     /// `generated_at_epoch_s: None` marks.
@@ -254,6 +258,14 @@ pub struct DriverQuotaSnapshot {
     /// pushes while a cycle is still running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<DriverQuotaHistory>,
+}
+
+/// Per-driver result of an explicit refresh request, decided by the engine.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DriverQuotaRefreshResult {
+    pub refreshed: Vec<String>,
+    pub checked_recently: Vec<String>,
+    pub retry_backoff: Vec<String>,
 }
 
 /// Retained quota readings plus the per-interval token totals computed
@@ -413,6 +425,7 @@ mod tests {
             refresh_throttled: true,
             pending_drivers: vec!["grok".to_owned()],
             history: None,
+            refresh_result: None,
         };
         let json = serde_json::to_string(&snapshot).expect("serialize");
         let back: DriverQuotaSnapshot = serde_json::from_str(&json).expect("deserialize");

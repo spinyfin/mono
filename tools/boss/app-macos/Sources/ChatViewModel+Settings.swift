@@ -95,9 +95,9 @@ extension ChatViewModel {
     ///
     /// Fire-and-forget: the pane renders whatever it already has while this
     /// is in flight, so opening Settings is never delayed by a fetch.
-    func refreshDriverQuota(force: Bool = false) {
+    func refreshDriverQuota(force: Bool = false, driver: String? = nil) {
         isRefreshingDriverQuota = true
-        engine.sendGetDriverQuotaUsage(refresh: force)
+        engine.sendGetDriverQuotaUsage(refresh: force, driver: driver)
     }
 
     /// Move `driver`'s share to `value`, letting the other five absorb the

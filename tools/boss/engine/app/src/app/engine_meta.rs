@@ -877,6 +877,7 @@ pub(super) async fn handle_get_driver_quota_usage(ctx: Dispatch, req: FrontendRe
         ..
     } = ctx;
     let FrontendRequest::GetDriverQuotaUsage {
+        driver,
         refresh,
         since_epoch_s,
         until_epoch_s,
@@ -884,7 +885,10 @@ pub(super) async fn handle_get_driver_quota_usage(ctx: Dispatch, req: FrontendRe
     else {
         unreachable!()
     };
-    let lookup = server_state.driver_quota.lookup(refresh).await;
+    let lookup = server_state
+        .driver_quota
+        .lookup_driver(refresh, driver.as_deref())
+        .await;
     let mut snapshot = lookup.snapshot;
     match load_quota_history(&work_db, since_epoch_s, until_epoch_s).await {
         Ok(history) => snapshot.history = history,
@@ -911,7 +915,7 @@ pub(super) async fn handle_get_driver_quota_usage(ctx: Dispatch, req: FrontendRe
             let progress_sink = Arc::clone(&sink);
             let progress_state = Arc::clone(&server_state);
             let snapshot = quota
-                .snapshot_with_progress(refresh, move |snapshot| {
+                .snapshot_driver_with_progress(refresh, driver.as_deref(), move |snapshot| {
                     apply_quota_availability(&progress_state, &snapshot);
                     send_push(&progress_sink, FrontendEvent::DriverQuotaUsageResult { snapshot });
                 })

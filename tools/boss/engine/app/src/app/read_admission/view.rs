@@ -16,6 +16,7 @@ pub(in crate::app) fn key(request: &FrontendRequest) -> String {
             until_epoch_s,
             ..
         } => serde_json::to_string(&FrontendRequest::GetDriverQuotaUsage {
+            driver: None,
             refresh: false,
             since_epoch_s: *since_epoch_s,
             until_epoch_s: *until_epoch_s,
