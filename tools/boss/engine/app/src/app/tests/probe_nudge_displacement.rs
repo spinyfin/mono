@@ -221,7 +221,12 @@ async fn displaced_buffered_nudges_are_not_charged_as_delivery_failures() {
     );
     let run_id = server_state
         .work_db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .explicit_start(true)
+                .build(),
+        )
         .unwrap()
         .id;
     let workspace = tempfile::tempdir().unwrap();
@@ -400,7 +405,12 @@ async fn task_update_edits_and_interrupting_probes_reproduce_incident_without_fa
         .unwrap();
     let execution = server_state
         .work_db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .explicit_start(true)
+                .build(),
+        )
         .unwrap();
     let run_id = execution.id.clone();
     server_state
@@ -702,7 +712,12 @@ async fn delivery_failure_preserves_uncommitted_workspace_work_and_resumes_on_re
     );
     let execution = server_state
         .work_db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .explicit_start(true)
+                .build(),
+        )
         .unwrap();
     let run_id = execution.id.clone();
     server_state

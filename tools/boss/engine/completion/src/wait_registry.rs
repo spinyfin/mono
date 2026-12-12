@@ -623,7 +623,7 @@ mod tests {
         let (dir, db) = boss_work_db::test_support::open_db();
         let product = boss_work_db::test_support::create_test_product(&db);
         let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id, "wait chore");
-        let exec = boss_work_db::test_support::create_ready_chore_execution(&db, &task.id);
+        let exec = boss_work_db::test_support::request_manual_execution(&db, &task.id);
         db.start_execution_run(&exec.id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
             .unwrap();
         (dir, Arc::new(db), exec.id)

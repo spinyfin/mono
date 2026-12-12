@@ -1,7 +1,7 @@
 use super::*;
 use boss_observation_contracts::{CompletionRequests, ReviewBatchEnqueuer, StopOutcome};
-use boss_protocol::WorkExecution;
-use boss_work_db::ReviewBatchDispatch;
+use boss_protocol::{ExecutionKind, WorkExecution};
+use boss_work_db::{CreateExecutionInput, ReviewBatchDispatch};
 use std::sync::Mutex;
 
 struct RecordingCompletionHandler {

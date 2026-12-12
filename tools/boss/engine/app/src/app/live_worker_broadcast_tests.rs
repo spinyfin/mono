@@ -27,7 +27,12 @@ fn workers(state: &ServerState) -> Vec<String> {
         .map(|slot| {
             let chore = create_test_chore_manual(db, product.id.clone(), format!("worker {slot}"));
             let execution = db
-                .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
+                .request_execution(
+                    RequestExecutionInput::builder()
+                        .work_item_id(chore.id.clone())
+                        .explicit_start(true)
+                        .build(),
+                )
                 .unwrap();
             db.start_execution_run(
                 &execution.id,
@@ -270,7 +275,12 @@ fn execution_identity_write_is_reflected_in_the_next_snapshot() {
     let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "adopted");
     let execution = state
         .work_db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .explicit_start(true)
+                .build(),
+        )
         .unwrap();
     state
         .live_worker_states
@@ -299,7 +309,12 @@ fn independent_execution_write_is_reflected_in_the_next_snapshot() {
     let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "adopted");
     let execution = state
         .work_db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .explicit_start(true)
+                .build(),
+        )
         .unwrap();
     state
         .live_worker_states
@@ -565,7 +580,12 @@ fn experiment_write_is_reflected_in_the_next_snapshot() {
     let product = create_test_product_with_repo(db, "experiments", Some("git@example.com:exp.git"));
     let chore = create_test_chore_manual(db, product.id.clone(), "experiment worker");
     let execution = db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .explicit_start(true)
+                .build(),
+        )
         .unwrap();
     state.live_worker_states.register_spawn_with_capabilities(
         1,
@@ -614,20 +634,18 @@ fn queued_dispatch_write_is_reflected_in_the_next_snapshot() {
     let first = create_test_chore_manual(db, product.id.clone(), "first");
     let second = create_test_chore_manual(db, product.id.clone(), "second");
     let first_execution = db
-        .create_execution(
-            CreateExecutionInput::builder()
+        .request_execution(
+            RequestExecutionInput::builder()
                 .work_item_id(first.id.clone())
-                .kind(ExecutionKind::ChoreImplementation)
-                .status(ExecutionStatus::Ready)
+                .explicit_start(true)
                 .build(),
         )
         .unwrap();
     let second_execution = db
-        .create_execution(
-            CreateExecutionInput::builder()
+        .request_execution(
+            RequestExecutionInput::builder()
                 .work_item_id(second.id.clone())
-                .kind(ExecutionKind::ChoreImplementation)
-                .status(ExecutionStatus::Ready)
+                .explicit_start(true)
                 .build(),
         )
         .unwrap();

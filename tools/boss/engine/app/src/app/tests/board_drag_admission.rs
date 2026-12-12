@@ -412,11 +412,10 @@ async fn refusal_keeps_single_claim_owner_so_concurrent_drain_cannot_steal_or_lo
     // execution, rollback on a non-claimed row is a no-op and never touches it.
     let drain_owned = state
         .work_db
-        .create_execution(
-            CreateExecutionInput::builder()
+        .request_execution(
+            boss_protocol::RequestExecutionInput::builder()
                 .work_item_id(seeded.task.id.clone())
-                .kind(ExecutionKind::TaskImplementation)
-                .status(ExecutionStatus::Ready)
+                .explicit_start(true)
                 .build(),
         )
         .expect("create ready execution");

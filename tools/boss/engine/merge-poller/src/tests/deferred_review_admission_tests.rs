@@ -4,6 +4,7 @@
 use super::*;
 use crate::work::{ReviewBatchCreateInput, ReviewBatchDispatch};
 use boss_observation_contracts::ReviewBatchEnqueuer;
+use boss_protocol::ExecutionKind;
 
 const PR_URL: &str = "https://github.com/example/repo/pull/42";
 

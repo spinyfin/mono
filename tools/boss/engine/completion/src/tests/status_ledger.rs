@@ -74,6 +74,11 @@ fn insert_ledger(db: &WorkDb, work_item_id: &str, property: &str) -> (String, St
 
 fn start_waiting_human(db: &WorkDb, work_item_id: &str) -> crate::work::WorkExecution {
     let exec = create_ready_chore_execution(db, work_item_id.to_string());
+    start_waiting_human_run(db, exec)
+}
+
+/// Start the run for an execution the test already admitted.
+fn start_waiting_human_run(db: &WorkDb, exec: crate::work::WorkExecution) -> crate::work::WorkExecution {
     let (exec, run) = db
         .start_execution_run(&exec.id, "worker-1", "mono", "lease-1", "mono-agent-001", "/tmp/ws")
         .unwrap();
@@ -252,6 +257,9 @@ fn worker_failure_bases_each_record_a_repeat_observation() {
                 |r| r.get(0),
             )
             .unwrap();
+        // The first run consumed the single-shot autostart; the repeat is an
+        // automatic admission, so re-arm autostart.
+        crate::test_support::enable_autostart(&db, &chore.id);
         let second_exec = start_waiting_human(&db, &chore.id);
         db.record_worker_failure_with_basis(&second_exec.id, "repeat", *producer)
             .unwrap();
@@ -277,6 +285,9 @@ fn empty_detail_fold_keeps_existing_worker_failed_detail() {
     let exec = start_waiting_human(&db, &chore.id);
     db.record_worker_failure_with_basis(&exec.id, "kept detail", WorkerFailureBasis::DeclaredBlocked)
         .unwrap();
+    // The first run consumed the single-shot autostart; re-arm it so the
+    // second run is an automatic admission.
+    crate::test_support::enable_autostart(&db, &chore.id);
     let second = start_waiting_human(&db, &chore.id);
     db.record_worker_failure_with_basis(&second.id, "   ", WorkerFailureBasis::NudgeBreaker)
         .unwrap();
@@ -438,13 +449,14 @@ fn explicit_start_clear_then_fail_does_not_reuse_old_provenance() {
     let exec = start_waiting_human(&db, &chore.id);
     db.record_worker_failure_with_basis(&exec.id, "first", WorkerFailureBasis::DeclaredBlocked)
         .unwrap();
-    db.request_execution(
-        RequestExecutionInput::builder()
-            .work_item_id(&chore.id)
-            .explicit_start(true)
-            .build(),
-    )
-    .unwrap();
+    let admitted = db
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .explicit_start(true)
+                .build(),
+        )
+        .unwrap();
     assert_latest(
         &db,
         &chore.id,
@@ -452,7 +464,7 @@ fn explicit_start_clear_then_fail_does_not_reuse_old_provenance() {
         "explicit_start_failure_clear",
         "engine",
     );
-    let next = start_waiting_human(&db, &chore.id);
+    let next = start_waiting_human_run(&db, admitted);
     db.record_worker_failure_with_basis(&next.id, "second", WorkerFailureBasis::NudgeBreaker)
         .unwrap();
     assert_latest(&db, &chore.id, "blocked_reason", "nudge_breaker", "engine");

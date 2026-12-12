@@ -431,7 +431,12 @@ fn execution_id_with_driver(server_state: &ServerState, driver: Option<&str>) ->
     }
     let execution = server_state
         .work_db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .explicit_start(true)
+                .build(),
+        )
         .unwrap();
     // The pane-input boundary reads the *launched* driver
     // (`work_executions.driver`), which production freezes via
@@ -693,7 +698,12 @@ fn spawned_source_capture_worker(server_state: &ServerState) -> (String, String)
     let product = create_test_product(db);
     let chore = create_test_chore_manual(db, product.id.clone(), "source capture");
     let execution = db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .explicit_start(true)
+                .build(),
+        )
         .unwrap();
     let (_exec, run) = db
         .start_execution_run(&execution.id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")

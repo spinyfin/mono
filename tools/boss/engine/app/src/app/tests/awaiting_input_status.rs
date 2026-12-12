@@ -32,7 +32,12 @@ fn spawned_worker(server_state: &ServerState) -> String {
     let product = create_test_product_with_repo(db, "p", Some("git@example.com:p.git"));
     let chore = create_test_chore_manual(db, product.id.clone(), "c");
     let execution = db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .explicit_start(true)
+                .build(),
+        )
         .unwrap();
     let (_exec, run) = db
         .start_execution_run(&execution.id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
@@ -305,7 +310,12 @@ async fn a_stalled_pr_review_spawn_never_moves_the_row_off_running() {
     let product = create_test_product_with_repo(db, "p", Some("git@example.com:p.git"));
     let chore = create_test_chore_manual(db, product.id.clone(), "c");
     let execution = db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .explicit_start(true)
+                .build(),
+        )
         .unwrap();
     let (_exec, run) = db
         .start_execution_run(&execution.id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
@@ -364,7 +374,12 @@ async fn a_capability_less_idle_promotion_does_not_mirror_waiting_human() {
     let product = create_test_product_with_repo(db, "p", Some("git@example.com:p.git"));
     let chore = create_test_chore_manual(db, product.id.clone(), "c");
     let execution = db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .explicit_start(true)
+                .build(),
+        )
         .unwrap();
     let (_exec, run) = db
         .start_execution_run(&execution.id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
@@ -438,7 +453,12 @@ async fn a_pr_review_notification_never_moves_the_row_off_running() {
     let product = create_test_product_with_repo(db, "p", Some("git@example.com:p.git"));
     let chore = create_test_chore_manual(db, product.id.clone(), "c");
     let execution = db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(chore.id.clone())
+                .explicit_start(true)
+                .build(),
+        )
         .unwrap();
     let (_exec, run) = db
         .start_execution_run(&execution.id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")

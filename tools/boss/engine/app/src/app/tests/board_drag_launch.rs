@@ -96,7 +96,16 @@ fn seed(state: &Arc<ServerState>) -> Seeded {
         execution(ExecutionStatus::Failed).id,
         execution(ExecutionStatus::Failed).id,
     ];
-    let started = execution(ExecutionStatus::Ready);
+    // The newest attempt was a human-initiated launch of a no-autostart task,
+    // so it carries the real explicit-start request.
+    let started = db
+        .request_execution(
+            boss_protocol::RequestExecutionInput::builder()
+                .work_item_id(task.id.clone())
+                .explicit_start(true)
+                .build(),
+        )
+        .expect("request the newest attempt");
     db.start_execution_run(&started.id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
         .expect("start the newest attempt");
     db.record_worker_failure(&started.id, "the worker gave up")

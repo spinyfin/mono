@@ -4,10 +4,7 @@
 
 use super::*;
 use crate::app::dispatch_focus;
-use boss_protocol::{
-    CreateProjectInput, DispatchFocusAction, DispatchFocusState, DispatchFocusTargetKind, ExecutionKind,
-    ExecutionStatus,
-};
+use boss_protocol::{CreateProjectInput, DispatchFocusAction, DispatchFocusState, DispatchFocusTargetKind};
 
 fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {
     Dispatch::builder()
@@ -125,11 +122,10 @@ async fn held_count_counts_out_of_scope_rows_once_focus_mode_is_recorded() {
             .unwrap();
         let execution = state
             .work_db
-            .create_execution(
-                boss_protocol::CreateExecutionInput::builder()
+            .request_execution(
+                boss_protocol::RequestExecutionInput::builder()
                     .work_item_id(task.id)
-                    .kind(ExecutionKind::TaskImplementation)
-                    .status(ExecutionStatus::Ready)
+                    .explicit_start(true)
                     .build(),
             )
             .unwrap();
@@ -285,11 +281,10 @@ async fn restart_with_focus_seeds_queue_order_without_out_of_scope_rows() {
             .unwrap();
         state
             .work_db
-            .create_execution(
-                boss_protocol::CreateExecutionInput::builder()
+            .request_execution(
+                boss_protocol::RequestExecutionInput::builder()
                     .work_item_id(task.id.clone())
-                    .kind(ExecutionKind::TaskImplementation)
-                    .status(ExecutionStatus::Ready)
+                    .explicit_start(true)
                     .build(),
             )
             .unwrap();

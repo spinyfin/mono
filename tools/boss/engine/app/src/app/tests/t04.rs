@@ -426,6 +426,7 @@ async fn hosted_persona_comes_from_durable_run_even_after_registry_release() {
         .request_execution(
             boss_protocol::RequestExecutionInput::builder()
                 .work_item_id(chore.id)
+                .explicit_start(true)
                 .build(),
         )
         .unwrap();
