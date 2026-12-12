@@ -32,6 +32,7 @@ members = [
   "tools/boss/engine/automation-schedule",
   "tools/boss/engine/board-gesture",
   "tools/boss/engine/blocked-pr-diagnosis",
+  "tools/boss/engine/boothby-executor",
   "tools/boss/engine/board-projection",
   "tools/boss/engine/ci-log-reader",
   "tools/boss/engine/comment-classifier",
