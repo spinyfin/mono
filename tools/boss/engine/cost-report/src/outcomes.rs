@@ -25,7 +25,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod cost;
 mod health;
+mod measurement;
 mod quota_share;
+mod verdict;
+
+use measurement::{MeasuredFamily, measure_family};
 
 use boss_protocol::{
     AffectedStageRunDeltas, AffectedStageRunStats, ArmOutcomes, DriverComparison, DriverOutcomes, ExperimentListEntry,
@@ -167,7 +171,8 @@ struct StageScope<'a> {
 
 impl<'a> StageScope<'a> {
     fn matching_runs<'f>(&self, family: &'f FamilyOutcomeRecord) -> Vec<&'f CostRunRecord> {
-        let post_merge = (self.primary_stage == "post_merge_review").then_some(family.post_merge_runs.as_slice());
+        let post_merge = matches!(self.primary_stage, "post_merge_review" | "post_merge_follow_up")
+            .then_some(family.post_merge_runs.as_slice());
         family
             .runs
             .iter()
@@ -178,6 +183,13 @@ impl<'a> StageScope<'a> {
 
     fn family_qualifies(&self, family: &FamilyOutcomeRecord) -> bool {
         !self.matching_runs(family).is_empty()
+    }
+
+    fn primary_metric(&self) -> boss_feature_flags::ExperimentPrimaryMetric {
+        boss_feature_flags::experiment_spec(self.experiment).map_or_else(
+            || boss_feature_flags::primary_metric_for_stage(self.primary_stage),
+            |spec| spec.focus.primary_metric(),
+        )
     }
 }
 
@@ -819,20 +831,14 @@ fn metrics_scoped(
     let mut family_tokens: Vec<i64> = Vec::new();
     let mut family_stage_tokens: Vec<BTreeMap<&'static str, i64>> = Vec::new();
     for family in &merged {
-        let mut one = RunFold::default();
-        let mut by_stage: BTreeMap<&'static str, i64> = BTreeMap::new();
         for run in &family.runs {
             fold_record(&mut cost, run, false, &mut gaps);
-            fold_record(&mut one, run, false, &mut gaps);
-            let mut run_fold = RunFold::default();
-            fold_record(&mut run_fold, run, false, &mut gaps);
-            *by_stage.entry(run_stage(run)).or_default() += run_fold.finish().total_tokens;
         }
-        let one = one.finish();
-        // A family with no recorded run, any unmeasured run, or any
-        // credit-billed run has no complete token measurement and is never
-        // counted as a zero-token family.
-        if !family.runs.is_empty() && one.runs_unmeasured == 0 && one.runs_excluded_credit_billed == 0 {
+        if let Some(MeasuredFamily {
+            measurement: one,
+            stage_tokens,
+        }) = measure_family(family).measured
+        {
             measured_tokens += one.total_tokens as u64;
             measured_families += 1;
             if let Some(output) = one.output_tokens.and_then(|v| u64::try_from(v).ok()) {
@@ -852,7 +858,7 @@ fn metrics_scoped(
                 measured_cache_creation_families += 1;
             }
             family_tokens.push(one.total_tokens);
-            family_stage_tokens.push(by_stage);
+            family_stage_tokens.push(stage_tokens);
         }
     }
     let arm_cost = cost::fold_arm_cost(cohort, &merged);
@@ -1016,16 +1022,11 @@ fn affected_stage_run_stats(qualifying: &[&FamilyOutcomeRecord], scope: StageSco
     let mut runs = 0u64;
     let mut runs_unmeasured = 0u64;
     let mut measured_tokens: Vec<i64> = Vec::new();
-    let mut gaps = BTreeSet::new();
     for family in qualifying {
         for run in scope.matching_runs(family) {
             runs += 1;
-            let mut one = RunFold::default();
-            fold_record(&mut one, run, false, &mut gaps);
-            let finished = one.finish();
-            if finished.runs_measured > 0 && finished.runs_unmeasured == 0 && finished.runs_excluded_credit_billed == 0
-            {
-                measured_tokens.push(finished.total_tokens);
+            if let Some((tokens, _partial)) = measured_run_tokens(run) {
+                measured_tokens.push(tokens);
             } else {
                 runs_unmeasured += 1;
             }
@@ -1054,6 +1055,16 @@ fn affected_stage_run_stats(qualifying: &[&FamilyOutcomeRecord], scope: StageSco
         .maybe_mean_estimated_usd_per_run(cost::mean(&priced_usd))
         .maybe_median_estimated_usd_per_run(cost::median_f64(&priced_usd))
         .build()
+}
+
+/// The table and verdict share the same measured-run population. Partial
+/// token classes remain visible in the table but cannot support a verdict.
+fn measured_run_tokens(run: &CostRunRecord) -> Option<(i64, bool)> {
+    let mut one = RunFold::default();
+    fold_record(&mut one, run, false, &mut BTreeSet::new());
+    let measured = one.finish();
+    (measured.runs_measured > 0 && measured.runs_unmeasured == 0 && measured.runs_excluded_credit_billed == 0)
+        .then_some((measured.total_tokens, measured.tokens_partial))
 }
 
 fn notes(

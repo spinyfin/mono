@@ -9,6 +9,8 @@ pub struct ExperimentHealth {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExperimentCohortHealth {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<super::ExperimentVerdict>,
     pub driver: Option<String>,
     pub sample_ratio: ExperimentSampleRatio,
     pub arms: Vec<ExperimentArmHealth>,
