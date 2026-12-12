@@ -267,7 +267,7 @@ pub const REGISTRY: &[SettingSpec] = &[
         //                   product directly; 'boss shake' is used only when the
         //                   user explicitly requests a GitHub issue.
         // Intended for the machine where Boss is actively developed using Boss.
-        description: "Coordinator files Boss bugs/features as chores against the Boss product instead of GitHub issues. Use on a machine where you develop Boss with Boss.",
+        description: "Coordinator files Boss bugs/features as chores against the Boss product instead of GitHub issues. Also allows the background coordinator to file and autostart up to five evidenced Boss bugs per UTC day. Use on a machine where you develop Boss with Boss.",
         default_enabled: false,
     },
     SettingSpec {

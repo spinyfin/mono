@@ -18,6 +18,7 @@ pub(super) fn is_event_mutation(request: &FrontendRequest) -> bool {
     matches!(
         request,
         FrontendRequest::ResolveGatekeeperEvent { .. }
+            | FrontendRequest::GatekeeperBossBug { .. }
             | FrontendRequest::TriageFollowupProposal { .. }
             | FrontendRequest::WriteGatekeeperNotes { .. }
             | FrontendRequest::UpdateWorkItem { .. }
@@ -141,6 +142,7 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
     };
     let requested_event = match &request {
         FrontendRequest::ResolveGatekeeperEvent { event_id, .. }
+        | FrontendRequest::GatekeeperBossBug { event_id, .. }
         | FrontendRequest::TriageFollowupProposal { event_id, .. }
         | FrontendRequest::WriteGatekeeperNotes { event_id, .. } => Some(event_id),
         _ => None,
@@ -183,6 +185,16 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
         } => ctx
             .work_db
             .resolve_structured_gatekeeper_event(&binding, &outcome, resolution)
+            .map(|detail| FrontendEvent::GatekeeperEvent { detail }),
+        FrontendRequest::GatekeeperBossBug { action, .. } => ctx
+            .work_db
+            .gatekeeper_boss_bug(
+                &binding,
+                ctx.server_state
+                    .settings
+                    .is_enabled("coordinator.direct_developer_mode"),
+                action,
+            )
             .map(|detail| FrontendEvent::GatekeeperEvent { detail }),
         FrontendRequest::TriageFollowupProposal { member_id, action, .. } => {
             if !ctx
@@ -263,6 +275,16 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
         Ok(response) => {
             if let Ok(detail) = ctx.work_db.gatekeeper_event_detail(&binding.event_id) {
                 let event = detail.event;
+                let mut products = vec![event.product_id.clone()];
+                for action in &detail.actions {
+                    if let Ok(data) = serde_json::from_str::<serde_json::Value>(&action.detail_json)
+                        && let Some(product) = data["product_id"].as_str()
+                    {
+                        products.push(product.to_owned());
+                    }
+                }
+                products.sort();
+                products.dedup();
                 let mut touched = vec![event.work_item_id];
                 touched.extend(detail.actions.into_iter().map(|action| action.target_id));
                 touched.sort();
@@ -271,7 +293,7 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                     &ctx.server_state,
                     &ctx.session_id,
                     &ctx.request_id,
-                    vec![work_product_topic(&event.product_id)],
+                    products.iter().map(|id| work_product_topic(id)).collect(),
                     "gatekeeper_action",
                     Some(event.product_id),
                     touched,

@@ -1644,3 +1644,59 @@ async fn raise_card_on_failed_item_supports_resume_gated_resume_and_park_answers
         }
     }
 }
+
+#[tokio::test]
+async fn boss_bug_filing_uses_live_developer_mode_and_bound_background_identity() {
+    let (state, _dir, _) = fixture();
+    let search = json!({"type": "gatekeeper_boss_bug", "event_id": "gk_test", "action": {"action": "search"}});
+    let file = json!({"type": "gatekeeper_boss_bug", "event_id": "gk_test", "action": {
+        "action": "file", "report": {
+            "name": "Correct superseded repair accounting", "component": "engine",
+            "observed": "Superseded attempts consume the repair allowance.",
+            "expected": "Only tested attempts consume the allowance.",
+            "evidence": "failure_reason=new_head_sha_inflight; attempt_id=attempt_original",
+            "dedup_reason": "No open Boss item covers this accounting error.",
+            "effort": "small", "effort_matched_rule": "rule 7",
+            "effort_reasons": "Localized accounting change.", "reasoning": "standard"
+        }
+    }});
+    let before = snapshot(&state);
+    let denied = request(&state, file.clone()).await;
+    assert_eq!(denied["type"], "gatekeeper_rejected", "{denied}");
+    assert!(
+        denied["message"]
+            .as_str()
+            .unwrap()
+            .contains("coordinator.direct_developer_mode")
+    );
+    assert_eq!(snapshot(&state), before);
+
+    state.settings.set("coordinator.direct_developer_mode", true).unwrap();
+    // Check refusal before successful filing wakes asynchronous dispatch.
+    state.bind_gatekeeper_event(None);
+    let before = snapshot(&state);
+    assert_eq!(request(&state, file.clone()).await["type"], "worker_tier_denied");
+    assert_eq!(snapshot(&state), before);
+    state.bind_gatekeeper_event(Some(GatekeeperBinding {
+        event_id: "gk_test".into(),
+        spawn_token: "spawn-secret".into(),
+    }));
+    let searched = request(&state, search).await;
+    assert_eq!(searched["type"], "gatekeeper_event", "{searched}");
+    // The setting can change within a long-lived coordinator session.
+    state.settings.set("coordinator.direct_developer_mode", false).unwrap();
+    assert_eq!(request(&state, file.clone()).await["type"], "gatekeeper_rejected");
+    state.settings.set("coordinator.direct_developer_mode", true).unwrap();
+    let filed = request(&state, file.clone()).await;
+    assert_eq!(filed["type"], "gatekeeper_event", "{filed}");
+    let actions = state.work_db.list_gatekeeper_actions_for_event("gk_test").unwrap();
+    let action = actions
+        .iter()
+        .find(|a| a.action_kind == boss_protocol::GatekeeperActionKind::FileBossBug)
+        .unwrap();
+    let WorkItem::Chore(created) = state.work_db.get_work_item(&action.target_id).unwrap() else {
+        panic!("expected a Boss chore");
+    };
+    assert!(created.autostart);
+    assert_eq!(created.name, "Correct superseded repair accounting");
+}

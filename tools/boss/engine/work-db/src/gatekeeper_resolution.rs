@@ -294,6 +294,12 @@ impl WorkDb {
                 },
             )
             .optional()?;
+        // Filing outcomes live in durable actions; terminal paths may have
+        // replaced the coordinator summary, so compose the read view here.
+        {
+            let conn = self.connect()?;
+            crate::gatekeeper_bugs::enrich_event_outcome(&conn, &mut event)?;
+        }
         Ok(GatekeeperEventDetail {
             event,
             actions: self.list_gatekeeper_actions_for_event(event_id)?,
@@ -709,6 +715,8 @@ impl WorkDb {
             .filter(|r| !r.is_empty())
             .unwrap_or(summary);
         self.gatekeeper_transaction(binding, |tx, pending, event| {
+            let summary = crate::gatekeeper_bugs::with_bug_outcomes(tx, &event.id, summary)?;
+            let summary = summary.as_str();
             let now = now_string();
             let resolution_detail = serde_json::to_value(&resolution)?;
             if event.trigger_kind == GatekeeperTriggerKind::DeferredScope {

@@ -173,6 +173,10 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
     case forwardCard
     case raiseCard
     case retryCiJob
+    case bossBugLimit
+    case linkBossBug
+    case fileBossBug
+    case searchBossBugs
     case unknown(String)
 
     init(rawValue: String) {
@@ -191,6 +195,10 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
         case "forward_card": self = .forwardCard
         case "raise_card": self = .raiseCard
         case "retry_ci_job": self = .retryCiJob
+        case "boss_bug_limit": self = .bossBugLimit
+        case "link_boss_bug": self = .linkBossBug
+        case "file_boss_bug": self = .fileBossBug
+        case "search_boss_bugs": self = .searchBossBugs
         default: self = .unknown(rawValue)
         }
     }
@@ -211,6 +219,10 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
         case .forwardCard: return "forward_card"
         case .raiseCard: return "raise_card"
         case .retryCiJob: return "retry_ci_job"
+        case .bossBugLimit: return "boss_bug_limit"
+        case .linkBossBug: return "link_boss_bug"
+        case .fileBossBug: return "file_boss_bug"
+        case .searchBossBugs: return "search_boss_bugs"
         case .unknown(let raw): return raw
         }
     }
@@ -226,6 +238,10 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
         case .forwardCard: return "Rewrote card"
         case .raiseCard: return "Raised card"
         case .retryCiJob: return "Retried CI job"
+        case .bossBugLimit: return "Bug filing cap reached"
+        case .linkBossBug: return "Existing bug"
+        case .fileBossBug: return "Filed bug"
+        case .searchBossBugs: return "Searched Boss bugs"
         case .probeLiveWorker: return "Probed worker"
         case .stopWorker: return "Stopped worker"
         case .restartWorker: return "Restarted worker"
@@ -246,6 +262,10 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
         case .forwardCard: return "rectangle.and.pencil.and.ellipsis"
         case .raiseCard: return "questionmark.bubble"
         case .retryCiJob: return "arrow.clockwise"
+        case .bossBugLimit: return "exclamationmark.circle"
+        case .linkBossBug: return "link"
+        case .fileBossBug: return "ladybug"
+        case .searchBossBugs: return "magnifyingglass"
         case .probeLiveWorker: return "bubble.left.and.text.bubble.right"
         case .stopWorker: return "stop.circle"
         case .restartWorker: return "arrow.clockwise"
@@ -260,7 +280,7 @@ enum GatekeeperActionKind: Equatable, Hashable, Sendable {
     /// `write_notes` stay visible in the expanded action list).
     var isHeadlineChip: Bool {
         switch self {
-        case .resolveEvent, .writeNotes:
+        case .resolveEvent, .writeNotes, .searchBossBugs:
             return false
         default:
             return true
@@ -356,6 +376,18 @@ struct GatekeeperEventDetail: Identifiable, Equatable, Hashable, Sendable {
     let actions: [GatekeeperAction]
 
     var id: String { event.id }
+
+    func targetProductID(_ targetID: String) -> String {
+        for action in actions where action.targetID == targetID
+            && (action.actionKind == .fileBossBug || action.actionKind == .linkBossBug) {
+            if let data = action.detailJSON.data(using: .utf8),
+               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let productID = object["product_id"] as? String {
+                return productID
+            }
+        }
+        return event.productID
+    }
 
     /// Deduplicated substantive action chips in chronological order.
     var headlineActionChips: [GatekeeperActionKind] {
@@ -815,7 +847,7 @@ struct GatekeeperActionDetailPresentation: Equatable, Sendable {
                 rewrittenQuestionText: nil,
                 rewrittenExplanation: nil
             )
-        case .createPrerequisite, .createFollowup, .createRevision:
+        case .createPrerequisite, .createFollowup, .createRevision, .fileBossBug, .linkBossBug:
             let input = object["input"] as? [String: Any]
             let name = nonEmpty(input?["name"] as? String) ?? nonEmpty(object["name"] as? String)
             return GatekeeperActionDetailPresentation(

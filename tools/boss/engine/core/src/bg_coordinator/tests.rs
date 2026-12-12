@@ -219,6 +219,13 @@ with tempfile.TemporaryDirectory() as directory:
     def bash(command):
         return permitted({'tool_name': 'Bash', 'tool_input': {'command': command}}, root)
     assert bash('boss task show example')
+    assert bash('boss gatekeeper bug search gk_1')
+    assert bash('boss gatekeeper bug duplicate gk_1 task_existing --reason "Same defect"')
+    assert bash('boss gatekeeper bug file gk_1 --report-file ' + str(root / 'scratch/bug.json'))
+    assert not bash('boss gatekeeper bug file gk_1 --report-file /etc/passwd')
+    assert not bash('boss gatekeeper bug file gk_1 --report-file ' + str(root / 'scratch/escape/bug.json'))
+    assert not bash('boss gatekeeper bug search gk_1 --socket /tmp/other.sock')
+
     assert bash('boss handoff show')
     assert bash('boss coordinator conversation')
     assert bash('boss coordinator conversation --since 4h --limit 20 --grep ci-host --json')
@@ -2224,6 +2231,24 @@ fn system_prompt_embeds_canonical_classification_rules() {
             && environment::CLASSIFICATION_RULES.contains("## Effort estimation"),
         "canonical classification rules must include both axes"
     );
+}
+
+#[test]
+fn background_prompt_quotes_interactive_classification_rules() {
+    let prompt = environment::SYSTEM_PROMPT;
+    for instruction in [
+        "## Reasoning classification",
+        "Never inflate `--effort` to get a stronger model",
+        "## Effort estimation",
+        "### Worked examples",
+        "rule 7 (short desc fallback)",
+        "Engine-minted revisions",
+    ] {
+        assert!(
+            prompt.contains(instruction),
+            "background prompt must quote the interactive classification rules: {instruction}"
+        );
+    }
 }
 
 #[test]

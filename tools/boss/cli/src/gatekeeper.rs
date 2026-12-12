@@ -9,6 +9,11 @@ use clap::{Args, Subcommand, ValueEnum};
 #[derive(Debug, Subcommand)]
 pub(crate) enum GatekeeperCommand {
     Resolve(Box<ResolveArgs>),
+    /// Search open Boss items or file/reference an observed Boss defect (developer mode only).
+    Bug {
+        #[command(subcommand)]
+        command: super::gatekeeper_bug::BugCommand,
+    },
     Digest {
         #[arg(long = "product-id")]
         product: Option<String>,
@@ -440,7 +445,7 @@ pub(crate) async fn run(command: GatekeeperCommand, ctx: &RunContext) -> Result<
             command: NotesCommand::Show
         }
     );
-    let request = match command {
+    let mut request = match command {
         GatekeeperCommand::Resolve(args) => args.request()?,
         GatekeeperCommand::Digest { product, limit } => FrontendRequest::GetGatekeeperDigest {
             product_id: product,
@@ -468,8 +473,16 @@ pub(crate) async fn run(command: GatekeeperCommand, ctx: &RunContext) -> Result<
             body: read_file(&file)?,
         },
         GatekeeperCommand::Followup { command } => command.request()?,
+        GatekeeperCommand::Bug { command } => command.request()?,
     };
     let mut client = connect_for_work(ctx).await?;
+    if let FrontendRequest::GatekeeperBossBug {
+        action: boss_protocol::GatekeeperBugAction::Duplicate { task_id, .. },
+        ..
+    } = &mut request
+    {
+        *task_id = crate::resolve_selector_to_primary_id(&mut client, ctx, task_id, Some("boss".into())).await?;
+    }
     let value = match client.send_request(&request).await.map_err(CliError::internal)? {
         FrontendEvent::GatekeeperEvent { detail } => serde_json::to_value(detail).map_err(CliError::internal)?,
         FrontendEvent::GatekeeperDigest { digest } => {
