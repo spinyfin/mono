@@ -272,7 +272,7 @@ Configured `aquery` of the Darwin `fastbuild` Rustc actions on this checkout (`6
 | `github_tracker` / `github_tracker_test` | present                 | absent          | absent          |
 | `app:app` / `app:app_test`               | present                 | present         | present         |
 
-That is the first-cut structural result: a native-only edit still invalidates app, and no longer invalidates runtime, its fixture, or its unit-test binary. The implementing PR records CI job times against the 30407 reference of about 139 s → 115–130 s; that is not a prediction for the 30812 outlier. The second cut is what removes app from the invalidation set.
+That is the first-cut structural result: a native-only edit still invalidates app, and no longer invalidates runtime, its fixture, or its unit-test binary. The implementing change's own bazel-build-test job (Buildkite [35083](https://buildkite.com/flunge/mono/builds/35083)) finished in 18 minutes 1 second. That job is expected to recompile runtime because it also edits `github_tracker`; it is not the native-only leaf-edit forecast of about 139 s → 115–130 s against [30407](https://buildkite.com/flunge/mono/builds/30407). The second cut is what removes app from the invalidation set.
 
 ## Risks / open questions
 
