@@ -1456,6 +1456,37 @@ pub trait ProgressIdentityStore: Send + Sync {
 }
 
 /// Read tool identity from the supported native hook and stdout dialects.
+pub fn guard_with_call_completion(command: &str, config: &ProgressObservationConfig) -> String {
+    // Preserve the guard's decision verbatim; only add a terminal observation
+    // when it refuses execution, since the provider may never emit a result.
+    let script = r#"
+import json, subprocess, sys
+raw = sys.stdin.buffer.read()
+result = subprocess.run(['/bin/sh', '-c', sys.argv[1]], input=raw, stdout=subprocess.PIPE)
+try:
+    decision = json.loads(result.stdout)
+except (ValueError, UnicodeError):
+    decision = {}
+denied = result.returncode == 2 or decision.get('decision') in ('deny', 'block') or decision.get('hookSpecificOutput', {}).get('permissionDecision') == 'deny'
+if denied:
+    try:
+        event = json.loads(raw)
+        event.update(hook_event_name='PostToolUseFailure', hookEventName='post_tool_use_failure', error='Boss guard denied execution')
+        subprocess.run(['/bin/sh', '-c', sys.argv[2]], input=json.dumps(event).encode(), stdout=subprocess.DEVNULL)
+    except (ValueError, OSError) as error:
+        print('Boss guard terminal observation failed: ' + str(error), file=sys.stderr)
+sys.stdout.buffer.write(result.stdout)
+sys.exit(result.returncode)
+"#;
+    format!(
+        "python3 -c {} {} {}",
+        boss_ssh_transport::shell_quote(script),
+        boss_ssh_transport::shell_quote(command),
+        boss_ssh_transport::shell_quote(&hook_settings::forwarder_command(config)),
+    )
+}
+
+/// Read tool identity from the supported native hook and stdout dialects.
 pub fn hook_tool_call_id(raw: &serde_json::Value) -> Option<String> {
     ["tool_use_id", "toolUseId", "toolCallId"]
         .iter()

@@ -253,14 +253,15 @@ pub fn reduce(host_id: &str, journal_id: &str, row: &SpokeIngressRow) -> Reducti
                 _ => None,
             };
             match worker_event::from_wire(wire) {
-                Ok(decoded) => Reduction::Observations(vec![Observation::Event(EventObservation {
-                    origin: origin(run),
-                    event: decoded.event,
-                    from_subagent: decoded.from_subagent,
-                    tool_call_id: decoded.tool_call_id,
-                    mark,
-                    transcript: None,
-                })]),
+                Ok(decoded) => Reduction::Observations(vec![Observation::Event(
+                    EventObservation::builder()
+                        .origin(origin(run))
+                        .event(decoded.event)
+                        .from_subagent(decoded.from_subagent)
+                        .maybe_tool_call_id(decoded.tool_call_id)
+                        .maybe_mark(mark)
+                        .build(),
+                )]),
                 Err(error) => Reduction::Quarantine(format!("worker event is unreadable: {error}")),
             }
         }

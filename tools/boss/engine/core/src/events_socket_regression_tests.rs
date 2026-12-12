@@ -257,3 +257,55 @@ async fn grok_parallel_hook_ids_reach_the_reducer_and_prevent_a_false_hang() {
         .is_some()
     );
 }
+
+#[tokio::test]
+async fn guard_denial_forwards_a_terminal_call_through_the_real_shim() {
+    let (_dir, db, run) = db_with_started_execution(Some("claude"));
+    let registry = DriverRegistry::default();
+    let workspace = TempDir::new().unwrap();
+    let path = workspace.path().join("guard.sock");
+    let listener = bind_events_socket(&path).unwrap();
+    let config = boss_engine_driver::ProgressObservationConfig {
+        events_socket_path: path,
+        lease_id: "fixture".into(),
+        run_id: run.clone(),
+        workspace_path: workspace.path().into(),
+        forwarder_binary: std::env::var("BOSS_TEST_EVENT_SHIM").unwrap().into(),
+    };
+    let command =
+        boss_engine_driver::guard_with_call_completion(boss_engine_driver::claude::BOSS_LAUNCH_GUARD_COMMAND, &config);
+    let client = tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", &command])
+            .env_remove("BOSS_EVENT_SPOOL")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                serde_json::json!({
+                    "hook_event_name": "PreToolUse", "session_id": "session", "tool_use_id": "denied-call",
+                    "tool_name": "Bash", "tool_input": {"command": "open -a Boss"}
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+        child.wait_with_output().unwrap()
+    });
+    let (stream, _) = listener.accept().await.unwrap();
+    let incoming = handle_connection(stream, &registry, &db).await.unwrap().unwrap();
+    assert_eq!(incoming.run_id.as_deref(), Some(run.as_str()));
+    assert_eq!(incoming.tool_call_id.as_deref(), Some("denied-call"));
+    assert!(matches!(incoming.event, WorkerEvent::PostToolUse { ref session_id, .. } if session_id == "session"));
+    let result = client.await.unwrap();
+    assert!(result.status.success());
+    let decision: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(decision["decision"], "block");
+}

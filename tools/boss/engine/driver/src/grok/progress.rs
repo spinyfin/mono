@@ -40,11 +40,8 @@ use crate::ProgressSessionNormalizer;
 /// directly (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
 /// `Stop`, `Notification`, `SessionEnd`). `StopFailure` and `StopCancelled`
 /// are remapped to `Notification` so failed/cancelled turns still reach cost
-/// capture. The remaining documented names (`post_tool_use_failure`,
-/// `permission_denied`, `subagent_start`, `subagent_stop`, `pre_compact`,
-/// `post_compact`) are included so a canonicalised payload reaches
-/// [`normalize_hook_event`] under its real PascalCase name; they come back as
-/// [`NormalizeError::UnknownEvent`] and are ignored-with-logging.
+/// capture. Failed and denied calls close their matching open call through
+/// `PostToolUse`; subagent and compaction lifecycle hooks remain unknown.
 const EVENT_NAME_MAP: &[(&str, &str)] = &[
     ("session_start", "SessionStart"),
     ("user_prompt_submit", "UserPromptSubmit"),
@@ -263,7 +260,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn session() -> GrokProgressSession {
+    pub(super) fn session() -> GrokProgressSession {
         GrokProgressSession::new()
     }
 
@@ -709,14 +706,7 @@ mod tests {
 
     #[test]
     fn documented_but_unimplemented_events_are_ignored_with_logging_not_rejected() {
-        for wire_name in [
-            "post_tool_use_failure",
-            "permission_denied",
-            "subagent_start",
-            "subagent_stop",
-            "pre_compact",
-            "post_compact",
-        ] {
+        for wire_name in ["subagent_start", "subagent_stop", "pre_compact", "post_compact"] {
             let raw = json!({
                 "hookEventName": wire_name,
                 "sessionId": "s-1",
@@ -778,5 +768,32 @@ mod tests {
             panic!("expected Stop");
         };
         assert_eq!(session_id, "renamed-before-shared-parser");
+    }
+}
+
+#[cfg(test)]
+mod terminal_call_tests {
+    use super::*;
+    #[test]
+    fn failed_and_denied_hooks_preserve_call_identity_and_close_the_call() {
+        for name in ["post_tool_use_failure", "permission_denied"] {
+            let raw = serde_json::json!({"hookEventName": name, "sessionId": "s",
+                "toolCallId": "call", "toolName": "run_terminal_command", "toolInput": {"command": "false"}});
+            let mut session = super::tests::session();
+            assert_eq!(session.tool_call_id(&raw).as_deref(), Some("call"));
+            let WorkerEvent::PostToolUse {
+                session_id,
+                tool_name,
+                tool_input,
+                tool_response,
+            } = session.normalize_progress_event(&raw).unwrap()
+            else {
+                panic!("expected call completion")
+            };
+            assert_eq!(session_id, "s");
+            assert_eq!(tool_name, "Bash");
+            assert_eq!(tool_input["command"], "false");
+            assert_eq!(tool_response["is_error"], true);
+        }
     }
 }

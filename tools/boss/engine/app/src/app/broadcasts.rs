@@ -29,10 +29,32 @@ impl ServerState {
                 }
             };
             let before = previous.clone();
+            // Read before reconciliation creates any new warnings. Existing
+            // warnings survive engine restart and already own their episode's
+            // probe, even though the in-memory snapshot starts empty.
+            let warned_owners = match server
+                .work_db
+                .list_open_attention_items_of_kind(HUNG_WORKER_ATTENTION_KIND)
+            {
+                Ok(warnings) => warnings,
+                Err(error) => {
+                    tracing::warn!(
+                        ?error,
+                        "failed to load hung warnings for probe dedup; probing newly hung workers"
+                    );
+                    Vec::new()
+                }
+            };
             let changed = server.refresh_hung_workers(&mut previous);
             let newly_hung = previous
                 .iter()
                 .filter(|(run, (_, since))| since.is_some() && before.get(*run).is_none_or(|(_, old)| old.is_none()))
+                .filter(|(_, (item, _))| {
+                    let owner = server.work_db.owning_work_item_id(item);
+                    !warned_owners
+                        .iter()
+                        .any(|warning| warning.work_item_id.as_ref() == Some(&owner))
+                })
                 .map(|(run, (item, _))| (run.clone(), item.clone()))
                 .collect::<Vec<_>>();
             (changed, newly_hung)

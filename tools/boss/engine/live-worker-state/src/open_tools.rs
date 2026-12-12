@@ -72,14 +72,16 @@ impl OpenTools {
                 {
                     return;
                 }
-                self.calls.push(OpenCall {
-                    session: session_id.clone(),
-                    id: id.map(str::to_owned),
-                    name: tool_name.clone(),
-                    input: tool_input.clone(),
-                    yielded: false,
-                    seq,
-                });
+                self.calls.push(
+                    OpenCall::builder()
+                        .session(session_id.clone())
+                        .maybe_id(id.map(str::to_owned))
+                        .name(tool_name.clone())
+                        .input(tool_input.clone())
+                        .yielded(false)
+                        .maybe_seq(seq)
+                        .build(),
+                );
             }
             WorkerEvent::PostToolUse {
                 session_id,
@@ -87,6 +89,11 @@ impl OpenTools {
                 tool_input,
                 ..
             } => {
+                // A delayed result cannot close a call the worker started after
+                // emitting it. Identity-bearing results still match by id: that
+                // is the same call, reordered.
+                let started_before_post =
+                    |call: &OpenCall| seq.zip(call.seq).is_none_or(|(post_seq, started)| started <= post_seq);
                 let index = if let Some(id) = id {
                     self.closed.insert((session_id.clone(), id.to_owned()));
                     self.calls
@@ -100,10 +107,14 @@ impl OpenTools {
                                 && call.id.is_none()
                                 && call.name == *tool_name
                                 && call.input == *tool_input
+                                && started_before_post(call)
                         })
                         .or_else(|| {
                             self.calls.iter().position(|call| {
-                                call.session == *session_id && call.id.is_none() && call.name == *tool_name
+                                call.session == *session_id
+                                    && call.id.is_none()
+                                    && call.name == *tool_name
+                                    && started_before_post(call)
                             })
                         })
                 };
@@ -249,6 +260,68 @@ mod tests {
             );
             assert_eq!(reg.semantic_progress_for_slot(1).unwrap().tool_condition, expected);
         }
+    }
+
+    #[test]
+    fn a_failed_call_closes_only_itself_and_a_late_idless_post_closes_its_match() {
+        let reg = LiveWorkerStateRegistry::new();
+        reg.register_spawn(1, "run", "claude", 42, None);
+        apply(&reg, "Bash", "A", 1, false);
+        apply(&reg, "Read", "B", 2, false);
+        apply(&reg, "Bash", "A", 3, true);
+        assert_eq!(reg.get(1).unwrap().current_tool.as_deref(), Some("Read"));
+        assert_eq!(
+            reg.semantic_progress_for_slot(1).unwrap().tool_condition,
+            SemanticToolCondition::InFlight
+        );
+        apply(&reg, "Read", "B", 4, true);
+        assert!(reg.get(1).unwrap().current_tool.is_none());
+
+        let unnamed = LiveWorkerStateRegistry::new();
+        unnamed.register_spawn(1, "run", "claude", 42, None);
+        for (name, seq, post) in [
+            ("Write", 1, false),
+            ("Edit", 2, false),
+            ("Edit", 4, true),
+            ("Write", 3, true),
+        ] {
+            unnamed.apply_tool_hook_event(
+                1,
+                HookOrigin {
+                    ingress_seq: Some(seq),
+                    ..HookOrigin::default()
+                },
+                &tool(name, post),
+                None,
+            );
+        }
+        assert!(unnamed.get(1).unwrap().current_tool.is_none());
+        assert_eq!(
+            unnamed.semantic_progress_for_slot(1).unwrap().tool_condition,
+            SemanticToolCondition::Idle
+        );
+
+        let later = LiveWorkerStateRegistry::new();
+        later.register_spawn(1, "run", "claude", 42, None);
+        later.apply_tool_hook_event(
+            1,
+            HookOrigin {
+                ingress_seq: Some(10),
+                ..HookOrigin::default()
+            },
+            &tool("Bash", false),
+            None,
+        );
+        later.apply_tool_hook_event(
+            1,
+            HookOrigin {
+                ingress_seq: Some(9),
+                ..HookOrigin::default()
+            },
+            &tool("Bash", true),
+            None,
+        );
+        assert_eq!(later.get(1).unwrap().current_tool.as_deref(), Some("Bash"));
     }
 
     #[test]

@@ -1178,3 +1178,107 @@ mod hung_workers {
         assert!(state.live_worker_states_snapshot()[0].hung_since.is_some());
     }
 }
+
+#[tokio::test]
+async fn failed_calls_close_independently_and_silence_can_be_hung() {
+    use boss_engine_driver::{AgentDriver, ProgressFidelity};
+    for terminal in ["PostToolUseFailure", "PermissionDenied"] {
+        let (state, _dir) = test_server_state();
+        let run = spawned_worker(&state);
+        for (name, id, seq, expected) in [
+            ("PreToolUse", "A", 1, SemanticToolCondition::InFlight),
+            ("PreToolUse", "B", 2, SemanticToolCondition::InFlight),
+            (terminal, "A", 3, SemanticToolCondition::InFlight),
+            ("PostToolUse", "B", 4, SemanticToolCondition::Idle),
+        ] {
+            let raw = serde_json::json!({"hook_event_name": name, "session_id": SESSION,
+                "tool_name": "Bash", "tool_input": {}, "tool_use_id": id});
+            let driver = boss_engine_driver::claude::ClaudeDriver;
+            let incoming = boss_engine_runtime::events_socket::IncomingHookEvent::resolve_call(
+                &driver,
+                driver.normalize_progress_event(&raw).unwrap(),
+                Some(run.clone()),
+                None,
+                None,
+                boss_engine_driver::hook_tool_call_id(&raw),
+            )
+            .with_ingress_seq(seq)
+            .with_observed_at_ms(1_000_000);
+            dispatch_worker_event_fanout(&state, &incoming).await;
+            let checkpoint = state.live_worker_states.semantic_progress_for_slot(SLOT).unwrap();
+            assert_eq!(checkpoint.tool_condition, expected);
+            assert_eq!(
+                boss_engine_runtime::hung_worker::hung_since(
+                    &state.live_worker_states.get(SLOT).unwrap(),
+                    Some(&checkpoint),
+                    ProgressFidelity::Rich,
+                    boss_engine_runtime::hung_worker::HungSignals::default(),
+                    2000,
+                )
+                .is_some(),
+                expected == SemanticToolCondition::Idle
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn late_call_completion_repairs_the_durable_checkpoint() {
+    for identified in [true, false] {
+        let (state, _dir) = test_server_state();
+        let run = spawned_worker(&state);
+        for (id, seq, post) in [("A", 1, false), ("B", 2, false), ("B", 4, true), ("A", 3, true)] {
+            let event = if post {
+                WorkerEvent::PostToolUse {
+                    session_id: SESSION.into(),
+                    tool_name: id.into(),
+                    tool_input: serde_json::Value::Null,
+                    tool_response: serde_json::Value::Null,
+                }
+            } else {
+                WorkerEvent::PreToolUse {
+                    session_id: SESSION.into(),
+                    tool_name: id.into(),
+                    tool_input: serde_json::Value::Null,
+                }
+            };
+            let incoming = boss_engine_runtime::events_socket::IncomingHookEvent::resolve_call(
+                &boss_engine_driver::claude::ClaudeDriver,
+                event,
+                Some(run.clone()),
+                None,
+                None,
+                identified.then(|| id.to_owned()),
+            )
+            .with_ingress_seq(seq);
+            dispatch_worker_event_fanout(&state, &incoming).await;
+        }
+        let checkpoint = state
+            .work_db
+            .get_run_semantic_progress_checkpoint(&run)
+            .unwrap()
+            .unwrap();
+        assert_eq!(checkpoint.tool_condition, SemanticToolCondition::Idle);
+        let restored = boss_engine_live_worker_state::LiveWorkerStateRegistry::new();
+        restored.register_readoption(
+            SLOT,
+            &run,
+            "claude",
+            0,
+            None,
+            false,
+            boss_engine_live_worker_state::LiveSpawnRouting::none(),
+            boss_engine_live_worker_state::ReadoptionEvidence::LiveShellPid,
+        );
+        restored.seed_semantic_progress(SLOT, &checkpoint);
+        assert_eq!(restored.semantic_progress_for_slot(SLOT), Some(checkpoint));
+        // Engine restart builds a new slot, then seeds the durable checkpoint.
+        // Display timestamps stay unset on purpose: last_event_at is also
+        // written by engine inference, so copying the checkpoint onto it would
+        // let a synthesized stamp masquerade as driver progress. Hung detection
+        // reads the checkpoint, not those display fields.
+        let display = restored.get(SLOT).unwrap();
+        assert!(display.last_event_at.is_none());
+        assert!(display.last_tool_ended_at.is_none());
+    }
+}

@@ -246,17 +246,21 @@ impl LiveWorkerStateRegistry {
                 }
                 // Parallel boundaries are deltas, not snapshots. A newer sibling
                 // hook does not supersede this call's start or completion.
-                if call_id.is_some()
+                if (call_id.is_some() || matches!(event, WorkerEvent::PostToolUse { .. }))
                     && meta.last_stop_seq.is_none_or(|stop| ingress_seq > stop)
                     && matches!(event, WorkerEvent::PreToolUse { .. } | WorkerEvent::PostToolUse { .. })
                 {
+                    let before_tool = state.current_tool.clone();
+                    let before_condition = meta.semantic_tool_condition;
                     meta.open_tools.apply(event, call_id, origin.ingress_seq);
                     state.current_tool = meta.open_tools.current_tool();
                     meta.semantic_tool_condition = meta
                         .open_tools
                         .condition()
                         .unwrap_or(super::semantic_progress::SemanticToolCondition::Idle);
-                    repaired = true;
+                    if state.current_tool != before_tool || meta.semantic_tool_condition != before_condition {
+                        repaired = true;
+                    }
                 }
                 if repaired && matches!(state.activity, WorkerActivity::Idle | WorkerActivity::WaitingForInput) {
                     settle_slot(state, meta, state.activity, snapshot);
