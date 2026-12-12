@@ -74,7 +74,7 @@ pub(crate) async fn assess_review_fix_comparison(
     reviewer: &dyn SemanticReviewer,
 ) -> Result<Decision, TransientFailure> {
     if let Some(decision) = classify_deterministic(comparison, context) {
-        return Ok(decision);
+        return Ok(crate::binary::record_changes(decision, comparison));
     }
     let changed_files = review_fix_changed_files(comparison);
     let payload = ReviewFixPayload {
@@ -92,6 +92,7 @@ pub(crate) async fn assess_review_fix_comparison(
         ComparisonKind::ReviewFix,
     )
     .await
+    .map(|decision| crate::binary::record_changes(decision, comparison))
 }
 
 fn review_fix_authored_files(comparison: &RangeDiff, files: &[crate::source::FilePatch]) -> Vec<AuthoredFile> {
@@ -119,7 +120,7 @@ pub(crate) fn classify_deterministic(comparison: &RangeDiff, context: &ReviewFix
         .files
         .iter()
         .chain(&comparison.after.files)
-        .filter(|file| file.blob_sha.is_some() || file.status == "changed")
+        .filter(|file| (file.evidence.blob_sha.is_some() && file.evidence.binary.is_none()) || file.status == "changed")
         .map(|file| file.path.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -127,7 +128,7 @@ pub(crate) fn classify_deterministic(comparison: &RangeDiff, context: &ReviewFix
     if !unclassifiable_files.is_empty() {
         return Some(structured_rejection(
             "The review fix includes patchless or mode-changed files that cannot be classified automatically.",
-            "Patchless, binary, or file-mode changes lack complete content evidence and require your review.",
+            "Patchless or file-mode changes lack complete content evidence and require your review.",
             unclassifiable_files
                 .into_iter()
                 .map(|file| MergeRepairReviewItem {
@@ -382,8 +383,9 @@ fn structured_rejection(summary: &str, primary_concern: &str, items: Vec<MergeRe
 }
 
 pub(crate) fn review_fix_prompt(serialized: &str) -> String {
+    let binary_policy = crate::prompts::BINARY_POLICY;
     format!(
-        "Decide whether an automatic PR review-finding fix is minor enough to continue a human's \
+        "{binary_policy}Decide whether an automatic PR review-finding fix is minor enough to continue a human's \
 existing merge request without asking them to re-approve.\n\
 The human requested to merge original_pr_change. Automated PR review then raised finding_summaries \
 targeting finding_files, and an automatic revision produced review_fix_result. Each side is the \
@@ -767,7 +769,7 @@ mod tests {
             previous_path: None,
             status: status.into(),
             patch: patch.into(),
-            blob_sha: None,
+            evidence: crate::source::FileEvidence::default(),
         }
     }
 

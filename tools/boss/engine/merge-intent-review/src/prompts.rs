@@ -1,3 +1,7 @@
+pub(super) const BINARY_POLICY: &str = "Files with binary metadata are binary changes and intentionally have no text patch. \
+An unchanged binary blob SHA preserves the approved asset; its lack of text is not a reason \
+to require renewed approval. Consider changed binary blob identities alongside the other changes.\n";
+
 const LEGACY_POLICY: &str = "Return equivalent only when the approved behavior is preserved: mechanical merges \
 of adjacent edits, moves or renames adapting to main, formatting/lint repairs, \
 test-only repairs that preserve coverage and assertions, or structural reconciliation \
@@ -37,7 +41,7 @@ these two patches as a range-diff: judge only changes to the PR's contribution. 
 new code appearing in context or reconciled signatures is not a new feature of the PR.\n\
 JSON keys: original_pr_change is what the original PR did; conflict_fix_result is what \
 the automatic repair produced. Describe them in those plain terms.\n\
-{policy}Name the changed behavior, not merely that files or SHAs changed. Review all files.\n\
+{policy}{BINARY_POLICY}Name the changed behavior, not merely that files or SHAs changed. Review all files.\n\
 Write a plain-language one-sentence verdict (at most 180 characters, no lists, no colon or semicolon, no before patch or after patch jargon). Sentence punctuation followed by whitespace ends a sentence unless inside backticks; dots within paths or versions do not. \
 Say the conflict fix or before/after the fix, never use patch-comparison jargon. \
 List each affected file as its own item with file (an exact path from the PR), \

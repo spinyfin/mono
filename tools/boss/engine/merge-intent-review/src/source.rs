@@ -47,7 +47,20 @@ pub struct FilePatch {
     pub previous_path: Option<String>,
     pub status: String,
     pub patch: String,
+    #[serde(flatten)]
+    pub evidence: FileEvidence,
+}
+
+/// Content identity and classification for files without a text patch.
+#[derive(Debug, Default, Serialize, PartialEq, Eq)]
+pub struct FileEvidence {
     pub blob_sha: Option<String>,
+    pub binary: Option<BinaryChange>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BinaryChange {
+    pub size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -116,7 +129,18 @@ pub(super) async fn load_using(
     // own merge base, including across force-pushed rebases.
     let before = fetcher.compare(repository, base, heads[0]).await?;
     let after = fetcher.compare(repository, base, heads[1]).await?;
-    assemble(&metadata, approved, repaired, &before, &after)
+    let mut before_raw = parse_raw_diff(&before, approved)?;
+    let mut after_raw = parse_raw_diff(&after, repaired)?;
+    if after_raw.entries.len() as u64 != metadata.changed_files {
+        return Err(SourceError::incomplete("incomplete repaired PR inventory"));
+    }
+    let missing = collect_missing_text_patch_paths(&before_raw, &after_raw);
+    populate_missing_patches_from_diff(fetcher, repository, &mut before_raw, &missing, false).await?;
+    populate_missing_patches_from_diff(fetcher, repository, &mut after_raw, &missing, false).await?;
+    Ok(RangeDiff::new(
+        finalize_raw_diff(before_raw)?,
+        finalize_raw_diff(after_raw)?,
+    ))
 }
 
 pub(super) async fn load_verified(
@@ -175,8 +199,8 @@ pub(super) async fn load_verified(
 
     let fallback_paths = collect_missing_text_patch_paths(&before_raw, &after_raw);
     if !fallback_paths.is_empty() {
-        populate_missing_patches_from_diff(fetcher, repository, &mut before_raw, &fallback_paths).await?;
-        populate_missing_patches_from_diff(fetcher, repository, &mut after_raw, &fallback_paths).await?;
+        populate_missing_patches_from_diff(fetcher, repository, &mut before_raw, &fallback_paths, true).await?;
+        populate_missing_patches_from_diff(fetcher, repository, &mut after_raw, &fallback_paths, true).await?;
     }
 
     Ok(RangeDiff {
@@ -221,7 +245,7 @@ pub(super) async fn load_current_main(
     });
     let missing = collect_missing_text_patch_paths(&raw, &raw);
     if !missing.is_empty() {
-        populate_missing_patches_from_diff(fetcher, repository, &mut raw, &missing).await?;
+        populate_missing_patches_from_diff(fetcher, repository, &mut raw, &missing, true).await?;
     }
     comparison.current_main = Some(finalize_raw_diff(raw)?);
     Ok(())
@@ -240,6 +264,7 @@ pub(super) fn comparison_endpoints<'a>(
     Ok((&metadata.base_repository, &metadata.base_sha, [approved, repaired]))
 }
 
+#[cfg(test)]
 pub(super) fn assemble(
     metadata: &boss_github::pr_files::PrComparisonMetadata,
     approved: &str,
@@ -296,6 +321,8 @@ pub(super) fn classify_fetch_error(detail: &str) -> SourceError {
 struct RawEntry {
     file: boss_github::pr_files::PrFileInventoryEntry,
     blob_sha: Option<String>,
+    binary: Option<BinaryChange>,
+    size_bytes: Option<u64>,
 }
 
 struct RawDiff {
@@ -331,7 +358,11 @@ fn parse_raw_diff(value: &Value, head: &str) -> Result<RawDiff, SourceError> {
         {
             return Err(SourceError::incomplete("rename has no previous filename"));
         }
-        let blob_sha = if file.patch.is_none() {
+        let metadata = files
+            .iter()
+            .find(|entry| entry["filename"].as_str() == Some(&file.filename));
+        let is_binary = metadata.is_some_and(|entry| entry["binary"].as_bool() == Some(true));
+        let blob_sha = if file.patch.is_none() || is_binary {
             Some(
                 files
                     .iter()
@@ -344,7 +375,14 @@ fn parse_raw_diff(value: &Value, head: &str) -> Result<RawDiff, SourceError> {
         } else {
             None
         };
-        entries.push(RawEntry { file, blob_sha });
+        let size_bytes = metadata.and_then(|entry| entry["size"].as_u64());
+        let binary = is_binary.then_some(BinaryChange { size_bytes });
+        entries.push(RawEntry {
+            file,
+            blob_sha,
+            binary,
+            size_bytes,
+        });
     }
     Ok(RawDiff {
         merge_base: merge_base.into(),
@@ -362,6 +400,7 @@ fn finalize_raw_diff(raw: RawDiff) -> Result<PrDiff, SourceError> {
             positioned_patches.insert(file.filename.clone(), patch.clone());
         }
         let patch = match file.patch {
+            _ if entry.binary.is_some() => String::new(),
             None if file.status == "renamed" && file.additions == 0 && file.deletions == 0 => String::new(),
             Some(patch) => boss_engine_unified_patch::normalize(
                 &patch,
@@ -383,7 +422,10 @@ fn finalize_raw_diff(raw: RawDiff) -> Result<PrDiff, SourceError> {
             previous_path: file.previous_filename,
             status: file.status,
             patch,
-            blob_sha: entry.blob_sha,
+            evidence: FileEvidence {
+                blob_sha: entry.blob_sha,
+                binary: entry.binary,
+            },
         });
     }
     patches.sort_by(|a, b| a.path.cmp(&b.path));
@@ -395,6 +437,7 @@ fn finalize_raw_diff(raw: RawDiff) -> Result<PrDiff, SourceError> {
     })
 }
 
+#[cfg(test)]
 pub(super) fn parse_diff(value: &Value, head: &str) -> Result<PrDiff, SourceError> {
     finalize_raw_diff(parse_raw_diff(value, head)?)
 }
@@ -558,11 +601,7 @@ fn collect_missing_text_patch_paths(before: &RawDiff, after: &RawDiff) -> BTreeS
         .entries
         .iter()
         .chain(&after.entries)
-        .filter(|entry| {
-            entry.file.patch.is_none()
-                && !(entry.file.status == "renamed" && entry.file.additions == 0 && entry.file.deletions == 0)
-                && (entry.file.additions > 0 || entry.file.deletions > 0)
-        })
+        .filter(|entry| entry.binary.is_none() && entry.file.patch.is_none())
         .map(|entry| entry.file.filename.clone())
         .collect()
 }
@@ -572,6 +611,7 @@ async fn populate_missing_patches_from_diff(
     repository: &str,
     raw: &mut RawDiff,
     fallback_paths: &BTreeSet<String>,
+    recover_text: bool,
 ) -> Result<(), SourceError> {
     if !raw
         .entries
@@ -580,7 +620,22 @@ async fn populate_missing_patches_from_diff(
     {
         return Ok(());
     }
-    let diff_text = fetcher.compare_diff(repository, &raw.merge_base, &raw.head).await?;
+    let diff_text = match fetcher.compare_diff(repository, &raw.merge_base, &raw.head).await {
+        Ok(diff) => diff,
+        // Preserve the existing patchless-rename hold when GitHub cannot supply
+        // a diff. A binary rename is accepted only with positive binary evidence.
+        Err(SourceError::Incomplete(_))
+            if !recover_text
+                || raw.entries.iter().all(|entry| {
+                    entry.file.patch.is_some()
+                        || entry.binary.is_some()
+                        || (entry.file.status == "renamed" && entry.file.additions == 0 && entry.file.deletions == 0)
+                }) =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
     let parsed = crate::diff_text::parse_unified_diff(&diff_text)?;
     for entry in &mut raw.entries {
         if !fallback_paths.contains(&entry.file.filename) {
@@ -595,7 +650,13 @@ async fn populate_missing_patches_from_diff(
                 entry.file.filename
             )));
         }
-        if !section.is_binary
+        if section.is_binary {
+            entry.binary = Some(BinaryChange {
+                size_bytes: entry.size_bytes,
+            });
+        }
+        if recover_text
+            && !section.is_binary
             && let Some(patch) = &section.patch
         {
             entry.file.patch = Some(patch.clone());

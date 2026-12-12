@@ -126,7 +126,7 @@ pub(super) fn accounts_for_dropped_changes(comparison: &RangeDiff) -> bool {
         };
         if !matches!(upstream.status.as_str(), "modified" | "removed")
             || upstream.previous_path.is_some()
-            || upstream.blob_sha.is_some()
+            || upstream.evidence.blob_sha.is_some()
         {
             return false;
         }
