@@ -580,13 +580,20 @@ fn verdict_metric_uses_finished_family_totals_except_for_post_merge_stages() {
         ExperimentPrimaryMetric::TokensPerRun
     );
 
-    let revision_gate = experiment_spec("revision_gate_bar").expect("registered experiment");
+    // Metric selection depends on the stage, not the lifetime of a registered experiment.
+    let revision_focus = ExperimentFocus {
+        primary_stage: "review_finding_revision",
+        ..COORD_ALPHA.focus
+    };
     assert_eq!(
-        revision_gate.focus.primary_metric(),
+        revision_focus.primary_metric(),
         ExperimentPrimaryMetric::TokensPerFinishedFamily
     );
-    let post_merge = experiment_spec("post_merge_review_sonnet").expect("registered experiment");
-    assert_eq!(post_merge.focus.primary_metric(), ExperimentPrimaryMetric::TokensPerRun);
+    let post_merge_focus = ExperimentFocus {
+        primary_stage: "post_merge_review",
+        ..COORD_ALPHA.focus
+    };
+    assert_eq!(post_merge_focus.primary_metric(), ExperimentPrimaryMetric::TokensPerRun);
 }
 
 const COORD_ALPHA: ExperimentSpec = ExperimentSpec {
