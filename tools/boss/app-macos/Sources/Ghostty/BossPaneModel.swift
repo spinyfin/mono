@@ -643,7 +643,11 @@ private func bossSystemPrompt(directDeveloperMode: Bool) -> String {
     - **Recovery fires only on an unambiguous durable pointer** the system itself wrote (e.g. an engine-set `pr_url`). Restart fresh on doubt. Name-match heuristics and "looks like" resume are out of scope.
 
     """
+        // Multi-line literals drop the newline before the closing delimiter,
+        // so the blank-line separators around the shared block are explicit.
+        + "\n"
         + classification
+        + "\n"
         + """
 
     ## Worker effort escalation
