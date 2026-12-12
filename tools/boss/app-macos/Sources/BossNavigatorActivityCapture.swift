@@ -48,7 +48,7 @@ enum BossNavigatorActivityCapture {
                               activities: [["execution_id": "execution", "task_id": "root", "run_id": "run"]],
                               commands: [["kind": "park", "task_id": "root"],
                                          ["kind": "edit_brief", "task_id": "root"]])]
-            live = [liveState(runId: "run", activity: .working)]
+            live = [liveState(runId: "execution", activity: .working)]
         case "backlog":
             let blocked = prereqTask(product: product)
             var root = rootTask(product: product, section: "backlog",
@@ -111,7 +111,7 @@ enum BossNavigatorActivityCapture {
             var ask = NavigatorTestFixtureAsk.revision(product: product)
             ask.description = "Repair keyboard routing after the review findings."
             tasks = [revised, ask]
-            live = [liveState(runId: "run-2", activity: .working, workItemId: "revision")]
+            live = [liveState(runId: "execution-2", activity: .working, workItemId: "revision")]
         default:
             fputs("unknown navigator activity capture state: \(state)\n", stderr)
             exit(1)

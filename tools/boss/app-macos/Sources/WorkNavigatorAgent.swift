@@ -6,6 +6,10 @@ import SwiftUI
 struct WorkNavigatorAgent: View {
     let context: NavigatorDetailContext
     var workspace: WorkersWorkspaceModel?
+    /// Overridable so tests can exercise the real timeout without waiting for
+    /// the production bound.
+    var connectingTimeout: Duration = NavigatorAgentState.connectingTimeout
+    @State private var timedOutConnectionKey: String?
     private var model: ChatViewModel { context.model }
     private var root: WorkTask { context.root }
     private var projection: NavigatorRoot? { root.navigator?.root }
@@ -22,6 +26,16 @@ struct WorkNavigatorAgent: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .accessibilityIdentifier("navigator-agent")
+        .task(id: connectingTimeoutKey) {
+            // A different execution (or a worker appearing) starts a fresh
+            // attempt. Clearing first also prevents a previous execution's
+            // timeout from leaking into this one.
+            timedOutConnectionKey = nil
+            guard let connectingTimeoutKey else { return }
+            do { try await Task.sleep(for: connectingTimeout) } catch { return }
+            guard !Task.isCancelled else { return }
+            timedOutConnectionKey = connectingTimeoutKey
+        }
     }
 
     // MARK: State
@@ -33,14 +47,14 @@ struct WorkNavigatorAgent: View {
     private var activity: WorkNavigatorActivity { WorkNavigatorActivity(context: context) }
     var variant: NavigatorActivityVariant { activity.variant }
 
-    var inputs: NavigatorAgentInputs {
+    private var baseInputs: NavigatorAgentInputs {
         let failed = activity.variant == .failed
         var inputs = NavigatorAgentInputs()
         inputs.selected = selected
         inputs.selectedIsListed = selected.map { chosen in
             liveActivities.contains { $0.executionId == chosen.executionId }
         } ?? false
-        inputs.worker = selected.flatMap { model.liveWorkerStates.byRunID[$0.runId ?? $0.executionId]?.activity }
+        inputs.worker = selected.flatMap { model.liveWorkerStates.byRunID[$0.executionId]?.activity }
         inputs.starting = projection?.reason.wait?.kind == "starting"
         inputs.failedWait = failed
         inputs.failureSummary = failed ? activity.failureText : nil
@@ -50,6 +64,25 @@ struct WorkNavigatorAgent: View {
             inputs.lastRunFailed = WorkNavigatorActivity.isFailedStatus(last.status)
         }
         return inputs
+    }
+
+    var inputs: NavigatorAgentInputs {
+        var inputs = baseInputs
+        inputs.connectingTimedOut = timedOutConnectionKey != nil
+            && timedOutConnectionKey == inputs.selected?.executionId
+            && inputs.selectedIsListed && inputs.worker == nil
+            && !inputs.starting && !inputs.failedWait
+        return inputs
+    }
+
+    /// Identifies a connecting attempt for the timeout task. It deliberately
+    /// ignores `connectingTimedOut`, so crossing the deadline does not restart
+    /// the task; it changes only when the execution or its evidence changes.
+    private var connectingTimeoutKey: String? {
+        let inputs = baseInputs
+        guard let selected = inputs.selected, inputs.selectedIsListed,
+              inputs.worker == nil, !inputs.starting, !inputs.failedWait else { return nil }
+        return selected.executionId
     }
 
     var state: NavigatorAgentState { NavigatorAgentState.resolve(inputs) }
@@ -85,6 +118,9 @@ struct WorkNavigatorAgent: View {
         case .connecting:
             NavigatorAgentNotice(headline: "Connecting to the agent pane…", systemImage: "terminal",
                                  detail: nil, transcript: nil)
+        case .unavailable(let reason):
+            NavigatorAgentNotice(headline: "Agent pane unavailable", systemImage: "exclamationmark.triangle",
+                                 detail: reason, transcript: nil)
         case .ended(let transcript):
             NavigatorAgentNotice(headline: "The last run has ended.", systemImage: "stop.circle",
                                  detail: nil, transcript: transcript)
@@ -134,7 +170,7 @@ struct WorkNavigatorAgent: View {
     /// Host label when the selected run's worker lives on another machine.
     /// Remote workers have no local terminal, so no viewer attach applies.
     func remoteHost(for activity: NavigatorActivity) -> String? {
-        guard let live = model.liveWorkerStates.byRunID[activity.runId ?? activity.executionId],
+        guard let live = model.liveWorkerStates.byRunID[activity.executionId],
               live.isSpokeHosted else { return nil }
         return live.hostId ?? "remote host"
     }
@@ -145,8 +181,8 @@ struct WorkNavigatorAgent: View {
         guard let selected, liveActivities.contains(where: { $0.executionId == selected.executionId }) else {
             return false
         }
-        let runId = selected.runId ?? selected.executionId
-        guard let live = model.liveWorkerStates.byRunID[runId] else { return false }
+        let executionId = selected.executionId
+        guard let live = model.liveWorkerStates.byRunID[executionId] else { return false }
         switch live.activity {
         case .spawning, .working, .waitingForInput, .waitingOnWork, .waitOverdue, .idle: return true
         case .errored, .terminated: return false
@@ -197,7 +233,7 @@ struct WorkNavigatorAgent: View {
     /// terminated/errored by the live worker state.
     var selectedRunEnded: Bool {
         if selectedExecutionEnded { return true }
-        guard let selected, let live = model.liveWorkerStates.byRunID[selected.runId ?? selected.executionId] else {
+        guard let selected, let live = model.liveWorkerStates.byRunID[selected.executionId] else {
             return false
         }
         switch live.activity {
@@ -218,7 +254,7 @@ struct WorkNavigatorAgent: View {
 
     private func activityLabel(_ activity: NavigatorActivity) -> String {
         let taskName = model.task(withID: activity.taskId)?.name ?? activity.taskId
-        let live = model.liveWorkerStates.byRunID[activity.runId ?? activity.executionId]
+        let live = model.liveWorkerStates.byRunID[activity.executionId]
         if let name = live?.displayName {
             return "\(taskName) · \(name)"
         }
@@ -309,7 +345,7 @@ struct WorkNavigatorTerminalSlot: View {
     }
 
     @State private var attachOwner = UUID().uuidString
-    var runId: String { selected.runId ?? selected.executionId }
+    var runId: String { selected.executionId }
     var session: TerminalPaneSession? { workspace.viewer(forRunId: runId)?.session }
 
     var presentation: Presentation { presentation(for: session) }
@@ -406,7 +442,7 @@ struct NavigatorSlotSessionContent: View {
 struct WorkNavigatorRemotePane: View {
     @ObservedObject var model: RemotePaneViewerModel
     let selected: NavigatorActivity
-    var runId: String { selected.runId ?? selected.executionId }
+    var runId: String { selected.executionId }
     @State private var watchOwner = UUID().uuidString
     @Environment(\.openWindow) private var openWindow
     let host: String

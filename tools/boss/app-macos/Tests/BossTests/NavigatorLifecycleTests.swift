@@ -6,7 +6,7 @@ import XCTest
 @MainActor
 final class NavigatorLifecycleTests: XCTestCase {
     private func activity(_ execution: String = "attempt-a", task: String = "root") -> NavigatorActivity {
-        NavigatorActivity(executionId: execution, taskId: task, runId: execution)
+        NavigatorActivity(executionId: execution, taskId: task, runId: "run_\(execution)")
     }
 
     private func root(current: String? = nil, activities: [NavigatorActivity] = []) -> WorkTask {
