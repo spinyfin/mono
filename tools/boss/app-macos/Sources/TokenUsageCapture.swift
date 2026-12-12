@@ -56,6 +56,10 @@ enum TokenUsageCapture {
             exit(1)
         }
         let captureScene = Self.scene
+        if captureScene == .topRuns, CommandLine.arguments.contains("--capture-unmeasured") {
+            TokenUsageTopRunsCapture.schedule(to: path, after: delay)
+            return
+        }
         if captureScene == .experimentsLoading {
             scheduleExperimentLoading(to: path, after: delay)
             return

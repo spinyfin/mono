@@ -1213,7 +1213,7 @@ impl ConversationReducer {
         // Spike finding: compaction arrives as a tool call carrying
         // `_meta.jetbrains.air.contextCompaction` (or `toolName: "compact"`),
         // not as one of the schema's compaction update kinds.
-        if is_compaction_tool_call(tool_name.as_deref(), meta)
+        if is_compaction_tool_call(raw_update)
             && parent_tool_call_id.is_none()
             && raw_update.pointer("/_meta/boss/agentSessionId").is_none()
         {
@@ -1393,7 +1393,7 @@ impl ConversationReducer {
         if parent_tool_call_id.is_none() && raw_update.pointer("/_meta/boss/agentSessionId").is_none() {
             self.flush_streams(record.seq, delta);
         }
-        if is_compaction_tool_call(tool_name.as_deref(), meta)
+        if is_compaction_tool_call(raw_update)
             && parent_tool_call_id.is_none()
             && raw_update.pointer("/_meta/boss/agentSessionId").is_none()
         {
@@ -1509,7 +1509,10 @@ impl ConversationReducer {
             .maybe_cost_currency(usage.cost.as_ref().map(|cost| self.redactor.redact_str(&cost.currency)))
             .maybe_model(model)
             .build();
-        self.state.usage = Some(summary.clone());
+        // A result can carry spending metadata before any context reading exists.
+        if meta.get("dev.spinyfin.boss/contextKnown").and_then(Value::as_bool) != Some(false) {
+            self.state.usage = Some(summary.clone());
+        }
 
         if let Some(source) = meta.get("_claude/origin") {
             let origin_kind = source.get("kind").and_then(Value::as_str).unwrap_or("unknown");
@@ -1551,7 +1554,10 @@ impl ConversationReducer {
         // Do not split an active streaming message/thought with a Usage item,
         // and keep `items` monotonically ordered by creation `seq`.
         let is_streaming = self.items.streaming.message.is_some() || self.items.streaming.thought.is_some();
-        if !is_streaming && (summary.size > 0 || summary.used > 0) {
+        if !is_streaming
+            && (summary.size > 0 || summary.used > 0)
+            && meta.get("dev.spinyfin.boss/contextKnown").and_then(Value::as_bool) != Some(false)
+        {
             let item_id = format!("usage-{}", record.seq);
             self.insert_item(CoordinatorChatItem {
                 id: item_id.clone(),
@@ -1956,9 +1962,13 @@ fn extract_tool_output(content: &[ToolCallContent], raw_output: Option<&Value>) 
     Some(text)
 }
 
-fn is_compaction_tool_call(tool_name: Option<&str>, meta: &Value) -> bool {
-    meta.pointer("/jetbrains/air/contextCompaction").is_some()
-        || tool_name.is_some_and(|name| name.eq_ignore_ascii_case("compact"))
+/// Recognizes adapter compaction calls and orphan updates using their raw metadata.
+pub fn is_compaction_tool_call(update: &Value) -> bool {
+    update.pointer("/_meta/jetbrains/air/contextCompaction").is_some()
+        || update["name"]
+            .as_str()
+            .or_else(|| update.pointer("/_meta/claudeCode/toolName").and_then(Value::as_str))
+            .is_some_and(|name| name.eq_ignore_ascii_case("compact"))
 }
 
 fn build_compaction_notice(

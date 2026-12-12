@@ -383,7 +383,7 @@ diff --git a/package.json b/package.json
      "access": "public"
    },
 -  "version": "0.110.0",
-+  "version": "0.110.0-boss.3",
++  "version": "0.110.0-boss.4",
    "description": "An ACP-compatible coding agent powered by the Claude Agent SDK (TypeScript)",
    "main": "dist/lib.js",
    "types": "dist/lib.d.ts",

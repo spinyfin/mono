@@ -110,13 +110,6 @@ extension TokenUsageFormatter {
                 .joined(separator: ", ")
             notes.append(kinds.isEmpty ? sentence : "\(sentence) (\(kinds))")
         }
-        for coordinator in report.unmeasuredCoordinator {
-            var sentence = "\(coordinator.label) (\(coordinator.status)): usage unknown, not ranked"
-            if let reason = coordinator.reason, !reason.isEmpty {
-                sentence += " — \(reason)"
-            }
-            notes.append(sentence)
-        }
         if report.excludedCreditBilledCount > 0 {
             let sentence = report.excludedCreditBilledCount == 1
                 ? "1 credit-billed run in this range is left out of token ranking (not scored as zero tokens)."

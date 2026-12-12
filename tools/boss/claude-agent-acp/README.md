@@ -1,6 +1,6 @@
 # Bundled Claude ACP adapter
 
-Boss ships `0.110.0-boss.3`, a maintained patch of upstream
+Boss ships `0.110.0-boss.4`, a maintained patch of upstream
 `agentclientprotocol/claude-agent-acp` v0.110.0. Boss maintains this patch
 to expose authoritative native subagent launch modes, API retry activity,
 verified session context limits, subagent lifecycle durations, and correct
@@ -155,6 +155,13 @@ keep their loaded adapter until the session is reset. After updating Boss, choos
 it automatically.
 
 ## Agent lifecycle timing
+
+`lifecycle.patch` also reports per-result SDK `modelUsage` increments and the result UUID
+in `usage_update._meta["dev.spinyfin.boss/modelUsage"]`. Every result reports it,
+including autonomous turns and results without assistant output. Increments are
+derived before journalling, and omitted classes remain absent. Boss journals these
+updates and persists identified increments for background coordinator accounting;
+the context-window `used` field is never treated as billed usage.
 
 `lifecycle.patch` forwards the SDK's `task_notification.usage.duration_ms` as
 `subagent_state_update.durationMs`. A terminal `task_updated` can arrive first;

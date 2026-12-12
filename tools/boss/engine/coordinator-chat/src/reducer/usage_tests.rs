@@ -169,3 +169,23 @@ fn stock_adapter_without_capability_keeps_limit_kind_none() {
     assert_eq!(usage.size, 1_000_000);
     assert_eq!(usage.limit_kind, None);
 }
+
+#[test]
+fn result_without_context_does_not_replace_last_reading() {
+    let mut reducer = ConversationReducer::new(CredentialRedactor::none());
+    for (seq, used, known) in [(1, 120, true), (2, 0, false)] {
+        reducer.apply_record(&wire(
+            seq,
+            Direction::FromAgent,
+            json!({
+                "jsonrpc":"2.0", "method":"session/update", "params":{
+                    "sessionId":"s", "update":{"sessionUpdate":"usage_update",
+                    "used":used, "size":1000,
+                    "_meta":{"dev.spinyfin.boss/contextKnown":known}}
+                }
+            }),
+        ));
+    }
+    assert_eq!(reducer.state.usage.as_ref().unwrap().used, 120);
+    assert_eq!(reducer.items.items.len(), 1);
+}
