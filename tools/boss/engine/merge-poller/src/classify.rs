@@ -288,25 +288,18 @@ pub(crate) struct CiClassification {
     pub outstanding_names: Vec<String>,
 }
 
-pub(crate) fn classify_ci_full(leaves: &[serde_json::Value], combined_state: Option<&str>) -> CiClassification {
+pub(crate) fn latest_check_leaves(
+    leaves: &[serde_json::Value],
+) -> std::collections::BTreeMap<String, &serde_json::Value> {
     use std::collections::BTreeMap;
 
     // A historical failure can follow a newer success in the API array.
     // Prefer run timestamps; retain array order only for undated legacy data.
     let mut by_name: BTreeMap<String, &serde_json::Value> = BTreeMap::new();
     for leaf in leaves {
-        // `isRequired` defaults to `true` when missing; only filter
-        // out the explicit `false`.
-        let required = leaf.get("isRequired").and_then(|v| v.as_bool()).unwrap_or(true);
-        if !required {
-            continue;
-        }
         let Some(name) = leaf_check_name(leaf) else {
             continue;
         };
-        if name.starts_with(TRUNK_QUEUE_CHECK_NAME_PREFIX) {
-            continue;
-        }
         if by_name.get(name).is_none_or(|old| {
             let new_time = leaf_timestamp(leaf);
             let old_time = leaf_timestamp(old);
@@ -320,10 +313,19 @@ pub(crate) fn classify_ci_full(leaves: &[serde_json::Value], combined_state: Opt
         }
     }
 
+    by_name
+}
+
+pub(crate) fn classify_ci_full(leaves: &[serde_json::Value], combined_state: Option<&str>) -> CiClassification {
     let mut failures: Vec<RequiredCheckFailure> = Vec::new();
     let mut outstanding_names: Vec<String> = Vec::new();
     let mut any_in_flight = false;
-    for (name, leaf) in by_name {
+    for (name, leaf) in latest_check_leaves(leaves) {
+        if leaf.get("isRequired").and_then(|v| v.as_bool()) == Some(false)
+            || name.starts_with(TRUNK_QUEUE_CHECK_NAME_PREFIX)
+        {
+            continue;
+        }
         match normalize_leaf(leaf) {
             LeafVerdict::Pass => {}
             LeafVerdict::InFlight => {

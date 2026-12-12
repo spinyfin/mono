@@ -235,6 +235,62 @@ fn open_updated_at(url: &str, updated_at: &str) -> PrLifecycleProbe {
         .build()
 }
 
+#[tokio::test(start_paused = true)]
+async fn worker_interest_promotes_other_product_and_unbound_prs_to_full_observations() {
+    use boss_observation_contracts::ci_observations::{CiObservations, CiReading};
+    let (_dir, db) = open_db();
+    let other = product(&db, "Other");
+    row(&db, &other, 1);
+    let service = CiObservations::default();
+    let interests: Vec<_> = [pr(1), pr(2)].iter().map(|url| service.subscribe(url)).collect();
+    let upstream = TierProbe::new();
+    for n in [1, 2] {
+        let mut probe = open_updated_at(&pr(n), "2026-11-21T00:00:00Z");
+        probe.head_ref_oid = Some("head".to_owned());
+        // Use the production parser for the full payload published by the pass.
+        probe.ci_checks = crate::probe::parse_probe_json(
+            &pr(n),
+            &serde_json::json!({
+                "state":"OPEN", "headRefOid":"head", "ciRollupComplete":true,
+                "statusCheckRollup":[{"name":"ci", "conclusion":"SUCCESS"}],
+            })
+            .to_string(),
+            None,
+        )
+        .unwrap()
+        .ci_checks;
+        upstream.stub.set_probe(&pr(n), probe);
+    }
+    let probe = CiObservationProbe::new(upstream.clone(), service);
+    let state = PassState::default();
+    state.set_active_products(active(&["another-product"]));
+    pass(&db, &probe, &state).await;
+    assert_eq!(upstream.take(), (set_of(&[1, 2]), HashSet::new()));
+    for interest in interests {
+        match interest.current("head") {
+            CiReading::Observed(observation) => assert!(observation.result.as_ref().unwrap().settled()),
+            other => panic!("full CI observation missing: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn worker_interest_is_observed_even_without_any_lifecycle_candidates() {
+    use boss_observation_contracts::ci_observations::{CiObservations, CiReading};
+    let (_dir, db) = open_db();
+    let service = CiObservations::default();
+    let interest = service.subscribe(&pr(1));
+    let upstream = TierProbe::new();
+    upstream.stub.set(&pr(1), PrLifecycleState::Open(OpenPrStatus::clean()));
+    let probe = CiObservationProbe::new(upstream.clone(), service);
+    pass(&db, &probe, &PassState::default()).await;
+    assert_eq!(upstream.take(), (set_of(&[1]), HashSet::new()));
+    match interest.current("head") {
+        CiReading::Observed(observation) => assert!(observation.result.as_ref().unwrap_err().contains("head SHA")),
+        other => panic!("missing-head error was suppressed: {other:?}"),
+    }
+}
+
 /// A row in the active product gets the full probe on every pass; a row in
 /// another product is probed only for merge or close, and only when due.
 #[tokio::test(start_paused = true)]

@@ -110,8 +110,10 @@ mod poll_metrics;
 mod post_merge_review;
 mod probe;
 mod probe_budget;
+mod probe_ci;
 mod probe_tier;
 mod schedule;
+mod shared_ci;
 mod sweep;
 mod walk_order;
 
@@ -136,6 +138,7 @@ pub use poll_metrics::*;
 pub(crate) use post_merge_review::maybe_trigger_post_merge_review;
 pub use probe::*;
 pub use schedule::*;
+pub use shared_ci::CiObservationProbe;
 pub use sweep::*;
 pub use walk_order::PassState;
 #[cfg(test)]

@@ -77,11 +77,51 @@ fn open_node(number: u64) -> serde_json::Value {
         "updatedAt": OPEN_UPDATED_AT,
         "commits": {"nodes": [{"commit": {
             "oid": format!("head-{number}"),
-            "statusCheckRollup": {"contexts": {"nodes": [
+            "statusCheckRollup": {"contexts": {"totalCount": 1, "pageInfo": {"hasNextPage": false}, "nodes": [
                 {"__typename": "StatusContext", "context": "ci", "state": "SUCCESS"}
             ]}},
         }}]},
     })
+}
+
+#[tokio::test]
+async fn commit_status_rate_limit_is_an_error_and_stops_remaining_lookups() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let probe = probe_with(Arc::new({
+        let calls = calls.clone();
+        move |args| {
+            let result = if let Some(query) = graphql_query(&args) {
+                output(
+                    true,
+                    answer(query, |n| {
+                        let mut node = open_node(n);
+                        node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"] =
+                            serde_json::json!([]);
+                        node
+                    }),
+                    "",
+                )
+            } else {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(256),
+                    stdout: b"HTTP/2.0 403 Forbidden\n\n{}".to_vec(),
+                    stderr: b"API rate limit exceeded for test token".to_vec(),
+                })
+            };
+            Box::pin(async move { result })
+        }
+    }));
+    // Scope the synthetic rate-limit reading away from concurrent tests.
+    crate::poll_metrics::TEST_RATE_LIMIT_REMAINING
+        .scope(std::sync::atomic::AtomicI64::new(5000), async {
+            let results = probe.probe_batch(&urls(2)).await;
+            for result in results.values() {
+                assert!(result.as_ref().unwrap_err().contains("rate limit"));
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        })
+        .await;
 }
 
 fn merged_node(number: u64) -> serde_json::Value {

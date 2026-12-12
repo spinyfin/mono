@@ -207,6 +207,11 @@ pub async fn reconcile_batch(
         .chain(held_active.iter())
         .map(|candidate| candidate.pr_url.clone())
         .chain(orphaned_chains.iter().map(|chain| chain.pr_url.clone()))
+        .chain(
+            crate::shared_ci::interested_urls(probe)
+                .into_iter()
+                .filter(|url| wanted.contains(url.as_str())),
+        )
         .filter(|url| probe_seen.insert(url.clone()))
         .collect();
     if probe_urls.is_empty() {
@@ -218,7 +223,7 @@ pub async fn reconcile_batch(
         return (outcome, pr_urls.iter().map(|url| (url.clone(), None)).collect());
     }
     let source_observation_sequences = allocate_source_observation_sequences(work_db, &probe_urls);
-    let probe_results = probe.probe_batch(&probe_urls).await;
+    let probe_results = crate::shared_ci::probe_full_batch(probe, &probe_urls).await;
 
     let mut seen = std::collections::HashSet::new();
     for candidate in in_review

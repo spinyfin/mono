@@ -12,7 +12,7 @@ boss-engine-worker-bin = { path = "../worker-bin" }
 boss-github = { path = "../../github" }
 boss-protocol = { path = "../../protocol" }
 boss-work-db = { path = "../work-db" }
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["time", "sync"] }
 tracing = { workspace = true }
 
 [dev-dependencies]

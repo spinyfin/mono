@@ -136,7 +136,7 @@ fn parse_probe_covers_state_mergeable_status_matrix() {
             case.merge_state_status,
             (case.base_ref_oid, ""),
             &[],
-            serde_json::json!([]),
+            serde_json::json!([{"name":"ci", "conclusion":"SUCCESS"}]),
         );
         let probe = parse_probe_json("https://example.test/pr/1", &body, None).unwrap();
         assert_eq!(
@@ -216,8 +216,11 @@ fn flatten_batched_pr_node_matches_gh_pr_view_shape() {
         "commits": {
             "nodes": [{
                 "commit": {
+                    "oid": "def",
                     "statusCheckRollup": {
                         "contexts": {
+                            "totalCount": 1,
+                            "pageInfo": {"hasNextPage": false},
                             "nodes": [{
                                 "__typename": "CheckRun",
                                 "name": "bazel-test",
@@ -539,10 +542,10 @@ fn parse_probe_covers_ci_leaf_set_matrix() {
     };
     let cases = [
         Case {
-            label: "no rollup, no combined state → Clean (no CI configured)",
+            label: "no rollup, no combined state → InFlight (missing CI evidence)",
             rollup: serde_json::json!([]),
             combined_state: None,
-            expect_ci: OpenPrCiStatus::Clean,
+            expect_ci: OpenPrCiStatus::InFlight,
         },
         Case {
             label: "no rollup + combined pending → InFlight (EXPECTED checks not yet submitted)",
@@ -551,10 +554,10 @@ fn parse_probe_covers_ci_leaf_set_matrix() {
             expect_ci: OpenPrCiStatus::InFlight,
         },
         Case {
-            label: "no rollup + combined success → Clean (no required checks)",
+            label: "no rollup + combined success → InFlight (no per-check evidence)",
             rollup: serde_json::json!([]),
             combined_state: Some("success"),
-            expect_ci: OpenPrCiStatus::Clean,
+            expect_ci: OpenPrCiStatus::InFlight,
         },
         Case {
             label: "no rollup + combined failure → InFlight (conservative; no check details yet)",

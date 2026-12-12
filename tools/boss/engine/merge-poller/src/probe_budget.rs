@@ -187,6 +187,10 @@ pub(crate) struct PassProbe<'a> {
 
 #[async_trait]
 impl MergeProbe for PassProbe<'_> {
+    fn ci_observations(&self) -> Option<&boss_observation_contracts::ci_observations::CiObservations> {
+        self.inner.ci_observations()
+    }
+
     async fn probe(&self, url: &str) -> Result<PrLifecycleProbe> {
         self.inner.probe(url).await
     }

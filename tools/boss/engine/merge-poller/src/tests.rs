@@ -14,6 +14,7 @@ use tokio::sync::Mutex;
 
 use super::*;
 use crate::test_support::*;
+mod shared_ci_tests;
 #[cfg(test)]
 use crate::work::{CommentAnchor, CreateCommentInput, WorkItem};
 use crate::work::{
@@ -406,6 +407,7 @@ pub fn json_doc(
         "headRefOid": head_ref_oid,
         "labels": labels_json,
         "statusCheckRollup": rollup,
+        "ciRollupComplete": true,
     })
     .to_string()
 }
