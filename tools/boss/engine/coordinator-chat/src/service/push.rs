@@ -135,6 +135,7 @@ mod tests {
                 client_message_id: None,
                 message_id: None,
                 sender: None,
+                hidden_from_chat: false,
             }),
         }
     }

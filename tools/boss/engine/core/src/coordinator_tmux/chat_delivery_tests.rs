@@ -308,7 +308,7 @@ async fn timed_out_reset_mid_turn_is_withdrawn_and_never_delivered_late() {
         .find_map(|rec| match &rec.kind {
             IntentRecordKind::Queued {
                 intent_id,
-                origin: PromptOrigin::Engine,
+                origin: PromptOrigin::EngineControl,
                 text,
                 ..
             } if text.starts_with(RESET_REQUEST_MARKER_PREFIX) => Some((*intent_id, text.clone())),
@@ -549,6 +549,12 @@ async fn deliver_fails_cleanly_on_missing_mismatched_stopped_or_failed_service()
 
 #[tokio::test]
 async fn stale_reset_and_authorization_prompts_withdrawn_on_restart_while_other_prompts_survive() {
+    for origin in PromptOrigin::ENGINE_ORIGINS {
+        assert_restart_prompt_filter(origin).await;
+    }
+}
+
+async fn assert_restart_prompt_filter(origin: PromptOrigin) {
     let temp = tempfile::tempdir().unwrap();
     let sock_dir = temp.path().join("sock");
     std::fs::create_dir_all(&sock_dir).unwrap();
@@ -556,13 +562,13 @@ async fn stale_reset_and_authorization_prompts_withdrawn_on_restart_while_other_
     let initial = session_established_records();
     write_initial_wire_records(&generation.wire_path(), &initial);
 
-    // Pre-populate intent.jsonl as if Engine 1 died with four prompts queued:
+    // Pre-populate intent.jsonl as if the engine died with prompts queued:
     // a stale reset request, a stale authorization delivery, a prompt-changed
     // nudge, and an operator message.
     let mut intent = IntentLog::open(&generation.intent_path()).unwrap();
     let stale_reset = intent
         .append_queued(
-            PromptOrigin::Engine,
+            origin,
             "[Boss reset request id=old-reset-id] Run `boss handoff verify old-reset-id`.",
             None,
             Vec::new(),
@@ -570,7 +576,7 @@ async fn stale_reset_and_authorization_prompts_withdrawn_on_restart_while_other_
         .unwrap();
     let stale_auth = intent
         .append_queued(
-            PromptOrigin::Engine,
+            origin,
             "[Boss handoff authorization id=old-auth-id] Run `boss handoff verify --authorization old-auth-id`.",
             None,
             Vec::new(),
@@ -578,7 +584,7 @@ async fn stale_reset_and_authorization_prompts_withdrawn_on_restart_while_other_
         .unwrap();
     let live_auth = intent
         .append_queued(
-            PromptOrigin::Engine,
+            origin,
             "[Boss handoff authorization id=still-held-id] Run `boss handoff verify --authorization still-held-id`.",
             None,
             Vec::new(),
@@ -586,7 +592,7 @@ async fn stale_reset_and_authorization_prompts_withdrawn_on_restart_while_other_
         .unwrap();
     let nudge = intent
         .append_queued(
-            PromptOrigin::Engine,
+            origin,
             "Your coordinator instructions changed since this session started.",
             None,
             Vec::new(),

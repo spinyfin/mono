@@ -31,8 +31,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use boss_engine_coordinator_chat::{
-    ChatService, ConnectionStatus, EnginePromptTurnEnd, EnginePromptWaitReason, EngineWithdrawal, PromptOrigin,
-    QueuedPrompt, StalePromptFilter, WithdrawReason,
+    ChatService, ConnectionStatus, EnginePromptTurnEnd, EnginePromptWaitReason, EngineWithdrawal, QueuedPrompt,
+    StalePromptFilter, WithdrawReason,
 };
 
 pub use boss_engine_coordinator_chat::{AUTHORIZATION_MARKER_PREFIX, RESET_REQUEST_MARKER_PREFIX};
@@ -115,7 +115,7 @@ impl ChatDelivery {
         let stages = Arc::new(Stages::new(self.timeout, &record.spawn_token));
         let service = self.resolve_service(record, &stages)?;
         let mut delivery = service
-            .queue_engine_prompt_tracked(prompt.to_owned())
+            .queue_engine_control_prompt_tracked(prompt.to_owned())
             .await
             .context("queueing engine prompt on chat backend")?;
         let intent_id = delivery.intent_id();
@@ -212,7 +212,7 @@ impl HandoffDelivery for ChatDelivery {
         let stages = Arc::new(Stages::new(self.timeout, &record.spawn_token));
         let service = self.resolve_service(record, &stages)?;
         let mut delivery = service
-            .queue_engine_prompt_tracked(prompt.to_owned())
+            .queue_engine_control_prompt_tracked(prompt.to_owned())
             .await
             .context("queueing engine prompt on chat backend")?;
         let intent_id = delivery.intent_id();
@@ -408,7 +408,7 @@ pub fn is_stale_engine_prompt(
     spawn_token: &str,
     is_authorization_pending: Option<&AuthorizationPendingFn>,
 ) -> bool {
-    if prompt.origin != PromptOrigin::Engine {
+    if !prompt.origin.is_engine() {
         return false;
     }
     if let Some(reset_id) = extract_reset_request_id(prompt.text()) {

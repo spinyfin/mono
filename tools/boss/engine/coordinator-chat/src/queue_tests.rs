@@ -110,6 +110,31 @@ fn engine_prompts_go_ahead_of_queued_operator_prompts_without_preempting_in_flig
 }
 
 #[test]
+fn engine_control_shares_engine_fifo_and_can_be_withdrawn() {
+    let mut queue = TurnQueue::new();
+    queue.enqueue(prompt(1, PromptOrigin::Operator, "active operator"));
+    queue.begin_send(RequestId::Number(1), 100).unwrap();
+    queue.enqueue(prompt(2, PromptOrigin::Operator, "queued operator"));
+    queue.enqueue(prompt(3, PromptOrigin::EngineControl, "expired authorization"));
+    queue.enqueue(prompt(4, PromptOrigin::Engine, "instructions changed"));
+    queue.enqueue(prompt(5, PromptOrigin::EngineControl, "live authorization"));
+
+    let ids: Vec<_> = queue.queued().iter().map(|entry| entry.intent_id).collect();
+    assert_eq!(ids, vec![3, 4, 5, 2]);
+    assert_eq!(queue.withdraw(3).unwrap().origin, PromptOrigin::EngineControl);
+    assert_eq!(queue.in_flight().unwrap().prompt.intent_id, 1);
+    assert!(!queue.can_send());
+
+    queue.on_wire_prompt_finished(&RequestId::Number(1));
+    let mut dispatched = Vec::new();
+    while let Some(sent) = queue.begin_send(RequestId::Number(2), 200) {
+        dispatched.push(sent.prompt.intent_id);
+        queue.on_wire_prompt_finished(&RequestId::Number(2));
+    }
+    assert_eq!(dispatched, vec![4, 5, 2]);
+}
+
+#[test]
 fn agent_started_turns_block_prompt_dispatch_until_closed() {
     let mut queue = TurnQueue::new();
     queue.enqueue(prompt(1, PromptOrigin::Operator, "waiting for agent turn"));

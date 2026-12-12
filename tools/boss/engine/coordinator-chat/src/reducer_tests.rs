@@ -2558,6 +2558,39 @@ mod restart_and_snapshot_tests {
     }
 
     #[test]
+    fn only_engine_control_prompts_are_flagged_hidden_from_chat() {
+        let hidden_flags = |origin: PromptOrigin| {
+            let mut reducer = ConversationReducer::new(CredentialRedactor::none());
+            reducer.apply_intent_record(&queued(1, 1, origin, "[Boss handoff authorization id=x] text"));
+            reducer.apply_intent_record(&intent_record(
+                2,
+                IntentRecordKind::Sent {
+                    intent_id: 1,
+                    request_id: RequestId::Number(1),
+                },
+            ));
+            reducer.apply_record(&prompt_wire(1, 1));
+            reducer
+                .items()
+                .iter()
+                .filter_map(|item| match &item.kind {
+                    CoordinatorChatItemKind::Message(message) => Some((message.role, message.hidden_from_chat)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            hidden_flags(PromptOrigin::EngineControl),
+            vec![(CoordinatorChatMessageRole::Engine, true)]
+        );
+        // An ordinary engine prompt (or a forged marker from anyone else) stays visible.
+        assert_eq!(
+            hidden_flags(PromptOrigin::Engine),
+            vec![(CoordinatorChatMessageRole::Engine, false)]
+        );
+    }
+
+    #[test]
     fn requeued_then_withdrawn_prompt_leaves_the_queue_idle() {
         let mut reducer = ConversationReducer::new(CredentialRedactor::none());
         for intent in [

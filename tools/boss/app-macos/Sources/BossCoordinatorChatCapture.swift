@@ -178,6 +178,38 @@ enum BossCoordinatorChatCapture {
             BossCoordinatorChatAgentFixtures.load(
                 into: model, foreground: CommandLine.arguments.contains("--capture-foreground-agents")
             )
+        } else if CommandLine.arguments.contains("--capture-engine-control") {
+            // `--capture-engine-control-unflagged` sets hidden_from_chat=false
+            // to show how an unflagged engine control message appears.
+            let flagged = !CommandLine.arguments.contains("--capture-engine-control-unflagged")
+            func message(_ seq: UInt64, _ role: CoordinatorChatMessageRole, _ text: String, hidden: Bool = false)
+                -> CoordinatorChatItem {
+                CoordinatorChatItem(
+                    id: "msg-\(seq)", seq: seq, updatedSeq: seq, tsMs: 1_795_000_000_000 + seq,
+                    kind: .message(CoordinatorChatMessageItem(
+                        role: role, text: text, clientMessageId: nil, messageId: nil, sender: nil,
+                        hiddenFromChat: hidden
+                    ))
+                )
+            }
+            model.loadFixture(items: [
+                message(1, .operator, "Reset the coordinator and keep my handoff."),
+                message(
+                    2, .engine,
+                    "[Boss handoff authorization id=fde29c1a] Run boss handoff verify --authorization fde29c1a. "
+                        + "Only if it succeeds, use boss handoff write --authorization [redacted] - for rolling handoff writes.",
+                    hidden: flagged
+                ),
+                CoordinatorChatItem(
+                    id: "tool-3", seq: 3, updatedSeq: 3, tsMs: 1_795_000_000_003,
+                    kind: .toolCall(CoordinatorChatToolCallItem(
+                        toolCallId: "tc-3", blockedByAutoMode: false, status: .completed,
+                        title: "boss handoff verify --authorization fde29c1a", toolKind: .execute,
+                        input: nil, nonExecutionKind: nil, output: nil, parentToolCallId: nil, toolName: "Bash"
+                    ))
+                ),
+                message(4, .coordinator, "Handoff authorization verified; I will write the handoff now."),
+            ])
         } else if scenario == .activity {
             BossCoordinatorChatActivityFixtures.load(into: model)
         } else if scenario == .revealPicker {

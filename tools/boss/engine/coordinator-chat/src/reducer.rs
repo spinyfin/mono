@@ -558,6 +558,7 @@ impl ConversationReducer {
                             client_message_id: in_flight.prompt.client_message_id.clone(),
                             message_id: None,
                             sender: None,
+                            hidden_from_chat: in_flight.prompt.origin.is_hidden_from_chat(),
                         }),
                     };
                     self.redactor.redact_item(&mut item);
@@ -1158,6 +1159,7 @@ impl ConversationReducer {
                 client_message_id: None,
                 message_id: active.meta.message_id,
                 sender: None,
+                hidden_from_chat: false,
             }),
         });
         delta.upserted_item_ids.push(item_id);
