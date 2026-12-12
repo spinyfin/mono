@@ -1,8 +1,9 @@
 //! Inspect and resolve the engine's background question evaluations.
 use crate::{CliError, RunContext, connect_for_work, print_entity, unexpected_event};
 use boss_protocol::{
-    CiCoordinatorClassification, FollowupMemberOverride, FrontendEvent, FrontendRequest, GatekeeperFollowupAction,
-    GatekeeperResolution, OperatorAnswer, OperatorAnswerType, OperatorQuestion,
+    CandidateRejectReason, CandidateReviewVerdict, CiCoordinatorClassification, FollowupMemberOverride, FrontendEvent,
+    FrontendRequest, GatekeeperFollowupAction, GatekeeperResolution, OperatorAnswer, OperatorAnswerType,
+    OperatorQuestion,
 };
 use clap::{Args, Subcommand, ValueEnum};
 
@@ -150,6 +151,7 @@ pub(crate) enum NotesCommand {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Outcome {
     DeferredScope,
+    CandidateReview,
     Answer,
     PushBack,
     ReBrief,
@@ -173,8 +175,12 @@ pub(crate) struct ResolveArgs {
     #[arg(long)]
     outcome: Outcome,
     /// Deferred-scope verdict: start, keep, reject, or raise.
+    /// Candidate-review verdict: keep, reject, or raise.
     #[arg(long, value_parser = ["start", "keep", "reject", "raise"])]
     verdict: Option<String>,
+    /// Closed-set reject reason for `--outcome candidate-review --verdict reject`.
+    #[arg(long)]
+    reason: Option<String>,
     /// JSON outcome with situation, decision, reason, and actions (a list of Markdown strings).
     #[arg(long)]
     summary: Option<String>,
@@ -273,6 +279,50 @@ impl ResolveArgs {
                     None
                 };
                 GatekeeperResolution::DeferredScope { verdict, question }
+            }
+            Outcome::CandidateReview => {
+                let verdict = match required(self.verdict, "verdict")?.as_str() {
+                    "keep" => CandidateReviewVerdict::Keep,
+                    "reject" => CandidateReviewVerdict::Reject,
+                    "raise" => CandidateReviewVerdict::Raise,
+                    "start" => {
+                        return Err(CliError::usage(
+                            "Candidate review has no START verdict; use keep, reject, or raise.",
+                        ));
+                    }
+                    _ => return Err(CliError::usage("Invalid candidate-review verdict")),
+                };
+                if verdict != CandidateReviewVerdict::Reject && self.reason.is_some() {
+                    return Err(CliError::usage("Only REJECT takes --reason"));
+                }
+                let reason = if verdict == CandidateReviewVerdict::Reject {
+                    Some(
+                        required(self.reason, "reason")?
+                            .parse::<CandidateRejectReason>()
+                            .map_err(CliError::usage)?,
+                    )
+                } else {
+                    None
+                };
+                let question = if verdict == CandidateReviewVerdict::Raise {
+                    let question = OperatorQuestion {
+                        text: required(self.question, "question")?,
+                        explanation: read_file(&required(self.explanation_file, "explanation-file")?)?,
+                        answer_type: OperatorAnswerType::YesNo,
+                    };
+                    boss_protocol::validate_gatekeeper_card(&question).map_err(CliError::usage)?;
+                    Some(Box::new(question))
+                } else {
+                    if self.question.is_some() || self.explanation_file.is_some() {
+                        return Err(CliError::usage("Only RAISE accepts an owner question"));
+                    }
+                    None
+                };
+                GatekeeperResolution::CandidateReview {
+                    verdict,
+                    reason,
+                    question,
+                }
             }
             Outcome::Answer => {
                 let answer = self.answer.map(|value| match value.as_str() {
@@ -855,6 +905,92 @@ mod tests {
             panic!("expected resolve")
         };
         assert!(raise.request().unwrap_err().to_string().contains("question"));
+    }
+
+    #[test]
+    fn candidate_review_verdict_parses_closed_reason_and_refuses_start() {
+        let GatekeeperCommand::Resolve(keep) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_cand",
+            "--outcome",
+            "candidate-review",
+            "--verdict",
+            "keep",
+            "--summary",
+            OUTCOME_JSON,
+        ]) else {
+            panic!("expected resolve")
+        };
+        assert!(matches!(
+            keep.request().unwrap(),
+            FrontendRequest::ResolveGatekeeperEvent {
+                resolution: GatekeeperResolution::CandidateReview {
+                    verdict: boss_protocol::CandidateReviewVerdict::Keep,
+                    reason: None,
+                    question: None
+                },
+                ..
+            }
+        ));
+        let GatekeeperCommand::Resolve(reject) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_cand",
+            "--outcome",
+            "candidate-review",
+            "--verdict",
+            "reject",
+            "--reason",
+            "already_done",
+            "--summary",
+            OUTCOME_JSON,
+        ]) else {
+            panic!("expected resolve")
+        };
+        assert!(matches!(
+            reject.request().unwrap(),
+            FrontendRequest::ResolveGatekeeperEvent {
+                resolution: GatekeeperResolution::CandidateReview {
+                    verdict: boss_protocol::CandidateReviewVerdict::Reject,
+                    reason: Some(boss_protocol::CandidateRejectReason::AlreadyDone),
+                    question: None
+                },
+                ..
+            }
+        ));
+        let GatekeeperCommand::Resolve(missing_reason) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_cand",
+            "--outcome",
+            "candidate-review",
+            "--verdict",
+            "reject",
+            "--summary",
+            OUTCOME_JSON,
+        ]) else {
+            panic!("expected resolve")
+        };
+        assert!(missing_reason.request().unwrap_err().to_string().contains("reason"));
+        let GatekeeperCommand::Resolve(start) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_cand",
+            "--outcome",
+            "candidate-review",
+            "--verdict",
+            "start",
+            "--summary",
+            OUTCOME_JSON,
+        ]) else {
+            panic!("expected resolve")
+        };
+        assert!(start.request().unwrap_err().to_string().contains("START"));
     }
 
     #[test]

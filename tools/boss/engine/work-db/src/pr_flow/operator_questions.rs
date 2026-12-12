@@ -324,11 +324,22 @@ impl WorkDb {
             .into());
         }
         if task.status != TaskStatus::Blocked || task.blocked_reason.as_deref() != Some("awaiting_operator_answer") {
-            return Err(OperatorQuestionError::Conflict {
-                state: task.status.to_string(),
-                answer: None,
+            let candidate_raise: bool = tx.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM candidate_reviews r
+                     JOIN operator_questions q ON q.gatekeeper_event_id = r.event_id
+                     WHERE q.id = ?1 AND r.verdict = 'RAISE' AND r.owner_decision IS NULL
+                 )",
+                [&question.question.id],
+                |row| row.get(0),
+            )?;
+            if !candidate_raise {
+                return Err(OperatorQuestionError::Conflict {
+                    state: task.status.to_string(),
+                    answer: None,
+                }
+                .into());
             }
-            .into());
         }
         question
             .question

@@ -881,14 +881,16 @@ pub(super) fn apply_item_answer_in_tx(
         attribution,
     };
     let raise_answer = match ctx.chosen {
-        OperatorAnswer::YesNo { value } if ctx.is_canonical => crate::deferred_scope_triage::answer_raise_in_tx(
-            pending,
-            tx,
-            &question.question.id,
-            *value,
-            ctx.actor,
-            ctx.now,
-        )?,
+        OperatorAnswer::YesNo { value } if ctx.is_canonical => {
+            crate::deferred_scope_triage::answer_raise_in_tx(
+                pending,
+                tx,
+                &question.question.id,
+                *value,
+                ctx.actor,
+                ctx.now,
+            )? || crate::candidate_review::answer_raise_in_tx(pending, tx, &question.question.id, *value, ctx.now)?
+        }
         _ => false,
     };
     match (ctx.chosen, &question.question.answer_type) {

@@ -289,6 +289,12 @@ impl GatekeeperTimeoutSweep {
             {
                 tracing::warn!(%error, "Could not enqueue held deferred scope reviews");
             }
+            if self.is_feature_enabled(GatekeeperTriggerKind::CandidateReview)
+                && self.feature_flags.is_enabled("candidate_tasks")
+                && let Err(error) = self.work_db.enqueue_candidate_reviews()
+            {
+                tracing::warn!(%error, "Could not enqueue stored candidate reviews");
+            }
             if !self.overdue_promotion_paused() {
                 let (basis, queued_bound, evaluation_deadline) = self.deadlines();
                 match self.work_db.promote_overdue_gatekeeper_events_with_basis(

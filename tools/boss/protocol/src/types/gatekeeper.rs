@@ -106,6 +106,77 @@ impl DeferredScopeVerdict {
     }
 }
 
+/// Coordinator judgement of a stored work candidate. Start is a later capability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateReviewVerdict {
+    Keep,
+    Reject,
+    Raise,
+}
+
+impl CandidateReviewVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Keep => "KEEP",
+            Self::Reject => "REJECT",
+            Self::Raise => "RAISE",
+        }
+    }
+}
+
+/// Closed set of reviewer reject reasons for a stored work candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateRejectReason {
+    Duplicate,
+    AlreadyDone,
+    TooSmall,
+    NotActionable,
+    OutsideTheProduct,
+}
+
+impl CandidateRejectReason {
+    pub const ALL: &'static [Self] = &[
+        Self::Duplicate,
+        Self::AlreadyDone,
+        Self::TooSmall,
+        Self::NotActionable,
+        Self::OutsideTheProduct,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Duplicate => "duplicate",
+            Self::AlreadyDone => "already_done",
+            Self::TooSmall => "too_small",
+            Self::NotActionable => "not_actionable",
+            Self::OutsideTheProduct => "outside_the_product",
+        }
+    }
+}
+
+impl std::fmt::Display for CandidateRejectReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for CandidateRejectReason {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "duplicate" => Ok(Self::Duplicate),
+            "already_done" => Ok(Self::AlreadyDone),
+            "too_small" => Ok(Self::TooSmall),
+            "not_actionable" => Ok(Self::NotActionable),
+            "outside_the_product" => Ok(Self::OutsideTheProduct),
+            other => Err(format!("unknown candidate reject reason `{other}`")),
+        }
+    }
+}
+
 /// A resolution can change presentation, but cannot replace a stored answer's
 /// options or bound actions. Raising a new card is a separate operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,6 +184,13 @@ impl DeferredScopeVerdict {
 pub enum GatekeeperResolution {
     DeferredScope {
         verdict: DeferredScopeVerdict,
+        #[serde(default)]
+        question: Option<Box<super::proposal::OperatorQuestion>>,
+    },
+    CandidateReview {
+        verdict: CandidateReviewVerdict,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<CandidateRejectReason>,
         #[serde(default)]
         question: Option<Box<super::proposal::OperatorQuestion>>,
     },
@@ -413,6 +491,7 @@ pub enum GatekeeperTriggerKind {
     CiExhaustedBudget,
     FollowupProposals,
     DeferredScope,
+    CandidateReview,
 }
 
 impl GatekeeperTriggerKind {
@@ -427,6 +506,7 @@ impl GatekeeperTriggerKind {
         Self::CiExhaustedBudget,
         Self::FollowupProposals,
         Self::DeferredScope,
+        Self::CandidateReview,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -441,6 +521,7 @@ impl GatekeeperTriggerKind {
             Self::CiExhaustedBudget => "ci_exhausted_budget",
             Self::FollowupProposals => "followup_proposals",
             Self::DeferredScope => "deferred_scope",
+            Self::CandidateReview => "candidate_review",
         }
     }
 
@@ -477,6 +558,7 @@ impl std::str::FromStr for GatekeeperTriggerKind {
             "ci_exhausted_budget" => Ok(Self::CiExhaustedBudget),
             "followup_proposals" => Ok(Self::FollowupProposals),
             "deferred_scope" => Ok(Self::DeferredScope),
+            "candidate_review" => Ok(Self::CandidateReview),
             other => Err(format!("unknown gatekeeper trigger_kind `{other}`")),
         }
     }

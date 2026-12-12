@@ -345,6 +345,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: candidate_closures::migrate,
         },
         Migration {
+            id: crate::candidate_review::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::candidate_review::migrate,
+        },
+        Migration {
             id: candidate_tasks::MIGRATION_ID.into(),
             legacy_version: None,
             apply: candidate_tasks::migrate,

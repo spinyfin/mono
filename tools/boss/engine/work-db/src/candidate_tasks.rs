@@ -61,6 +61,12 @@ const SELECT: &str = "SELECT id, product_id, project_id, name, description, rati
     effort, work_kind, state, rejection_reason, accepted_task_id, created_at, updated_at,
     rejected_at, closure_reason, duplicate_task_id FROM candidate_tasks";
 
+pub(crate) fn get_candidate_in_tx(tx: &Connection, id: &str) -> Result<Option<CandidateTask>> {
+    Ok(tx
+        .query_row(&format!("{SELECT} WHERE id = ?1"), [id], map_candidate)
+        .optional()?)
+}
+
 fn map_candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<CandidateTask> {
     Ok(CandidateTask {
         id: row.get(0)?,
@@ -311,6 +317,8 @@ pub(crate) fn stage_proposal(
     work_item_id: &str,
     proposal_id: &str,
     payload_json: &str,
+    execution_id: &str,
+    enqueue_review: bool,
 ) -> Result<crate::proposal_apply::ApplyDecision> {
     use crate::proposal_apply::{ApplyDecision, ApplyOutcome};
     let payload: boss_protocol::FollowupTaskProposalPayload = serde_json::from_str(payload_json)?;
@@ -325,6 +333,9 @@ pub(crate) fn stage_proposal(
         .build();
     Ok(match intake_candidate_in_transaction(tx, &input)? {
         CandidateIntakeOutcome::Created(id) | CandidateIntakeOutcome::Merged(id) => {
+            if enqueue_review {
+                crate::candidate_review::enqueue_candidate_review_in_transaction(tx, &id, Some(execution_id))?;
+            }
             ApplyDecision::Applied(ApplyOutcome {
                 applied_ref: Some(id),
                 decision_reason: Some("Stored as an unreviewed candidate; no task created".into()),

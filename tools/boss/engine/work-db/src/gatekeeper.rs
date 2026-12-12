@@ -270,7 +270,7 @@ pub(crate) fn consecutive_autonomous_resolutions_in_tx(conn: &Connection, work_i
     let mut stmt = conn.prepare(
         "SELECT disposition FROM gatekeeper_events
          WHERE work_item_id IN (SELECT value FROM json_each(?1))
-           AND trigger_kind != 'followup_proposals'
+           AND trigger_kind NOT IN ('followup_proposals', 'candidate_review')
            AND state IN ('resolved', 'passthrough')
            AND CAST(COALESCE(resolved_at, created_at) AS INTEGER) > ?2
          ORDER BY CAST(created_at AS INTEGER) DESC, id DESC",
@@ -1632,6 +1632,9 @@ fn promote_gatekeeper_event_passthrough_in_tx(
         }
         GatekeeperTriggerKind::DeferredScope => {
             // No fail-open release: the durable review hold survives unavailable sessions and timeouts.
+        }
+        GatekeeperTriggerKind::CandidateReview => {
+            // Leave the stored candidate unreviewed. Bounded retry re-enqueues later.
         }
         GatekeeperTriggerKind::FollowupProposals => {
             // The pending proposals remain `open` in the originating task's
