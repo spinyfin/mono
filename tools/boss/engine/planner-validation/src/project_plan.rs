@@ -433,6 +433,8 @@ mod tests {
         };
         let errors = validate_project_plan(&plan, &context(&[]));
         assert!(message(&errors, "entries[0]").contains("positive integers"));
+        assert!(!message(&errors, "entries[0]").contains("missing Estimated size"));
+        assert!(!message(&errors, "entries[0]").contains("file list covers"));
     }
 
     #[test]

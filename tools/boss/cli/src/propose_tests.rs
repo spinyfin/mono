@@ -1422,3 +1422,18 @@ fn waiting_prerequisites_is_a_structured_done_outcome() {
     assert_eq!(payload["outcome"], "waiting_prerequisites");
     assert!(payload.get("question").is_none_or(serde_json::Value::is_null));
 }
+
+#[test]
+fn spoke_rejection_reports_each_field_error() {
+    let value = serde_json::json!({"receipt": {"decision": {
+        "code": 2,
+        "reason": "proposal payload is invalid: 2 field errors",
+        "result": {"field_errors": [
+            {"field": "entries[0]", "message": "too many files"},
+            {"field": "entries[1]", "message": "missing deliverables"}
+        ]}
+    }}});
+    let error = hub_rejection_error(&value).to_string();
+    assert!(error.contains("entries[0]: too many files"));
+    assert!(error.contains("entries[1]: missing deliverables"));
+}

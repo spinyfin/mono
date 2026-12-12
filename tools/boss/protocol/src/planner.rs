@@ -255,12 +255,8 @@ impl ProjectPlan {
             self.entries.len(),
             self.entries.iter().filter(|entry| !entry.deferred).count(),
             self.entries.iter().filter(|entry| entry.deferred).count(),
-            self.notes.trim()
+            self.notes.split_whitespace().collect::<Vec<_>>().join(" ")
         ));
-        if !self.notes.trim().is_empty() {
-            out.push_str(self.notes.trim());
-            out.push_str("\n\n");
-        }
         for entry in &self.entries {
             out.push_str(&format!("### {}\n\n", entry.title.trim()));
             if !entry.description.trim().is_empty() {
@@ -1065,9 +1061,10 @@ mod tests {
             ],
             merge_order_hints: vec![],
             confidence: Confidence::High,
-            notes: String::new(),
+            notes: "Storage first.\nThen the CLI.".into(),
         };
         let rendered = plan.render_markdown();
+        assert_eq!(rendered.matches("Storage first. Then the CLI.").count(), 1);
         assert!(rendered.contains("### Add storage"));
         assert!(rendered.contains("### Wire the CLI"));
         assert!(rendered.contains("Task kind: investigation"));

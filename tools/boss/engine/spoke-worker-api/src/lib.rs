@@ -1375,6 +1375,7 @@ impl Gateway {
         let Some(proposal_id) = proposal_id else {
             return Ok(result);
         };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(spoke_reply_deadline_secs(None));
         loop {
             {
                 let journal = lock(&self.journal)?;
@@ -1386,6 +1387,9 @@ impl Gateway {
                         return Ok(receipt_event(&receipt, false));
                     }
                 }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(result);
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
@@ -1818,7 +1822,7 @@ mod project_plan_submission_tests {
 
     #[tokio::test]
     async fn submission_waits_for_authoritative_acceptance_or_rejection() {
-        for code in [v1::ResultCode::Ok, v1::ResultCode::Rejected] {
+        for code in [None, Some(v1::ResultCode::Ok), Some(v1::ResultCode::Rejected)] {
             let root = tempfile::tempdir().unwrap();
             let gateway = Gateway {
                 journal: Arc::new(Mutex::new(
@@ -1872,28 +1876,35 @@ mod project_plan_submission_tests {
                 state(&journal, &identity(&execution)).unwrap().1.proposals[0].clone()
             };
             assert!(receipt.id.starts_with("auto:project_plan:execution:"));
-            gateway
-                .apply(&v1::Command {
-                    sequence: 1,
-                    command_id: "decision".into(),
-                    not_after_unix_ms: 99999,
-                    run: Some(identity(&execution)),
-                    body: Some(command::Body::ProposalDecision(v1::ProposalDecision {
-                        proposal_id: receipt.id,
-                        code: code as i32,
-                        reason: "authoritative validation".into(),
-                        result_json: b"{}".to_vec(),
-                    })),
-                })
-                .unwrap();
+            if let Some(code) = code {
+                gateway
+                    .apply(&v1::Command {
+                        sequence: 1,
+                        command_id: "decision".into(),
+                        not_after_unix_ms: 99999,
+                        run: Some(identity(&execution)),
+                        body: Some(command::Body::ProposalDecision(v1::ProposalDecision {
+                            proposal_id: receipt.id.clone(),
+                            code: code as i32,
+                            reason: "authoritative validation".into(),
+                            result_json: b"{}".to_vec(),
+                        })),
+                    })
+                    .unwrap();
+            }
             let result = tokio::time::timeout(std::time::Duration::from_secs(3), submit)
                 .await
                 .unwrap()
                 .unwrap();
             match result {
                 FrontendEvent::WorkerGatewayResult { status, value } => {
-                    assert_eq!(status, "hub_decision");
-                    assert_eq!(value["receipt"]["decision"]["code"], code as i32);
+                    if let Some(code) = code {
+                        assert_eq!(status, "hub_decision");
+                        assert_eq!(value["receipt"]["decision"]["code"], code as i32);
+                    } else {
+                        assert_eq!(status, "queued");
+                        assert_eq!(value["receipt"]["id"], receipt.id);
+                    }
                 }
                 other => panic!("expected hub decision, got {other:?}"),
             }

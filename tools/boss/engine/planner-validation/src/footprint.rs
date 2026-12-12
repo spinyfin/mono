@@ -192,26 +192,28 @@ pub fn validate_task_footprint(body: &str) -> Result<TaskFootprint, Vec<String>>
             None
         }
     };
-    let (file_count, changed_lines) = estimate.unwrap_or_else(|| {
+    if !seen.contains("estimate") {
         errors.push("missing Estimated size: ~N files / ~M changed lines".to_owned());
-        (0, 0)
-    });
-    if file_count > MAX_ESTIMATED_FILES {
-        errors.push(format!(
+    }
+    if let Some((file_count, changed_lines)) = estimate {
+        if file_count > MAX_ESTIMATED_FILES {
+            errors.push(format!(
             "estimated {file_count} files / {changed_lines} changed lines exceeds limit of {MAX_ESTIMATED_FILES} files"
         ));
-    }
-    if changed_lines > MAX_CHANGED_LINES {
-        errors.push(format!("estimated {file_count} files / {changed_lines} changed lines exceeds limit of {MAX_CHANGED_LINES} changed lines (whole-file deletions of generated lockfiles may be declared separately with `Generated deletions: ~K lines (<path>, <path>)`, each path also listed under Likely changed files as `(delete)` )"));
-    }
-    if listed_files > file_count {
-        errors.push(format!(
-            "file list covers ~{listed_files} files but estimate states ~{file_count}"
-        ));
+        }
+        if changed_lines > MAX_CHANGED_LINES {
+            errors.push(format!("estimated {file_count} files / {changed_lines} changed lines exceeds limit of {MAX_CHANGED_LINES} changed lines (whole-file deletions of generated lockfiles may be declared separately with `Generated deletions: ~K lines (<path>, <path>)`, each path also listed under Likely changed files as `(delete)` )"));
+        }
+        if listed_files > file_count {
+            errors.push(format!(
+                "file list covers ~{listed_files} files but estimate states ~{file_count}"
+            ));
+        }
     }
     if !errors.is_empty() {
         return Err(errors);
     }
+    let (file_count, changed_lines) = estimate.expect("valid footprint has an estimate");
     Ok(TaskFootprint {
         deliverables,
         likely_changed_files: files,

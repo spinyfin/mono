@@ -1647,12 +1647,24 @@ pub(crate) fn parse_wait_duration_secs(raw: &str) -> Result<u64, String> {
     Ok(secs)
 }
 
+fn hub_rejection_error(value: &serde_json::Value) -> CliError {
+    let decision = &value["receipt"]["decision"];
+    let mut message = format!("Hub rejected proposal: {}", decision["reason"]);
+    if let Some(errors) = decision["result"]["field_errors"].as_array() {
+        for error in errors {
+            message.push_str(&format!(
+                "\n{}: {}",
+                error["field"].as_str().unwrap_or("payload"),
+                error["message"].as_str().unwrap_or("invalid value")
+            ));
+        }
+    }
+    CliError::application(message)
+}
+
 pub(crate) fn print_gateway_result(ctx: &RunContext, status: &str, value: &serde_json::Value) -> Result<(), CliError> {
     if status == "hub_decision" && value["receipt"]["decision"]["code"].as_i64() != Some(1) {
-        return Err(CliError::application(format!(
-            "Hub rejected proposal: {}",
-            value["receipt"]["decision"]["reason"]
-        )));
+        return Err(hub_rejection_error(value));
     }
     print_entity(ctx, &serde_json::json!({"status": status, "value": value}), || {
         println!("Spoke worker API: {status}");
@@ -1672,6 +1684,10 @@ pub(crate) fn print_gateway_result(ctx: &RunContext, status: &str, value: &serde
             } else if value["receipt"]["kind"] == "run_done" {
                 println!(
                     "Durably queued for hub validation. Repeat the same command to retrieve the hub decision before finishing this turn; an allowance acknowledgement requires you to keep working."
+                );
+            } else if value["receipt"]["kind"] == "project_plan" {
+                println!(
+                    "Plan queued; hub decision is pending. Fetch it with boss propose list before treating the plan as accepted."
                 );
             } else if value["receipt"]["kind"] != "wait" {
                 println!("Durably queued for hub validation; keep working.");
