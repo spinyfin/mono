@@ -960,6 +960,7 @@ mod review_guide;
 mod review_outcomes;
 mod review_quota_policy;
 mod review_recovery_eligibility;
+mod review_retry;
 mod review_scope_gate;
 mod review_section;
 mod review_section_reason;

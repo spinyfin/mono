@@ -172,12 +172,20 @@ pub fn spawn_loop_with_interval(
 impl GatekeeperTimeoutSweep {
     /// Whether the feature flag governing `trigger_kind` is enabled.
     pub fn is_feature_enabled(&self, trigger_kind: boss_protocol::GatekeeperTriggerKind) -> bool {
-        if trigger_kind.is_ci_judgement() {
-            self.feature_flags
-                .is_enabled(boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG)
-        } else {
-            self.feature_flags.is_enabled("background_coordinator")
+        match trigger_kind {
+            GatekeeperTriggerKind::CandidateReview => {
+                self.feature_flags.is_enabled("background_coordinator")
+                    && self.feature_flags.is_enabled("candidate_tasks")
+            }
+            other if other.is_ci_judgement() => self
+                .feature_flags
+                .is_enabled(boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG),
+            _ => self.feature_flags.is_enabled("background_coordinator"),
         }
+    }
+
+    fn is_candidate_review_active(&self) -> bool {
+        self.is_feature_enabled(GatekeeperTriggerKind::CandidateReview)
     }
 
     /// Deadline basis, queue bound and evaluation deadline for this pass.
@@ -253,6 +261,21 @@ impl GatekeeperTimeoutSweep {
         } else {
             self.enqueue_followup_backlog(now_epoch, &reconciliation.promoted);
         }
+        if !self.is_candidate_review_active() {
+            if let Ok(candidate_promoted) = self.work_db.promote_active_candidate_review_events_unavailable()
+                && !candidate_promoted.is_empty()
+            {
+                let promoted_ids: std::collections::HashSet<&str> =
+                    candidate_promoted.iter().map(|s| s.event_id.as_str()).collect();
+                reconciliation
+                    .surviving_queued
+                    .retain(|e| !promoted_ids.contains(e.id.as_str()));
+                reconciliation
+                    .surviving_evaluating
+                    .retain(|e| !promoted_ids.contains(e.id.as_str()));
+                reconciliation.promoted.extend(candidate_promoted);
+            }
+        }
         disabled_promoted.append(&mut reconciliation.promoted);
         reconciliation.promoted = disabled_promoted;
         self.notify_promoted(&reconciliation.promoted).await;
@@ -289,8 +312,7 @@ impl GatekeeperTimeoutSweep {
             {
                 tracing::warn!(%error, "Could not enqueue held deferred scope reviews");
             }
-            if self.is_feature_enabled(GatekeeperTriggerKind::CandidateReview)
-                && self.feature_flags.is_enabled("candidate_tasks")
+            if self.is_candidate_review_active()
                 && let Err(error) = self.work_db.enqueue_candidate_reviews()
             {
                 tracing::warn!(%error, "Could not enqueue stored candidate reviews");
@@ -325,6 +347,17 @@ impl GatekeeperTimeoutSweep {
                 // After the overdue promotion above, so events that just failed
                 // open free their slots for the next batch.
                 self.enqueue_followup_backlog(now_epoch, &promoted);
+            }
+            if !self.is_candidate_review_active() {
+                match self.work_db.promote_active_candidate_review_events_unavailable() {
+                    Ok(candidate_promoted) => promoted.extend(candidate_promoted),
+                    Err(err) => {
+                        tracing::error!(
+                            ?err,
+                            "gatekeeper timeout sweep: candidate-review disabled promotion failed"
+                        );
+                    }
+                }
             }
             promoted
         };
@@ -497,9 +530,9 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use boss_protocol::{
-        CreateExecutionInput, ExecutionKind, GatekeeperDisposition, GatekeeperEventState, OperatorAnswerType,
-        OperatorQuestion, OperatorQuestionProvenanceOrigin, OperatorQuestionStatus, ProposalKind, RunDoneOutcome,
-        RunDoneProposalPayload, Task, WorkItem,
+        CreateExecutionInput, ExecutionKind, GatekeeperDisposition, GatekeeperEventState, GatekeeperTriggerKind,
+        OperatorAnswerType, OperatorQuestion, OperatorQuestionProvenanceOrigin, OperatorQuestionStatus, ProposalKind,
+        RunDoneOutcome, RunDoneProposalPayload, Task, WorkItem,
     };
 
     use super::*;
@@ -933,6 +966,78 @@ mod tests {
         assert_eq!(db.get_attention_group(&group_id).unwrap().state, "open");
 
         // Unrelated operator_question event stays queued because background_coordinator is still on.
+        assert_eq!(
+            db.get_gatekeeper_event(&q_event).unwrap().unwrap().state,
+            GatekeeperEventState::Queued
+        );
+    }
+
+    #[tokio::test]
+    async fn disabling_candidate_tasks_flag_fails_open_active_candidate_review_events() {
+        let (dir, db) = open_db();
+        let db = Arc::new(db);
+        let flags = flags_with_gatekeeper(&dir);
+        flags.set("candidate_tasks", true).unwrap();
+
+        let (q_chore, _q_exec, q_event) = seed_pending_question(&db);
+        let product = load_task(&db, &q_chore).product_id;
+        let origin = create_active_chore(&db, &product, "Candidate origin");
+        let exec = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(origin.clone())
+                    .kind(ExecutionKind::ChoreImplementation)
+                    .status(boss_protocol::ExecutionStatus::Ready)
+                    .repo_remote_url("git@github.com:spinyfin/mono.git")
+                    .build(),
+            )
+            .unwrap();
+        db.start_execution_run(&exec.id, "w", "s", "lease", "ws", "/tmp/ws")
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_url = 'https://github.com/spinyfin/mono/pull/95' WHERE id = ?1",
+                [&origin],
+            )
+            .unwrap();
+        let payload = serde_json::json!({
+            "proposed_name": "Repair widget parser",
+            "proposed_description": "Widget parser drops the final record",
+            "rationale": "Reproduced a dropped record"
+        })
+        .to_string();
+        db.submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &exec.id,
+                work_item_id: &origin,
+                kind: ProposalKind::FollowupTask,
+                payload_json: &payload,
+                idempotency_key: "cand-kill-switch-1",
+            },
+            ProposalApplyFlags {
+                background_coordinator: true,
+                candidate_tasks: true,
+                ..ProposalApplyFlags::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let review_event = db.get_active_gatekeeper_event_for_item(&origin).unwrap().unwrap();
+        assert_eq!(review_event.trigger_kind, GatekeeperTriggerKind::CandidateReview);
+
+        flags.set("candidate_tasks", false).unwrap();
+        let sweep = GatekeeperTimeoutSweep::builder()
+            .work_db(db.clone())
+            .feature_flags(flags)
+            .is_available(Arc::new(|| true))
+            .build();
+        assert!(!sweep.is_feature_enabled(GatekeeperTriggerKind::CandidateReview));
+        assert_eq!(sweep.run_pass(0).await, 1);
+
+        let after = db.get_gatekeeper_event(&review_event.id).unwrap().unwrap();
+        assert_eq!(after.state, GatekeeperEventState::Passthrough);
+        assert_eq!(after.disposition, Some(GatekeeperDisposition::PassthroughUnavailable));
         assert_eq!(
             db.get_gatekeeper_event(&q_event).unwrap().unwrap().state,
             GatekeeperEventState::Queued

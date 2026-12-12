@@ -5,6 +5,7 @@ use boss_protocol::{
     CandidateRejectReason, CandidateReviewVerdict as Verdict, FrontendRequest, GatekeeperEventState,
     GatekeeperResolution, GatekeeperTriggerKind, OperatorAnswerType, OperatorQuestion, ProposalKind, WorkItemPatch,
 };
+use rusqlite::params;
 
 const RAISE_EXPLANATION: &str = "Context:\nKeep this later work in the candidate tray, or drop it.\nYes:\nKeep the candidate.\nNo:\nReject the candidate.\nRecommendation:\nI recommend Yes because the work is still coherent.";
 
@@ -481,6 +482,250 @@ fn origin_done_does_not_supersede_candidate_review() {
         db.get_gatekeeper_event(&event.id).unwrap().unwrap().state,
         GatekeeperEventState::Queued
     );
+    assert_eq!(candidate(&db, &candidate_id).state, "unreviewed");
+}
+
+#[test]
+fn raise_survives_origin_status_change_and_stays_answerable() {
+    let (_dir, db, origin, candidate_id, _product) = fixture();
+    let origin_before = query_task(&db.connect().unwrap(), &origin).unwrap().unwrap();
+    let binding = claim(&db, &origin);
+    db.resolve_gatekeeper_event(&binding, "Owner must choose", raise_resolution())
+        .unwrap();
+    crate::task_status_audit::execute(
+        &db.connect().unwrap(),
+        "merge",
+        "engine",
+        "UPDATE tasks SET status = 'in_review' WHERE id = ?1",
+        [&origin],
+    )
+    .unwrap();
+    let questions = db.list_operator_questions(&origin).unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].status, boss_protocol::OperatorQuestionStatus::Open);
+    let origin_task = query_task(&db.connect().unwrap(), &origin).unwrap().unwrap();
+    assert!(origin_task.operator_question.is_some());
+    assert_eq!(origin_task.status, boss_protocol::TaskStatus::InReview);
+    db.answer_operator_question(
+        &questions[0].question.id,
+        boss_protocol::OperatorAnswer::YesNo { value: true },
+    )
+    .unwrap();
+    assert_eq!(candidate(&db, &candidate_id).state, "kept");
+    let origin_after = query_task(&db.connect().unwrap(), &origin).unwrap().unwrap();
+    assert_eq!(origin_after.status, boss_protocol::TaskStatus::InReview);
+    assert_eq!(origin_after.autostart, origin_before.autostart);
+}
+
+#[test]
+fn raise_shares_the_origin_with_a_worker_question_in_both_orderings() {
+    let (_dir, db, origin, candidate_id, product) = fixture();
+    let worker_question = OperatorQuestion {
+        text: "Approve expanding this change?".into(),
+        explanation: RAISE_EXPLANATION.into(),
+        answer_type: OperatorAnswerType::YesNo,
+    };
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO operator_questions (id, work_item_id, question_json, status, created_at, question_kind)
+             VALUES ('oq_worker', ?1, ?2, 'open', ?3, 'worker')",
+            params![origin, serde_json::to_string(&worker_question).unwrap(), now_string()],
+        )
+        .unwrap();
+    let binding = claim(&db, &origin);
+    db.resolve_gatekeeper_event(&binding, "Owner must choose", raise_resolution())
+        .unwrap();
+    let questions = db.list_operator_questions(&origin).unwrap();
+    assert_eq!(
+        questions
+            .iter()
+            .filter(|q| q.status == boss_protocol::OperatorQuestionStatus::Open)
+            .count(),
+        2
+    );
+    let raise_id = questions
+        .iter()
+        .find(|q| q.question.text.contains("parser repair"))
+        .unwrap()
+        .question
+        .id
+        .clone();
+    db.answer_operator_question(&raise_id, boss_protocol::OperatorAnswer::YesNo { value: true })
+        .unwrap();
+    assert_eq!(candidate(&db, &candidate_id).state, "kept");
+    assert!(
+        db.list_operator_questions(&origin)
+            .unwrap()
+            .iter()
+            .any(|q| q.status == boss_protocol::OperatorQuestionStatus::Open
+                && q.question.text.contains("Approve expanding"))
+    );
+
+    let other = create_active_chore(&db, &product, "Second origin");
+    let exec = create_execution_started_now(&db, &other);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = 'https://github.com/spinyfin/mono/pull/93' WHERE id = ?1",
+            [&other],
+        )
+        .unwrap();
+    let second = submit(&db, &other, &exec, "followup-order", &noise_body(), flags())
+        .proposal
+        .applied_ref
+        .unwrap();
+    let binding = claim(&db, &other);
+    db.resolve_gatekeeper_event(&binding, "Owner must choose", raise_resolution())
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO operator_questions (id, work_item_id, question_json, status, created_at, question_kind)
+             VALUES ('oq_worker_2', ?1, ?2, 'open', ?3, 'worker')",
+            params![other, serde_json::to_string(&worker_question).unwrap(), now_string()],
+        )
+        .unwrap();
+    crate::task_status_audit::execute(
+        &db.connect().unwrap(),
+        "gatekeeper_hold",
+        "engine",
+        "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_gatekeeper' WHERE id = ?1",
+        [&other],
+    )
+    .unwrap();
+    let open = db.list_operator_questions(&other).unwrap();
+    assert!(
+        open.iter()
+            .any(|q| q.status == boss_protocol::OperatorQuestionStatus::Open
+                && q.question.text.contains("parser repair")),
+        "candidate raise must survive the origin parking for its own question"
+    );
+    let raise_id = open
+        .iter()
+        .find(|q| q.question.text.contains("parser repair"))
+        .unwrap()
+        .question
+        .id
+        .clone();
+    db.answer_operator_question(&raise_id, boss_protocol::OperatorAnswer::YesNo { value: false })
+        .unwrap();
+    assert_eq!(candidate(&db, &second).state, "rejected");
+}
+
+#[test]
+fn reviewer_timeout_leaves_candidate_unreviewed_with_bounded_retry() {
+    let (_dir, db, origin, candidate_id, _product) = fixture();
+    let first = db.get_active_gatekeeper_event_for_item(&origin).unwrap().unwrap();
+    let created: i64 = first.created_at.parse().unwrap();
+    db.promote_overdue_gatekeeper_events(created + 10_000, 180, 300)
+        .unwrap();
+    let timed_out = db.get_gatekeeper_event(&first.id).unwrap().unwrap();
+    assert_eq!(timed_out.state, GatekeeperEventState::Passthrough);
+    assert_eq!(
+        timed_out.disposition,
+        Some(boss_protocol::GatekeeperDisposition::PassthroughTimeout)
+    );
+    assert_eq!(candidate(&db, &candidate_id).state, "unreviewed");
+    db.enqueue_candidate_reviews().unwrap();
+    assert!(db.get_active_gatekeeper_event_for_item(&origin).unwrap().is_none());
+    age_out(&db, &origin);
+    db.enqueue_candidate_reviews().unwrap();
+    let retry = db.get_active_gatekeeper_event_for_item(&origin).unwrap().unwrap();
+    assert_ne!(retry.id, first.id);
+    assert_eq!(attempts(&db, &candidate_id), 2);
+}
+
+#[test]
+fn merged_intake_honors_retry_cap_and_backoff() {
+    let (_dir, db, origin, candidate_id, product) = fixture();
+    db.promote_all_active_gatekeeper_events_unavailable().unwrap();
+    age_out(&db, &origin);
+    for _ in 0..7 {
+        db.enqueue_candidate_reviews().unwrap();
+        db.promote_all_active_gatekeeper_events_unavailable().unwrap();
+        age_out(&db, &origin);
+    }
+    assert_eq!(attempts(&db, &candidate_id), 8);
+    let extra = create_active_chore(&db, &product, "Follow-on investigation");
+    let exec = create_execution_started_now(&db, &extra);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = 'https://github.com/spinyfin/mono/pull/94' WHERE id = ?1",
+            [&extra],
+        )
+        .unwrap();
+    let merged = submit(
+        &db,
+        &extra,
+        &exec,
+        "followup-cap",
+        &payload(
+            "Repair widget parser",
+            "Widget parser drops the final record",
+            "Also seen on the follow-on branch",
+        ),
+        flags(),
+    );
+    assert_eq!(merged.proposal.applied_ref.as_deref(), Some(candidate_id.as_str()));
+    assert!(db.get_active_gatekeeper_event_for_item(&origin).unwrap().is_none());
+    assert_eq!(attempts(&db, &candidate_id), 8);
+    assert_eq!(candidate(&db, &candidate_id).state, "unreviewed");
+    let stalled = db
+        .list_open_attention_items_of_kind(
+            boss_engine_storage_values::attention_kinds::CANDIDATE_REVIEW_STALLED_ATTENTION_KIND,
+        )
+        .unwrap();
+    assert_eq!(stalled.len(), 1);
+    assert_eq!(stalled[0].work_item_id.as_deref(), Some(origin.as_str()));
+}
+
+#[test]
+fn turning_candidate_review_off_promotes_queued_events() {
+    let (_dir, db, origin, candidate_id, _product) = fixture();
+    let binding = claim(&db, &origin);
+    let promoted = db.promote_active_candidate_review_events_unavailable().unwrap();
+    assert_eq!(promoted.len(), 1);
+    assert_eq!(promoted[0].event_id, binding.event_id);
+    assert_eq!(
+        db.get_gatekeeper_event(&binding.event_id).unwrap().unwrap().state,
+        GatekeeperEventState::Passthrough
+    );
+    assert_eq!(candidate(&db, &candidate_id).state, "unreviewed");
+    assert!(
+        db.resolve_gatekeeper_event(
+            &binding,
+            "Keep",
+            GatekeeperResolution::CandidateReview {
+                verdict: Verdict::Keep,
+                reason: None,
+                question: None,
+            },
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn exhausted_attempts_file_stalled_attention() {
+    let (_dir, db, origin, candidate_id, _product) = fixture();
+    for _ in 0..7 {
+        db.promote_all_active_gatekeeper_events_unavailable().unwrap();
+        age_out(&db, &origin);
+        db.enqueue_candidate_reviews().unwrap();
+    }
+    db.promote_all_active_gatekeeper_events_unavailable().unwrap();
+    age_out(&db, &origin);
+    db.enqueue_candidate_reviews().unwrap();
+    assert_eq!(attempts(&db, &candidate_id), 8);
+    let stalled = db
+        .list_open_attention_items_of_kind(
+            boss_engine_storage_values::attention_kinds::CANDIDATE_REVIEW_STALLED_ATTENTION_KIND,
+        )
+        .unwrap();
+    assert_eq!(stalled.len(), 1);
+    assert_eq!(stalled[0].work_item_id.as_deref(), Some(origin.as_str()));
     assert_eq!(candidate(&db, &candidate_id).state, "unreviewed");
 }
 

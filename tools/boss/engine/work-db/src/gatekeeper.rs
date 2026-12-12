@@ -33,6 +33,20 @@ pub const GATEKEEPER_EVALUATION_DEADLINE_SECS: i64 = DEFAULT_GATEKEEPER_EVALUATI
 pub const GATEKEEPER_QUEUE_BOUND_SECS: i64 = DEFAULT_GATEKEEPER_QUEUE_BOUND_SECS;
 pub const FOLLOWUP_BACKLOG_MAX_ACTIVE_EVENTS: usize = DEFAULT_FOLLOWUP_BACKLOG_MAX_ACTIVE_EVENTS;
 
+/// True when the origin already holds a worker (parked) open card. Candidate
+/// raise questions use a separate slot and must not occupy this one.
+pub(crate) fn has_open_worker_card(conn: &Connection, work_item_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM operator_questions
+             WHERE work_item_id = ?1 AND status = 'open'
+               AND COALESCE(question_kind, 'worker') != 'candidate_review'
+         )",
+        [work_item_id],
+        |row| row.get(0),
+    )?)
+}
+
 /// Result of routing a worker signal through gatekeeper ingress.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GatekeeperIngressOutcome {
@@ -563,12 +577,7 @@ pub(crate) fn restore_and_promote_queued_questions_in_tx(
             ],
         )?;
     }
-    let has_open_card: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status = 'open')",
-        [&task.id],
-        |row| row.get(0),
-    )?;
-    if has_open_card {
+    if has_open_worker_card(conn, &task.id)? {
         return Ok(false);
     }
     let next_ready: Option<(String, Option<String>)> = conn
@@ -733,14 +742,7 @@ fn preserve_superseded_questions(
                 )));
 
         if can_hold && let Some(oq_id) = event.operator_question_id.as_deref() {
-            let has_open_card: bool = conn.query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM operator_questions
-                     WHERE work_item_id = ?1 AND status = 'open'
-                 )",
-                [&event.work_item_id],
-                |row| row.get(0),
-            )?;
+            let has_open_card = has_open_worker_card(conn, &event.work_item_id)?;
             conn.execute(
                 "UPDATE gatekeeper_events
                  SET state = 'resolved',
@@ -1062,14 +1064,7 @@ pub(crate) fn ingress_operator_question_in_tx(
                 sinks.preserved_attentions,
             )?;
         }
-        let has_open_card: bool = conn.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM operator_questions
-                 WHERE work_item_id = ?1 AND status = 'open'
-             )",
-            [&task.id],
-            |row| row.get(0),
-        )?;
+        let has_open_card = has_open_worker_card(conn, &task.id)?;
         let (row_status, result_question_id) = if has_open_card {
             ("pending_gatekeeper", None)
         } else {
@@ -1579,14 +1574,7 @@ fn promote_gatekeeper_event_passthrough_in_tx(
                         [oq_id],
                     )?;
                 } else {
-                    let has_open_card: bool = tx.query_row(
-                        "SELECT EXISTS(
-                             SELECT 1 FROM operator_questions
-                             WHERE work_item_id = ?1 AND status = 'open'
-                         )",
-                        [&event.work_item_id],
-                        |row| row.get(0),
-                    )?;
+                    let has_open_card = has_open_worker_card(tx, &event.work_item_id)?;
                     if !has_open_card
                         && promote_pending_question_to_open_in_tx(tx, Some(&event.id), &event.work_item_id, oq_id, now)?
                     {
@@ -2310,16 +2298,37 @@ impl WorkDb {
     /// `passthrough_unavailable` (used when `bg_coordinator_followup_triage`
     /// is disabled at runtime while `background_coordinator` stays on).
     pub fn promote_active_followup_gatekeeper_events_unavailable(&self) -> Result<Vec<GatekeeperPromotionSummary>> {
+        self.promote_active_gatekeeper_events_unavailable_for_trigger(
+            GatekeeperTriggerKind::FollowupProposals,
+            "bg_coordinator_followup_triage disabled",
+        )
+    }
+
+    /// Atomically promote every active `candidate_review` event to
+    /// `passthrough_unavailable` (used when `candidate_tasks` is disabled at
+    /// runtime while `background_coordinator` stays on).
+    pub fn promote_active_candidate_review_events_unavailable(&self) -> Result<Vec<GatekeeperPromotionSummary>> {
+        self.promote_active_gatekeeper_events_unavailable_for_trigger(
+            GatekeeperTriggerKind::CandidateReview,
+            "candidate_tasks disabled",
+        )
+    }
+
+    fn promote_active_gatekeeper_events_unavailable_for_trigger(
+        &self,
+        trigger_kind: GatekeeperTriggerKind,
+        reason: &str,
+    ) -> Result<Vec<GatekeeperPromotionSummary>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let active_ids: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT id FROM gatekeeper_events
                  WHERE state IN ('queued', 'evaluating')
-                   AND trigger_kind = 'followup_proposals'
+                   AND trigger_kind = ?1
                  ORDER BY CAST(created_at AS INTEGER) ASC, id ASC",
             )?;
-            collect_rows(stmt.query_map([], |row| row.get(0))?)?
+            collect_rows(stmt.query_map([trigger_kind.as_str()], |row| row.get(0))?)?
         };
         if active_ids.is_empty() {
             return Ok(Vec::new());
@@ -2334,7 +2343,7 @@ impl WorkDb {
                 &event_id,
                 GatekeeperDisposition::PassthroughUnavailable,
                 &now,
-                Some("bg_coordinator_followup_triage disabled"),
+                Some(reason),
             )? {
                 promoted.push(summary);
             }

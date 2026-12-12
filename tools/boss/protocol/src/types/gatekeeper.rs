@@ -137,14 +137,6 @@ pub enum CandidateRejectReason {
 }
 
 impl CandidateRejectReason {
-    pub const ALL: &'static [Self] = &[
-        Self::Duplicate,
-        Self::AlreadyDone,
-        Self::TooSmall,
-        Self::NotActionable,
-        Self::OutsideTheProduct,
-    ];
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Duplicate => "duplicate",

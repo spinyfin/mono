@@ -680,6 +680,14 @@ extension WorkTask {
             && operatorQuestion != nil
     }
 
+    /// A candidate-raise decision on this origin. The origin is not parked;
+    /// the card still shows Yes/No on whatever column it already occupies.
+    var showsOperatorQuestionWithoutHold: Bool {
+        operatorQuestion != nil
+            && !isAwaitingOperatorAnswer
+            && operatorQuestion?.provenance?.origin == .raisedByCoordinator
+    }
+
     /// `true` when the task's PR is either in GitHub's merge queue or has
     /// Merge When Ready armed (`mergeQueueState == "queued"` or
     /// `"auto_merge_enabled"`). Drives both `boardColumn` (routes the card

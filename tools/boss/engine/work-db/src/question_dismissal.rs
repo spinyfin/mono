@@ -56,7 +56,11 @@ impl WorkDb {
             }
             .into());
         }
-        if task.status != TaskStatus::Blocked || task.blocked_reason.as_deref() != Some("awaiting_operator_answer") {
+        let candidate_raise = crate::candidate_review::is_open_raise_question(&tx, &question.question.id)?;
+        if !candidate_raise
+            && (task.status != TaskStatus::Blocked
+                || task.blocked_reason.as_deref() != Some("awaiting_operator_answer"))
+        {
             return Err(OperatorQuestionError::Conflict {
                 state: task.status.to_string(),
                 answer: None,
@@ -75,15 +79,19 @@ impl WorkDb {
             params![question.question.id, serde_json::to_string(&dismissal)?],
         )?;
         anyhow::ensure!(changed == 1, "question dismissal lost inside its transaction");
-        let basis = crate::task_status_audit::compose_basis("operator_question_dismissed", provenance);
-        crate::task_status_audit::execute(
-            &tx,
-            &basis,
-            actor,
-            "UPDATE tasks SET blocked_reason = 'question_dismissed', blocked_detail = ?2,
-             autostart = 0, last_status_actor = ?3, updated_at = ?4 WHERE id = ?1",
-            params![task.id, note, actor, now],
-        )?;
+        if candidate_raise {
+            crate::candidate_review::dismiss_raise_in_tx(&tx, &question.question.id, &task.id)?;
+        } else {
+            let basis = crate::task_status_audit::compose_basis("operator_question_dismissed", provenance);
+            crate::task_status_audit::execute(
+                &tx,
+                &basis,
+                actor,
+                "UPDATE tasks SET blocked_reason = 'question_dismissed', blocked_detail = ?2,
+                 autostart = 0, last_status_actor = ?3, updated_at = ?4 WHERE id = ?1",
+                params![task.id, note, actor, now],
+            )?;
+        }
         let mut pending = PendingEvents::new();
         let _ = crate::question_dedup::dismiss_linked_items_in_tx(
             &mut pending,
