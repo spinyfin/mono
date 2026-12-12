@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use boss_engine_storage_values::FamilyOutcomeRecord;
 use boss_protocol::{
-    DRIVER_QUOTA_ORDER, DRIVER_SLUG_KIRO, DriverQuotaWindow, KiroCreditPool, KiroQuotaShare, KiroQuotaShareDelta,
+    DRIVER_QUOTA_ORDER, DRIVER_SLUG_KIRO, DriverQuotaWindow, KiroAllowance, KiroQuotaShare, KiroQuotaShareDelta,
     QUOTA_BACKGROUND_TERM, QuotaCalibrationReport, QuotaCalibrationStatus, QuotaClassWeightStatus, QuotaShareDelta,
     QuotaShareLine, QuotaTokenClass, QuotaWeightCovariance,
 };
@@ -52,7 +52,7 @@ impl ArmUsage {
 pub(super) fn for_arm(
     merged: Vec<&FamilyOutcomeRecord>,
     calibration: Option<&QuotaCalibrationReport>,
-    kiro: Option<&KiroCreditPool>,
+    kiro: Option<&KiroAllowance>,
 ) -> (Vec<QuotaShareLine>, Option<KiroQuotaShare>) {
     let usage = usage(&merged);
     (share_lines(&usage, calibration), kiro_share(&usage, kiro))
@@ -64,7 +64,7 @@ pub(super) fn deltas(
     treatment: Vec<&FamilyOutcomeRecord>,
     control: Vec<&FamilyOutcomeRecord>,
     calibration: Option<&QuotaCalibrationReport>,
-    kiro: Option<&KiroCreditPool>,
+    kiro: Option<&KiroAllowance>,
 ) -> (Vec<QuotaShareDelta>, Option<KiroQuotaShareDelta>) {
     let treatment = usage(&treatment);
     let control = usage(&control);
@@ -216,13 +216,13 @@ fn weekly_series_for_driver<'a>(
             series.driver == driver && series.window == DriverQuotaWindow::Weekly && series.limit_id.is_some()
         })
         .collect();
-    // Lead with the allowance the provider selected as the reading's summary:
+    // Lead with the allowance the provider marked as covering all models:
     // for Claude that is the all-models week, for Codex the whole-plan
     // allowance. The mark was recorded by the provider parser, so it does
     // not depend on label wording or on the absence of a model group.
     series.sort_by(|a, b| {
-        b.is_summary
-            .cmp(&a.is_summary)
+        b.covers_all_models
+            .cmp(&a.covers_all_models)
             .then_with(|| a.limit_id.cmp(&b.limit_id))
     });
     series
@@ -276,7 +276,7 @@ fn line_from_series(
     let Some(series) = series else {
         return uncalibrated_driver_line(driver, calibration, fitted_at);
     };
-    let covers_all_models = series.is_summary;
+    let covers_all_models = series.covers_all_models;
     let builder = QuotaShareLine::builder()
         .driver(driver)
         .covers_all_models(covers_all_models)
@@ -425,7 +425,7 @@ fn into_delta(line: QuotaShareLine) -> QuotaShareDelta {
         .build()
 }
 
-fn kiro_share(usage: &ArmUsage, kiro: Option<&KiroCreditPool>) -> Option<KiroQuotaShare> {
+fn kiro_share(usage: &ArmUsage, kiro: Option<&KiroAllowance>) -> Option<KiroQuotaShare> {
     if usage.kiro_runs == 0 {
         return None;
     }
@@ -443,7 +443,7 @@ fn kiro_share(usage: &ArmUsage, kiro: Option<&KiroCreditPool>) -> Option<KiroQuo
     )
 }
 
-fn kiro_delta(treatment: &ArmUsage, control: &ArmUsage, kiro: Option<&KiroCreditPool>) -> Option<KiroQuotaShareDelta> {
+fn kiro_delta(treatment: &ArmUsage, control: &ArmUsage, kiro: Option<&KiroAllowance>) -> Option<KiroQuotaShareDelta> {
     if treatment.kiro_runs == 0 && control.kiro_runs == 0 {
         return None;
     }
@@ -622,7 +622,7 @@ mod tests {
         limit_id: &str,
         limit_label: &str,
         model_group: Option<&str>,
-        is_summary: bool,
+        covers_all_models: bool,
         weights: Vec<QuotaClassWeight>,
         covariance: Option<QuotaWeightCovariance>,
     ) -> QuotaSeriesCalibration {
@@ -632,7 +632,7 @@ mod tests {
             .limit_id(limit_id)
             .limit_label(limit_label)
             .maybe_model_group(model_group.map(str::to_owned))
-            .is_summary(is_summary)
+            .covers_all_models(covers_all_models)
             .status(QuotaCalibrationStatus::Calibrated)
             .weights(weights)
             .maybe_covariance(covariance)
@@ -824,12 +824,9 @@ mod tests {
 
     #[test]
     fn kiro_line_uses_the_allowance_and_marks_a_lower_bound() {
-        let pool = KiroCreditPool::builder()
+        let pool = KiroAllowance::builder()
             .allowance_credits(1_000.0)
             .allowance_source(KiroAllowanceSource::ProviderReport)
-            .billing_period_days(30)
-            .since_epoch_s(0)
-            .until_epoch_s(1)
             .build();
         let complete = [
             family("a", vec![kiro_run("a", Some(10.0))]),
@@ -850,11 +847,7 @@ mod tests {
         assert!(share.lower_bound);
         assert_eq!(share.percent_per_merged_family, Some(0.5));
 
-        let unset = KiroCreditPool::builder()
-            .billing_period_days(30)
-            .since_epoch_s(0)
-            .until_epoch_s(1)
-            .build();
+        let unset = KiroAllowance::builder().build();
         let (_, share) = for_arm(complete.iter().collect(), None, Some(&unset));
         let share = share.expect("kiro line");
         assert!(share.percent_per_merged_family.is_none());
@@ -1079,12 +1072,9 @@ mod tests {
 
     #[test]
     fn kiro_delta_with_missing_credits_is_not_a_lower_bound() {
-        let pool = KiroCreditPool::builder()
+        let pool = KiroAllowance::builder()
             .allowance_credits(1_000.0)
             .allowance_source(KiroAllowanceSource::ProviderReport)
-            .billing_period_days(30)
-            .since_epoch_s(0)
-            .until_epoch_s(1)
             .build();
         let complete = [family("a", vec![kiro_run("a", Some(10.0))])];
         let missing = [family("b", vec![kiro_run("b", None)])];
@@ -1095,7 +1085,6 @@ mod tests {
         )
         .unwrap();
         assert!(delta.percent_per_merged_family.is_none(), "{delta:?}");
-        assert!(!delta.lower_bound, "{delta:?}");
         assert!(
             delta.not_comparable_reason.as_deref().unwrap().contains("control"),
             "{delta:?}"
@@ -1108,7 +1097,6 @@ mod tests {
         )
         .unwrap();
         assert!(delta.percent_per_merged_family.is_none(), "{delta:?}");
-        assert!(!delta.lower_bound, "{delta:?}");
 
         // No Kiro runs in a nonempty arm is zero usage, not a missing bound.
         let non_kiro = [family("c", vec![run("c", "claude", 1_000_000, 0, Some(0), 0)])];
@@ -1119,7 +1107,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(delta.percent_per_merged_family, Some(1.0), "{delta:?}");
-        assert!(!delta.lower_bound, "{delta:?}");
 
         // An arm with no merged families has no denominator at all.
         let empty: Vec<FamilyOutcomeRecord> = Vec::new();

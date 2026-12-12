@@ -29,7 +29,7 @@ mod quota_share;
 
 use boss_protocol::{
     AffectedStageRunDeltas, AffectedStageRunStats, ArmOutcomes, DriverComparison, DriverOutcomes, ExperimentListEntry,
-    ExperimentOutcomeDeltas, ExperimentOutcomes, FamilyOutcomeMetrics, KiroCreditPool, QuotaCalibrationReport,
+    ExperimentOutcomeDeltas, ExperimentOutcomes, FamilyOutcomeMetrics, KiroAllowance, QuotaCalibrationReport,
     StageTokens, StageTokensDelta,
 };
 use boss_usage_report::{PIPELINE_STAGES, RunFold, median, pipeline_stage_of, trimmed_mean};
@@ -148,7 +148,7 @@ pub struct ExperimentOutcomesOptions<'a> {
     pub quota_calibration: Option<&'a QuotaCalibrationReport>,
     /// Kiro credit allowance used by the quota-share Kiro line. When absent
     /// and the arm has Kiro runs, that line reads "allowance not set".
-    pub kiro: Option<&'a KiroCreditPool>,
+    pub kiro: Option<&'a KiroAllowance>,
 }
 
 /// Active stage scope for an experiment with a registered `primary_stage`.
@@ -687,7 +687,7 @@ fn arm_outcomes(
     stage_scope: Option<StageScope<'_>>,
     reached_stage: bool,
     calibration: Option<&QuotaCalibrationReport>,
-    kiro: Option<&KiroCreditPool>,
+    kiro: Option<&KiroAllowance>,
 ) -> ArmOutcomes {
     let (quota_share, kiro_quota_share) =
         quota_share::for_arm(scoped_merged(cohort, stage_scope, reached_stage), calibration, kiro);

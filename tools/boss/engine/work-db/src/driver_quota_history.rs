@@ -99,6 +99,16 @@ pub(super) fn migrate_window_summary(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Older snapshots remain unmarked rather than guessing scope from the summary.
+pub(super) fn migrate_window_model_scope(conn: &Connection) -> Result<()> {
+    if !crate::schema_init::table_has_column(conn, "driver_quota_snapshot_windows", "covers_all_models")? {
+        conn.execute_batch(
+            "ALTER TABLE driver_quota_snapshot_windows ADD COLUMN covers_all_models INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
+    Ok(())
+}
+
 const COLUMNS: &str = "driver, observed_at_epoch_s, state, used_percent, window_kind, \
      window_minutes, resets_at_epoch_s, resets_at_text, source, failure_kind, failure_reason";
 
@@ -246,8 +256,8 @@ impl WorkDb {
                 "INSERT INTO driver_quota_snapshot_windows (
                      sample_id, ordinal, limit_id, label, model_group, applies_to_dispatch,
                      used_percent, window_kind, window_minutes, resets_at_epoch_s, resets_at_text, source,
-                     is_summary
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                     is_summary, covers_all_models
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             )?;
             for (ordinal, limit) in reading.windows.iter().enumerate() {
                 let (kind, minutes) = window_columns(limit.window);
@@ -265,6 +275,7 @@ impl WorkDb {
                     limit.resets_at_text,
                     limit.source,
                     i64::from(limit.is_summary),
+                    i64::from(limit.covers_all_models),
                 ])?;
             }
         }
@@ -317,7 +328,7 @@ impl WorkDb {
             let mut stmt = tx.prepare_cached(
                 "SELECT w.sample_id, w.limit_id, w.label, w.model_group, w.applies_to_dispatch,
                         w.used_percent, w.window_kind, w.window_minutes,
-                        w.resets_at_epoch_s, w.resets_at_text, w.source, w.is_summary
+                        w.resets_at_epoch_s, w.resets_at_text, w.source, w.is_summary, w.covers_all_models
                  FROM driver_quota_snapshots s
                  JOIN driver_quota_snapshot_windows w ON w.sample_id = s.id
                  WHERE s.observed_at_epoch_s >= ?1 AND s.observed_at_epoch_s <= ?2
@@ -340,6 +351,7 @@ impl WorkDb {
                         resets_at_text: row.get(9)?,
                         source: row.get(10)?,
                         is_summary: row.get::<_, i64>(11)? != 0,
+                        covers_all_models: row.get::<_, i64>(12)? != 0,
                         // History stores each allowance's percentage only.
                         // A provider's absolute plan figures are not kept
                         // per reading, so a stored reading reads back
@@ -408,6 +420,28 @@ mod tests {
                 reason: "no answer within 25s".to_owned(),
             },
         }
+    }
+
+    #[test]
+    fn model_scope_upgrade_preserves_existing_summary_without_guessing_scope() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        migrate_windows(&conn).unwrap();
+        migrate_window_summary(&conn).unwrap();
+        conn.execute_batch("INSERT INTO driver_quota_snapshots (id, driver, observed_at_epoch_s, state) VALUES (1, 'codex', 0, 'reading');
+            INSERT INTO driver_quota_snapshot_windows
+            (sample_id, ordinal, limit_id, label, applies_to_dispatch, used_percent, window_kind, source, is_summary)
+            VALUES (1, 0, 'codex:primary', 'primary', 1, 5, 'other', 'test', 1)").unwrap();
+        migrate_window_model_scope(&conn).unwrap();
+        migrate_window_model_scope(&conn).unwrap();
+        let flags: (bool, bool) = conn
+            .query_row(
+                "SELECT is_summary, covers_all_models FROM driver_quota_snapshot_windows",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(flags, (true, false));
     }
 
     #[test]
@@ -521,6 +555,7 @@ mod tests {
                 .build(),
             DriverQuotaLimit::builder()
                 .id("weekly:all")
+                .covers_all_models(true)
                 .label("Current week (all models)")
                 .applies_to_dispatch(true)
                 .used_percent(3.0)

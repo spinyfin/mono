@@ -1406,6 +1406,10 @@ mod floor_tests {
                 Box::new(|c| super::super::driver_quota_history::migrate(c).unwrap()),
             ),
             (
+                "20261212_0503_driver_quota_window_model_scope",
+                Box::new(|c| super::super::driver_quota_history::migrate_window_model_scope(c).unwrap()),
+            ),
+            (
                 super::super::driver_quota_history::SUMMARY_MIGRATION_ID,
                 Box::new(|c| super::super::driver_quota_history::migrate_window_summary(c).unwrap()),
             ),

@@ -230,6 +230,29 @@ pub(crate) async fn kiro_pool(
     ))
 }
 
+/// Resolve only the plan allowance; no cost history or aggregation is needed.
+pub(crate) fn kiro_allowance(server_state: &ServerState, work_db: &WorkDb) -> boss_protocol::KiroAllowance {
+    resolve_kiro_allowance(
+        server_state
+            .settings
+            .get_int(KIRO_CREDIT_ALLOWANCE_SETTING)
+            .unwrap_or(0),
+        load_kiro_plan(work_db).as_ref(),
+    )
+}
+
+fn resolve_kiro_allowance(allowance_setting: i64, plan: Option<&KiroPlanReport>) -> boss_protocol::KiroAllowance {
+    let allowance = if allowance_setting > 0 {
+        Some((allowance_setting as f64, KiroAllowanceSource::Setting))
+    } else {
+        plan.map(|plan| (plan.allowance_credits, KiroAllowanceSource::ProviderReport))
+    };
+    boss_protocol::KiroAllowance::builder()
+        .maybe_allowance_credits(allowance.map(|(credits, _)| credits))
+        .maybe_allowance_source(allowance.map(|(_, source)| source))
+        .build()
+}
+
 /// Credits over allowance, with no fitted weight and no conversion to tokens.
 /// A set `kiro.credit_allowance` wins over the plan total Kiro reported.
 /// Only the main portion counts toward the share: it is the portion Kiro's
@@ -244,17 +267,15 @@ fn kiro_pool_from(
     totals: Option<&ProviderCreditTotals>,
     unmeasured_runs: usize,
 ) -> KiroCreditPool {
-    let allowance = if allowance_setting > 0 {
-        Some((allowance_setting as f64, KiroAllowanceSource::Setting))
-    } else {
-        plan.as_ref()
-            .map(|plan| (plan.allowance_credits, KiroAllowanceSource::ProviderReport))
-    };
+    let allowance = resolve_kiro_allowance(allowance_setting, plan.as_ref());
     let main = totals.and_then(|totals| totals.main);
-    let percent = allowance.zip(main).map(|((credits, _), main)| main / credits * 100.0);
+    let percent = allowance
+        .allowance_credits
+        .zip(main)
+        .map(|(credits, main)| main / credits * 100.0);
     KiroCreditPool::builder()
-        .maybe_allowance_credits(allowance.map(|(credits, _)| credits))
-        .maybe_allowance_source(allowance.map(|(_, source)| source))
+        .maybe_allowance_credits(allowance.allowance_credits)
+        .maybe_allowance_source(allowance.allowance_source)
         .maybe_plan(plan)
         .billing_period_days(billing_period_days)
         .since_epoch_s(window.start)
@@ -511,6 +532,28 @@ mod tests {
             used_percent: 0.2,
             resets_on: Some("2027-01-01".to_owned()),
         }
+    }
+
+    #[test]
+    fn allowance_resolution_needs_no_usage_aggregation() {
+        let provider = plan(9_326.0);
+        for setting in [-1, 0, 2_000] {
+            for plan in [None, Some(provider.clone())] {
+                let allowance = resolve_kiro_allowance(setting, plan.as_ref());
+                let pool = kiro_pool_from(setting, plan, 30, 100..200, None, 0);
+                assert_eq!(allowance.allowance_credits, pool.allowance_credits);
+                assert_eq!(allowance.allowance_source, pool.allowance_source);
+            }
+        }
+        assert_eq!(resolve_kiro_allowance(0, None).allowance_credits, None);
+        assert_eq!(
+            resolve_kiro_allowance(0, Some(&provider)).allowance_credits,
+            Some(9_326.0)
+        );
+        assert_eq!(
+            resolve_kiro_allowance(2_000, Some(&provider)).allowance_source,
+            Some(KiroAllowanceSource::Setting)
+        );
     }
 
     #[test]

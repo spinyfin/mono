@@ -1079,8 +1079,7 @@ fn quota_share_lines_print_not_calibrated_and_kiro_states() {
             ])
             .kiro_quota_share_delta(
                 boss_protocol::KiroQuotaShareDelta::builder()
-                    .lower_bound(true)
-                    .percent_per_merged_family(1.5)
+                    .not_comparable_reason("the treatment arm has Kiro runs without recorded main credits".to_owned())
                     .build(),
             )
             .build(),
@@ -1105,7 +1104,7 @@ fn quota_share_lines_print_not_calibrated_and_kiro_states() {
         "{text}"
     );
     assert!(
-        text.contains("% of Kiro credit allowance per merged family (treatment - control): +1.50  [lower bound]"),
+        text.contains("% of Kiro credit allowance per merged family (treatment - control): the treatment arm has Kiro runs without recorded main credits"),
         "{text}"
     );
 }

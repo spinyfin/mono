@@ -375,11 +375,7 @@ extension TokenUsageFormatter {
     static func kiroQuotaShareDeltaFigure(_ delta: KiroQuotaShareDelta?) -> Figure? {
         guard let delta else { return nil }
         if let percent = delta.percentPerMergedFamily {
-            var figure = Figure.known("\(signedQuotaPoints(percent))%")
-            if delta.lowerBound {
-                figure.annotation = "lower bound"
-            }
-            return figure
+            return Figure.known("\(signedQuotaPoints(percent))%")
         }
         return .unknown(delta.notComparableReason ?? "allowance not set")
     }
@@ -1757,8 +1753,7 @@ enum ExperimentComparisonBuilder {
                     ),
                 ],
                 kiroQuotaShareDelta: KiroQuotaShareDelta(
-                    lowerBound: true,
-                    percentPerMergedFamily: 1.1
+                    notComparableReason: "the treatment arm has Kiro runs without recorded main credits"
                 )
             )
         )
