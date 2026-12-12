@@ -25,6 +25,8 @@
 //! that single call within the process that created it. So a freshly
 //! started engine, which by construction has not yet run any rung-1
 //! attempt of its own, cannot be looking at a lease of its own making.
+//! Startup awaits this sweep before spawning conflict watchers or merge
+//! pollers and before accepting requests that can acquire short leases.
 //!
 //! The scoping is deliberately narrower than "any lease bearing the rung-1
 //! task-label prefix": [`crate::conflict_ladder::RUNG1_TASK_LABEL_PREFIX`]
@@ -394,5 +396,60 @@ mod tests {
         let pid = child.id() as i32;
         let _ = child.wait();
         pid
+    }
+    struct DelayedReapCube {
+        listed: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        live_lease: std::sync::atomic::AtomicBool,
+        force_releases: std::sync::atomic::AtomicUsize,
+    }
+
+    crate::stub_cube_client! { DelayedReapCube {
+        async fn list_workspaces(&self) -> anyhow::Result<Vec<boss_host_execution::types::CubeWorkspaceStatus>> {
+            self.listed.notify_one();
+            self.release.notified().await;
+            // A new lease would be indistinguishable from an orphan here:
+            // cube records its short-lived subprocess as holder.
+            if self.live_lease.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(vec![boss_host_execution::types::CubeWorkspaceStatus::builder()
+                    .workspace_id("live")
+                    .workspace_path(std::path::PathBuf::from("/tmp/live"))
+                    .state("leased")
+                    .lease_id("live-lease")
+                    .task(format!("{}{} test", crate::conflict_ladder::RUNG1_TASK_LABEL_PREFIX,
+                        engine_install_id()))
+                    .leased_at_epoch_s(1)
+                    .build()]);
+            }
+            Ok(vec![])
+        }
+        async fn force_release_lease(&self, _lease_id: &str, _reason: Option<&str>) -> anyhow::Result<()> {
+            self.force_releases.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    } }
+
+    #[tokio::test]
+    async fn delayed_reap_finishes_before_live_lease_producer_starts() {
+        let cube = std::sync::Arc::new(DelayedReapCube {
+            listed: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            live_lease: false.into(),
+            force_releases: 0.into(),
+        });
+        let producer_cube = cube.clone();
+        let startup = tokio::spawn(async move {
+            reap_orphaned_rung1_leases(producer_cube.as_ref()).await;
+            producer_cube
+                .live_lease
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        cube.listed.notified().await;
+        assert!(!cube.live_lease.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!startup.is_finished());
+        cube.release.notify_one();
+        startup.await.unwrap();
+        assert!(cube.live_lease.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(cube.force_releases.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

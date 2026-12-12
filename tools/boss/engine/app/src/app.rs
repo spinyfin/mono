@@ -787,6 +787,9 @@ struct ServerState {
     /// accept-loop start). Empty until that phase finishes in this process.
     #[builder(default)]
     post_bind_startup: Arc<std::sync::RwLock<Option<boss_protocol::StartupTimingLedger>>>,
+    /// Live background-heal ledger, measured from spawn through gate lift.
+    #[builder(default)]
+    background_startup: Arc<std::sync::RwLock<Option<boss_engine_runtime::startup_timing::StartupTimeline>>>,
     /// Coordinator session lifecycle, chat, handoff, and usage state.
     #[builder(default)]
     coordinator: CoordinatorState,

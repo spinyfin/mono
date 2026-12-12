@@ -373,6 +373,7 @@ fn engine_health_result_event_round_trips_healthy() {
             conditions: Vec::new(),
             conditions_enabled: false,
             post_bind_startup: None,
+            background_startup: None,
         },
     };
     let json = serde_json::to_string(&original).unwrap();
@@ -416,6 +417,7 @@ fn engine_health_result_event_round_trips_with_issue() {
             conditions: Vec::new(),
             conditions_enabled: false,
             post_bind_startup: None,
+            background_startup: None,
         },
     };
     let json = serde_json::to_string(&original).unwrap();
@@ -458,6 +460,7 @@ fn engine_health_result_event_round_trips_spawn_failure_streaks() {
             engine_version: "1.0.4-dev-abc123".into(),
             engine_git_sha: "abc123".into(),
             post_bind_startup: None,
+            background_startup: None,
         },
     };
     let json = serde_json::to_string(&original).unwrap();
@@ -508,6 +511,7 @@ fn engine_health_report_post_bind_startup_round_trips() {
         conditions: Vec::new(),
         conditions_enabled: false,
         post_bind_startup: Some(ledger.clone()),
+        background_startup: None,
     };
     let json = serde_json::to_string(&original).unwrap();
     assert!(json.contains("\"post_bind_startup\""), "{json}");

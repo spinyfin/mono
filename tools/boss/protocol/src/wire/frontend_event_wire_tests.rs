@@ -1549,6 +1549,7 @@ fn tag_cases() -> Vec<TagCase> {
                     conditions: vec![],
                     conditions_enabled: false,
                     post_bind_startup: None,
+            background_startup: None,
                 },
             },
             expected_tag: "engine_health_result",

@@ -22,20 +22,19 @@ async fn resolve_optional_work_item_filter(
     }
 }
 
-/// Ask a running engine for the post-bind startup ledger. Missing when the
-/// engine is bound but not yet serving, or when this process predates the
-/// field — `engine status` still reports pid/socket in that case.
-async fn fetch_post_bind_startup(socket_path: &str) -> Option<boss_protocol::StartupTimingLedger> {
+/// Opt-in health request. This waits for the accept loop; ordinary status
+/// only performs process discovery so a bound but wedged engine is diagnosable.
+async fn fetch_post_bind_startup(socket_path: &str) -> Option<boss_protocol::EngineHealthReport> {
     let mut client = BossClient::connect_socket(socket_path).await.ok()?;
     match client.send_request(&FrontendRequest::GetEngineHealth).await {
-        Ok(FrontendEvent::EngineHealthResult { report }) => report.post_bind_startup,
+        Ok(FrontendEvent::EngineHealthResult { report }) => Some(report),
         _ => None,
     }
 }
 
 pub(crate) async fn run_engine_command(command: EngineCommand, ctx: &RunContext) -> Result<(), CliError> {
     match command {
-        EngineCommand::Status => {
+        EngineCommand::Status { startup_timing } => {
             let discovered = discover_running_engine(&ctx.discovery).await;
             let running = discovered.is_some();
             let socket_path = discovered
@@ -49,7 +48,7 @@ pub(crate) async fn run_engine_command(command: EngineCommand, ctx: &RunContext)
                 .unwrap_or(&ctx.discovery.pid_file_path)
                 .to_owned();
             let pid = discovered.as_ref().and_then(|engine| engine.pid);
-            let post_bind_startup = if running {
+            let health = if running && startup_timing {
                 fetch_post_bind_startup(&socket_path).await
             } else {
                 None
@@ -60,8 +59,17 @@ pub(crate) async fn run_engine_command(command: EngineCommand, ctx: &RunContext)
                 "socket_path": socket_path,
                 "pid_file_path": pid_file_path,
             });
-            if let Some(ledger) = &post_bind_startup {
-                json["post_bind_startup"] = serde_json::to_value(ledger).map_err(CliError::internal)?;
+            let ledgers = health
+                .as_ref()
+                .into_iter()
+                .flat_map(|report| [report.post_bind_startup.as_ref(), report.background_startup.as_ref()])
+                .flatten();
+            for ledger in ledgers.clone() {
+                json[if ledger.phase == "post_bind" {
+                    "post_bind_startup"
+                } else {
+                    "background_startup"
+                }] = serde_json::to_value(ledger).map_err(CliError::internal)?;
             }
             print_entity(ctx, &json, || {
                 if running {
@@ -74,9 +82,10 @@ pub(crate) async fn run_engine_command(command: EngineCommand, ctx: &RunContext)
                 if let Some(pid) = pid {
                     println!("PID: {pid}");
                 }
-                if let Some(ledger) = &post_bind_startup {
+                for ledger in ledgers {
                     println!(
-                        "Post-bind startup: {} ms ({} steps)",
+                        "{}: {} ms ({} steps)",
+                        ledger.phase,
                         ledger.total_ms,
                         ledger.steps.len()
                     );

@@ -68,6 +68,15 @@ impl StartupTimeline {
         step_elapsed
     }
 
+    /// Snapshot completed steps while a background phase is still running.
+    pub fn snapshot(&self) -> StartupTimingLedger {
+        StartupTimingLedger {
+            phase: self.phase.to_owned(),
+            steps: self.steps.clone(),
+            total_ms: self.last_mark.duration_since(self.started).as_millis() as u64,
+        }
+    }
+
     /// Close the phase, logging its total. Any time since the last `mark`
     /// is attributed to an implicit `finish` step so nothing is dropped.
     pub fn finish(self) -> StartupTimingLedger {

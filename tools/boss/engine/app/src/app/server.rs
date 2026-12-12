@@ -1129,10 +1129,12 @@ async fn serve_scoped(
 
     post_bind.mark("boss_event_install");
 
-    let worker_settings_heal_handle = super::server_post_bind::spawn_worker_settings_heal(stable_boss_event_path_opt);
-    post_bind.mark("worker_settings_heal");
+    let worker_settings_heal_handle =
+        super::server_post_bind::spawn_worker_settings_heal(&server_state, stable_boss_event_path_opt);
+    post_bind.mark("worker_settings_heal_spawned");
 
-    super::server_post_bind::spawn_ladder_lease_reap(&server_state);
+    // Complete the reap before pollers, watchers, or handlers can acquire leases.
+    super::server_post_bind::reap_ladder_leases(&server_state).await;
     post_bind.mark("ladder_lease_reap");
 
     // Adopt tmux-hosted workers that survived the restart before the
@@ -1311,9 +1313,7 @@ async fn serve_scoped(
     }
     post_bind.mark("review_guide_attempt_reconcile");
 
-    super::server_post_bind::spawn_review_guide_startup_recovery(server_state.clone());
-    post_bind.mark("review_guide_submission_recovery");
-    post_bind.mark("review_guide_reenqueue");
+    super::server_post_bind::recover_review_guides(&server_state, &mut post_bind).await;
 
     let in_flight = match server_state.work_db.list_in_flight_executions() {
         Ok(rows) => rows
@@ -2772,7 +2772,7 @@ async fn serve_scoped(
 
     post_bind.mark("remaining_loops_spawned");
 
-    super::server_post_bind::lift_recovery_gate_after_heal(&server_state, worker_settings_heal_handle);
+    let _ = super::server_post_bind::lift_recovery_gate_after_heal(&server_state, worker_settings_heal_handle);
 
     // Orphan watcher: poll the watched parent pid every second.  When it's
     // gone (the bazel test runner that spawned us exited), fire a notify so

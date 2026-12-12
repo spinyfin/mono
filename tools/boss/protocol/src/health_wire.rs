@@ -74,10 +74,14 @@ pub struct EngineHealthReport {
     /// Most recent startup's post-bind step ledger: named steps with
     /// durations, plus total time from frontend-socket bind to accept-loop
     /// start. `None` until that phase finishes in this process. Surfaced on
-    /// `boss engine status --json` so a launch gap can be attributed
+    /// `boss engine status --startup-timing --json` so a launch gap can be attributed
     /// without log access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_bind_startup: Option<StartupTimingLedger>,
+    /// Completed background steps measured from heal spawn, including dispatch
+    /// gate lift. An empty step list means healing is still pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_startup: Option<StartupTimingLedger>,
 }
 
 /// One named step in a startup-phase ledger. `step_ms` is this step's own
