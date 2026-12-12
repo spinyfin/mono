@@ -258,6 +258,7 @@ impl ObservationApplier for ServerApplier {
         .with_subagent_origin(observation.from_subagent)
         .with_ingress_seq(ingress_seq)
         .with_observed_at_ms(observation.origin.observed.wall_unix_ms);
+        incoming.tool_call_id = observation.tool_call_id.clone();
         if let Some(source) = &observation.transcript {
             incoming = incoming.with_transcript_source(source.path.to_string_lossy().into_owned(), source.root.clone());
         } else if matches!(observation.event, boss_protocol::WorkerEvent::Stop { .. }) {

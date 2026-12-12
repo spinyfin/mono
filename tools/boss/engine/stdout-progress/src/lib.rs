@@ -113,6 +113,7 @@ impl Default for ReaderConfig {
 pub struct ProgressEnvelope {
     /// The driver-normalised event that drives the activity machine.
     pub event: WorkerEvent,
+    pub tool_call_id: Option<String>,
     /// Where this driver's transcript for the session lives, if the envelope
     /// carried it. Resolved through
     /// [`AgentDriver::transcript_path_for_session`], exactly as the socket
@@ -513,6 +514,10 @@ pub fn normalize_line(
     };
     match normalized {
         Ok(events) => {
+            let tool_call_id = progress_session.as_ref().map_or_else(
+                || boss_engine_driver::hook_tool_call_id(&raw),
+                |session| session.tool_call_id(&raw),
+            );
             let transcript_path = match progress_session.as_mut() {
                 Some(session) => session.transcript_path_for_session(&raw),
                 None => driver.transcript_path_for_session(&raw),
@@ -520,6 +525,7 @@ pub fn normalize_line(
             events
                 .into_iter()
                 .map(|event| ProgressEnvelope {
+                    tool_call_id: tool_call_id.clone(),
                     event,
                     transcript_path: transcript_path.clone(),
                 })

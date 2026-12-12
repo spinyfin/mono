@@ -577,6 +577,8 @@ pub(super) enum ProbeOrigin {
     Requested,
     /// An auto-nudge from the completion ladder.
     AutoNudge,
+    /// A non-interrupting diagnostic asking a silent worker to declare a wait.
+    HungWait,
     /// A `[task-update]` notice. Carries the edit it describes so a later
     /// edit can be folded into it while it is still queued.
     TaskUpdate(super::task_update_notice::TaskEdit),

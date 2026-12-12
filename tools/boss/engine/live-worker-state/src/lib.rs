@@ -28,6 +28,7 @@ mod declared_wait;
 mod driver_start;
 mod hook_events;
 mod never_started_reap;
+mod open_tools;
 mod prompt_acceptance;
 mod slot_lifecycle;
 mod spawn_routing;
@@ -224,6 +225,8 @@ struct NotificationRepair {
 
 #[derive(bon::Builder)]
 struct SlotMeta {
+    #[builder(default)]
+    open_tools: open_tools::OpenTools,
     /// Last hook/driver activity other than Stop. A Stop makes delivery safe;
     /// it must not erase the quiet stretch that led to that boundary.
     #[builder(required, default = None)]

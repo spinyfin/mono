@@ -381,6 +381,7 @@ fn a_yielded_cells_wait_continuation_carries_the_command_and_its_real_output() {
     session
         .normalize_progress_events(&cell_exec_call("call-pr", PR_CELL_SCRIPT))
         .unwrap();
+    assert_eq!(session.tool_call_id(&Value::Null).as_deref(), Some("call-pr"));
 
     assert_eq!(
         session
@@ -403,10 +404,12 @@ fn a_yielded_cells_wait_continuation_carries_the_command_and_its_real_output() {
         "a wait poll reports control transfer without re-announcing the command"
     );
 
+    assert_eq!(session.tool_call_id(&Value::Null).as_deref(), Some("call-pr"));
     let chunk = r#"{"chunk_id":"ab","exit_code":0,"output":"https://github.com/spinyfin/mono/pull/9\n"}"#;
     let events = session
         .normalize_progress_events(&cell_completed_output("call-wait", chunk))
         .unwrap();
+    assert_eq!(session.tool_call_id(&Value::Null).as_deref(), Some("call-pr"));
     assert_eq!(
         events,
         vec![WorkerEvent::PostToolUse {

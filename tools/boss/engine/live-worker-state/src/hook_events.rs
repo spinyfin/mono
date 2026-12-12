@@ -170,6 +170,18 @@ impl LiveWorkerStateRegistry {
     /// Every other late event describes a state the worker has already left
     /// and is refused.
     pub fn apply_hook_event(&self, slot_id: u8, origin: HookOrigin, event: &WorkerEvent) -> HookApplied {
+        self.apply_tool_hook_event(slot_id, origin, event, None)
+    }
+
+    /// Apply a boundary with its provider call identity. A completion only
+    /// closes that call, even when sibling tools finish out of order.
+    pub fn apply_tool_hook_event(
+        &self,
+        slot_id: u8,
+        origin: HookOrigin,
+        event: &WorkerEvent,
+        call_id: Option<&str>,
+    ) -> HookApplied {
         let ingress_seq = origin.ingress_seq;
         // Resolved before `inner` is locked: the source has its own lock and
         // must never be taken while the slot map is held.
@@ -223,7 +235,29 @@ impl LiveWorkerStateRegistry {
                 );
                 let snapshot = wait_snapshot(&wait_source, &state.run_id, now_secs);
                 observe_wait_declaration(meta, snapshot);
-                let (resumed_after, repaired) = reconcile_late_event(state, meta, ingress_seq, event, origin, snapshot);
+                let (resumed_after, mut repaired) =
+                    reconcile_late_event(state, meta, ingress_seq, event, origin, snapshot);
+                if matches!(event, WorkerEvent::Stop { .. }) && !origin.from_subagent {
+                    meta.open_tools.end_earlier_turn(ingress_seq);
+                    state.current_tool = meta.open_tools.current_tool();
+                    if let Some(condition) = meta.open_tools.condition() {
+                        meta.semantic_tool_condition = condition;
+                    }
+                }
+                // Parallel boundaries are deltas, not snapshots. A newer sibling
+                // hook does not supersede this call's start or completion.
+                if call_id.is_some()
+                    && meta.last_stop_seq.is_none_or(|stop| ingress_seq > stop)
+                    && matches!(event, WorkerEvent::PreToolUse { .. } | WorkerEvent::PostToolUse { .. })
+                {
+                    meta.open_tools.apply(event, call_id, origin.ingress_seq);
+                    state.current_tool = meta.open_tools.current_tool();
+                    meta.semantic_tool_condition = meta
+                        .open_tools
+                        .condition()
+                        .unwrap_or(super::semantic_progress::SemanticToolCondition::Idle);
+                    repaired = true;
+                }
                 if repaired && matches!(state.activity, WorkerActivity::Idle | WorkerActivity::WaitingForInput) {
                     settle_slot(state, meta, state.activity, snapshot);
                 }
@@ -266,7 +300,14 @@ impl LiveWorkerStateRegistry {
         {
             meta.semantic_progress_at = Some(event_time);
         }
-        meta.semantic_tool_condition = next_tool_condition(event, meta.semantic_tool_condition);
+        meta.open_tools.apply(event, call_id, origin.ingress_seq);
+        meta.semantic_tool_condition = meta.open_tools.condition().unwrap_or_else(|| {
+            if matches!(event, WorkerEvent::PreToolUse { .. } | WorkerEvent::PostToolUse { .. }) {
+                super::semantic_progress::SemanticToolCondition::Idle
+            } else {
+                next_tool_condition(event, meta.semantic_tool_condition)
+            }
+        });
         // A subagent's tool hooks say nothing about the main session's turn:
         // they can land after the main session's `Stop`, and counting them
         // would reopen a turn that has genuinely ended.
@@ -323,15 +364,15 @@ impl LiveWorkerStateRegistry {
                 state.current_tool = None;
                 meta.blocking_prompt_pending = false;
             }
-            WorkerEvent::PreToolUse { tool_name, .. } => {
+            WorkerEvent::PreToolUse { .. } => {
                 state.activity = WorkerActivity::Working;
-                state.current_tool = Some(tool_name.clone());
+                state.current_tool = meta.open_tools.current_tool();
                 meta.notification_pending = false;
                 meta.notification_pending_seq = None;
                 meta.blocking_prompt_pending = false;
             }
             WorkerEvent::PostToolUse { .. } => {
-                state.current_tool = None;
+                state.current_tool = meta.open_tools.current_tool();
                 state.last_tool_ended_at = state.last_event_at.clone();
                 if !origin.from_subagent {
                     meta.tool_completed_since_prompt = true;

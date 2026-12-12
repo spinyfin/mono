@@ -192,3 +192,68 @@ async fn raw_agy_quota_then_tool_progress_does_not_publish_idle_error() {
     );
     assert_stop_publishes_no_idle(&db, &run_id, &transcript).await;
 }
+
+#[tokio::test]
+async fn grok_parallel_hook_ids_reach_the_reducer_and_prevent_a_false_hang() {
+    use crate::hung_worker::{HungSignals, hung_since};
+    use crate::live_worker_state::{HookOrigin, LiveWorkerStateRegistry};
+    let (_dir, db, run_id) = db_with_started_execution(Some("grok"));
+    let drivers = DriverRegistry::default();
+    let live = LiveWorkerStateRegistry::new();
+    live.register_spawn(1, &run_id, "grok", 42, None);
+    for (kind, name, id) in [
+        ("pre_tool_use", "todo_write", "A"),
+        ("pre_tool_use", "run_terminal_command", "B"),
+        ("post_tool_use", "todo_write", "A"),
+    ] {
+        let raw = serde_json::json!({"hookEventName": kind, "sessionId": "parent",
+            "toolName": name, "toolUseId": id, "toolInput": {}, "toolResult": {}, "_boss_run_id": run_id});
+        let incoming = handle_payload(&db, &drivers, &raw.to_string()).await.unwrap().unwrap();
+        assert_eq!(incoming.tool_call_id.as_deref(), Some(id));
+        live.apply_tool_hook_event(
+            1,
+            HookOrigin {
+                observed_at_ms: Some(1000),
+                ..HookOrigin::default()
+            },
+            &incoming.event,
+            incoming.tool_call_id.as_deref(),
+        );
+    }
+    let state = live.get(1).unwrap();
+    assert_eq!(state.current_tool.as_deref(), Some("Bash"));
+    assert!(
+        hung_since(
+            &state,
+            live.semantic_progress_for_slot(1).as_ref(),
+            crate::driver::ProgressFidelity::Rich,
+            HungSignals::default(),
+            100_000
+        )
+        .is_none()
+    );
+    live.apply_tool_hook_event(
+        1,
+        HookOrigin {
+            observed_at_ms: Some(1000),
+            ..HookOrigin::default()
+        },
+        &boss_protocol::WorkerEvent::PostToolUse {
+            session_id: "parent".into(),
+            tool_name: "Bash".into(),
+            tool_input: serde_json::json!({}),
+            tool_response: serde_json::json!({}),
+        },
+        Some("B"),
+    );
+    assert!(
+        hung_since(
+            &live.get(1).unwrap(),
+            live.semantic_progress_for_slot(1).as_ref(),
+            crate::driver::ProgressFidelity::Rich,
+            HungSignals::default(),
+            100_000
+        )
+        .is_some()
+    );
+}
