@@ -1534,7 +1534,7 @@ async fn checks_wait_fails_when_nudge_protection_cannot_be_declared() {
         .unwrap();
     fx.server_state
         .wait_registry
-        .cancel(&fx.execution_id, first.generation, now, "done");
+        .release(&fx.execution_id, first.holder_id, now, "done");
     let second = fx
         .server_state
         .wait_registry
@@ -1542,7 +1542,7 @@ async fn checks_wait_fails_when_nudge_protection_cannot_be_declared() {
         .unwrap();
     fx.server_state
         .wait_registry
-        .cancel(&fx.execution_id, second.generation, now, "done");
+        .release(&fx.execution_id, second.holder_id, now, "done");
     let view = checks_view(call_checks(&fx.server_state, Some(self_pid()), &fx.execution_id, true, Some(1)).await);
     assert_eq!(view.outcome, PrChecksOutcome::Error);
     assert!(
