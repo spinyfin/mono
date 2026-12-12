@@ -22,6 +22,7 @@ enum TokenUsageTab: String, CaseIterable, Identifiable {
     case topRuns
     case overTime
     case experiments
+    case reviewYield
 
     var id: String { rawValue }
     var title: String {
@@ -30,6 +31,7 @@ enum TokenUsageTab: String, CaseIterable, Identifiable {
         case .topRuns: return "Top runs"
         case .overTime: return "Over time"
         case .experiments: return "Experiments"
+        case .reviewYield: return "Review yield"
         }
     }
 }
@@ -130,6 +132,7 @@ struct TokenUsageWindow: View {
     @State private var customUntil: Date
     @State private var groupPrimary: UsageDimension?
     @State private var groupSecondary: UsageDimension?
+    @State private var reviewProduct: String?
     @State private var selectedExperiment: String?
     @State private var selectedComparisonTarget: ExperimentComparisonTarget?
     @State private var requestedExperimentUsageKey: String?
@@ -293,6 +296,8 @@ struct TokenUsageWindow: View {
                 overTimeContent
             case .experiments:
                 experimentsContent
+            case .reviewYield:
+                reviewYieldContent
             }
         }
         .frame(minWidth: 900, minHeight: 520)
@@ -322,6 +327,7 @@ struct TokenUsageWindow: View {
             // the Breakdown tab never pays for them.
             if newTab == .overTime { requestSeries() }
             if newTab == .topRuns { requestTopRuns() }
+            if newTab == .reviewYield { requestReviews() }
             if newTab == .experiments {
                 if selectedComparisonTarget == nil, let selectedExperiment {
                     selectedComparisonTarget = .experiment(selectedExperiment)
@@ -333,6 +339,12 @@ struct TokenUsageWindow: View {
             focusMissedBecauseTruncated = false
             guard hasAppeared else { return }
             debounceRefresh()
+        }
+        .onChange(of: reviewProduct) { _, _ in
+            chatModel.findingRejections.invalidatePending(clearingReport: true)
+            guard hasAppeared, tab == .reviewYield else { return }
+            let query = makeQuery()
+            chatModel.requestFindingRejections(since: query.sinceEpochS, until: query.untilEpochS, product: reviewProduct)
         }
         .onChange(of: selectedComparisonTarget) { _, newTarget in
             selectedExperimentDriver = nil
@@ -495,6 +507,28 @@ struct TokenUsageWindow: View {
         .opacity(experimentComparisonError != nil && snapshot != nil ? 0.55 : 1)
     }
 
+    private var reviewYieldContent: some View {
+        TokenUsageReviewView(
+            state: chatModel.reviewYield,
+            rejections: chatModel.findingRejections,
+            connected: chatModel.isConnected,
+            product: $reviewProduct,
+            products: reviewProducts,
+            reveal: { workItem, product in _ = chatModel.revealWorkCard(workItem, productID: product) }
+        )
+    }
+
+    private var reviewProducts: [(id: String, name: String)] {
+        var names = Dictionary(chatModel.products.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        for product in chatModel.reviewYield.report?.scopeDecisions?.products ?? [] {
+            names[product.productId] = product.productName
+        }
+        for product in chatModel.findingRejections.report?.stats.byProduct ?? [] where names[product.key] == nil {
+            names[product.key] = product.key
+        }
+        return names.map { (id: $0.key, name: $0.value) }.sorted { $0.name < $1.name }
+    }
+
     private var overTimeInitial: TokenUsageOverTimeInitial {
         switch captureScene {
         case .overTimeGrouped:
@@ -519,7 +553,7 @@ struct TokenUsageWindow: View {
                     options: TokenUsageTab.allCases,
                     title: \.title
                 )
-                .frame(width: 380)
+                .frame(width: 480)
                 NativeSegmentedPicker(
                     "Range",
                     selection: $range,
@@ -540,8 +574,10 @@ struct TokenUsageWindow: View {
                     Toggle("Roll up revisions", isOn: $rollUpRevisions)
                         .toggleStyle(.checkbox)
                 }
-                Toggle("Estimated USD", isOn: estimateUsdBinding)
-                    .toggleStyle(.checkbox)
+                if tab != .reviewYield {
+                    Toggle("Estimated USD", isOn: estimateUsdBinding)
+                        .toggleStyle(.checkbox)
+                }
                 stalePill
                 Button(action: requestAll) {
                     Image(systemName: "arrow.clockwise")
@@ -560,6 +596,13 @@ struct TokenUsageWindow: View {
                         ProgressView()
                             .controlSize(.small)
                     }
+                }
+            } else if tab == .reviewYield {
+                HStack {
+                    experimentPicker
+                    Text("Experiment splits apply to yield and Deep criteria. Process metrics use all experiments.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
                 }
             } else if tab == .experiments {
                 HStack(spacing: 8) {
@@ -803,6 +846,7 @@ struct TokenUsageWindow: View {
                 case .breakdown: return chatModel.tokenUsage.receivedAt
                 case .overTime: return chatModel.tokenUsageSeries.receivedAt
                 case .topRuns: return chatModel.topRuns.receivedAt
+                case .reviewYield: return chatModel.reviewYield.receivedAt
                 case .experiments:
                     if effectiveComparisonTarget == .sol {
                         return chatModel.solComparison.receivedAt
@@ -1347,6 +1391,10 @@ struct TokenUsageWindow: View {
 
     private func debounceRefresh() {
         chatModel.invalidatePendingTokenUsage()
+        // Filters are shared across tabs; discard the old review cohort even
+        // when another tab is visible so it cannot reappear on return.
+        chatModel.reviewYield.invalidatePending(clearingReport: true)
+        chatModel.findingRejections.invalidatePending(clearingReport: true)
         if tab == .topRuns { chatModel.invalidatePendingTopRuns() }
         let needsSeries = tab == .overTime && (seriesInvalidated || seriesFingerprint != lastSeriesFingerprint)
         if needsSeries {
@@ -1365,6 +1413,7 @@ struct TokenUsageWindow: View {
             guard chatModel.isConnected else { return }
             issueRowsQuery()
             if tab == .topRuns { requestTopRuns() }
+            if tab == .reviewYield { requestReviews() }
             if tab == .overTime && (seriesInvalidated || seriesFingerprint != lastSeriesFingerprint) {
                 requestSeries()
             }
@@ -1382,6 +1431,13 @@ struct TokenUsageWindow: View {
         if tab == .overTime { requestSeries() }
         if tab == .topRuns { requestTopRuns() }
         if tab == .experiments { requestExperimentComparison() }
+        if tab == .reviewYield { requestReviews() }
+    }
+
+    private func requestReviews() {
+        let query = makeQuery()
+        chatModel.requestReviewYield(since: query.sinceEpochS, until: query.untilEpochS, experiment: selectedExperiment)
+        chatModel.requestFindingRejections(since: query.sinceEpochS, until: query.untilEpochS, product: reviewProduct)
     }
 
     private func issueRowsQuery() {

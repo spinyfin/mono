@@ -1,0 +1,167 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import Boss
+
+@MainActor
+final class TokenUsageReviewTests: XCTestCase {
+    func testWireCountsAreFormattedWithoutReplacingUnknownWithZero() throws {
+        let report = try fixture()
+        let role = try XCTUnwrap(report.arms.first?.phases.first?.roles.first)
+        XCTAssertEqual(TokenUsageReviewFormatter.roles([role]).rows.first?[2], "1")
+        XCTAssertEqual(TokenUsageReviewFormatter.remediation(role.revisions), ["4", "3", "2", "1", "1"])
+        XCTAssertEqual(TokenUsageReviewFormatter.rate(nil), "Unknown")
+        XCTAssertNotEqual(TokenUsageReviewFormatter.rate(0), "Unknown")
+        XCTAssertEqual(TokenUsageReviewFormatter.duration(nil), "Unknown")
+        XCTAssertEqual(TokenUsageReviewFormatter.duration(0), "0 s")
+        XCTAssertEqual(report.scopeDecisions?.products.first?.bucket.answerRates["unanswered"], 0.5)
+        let rejected = try rejections()
+        XCTAssertEqual(TokenUsageReviewFormatter.ownerAnswer(rejected.rows[0]), "Unanswered")
+        XCTAssertEqual(TokenUsageReviewFormatter.ownerAnswer(rejected.rows[1]), "Overturned")
+        var payload = try fixturePayload()
+        payload.removeValue(forKey: "scope_decisions")
+        XCTAssertNil(ReviewYieldReport.parse(payload)?.scopeDecisions)
+        payload["arms"] = [["batches": "corrupt"]]
+        XCTAssertNil(ReviewYieldReport.parse(payload), "corrupt figures must fail decoding")
+    }
+
+    func testModelCorrelatesRepliesAndPreservesWindowAndProductFilters() throws {
+        let model = ChatViewModel(socketPath: "/tmp/boss-review-tests-\(UUID().uuidString).sock")
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        var sent: [[String: Any]] = []
+        model.engine.outboundRecorder = { sent.append($0) }
+        defer { model.applyEventForTest(.disconnected); model.engine.outboundRecorder = nil }
+        model.requestReviewYield(since: 100, until: 200, experiment: "batched_search")
+        let old = try XCTUnwrap(model.reviewYield.pendingRequestId)
+        model.reviewYield.invalidatePending(clearingReport: true)
+        model.requestReviewYield(since: 300, until: 400, experiment: nil)
+        let current = try XCTUnwrap(model.reviewYield.pendingRequestId)
+        model.applyEventForTest(.reviewYieldReport(report: try fixture(), requestId: old))
+        XCTAssertNil(model.reviewYield.report)
+        model.applyEventForTest(.reviewYieldReport(report: try fixture(), requestId: current))
+        XCTAssertNotNil(model.reviewYield.report)
+        model.requestFindingRejections(since: 300, until: 400, product: "product")
+        let filter = try XCTUnwrap(sent.last?["filter"] as? [String: Any])
+        XCTAssertEqual(filter["product_id"] as? String, "product")
+        XCTAssertEqual(filter["since_epoch_secs"] as? Int64, 300)
+        XCTAssertEqual(filter["until_epoch_secs"] as? Int64, 400)
+        let request = try XCTUnwrap(model.findingRejections.pendingRequestId)
+        XCTAssertTrue(model.receiveTokenUsageError(message: "query failed", requestId: request))
+        XCTAssertEqual(model.findingRejections.error, "query failed")
+        model.applyEventForTest(.findingDispositionReport(report: try rejections(), requestId: request))
+        XCTAssertNil(model.findingRejections.report, "late success cannot overwrite a settled error")
+        model.requestFindingRejections(since: 400, until: 500, product: nil)
+        model.failTokenUsageOnDisconnect()
+        XCTAssertFalse(model.findingRejections.loading)
+        XCTAssertNotNil(model.findingRejections.error)
+    }
+
+    func testRenderReviewStates() throws {
+        let report = try fixture()
+        let rejectionReport = try rejections()
+        for section in ReviewYieldSection.allCases {
+            let view = TokenUsageReviewView(state: UsageRequestState(report: report), rejections: UsageRequestState(report: rejectionReport), connected: true, product: .constant(nil), products: [("product", "Example product")], reveal: { _, _ in }, section: section)
+            try render(view, name: "review-\(section.id)-populated")
+            var empty = report
+            empty.arms = []
+            empty.scopeDecisions = try emptyScope()
+            let emptyRejections = try XCTUnwrap(FindingDispositionReport.parse([
+                "rows": [], "stats": ["findings_total": 0, "rejected_total": 0, "by_product": [], "by_disposition": [], "by_severity": [], "by_source": [],
+                                      "confirmations": ["raised": 0, "confirmed": 0, "overturned": 0, "pending": 0]],
+            ]))
+            try render(TokenUsageReviewView(state: UsageRequestState(report: empty), rejections: UsageRequestState(report: emptyRejections), connected: true, product: .constant(nil), products: [], reveal: { _, _ in }, section: section), name: "review-\(section.id)-empty")
+            try render(TokenUsageReviewView(state: UsageRequestState(error: "Report unavailable"), rejections: UsageRequestState(error: "Report unavailable"), connected: true, product: .constant(nil), products: [], reveal: { _, _ in }, section: section), name: "review-\(section.id)-error")
+        }
+        try render(ReviewScopeView(report: report.scopeDecisions, product: nil, reveal: { _, _ in }, showingFindings: true), name: "review-scope-findings")
+        try render(ReviewRejectionsView(state: UsageRequestState(report: rejectionReport), reveal: { _, _ in }, showingFindings: true), name: "review-rejected-findings")
+        var single = report
+        single.experiment = nil
+        single.arms = [report.arms[0]]
+        single.arms[0].arm = nil
+        single.arms[0].phases[0].roles = [report.arms[0].phases[0].roles[0]]
+        try render(TokenUsageReviewView(state: UsageRequestState(report: single), rejections: UsageRequestState(), connected: true, product: .constant(nil), products: [], reveal: { _, _ in }), name: "review-single-role-no-experiment")
+        var singleRejection = rejectionReport
+        singleRejection.rows = [rejectionReport.rows[0]]
+        try render(ReviewRejectionsView(state: UsageRequestState(report: singleRejection), reveal: { _, _ in }, showingFindings: true), name: "review-single-rejection")
+        var multiple = report
+        var criterion = report.arms[0].deep.criteria[0]
+        criterion.criterion = "changed_files"
+        criterion.rule = "More than 25 changed files"
+        multiple.arms[0].deep.criteria.append(criterion)
+        try render(TokenUsageReviewView(state: UsageRequestState(report: multiple), rejections: UsageRequestState(), connected: true, product: .constant(nil), products: [], reveal: { _, _ in }, section: .deep), name: "review-multiple-deep-criteria")
+        var scope = try XCTUnwrap(report.scopeDecisions)
+        var answered = scope.rows[0]
+        answered.id = "answered"
+        answered.answer = "in_scope"
+        answered.timeToAnswerSecs = 60
+        scope.rows.append(answered)
+        try render(ReviewScopeView(report: scope, product: "product", reveal: { _, _ in }, showingFindings: true), name: "review-multiple-scope-findings")
+        try render(TokenUsageReviewView(state: UsageRequestState(loading: true), rejections: UsageRequestState(), connected: true, product: .constant(nil), products: [], reveal: { _, _ in }), name: "review-loading")
+        try render(TokenUsageReviewView(state: UsageRequestState(report: report, error: "Connection lost"), rejections: UsageRequestState(), connected: false, product: .constant(nil), products: [], reveal: { _, _ in }), name: "review-disconnected")
+    }
+
+    func testRenderWindowNavigation() throws {
+        let model = ChatViewModel(socketPath: "/tmp/boss-review-window-\(UUID().uuidString).sock")
+        try render(TokenUsageWindow(chatModel: model), name: "token-usage-navigation")
+    }
+
+    private func render<V: View>(_ view: V, name: String) throws {
+        let host = NSHostingView(rootView: view.padding().frame(width: 1400, height: 1500).background(Color(nsColor: .windowBackgroundColor)))
+        host.frame = NSRect(x: 0, y: 0, width: 1400, height: 1500)
+        host.appearance = NSAppearance(named: .aqua)
+        host.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        let root = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"] ?? NSTemporaryDirectory()
+        let url = URL(fileURLWithPath: root).appendingPathComponent(name + ".png")
+        try data.write(to: url)
+        XCTAssertGreaterThan(data.count, 10_000, "render must contain the actual UI")
+    }
+
+    private func fixture() throws -> ReviewYieldReport {
+        try XCTUnwrap(ReviewYieldReport.parse(try fixturePayload()))
+    }
+
+    private func emptyScope() throws -> ReviewScopeStatsReport {
+        try XCTUnwrap(ReviewReportDecoder.decode([
+            "products": [], "rows": [], "totals": [
+                "decisions_raised": 0, "findings_held": 0,
+                "by_trigger": ["a": 0, "b": 0, "c": 0, "d": 0],
+                "by_answer": ["in_scope": 0, "dropped": 0, "follow_up": 0, "unanswered": 0],
+                "by_trigger_answer": [:], "trigger_rates": [:], "answer_rates": [:],
+            ],
+        ]))
+    }
+
+    private func fixturePayload() throws -> [String: Any] {
+        let remediation: [String: Any] = ["minted": 4, "changed_code": 3, "merged": 2, "changed_code_and_merged": 1, "still_open": 1]
+        let post: [String: Any] = ["batches": 6, "verdicts": 5, "findings": 12, "critical_or_high_findings": 3, "passed_gate": 4, "remediation": remediation, "from_critical_or_high": remediation]
+        let role: [String: Any] = ["role": "claude_reviewer", "reviews": 7, "unreadable_reports": 1, "findings": 12, "by_severity": ["critical": 1, "high": 2, "medium": 5, "low": 4], "passing_gate": 4, "passing_on_always_on_category_only": 1, "by_category": [["label": "correctness", "count": 8], ["label": "tests", "count": 4]], "revisions": remediation, "followups": remediation]
+        var second = role
+        second["role"] = "supervisor"
+        let decisions: [String: Any] = ["remediations_without_source_attribution": 1, "verdicts": 6, "unreadable_verdicts": 1, "passed_gate": 4, "passed_on_critical_or_high": 3, "passed_on_always_on_category_only": 1, "gate_outcomes": [["label": "completed_with_findings", "count": 4]], "revisions": remediation, "followups": remediation, "from_critical_or_high": remediation, "from_always_on_category_only": remediation]
+        let arm: [String: Any] = ["arm": "treatment", "batches": 8, "phases": [["phase": "pre_merge_round_1", "batches": 8, "batches_without_verdict": 2, "roles": [role, second], "decisions": decisions]], "deep": ["pre_merge_batches": 3, "post_merge_batches": 2, "no_current_criterion": 1, "unreadable_classifications": 1, "criteria": [["criterion": "changed_lines", "rule": "More than 1000 changed lines", "pre_merge_batches": 3, "post_merge": post]]], "post_merge_eligibility": ["rule": "Stored size rule", "stays_eligible": post, "would_be_excluded": post, "unknown_size": post]]
+        var control = arm
+        control["arm"] = "control"
+        let answers = ["in_scope": 1, "dropped": 0, "follow_up": 0, "unanswered": 1]
+        let bucket: [String: Any] = ["decisions_raised": 1, "findings_held": 2, "median_time_to_answer_secs": 60, "by_trigger": ["a": 2, "b": 0, "c": 2, "d": 0], "by_answer": answers, "by_trigger_answer": ["a": answers, "c": answers], "trigger_rates": ["a": 1.0, "b": 0.0, "c": 1.0, "d": 0.0], "answer_rates": ["in_scope": 0.5, "dropped": 0.0, "follow_up": 0.0, "unanswered": 0.5]]
+        var product = bucket
+        product["product_id"] = "product"
+        product["product_name"] = "Example product"
+        product["product_slug"] = "example"
+        let held: [String: Any] = ["id": "held", "product_id": "product", "work_item_id": "work", "work_item_name": "Repair synchronization", "pr_url": "https://github.com/example/repo/pull/1", "finding_id": "C1", "finding_title": "Reconcile existing stored rows", "scope_reason": "A+C", "answer": "unanswered", "raised_at": 100]
+        return ["generated_at_epoch_s": 300, "since_epoch_s": 100, "until_epoch_s": 200, "experiment": "batched_search", "arms": [arm, control], "notes": ["Recent remediation outcomes are lower bounds while work is still open."], "scope_decisions": ["since_epoch_s": 100, "until_epoch_s": 199, "totals": bucket, "products": [product], "rows": [held]]]
+    }
+
+    private func rejections() throws -> FindingDispositionReport {
+        let group: [String: Any] = ["key": "rejected_premise", "findings": 8, "rejected": 2, "rejection_rate": 0.25]
+        let pending: [String: Any] = ["id": "pending", "work_item_id": "revision", "work_item_name": "Repair synchronization", "product_id": "product", "pr_url": "https://github.com/example/repo/pull/1", "review_round": 1, "finding_id": "C1", "severity": "high", "reviewer_sources": ["claude-1"], "disposition": "rejected_premise", "evidence": "The fixture proves no persisted rows exist before synchronization.", "triggered_confirmation": true, "created_at": "100"]
+        var answered = pending
+        answered["id"] = "answered"
+        answered["finding_id"] = "C2"
+        answered["owner_answer"] = "overturned"
+        return try XCTUnwrap(FindingDispositionReport.parse(["rows": [pending, answered], "stats": ["findings_total": 8, "rejected_total": 2, "rejection_rate": 0.25, "by_product": [["key": "product", "findings": 8, "rejected": 2, "rejection_rate": 0.25]], "by_disposition": [group], "by_severity": [group], "by_source": [group], "confirmations": ["raised": 2, "confirmed": 0, "overturned": 1, "pending": 1, "overturn_rate": 1.0]]]))
+    }
+}

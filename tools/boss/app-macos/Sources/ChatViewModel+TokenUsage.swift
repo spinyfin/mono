@@ -252,6 +252,8 @@ extension ChatViewModel {
             experimentRegistry.receiveFailure(message)
             return true
         }
+        if reviewYield.receiveError(message: message, requestId: requestId) { return true }
+        if findingRejections.receiveError(message: message, requestId: requestId) { return true }
         if solComparison.receiveError(message: message, requestId: requestId) { return true }
         if topRuns.receiveError(message: message, requestId: requestId) { return true }
         return receiveWorkItemCostError(message: message, requestId: requestId)
@@ -265,6 +267,8 @@ extension ChatViewModel {
             experimentRegistry.receiveFailure(message)
         }
         solComparison.failOnDisconnect()
+        reviewYield.failOnDisconnect()
+        findingRejections.failOnDisconnect()
         topRuns.failOnDisconnect()
         for key in Array(workItemCosts.keys) {
             workItemCosts[key]?.failOnDisconnect()

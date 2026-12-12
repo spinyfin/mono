@@ -736,6 +736,8 @@ final class ChatViewModel: ObservableObject {
     @Published var experimentUsage = TokenUsageSessionState()
     @Published var experimentOutcomes = ExperimentOutcomesSessionState()
     @Published var experimentRegistry = ExperimentRegistryState()
+    @Published var reviewYield = UsageRequestState<ReviewYieldReport>()
+    @Published var findingRejections = UsageRequestState<FindingDispositionReport>()
     @Published var solComparison = SolComparisonSessionState()
     /// Latest Top runs reply for the Token Usage window's Top runs tab.
     @Published var topRuns = TopCostSessionState()

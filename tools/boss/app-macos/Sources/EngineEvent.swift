@@ -338,6 +338,8 @@ enum EngineEvent {
     /// Reply to `get_experiment_outcomes`; same request-id rule as the rows reply.
     case experimentOutcomesReport(report: ExperimentOutcomesReport, requestId: String?)
     /// Reply to `get_sol_comparison_report`; same request-id rule as the rows reply.
+    case reviewYieldReport(report: ReviewYieldReport, requestId: String?)
+    case findingDispositionReport(report: FindingDispositionReport, requestId: String?)
     case solComparisonReport(report: SolComparisonReport, requestId: String?)
     /// Reply to `get_top_cost_consumers`; same request-id rule as the rows reply.
     case topCostConsumers(report: TopCostReport, requestId: String?)
