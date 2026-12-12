@@ -49,6 +49,7 @@ use crate::transcript_store::durable_transcript_containment_root;
 mod approval_watch;
 pub mod classify_error;
 mod composer_text;
+pub mod credit_rate_limit;
 pub mod environment;
 pub mod home;
 pub mod integrity;
@@ -60,6 +61,7 @@ pub mod permissions;
 pub mod profile;
 mod progress;
 pub mod quota;
+pub mod retry_log;
 mod transcript;
 mod turn_boundary;
 mod turn_end_recovery;
@@ -700,7 +702,13 @@ impl AgentDriver for KiroDriver {
     }
 
     fn extract_error_from_transcript(&self, lines: &[serde_json::Value]) -> Option<String> {
-        boss_engine_transient_error::extract_flagged_worker_error(lines)
+        // A new native turn supersedes the previous turn's provider error,
+        // even before its first assistant/tool record has been flushed.
+        let start = lines
+            .iter()
+            .rposition(|line| line["subtype"] == "turn_start")
+            .unwrap_or(0);
+        boss_engine_transient_error::extract_flagged_worker_error(&lines[start..])
     }
 
     fn classify_error(&self, raw_output: &str) -> WorkerErrorClass {

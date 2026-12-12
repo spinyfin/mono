@@ -1108,6 +1108,34 @@ impl WorkDb {
         Ok(cleared)
     }
 
+    /// Hold dispatch after a live provider refusal without ending its worker.
+    /// Unlike balance exhaustion, this also admits short credit-rate limits.
+    pub fn record_live_provider_refusal(
+        &self,
+        driver: &str,
+        execution_id: &str,
+        evidence: &str,
+        retry_at: i64,
+        now: i64,
+    ) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        record_hard_driver_refusal_in(
+            &tx,
+            driver,
+            execution_id,
+            &boss_engine_driver::HardDriverRefusal {
+                reason: evidence.to_owned(),
+                reset_epoch_s: Some(retry_at),
+            },
+            now,
+        )?;
+        let mut pending = PendingEvents::new();
+        super::review_batch_quota::reconcile_review_batches_for_quota_in_tx(&tx, self.review_pool_size, &mut pending)?;
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(())
+    }
+
     /// Record that `driver` is quota-exhausted without creating a successor.
     /// Short rate limits are not exhaustion: they clear this execution's
     /// probe hold, if any, and leave the engine-wide record unchanged.

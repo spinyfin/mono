@@ -708,3 +708,30 @@ fn probe_failures_do_not_renew_known_resets() {
         }
     }
 }
+
+#[tokio::test]
+async fn live_kiro_credit_rate_refusal_is_visible_as_a_driver_condition() {
+    let (state, _dir) = super::super::tests::test_server_state();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let evidence = boss_engine_driver::kiro::credit_rate_limit::MESSAGE;
+    state
+        .work_db
+        .record_live_provider_refusal("kiro", "live-worker", evidence, now + 300, now)
+        .unwrap();
+    let conditions = build_current_conditions(&state);
+    let condition = conditions
+        .iter()
+        .find(|c| c.scope == ConditionScope::Driver("kiro".into()))
+        .unwrap();
+    assert_eq!(condition.kind, ConditionKind::DriverQuotaExhausted);
+    assert!(condition.evidence.contains(evidence));
+    assert!(
+        state
+            .work_db
+            .driver_availability()
+            .unwrap()
+            .exclusions
+            .iter()
+            .any(|line| line.starts_with("kiro excluded:"))
+    );
+}

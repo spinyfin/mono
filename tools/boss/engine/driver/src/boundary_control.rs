@@ -6,6 +6,11 @@
 pub trait BoundaryControl: Send + Sync {
     fn verify_boundary(&self) -> anyhow::Result<()>;
     fn input_ready(&self) -> anyhow::Result<bool>;
+    /// A narrowly corroborated provider refusal can end a native turn without
+    /// a Stop. Drivers must retain their ordinary admission fences.
+    fn prepare_credit_retry(&self, _pane: &str) -> anyhow::Result<()> {
+        anyhow::bail!("driver does not support credit refusal recovery")
+    }
     fn authorize_input(&self, text: &str) -> anyhow::Result<()>;
     /// Release only this delivery's unconsumed reservation after a transport error.
     fn revoke_input(&self, _text: &str) -> anyhow::Result<()> {

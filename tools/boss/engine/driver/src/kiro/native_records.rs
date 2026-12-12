@@ -47,6 +47,7 @@ impl NativeRecords {
                 self.approvals.record_failure(failure);
             }
         }
+        self.ledger.apply_credit_refusals(&binding.0)?;
         file.seek(SeekFrom::Start(self.offset))?;
         let mut reader = BufReader::new(file);
         let mut line = Vec::new();
@@ -71,6 +72,7 @@ impl NativeRecords {
                     let payload = &raw["payload"];
                     self.approvals.observe(&raw, self.ledger.active.as_deref())?;
                     let boundary = self.ledger.observe(payload)?;
+                    self.ledger.apply_credit_refusals(&binding.0)?;
                     match payload["type"].as_str() {
                         Some("user") => self.pending_user = true,
                         Some("turn_start") if boundary => self.pending_user = false,

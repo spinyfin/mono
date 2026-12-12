@@ -342,6 +342,10 @@ fn content_has_tool_block(value: &Value) -> bool {
 /// `{message:{text}}` / top-level `{content}` shapes.
 fn entry_text(line: &Value) -> String {
     let message = line.get("message").unwrap_or(line);
+    // Native Kiro errors normalize to a system row with a string message.
+    if let Some(text) = message.as_str() {
+        return text.to_owned();
+    }
     if let Some(blocks) = message.get("content").and_then(Value::as_array) {
         let mut parts = Vec::new();
         for block in blocks {
@@ -475,6 +479,20 @@ impl RecoveryPolicy {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn string_messages_distinguish_errors_from_assistant_progress() {
+        // Kiro native errors normalize to flagged system rows.
+        let error = json!({"type":"system", "isApiErrorMessage":true, "message":"rate limit exceeded"});
+        let assistant = json!({"type":"assistant", "message":"Continuing the interrupted step"});
+        assert_eq!(
+            extract_flagged_worker_error(std::slice::from_ref(&error)),
+            Some("rate limit exceeded".into())
+        );
+        assert!(!is_progress_entry(&error));
+        assert!(is_progress_entry(&assistant));
+        assert_eq!(extract_flagged_worker_error(&[error, assistant]), None);
+    }
 
     // ─── classify_claude_error ────────────────────────────────────────
 

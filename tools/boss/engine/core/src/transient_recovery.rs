@@ -119,6 +119,9 @@
 //! execution only gets one nudge attempt per engine session before the
 //! sweep falls back to orphan+respawn.
 
+mod kiro_credit_recovery;
+mod provider_requeue;
+
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -170,6 +173,17 @@ const ERROR_CLIP_BYTES: usize = 240;
 #[async_trait]
 pub trait WorkerNudger: Send + Sync {
     async fn nudge_worker(&self, run_id: &str, text: String) -> Result<(), String>;
+
+    /// Resume a corroborated credit refusal through the driver's admission control.
+    async fn resume_credit_worker(&self, run_id: &str, text: String) -> Result<(), String> {
+        self.nudge_worker(run_id, text).await
+    }
+
+    /// Read the current visible pane for drivers whose interactive failures
+    /// are not always written to their native transcript.
+    async fn capture_worker(&self, _run_id: &str) -> Result<String, String> {
+        Err("pane capture unavailable".into())
+    }
 
     /// Push the current `LiveWorkerState` snapshot to UI subscribers
     /// (the macOS app's Agents tab, `bossctl agents list --json` topic
@@ -455,16 +469,20 @@ async fn process_state(
 
     let grace_cutoff = now_epoch_secs - RECOVERY_GRACE_SECS;
 
-    // Skip slots that are actively progressing or not yet up — only
-    // a wedged-idle / errored / terminated slot can be stalled on an
-    // API error. (A working slot's last transcript entry is a tool
-    // call, never the trailing error, so it would be filtered out
-    // anyway; this just avoids the file read.)
-    if !should_inspect(state.activity) {
+    let execution_id = state.run_id.clone();
+    // Working workers on other drivers retain the original early-return and
+    // grace accounting. Resolve only the small driver binding first.
+    if !should_inspect(state.activity)
+        && work_db
+            .launched_driver_slug(&execution_id)
+            .ok()
+            .flatten()
+            .or_else(|| work_db.get_execution_driver_slug(&execution_id).ok().flatten())
+            .as_deref()
+            != Some("kiro")
+    {
         return;
     }
-
-    let execution_id = state.run_id.clone();
     let execution = match work_db.get_execution(&execution_id) {
         Ok(e) => e,
         Err(err) => {
@@ -475,6 +493,9 @@ async fn process_state(
     // Terminal executions are settled (completion path / dead-PID
     // sweep / a prior recovery pass handled them).
     if execution.status.is_terminal() {
+        if let Err(error) = work_db.delete_metadata(&format!("kiro_credit_recovery.{execution_id}")) {
+            tracing::warn!(execution_id, %error, "could not clean settled Kiro recovery");
+        }
         return;
     }
 
@@ -486,6 +507,20 @@ async fn process_state(
             outcome.grace_skipped += 1;
             return;
         }
+    }
+
+    // Kiro's interactive rate refusal may not emit a native Stop. Inspect
+    // its specific idle-prompt evidence even if the last hook says Working.
+    match kiro_credit_recovery::recover(cx, &execution, &state, now_epoch_secs, outcome, occupancy).await {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(execution_id, %error, "Kiro credit-rate recovery failed; retrying next sweep");
+            return;
+        }
+    }
+    if !should_inspect(state.activity) {
+        return;
     }
 
     // Ground truth: the transcript. No path → no signal → leave it
@@ -547,49 +582,16 @@ async fn process_state(
         && let Some(signal) = driver.extract_provider_limit(&error_text, now_epoch_secs)
         && signal.worker_error_class(now_epoch_secs) == WorkerErrorClass::QuotaExhausted
     {
-        let driver_name = driver.descriptor().name;
-        let pane_outcome = release_slot(reaper, &execution_id).await;
-        if pane_outcome != PaneReleaseOutcome::Reaped {
-            tracing::info!(
-                execution_id,
-                ?pane_outcome,
-                "quota-hit worker was not requeued this tick: pane release did not reap"
-            );
-            return;
-        }
-        release_predecessor_lease(work_db, cube_client, host_adapters, &execution, occupancy).await;
-        let reason = format!(
-            "Requeued after {driver_name} provider limit: {}",
-            crate::driver::format_quota_terminal_detail(driver_name, &signal)
-        );
-        match work_db.requeue_provider_limit(&execution_id, driver_name, &signal, now_epoch_secs, &reason) {
-            Ok(ProviderLimitRequeue::Requeued(_)) => {
-                outcome.resumed += 1;
-                dispatch_events
-                    .emit(
-                        DispatchEvent::new(Stage::TransientRecovery, Outcome::Ok, &execution_id)
-                            .with_work_item(&execution.work_item_id)
-                            .with_details(serde_json::json!({"class": "provider_limit", "driver": driver_name,
-                        "reset_epoch_s": signal.reset_epoch_s, "error": signal.provider_message})),
-                    )
-                    .await;
-                coordinator.kick();
-            }
-            Ok(ProviderLimitRequeue::OrphanedForRoleRecovery) => {
-                dispatch_events
-                    .emit(
-                        DispatchEvent::new(Stage::TransientRecovery, Outcome::Ok, &execution_id)
-                            .with_work_item(&execution.work_item_id)
-                            .with_details(serde_json::json!({"class": "provider_limit", "driver": driver_name,
-                                "action": "orphaned_for_role_recovery", "reset_epoch_s": signal.reset_epoch_s,
-                                "error": signal.provider_message})),
-                    )
-                    .await;
-                coordinator.kick();
-            }
-            Ok(ProviderLimitRequeue::AlreadySettled) => {}
-            Err(err) => tracing::warn!(execution_id, ?err, "could not requeue provider-limited worker"),
-        }
+        provider_requeue::requeue(
+            cx,
+            &execution,
+            driver.descriptor().name,
+            &signal,
+            now_epoch_secs,
+            outcome,
+            occupancy,
+        )
+        .await;
         return;
     }
 
@@ -1284,6 +1286,9 @@ mod tests {
     use crate::test_support::*;
     use crate::transient_error::RecoveryPolicy;
     use crate::work::{ExecutionStatus, WorkDb};
+
+    #[path = "kiro_credit_recovery_tests.rs"]
+    mod kiro_credit_recovery_tests;
 
     // ─── stubs ────────────────────────────────────────────────────────
     // `NoopCube` / `NoopRunner` come from `crate::test_support::*`.

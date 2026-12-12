@@ -589,3 +589,48 @@ fn invalid_run_refuses_progress_observation_without_panicking() {
     });
     assert!(matches!(ingress, crate::ProgressIngress::HookCallback(ref wiring) if wiring.hooks.is_empty()));
 }
+
+#[tokio::test]
+async fn corroborated_credit_refusal_survives_reader_restart_without_a_synthetic_stop() {
+    let fx = NativeFixture::new("credit-refusal-replay").await;
+    let first = record("turn_start", "refused");
+    fx.append(&first);
+    let mut reader = fx.reader();
+    reader.normalize_progress_events(&first).unwrap();
+    let control = KiroDriver::default().boundary_control(&fx.run).unwrap();
+    assert!(!control.input_ready().unwrap());
+    let pane = format!(
+        "• {}\n▸ Credits: turn 1 • session 1 | Time: 1s\n> ask a question or describe a task",
+        super::credit_rate_limit::MESSAGE
+    );
+    control.prepare_credit_retry(&pane).unwrap();
+    super::native_records::forget(&fx.run);
+    assert!(control.input_ready().unwrap());
+    let next = record("turn_start", "continued");
+    fx.append(&next);
+    let events = reader.normalize_progress_events(&next).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, WorkerEvent::UserPromptSubmit { .. }))
+    );
+    assert!(!events.iter().any(|event| matches!(event, WorkerEvent::Stop { .. })));
+    let mut restarted = fx.reader();
+    restarted.normalize_progress_events(&first).unwrap();
+    restarted.normalize_progress_events(&next).unwrap();
+    // Delayed native Stop for the refused generation must not end the retry.
+    assert!(
+        restarted
+            .normalize_progress_events(&record("turn_end", "refused"))
+            .unwrap()
+            .is_empty()
+    );
+    let end = record("turn_end", "continued");
+    assert!(
+        restarted
+            .normalize_progress_events(&end)
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, WorkerEvent::Stop { .. }))
+    );
+}
