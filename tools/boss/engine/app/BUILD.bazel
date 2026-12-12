@@ -38,6 +38,7 @@ APP_DEPS = [
     "//tools/boss/engine/live-worker-state",
     "//tools/boss/engine/merge-poller",
     "//tools/boss/engine/metrics",
+    "//tools/boss/engine/observation-contracts",
     "//tools/boss/engine/offsite-backup",
     "//tools/boss/engine/proposal-validation",
     "//tools/boss/engine/quota-calibration",

@@ -14,7 +14,6 @@ use tokio::sync::Mutex;
 
 use super::*;
 use crate::test_support::*;
-mod shared_ci_tests;
 #[cfg(test)]
 use crate::work::{CommentAnchor, CreateCommentInput, WorkItem};
 use crate::work::{
@@ -697,6 +696,8 @@ mod probe_tier_tests;
 mod remediation_push_tests;
 #[cfg(test)]
 mod schedule_tests;
+#[cfg(test)]
+mod shared_ci_tests;
 #[cfg(test)]
 mod sweep_tests;
 #[cfg(test)]
