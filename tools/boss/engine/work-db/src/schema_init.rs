@@ -1730,6 +1730,10 @@ mod floor_tests {
             }),
         ));
         steps.push((
+            super::super::project_plans::MIGRATION_ID,
+            Box::new(|c| super::super::project_plans::migrate(c).unwrap()),
+        ));
+        steps.push((
             super::super::execution_launch_config::EXECUTION_AND_COORDINATOR_EFFORT_MIGRATION_ID,
             Box::new(|c| {
                 super::super::execution_launch_config::migrate_execution_and_coordinator_effort(c).unwrap();

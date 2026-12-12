@@ -1,8 +1,13 @@
 //! Deterministic validation of the footprint declared by a design author.
 
+/// Maximum major deliverables a single implementation entry may declare.
+pub const MAX_MAJOR_DELIVERABLES: usize = 3;
+/// Maximum estimated files a single implementation entry may declare. This is
+/// below the repository's enforced 30-file PR limit to leave margin.
+pub const MAX_ESTIMATED_FILES: usize = 25;
 /// Maximum changed lines an entry may estimate, excluding declared
 /// [`GeneratedDeletions`].
-const MAX_CHANGED_LINES: usize = 1_500;
+pub const MAX_CHANGED_LINES: usize = 1_500;
 
 /// Generated lockfiles whose whole-file deletion may be reported separately
 /// from the changed-line estimate. Matched on the path's basename only.
@@ -60,6 +65,12 @@ impl TaskFootprint {
 /// Fenced examples cannot satisfy a required field. Reject duplicate fields so
 /// a second, larger estimate cannot be hidden behind the first.
 pub fn parse_task_footprint(body: &str) -> Result<TaskFootprint, String> {
+    validate_task_footprint(body).map_err(|errors| errors.join("; "))
+}
+
+/// Report independently detectable footprint violations together.
+pub fn validate_task_footprint(body: &str) -> Result<TaskFootprint, Vec<String>> {
+    let mut errors = Vec::new();
     let mut deliverables = Vec::new();
     let mut files = Vec::new();
     let mut estimate = None;
@@ -97,11 +108,18 @@ pub fn parse_task_footprint(body: &str) -> Result<TaskFootprint, String> {
             };
             if !active.is_empty() {
                 if !seen.insert(active) {
-                    return Err(format!("duplicate {label} field"));
+                    errors.push(format!("duplicate {label} field"));
+                    continue;
                 }
                 match active {
-                    "estimate" => estimate = Some(parse_estimate(value.trim_end_matches("**"))?),
-                    "generated" => generated = Some(parse_generated_deletions(value.trim_end_matches("**"))?),
+                    "estimate" => match parse_estimate(value.trim_end_matches("**")) {
+                        Ok(value) => estimate = Some(value),
+                        Err(reason) => errors.push(reason),
+                    },
+                    "generated" => match parse_generated_deletions(value.trim_end_matches("**")) {
+                        Ok(value) => generated = Some(value),
+                        Err(reason) => errors.push(reason),
+                    },
                     "files" if !value.trim().is_empty() => files.push(value.trim().to_owned()),
                     _ => {}
                 }
@@ -136,55 +154,63 @@ pub fn parse_task_footprint(body: &str) -> Result<TaskFootprint, String> {
         }
     }
     if deliverables.is_empty() {
-        return Err("missing numbered Major deliverables list".to_owned());
+        errors.push("missing numbered Major deliverables list".to_owned());
     }
-    if deliverables.len() > 3 {
-        return Err(format!("{} major deliverables exceeds limit of 3", deliverables.len()));
+    if deliverables.len() > MAX_MAJOR_DELIVERABLES {
+        errors.push(format!(
+            "{} major deliverables exceeds limit of {MAX_MAJOR_DELIVERABLES}",
+            deliverables.len()
+        ));
     }
     if files.is_empty() {
-        return Err("missing Likely changed files list".to_owned());
+        errors.push("missing Likely changed files list".to_owned());
     }
     let mut listed_files = 0usize;
     let mut deleted_paths = std::collections::HashSet::new();
     for item in &files {
-        let (path, rest) = if let Some(quoted) = item.strip_prefix('`') {
-            quoted
-                .split_once('`')
-                .ok_or_else(|| format!("unclosed backtick in file path: {item}"))?
-        } else {
-            item.split_once(' ').unwrap_or((item, ""))
-        };
-        if path.is_empty()
-            || path.chars().any(char::is_whitespace)
-            || (!item.starts_with('`') && !path.contains('/') && !path.contains('.'))
-        {
-            return Err(format!("expected explicit file path or glob, got {item}"));
-        }
-        let count = if path.contains(['*', '?', '[']) {
-            parse_glob_file_count(rest, item)?
-        } else {
-            1
-        };
-        listed_files = listed_files.checked_add(count).ok_or("file count overflow")?;
-        if rest.trim_start().starts_with("(delete)") {
-            deleted_paths.insert(path);
+        let parsed = validate_file_entry(item);
+        match parsed {
+            Ok((path, rest, count)) => {
+                match listed_files.checked_add(count) {
+                    Some(count) => listed_files = count,
+                    None => errors.push("file count overflow".to_owned()),
+                }
+                if rest.trim_start().starts_with("(delete)") {
+                    deleted_paths.insert(path);
+                }
+            }
+            Err(reason) => errors.push(reason),
         }
     }
-    let generated_deletions = generated
-        .map(|generated| validate_generated_deletions(generated, &deleted_paths))
-        .transpose()?;
-    let (file_count, changed_lines) = estimate.ok_or("missing Estimated size: ~N files / ~M changed lines")?;
-    if file_count > 25 || changed_lines > MAX_CHANGED_LINES {
-        return Err(format!(
-            "estimated {file_count} files / {changed_lines} changed lines exceeds limit of 25 files / 1,500 changed lines \
-             (whole-file deletions of generated lockfiles may be declared separately with \
-             `Generated deletions: ~K lines (<path>, <path>)`, each path also listed under Likely changed files as `(delete)`)"
+    let generated_deletions = match generated
+        .map(|g| validate_generated_deletions(g, &deleted_paths))
+        .transpose()
+    {
+        Ok(value) => value,
+        Err(reason) => {
+            errors.push(reason);
+            None
+        }
+    };
+    let (file_count, changed_lines) = estimate.unwrap_or_else(|| {
+        errors.push("missing Estimated size: ~N files / ~M changed lines".to_owned());
+        (0, 0)
+    });
+    if file_count > MAX_ESTIMATED_FILES {
+        errors.push(format!(
+            "estimated {file_count} files / {changed_lines} changed lines exceeds limit of {MAX_ESTIMATED_FILES} files"
         ));
+    }
+    if changed_lines > MAX_CHANGED_LINES {
+        errors.push(format!("estimated {file_count} files / {changed_lines} changed lines exceeds limit of {MAX_CHANGED_LINES} changed lines (whole-file deletions of generated lockfiles may be declared separately with `Generated deletions: ~K lines (<path>, <path>)`, each path also listed under Likely changed files as `(delete)` )"));
     }
     if listed_files > file_count {
-        return Err(format!(
+        errors.push(format!(
             "file list covers ~{listed_files} files but estimate states ~{file_count}"
         ));
+    }
+    if !errors.is_empty() {
+        return Err(errors);
     }
     Ok(TaskFootprint {
         deliverables,
@@ -193,6 +219,28 @@ pub fn parse_task_footprint(body: &str) -> Result<TaskFootprint, String> {
         changed_lines,
         generated_deletions,
     })
+}
+
+fn validate_file_entry(item: &str) -> Result<(&str, &str, usize), String> {
+    let (path, rest) = if let Some(quoted) = item.strip_prefix('`') {
+        quoted
+            .split_once('`')
+            .ok_or_else(|| format!("unclosed backtick in file path: {item}"))?
+    } else {
+        item.split_once(' ').unwrap_or((item, ""))
+    };
+    if path.is_empty()
+        || path.chars().any(char::is_whitespace)
+        || (!item.starts_with('`') && !path.contains('/') && !path.contains('.'))
+    {
+        return Err(format!("expected explicit file path or glob, got {item}"));
+    }
+    let count = if path.contains(['*', '?', '[']) {
+        parse_glob_file_count(rest, item)?
+    } else {
+        1
+    };
+    Ok((path, rest, count))
 }
 
 fn parse_estimate(value: &str) -> Result<(usize, usize), String> {

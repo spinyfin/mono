@@ -945,6 +945,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: progression_network::migrate,
         },
         Migration {
+            id: project_plans::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: project_plans::migrate,
+        },
+        Migration {
             id: "20261110_2300_prompt_confirmation".into(),
             legacy_version: None,
             apply: |conn| {

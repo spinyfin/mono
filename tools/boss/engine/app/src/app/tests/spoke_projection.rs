@@ -2864,3 +2864,96 @@ async fn spoke_small_overage_round_trip_and_flag_off_replay() {
         }
     }
 }
+
+#[tokio::test]
+async fn keyless_project_plan_from_the_gateway_is_applied_replayed_and_cycles_are_refused() {
+    let mut fx = Fixture::new(boss_engine_completion::PrStatus::Fresh { url: PR_URL.into() });
+    let db = &fx.state.work_db;
+    let product = match db.get_work_item(&fx.work_item_id).unwrap() {
+        boss_work_db::WorkItem::Chore(task) | boss_work_db::WorkItem::Task(task) => task.product_id,
+        other => panic!("expected task: {other:?}"),
+    };
+    let project = db
+        .create_project(boss_protocol::CreateProjectInput {
+            product_id: product,
+            name: "Design".into(),
+            description: None,
+            goal: None,
+            autostart: false,
+            no_design_task: true,
+            design_reasoning_effort_xhigh: false,
+        })
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET kind = 'design', project_id = ?2 WHERE id = ?1",
+            rusqlite::params![fx.work_item_id, project.id],
+        )
+        .unwrap();
+    let payload = json!({"entries": [{"title": "Storage", "kind": "project_task", "deliverables": ["Persist"], "likely_changed_files": ["src/storage.rs"], "estimated_changed_files": 1, "estimated_changed_lines": 100, "effort": "small", "reasoning": "One unit", "description": "Persist data"}], "notes": "One storage unit."});
+    let validated = boss_engine_proposal_validation::validate_payload(ProposalKind::ProjectPlan, &payload).unwrap();
+    let key = boss_engine_proposal_validation::select_idempotency_key(
+        &fx.execution_id,
+        ProposalKind::ProjectPlan,
+        &validated.canonical_json,
+        None,
+        123,
+    )
+    .unwrap();
+    fx.receive_proposal(
+        &key,
+        ProposalKind::ProjectPlan,
+        v1::ProposalKind::OtherValidated,
+        payload.clone(),
+    );
+    fx.projector().drain().await;
+    let decisions = fx.wire.decisions();
+    assert_eq!(decisions.last().unwrap().code, ResultCode::Ok as i32, "{decisions:?}");
+    assert_eq!(
+        fx.state
+            .work_db
+            .project_plan_for_design_task(&fx.work_item_id)
+            .unwrap()
+            .unwrap()
+            .plan
+            .entries[0]
+            .title,
+        "Storage"
+    );
+    fx.receive_proposal(
+        &key,
+        ProposalKind::ProjectPlan,
+        v1::ProposalKind::OtherValidated,
+        payload.clone(),
+    );
+    fx.projector().drain().await;
+    assert_eq!(
+        fx.state
+            .work_db
+            .list_worker_proposals_for_execution(&fx.execution_id, ProposalKind::ProjectPlan)
+            .unwrap()
+            .len(),
+        1
+    );
+    let mut cyclic = payload;
+    cyclic["edges"] = json!([{"dependent": "Storage", "prerequisite": "Storage"}]);
+    fx.receive_proposal(
+        "cycle",
+        ProposalKind::ProjectPlan,
+        v1::ProposalKind::OtherValidated,
+        cyclic,
+    );
+    fx.projector().drain().await;
+    let decisions = fx.wire.decisions();
+    assert_ne!(decisions.last().unwrap().code, ResultCode::Ok as i32);
+    assert!(decisions.last().unwrap().reason.contains("self-edge"));
+    assert_eq!(
+        fx.state
+            .work_db
+            .list_worker_proposals_for_execution(&fx.execution_id, ProposalKind::ProjectPlan)
+            .unwrap()
+            .len(),
+        1
+    );
+}

@@ -1299,8 +1299,16 @@ impl Gateway {
                     && let Err(error) = validation::check_rate_caps(
                         kind,
                         ProposalCounts {
-                            total: state.proposals.iter().filter(|p| !is_run_write(&p.kind)).count(),
-                            for_kind: state.proposals.iter().filter(|p| p.kind == kind.as_str()).count(),
+                            total: state
+                                .proposals
+                                .iter()
+                                .filter(|p| !is_run_write(&p.kind) && p.kind != "project_plan")
+                                .count(),
+                            for_kind: if kind == ProposalKind::ProjectPlan {
+                                0
+                            } else {
+                                state.proposals.iter().filter(|p| p.kind == kind.as_str()).count()
+                            },
                         },
                     )
                 {
@@ -1312,7 +1320,7 @@ impl Gateway {
                 tracing::warn!(run = execution.run_id, %error, "worker output capture failed at done");
             }
         }
-        self.enqueue(
+        let result = self.enqueue(
             execution,
             queued,
             |state| {
@@ -1321,14 +1329,48 @@ impl Gateway {
                 validation::check_rate_caps(
                     kind,
                     ProposalCounts {
-                        total: state.proposals.iter().filter(|p| !is_run_write(&p.kind)).count(),
-                        for_kind: state.proposals.iter().filter(|p| p.kind == kind.as_str()).count(),
+                        total: state
+                            .proposals
+                            .iter()
+                            .filter(|p| !is_run_write(&p.kind) && p.kind != "project_plan")
+                            .count(),
+                        for_kind: if kind == ProposalKind::ProjectPlan {
+                            0
+                        } else {
+                            state.proposals.iter().filter(|p| p.kind == kind.as_str()).count()
+                        },
                     },
                 )
             },
             Some(watermark),
             stamp,
-        )
+        )?;
+        if kind != ProposalKind::ProjectPlan {
+            return Ok(result);
+        }
+        // Plans must receive authoritative semantic validation before the CLI
+        // reports success. Never hold the journal lock while waiting for ingress.
+        let proposal_id = match &result {
+            FrontendEvent::WorkerGatewayResult { value, .. } => value["receipt"]["id"].as_str().map(str::to_owned),
+            _ => None,
+        };
+        let Some(proposal_id) = proposal_id else {
+            return Ok(result);
+        };
+        loop {
+            {
+                let journal = lock(&self.journal)?;
+                if let Some(bytes) = journal.source(&identity(execution), &decision_key(&proposal_id))? {
+                    let (_, state) = state(&journal, &identity(execution))?;
+                    if let Some(receipt) = state.proposals.iter().find(|p| p.id == proposal_id) {
+                        let mut receipt = receipt.clone();
+                        receipt.decision = Some(serde_json::from_slice(&bytes)?);
+                        return Ok(receipt_event(&receipt, false));
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
     }
 
     /// `boss comment guide-outcome`: a run-scoped mutation. It is queued as a
@@ -1738,3 +1780,92 @@ fn receipt_event(receipt: &Receipt, duplicate: bool) -> FrontendEvent {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod project_plan_submission_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn submission_waits_for_authoritative_acceptance_or_rejection() {
+        for code in [v1::ResultCode::Ok, v1::ResultCode::Rejected] {
+            let root = tempfile::tempdir().unwrap();
+            let gateway = Gateway {
+                journal: Arc::new(Mutex::new(
+                    Journal::open(&root.path().join("state"), "host", Default::default()).unwrap(),
+                )),
+                state_dir: root.path().join("state"),
+                probe: Arc::new(|_| Box::pin(async { Ok(("source".into(), 0)) })),
+            };
+            let execution = ExecutionRecord::builder()
+                .execution_id("execution")
+                .run_id("run")
+                .spawn_token("token")
+                .assignment_generation(1)
+                .lease_id("lease")
+                .workspace_id("workspace")
+                .session("session")
+                .phase(boss_host_execution::worker::Phase::Alive)
+                .boot_id("boot")
+                .pid(1_u64)
+                .driver_id("claude")
+                .build();
+            gateway
+                .journal
+                .lock()
+                .unwrap()
+                .save_execution(
+                    &execution.run_id,
+                    &execution.spawn_token,
+                    &serde_json::to_vec(&execution).unwrap(),
+                )
+                .unwrap();
+            let stamp = v1::Stamp {
+                boot_id: "boot".into(),
+                wall_unix_ms: 1234,
+                awake_ns: 1,
+                elapsed_ns: 1,
+            };
+            let payload = json!({"entries": [{"title": "Storage", "kind": "project_task",
+                "deliverables": ["Persist"], "likely_changed_files": ["src/lib.rs"],
+                "estimated_changed_files": 1, "estimated_changed_lines": 100,
+                "effort": "small", "reasoning": "One unit", "description": "Persist data"}],
+                "notes": "One storage unit."});
+            let submit = gateway.submit(&execution, ProposalKind::ProjectPlan, payload, None, &stamp);
+            tokio::pin!(submit);
+            tokio::select! {
+                result = &mut submit => panic!("returned before hub decision: {result:?}"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+            }
+            let receipt = {
+                let journal = gateway.journal.lock().unwrap();
+                state(&journal, &identity(&execution)).unwrap().1.proposals[0].clone()
+            };
+            assert!(receipt.id.starts_with("auto:project_plan:execution:"));
+            gateway
+                .apply(&v1::Command {
+                    sequence: 1,
+                    command_id: "decision".into(),
+                    not_after_unix_ms: 99999,
+                    run: Some(identity(&execution)),
+                    body: Some(command::Body::ProposalDecision(v1::ProposalDecision {
+                        proposal_id: receipt.id,
+                        code: code as i32,
+                        reason: "authoritative validation".into(),
+                        result_json: b"{}".to_vec(),
+                    })),
+                })
+                .unwrap();
+            let result = tokio::time::timeout(std::time::Duration::from_secs(3), submit)
+                .await
+                .unwrap()
+                .unwrap();
+            match result {
+                FrontendEvent::WorkerGatewayResult { status, value } => {
+                    assert_eq!(status, "hub_decision");
+                    assert_eq!(value["receipt"]["decision"]["code"], code as i32);
+                }
+                other => panic!("expected hub decision, got {other:?}"),
+            }
+        }
+    }
+}

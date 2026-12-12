@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 mod agy_review_loop;
 mod gated_answer;
 mod gatekeeper_supersession;
+mod project_plans;
 mod review_guide_loop;
 
 fn operator_question_payload() -> Value {
@@ -2877,6 +2878,16 @@ async fn every_kind_can_be_submitted() {
             }
             ProposalKind::AutomationOutcome => json!({"outcome": "skip", "reason": "clean"}),
             ProposalKind::PrCreated => json!({"pr_url": "https://github.com/o/r/pull/1"}),
+            ProposalKind::ProjectPlan => json!({
+                "entries": [{
+                    "title": "Add the storage contract", "kind": "project_task",
+                    "deliverables": ["Persist the validated plan."], "likely_changed_files": ["src/storage.rs"],
+                    "estimated_changed_files": 2, "estimated_changed_lines": 200,
+                    "effort": "small", "reasoning": "One reviewable storage seam.",
+                    "description": "Add the validated plan table.",
+                }],
+                "edges": [],
+            }),
             ProposalKind::ReviewGuide => json!({"body_markdown": "# Guide"}),
             ProposalKind::ReviewOutcomes => json!({"outcomes":[]}),
             ProposalKind::FindingDisposition => json!({
@@ -2931,6 +2942,17 @@ async fn every_kind_can_be_submitted() {
             assert_eq!(error.code, ProposalErrorCode::NotAccepted, "{kind}");
             assert!(
                 error.message.contains("only a live progression run"),
+                "{kind}: {}",
+                error.message
+            );
+            continue;
+        }
+        if kind == ProposalKind::ProjectPlan {
+            // A plain chore run is refused: project plans require a design task.
+            let error = rejected(response);
+            assert_eq!(error.code, ProposalErrorCode::ValidationFailed);
+            assert!(
+                error.message.contains("require a design task execution"),
                 "{kind}: {}",
                 error.message
             );

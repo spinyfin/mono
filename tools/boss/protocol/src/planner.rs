@@ -82,10 +82,11 @@ pub struct PlannerInput {
 /// `autostart = false` and require operator release regardless — but it
 /// escalates the attention-item prominence so the operator knows to
 /// scrutinize the plan before releasing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Confidence {
     High,
+    #[default]
     Medium,
     Low,
 }
@@ -98,6 +99,295 @@ impl Confidence {
             Confidence::Low => "low",
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Worker-submitted project plans
+// ---------------------------------------------------------------------------
+
+/// One implementation entry with its declared footprint and rationale.
+#[derive(bon::Builder, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[builder(on(String, into))]
+#[serde(deny_unknown_fields)]
+pub struct ProjectPlanEntry {
+    /// Optional proposal-local edge identifier. Edges may use this or `title`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(alias = "name")]
+    pub title: String,
+    pub kind: TaskKind,
+    pub deliverables: Vec<String>,
+    pub likely_changed_files: Vec<String>,
+    #[serde(alias = "estimated_files")]
+    pub estimated_changed_files: usize,
+    #[serde(alias = "estimated_lines")]
+    pub estimated_changed_lines: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_deletions: Option<ProjectPlanGeneratedDeletions>,
+    pub effort: EffortLevel,
+    pub reasoning: String,
+    pub description: String,
+    /// Soft ordering hint. The entry list order is authoritative when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordinal: Option<i64>,
+    /// Future / not-a-v1-blocker entry. Mirrors [`ProposedTask::deferred`].
+    #[serde(default)]
+    #[builder(default)]
+    pub deferred: bool,
+}
+
+/// Whole-file generated lockfile deletions, excluded from the changed-line estimate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectPlanGeneratedDeletions {
+    pub lines: usize,
+    pub paths: Vec<String>,
+}
+
+impl ProjectPlanEntry {
+    /// The footprint block accepted by the existing deterministic footprint
+    /// parser. Keeping this rendering shared with [`ProjectPlan::render_markdown`]
+    /// is what lets validation reuse the planner's per-entry checks instead of
+    /// maintaining a second, subtly different rule set.
+    pub fn render_footprint_markdown(&self) -> String {
+        let mut out = String::from("Major deliverables:\n");
+        for (index, deliverable) in self.deliverables.iter().enumerate() {
+            out.push_str(&format!("{}. {}\n", index + 1, deliverable.trim()));
+        }
+        out.push_str("Likely changed files:\n");
+        for path in &self.likely_changed_files {
+            out.push_str(&format!("- {}\n", render_file_entry(path)));
+        }
+        out.push_str(&format!(
+            "Estimated size: ~{} files / ~{} changed lines",
+            self.estimated_changed_files, self.estimated_changed_lines
+        ));
+        if let Some(generated) = &self.generated_deletions {
+            out.push_str(&format!(
+                "\nGenerated deletions: ~{} lines ({})",
+                generated.lines,
+                generated.paths.join(", ")
+            ));
+        }
+        out
+    }
+
+    pub fn edge_aliases(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.title.trim()).chain(self.handle.as_deref().map(str::trim))
+    }
+}
+
+/// Format one likely-changed-files entry for the shared footprint parser.
+/// Plain paths become backtick-wrapped; an existing glob annotation
+/// (` (~N files)`) is preserved outside the backticks.
+fn render_file_entry(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.starts_with('`') {
+        return raw.to_owned();
+    }
+    if let Some((path, annotation)) = raw.split_once(" (") {
+        return format!("`{path}` ({annotation}");
+    }
+    format!("`{raw}`")
+}
+
+/// A validated implementation proposal stored for a project design.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectPlan {
+    pub entries: Vec<ProjectPlanEntry>,
+    #[serde(default)]
+    #[serde(deserialize_with = "strict_plan_edges")]
+    pub edges: Vec<ProposedEdge>,
+    #[serde(default)]
+    #[serde(deserialize_with = "strict_plan_hints")]
+    pub merge_order_hints: Vec<ProposedMergeOrderHint>,
+    #[serde(default)]
+    pub confidence: Confidence,
+    #[serde(default)]
+    pub notes: String,
+}
+
+fn strict_plan_edges<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ProposedEdge>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Edge {
+        dependent: String,
+        prerequisite: String,
+    }
+    Ok(Vec::<Edge>::deserialize(d)?
+        .into_iter()
+        .map(|e| ProposedEdge {
+            dependent: e.dependent,
+            prerequisite: e.prerequisite,
+        })
+        .collect())
+}
+
+fn strict_plan_hints<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ProposedMergeOrderHint>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Hint {
+        task_a: String,
+        task_b: String,
+        reason: String,
+    }
+    Ok(Vec::<Hint>::deserialize(d)?
+        .into_iter()
+        .map(|h| ProposedMergeOrderHint {
+            task_a: h.task_a,
+            task_b: h.task_b,
+            reason: h.reason,
+        })
+        .collect())
+}
+
+impl ProjectPlan {
+    /// Render the human-readable task breakdown for a design doc.
+    ///
+    /// The output is deterministic and derives every task boundary,
+    /// dependency, deliverable, file estimate, and effort value from this
+    /// same JSON, so the doc and the stored plan cannot drift.
+    pub fn render_markdown(&self) -> String {
+        let mut out = String::from("## Proposed implementation task breakdown\n\n");
+        out.push_str(&format!(
+            "Breakdown size: {} entries ({} in-scope, {} deferred) — {}\n\n",
+            self.entries.len(),
+            self.entries.iter().filter(|entry| !entry.deferred).count(),
+            self.entries.iter().filter(|entry| entry.deferred).count(),
+            self.notes.trim()
+        ));
+        if !self.notes.trim().is_empty() {
+            out.push_str(self.notes.trim());
+            out.push_str("\n\n");
+        }
+        for entry in &self.entries {
+            out.push_str(&format!("### {}\n\n", entry.title.trim()));
+            if !entry.description.trim().is_empty() {
+                out.push_str(entry.description.trim());
+                out.push_str("\n\n");
+            }
+            out.push_str(&format!("Task kind: {}\n\n", entry.kind));
+            out.push_str(&entry.render_footprint_markdown());
+            out.push_str("\n\n");
+            out.push_str(&format!("Reasoning: {}\n", entry.reasoning.trim()));
+            out.push_str(if entry.deferred {
+                "Scope: deferred (future / not a v1 blocker)\n"
+            } else {
+                "Scope: in-scope\n"
+            });
+            out.push_str(&format!("Effort: {}\n", entry.effort));
+            let dependencies = self.dependency_titles_for(entry);
+            if dependencies.is_empty() {
+                out.push_str("Dependencies: none\n");
+            } else {
+                out.push_str(&format!("Dependencies: {}\n", dependencies.join(", ")));
+            }
+            out.push('\n');
+        }
+        let existing_edges: Vec<&ProposedEdge> = self
+            .edges
+            .iter()
+            .filter(|edge| {
+                !self
+                    .entries
+                    .iter()
+                    .any(|entry| entry.edge_aliases().any(|alias| alias == edge.dependent.trim()))
+            })
+            .collect();
+        if !existing_edges.is_empty() {
+            out.push_str("Dependencies involving existing tasks:\n");
+            for edge in existing_edges {
+                out.push_str(&format!(
+                    "- {} depends on {}\n",
+                    self.entry_display_name(&edge.dependent),
+                    self.entry_display_name(&edge.prerequisite)
+                ));
+            }
+            out.push('\n');
+        }
+        if !self.merge_order_hints.is_empty() {
+            out.push_str("Non-blocking merge-order hints:\n");
+            for hint in &self.merge_order_hints {
+                out.push_str(&format!(
+                    "- {} / {}: {}\n",
+                    self.entry_display_name(&hint.task_a),
+                    self.entry_display_name(&hint.task_b),
+                    hint.reason.trim()
+                ));
+            }
+        }
+        out.trim_end().to_owned()
+    }
+
+    fn entry_display_name(&self, endpoint: &str) -> String {
+        let endpoint = endpoint.trim();
+        self.entries
+            .iter()
+            .find(|entry| entry.edge_aliases().any(|alias| alias == endpoint))
+            .map(|entry| entry.title.trim().to_owned())
+            .unwrap_or_else(|| endpoint.to_owned())
+    }
+
+    fn dependency_titles_for(&self, entry: &ProjectPlanEntry) -> Vec<String> {
+        let mut titles: Vec<String> = self
+            .edges
+            .iter()
+            .filter(|edge| entry.edge_aliases().any(|alias| alias == edge.dependent.trim()))
+            .map(|edge| self.entry_display_name(&edge.prerequisite))
+            .collect();
+        titles.sort();
+        titles.dedup();
+        titles
+    }
+}
+
+/// A row in `project_plan_proposals`: the latest valid plan for a design task.
+#[derive(bon::Builder, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[builder(on(String, into))]
+pub struct ProjectPlanRecord {
+    pub design_task_id: String,
+    pub submitted_execution_id: String,
+    pub pr_url: Option<String>,
+    pub pr_head_sha: Option<String>,
+    pub plan: ProjectPlan,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Engine-derived submission envelope persisted in `worker_proposals`.
+///
+/// Workers submit [`ProjectPlan`] itself. The engine fills the binding fields
+/// from the attributed execution and its current PR row, so a worker cannot
+/// claim a different design task or PR head.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectPlanProposalPayload {
+    pub design_task_id: String,
+    pub submitted_execution_id: String,
+    pub pr_url: Option<String>,
+    pub pr_head_sha: Option<String>,
+    pub plan: ProjectPlan,
+}
+
+/// Existing task identity accepted as an edge endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectPlanExistingTask {
+    pub id: String,
+    pub name: String,
+    /// Existing `blocks` prerequisites in the same project. These are part
+    /// of the graph when checking that proposed edges do not close a cycle
+    /// through work that is already materialised.
+    #[serde(default)]
+    pub prerequisite_task_ids: Vec<String>,
+}
+
+/// Engine-derived context used by the shared project-plan validator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectPlanValidationContext {
+    pub design_task_id: String,
+    pub pr_url: Option<String>,
+    pub pr_head_sha: Option<String>,
+    pub existing_tasks: Vec<ProjectPlanExistingTask>,
 }
 
 impl std::fmt::Display for Confidence {
@@ -138,7 +428,7 @@ pub struct ProposedTask {
 ///
 /// Semantics: `prerequisite` must land before `dependent` can start.
 /// Mirrors the `blocks` relation in `add_dependency`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProposedEdge {
     /// Handle of the task that is gated (must wait for the prerequisite).
     pub dependent: String,
@@ -158,7 +448,7 @@ pub struct ProposedEdge {
 /// when two tasks it has otherwise declared parallel are clearly and
 /// substantially likely to co-edit the same file(s) — never for incidental
 /// overlap.
-#[derive(bon::Builder, Debug, Clone, Serialize, Deserialize)]
+#[derive(bon::Builder, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[builder(on(String, into))]
 pub struct ProposedMergeOrderHint {
     /// Handle of one of the two overlapping tasks.
@@ -726,5 +1016,73 @@ mod tests {
             result.is_err(),
             "a document missing the required `confidence` field must not deserialize"
         );
+    }
+
+    #[test]
+    fn project_plan_renders_the_same_entries_edges_and_estimates() {
+        let plan = ProjectPlan {
+            entries: vec![
+                ProjectPlanEntry {
+                    handle: Some("storage".into()),
+                    title: "Add storage".into(),
+                    kind: TaskKind::ProjectTask,
+                    deliverables: vec!["Create the table".into()],
+                    likely_changed_files: vec!["src/schema.rs".into(), "src/migrations/*.rs (~2 files)".into()],
+                    estimated_changed_files: 3,
+                    estimated_changed_lines: 250,
+                    generated_deletions: None,
+                    effort: EffortLevel::Small,
+                    reasoning: "Storage lands first.".into(),
+                    description: "Persist the plan.".into(),
+                    ordinal: None,
+                    deferred: false,
+                },
+                ProjectPlanEntry {
+                    handle: None,
+                    title: "Wire the CLI".into(),
+                    kind: TaskKind::Investigation,
+                    deliverables: vec!["Submit the plan".into()],
+                    likely_changed_files: vec!["src/cli.rs".into()],
+                    estimated_changed_files: 1,
+                    estimated_changed_lines: 100,
+                    generated_deletions: None,
+                    effort: EffortLevel::Trivial,
+                    reasoning: "The CLI is the worker-facing seam.".into(),
+                    description: "Add the verb.".into(),
+                    ordinal: None,
+                    deferred: false,
+                },
+            ],
+            edges: vec![
+                ProposedEdge {
+                    dependent: "Wire the CLI".into(),
+                    prerequisite: "storage".into(),
+                },
+                ProposedEdge {
+                    dependent: "task_existing".into(),
+                    prerequisite: "Wire the CLI".into(),
+                },
+            ],
+            merge_order_hints: vec![],
+            confidence: Confidence::High,
+            notes: String::new(),
+        };
+        let rendered = plan.render_markdown();
+        assert!(rendered.contains("### Add storage"));
+        assert!(rendered.contains("### Wire the CLI"));
+        assert!(rendered.contains("Task kind: investigation"));
+        assert!(rendered.contains("Estimated size: ~3 files / ~250 changed lines"));
+        assert!(rendered.contains("Dependencies: Add storage"));
+        assert!(rendered.contains("Dependencies involving existing tasks:"));
+        assert!(rendered.contains("task_existing depends on Wire the CLI"));
+    }
+    #[test]
+    fn llm_edges_and_hints_remain_lenient() {
+        let edge: ProposedEdge =
+            serde_json::from_value(json!({"dependent":"a", "prerequisite":"b", "reason":"storage first"})).unwrap();
+        assert_eq!(edge.prerequisite, "b");
+        let hint: ProposedMergeOrderHint =
+            serde_json::from_value(json!({"task_a":"a", "task_b":"b", "reason":"overlap", "extra":true})).unwrap();
+        assert_eq!(hint.reason, "overlap");
     }
 }

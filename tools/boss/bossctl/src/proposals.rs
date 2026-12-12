@@ -95,6 +95,33 @@ pub(crate) fn work_proposals_show(json: bool, state_root: Option<PathBuf>, id: &
     Ok(())
 }
 
+/// `bossctl work project-plan <design-task>` — the latest validated plan
+/// stored against a design task. Reads `state.db` directly like the other proposal inspection verbs.
+pub(crate) fn work_project_plan(json: bool, state_root: Option<PathBuf>, design_task_id: &str) -> Result<()> {
+    let db = open_state_db_read_only(state_root)?;
+    let design_task_id = db
+        .resolve_work_item_ref_strict(design_task_id)
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    let plan = db
+        .project_plan_for_design_task(&design_task_id)
+        .context("reading stored project plan")?;
+    if json {
+        println!("{}", serde_json::json!({ "project_plan": plan }));
+    } else if let Some(plan) = &plan {
+        println!(
+            "design_task: {}  pr_head: {}  submitted_by: {}  updated_at: {}",
+            plan.design_task_id,
+            plan.pr_head_sha.as_deref().unwrap_or("(not yet bound)"),
+            plan.submitted_execution_id,
+            plan.updated_at
+        );
+        println!("{}", plan.plan.render_markdown());
+    } else {
+        println!("no validated project plan stored for {design_task_id}");
+    }
+    Ok(())
+}
+
 fn print_proposal_row(proposal: &WorkerProposal) {
     let work_item = proposal.work_item_id.as_deref().unwrap_or("-");
     println!(

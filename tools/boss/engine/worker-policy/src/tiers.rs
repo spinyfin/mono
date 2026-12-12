@@ -87,6 +87,7 @@ pub fn proposal_kind_decision(tier: RpcTier, kind: ProposalKind) -> WorkerVerbDe
         | ProposalKind::DeferredScope
         | ProposalKind::AutomationOutcome
         | ProposalKind::PrCreated
+        | ProposalKind::ProjectPlan
         | ProposalKind::ReviewGuide
         | ProposalKind::ReviewReport
         | ProposalKind::ReviewVerdict

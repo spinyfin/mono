@@ -582,6 +582,7 @@ fn apply_verb(
         | ProposalKind::FollowupTask
         | ProposalKind::AutomationOutcome
         | ProposalKind::PrCreated
+        | ProposalKind::ProjectPlan
         | ProposalKind::ReviewGuide
         | ProposalKind::ReviewReport
         | ProposalKind::ReviewVerdict

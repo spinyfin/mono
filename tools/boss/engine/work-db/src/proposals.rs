@@ -1003,7 +1003,8 @@ pub(super) fn count_proposals_in_tx(
 ) -> Result<ProposalCounts> {
     let (total, for_kind): (i64, i64) = conn.query_row(
         "SELECT COUNT(*), COALESCE(SUM(kind = ?2), 0)
-         FROM worker_proposals WHERE execution_id = ?1",
+         FROM worker_proposals WHERE execution_id = ?1
+           AND NOT (kind = 'project_plan' AND state = 'superseded')",
         params![execution_id, kind.as_str()],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
@@ -1656,6 +1657,16 @@ mod tests {
             // auto-applies rather than being rejected on a repo-slug
             // mismatch.
             ProposalKind::PrCreated => format!(r#"{{"pr_url":"https://github.com/spinyfin/mono/pull/{}"}}"#, i + 1),
+            ProposalKind::ProjectPlan => serde_json::json!({
+                "design_task_id": "task_design", "submitted_execution_id": "exec_design",
+                "plan": {"entries": [{
+                    "title": format!("Project plan entry {i}"), "kind": "project_task",
+                    "deliverables": ["Ship the plan."], "likely_changed_files": ["src/lib.rs"],
+                    "estimated_changed_files": 1, "estimated_changed_lines": 100,
+                    "effort": "small", "reasoning": "One reviewable unit.", "description": "Implement the unit.",
+                }], "edges": []}
+            })
+            .to_string(),
             ProposalKind::ReviewGuide => format!(r#"{{"body_markdown":"Guide {i}"}}"#),
             ProposalKind::ReviewReport => {
                 format!(
