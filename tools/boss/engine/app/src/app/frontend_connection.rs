@@ -378,15 +378,11 @@ pub(super) async fn serve_frontend_connection(
         // `held_answer_agent_diagnosed_launch_command_starts_it`).
         let spawn_ordered_wait = matches!(
             &request,
-            FrontendRequest::GetPrChecks {
-                wait: true,
-                timeout_secs: _,
-                ..
-            } | FrontendRequest::GetPrChecks {
-                wait: _,
-                timeout_secs: Some(_),
-                ..
-            }
+            FrontendRequest::GetPrChecks { wait: true, .. }
+                | FrontendRequest::GetPrChecks {
+                    timeout_secs: Some(_),
+                    ..
+                }
         );
         let dispatch_fut =
             boss_engine_utils::heap_future::on_heap(|| dispatch::dispatch_request(ctx, request, bulk_read));

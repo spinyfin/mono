@@ -169,16 +169,15 @@ impl CiObservations {
                 at: Instant::now(),
             },
         );
-        if state.latest_heads.len() > MAX_LATEST_HEADS {
-            if let Some(oldest) = state
+        if state.latest_heads.len() > MAX_LATEST_HEADS
+            && let Some(oldest) = state
                 .latest_heads
                 .iter()
                 .filter(|(url, _)| url.as_str() != pr_url)
                 .min_by_key(|(_, head)| head.at)
                 .map(|(url, _)| url.clone())
-            {
-                state.latest_heads.remove(&oldest);
-            }
+        {
+            state.latest_heads.remove(&oldest);
         }
         if previous.as_ref().is_some_and(|head| head.sha == head_sha) {
             if let Some(entry) = state.entries.get_mut(pr_url) {
