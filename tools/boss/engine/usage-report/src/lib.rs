@@ -16,6 +16,7 @@
 //! depends on it for the builders, never the reverse. The USD rate table stays
 //! in the engine and reaches the builders through [`UsdEstimator`].
 
+mod calendar_day;
 pub mod classify;
 mod coordinator_context;
 mod dimensions;

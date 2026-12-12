@@ -239,6 +239,9 @@ pub struct UsageFilter {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct TokenUsageRowsRequest {
+    /// IANA zone for calendar-day buckets; omitted by older clients means UTC.
+    #[serde(default)]
+    pub time_zone: Option<String>,
     /// Experiment key selected by `experiment_arm`; absent means the whole recorded set.
     #[serde(default)]
     pub experiment: Option<String>,
@@ -831,7 +834,7 @@ pub struct ExecutionUsageNode {
     /// recorded; `Some("{}")` means recorded with no experiment running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub experiment_arms: Option<String>,
-    /// A coordinator session's context shape per UTC day, oldest first. Empty
+    /// A coordinator session's context shape per client calendar day, oldest first. Empty
     /// for every other execution.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
@@ -844,7 +847,7 @@ pub struct ExecutionUsageNode {
     pub coordinator_context: Option<CoordinatorContextSummary>,
 }
 
-/// The context shape of one coordinator session on one UTC day, reduced from
+/// The context shape of one coordinator session on one client calendar day, reduced from
 /// that day's hourly slices with the same definitions worker runs use: the
 /// peak is the largest prompt any call sent and is `None` as soon as one call's
 /// prompt size is unknown; compactions and inbound-message turns are sums and
@@ -852,7 +855,7 @@ pub struct ExecutionUsageNode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct CoordinatorDayUsage {
-    /// Midnight UTC of the day, in epoch seconds.
+    /// First instant of the calendar day in the requested zone, in epoch seconds.
     pub day_start_epoch_s: i64,
     pub peak_context_tokens: Option<i64>,
     pub compactions: Option<i64>,
@@ -1787,6 +1790,9 @@ impl FromStr for UsageBucketWidth {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct TokenUsageSeriesRequest {
+    /// IANA zone for calendar-day buckets; omitted by older clients means UTC.
+    #[serde(default)]
+    pub time_zone: Option<String>,
     /// Experiment key selected by `experiment_arm`; absent means the whole recorded set.
     #[serde(default)]
     pub experiment: Option<String>,
@@ -1943,18 +1949,22 @@ pub struct UsageSeriesCoverage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct TokenUsageSeriesReport {
+    /// IANA zone for calendar-day buckets; omitted by older clients means UTC.
+    #[serde(default)]
+    pub time_zone: Option<String>,
     #[serde(default)]
     #[builder(default)]
     pub observed_experiments: Vec<UsageObservedExperiment>,
     /// Nominal width of one bucket in seconds (`3_600` for hour, `86_400` for
-    /// day, `604_800` for week, nominal `2_592_000` for month). For
+    /// day, `604_800` for week, nominal `2_592_000` for month). Days follow
+    /// `time_zone` calendar midnights and may be 23 or 25 hours. For
     /// [`UsageBucketWidth::Month`], buckets are UTC calendar months (28–31
     /// days), so `bucket_secs` is nominal only: each month bucket ends where
     /// the next UTC calendar month starts, not at `start_epoch_s + bucket_secs`.
     pub bucket_secs: i64,
     /// Effective bucket width (requested or engine-chosen, possibly coarsened
-    /// to stay under the cell cap). Hour, day and week buckets have fixed
-    /// length `bucket_secs`; `month` buckets are UTC calendar months, each
+    /// to stay under the cell cap). Hour and week buckets have fixed
+    /// length `bucket_secs`; day buckets end at the next local midnight; `month` buckets are UTC calendar months, each
     /// ending where the next UTC calendar month starts.
     pub bucket_width: UsageBucketWidth,
     pub capture_start_epoch_s: i64,
@@ -2015,6 +2025,7 @@ mod tests {
             TokenUsageSeriesRequest::builder()
                 .since_epoch_s(100)
                 .until_epoch_s(200)
+                .time_zone("America/Chicago")
                 .bucket(UsageBucketWidth::Day)
                 .group_by(UsageDimension::Driver)
                 .filters(vec![UsageFilter {
@@ -2032,6 +2043,7 @@ mod tests {
         let FrontendRequest::GetTokenUsageSeries(decoded) = decoded else {
             panic!("expected GetTokenUsageSeries");
         };
+        assert_eq!(decoded.time_zone.as_deref(), Some("America/Chicago"));
         assert_eq!(decoded.bucket, Some(UsageBucketWidth::Day));
         assert_eq!(decoded.group_by, Some(UsageDimension::Driver));
         assert!(decoded.estimate_usd);

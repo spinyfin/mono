@@ -467,7 +467,7 @@ struct TokenUsageOverTimeView: View {
 
     private func notes(_ report: TokenUsageSeriesReport, mapper: UsageSeriesMapper) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text("\(report.bucketWidth.label.capitalized) buckets (UTC), chosen by the engine from the range.")
+            Text("\(report.bucketWidth.label.capitalized) buckets (\(report.bucketWidth == .day ? (report.timeZone ?? "UTC") : "UTC")), chosen by the engine from the range.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             if let gross = report.coverage.byCaveat.first(where: { $0.code == "gross_input" }), gross.runs > 0 {

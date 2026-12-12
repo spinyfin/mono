@@ -270,10 +270,17 @@ enum UsageSeriesGeometry {
         Date(timeIntervalSince1970: TimeInterval(epochS))
     }
 
-    /// Exclusive end of a bucket. Hour, day and week are fixed lengths;
+    /// Exclusive end of a bucket. Local days follow calendar midnights;
     /// month buckets run to the next UTC calendar month start.
-    static func bucketEnd(startEpochS: Int64, width: UsageBucketWidth, bucketSecs: Int64) -> Date {
+    static func bucketEnd(
+        startEpochS: Int64, width: UsageBucketWidth, bucketSecs: Int64, timeZone: TimeZone? = nil
+    ) -> Date {
         let start = date(startEpochS)
+        if width == .day, let timeZone {
+            var calendar = utc
+            calendar.timeZone = timeZone
+            return calendar.dateInterval(of: .day, for: start)?.end ?? start
+        }
         switch width {
         case .month:
             return utc.date(byAdding: .month, value: 1, to: start)
@@ -283,13 +290,13 @@ enum UsageSeriesGeometry {
         }
     }
 
-    static func bucketLabel(_ start: Date, width: UsageBucketWidth) -> String {
+    static func bucketLabel(_ start: Date, width: UsageBucketWidth, timeZone: TimeZone? = nil) -> String {
         let style: Date.FormatStyle
         switch width {
         case .hour:
             style = Date.FormatStyle(timeZone: .gmt).month(.abbreviated).day().hour().minute()
         case .day:
-            style = Date.FormatStyle(timeZone: .gmt).month(.abbreviated).day().year()
+            style = Date.FormatStyle(timeZone: timeZone ?? .gmt).month(.abbreviated).day().year()
         case .week:
             style = Date.FormatStyle(timeZone: .gmt).month(.abbreviated).day().year()
         case .month:
@@ -298,7 +305,7 @@ enum UsageSeriesGeometry {
         let text = start.formatted(style)
         switch width {
         case .hour: return "\(text) UTC"
-        case .day: return "\(text) (UTC day)"
+        case .day: return timeZone == nil ? "\(text) (UTC day)" : text
         case .week: return "Week of \(text) UTC"
         case .month: return text
         }
@@ -344,7 +351,8 @@ struct UsageSeriesMapper {
     /// UTC midnight bucket would land on the previous local day. Everything
     /// drawn is therefore placed at the same *wall-clock* reading in
     /// `plotCalendar` (the viewer's calendar in the app, UTC in tests); the
-    /// axis then reads the engine's UTC bucket boundaries correctly.
+    /// axis then reads the engine's bucket boundaries correctly. Local day
+    /// buckets instead preserve the wall-clock reading in the report zone.
     init(report: TokenUsageSeriesReport, plotCalendar: Calendar = .current) {
         self.report = report
         self.plotCalendar = plotCalendar
@@ -359,20 +367,31 @@ struct UsageSeriesMapper {
                 end: UsageSeriesGeometry.bucketEnd(
                     startEpochS: bucket.startEpochS,
                     width: report.bucketWidth,
-                    bucketSecs: report.bucketSecs
+                    bucketSecs: report.bucketSecs,
+                    timeZone: report.timeZone.flatMap(TimeZone.init(identifier:))
                 )
             )
         }
         plotSpans = spans.map { span in
             UsageBucketSpan(
-                start: UsageSeriesGeometry.plotDate(span.start, in: plotCalendar),
-                end: UsageSeriesGeometry.plotDate(span.end, in: plotCalendar)
+                start: Self.plotDate(span.start, report: report, calendar: plotCalendar),
+                end: Self.plotDate(span.end, report: report, calendar: plotCalendar)
             )
         }
     }
 
+    private static func plotDate(_ date: Date, report: TokenUsageSeriesReport, calendar: Calendar) -> Date {
+        if report.bucketWidth == .day, let name = report.timeZone, let zone = TimeZone(identifier: name) {
+            var source = Calendar(identifier: .gregorian)
+            source.timeZone = zone
+            let components = source.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+            return calendar.date(from: components) ?? date
+        }
+        return UsageSeriesGeometry.plotDate(date, in: calendar)
+    }
+
     func plot(_ date: Date) -> Date {
-        UsageSeriesGeometry.plotDate(date, in: plotCalendar)
+        Self.plotDate(date, report: report, calendar: plotCalendar)
     }
 
     var isEmpty: Bool { report.buckets.isEmpty }
@@ -692,7 +711,10 @@ struct UsageSeriesMapper {
     }
 
     func title(forBucket index: Int) -> String {
-        UsageSeriesGeometry.bucketLabel(spans[index].start, width: report.bucketWidth)
+        UsageSeriesGeometry.bucketLabel(
+            spans[index].start, width: report.bucketWidth,
+            timeZone: report.timeZone.flatMap(TimeZone.init(identifier:))
+        )
     }
 
     func hoverTokensByGroup(_ index: Int) -> UsageHoverReadout {

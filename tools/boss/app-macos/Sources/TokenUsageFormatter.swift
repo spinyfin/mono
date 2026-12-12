@@ -733,13 +733,19 @@ enum TokenUsageFormatter {
         }
     }
 
-    /// One line per UTC day of a coordinator session's context shape.
+    /// One line per local calendar day of a coordinator session's context shape.
     static func coordinatorDayLine(
         _ day: CoordinatorDayUsage,
-        usageKind: String = TokenUsageTree.coordinatorKind
+        usageKind: String = TokenUsageTree.coordinatorKind,
+        timeZone: TimeZone = .current
     ) -> String {
+        let date = DateFormatter()
+        date.calendar = Calendar(identifier: .gregorian)
+        date.locale = Locale(identifier: "en_US_POSIX")
+        date.timeZone = timeZone
+        date.dateFormat = "yyyy-MM-dd"
         let inbound = usageKind == TokenUsageTree.bgCoordinatorKind ? "resolved questions" : "inbound turns"
-        return "\(utcDateString(epochS: day.dayStartEpochS)) · peak \(peakContext(day.peakContextTokens)) · "
+        return "\(date.string(from: Date(timeIntervalSince1970: TimeInterval(day.dayStartEpochS)))) · peak \(peakContext(day.peakContextTokens)) · "
             + "compactions \(contextCount(day.compactions)) · \(inbound) \(contextCount(day.inboundTurns))"
     }
 

@@ -2412,6 +2412,8 @@ dependencies = [
  "bon",
  "boss-feature-flags",
  "boss-protocol",
+ "chrono",
+ "chrono-tz",
  "serde_json",
 ]
 

@@ -6,6 +6,8 @@ workspace = "../../../.."
 
 [dependencies]
 bon = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
 boss-feature-flags = { path = "../feature-flags" }
 boss-protocol = { path = "../../protocol" }
 

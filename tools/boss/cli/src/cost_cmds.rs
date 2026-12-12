@@ -455,6 +455,7 @@ pub(crate) async fn run_cost_command(command: CostCommand, ctx: &RunContext) -> 
             let response = client
                 .send_request(&FrontendRequest::GetTokenUsageRows(
                     boss_protocol::TokenUsageRowsRequest {
+                        time_zone: None,
                         since_epoch_s,
                         until_epoch_s,
                         filters: args.filters.clone(),
@@ -483,6 +484,7 @@ pub(crate) async fn run_cost_command(command: CostCommand, ctx: &RunContext) -> 
             let response = client
                 .send_request(&FrontendRequest::GetTokenUsageSeries(
                     boss_protocol::TokenUsageSeriesRequest {
+                        time_zone: None,
                         since_epoch_s,
                         until_epoch_s,
                         bucket: args.bucket,

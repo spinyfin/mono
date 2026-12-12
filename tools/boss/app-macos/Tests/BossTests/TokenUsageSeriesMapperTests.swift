@@ -830,4 +830,24 @@ final class TokenUsageSeriesMapperTests: XCTestCase {
         XCTAssertTrue(mapper.noteDetails.contains { $0.contains("2 runs") && $0.contains("credit-billed") })
         XCTAssertTrue(mapper.noteDetails.contains { $0.contains("Credits:") && $0.contains("kiro_credit") })
     }
+
+    func testLocalDaySpansAndLabelsAcrossDST() throws {
+        let zone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let iso = ISO8601DateFormatter()
+        for (startText, hours, dateText) in [
+            ("2026-03-08T06:00:00Z", 23, "Mar 8, 2026"),
+            ("2026-11-01T05:00:00Z", 25, "Nov 1, 2026")
+        ] {
+            let start = try XCTUnwrap(iso.date(from: startText))
+            var value = report(buckets: [(Int64(start.timeIntervalSince1970), [cell()])])
+            value.timeZone = zone.identifier
+            let mapper = UsageSeriesMapper(report: value, plotCalendar: calendar)
+            XCTAssertEqual(mapper.spans[0].end.timeIntervalSince(start), Double(hours * 3600))
+            XCTAssertEqual(mapper.plotSpans[0].start, start)
+            XCTAssertEqual(mapper.plotSpans[0].end, mapper.spans[0].end)
+            XCTAssertEqual(UsageSeriesGeometry.bucketLabel(start, width: .day, timeZone: zone), dateText)
+        }
+    }
 }
