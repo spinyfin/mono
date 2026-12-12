@@ -160,6 +160,93 @@ enum BossMergeRepairCapture {
             captureFromLiveIsolatedEngine(path: path)
             return
         }
+        if CommandLine.arguments.contains("--capture-conflict-file-enrichment") {
+            let recoveredAfter = WorkMergeRepairReview(
+                summary: "The automatic conflict repair needs your review before merging.",
+                items: [
+                    .init(
+                        file: "tools/boss/engine/work-db/src/merge_popover.rs",
+                        description: "Conflicted during automatic rebase; compare the resolved file with the approved changes"
+                    )
+                ],
+                detail: "The repair changed behavior. These files had merge conflicts during the automatic repair. Compare the resolved files with the approved changes, then accept the fix and request the merge or request a revision.",
+                primaryConcern: "The repair changed behavior."
+            )
+            let recoveredBefore = WorkMergeRepairReview(
+                summary: "The automatic conflict repair needs your review before merging.",
+                items: recoveredAfter.items,
+                detail: "Automatic merge review paused before per-file review notes were recorded. These files had merge conflicts during the automatic repair. Compare the resolved files with the approved changes, then accept the fix and request the merge or request a revision.",
+                primaryConcern: "Automatic merge review paused before per-file review notes were recorded. These files had merge conflicts during the automatic repair."
+            )
+            let reviewFixAfter = WorkMergeRepairReview(
+                summary: "Automatic merge review paused without recorded file details.",
+                items: [],
+                detail: "Automatic merge review paused this pull request before per-file difference details were recorded, so no file list is available for this earlier result. Compare the conflict-fix commits on the pull request with the approved changes, then accept the fix and request the merge or request a revision.",
+                primaryConcern: "Automatic merge review paused this pull request before per-file difference details were recorded, so no file list is available for this earlier result."
+            )
+            let reviewFixBefore = WorkMergeRepairReview(
+                summary: "The automatic conflict repair needs your review before merging.",
+                items: [
+                    .init(
+                        file: "stale_conflict.rs",
+                        description: "Conflicted during automatic rebase; compare the resolved file with the approved changes"
+                    )
+                ],
+                detail: "Automatic merge review paused before per-file review notes were recorded. These files had merge conflicts during the automatic repair. Compare the resolved files with the approved changes, then accept the fix and request the merge or request a revision.",
+                primaryConcern: "Automatic merge review paused before per-file review notes were recorded. These files had merge conflicts during the automatic repair."
+            )
+            let view = VStack(alignment: .leading, spacing: 16) {
+                Text("Conflict-file enrichment follow-up").font(.title2.bold())
+                HStack(alignment: .top, spacing: 16) {
+                    VStack(alignment: .leading) {
+                        Text("Before: recovered concern replaced").font(.headline)
+                        WorkCardStatusPopoverContent(status: reviewFixPopoverStatus(
+                            summary: "Merge: review needed",
+                            detail: (recoveredBefore.primaryConcern ?? recoveredBefore.summary)
+                                + "\nInspect the file differences below. Accept the fix and request the merge, or request a revision.",
+                            tone: "attention",
+                            repairReview: recoveredBefore
+                        ))
+                    }
+                    VStack(alignment: .leading) {
+                        Text("After: recovered concern kept").font(.headline)
+                        WorkCardStatusPopoverContent(status: reviewFixPopoverStatus(
+                            summary: "Merge: review needed",
+                            detail: (recoveredAfter.primaryConcern ?? recoveredAfter.summary)
+                                + "\nInspect the file differences below. Accept the fix and request the merge, or request a revision.",
+                            tone: "attention",
+                            repairReview: recoveredAfter
+                        ))
+                    }
+                    VStack(alignment: .leading) {
+                        Text("Before: review-fix mislabeled").font(.headline)
+                        WorkCardStatusPopoverContent(status: reviewFixPopoverStatus(
+                            summary: "Merge: review needed",
+                            detail: (reviewFixBefore.primaryConcern ?? reviewFixBefore.summary)
+                                + "\nInspect the file differences below. Accept the fix and request the merge, or request a revision.",
+                            tone: "attention",
+                            repairReview: reviewFixBefore
+                        ))
+                    }
+                    VStack(alignment: .leading) {
+                        Text("After: review-fix keeps its kind").font(.headline)
+                        WorkCardStatusPopoverContent(status: reviewFixPopoverStatus(
+                            summary: "Merge: review needed",
+                            detail: (reviewFixAfter.primaryConcern ?? reviewFixAfter.summary)
+                                + "\nCompare the updated commits with the approved changes. Accept the fix and request the merge, or request a revision.",
+                            tone: "attention",
+                            repairReview: reviewFixAfter
+                        ))
+                    }
+                }
+            }.padding(20)
+            let captureWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1480, height: 520),
+                                         styleMask: [.titled], backing: .buffered, defer: false)
+            captureWindow.title = "Boss [agent capture]"
+            captureWindow.contentView = NSHostingView(rootView: view)
+            capture(captureWindow, path: path)
+            return
+        }
         if CommandLine.arguments.contains("--capture-merge-review-variants") {
             let variantsView = VStack(alignment: .leading, spacing: 16) {
                 Text("Merge review popovers: structured, legacy recovered, and missing detail").font(.title2.bold())

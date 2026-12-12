@@ -1422,31 +1422,6 @@ fn legacy_and_missing_detail_reviews_surface_explanation_and_conflict_files_with
             ],
         )
         .unwrap();
-    let incomplete = db
-        .get_work_tree(&product.id)
-        .unwrap()
-        .chores
-        .into_iter()
-        .find(|c| c.id == chore.id)
-        .unwrap()
-        .merge_popover_status
-        .unwrap()
-        .repair_review
-        .unwrap();
-    assert_eq!(
-        incomplete.primary_concern.as_deref(),
-        Some("The repair changed behavior.")
-    );
-    assert!(incomplete.items.is_empty());
-
-    // Case 2: Missing-detail legacy row (no attempt detail) with conflict_diagnosis files in conflict_resolutions.
-    db.connect()
-        .unwrap()
-        .execute(
-            "DELETE FROM merge_intent_review_attempts WHERE intent_id = ?1",
-            [&request.id],
-        )
-        .unwrap();
     let diagnosis = serde_json::to_string(&boss_conflict_diagnosis::ConflictDiagnosis {
         schema_version: 2,
         base_sha: "base".into(),
@@ -1467,6 +1442,37 @@ fn legacy_and_missing_detail_reviews_surface_explanation_and_conflict_files_with
                 head_sha_before, head_sha_after, status, conflict_diagnosis, created_at, finished_at
              ) VALUES ('cr_1', ?1, ?2, ?3, 4494, 'feat', 'main', 'approved000', 'repaired999', 'succeeded', ?4, '10', '20')",
             rusqlite::params![&product.id, &chore.id, pr, diagnosis],
+        )
+        .unwrap();
+    let incomplete_status = db
+        .get_work_tree(&product.id)
+        .unwrap()
+        .chores
+        .into_iter()
+        .find(|c| c.id == chore.id)
+        .unwrap()
+        .merge_popover_status
+        .unwrap();
+    let incomplete = incomplete_status.repair_review.as_ref().unwrap();
+    assert_eq!(
+        incomplete.primary_concern.as_deref(),
+        Some("The repair changed behavior.")
+    );
+    assert_eq!(incomplete.items.len(), 1);
+    assert_eq!(
+        incomplete.items[0].file,
+        "tools/boss/engine/work-db/src/merge_popover.rs"
+    );
+    assert!(incomplete_status.detail.contains("The repair changed behavior."));
+    assert!(incomplete.detail.contains("These files had merge conflicts"));
+    assert!(incomplete_status.detail.contains("Inspect the file differences below."));
+
+    // Case 2: Missing-detail legacy row (no attempt detail) with conflict_diagnosis files in conflict_resolutions.
+    db.connect()
+        .unwrap()
+        .execute(
+            "DELETE FROM merge_intent_review_attempts WHERE intent_id = ?1",
+            [&request.id],
         )
         .unwrap();
 
@@ -1538,6 +1544,128 @@ fn legacy_and_missing_detail_reviews_surface_explanation_and_conflict_files_with
     assert!(!status_missing.detail.contains("Inspect the file differences below."));
     assert!(!status_missing.detail.to_ascii_lowercase().contains("changes above"));
     assert!(status_missing.repair_review.unwrap().items.is_empty());
+}
+
+#[test]
+fn conflict_file_enrichment_skips_stale_heads_and_review_fix_reviews() {
+    let db = crate::WorkDb::open_in_memory().unwrap();
+    let product = crate::test_support::create_test_product(&db);
+    let pr = "https://github.com/example/repo/pull/4575";
+    let diagnosis = serde_json::to_string(&boss_conflict_diagnosis::ConflictDiagnosis {
+        schema_version: 2,
+        base_sha: "base".into(),
+        head_sha: "approved000".into(),
+        files: vec![boss_conflict_diagnosis::ConflictedFile {
+            path: "stale_conflict.rs".into(),
+            marker_count: Some(1),
+            shape: "content".into(),
+        }],
+        error: None,
+    })
+    .unwrap();
+
+    let seed = |name: &str| {
+        let chore = crate::test_support::create_test_chore(&db, &product.id, name);
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = ?2, pr_head_sha = 'reviewfix999',
+                 last_reviewed_sha = 'approved000', ci_required_state = 'success',
+                 pr_mergeable_state = 'mergeable' WHERE id = ?1",
+                rusqlite::params![&chore.id, pr],
+            )
+            .unwrap();
+        chore
+    };
+    let insert_stale_conflict = |chore: &Task, id: &str| {
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO conflict_resolutions (
+                    id, product_id, work_item_id, pr_url, pr_number, head_branch, base_branch,
+                    head_sha_before, head_sha_after, status, conflict_diagnosis, created_at, finished_at
+                 ) VALUES (?1, ?2, ?3, ?4, 4575, 'feat', 'main', 'approved000', 'repair111', 'succeeded', ?5, '999999999999', '999999999999')",
+                rusqlite::params![id, &product.id, &chore.id, pr, diagnosis],
+            )
+            .unwrap();
+    };
+
+    // The automatic conflict repair produced repair111, then a review-fix
+    // commit produced the current head. The significance review ended at the
+    // later head, which has no conflict-resolution row of its own.
+    let stale = seed("Later non-conflict head");
+    let request = db.record_merge_intent(&stale.id, pr, Some("approved000")).unwrap();
+    db.claim_merge_repair_review(&request.id, "reviewfix999").unwrap();
+    insert_stale_conflict(&stale, "cr_stale_head");
+    db.end_merge_intent(
+        &request.id,
+        &crate::MergeIntentEnd {
+            status: MERGE_INTENT_NEEDS_REVIEW,
+            reason: boss_protocol::MERGE_INTENT_REASON_NO_DECISION,
+            detail: Some("Review before merging: The conflict fix needs your review before merging.".into()),
+            decided_head_sha: Some("reviewfix999".into()),
+        },
+    )
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intent_review_attempts SET detail = ?1 WHERE intent_id = ?2",
+            rusqlite::params![
+                "Review required.\n\nPrimary concern:\nThe repair changed behavior.",
+                &request.id
+            ],
+        )
+        .unwrap();
+    let status = db
+        .get_work_tree(&product.id)
+        .unwrap()
+        .chores
+        .into_iter()
+        .find(|c| c.id == stale.id)
+        .unwrap()
+        .merge_popover_status
+        .unwrap();
+    let review = status.repair_review.as_ref().unwrap();
+    assert!(review.items.is_empty());
+    assert!(!status.detail.contains("stale_conflict.rs"));
+    assert!(!status.detail.contains("Inspect the file differences below."));
+    assert!(!status.detail.contains("Compare the updated commits"));
+
+    // A review-fix review keeps its own kind and never inherits conflict files
+    // from the repair that preceded the review-fix commit.
+    let review_fix = seed("Review-fix review");
+    let request = db.record_merge_intent(&review_fix.id, pr, Some("approved000")).unwrap();
+    db.claim_merge_repair_review(&request.id, "reviewfix999").unwrap();
+    insert_stale_conflict(&review_fix, "cr_stale_review_fix");
+    db.end_merge_intent_after_structured_review_fix(
+        &request.id,
+        "reviewfix999",
+        &boss_protocol::MergeRepairReview::missing_detail(),
+    )
+    .unwrap();
+    let status = db
+        .get_work_tree(&product.id)
+        .unwrap()
+        .chores
+        .into_iter()
+        .find(|c| c.id == review_fix.id)
+        .unwrap()
+        .merge_popover_status
+        .unwrap();
+    let review = status.repair_review.as_ref().unwrap();
+    assert!(review.items.is_empty());
+    assert!(!status.detail.contains("stale_conflict.rs"));
+    assert!(
+        status
+            .detail
+            .contains("Compare the updated commits with the approved changes.")
+    );
+    assert!(
+        !status
+            .detail
+            .contains("The automatic conflict repair needs your review")
+    );
 }
 
 #[test]
