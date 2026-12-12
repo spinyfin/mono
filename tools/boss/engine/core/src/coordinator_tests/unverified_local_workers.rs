@@ -40,9 +40,7 @@ impl InterruptedResume {
         let product = create_test_product(&db);
         let chore = create_test_chore_manual(&db, product.id.clone(), "Recover interrupted resume");
         db.reconcile_product_executions(&product.id).unwrap();
-        let first = db
-            .request_execution(RequestExecutionInput::builder().work_item_id(&chore.id).build())
-            .unwrap();
+        let first = request_manual_execution(&db, &chore.id);
         db.start_execution_run(
             &first.id,
             "worker-1",

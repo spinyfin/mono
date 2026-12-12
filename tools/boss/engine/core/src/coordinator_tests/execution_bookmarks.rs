@@ -13,15 +13,7 @@ async fn fresh_dispatch_preserves_and_reports_work_without_legacy_bookmark_failu
         let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
         let product = create_test_product(&db);
         let chore = create_test_chore_manual(&db, product.id, "Preserve workspace work");
-        let execution = db
-            .create_execution(
-                CreateExecutionInput::builder()
-                    .work_item_id(chore.id)
-                    .kind(ExecutionKind::ChoreImplementation)
-                    .status(ExecutionStatus::Ready)
-                    .build(),
-            )
-            .unwrap();
+        let execution = request_manual_execution(&db, chore.id);
         let repo = JjRepo::new(dir.path());
         super::recovery::configure_recovery_origin(&repo.repo);
         JjRepo::run(&repo.repo, &["git", "fetch", "--remote", "origin", "--branch", "main"]);
@@ -514,7 +506,7 @@ async fn sweep_reports_real_unpushed_revisions_independent_of_original_workspace
             let path = dir.path().join("boss.db");
             let db = Arc::new(WorkDb::open(path.clone()).unwrap());
             let product = create_test_product(&db);
-            let chore = create_test_chore_manual(&db, product.id, "Recover revision");
+            let chore = create_test_chore(&db, product.id, "Recover revision");
             let prior = db
                 .create_execution(
                     CreateExecutionInput::builder()
@@ -610,15 +602,7 @@ async fn an_execution_without_a_preserved_tip_is_not_reported_or_failed_by_the_s
     let db = Arc::new(WorkDb::open(path.clone()).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id, "Never preserved");
-    let prior = db
-        .create_execution(
-            CreateExecutionInput::builder()
-                .work_item_id(chore.id)
-                .kind(ExecutionKind::ChoreImplementation)
-                .status(ExecutionStatus::Ready)
-                .build(),
-        )
-        .unwrap();
+    let prior = request_manual_execution(&db, chore.id);
     db.start_execution_run(&prior.id, "worker", "mono", "released", "removed", "/workspace/removed")
         .unwrap();
     db.mark_execution_orphaned(&prior.id, "terminated").unwrap();
@@ -693,16 +677,7 @@ mod preserved_cleanup_sweep {
         }
 
         fn execution(&self, work_item_id: &str) -> String {
-            let execution = self
-                .db
-                .create_execution(
-                    CreateExecutionInput::builder()
-                        .work_item_id(work_item_id)
-                        .kind(ExecutionKind::ChoreImplementation)
-                        .status(ExecutionStatus::Ready)
-                        .build(),
-                )
-                .unwrap();
+            let execution = request_manual_execution(&self.db, work_item_id);
             self.db
                 .start_execution_run(&execution.id, "worker", "mono", "lease", "workspace", "/workspace")
                 .unwrap();

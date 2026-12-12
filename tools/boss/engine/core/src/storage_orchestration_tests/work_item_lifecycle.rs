@@ -5,8 +5,8 @@
 //! attention atomically.
 
 use boss_protocol::{
-    CREATED_VIA_PR_REVIEW_PREFIX, CreateExecutionInput, CreateRevisionInput, ExecutionKind, ExecutionStatus,
-    FinishExecutionRunInput, TaskKind, TaskStatus, WorkItem,
+    CREATED_VIA_PR_REVIEW_PREFIX, CreateRevisionInput, ExecutionStatus, FinishExecutionRunInput, TaskKind, TaskStatus,
+    WorkItem,
 };
 use rusqlite::params;
 
@@ -143,16 +143,7 @@ fn pr_review_revision_creates_followup_with_correct_kind_and_provenance() {
 fn make_waiting_human_chore(db: &WorkDb, label: &str) -> (String, String, String) {
     let product = create_test_product_with_repo(db, &format!("Prod-{label}"), Some("git@github.com:foo/bar.git"));
     let chore = create_test_chore_manual(db, product.id.clone(), format!("Chore-{label}"));
-    let exec = db
-        .create_execution(
-            CreateExecutionInput::builder()
-                .work_item_id(chore.id.clone())
-                .kind(ExecutionKind::ChoreImplementation)
-                .status(ExecutionStatus::Ready)
-                .repo_remote_url("git@github.com:foo/bar.git")
-                .build(),
-        )
-        .unwrap();
+    let exec = crate::test_support::request_manual_execution(db, chore.id.clone());
     let (exec, run) = db
         .start_execution_run(&exec.id, "agent-1", "repo-1", "lease-1", "ws-1", "/workspaces/ws-1")
         .unwrap();

@@ -372,8 +372,6 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    use boss_protocol::RequestExecutionInput;
-
     use crate::dispatch_events::RecordingDispatchEventSink;
     use crate::execution_liveness::PANE_ATTACH_DEADLINE_SECS;
     use crate::test_support::*;
@@ -420,8 +418,7 @@ mod tests {
         let product = create_test_product(db);
         let chore = create_test_chore_manual(db, product.id.clone(), "stranded spawn");
         db.reconcile_product_executions(&product.id).unwrap();
-        db.request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
-            .unwrap();
+        crate::test_support::request_manual_execution(db, chore.id.clone());
         let exec = db.list_executions(Some(&chore.id)).unwrap().into_iter().next().unwrap();
         let (exec, _run) = db
             .start_execution_run_on_host_with_tmux_hosting(

@@ -4,7 +4,7 @@ use super::recovery_restage::bookmark_targets;
 pub(super) fn blocked_pair(path: &std::path::Path) -> (Arc<WorkDb>, WorkExecution, WorkExecution) {
     let db = Arc::new(WorkDb::open(path.to_path_buf()).unwrap());
     let product = create_test_product(&db);
-    let chore = create_test_chore_manual(&db, product.id, "Blocked revision");
+    let chore = create_test_chore(&db, product.id, "Blocked revision");
     let prior = db
         .create_execution(
             CreateExecutionInput::builder()
@@ -778,6 +778,7 @@ pub(super) async fn chain_harness(chain_root_pr: bool, origin: bool, conflict: b
     } else {
         parent.id.clone()
     };
+    enable_autostart(&db, &revision);
     let prior = db
         .create_execution(
             CreateExecutionInput::builder()

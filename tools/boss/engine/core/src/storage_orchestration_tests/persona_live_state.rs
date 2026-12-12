@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use boss_protocol::{RequestExecutionInput, WorkExecution, WorkRun};
+use boss_protocol::{WorkExecution, WorkRun};
 
 use crate::live_worker_state::{LiveSpawnRouting, LiveWorkerStateRegistry, ReadoptionEvidence};
 use crate::test_support::{create_test_chore_manual, create_test_product, open_db};
@@ -14,9 +14,7 @@ use crate::work::WorkDb;
 fn start(db: &WorkDb, host: &str) -> (WorkExecution, WorkRun) {
     let product = create_test_product(db);
     let chore = create_test_chore_manual(db, product.id, "persona worker");
-    let execution = db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id).build())
-        .unwrap();
+    let execution = crate::test_support::request_manual_execution(db, chore.id);
     db.start_execution_run_on_host_with_tmux_hosting(
         &execution.id,
         "worker-8",

@@ -66,9 +66,7 @@ impl Stalled {
         let product = create_test_product(&db);
         let chore = create_test_chore_manual(&db, product.id.clone(), "Stalled chore");
         db.reconcile_product_executions(&product.id).unwrap();
-        let execution = db
-            .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
-            .unwrap();
+        let execution = request_manual_execution(&db, chore.id.clone());
         db.start_execution_run(
             &execution.id,
             "worker-1",

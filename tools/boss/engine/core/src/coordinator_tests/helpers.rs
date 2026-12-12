@@ -839,7 +839,7 @@ pub(super) fn test_work_item_name(work_item: &WorkItem) -> &str {
 /// `schedule_execution` picks it up for the reviewer positioning path.
 pub(super) fn make_pr_review_fixture(db: &WorkDb, pr_url: Option<&str>) -> (String, String) {
     let product = create_test_product_named(db, "TestProduct");
-    let chore = create_test_chore_manual(db, product.id.clone(), "Test chore");
+    let chore = create_test_chore(db, product.id.clone(), "Test chore");
     if let Some(url) = pr_url {
         db.update_work_item(
             &chore.id,

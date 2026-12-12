@@ -1,6 +1,6 @@
 use super::*;
 
-use boss_protocol::{CreateProjectInput, CreateRevisionInput, CreateTaskInput, ExecutionKind, RequestExecutionInput};
+use boss_protocol::{CreateProjectInput, CreateRevisionInput, CreateTaskInput, ExecutionKind};
 
 use crate::test_support::{
     create_test_chore_manual, create_test_product, insert_host_capability, open_db, seed_daily_automation,
@@ -11,9 +11,7 @@ use crate::work::{FakePrStateChecker, PrOpenState};
 /// Request and start an execution of `work_item_id` on `host_id`, so it
 /// carries a `started_at`.
 fn started_execution(db: &WorkDb, work_item_id: &str, host_id: &str) -> WorkExecution {
-    let execution = db
-        .request_execution(RequestExecutionInput::builder().work_item_id(work_item_id).build())
-        .unwrap();
+    let execution = crate::test_support::request_manual_execution(db, work_item_id);
     let (execution, _run) = db
         .start_execution_run_on_host_with_tmux_hosting(
             &execution.id,

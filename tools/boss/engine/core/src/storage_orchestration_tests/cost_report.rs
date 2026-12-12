@@ -266,7 +266,7 @@ async fn capture_and_host_timing_monitor_project_sleep_clean_and_flagged_active_
     let task = create_test_chore(&db, &product, "active sleep monitor e2e");
 
     // 1. Clean execution running during [base + 2s, base + 8s] (awake).
-    let clean_exec = create_ready_chore_execution(&db, &task.id);
+    let clean_exec = crate::test_support::request_manual_execution(&db, &task.id);
     db.record_execution_launch_config(&clean_exec.id, "codex", SOL_MODEL, None)
         .unwrap();
     let (_, clean_run) = db
@@ -295,7 +295,7 @@ async fn capture_and_host_timing_monitor_project_sleep_clean_and_flagged_active_
         .unwrap();
 
     // 2. Sleep-overlapping execution running during [base + 10s, base + 55s] across a 30s sleep.
-    let sleep_exec = create_ready_chore_execution(&db, &task.id);
+    let sleep_exec = crate::test_support::request_manual_execution(&db, &task.id);
     db.record_execution_launch_config(&sleep_exec.id, "codex", SOL_MODEL, None)
         .unwrap();
     let (_, sleep_run) = db

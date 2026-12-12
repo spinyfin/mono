@@ -1636,7 +1636,6 @@ mod tests {
     use std::path::Path;
     use std::sync::{Arc, Mutex as StdMutex};
 
-    use boss_protocol::RequestExecutionInput;
     use boss_tmux::{CommandOutput, CommandRunner};
     use tokio::time::Duration;
 
@@ -1841,9 +1840,7 @@ mod tests {
     fn start_local_run(db: &WorkDb, agent_id: &str) -> String {
         let product = create_test_product_named(db, "p");
         let chore = create_test_chore_manual(db, product.id.clone(), "c");
-        let execution = db
-            .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
-            .unwrap();
+        let execution = crate::test_support::request_manual_execution(db, chore.id.clone());
         db.start_execution_run_on_host_with_tmux_hosting(
             &execution.id,
             agent_id,
