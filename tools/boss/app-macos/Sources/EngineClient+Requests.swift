@@ -294,6 +294,7 @@ extension EngineClient {
         }
         var payload: [String: Any] = [
             "type": "get_token_usage_rows",
+            "time_zone": TimeZone.current.identifier,
             "since_epoch_s": query.sinceEpochS,
             "until_epoch_s": query.untilEpochS,
             "filters": filters,
@@ -317,6 +318,7 @@ extension EngineClient {
         }
         var payload: [String: Any] = [
             "type": "get_token_usage_series",
+            "time_zone": TimeZone.current.identifier,
             "since_epoch_s": query.sinceEpochS,
             "until_epoch_s": query.untilEpochS,
             "filters": filters,

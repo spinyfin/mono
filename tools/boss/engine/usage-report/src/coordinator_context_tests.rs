@@ -413,3 +413,31 @@ fn journal_context_reading_without_completed_call_contributes_to_peak() {
     assert_eq!(day.peak_context_tokens, Some(900_000));
     assert_eq!(day.compactions, Some(1));
 }
+
+#[test]
+fn coordinator_context_days_use_the_client_zone() {
+    let ts = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+    for (start, evening, next) in [
+        ("2026-03-08T06:00:00Z", "2026-03-09T04:00:00Z", "2026-03-09T05:00:00Z"),
+        ("2026-11-01T05:00:00Z", "2026-11-02T05:00:00Z", "2026-11-02T06:00:00Z"),
+    ] {
+        let (start, evening, next) = (ts(start), ts(evening), ts(next));
+        let mut request = query(start, next + 3600);
+        request.time_zone = Some("America/Chicago".into());
+        let report = build(
+            &request,
+            &records(
+                vec![
+                    slice("a", SESSION_A, evening, Some(1), Some(100), Some(1), Some(2)),
+                    slice("b", SESSION_A, next, Some(1), Some(200), Some(3), Some(4)),
+                ],
+                Vec::new(),
+            ),
+        );
+        let days = &coordinator_session(&report, SESSION_A).coordinator_days;
+        assert_eq!(days[0].day_start_epoch_s, start);
+        assert_eq!(days[0].compactions, Some(1));
+        assert_eq!(days[1].day_start_epoch_s, next);
+        assert_eq!(days[1].compactions, Some(3));
+    }
+}

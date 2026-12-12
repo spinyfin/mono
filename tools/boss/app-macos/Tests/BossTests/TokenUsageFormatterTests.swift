@@ -850,11 +850,11 @@ final class TokenUsageFormatterTests: XCTestCase {
             inboundTurns: 5
         )
         XCTAssertEqual(
-            TokenUsageFormatter.coordinatorDayLine(day),
+            TokenUsageFormatter.coordinatorDayLine(day, timeZone: .gmt),
             "2026-11-24 · peak Unknown · compactions 2 · inbound turns 5"
         )
         XCTAssertEqual(
-            TokenUsageFormatter.coordinatorDayLine(day, usageKind: TokenUsageTree.bgCoordinatorKind),
+            TokenUsageFormatter.coordinatorDayLine(day, usageKind: TokenUsageTree.bgCoordinatorKind, timeZone: .gmt),
             "2026-11-24 · peak Unknown · compactions 2 · resolved questions 5"
         )
         XCTAssertEqual(

@@ -124,11 +124,12 @@ struct TokenUsageSeriesReport: Codable, Equatable, Hashable, Sendable {
     /// Experiments recorded by runs in the requested range, before filters.
     /// Replies from an older engine omit it, which reads as none observed.
     var observedExperiments: [UsageObservedExperiment] = []
+    var timeZone: String? = nil
 
     private enum CodingKeys: String, CodingKey {
         case bucketSecs, bucketWidth, captureStartEpochS, coverage, generatedAtEpochS
         case sinceEpochS, spansCaptureBoundary, untilEpochS, buckets, groups
-        case pricingGaps, groupBy, observedExperiments
+        case pricingGaps, groupBy, observedExperiments, timeZone
     }
 
     static func parse(_ value: Any) -> TokenUsageSeriesReport? {
@@ -152,6 +153,7 @@ struct TokenUsageSeriesReport: Codable, Equatable, Hashable, Sendable {
 extension TokenUsageSeriesReport {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        timeZone = try c.decodeIfPresent(String.self, forKey: .timeZone)
         bucketSecs = try c.decode(Int64.self, forKey: .bucketSecs)
         bucketWidth = try c.decode(UsageBucketWidth.self, forKey: .bucketWidth)
         captureStartEpochS = try c.decode(Int64.self, forKey: .captureStartEpochS)

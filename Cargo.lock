@@ -2410,8 +2410,11 @@ name = "boss-usage-report"
 version = "0.1.0"
 dependencies = [
  "bon",
+ "boss-engine-utils",
  "boss-feature-flags",
  "boss-protocol",
+ "chrono",
+ "chrono-tz",
  "serde_json",
 ]
 

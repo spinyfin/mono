@@ -87,6 +87,8 @@ const MS_PER_HOUR: f64 = 3_600_000.0;
 #[derive(Debug, Clone, bon::Builder)]
 #[builder(on(String, into))]
 pub struct UsageSeriesQuery {
+    /// Client calendar-day zone. Older clients retain UTC buckets.
+    pub time_zone: Option<String>,
     pub experiment: Option<String>,
     pub since_epoch_s: i64,
     pub until_epoch_s: i64,
@@ -112,6 +114,7 @@ pub struct UsageSeriesQuery {
 impl UsageSeriesQuery {
     /// Rejects a request the builder cannot meaningfully satisfy.
     pub fn validate(&self) -> Result<(), String> {
+        crate::calendar_day::parse_zone(self.time_zone.as_deref())?;
         if self.until_epoch_s <= self.since_epoch_s {
             return Err("until_epoch_s must be after since_epoch_s".to_owned());
         }
@@ -346,13 +349,27 @@ pub fn build_usage_series_report(
         .bucket
         .unwrap_or_else(|| choose_bucket_width(query.since_epoch_s, query.until_epoch_s));
     let mut width = initial_width;
-    let mut grid = bucket_facts(width, query.group_by, &window_runs, &finished_execs, &completed_tasks);
+    let mut grid = bucket_facts(
+        width,
+        query.time_zone.as_deref(),
+        query.group_by,
+        &window_runs,
+        &finished_execs,
+        &completed_tasks,
+    );
     while grid.cell_count() > query.cell_cap {
         let Some(next) = width.coarser() else {
             break;
         };
         width = next;
-        grid = bucket_facts(width, query.group_by, &window_runs, &finished_execs, &completed_tasks);
+        grid = bucket_facts(
+            width,
+            query.time_zone.as_deref(),
+            query.group_by,
+            &window_runs,
+            &finished_execs,
+            &completed_tasks,
+        );
     }
     let cell_count = grid.cell_count();
     let over_cell_cap = cell_count > query.cell_cap;
@@ -486,6 +503,7 @@ pub fn build_usage_series_report(
     );
 
     TokenUsageSeriesReport::builder()
+        .maybe_time_zone(query.time_zone.clone())
         .observed_experiments(crate::dimensions::observed_experiments(classified_runs.iter().filter(
             |f| {
                 f.rec.run_created_at_epoch_s >= query.since_epoch_s
@@ -785,11 +803,20 @@ impl BucketGrid<'_> {
 
 fn bucket_facts<'a>(
     width: UsageBucketWidth,
+    time_zone: Option<&str>,
     group_by: Option<UsageDimension>,
     window_runs: &[&'a RunFacts<'a>],
     finished_execs: &[ExecFact<'a>],
     completed_tasks: &[CompletedTaskFact<'a>],
 ) -> BucketGrid<'a> {
+    let zone = crate::calendar_day::parse_zone(time_zone).expect("validated time zone");
+    let bucket_start = |epoch_s| {
+        if width == UsageBucketWidth::Day {
+            crate::calendar_day::day_start(epoch_s, zone)
+        } else {
+            bucket_start_epoch_s(epoch_s, width)
+        }
+    };
     let mut grid = BucketGrid {
         buckets: BTreeMap::new(),
         group_labels: BTreeMap::new(),
@@ -804,7 +831,7 @@ fn bucket_facts<'a>(
         if !facts.contributes_token_coverage() {
             continue;
         }
-        let bucket = bucket_start_epoch_s(facts.rec.run_created_at_epoch_s, width);
+        let bucket = bucket_start(facts.rec.run_created_at_epoch_s);
         let (group, label) = match group_by {
             Some(dimension) => {
                 let (value, label) = dimension_value(facts, dimension);
@@ -825,7 +852,7 @@ fn bucket_facts<'a>(
     }
 
     for exec in finished_execs {
-        let bucket = bucket_start_epoch_s(exec.exec.execution_finished_at_epoch_s, width);
+        let bucket = bucket_start(exec.exec.execution_finished_at_epoch_s);
         let (group, label) = match group_by {
             Some(dimension) => {
                 let (value, label) = exec.dimension_value(dimension);
@@ -843,7 +870,7 @@ fn bucket_facts<'a>(
     }
 
     for task in completed_tasks {
-        let bucket = bucket_start_epoch_s(task.completed_at_epoch_s, width);
+        let bucket = bucket_start(task.completed_at_epoch_s);
         let (group, label) = match group_by {
             Some(dimension) => {
                 let (value, label) = task.dimension_value(dimension);
