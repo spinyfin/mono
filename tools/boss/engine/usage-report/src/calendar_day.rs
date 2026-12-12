@@ -1,5 +1,6 @@
 //! Calendar days in a client-selected IANA time zone.
-use chrono::{DateTime, TimeZone};
+use boss_engine_utils::local_time::resolve_local_to_utc;
+use chrono::DateTime;
 use chrono_tz::Tz;
 
 pub(crate) fn parse_zone(name: Option<&str>) -> Result<Tz, String> {
@@ -14,15 +15,7 @@ pub(crate) fn day_start(epoch_s: i64, zone: Tz) -> i64 {
     };
     let date = instant.with_timezone(&zone).date_naive();
     let midnight = date.and_hms_opt(0, 0, 0).expect("valid midnight");
-    // Some IANA transitions skip midnight. The day starts at its first
-    // representable instant; a repeated midnight uses the earlier occurrence.
-    for minute in 0..1440 {
-        let local = midnight + chrono::Duration::minutes(minute);
-        if let Some(start) = zone.from_local_datetime(&local).earliest() {
-            return start.timestamp();
-        }
-    }
-    epoch_s
+    resolve_local_to_utc(midnight, zone).unwrap_or(epoch_s)
 }
 
 #[cfg(test)]

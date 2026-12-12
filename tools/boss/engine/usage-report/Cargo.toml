@@ -8,6 +8,7 @@ workspace = "../../../.."
 bon = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
+boss-engine-utils = { path = "../utils" }
 boss-feature-flags = { path = "../feature-flags" }
 boss-protocol = { path = "../../protocol" }
 

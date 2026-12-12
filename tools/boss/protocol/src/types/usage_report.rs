@@ -1949,7 +1949,8 @@ pub struct UsageSeriesCoverage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct TokenUsageSeriesReport {
-    /// IANA zone for calendar-day buckets; omitted by older clients means UTC.
+    /// IANA zone the engine used for day buckets, echoed from the request.
+    /// `None` means UTC days: the request named no zone, or an older engine replied.
     #[serde(default)]
     pub time_zone: Option<String>,
     #[serde(default)]

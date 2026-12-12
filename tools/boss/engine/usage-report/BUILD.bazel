@@ -29,6 +29,7 @@ rust_library(
     ],
     deps = [
         "//tools/boss/engine/feature-flags",
+        "//tools/boss/engine/utils",
         "//tools/boss/protocol",
     ] + all_crate_deps(normal = True),
 )
@@ -44,6 +45,7 @@ rust_test(
     ),
     deps = [
         "//tools/boss/engine/feature-flags",
+        "//tools/boss/engine/utils",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         normal = True,
