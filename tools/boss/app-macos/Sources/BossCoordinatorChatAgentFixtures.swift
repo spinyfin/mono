@@ -59,6 +59,7 @@ enum BossCoordinatorChatAgentFixtures {
         }
         model.loadFixture(items: [
             item("agent-running", 1, agent("running", name: "Check the build and test results", status: .running)),
+            item("agent-running-2", 12, agent("running-2", name: "Review the open pull requests", status: .running)),
             item("reply", 2, .message(CoordinatorChatMessageItem(
                 role: .coordinator, text: "The checks are running in the background. I’ll report the results when they finish.",
                 clientMessageId: nil, messageId: nil, sender: nil
@@ -75,7 +76,7 @@ enum BossCoordinatorChatAgentFixtures {
             item("legacy-failed", 10, legacy("legacy-failed", status: .failed, output: "Agent launch failed: unavailable")),
             item("legacy-result", 11, legacy("legacy-result", status: .completed, output: "Found the relevant source file")),
         ], state: CoordinatorChatConnectionState(
-            authState: .authenticated, cancelRequested: false, lastSeq: 11, phase: .idle,
+            authState: .authenticated, cancelRequested: false, lastSeq: 12, phase: .idle,
             supportsAsyncTasks: true, supportsBackgroundSubagents: true,
             agentName: "claude-agent-acp", agentVersion: "0.110.0", mode: "auto", model: nil,
             sessionId: "capture-agents", usage: nil

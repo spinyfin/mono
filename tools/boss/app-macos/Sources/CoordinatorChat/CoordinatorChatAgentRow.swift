@@ -98,11 +98,11 @@ extension CoordinatorChatModel {
     }
 
     var backgroundAgentCount: Int {
-        items.compactMap(\.agent).filter { $0.status == .running && $0.launchMode == .background }.count
+        items.compactMap(\.agent).filter { $0.isBackgroundListed && $0.status == .running && $0.launchMode == .background }.count
     }
 
     var unknownRunningAgentCount: Int {
-        items.compactMap(\.agent).filter { $0.status == .running && $0.launchMode == .unknown }.count
+        items.compactMap(\.agent).filter { $0.isBackgroundListed && $0.status == .running && $0.launchMode == .unknown }.count
     }
 
     func agentDescendants(of item: CoordinatorChatItem) -> [CoordinatorChatItem] {
@@ -111,6 +111,27 @@ extension CoordinatorChatModel {
 }
 
 extension CoordinatorChatAgentItem {
+    /// The single rule for which agents the status row counts and the
+    /// background-agents popover lists: background launches, plus agents whose
+    /// launch mode is unknown while they are still running.
+    var isBackgroundListed: Bool {
+        launchMode == .background || (launchMode == .unknown && status == .running)
+    }
+
+    /// "45s" / "3m 5s".
+    static func formatDuration(seconds: UInt64) -> String {
+        seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m \(seconds % 60)s"
+    }
+
+    /// "<title> · <status>" for the most recently updated tool call in an
+    /// agent's own items, or nil when it has not called a tool yet.
+    static func latestToolTitle(in items: [CoordinatorChatItem]) -> String? {
+        guard let latest = items.filter({ if case .toolCall = $0.kind { return true }; return false })
+            .max(by: { $0.updatedSeq < $1.updatedSeq }),
+            case let .toolCall(tool) = latest.kind else { return nil }
+        return "\(tool.title) · \(tool.status.displayLabel)"
+    }
+
     static func descendants(of item: CoordinatorChatItem, in items: [CoordinatorChatItem]) -> [CoordinatorChatItem] {
         guard let agent = item.agent else { return [] }
         var owners: Set<String> = [agent.sessionId]
@@ -207,13 +228,11 @@ struct CoordinatorChatAgentRow: View {
     }
 
     private var latestToolTitle: String? {
-        guard let latest = items.filter({ if case .toolCall = $0.kind { return true }; return false }).max(by: { $0.updatedSeq < $1.updatedSeq }),
-              case let .toolCall(tool) = latest.kind else { return nil }
-        return "\(tool.title) · \(tool.status.displayLabel)"
+        CoordinatorChatAgentItem.latestToolTitle(in: items)
     }
 
     private func format(seconds: UInt64) -> String {
-        seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m \(seconds % 60)s"
+        CoordinatorChatAgentItem.formatDuration(seconds: seconds)
     }
 
     private func elapsed(at now: Date) -> String {

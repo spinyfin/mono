@@ -19,7 +19,8 @@ import SwiftUI
 ///   withdrawn, cancelled with the turn).
 /// Add `--capture-background-agents` to capture agent lifecycle rows; the
 /// activity scenario expands their nested tools and the conversation scenario
-/// keeps them collapsed.
+/// keeps them collapsed. `--capture-background-agents-popover` renders the
+/// status row's background-agents popover content over the same fixture.
 /// - `--capture-reveal-state=coordinator-chat-reveal-picker --capture-to <png>`:
 ///   renders the short-id picker banner when a `T<n>` link matches more than
 ///   one product.
@@ -78,7 +79,9 @@ enum BossCoordinatorChatCapture {
     static func start(path: String, scenario: Scenario) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let model = CoordinatorChatModel()
+        let captureBackgroundAgentsPopover = CommandLine.arguments.contains("--capture-background-agents-popover")
         let captureAgents = CommandLine.arguments.contains("--capture-background-agents")
+            || captureBackgroundAgentsPopover
         let captureAutoUpgradeNotice = CommandLine.arguments.contains("--capture-auto-upgrade-notice")
         let captureCodeBlocks = CommandLine.arguments.contains("--capture-code-blocks")
         if captureCodeBlocks {
@@ -382,6 +385,8 @@ enum BossCoordinatorChatCapture {
             size = NSSize(width: 440, height: 760)
         } else if captureAutoUpgradeNotice {
             size = NSSize(width: 420, height: 520)
+        } else if captureBackgroundAgentsPopover {
+            size = NSSize(width: 480, height: 640)
         } else if captureAgents {
             size = NSSize(width: 480, height: scenario == .activity ? 1900 : 1100)
         } else {
@@ -420,6 +425,18 @@ enum BossCoordinatorChatCapture {
             }
             CoordinatorChatPanel(model: model)
                 .environment(\.coordinatorChatDetailsStartExpanded, scenario == .activity)
+        }
+        .overlay(alignment: .bottomLeading) {
+            // A real popover lives in its own window, which a window capture
+            // does not include; render its content where it anchors instead.
+            if captureBackgroundAgentsPopover {
+                CoordinatorChatBackgroundAgentsPopover(model: model)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.15)))
+                    .shadow(color: .black.opacity(0.2), radius: 8, y: 3)
+                    .padding(.leading, 40)
+                    .padding(.bottom, 130)
+            }
         }
         .frame(width: size.width, height: size.height)
         captureWindow.contentView = NSHostingView(rootView: rootView)
