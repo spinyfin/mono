@@ -54,13 +54,40 @@ COMPILE_LIST_ATTRS = ("deps", "proc_macro_deps", "srcs", "compile_data")
 COMPILE_LABEL_ATTRS = ("crate", "crate_root")
 
 
+def canonical_label(label: str) -> str:
+    """Drop the main-repo bzlmod prefix so comparisons use the //pkg:name form.
+
+    Registry crate labels such as ``@@rules_rs++crate+...//:keyring`` must keep
+    their repository prefix; only ``@@//pkg:name`` (this workspace) is folded.
+    """
+    if label.startswith("@@//"):
+        return label[2:]
+    if label.startswith("@//"):
+        return label[1:]
+    return label
+
+
+def label_forms(label: str) -> tuple[str, ...]:
+    """Both //pkg:name and the abbreviated //pkg form Bazel emits for default targets."""
+    label = canonical_label(label)
+    forms = [label]
+    if ":" in label:
+        pkg, name = label.rsplit(":", 1)
+        if pkg.rsplit("/", 1)[-1] == name:
+            forms.append(pkg)
+    elif label.startswith("//"):
+        forms.append(f"{label}:{label.rsplit('/', 1)[-1]}")
+    return tuple(dict.fromkeys(forms))
+
+
 def is_native(label: str) -> bool:
+    label = canonical_label(label)
     if label == NATIVE_PACKAGE or label.startswith(NATIVE_PACKAGE + ":"):
         return True
     # rules_rs exposes registry crates through @mono_crates_rs aliases (and
     # canonical @@rules_rs++crate+... labels). Catch a direct native crate
     # dependency too, not only the repository's keychain wrapper.
-    if label.startswith("@"):
+    if label.startswith("@") or "++crate+" in label:
         native_crates = ("keyring", "security-framework", "security_framework")
         return any(native in label for native in native_crates)
     return False
@@ -91,11 +118,13 @@ def parse_graph(xml_text: str) -> dict[str, dict[str, tuple[str, ...]]]:
             data_labels.extend(
                 label.get("value", "") for label in listing.findall("label")
             )
-        nodes[name] = {
-            "compile": tuple(compile_labels),
+        node = {
+            "compile": tuple(canonical_label(label) for label in compile_labels if label),
             # Retained only so the self-test can prove data edges are ignored.
-            "data": tuple(data_labels),
+            "data": tuple(canonical_label(label) for label in data_labels if label),
         }
+        for form in label_forms(name):
+            nodes[form] = node
     return nodes
 
 
@@ -106,11 +135,11 @@ def compile_closure(
     seen: set[str] = set()
     pending = list(roots)
     while pending:
-        name = pending.pop()
+        name = canonical_label(pending.pop())
         if name in seen:
             continue
         seen.add(name)
-        node = nodes.get(name)
+        node = next((nodes[form] for form in label_forms(name) if form in nodes), None)
         if node is None:
             continue
         pending.extend(
@@ -121,12 +150,16 @@ def compile_closure(
     return seen
 
 
+def closure_contains(closure: set[str], label: str) -> bool:
+    return any(form in closure for form in label_forms(label))
+
+
 def boundary_violations(
     nodes: dict[str, dict[str, tuple[str, ...]]]
 ) -> list[str]:
     errors: list[str] = []
     for root in ALL_ROOTS:
-        if root not in nodes:
+        if not any(form in nodes for form in label_forms(root)):
             errors.append(f"graph is missing root {root}; the query/filter rotted")
 
     runtime = compile_closure(nodes, RUNTIME_ROOTS)
@@ -136,7 +169,7 @@ def boundary_violations(
                 f"runtime compile closure contains native credential target {label}"
             )
     for required in (CONTRACT_RULE, CONTRACT_SOURCE):
-        if required not in runtime:
+        if not closure_contains(runtime, required):
             errors.append(
                 f"runtime compile closure is missing {required}; "
                 "the GitHub credential seam is not exercised"
@@ -150,7 +183,7 @@ def boundary_violations(
                 "it must depend on the contract only"
             )
     for required in (CONTRACT_RULE, CONTRACT_SOURCE):
-        if required not in github:
+        if not closure_contains(github, required):
             errors.append(f"github_tracker compile closure is missing {required}")
 
     app = compile_closure(nodes, APP_ROOTS)
@@ -197,6 +230,10 @@ def verify_guard() -> None:
                     "@@rules_rs++crate+mono_crates_rs__keyring-3.6.3//:keyring",
                 )
             ),
+        ),
+        "runtime canonical bzlmod native dep": (
+            RUNTIME_ROOTS[0],
+            synthetic_node((CONTRACT_RULE, "@@//tools/boss/keychain:keychain")),
         ),
         "runtime fixture native dep": (
             RUNTIME_ROOTS[1],

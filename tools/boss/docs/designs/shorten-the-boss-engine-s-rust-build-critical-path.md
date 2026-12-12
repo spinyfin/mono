@@ -1,8 +1,8 @@
 # Isolate native credentials to shorten the Boss Rust build path
 
-- Date: 2026-12-02.
-- Status: design for review; no implementation or performance result is claimed.
-- Source snapshot: `ac975404b35a`; historical census: `64070cc858e7` from Buildkite 30812.
+- Date: 2026-12-02; GitHub storage-boundary implementation recorded 2026-12-11.
+- Status: GitHub storage boundary implemented against main `65e6bdc5f0dc`. Elapsed-time claims remain CI measurements, not design-time results.
+- Source snapshot: `ac975404b35a`; historical census: `64070cc858e7` from Buildkite 30812; implementation base: `65e6bdc5f0dc`.
 - Evidence: 100 merged PRs, 310 completed branch CI jobs, their uploaded execution logs, and the Rust module and Bazel dependency graphs.
 - Related: [app/runtime extraction](https://github.com/spinyfin/mono/pull/3448), [native test sharding](../../../../docs/investigations/rust-test-sharding-engine-lib-test.md), [cache investigation](../../../../docs/investigations/nativelink-action-cache-hit-rate-2026-11-23.md).
 
@@ -255,6 +255,24 @@ For each cut, then:
 4. For final acceptance collect at least three qualifying CI leaf-edit observations per supported Linux/Darwin configuration. Each must be below 480 seconds and show no native-triggered compile of the five large actions. This is a finite acceptance sample, not a statistical guarantee of the fleet's future tail latency. Keep retries and failed/slow observations visible.
 
 The first PR has a partial graph gate; it cannot certify the second PR's property. The final gate certifies only the delivered implementation and blocks declaring the project successful. If unrelated test execution, repeated equal-key execution, or pre-execution waiting still prevents 480 seconds, classify it from real CI evidence and amend this design with a bounded remedy. Do not broaden a credential-boundary PR into an unreviewed infrastructure repair or declare the latency goal met because compilation alone got faster.
+
+### GitHub storage boundary — implementation record
+
+Implemented against main `65e6bdc5f0dc`. Native keychain construction for GitHub OAuth now lives in the app composition root. `github_tracker`, runtime, `runtime_test_support`, and `engine_lib_test` compile against `tools/boss/credential-store` only. Storage coordinates, JSON token records, `gh` fallback, disconnect deletion, and error-message prefixes are unchanged. There is no process-global provider.
+
+The persistent guard is `//tools/boss/engine/core:credential_compile_boundary_test`. It walks compile attributes of the declared genquery graph (`deps`, `proc_macro_deps`, `srcs`, `compile_data`, `crate`) and ignores `data`, so a runfiles-only `bossctl` edge cannot masquerade as a compile-input regression. App is the positive control: it must still reach `//tools/boss/keychain`.
+
+Configured `aquery` of the Darwin `fastbuild` Rustc actions on this checkout (`65e6bdc5f0dc` plus the GitHub storage-boundary change):
+
+| Rustc action                             | `credential-store` rlib | `keychain` rlib | `keyring` crate |
+| ---------------------------------------- | ----------------------- | --------------- | --------------- |
+| `core:runtime`                           | present                 | absent          | absent          |
+| `core:runtime_test_support`              | present                 | absent          | absent          |
+| `core:engine_lib_test`                   | present                 | absent          | absent          |
+| `github_tracker` / `github_tracker_test` | present                 | absent          | absent          |
+| `app:app` / `app:app_test`               | present                 | present         | present         |
+
+That is the first-cut structural result: a native-only edit still invalidates app, and no longer invalidates runtime, its fixture, or its unit-test binary. The implementing PR records CI job times against the 30407 reference of about 139 s → 115–130 s; that is not a prediction for the 30812 outlier. The second cut is what removes app from the invalidation set.
 
 ## Risks / open questions
 
