@@ -1565,6 +1565,7 @@ fn request_execution_clears_stale_dependency_block_when_prereqs_done() {
     let execution = db
         .request_execution(
             RequestExecutionInput::builder()
+                .explicit_start(true)
                 .work_item_id(dependent.id.clone())
                 .build(),
         )

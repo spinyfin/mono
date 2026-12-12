@@ -294,6 +294,31 @@ mod db_helpers {
         .unwrap()
     }
 
+    /// Enable automatic dispatch for an existing fixture item.
+    pub fn enable_autostart(db: &WorkDb, work_item_id: &str) {
+        db.update_work_item(
+            work_item_id,
+            boss_protocol::WorkItemPatch {
+                autostart: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    /// Request a human-initiated start, including for items with autostart off.
+    /// Unlike raw row fixtures, this follows admission and reuses live executions.
+    pub fn request_manual_execution(db: &WorkDb, work_item_id: impl Into<String>) -> WorkExecution {
+        db.request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(work_item_id)
+                .explicit_start(true)
+                .build(),
+        )
+        .unwrap()
+    }
+
+    /// Insert a raw ready row for automatic dispatch or historical-state fixtures.
     pub fn create_ready_chore_execution(db: &WorkDb, work_item_id: impl Into<String>) -> WorkExecution {
         db.create_execution(
             CreateExecutionInput::builder()
@@ -306,9 +331,7 @@ mod db_helpers {
     }
 
     pub fn create_execution_started_secs_ago(db: &WorkDb, work_item_id: &str, secs_ago: u64) -> String {
-        let execution = db
-            .request_execution(RequestExecutionInput::builder().work_item_id(work_item_id).build())
-            .unwrap();
+        let execution = request_manual_execution(db, work_item_id);
         let started_at = boss_engine_utils::epoch_time::now_epoch_secs()
             .saturating_sub(secs_ago as i64)
             .max(0);

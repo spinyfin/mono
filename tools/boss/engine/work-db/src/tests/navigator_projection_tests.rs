@@ -709,7 +709,7 @@ fn spawn_live(db: &WorkDb, work_item_id: &str, kind: ExecutionKind) -> String {
 fn a_completed_dispatch_run_under_a_live_execution_is_working_then_waiting_then_gone() {
     let db = WorkDb::open(temp_db_path("navigator-live-run")).unwrap();
     let product = make_revision_product(&db, "navigator-live-run");
-    let root = create_test_chore_manual(&db, product.clone(), "live worker").id;
+    let root = create_test_chore(&db, product.clone(), "live worker").id;
     let mut model = None;
     step(&db, &product, &mut model);
 
@@ -875,7 +875,7 @@ fn archived_broken_ancestor_keeps_visible_revision_fallback() {
 fn active_spawn_and_readopted_runs_are_working() {
     let db = WorkDb::open(temp_db_path("navigator-spawn-readopt")).unwrap();
     let product = make_revision_product(&db, "navigator-spawn-readopt");
-    let task = create_test_chore_manual(&db, &product, "live worker").id;
+    let task = create_test_chore(&db, &product, "live worker").id;
     let execution = db
         .create_execution(
             CreateExecutionInput::builder()

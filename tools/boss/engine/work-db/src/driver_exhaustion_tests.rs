@@ -644,6 +644,7 @@ fn board_launch_preserves_a_new_quota_wait() {
         .prepare_board_execution(
             boss_protocol::RequestExecutionInput::builder()
                 .work_item_id(&task.id)
+                .explicit_start(true)
                 .build(),
             |_| false,
         )
@@ -2062,7 +2063,7 @@ fn pinned_zero_share_agy_3p_run_dispatches_while_agy_gemini_bucket_is_exhausted(
     assert_driver_held(&db, boss_protocol::DRIVER_SLUG_AGY, reset);
 
     let product = create_test_product(&db);
-    let chore = create_test_chore_manual(&db, &product.id, "pinned agy-3p during agy hold");
+    let chore = create_test_chore(&db, &product.id, "pinned agy-3p during agy hold");
     db.connect()
         .unwrap()
         .execute("UPDATE tasks SET driver='agy-3p' WHERE id=?1", [&chore.id])
@@ -2231,10 +2232,10 @@ fn expired_agy_hold_does_not_serialize_or_clear_on_agy_3p_claims() {
     assert_eq!(original_agy.refusal_probe_execution_id, None);
 
     let product = create_test_product(&db);
-    let task_one = create_test_chore_manual(&db, &product.id, "pinned agy-3p claim one");
-    let task_two = create_test_chore_manual(&db, &product.id, "pinned agy-3p claim two");
-    let task_three = create_test_chore_manual(&db, &product.id, "pinned agy-3p claim three");
-    let task_four = create_test_chore_manual(&db, &product.id, "pinned agy-3p claim four");
+    let task_one = create_test_chore(&db, &product.id, "pinned agy-3p claim one");
+    let task_two = create_test_chore(&db, &product.id, "pinned agy-3p claim two");
+    let task_three = create_test_chore(&db, &product.id, "pinned agy-3p claim three");
+    let task_four = create_test_chore(&db, &product.id, "pinned agy-3p claim four");
     {
         let conn = db.connect().unwrap();
         for task_id in [&task_one.id, &task_two.id, &task_three.id, &task_four.id] {
@@ -2298,7 +2299,7 @@ fn expired_agy_hold_does_not_serialize_or_clear_on_agy_3p_claims() {
 
     // An agy-owned claim reserves the agy probe, leaves agy-3p claimable
     // while in-flight, and clears the agy entry when its own probe exits.
-    let agy_task = create_test_chore_manual(&db, &product.id, "pinned agy probe");
+    let agy_task = create_test_chore(&db, &product.id, "pinned agy probe");
     db.connect()
         .unwrap()
         .execute("UPDATE tasks SET driver='agy' WHERE id=?1", [&agy_task.id])

@@ -1226,6 +1226,7 @@ fn stale_governing_execution_redispatch_is_attributed_and_knows_it_ran() {
     let stale = execution_with_status(&db, &chore.id, ExecutionStatus::WaitingHuman);
     db.request_execution_with_live_check(
         RequestExecutionInput::builder()
+            .explicit_start(true)
             .work_item_id(chore.id.clone())
             .audit_actor("human")
             .build(),
@@ -1293,7 +1294,7 @@ fn finishing_a_run_as_abandoned_is_recorded_with_the_run_snapshot() {
     let db = WorkDb::open(temp_db_path("abandon-finish-run")).unwrap();
     let product = create_test_product_named(&db, "Abandon finish");
     let chore = create_test_chore_manual(&db, &product.id, "Finish");
-    let execution = execution_with_status(&db, &chore.id, ExecutionStatus::Ready);
+    let execution = request_manual_execution(&db, &chore.id);
     let (execution, run) = db
         .start_execution_run(&execution.id, "worker-1", "mono", "lease-1", "ws-1", "/tmp/ws")
         .unwrap();
@@ -1316,7 +1317,7 @@ fn finishing_a_run_as_abandoned_parks_worker_failure_in_the_same_operation() {
     let db = WorkDb::open(temp_db_path("abandon-finish-run-park")).unwrap();
     let product = create_test_product_named(&db, "Abandon finish park");
     let chore = create_test_chore_manual(&db, &product.id, "Finish park");
-    let execution = execution_with_status(&db, &chore.id, ExecutionStatus::Ready);
+    let execution = request_manual_execution(&db, &chore.id);
     let (execution, run) = db
         .start_execution_run(&execution.id, "worker-1", "mono", "lease-1", "ws-1", "/tmp/ws")
         .unwrap();
@@ -1384,8 +1385,13 @@ fn dispatch_failure_history_keeps_the_error_text_after_the_stamp_is_cleared() {
     assert_eq!(abandonment.failure_error.as_deref(), Some("cube refused the lease"));
     assert_eq!(abandonment.failure_stamp.as_deref(), Some(stamp.as_str()));
 
-    db.request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
-        .unwrap();
+    db.request_execution(
+        RequestExecutionInput::builder()
+            .explicit_start(true)
+            .work_item_id(chore.id.clone())
+            .build(),
+    )
+    .unwrap();
     let task = match db.get_work_item(&chore.id).unwrap() {
         WorkItem::Chore(task) | WorkItem::Task(task) => task,
         other => panic!("expected chore, got {other:?}"),

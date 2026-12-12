@@ -441,7 +441,7 @@ fn run_turn_timing_migration_upgrades_older_database_without_backfilling() {
     let path = db.path().to_path_buf();
     let product = crate::test_support::create_test_product(&db);
     let task = crate::test_support::create_test_chore_manual(&db, product.id, "Pre-migration turn run");
-    let execution = crate::test_support::create_ready_chore_execution(&db, &task.id);
+    let execution = crate::test_support::request_manual_execution(&db, &task.id);
     let (_exec, run) = db
         .start_execution_run(&execution.id, "worker", "repo-1", "lease-1", "ws-1", "/tmp/ws-1")
         .unwrap();
