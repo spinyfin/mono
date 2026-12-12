@@ -794,28 +794,13 @@ fn duration_family_member_ids(conn: &Connection, family_roots: &[&str]) -> Resul
     Ok(query_ensure::id_array(&members))
 }
 
-fn duration_off_stage_count_sql(stage_predicate: &str) -> String {
-    let task_join = if stage_predicate.contains(" t.") {
-        "LEFT JOIN tasks t ON t.id = we.work_item_id"
-    } else {
-        ""
-    };
-    let member_join = if stage_predicate.contains(" m.") {
-        "LEFT JOIN pr_review_batch_members m ON m.execution_id = we.id"
-    } else {
-        ""
-    };
-    format!(
-        "SELECT COUNT(*)
-         FROM work_executions we
-         {task_join}
-         {member_join}
-         WHERE CAST(COALESCE(we.started_at, we.created_at) AS INTEGER) >= ?1
-           AND CAST(COALESCE(we.started_at, we.created_at) AS INTEGER) < ?2
-           AND json_extract(we.experiment_arms, ?3) IS NOT NULL
-           AND NOT COALESCE(({stage_predicate}), 0)"
-    )
-}
+// Count all recorded-key rows without task/member joins; subtract the selected
+// recorded-key rows below. Besides saving a second classification pass, this
+// includes rows whose stage predicate evaluated to SQL NULL.
+const DURATION_RECORDED_COUNT_SQL: &str = "SELECT COUNT(*) FROM work_executions we
+    WHERE CAST(COALESCE(we.started_at, we.created_at) AS INTEGER) >= ?1
+      AND CAST(COALESCE(we.started_at, we.created_at) AS INTEGER) < ?2
+      AND json_extract(we.experiment_arms, ?3) IS NOT NULL";
 
 struct DurationTaskContext {
     created_via: Option<String>,
@@ -1214,19 +1199,28 @@ impl WorkDb {
                 }
                 executions
             };
-            off_stage_executions = if restrict_families {
-                if let Some(predicate) = primary_stage.and_then(duration_stage_predicate_sql) {
-                    tx.query_row(
-                        &duration_off_stage_count_sql(&predicate),
+            off_stage_executions =
+                if restrict_families && primary_stage.and_then(duration_stage_predicate_sql).is_some() {
+                    let recorded: u64 = tx.query_row(
+                        DURATION_RECORDED_COUNT_SQL,
                         rusqlite::params_from_iter(off_stage_bind.iter()),
                         |row| row.get(0),
-                    )?
+                    )?;
+                    let selected = duration_executions
+                        .iter()
+                        .filter(|execution| {
+                            execution
+                                .experiment_arms
+                                .as_deref()
+                                .and_then(|arms| serde_json::from_str::<serde_json::Value>(arms).ok())
+                                .and_then(|arms| experiment_key.and_then(|key| arms.get(key).cloned()))
+                                .is_some_and(|arm| !arm.is_null())
+                        })
+                        .count() as u64;
+                    recorded - selected
                 } else {
                     0
-                }
-            } else {
-                0
-            };
+                };
             timing_since = read_metadata_epoch(&tx, crate::HOST_TIMING_SINCE_METADATA_KEY)?;
             let mut timing_indices = Vec::new();
             let mut timing_windows = Vec::new();
