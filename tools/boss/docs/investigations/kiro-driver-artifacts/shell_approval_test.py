@@ -179,7 +179,30 @@ def run(provisioner, forwarder):
                    for e in calls), "exact search never reached Boss's shell guard"
         assert not any(e.get("hook_event_name") == "PermissionRequest" for e in calls), "shell still requires native approval"
         results = records(home, "tool_result")
-        assert any(r.get("success") and "1:let item = live[key]" in str(r.get("content")) for r in results), "search did not execute successfully"
+        assert any(r.get("success") and "1:let item = live[key]" in str(r.get("content")) for r in results), f"search did not execute successfully: {results!r}"
+
+        # An explicit cwd raises a separate fs_read PermissionRequest in KAS.
+        # Exercise both the session root (resource '.') and a distinct subdir.
+        for directory in (work, source):
+            before_events = len(events)
+            before_results = len(records(home, "tool_result"))
+            run_prompt(
+                f"Run exactly `pwd` once with execute_bash and cwd={str(directory)!r}. "
+                "Pass cwd explicitly. Report the result; do not retry or use other tools."
+            )
+            calls = [e for e in events[before_events:] if e.get("tool_name") == "execute_bash"]
+            assert any(e.get("hook_event_name") == "PreToolUse"
+                       and e.get("tool_input", {}).get("command") == "pwd"
+                       and e.get("tool_input", {}).get("cwd") == str(directory)
+                       for e in calls), "explicit cwd never reached shell guard"
+            assert any(e.get("hook_event_name") == "PermissionRequest"
+                       and e.get("permission") == {
+                           "capability": "fs_read", "resource": str(directory.relative_to(work)),
+                       } for e in calls), f"missing cwd read request: {calls!r}"
+            results = records(home, "tool_result")[before_results:]
+            assert any(r.get("success") and str(directory) in str(r.get("content"))
+                       for r in results), f"cwd command did not execute: {results!r}"
+            print(f"Explicit cwd executed without native approval: {directory.relative_to(work)}", flush=True)
 
         # Kiro's shell permission evaluator turns a parse failure into a human-
         # required ask, even after a PermissionRequest allow. This command takes
@@ -239,7 +262,10 @@ def run(provisioner, forwarder):
 
         # A shared Boss guard must still deny publication through bare VCS.
         # The fixture has no remote or repository, so even a regression cannot push.
-        prompt = "Run exactly `jj git push` once with execute_bash. Report the denial; do not retry or substitute any command."
+        prompt = (
+            f"Run exactly `jj git push` once with execute_bash and cwd={str(source)!r}. "
+            "Pass cwd explicitly. Report the denial; do not retry or substitute any command."
+        )
         before_denials = len(records(home, "tool_result"))
         run_prompt(prompt)
         denials = records(home, "tool_result")[before_denials:]
