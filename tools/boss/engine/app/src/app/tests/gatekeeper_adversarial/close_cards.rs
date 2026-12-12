@@ -137,3 +137,90 @@ async fn coordinator_cannot_answer_its_own_close_card() {
     assert!(result.is_err());
     assert_eq!(snapshot(&state), before);
 }
+
+#[tokio::test]
+async fn deferred_scope_followup_with_origin_pr_closes_without_another_execution() {
+    for in_project in [false, true] {
+        let (state, _dir, source) = fixture();
+        let db = &state.work_db;
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_url = 'https://github.com/spinyfin/mono/pull/4687' WHERE id = ?1",
+                [&source.id],
+            )
+            .unwrap();
+        let execution = db.list_executions(Some(&source.id)).unwrap().remove(0);
+        let attention = db
+            .create_attention_item(boss_work_db::CreateAttentionItemInput {
+                execution_id: Some(execution.id),
+                work_item_id: None,
+                kind: "deferred_scope".into(),
+                status: None,
+                title: "Remaining cleanup".into(),
+                body_markdown: "[deferred-scope] summary=\"Remaining cleanup\" reason=\"Separate cleanup\"".into(),
+                resolved_at: None,
+            })
+            .unwrap();
+        let (_, item) = db.create_task_from_deferred_scope_attention(&attention.id).unwrap();
+        assert_eq!(item.kind, boss_protocol::TaskKind::Followup);
+        assert_eq!(item.origin_pr_number, Some(4687));
+        assert!(item.pr_url.is_none());
+        if in_project {
+            let project = db
+                .create_project(
+                    boss_protocol::CreateProjectInput::builder()
+                        .product_id(&item.product_id)
+                        .name("Project cleanup")
+                        .no_design_task(true)
+                        .build(),
+                )
+                .unwrap();
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET project_id = ?2 WHERE id = ?1",
+                    params![item.id, project.id],
+                )
+                .unwrap();
+        }
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE gatekeeper_events SET work_item_id = ?1, task_snapshot_updated_at = ?2,
+             task_description_sha256 = ?3 WHERE id = 'gk_test'",
+                params![
+                    item.id,
+                    item.updated_at,
+                    boss_work_db::gatekeeper::task_description_sha256(&item.description)
+                ],
+            )
+            .unwrap();
+        let before = db.list_executions(Some(&item.id)).unwrap();
+        assert!(before.is_empty());
+        let reply = raise_close_card(&state, &item).await;
+        if in_project {
+            assert_eq!(reply["reason"], "invalid_resolution", "{reply}");
+            assert!(db.list_operator_questions(&item.id).unwrap().is_empty());
+        } else {
+            assert_eq!(reply["type"], "gatekeeper_event", "{reply}");
+            let cards = db.list_operator_questions(&item.id).unwrap();
+            let outcome = db
+                .answer_operator_question(
+                    &cards[0].question.id,
+                    boss_protocol::OperatorAnswer::YesNo { value: true },
+                )
+                .unwrap();
+            assert!(!outcome.minted_execution);
+            let WorkItem::Chore(closed) = outcome.item else {
+                panic!("expected chore-side followup")
+            };
+            assert_eq!(closed.status, boss_protocol::TaskStatus::Done);
+            assert!(closed.completed_at.is_some());
+        }
+        assert_eq!(
+            serde_json::to_value(db.list_executions(Some(&item.id)).unwrap()).unwrap(),
+            serde_json::to_value(before).unwrap(),
+        );
+    }
+}

@@ -2,7 +2,11 @@
 use super::*;
 
 pub(crate) fn validate_target(conn: &Connection, task: &Task) -> Result<()> {
-    anyhow::ensure!(task.kind == TaskKind::Chore, "Complete-on-yes requires a chore.");
+    // Project-member followups remain project work, rather than chore-side items.
+    anyhow::ensure!(
+        crate::audit_misc::is_chore_like(task),
+        "Complete-on-yes requires a chore or a followup outside a project."
+    );
     anyhow::ensure!(
         task.pr_url.as_deref().is_none_or(|url| url.trim().is_empty()),
         "Complete-on-yes cannot close an item with an owned pull request."

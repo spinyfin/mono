@@ -21,7 +21,7 @@ async fn same_session_clean_tree_evidence_completes_after_shared_trunk_advances(
     JjRepo::run(&repo.repo, &["bookmark", "set", "main", "-r", "@"]);
     JjRepo::run(&repo.repo, &["git", "export"]);
     JjRepo::run(&repo.repo, &["git", "fetch"]);
-    // The old verifier incorrectly counted absent upstream files as a contribution.
+    // The remote tip is ahead of the clean workspace, so a direct comparison reports a difference.
     assert!(
         !JjRepo::run(
             &repo.worker,

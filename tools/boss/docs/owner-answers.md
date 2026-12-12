@@ -65,7 +65,7 @@ An answer that binds no change grants no authority to reorder dependencies. The 
 
 ## Closing already-satisfied chores
 
-A background coordinator asking whether a chore should close uses `boss gatekeeper resolve <event-id> --outcome raise-card --on-item <item-id> --complete-on-yes` with a yes/no card. The chore may have previous completed or failed executions. It must have no owned pull request and no unfinished executions; the engine checks these conditions both when creating the card and when recording the owner's Yes.
+A background coordinator asking whether a chore should close uses `boss gatekeeper resolve <event-id> --outcome raise-card --on-item <item-id> --complete-on-yes` with a yes/no card. Eligible items include chores and follow-ups outside projects; follow-ups in a project remain project work and cannot use this close binding. The item may have previous completed or failed executions. It must have no owned pull request and no unfinished executions; the engine checks these conditions both when creating the card and when recording the owner's Yes.
 
 Yes records the owner's decision in the description and status audit, marks the chore done, and releases dependents without creating another execution. No records the declined closure and resumes work. Only the human owner can authorize closure; the coordinator still cannot set status or answer its own close card. Ordinary yes/no cards retain their resume behavior and must not promise closure.
 
