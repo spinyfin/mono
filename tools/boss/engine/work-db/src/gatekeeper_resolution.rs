@@ -18,6 +18,47 @@ pub struct FollowupTriageOutcome {
     pub created_task_id: Option<String>,
 }
 
+/// Count of background-coordinator items still waiting on the owner.
+///
+/// Includes:
+/// - gatekeeper events still `queued` or `evaluating`
+/// - open operator questions the coordinator forwarded, raised, or failed
+///   open onto the board (`operator_questions.gatekeeper_event_id` set)
+///
+/// Excludes coordinator-resolved activity (answered, pushed back, re-briefed,
+/// follow-up triage, effort, CI retry) and questions the owner already answered.
+fn owner_pending_count(conn: &Connection, product_id: Option<&str>, work_item_id: Option<&str>) -> Result<u32> {
+    let count: i64 = conn.query_row(
+        "SELECT (
+            SELECT COUNT(*) FROM gatekeeper_events e
+             WHERE e.state IN ('queued', 'evaluating')
+               AND (?1 IS NULL OR e.product_id = ?1)
+               AND (?2 IS NULL
+                    OR e.work_item_id = ?2
+                    OR EXISTS (
+                        SELECT 1 FROM gatekeeper_actions a
+                        WHERE a.gatekeeper_event_id = e.id AND a.target_id = ?2
+                    ))
+         ) + (
+            SELECT COUNT(*) FROM operator_questions q
+             INNER JOIN gatekeeper_events e ON e.id = q.gatekeeper_event_id
+             WHERE q.status = 'open'
+               AND e.state NOT IN ('queued', 'evaluating')
+               AND (?1 IS NULL OR e.product_id = ?1)
+               AND (?2 IS NULL
+                    OR e.work_item_id = ?2
+                    OR q.work_item_id = ?2
+                    OR EXISTS (
+                        SELECT 1 FROM gatekeeper_actions a
+                        WHERE a.gatekeeper_event_id = e.id AND a.target_id = ?2
+                    ))
+         )",
+        params![product_id, work_item_id],
+        |row| row.get(0),
+    )?;
+    Ok(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
 fn followup_event_group_id(event: &boss_protocol::GatekeeperEvent) -> Result<String> {
     if event.trigger_kind != GatekeeperTriggerKind::FollowupProposals {
         return Err(refuse(
@@ -316,7 +357,7 @@ impl WorkDb {
         work_item_id: Option<&str>,
         limit: u32,
     ) -> Result<GatekeeperDigest> {
-        let (ids, notes) = {
+        let (ids, notes, owner_pending_count) = {
             let conn = self.connect()?;
             let mut statement = conn.prepare(
                 "SELECT id FROM gatekeeper_events e
@@ -343,7 +384,8 @@ impl WorkDb {
                 )
                 .optional()?
                 .unwrap_or_default();
-            (ids, notes)
+            let owner_pending_count = owner_pending_count(&conn, product_id, work_item_id)?;
+            (ids, notes, owner_pending_count)
         };
         let events = ids
             .iter()
@@ -357,6 +399,7 @@ impl WorkDb {
             events,
             evaluation_requeues,
             notes,
+            owner_pending_count,
         })
     }
 

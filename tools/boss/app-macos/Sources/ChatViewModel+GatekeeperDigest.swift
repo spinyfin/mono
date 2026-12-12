@@ -187,7 +187,11 @@ extension ChatViewModel {
         if let index = gatekeeperDigest.events.firstIndex(where: { $0.event.id == detail.event.id }) {
             var updated = gatekeeperDigest.events
             updated[index] = detail
-            gatekeeperDigest = GatekeeperDigest(events: updated, notes: gatekeeperDigest.notes)
+            gatekeeperDigest = GatekeeperDigest(
+                events: updated,
+                notes: gatekeeperDigest.notes,
+                ownerPendingCount: gatekeeperDigest.ownerPendingCount
+            )
         }
     }
 

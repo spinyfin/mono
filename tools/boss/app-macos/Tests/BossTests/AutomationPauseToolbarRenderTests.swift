@@ -373,7 +373,11 @@ final class AutomationPauseToolbarRenderTests: XCTestCase {
                     actions: []
                 )
             }
-            model.gatekeeperDigest = GatekeeperDigest(events: details, notes: "")
+            model.gatekeeperDigest = GatekeeperDigest(
+                events: details,
+                notes: "",
+                ownerPendingCount: eventCount
+            )
         }
         return model
     }

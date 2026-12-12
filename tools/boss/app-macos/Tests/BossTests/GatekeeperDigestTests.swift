@@ -134,23 +134,58 @@ final class GatekeeperDigestTests: XCTestCase {
         }
     }
 
-    func testZeroEventsAndHealthyHidesToolbarButton() {
+    func testZeroOwnerPendingOmitsBadgeEvenWhenResolvedEventsExist() {
         let summary = GatekeeperDigestSummary.compute(from: [], window: .hours24, now: referenceNow)
         XCTAssertEqual(summary.total, 0)
         XCTAssertEqual(summary.headline, "0 questions (24h)")
-        XCTAssertFalse(GatekeeperDigestChrome.isVisible(summary24h: summary, isUnhealthy: false))
         XCTAssertFalse(GatekeeperDigestChrome.isDegraded(summary24h: summary, isUnhealthy: false))
-        XCTAssertNil(GatekeeperDigestChrome.badgeText(summary24h: summary, isUnhealthy: false))
+        XCTAssertNil(GatekeeperDigestChrome.badgeText(ownerPendingCount: 0, isUnhealthy: false))
+        XCTAssertEqual(
+            GatekeeperDigestChrome.accessibilityLabel(
+                ownerPendingCount: 0,
+                summary24h: summary,
+                isUnhealthy: false
+            ),
+            "Background coordinator activity: 0 questions (24h)"
+        )
     }
 
-    func testZeroEventsWithUnhealthyCoordinatorShowsDegradedBadge() {
+    func testZeroOwnerPendingWithUnhealthyCoordinatorShowsDegradedBadge() {
         let summary = GatekeeperDigestSummary.compute(from: [], window: .hours24, now: referenceNow)
-        XCTAssertTrue(GatekeeperDigestChrome.isVisible(summary24h: summary, isUnhealthy: true))
         XCTAssertTrue(GatekeeperDigestChrome.isDegraded(summary24h: summary, isUnhealthy: true))
-        XCTAssertEqual(GatekeeperDigestChrome.badgeText(summary24h: summary, isUnhealthy: true), "!")
+        XCTAssertEqual(GatekeeperDigestChrome.badgeText(ownerPendingCount: 0, isUnhealthy: true), "!")
         XCTAssertTrue(
-            GatekeeperDigestChrome.accessibilityLabel(summary24h: summary, isUnhealthy: true)
-                .contains("unavailable")
+            GatekeeperDigestChrome.accessibilityLabel(
+                ownerPendingCount: 0,
+                summary24h: summary,
+                isUnhealthy: true
+            )
+            .contains("unavailable")
+        )
+    }
+
+    func testBadgeCountsOwnerPendingAndIgnoresResolved24hTotal() {
+        let epoch = Int(referenceNow.timeIntervalSince1970)
+        let resolved = (0..<12).map { idx in
+            makeDetail(id: "gk_ans_\(idx)", createdAt: epoch - idx * 600, disposition: .answered)
+        }
+        let summary = GatekeeperDigestSummary.compute(from: resolved, window: .hours24, now: referenceNow)
+        XCTAssertEqual(summary.total, 12)
+        XCTAssertNil(
+            GatekeeperDigestChrome.badgeText(ownerPendingCount: 0, isUnhealthy: false),
+            "resolved-only activity must not badge"
+        )
+        XCTAssertEqual(
+            GatekeeperDigestChrome.badgeText(ownerPendingCount: 2, isUnhealthy: false),
+            "2"
+        )
+        XCTAssertTrue(
+            GatekeeperDigestChrome.accessibilityLabel(
+                ownerPendingCount: 2,
+                summary24h: summary,
+                isUnhealthy: false
+            )
+            .contains("2 items need your attention")
         )
     }
 
@@ -175,9 +210,15 @@ final class GatekeeperDigestTests: XCTestCase {
         XCTAssertEqual(summary.forwarded, 1)
         XCTAssertEqual(summary.bypassed, 0)
         XCTAssertEqual(summary.headline, "12 questions (24h): 9 answered, 2 pushed back, 1 forwarded")
-        XCTAssertTrue(GatekeeperDigestChrome.isVisible(summary24h: summary, isUnhealthy: false))
         XCTAssertFalse(GatekeeperDigestChrome.isDegraded(summary24h: summary, isUnhealthy: false))
-        XCTAssertEqual(GatekeeperDigestChrome.badgeText(summary24h: summary, isUnhealthy: false), "12")
+        XCTAssertNil(
+            GatekeeperDigestChrome.badgeText(ownerPendingCount: 0, isUnhealthy: false),
+            "24h total is not the badge; owner-pending of 0 omits it"
+        )
+        XCTAssertEqual(
+            GatekeeperDigestChrome.badgeText(ownerPendingCount: 1, isUnhealthy: false),
+            "1"
+        )
     }
 
     func testSingularHeadlineAndBadgeCap() {
@@ -193,10 +234,17 @@ final class GatekeeperDigestTests: XCTestCase {
             makeDetail(id: "gk_m_\(idx)", createdAt: epoch - idx * 10, disposition: .answered)
         }
         let capped = GatekeeperDigestSummary.compute(from: many, window: .hours24, now: referenceNow)
-        XCTAssertEqual(GatekeeperDigestChrome.badgeText(summary24h: capped, isUnhealthy: false), "99+")
+        XCTAssertEqual(
+            GatekeeperDigestChrome.badgeText(ownerPendingCount: 105, isUnhealthy: false),
+            "99+"
+        )
         XCTAssertTrue(
-            GatekeeperDigestChrome.accessibilityLabel(summary24h: capped, isUnhealthy: false)
-                .contains("105 questions (24h)")
+            GatekeeperDigestChrome.accessibilityLabel(
+                ownerPendingCount: 105,
+                summary24h: capped,
+                isUnhealthy: false
+            )
+            .contains("105 questions (24h)")
         )
     }
 
@@ -268,10 +316,10 @@ final class GatekeeperDigestTests: XCTestCase {
             GatekeeperDigestChrome.filteredEvents(from: events, window: .days30, filter: .forwarded, now: referenceNow).map(\.id),
             ["gk_15d_a"]
         )
-        // Only events older than 24h keep the 24h toolbar button hidden when healthy.
         let olderOnly = [events[1], events[2]]
         let summary24h = GatekeeperDigestSummary.compute(from: olderOnly, window: .hours24, now: referenceNow)
-        XCTAssertFalse(GatekeeperDigestChrome.isVisible(summary24h: summary24h, isUnhealthy: false))
+        XCTAssertEqual(summary24h.total, 0)
+        XCTAssertNil(GatekeeperDigestChrome.badgeText(ownerPendingCount: 0, isUnhealthy: false))
     }
 
     func testTruncatedWindowLabelsCountsAsPartial() {
@@ -608,6 +656,21 @@ final class GatekeeperDigestTests: XCTestCase {
         XCTAssertNil(model.workErrorMessage, "gatekeeper errors must settle inline, not on the global error banner")
     }
 
+    func testCaptureSceneFlagParsesTitlebarAndToolbarBefore() {
+        XCTAssertEqual(
+            BossGatekeeperDigestCapture.parseScene(from: ["Boss", "--capture-gatekeeper-digest-scene=toolbar-before"]),
+            .toolbarBefore
+        )
+        XCTAssertEqual(
+            BossGatekeeperDigestCapture.parseScene(from: ["Boss", "--capture-gatekeeper-digest-scene", "titlebar-pending"]),
+            .titlebarPending
+        )
+        XCTAssertEqual(
+            BossGatekeeperDigestCapture.parseScene(from: ["Boss", "--capture-gatekeeper-digest-scene=titlebar-clear"]),
+            .titlebarClear
+        )
+    }
+
     // MARK: - Offscreen SwiftUI render verification
 
     func testToolbarButtonPopoverAndWindowRenderNonBlank() throws {
@@ -616,22 +679,46 @@ final class GatekeeperDigestTests: XCTestCase {
 
         let views: [(String, AnyView, CGSize)] = [
             (
-                "toolbar-healthy",
+                "titlebar-pending",
                 AnyView(
-                    GatekeeperDigestToolbarButton(model: healthyModel, now: referenceNow)
-                        .padding(16)
-                        .background(Color(nsColor: .windowBackgroundColor))
+                    CoordinatorPaneTitlebar(
+                        model: healthyModel,
+                        isCollapsed: false,
+                        now: referenceNow,
+                        onToggleCollapsed: {}
+                    )
+                    .frame(width: 380)
                 ),
-                CGSize(width: 90, height: 54)
+                CGSize(width: 380, height: 54)
             ),
             (
-                "toolbar-degraded",
+                "titlebar-clear",
                 AnyView(
-                    GatekeeperDigestToolbarButton(model: degradedModel, now: referenceNow)
-                        .padding(16)
-                        .background(Color(nsColor: .windowBackgroundColor))
+                    CoordinatorPaneTitlebar(
+                        model: BossGatekeeperDigestCapture.makeFixtureModel(
+                            scene: .titlebarClear,
+                            now: referenceNow
+                        ),
+                        isCollapsed: false,
+                        now: referenceNow,
+                        onToggleCollapsed: {}
+                    )
+                    .frame(width: 380)
                 ),
-                CGSize(width: 90, height: 54)
+                CGSize(width: 380, height: 54)
+            ),
+            (
+                "titlebar-degraded",
+                AnyView(
+                    CoordinatorPaneTitlebar(
+                        model: degradedModel,
+                        isCollapsed: false,
+                        now: referenceNow,
+                        onToggleCollapsed: {}
+                    )
+                    .frame(width: 380)
+                ),
+                CGSize(width: 380, height: 54)
             ),
             (
                 "popover-degraded",

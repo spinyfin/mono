@@ -540,6 +540,7 @@ mod tests {
             .build();
         let digest = boss_protocol::GatekeeperDigest {
             evaluation_requeues: 0,
+            owner_pending_count: 0,
             events: vec![boss_protocol::GatekeeperEventDetail { event, actions: vec![] }],
             notes: String::new(),
         };
