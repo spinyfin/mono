@@ -43,7 +43,9 @@ fn now() -> i64 {
 }
 
 fn signal(db: &WorkDb, execution_id: &str, now: i64) -> KiroConcurrencyLimit {
-    db.observe_kiro_credit_rate_limit(execution_id, MESSAGE, now).unwrap()
+    db.record_live_provider_refusal(DRIVER_SLUG_KIRO, execution_id, MESSAGE, now + 300, now, true)
+        .unwrap();
+    status(&db.connect().unwrap(), now).unwrap().unwrap()
 }
 
 fn wait_source(db: &WorkDb, execution_id: &str) -> Option<String> {
@@ -216,7 +218,7 @@ fn terminal_credit_rate_counts_a_finished_signaller() {
         .unwrap()
         .execute("UPDATE work_executions SET status='failed' WHERE id=?1", [&live[0]])
         .unwrap();
-    let status = signal(&db, &live[0], now());
+    let status = observe_in(&db.connect().unwrap(), &live[0], MESSAGE, now()).unwrap();
     assert_eq!(status.occupancy, 2);
     assert_eq!(status.limit, 1);
 }
@@ -301,13 +303,13 @@ fn requeue_plain_kiro_429_applies_the_cap() {
     let cap = db.kiro_concurrency_status().unwrap().unwrap();
     assert_eq!(cap.limit, 7);
     assert_eq!(cap.last_signal, signal.provider_message);
-    assert!(
-        matches!(
-            not_before_source(&db, &successor.id).as_deref(),
-            Some(DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT) | Some(DISPATCH_WAIT_REASON_KIRO_CONCURRENCY)
-        ),
-        "{:?}",
-        not_before_source(&db, &successor.id)
+    assert_eq!(
+        not_before_source(&db, &successor.id).as_deref(),
+        Some(DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT)
+    );
+    assert_eq!(
+        successor.dispatch_not_before.as_deref(),
+        Some((observed + 60).to_string().as_str())
     );
 }
 
@@ -395,4 +397,112 @@ fn configured_decrease_step_is_used() {
     let live = seed_live_kiro(&db, &product.id, 8);
     assert_eq!(signal(&db, &live[0], now()).limit, 6);
     assert_eq!(signal(&db, &live[1], now() + 1).limit, 4);
+}
+
+#[test]
+fn partial_stored_config_fills_omitted_fields() {
+    let (_dir, db) = open_db();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO metadata(key,value) VALUES (?1, ?2)",
+            rusqlite::params![CONFIG_KEY, r#"{"decrease_step":2}"#],
+        )
+        .unwrap();
+    fund(&db, 100, 0);
+    let product = create_test_product(&db);
+    let live = seed_live_kiro(&db, &product.id, 8);
+    assert_eq!(signal(&db, &live[0], now()).limit, 6);
+}
+
+#[test]
+fn live_refusal_then_requeue_does_not_double_decrement() {
+    let (_dir, db) = open_db();
+    fund(&db, 100, 0);
+    let product = create_test_product(&db);
+    let live = seed_live_kiro(&db, &product.id, 8);
+    let observed = now();
+    db.record_live_provider_refusal(DRIVER_SLUG_KIRO, &live[0], MESSAGE, observed + 300, observed, true)
+        .unwrap();
+    let first = status(&db.connect().unwrap(), observed).unwrap().unwrap();
+    assert_eq!(first.limit, 7);
+    db.record_live_provider_refusal(
+        DRIVER_SLUG_KIRO,
+        &live[0],
+        MESSAGE,
+        observed + 600,
+        observed + 300,
+        false,
+    )
+    .unwrap();
+    let signal = credit_rate_signal(observed + 300, Some(3_600_000));
+    match db
+        .requeue_provider_limit_already_observed(
+            &live[0],
+            DRIVER_SLUG_KIRO,
+            &signal,
+            observed + 300,
+            &signal.provider_message,
+        )
+        .unwrap()
+    {
+        crate::ProviderLimitRequeue::Requeued(_) => {}
+        other => panic!("expected successor, got {other:?}"),
+    }
+    let second = status(&db.connect().unwrap(), observed + 300).unwrap().unwrap();
+    assert_eq!(second.limit, 7);
+    assert_eq!(second.last_signal_epoch_s, first.last_signal_epoch_s);
+    assert_eq!(second.next_increase_epoch_s, first.next_increase_epoch_s);
+}
+
+fn pin_kiro(db: &WorkDb, execution_id: &str) {
+    let work_item_id = db.get_execution(execution_id).unwrap().work_item_id;
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET driver='kiro' WHERE id=?1", [&work_item_id])
+        .unwrap();
+}
+
+#[test]
+fn pinned_successor_keeps_provider_deadline_when_kiro_is_at_cap() {
+    let (_dir, db) = open_db();
+    fund(&db, 50, 50);
+    let product = create_test_product(&db);
+    let live = seed_live_kiro(&db, &product.id, 8);
+    pin_kiro(&db, &live[0]);
+    let observed = now();
+    let signal = credit_rate_signal(observed, Some(3_600_000));
+    let successor = requeue(&db, &live[0], &signal, observed);
+    let deadline = (observed + 3600).to_string();
+    assert_eq!(successor.dispatch_not_before.as_deref(), Some(deadline.as_str()));
+    assert_eq!(
+        not_before_source(&db, &successor.id).as_deref(),
+        Some(DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT)
+    );
+    db.connect()
+        .unwrap()
+        .execute("UPDATE work_executions SET status='completed' WHERE id=?1", [&live[1]])
+        .unwrap();
+    db.refresh_execution_driver_decision(&successor.id).unwrap();
+    let after = db.get_execution(&successor.id).unwrap();
+    assert_eq!(after.dispatch_not_before.as_deref(), Some(deadline.as_str()));
+    assert_eq!(
+        not_before_source(&db, &successor.id).as_deref(),
+        Some(DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT)
+    );
+}
+
+#[test]
+fn overflowed_successor_does_not_wait_out_the_kiro_retry() {
+    let (_dir, db) = open_db();
+    fund(&db, 50, 50);
+    let product = create_test_product(&db);
+    let live = seed_live_kiro(&db, &product.id, 8);
+    let observed = now();
+    let signal = credit_rate_signal(observed, Some(3_600_000));
+    let successor = requeue(&db, &live[0], &signal, observed);
+    let decision = db.get_execution_driver_decision(&successor.id).unwrap().unwrap();
+    assert_ne!(decision.driver.as_deref(), Some(DRIVER_SLUG_KIRO));
+    assert!(db.get_execution(&successor.id).unwrap().dispatch_not_before.is_none());
+    assert!(not_before_source(&db, &successor.id).is_none());
 }
