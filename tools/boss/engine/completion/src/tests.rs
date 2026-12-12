@@ -2587,21 +2587,16 @@ async fn merged_design_pr_skips_design_doc_question_reconcile() {
         .into_iter()
         .find(|task| task.kind == TaskKind::Design)
         .expect("project creates a design task");
+    // Launch before the PR is bound: an explicit start is refused once the
+    // item already has a PR.
+    let execution = crate::test_support::request_manual_execution(&db, design.id.clone());
+    assert_eq!(execution.kind, crate::work::ExecutionKind::ProjectDesign);
     let pr_url = "https://github.com/spinyfin/mono/pull/9102";
     db.connect()
         .unwrap()
         .execute(
             "UPDATE tasks SET status = 'in_review', pr_url = ?2 WHERE id = ?1",
             rusqlite::params![design.id, pr_url],
-        )
-        .unwrap();
-    let execution = db
-        .create_execution(
-            CreateExecutionInput::builder()
-                .work_item_id(design.id.clone())
-                .kind(crate::work::ExecutionKind::ProjectDesign)
-                .status(crate::work::ExecutionStatus::Ready)
-                .build(),
         )
         .unwrap();
     let (execution, run) = db

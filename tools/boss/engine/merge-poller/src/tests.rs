@@ -7,7 +7,6 @@ use anyhow::Result;
 use async_trait::async_trait;
 use boss_execution_contracts::{CubeClient, CubeRepoSummary, CubeWorkspaceStatus, ExecutionPublisher};
 use boss_observation_contracts::DesignDetection;
-use boss_protocol::ExecutionKind;
 #[cfg(test)]
 use tempfile::tempdir;
 use tokio::sync::Mutex;
@@ -17,8 +16,8 @@ use crate::test_support::*;
 #[cfg(test)]
 use crate::work::{CommentAnchor, CreateCommentInput, WorkItem};
 use crate::work::{
-    CreateExecutionInput, CreateProjectInput, CreateTaskInput, ExecutionStatus, FinishExecutionRunInput,
-    PendingMergeCheck, PrStateChecker, WorkDb, WorkItemPatch,
+    CreateProjectInput, CreateTaskInput, ExecutionStatus, FinishExecutionRunInput, PendingMergeCheck, PrStateChecker,
+    WorkDb, WorkItemPatch,
 };
 
 pub struct StubProbe {
@@ -462,16 +461,7 @@ crate::stub_cube_client! { NoopCubeClient {
 pub fn make_abandoned_chore_with_workspace(db: &WorkDb, name: &str) -> (String, String, String) {
     let product = create_test_product_with_repo(db, &format!("Prod-{name}"), Some("git@github.com:foo/bar.git"));
     let chore = create_test_chore_manual(db, product.id.clone(), name);
-    let exec = db
-        .create_execution(
-            CreateExecutionInput::builder()
-                .work_item_id(chore.id.clone())
-                .kind(ExecutionKind::ChoreImplementation)
-                .status(ExecutionStatus::Ready)
-                .repo_remote_url("git@github.com:foo/bar.git")
-                .build(),
-        )
-        .unwrap();
+    let exec = crate::work::test_support::request_manual_execution(db, chore.id.clone());
     let (exec, run) = db
         .start_execution_run(&exec.id, "agent-1", "repo-1", "lease-1", "ws-1", "/ws/1")
         .unwrap();
@@ -494,21 +484,26 @@ pub fn make_abandoned_chore_with_workspace(db: &WorkDb, name: &str) -> (String, 
 /// issue-#898 scenario: a worker that fixed CI but is left polling.
 /// Returns `(product_id, chore_id, execution_id)`.
 pub fn make_blocked_ci_chore_with_live_worker(db: &WorkDb, name: &str, pr: &str) -> (String, String, String) {
-    let (product_id, chore) = make_chore_in_review(db, name, pr);
-    db.mark_chore_blocked_ci_failure(&chore, pr, None).unwrap();
-    let exec = db
-        .create_execution(
-            CreateExecutionInput::builder()
-                .work_item_id(chore.clone())
-                .kind(ExecutionKind::ChoreImplementation)
-                .status(ExecutionStatus::Ready)
-                .repo_remote_url("git@github.com:foo/bar.git")
-                .build(),
-        )
-        .unwrap();
+    // Launch the worker first: its PR and block are recorded afterwards, so
+    // the sweep finds a blocked item with a live worker, and an explicit
+    // start does not clear the block.
+    let product = create_test_product_with_repo(db, &format!("Product-{name}"), Some("git@github.com:foo/bar.git"));
+    let chore = create_test_chore_manual(db, product.id.clone(), name).id;
+    let product_id = product.id;
+    let exec = crate::work::test_support::request_manual_execution(db, chore.clone());
     let (exec, _run) = db
         .start_execution_run(&exec.id, "agent-1", "repo-1", "lease-1", "ws-1", "/ws/1")
         .unwrap();
+    db.update_work_item(
+        &chore,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some(pr.into()),
+            ..WorkItemPatch::default()
+        },
+    )
+    .unwrap();
+    db.mark_chore_blocked_ci_failure(&chore, pr, None).unwrap();
     // Precondition: the worker is live for the task.
     assert!(
         db.get_live_execution_for_work_item(&chore, "").unwrap().is_some(),

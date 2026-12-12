@@ -22,6 +22,7 @@
 //!    scratch.
 
 use super::*;
+use boss_engine_runtime::test_support::request_manual_execution;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -219,11 +220,7 @@ async fn displaced_buffered_nudges_are_not_charged_as_delivery_failures() {
         product.id.clone(),
         "Implement feature while being redirected",
     );
-    let run_id = server_state
-        .work_db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
-        .unwrap()
-        .id;
+    let run_id = request_manual_execution(&server_state.work_db, chore.id.clone()).id;
     let workspace = tempfile::tempdir().unwrap();
     server_state
         .work_db
@@ -398,10 +395,7 @@ async fn task_update_edits_and_interrupting_probes_reproduce_incident_without_fa
             rusqlite::params![chore.id],
         )
         .unwrap();
-    let execution = server_state
-        .work_db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
-        .unwrap();
+    let execution = request_manual_execution(&server_state.work_db, chore.id.clone());
     let run_id = execution.id.clone();
     server_state
         .work_db
@@ -700,10 +694,7 @@ async fn delivery_failure_preserves_uncommitted_workspace_work_and_resumes_on_re
         product.id.clone(),
         "Implement feature before delivery failure",
     );
-    let execution = server_state
-        .work_db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
-        .unwrap();
+    let execution = request_manual_execution(&server_state.work_db, chore.id.clone());
     let run_id = execution.id.clone();
     server_state
         .work_db

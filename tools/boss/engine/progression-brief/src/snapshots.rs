@@ -13,7 +13,9 @@ use boss_protocol::{
 use boss_work_db::{
     CiRemediationInsertInput, ConflictResolutionInsertInput, PrPollStateInput,
     REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS, ReviewVerdictInput, WorkDb, WorkerFailureBasis,
-    test_support::{create_test_chore_manual, create_test_product_named, open_db},
+    test_support::{
+        create_ready_chore_execution, create_test_chore_manual, create_test_product_named, enable_autostart, open_db,
+    },
 };
 use regex::Regex;
 
@@ -337,16 +339,11 @@ fn s6_ci_failure_check_history_flags_unrelated() {
 
 fn start_then_fail(f: &Fixture, name: &str, basis: WorkerFailureBasis, detail: &str) -> String {
     let id = f.chore(name);
+    // The brief describes an automatically admitted run, so the item starts
+    // with autostart enabled rather than a manual launch.
+    enable_autostart(&f.db, &id);
     f.sql(&format!("UPDATE tasks SET status = 'active' WHERE id = '{id}'"));
-    let execution =
-        f.db.create_execution(
-            CreateExecutionInput::builder()
-                .work_item_id(&id)
-                .kind(ExecutionKind::ChoreImplementation)
-                .status(ExecutionStatus::Ready)
-                .build(),
-        )
-        .unwrap();
+    let execution = create_ready_chore_execution(&f.db, &id);
     let (execution, run) =
         f.db.start_execution_run(&execution.id, "agent-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
             .unwrap();

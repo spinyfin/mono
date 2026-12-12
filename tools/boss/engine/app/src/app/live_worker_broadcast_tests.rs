@@ -1,12 +1,13 @@
 use super::*;
 use crate::app::tests::{make_session_sink, test_server_state_with_fakes};
 use boss_engine_runtime::events_socket::IncomingHookEvent;
+use boss_engine_runtime::test_support::request_manual_execution;
 use boss_engine_runtime::test_support::{
     create_test_chore_manual, create_test_product, create_test_product_with_repo, seed_review_guide_series,
 };
 use boss_protocol::{
     CreateExecutionInput, DoingSection, ExecutionKind, ExecutionStatus, FrontendEvent, LiveWorkerState, QueuedDispatch,
-    RequestExecutionInput, WorkerEvent,
+    WorkerEvent,
 };
 use boss_work_db::db_diagnostics::read_volume::measure;
 use std::collections::BTreeMap;
@@ -26,9 +27,7 @@ fn workers(state: &ServerState) -> Vec<String> {
     (1..=WORKERS)
         .map(|slot| {
             let chore = create_test_chore_manual(db, product.id.clone(), format!("worker {slot}"));
-            let execution = db
-                .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
-                .unwrap();
+            let execution = request_manual_execution(db, chore.id.clone());
             db.start_execution_run(
                 &execution.id,
                 "worker",
@@ -268,10 +267,7 @@ fn execution_identity_write_is_reflected_in_the_next_snapshot() {
     let (state, _dir) = test_server_state_with_fakes();
     let product = create_test_product_with_repo(&state.work_db, "identity", Some("git@example.com:id.git"));
     let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "adopted");
-    let execution = state
-        .work_db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
-        .unwrap();
+    let execution = request_manual_execution(&state.work_db, chore.id.clone());
     state
         .live_worker_states
         .register_spawn(1, &execution.id, "model", 0, None);
@@ -297,10 +293,7 @@ fn independent_execution_write_is_reflected_in_the_next_snapshot() {
     let (state, _dir) = test_server_state_with_fakes();
     let product = create_test_product_with_repo(&state.work_db, "identity", Some("git@example.com:id.git"));
     let chore = create_test_chore_manual(&state.work_db, product.id.clone(), "adopted");
-    let execution = state
-        .work_db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
-        .unwrap();
+    let execution = request_manual_execution(&state.work_db, chore.id.clone());
     state
         .live_worker_states
         .register_spawn(1, &execution.id, "model", 0, None);
@@ -564,9 +557,7 @@ fn experiment_write_is_reflected_in_the_next_snapshot() {
     let db = &state.work_db;
     let product = create_test_product_with_repo(db, "experiments", Some("git@example.com:exp.git"));
     let chore = create_test_chore_manual(db, product.id.clone(), "experiment worker");
-    let execution = db
-        .request_execution(RequestExecutionInput::builder().work_item_id(chore.id.clone()).build())
-        .unwrap();
+    let execution = request_manual_execution(db, chore.id.clone());
     state.live_worker_states.register_spawn_with_capabilities(
         1,
         &execution.id,
@@ -613,24 +604,8 @@ fn queued_dispatch_write_is_reflected_in_the_next_snapshot() {
     let product = create_test_product(db);
     let first = create_test_chore_manual(db, product.id.clone(), "first");
     let second = create_test_chore_manual(db, product.id.clone(), "second");
-    let first_execution = db
-        .create_execution(
-            CreateExecutionInput::builder()
-                .work_item_id(first.id.clone())
-                .kind(ExecutionKind::ChoreImplementation)
-                .status(ExecutionStatus::Ready)
-                .build(),
-        )
-        .unwrap();
-    let second_execution = db
-        .create_execution(
-            CreateExecutionInput::builder()
-                .work_item_id(second.id.clone())
-                .kind(ExecutionKind::ChoreImplementation)
-                .status(ExecutionStatus::Ready)
-                .build(),
-        )
-        .unwrap();
+    let first_execution = request_manual_execution(db, first.id.clone());
+    let second_execution = request_manual_execution(db, second.id.clone());
     db.connect()
         .unwrap()
         .execute(
