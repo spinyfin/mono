@@ -1,7 +1,7 @@
 # Isolate native credentials to shorten the Boss Rust build path
 
-- Date: 2026-12-02; GitHub storage-boundary implementation recorded 2026-12-11.
-- Status: GitHub storage boundary implemented against main `2bf98e9b3457`. Elapsed-time claims remain CI measurements, not design-time results.
+- Date: 2026-12-02; GitHub storage-boundary implementation recorded 2026-12-11; native-leaf CI experiment recorded 2026-12-12.
+- Status: GitHub storage boundary implemented against main `2bf98e9b3457`. Darwin `fastbuild` cache outcomes for a keychain comment edit are recorded below. The 139 s → 115–130 s whole-job forecast against build 30407 is not the current job shape and is not met.
 - Source snapshot: `ac975404b35a`; historical census: `64070cc858e7` from Buildkite 30812; implementation base: `2bf98e9b3457`.
 - Evidence: 100 merged PRs, 310 completed branch CI jobs, their uploaded execution logs, and the Rust module and Bazel dependency graphs.
 - Related: [app/runtime extraction](https://github.com/spinyfin/mono/pull/3448), [native test sharding](../../../../docs/investigations/rust-test-sharding-engine-lib-test.md), [cache investigation](../../../../docs/investigations/nativelink-action-cache-hit-rate-2026-11-23.md).
@@ -283,14 +283,45 @@ Implementation CI attempts (both change `github_tracker`, so both can recompile 
 
 The revision merge base is `2bf98e9b3457fa1bdaad835eeae44f507caeeec6`. The aquery above predates that rebase. Following alias `actual` edges in the persistent guard exposes `reqwest → rustls-platform-verifier → security-framework` in both runtime and github_tracker. The guard permits this TLS certificate-verification path while forbidding keychain and keyring credential storage, including through aliases. This narrower boundary was approved by the repo owner on 2026-12-12; existing macOS certificate trust behavior is preserved. The table does not establish the absence of all transitive platform frameworks.
 
-**Measurement deferred, explicitly recorded:** the native-only baseline/leaf-edit CI experiment is recorded as deferred scope for review finding C1 on [PR #4709](https://github.com/spinyfin/mono/pull/4709). The revision is restricted to updating that PR and cannot create the separate stacked PR requested for the experiment. After the boundary merges, a separate ordinary-CI PR containing only a behavior-preserving comment edit in `tools/boss/keychain/src/lib.rs` can isolate the effect. This measurement is incomplete, and the approximately 139 s → 115–130 s forecast against [30407](https://buildkite.com/flunge/mono/builds/30407) remains unverified; neither implementation duration is evidence for that forecast.
+### Native-leaf CI experiment
 
-The outstanding experiment must record the baseline, base and head SHAs; every build attempt; runtime, runtime_test_support and engine_lib_test Rustc action digests and cache/runner outcomes; app as the positive control; build/test critical paths; and full-job duration against the forecast, with unchanged cache settings. No qualifying baseline/leaf-edit pair or action-digest comparison has yet been collected.
+Ordinary CI after [#4709](https://github.com/spinyfin/mono/pull/4709) merged, with unchanged cache, optimization, and scheduling. The stimulus is two crate-doc lines in `tools/boss/keychain/src/lib.rs` on [#4748](https://github.com/spinyfin/mono/pull/4748). Compact execution logs are the uploaded `bazel-execlogs/**/*.bin.zst` artifacts. Passed jobs cannot be retried; `bazel-any` ran the leaf-edit `bazel-build-test` on Linux, so Darwin leaf-edit Rustc outcomes come from the same builds' `mac-app-build` logs, which compile engine rust as a dependency.
+
+| Role      | Build                                                   | SHA                               | Host / OS                       | `bazel-build-test` wall |
+| --------- | ------------------------------------------------------- | --------------------------------- | ------------------------------- | ----------------------: |
+| Baseline  | [35277](https://buildkite.com/flunge/mono/builds/35277) | `3452cfb9417a` (main, no comment) | `arbitrary-2-any`, Darwin arm64 |                 533.5 s |
+| Leaf-edit | [35284](https://buildkite.com/flunge/mono/builds/35284) | `d38658ba9539` (comment only)     | `empiricist-2`, Linux amd64     |                1130.4 s |
+
+**`darwin_arm64-fastbuild`** (same configuration as Darwin `bazel-build-test`). Leaf-edit rows are from 35284 `mac-app-build`; baseline digests match 35277 `bazel-build-test` and `mac-app-build`.
+
+| Rustc action     | Baseline digest / outcome                                                           | Leaf-edit digest / outcome                                                          |
+| ---------------- | ----------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `keychain`       | `a1de82c53327a66dd06848473fd08e45b7ee4cbb4054fe2a91d45ed27d1943eb` disk cache hit   | `d597ab324f6e8c63a585979f3e888822fea1d4d74fc0016d5bb0d00d8a653d8b` remote exec      |
+| `runtime`        | `a81c1dba7d2ebca536c9fcdd28ca3f943cd98df8a14bcb18e8fc8add46f0993b` remote cache hit | `a81c1dba7d2ebca536c9fcdd28ca3f943cd98df8a14bcb18e8fc8add46f0993b` remote cache hit |
+| `github_tracker` | `2ef998daccb84b73638ff0015020453890647ae16729a0417e1521fdd44a6542` disk cache hit   | `2ef998daccb84b73638ff0015020453890647ae16729a0417e1521fdd44a6542` remote cache hit |
+| `app`            | `84228c7e2808d37d8393b1ad760baf737982c0ce6ff420f1dc85dd5a2b50e40b` remote cache hit | `17cf64d4b71167f3b8606aa08d031bc72ebfbe08cb1b95b357e1e677bc40d266` remote exec      |
+
+A native keychain edit therefore invalidates keychain and app and leaves runtime and github_tracker on the same action key. App is the positive control.
+
+A second Darwin configuration (`darwin_arm64-fastbuild-macos-arm64-min15.0-ST-…`) executed `runtime` digest `9c21abb2932ec3f0853766fe183a2065d7f53f563b28e3fb4d7c551c84000a2a` on both baseline and leaf-edit. That is same-key replay, not source invalidation. Keychain and app digests in that configuration did change.
+
+**`k8-fastbuild` leaf-edit `bazel-build-test`** has no Linux parent-SHA baseline: 35277 ran on Darwin. In 35284, keychain executed, github_tracker was a remote cache hit, and runtime, `runtime_test_support`, `engine_lib_test`, app, and `app_test` executed. Linux runtime execution is not evidence that the comment changed runtime's digest. This was the first Linux `bazel-build-test` of SHA `3452cfb9417a`'s engine graph; the parent includes [#4687](https://github.com/spinyfin/mono/pull/4687), which edits `execution-contracts`, a runtime compile input. Darwin `fastbuild` shows the runtime digest did not change.
+
+`runtime_test_support` (`46ef74353467621b65b2267b3bb8f0ad43f870b3e9f0b7101ea57909a7da5c40`) and `engine_lib_test` (`510c0ea3b341d33bb2cd8bc3678213c4244959438fbb6b582c2c3554629f5f1f`) were remote cache hits on Darwin `bazel-build-test` 35277. Those two test binaries do not appear in `mac-app-build` logs, so they have no Darwin leaf-edit spawn. The compile-boundary guard still forbids keychain in their compile inputs.
+
+**Critical paths and the 30407 forecast**
+
+| Job                   | Build elapsed / critical path | Test elapsed / critical path | Whole `bazel-build-test` |
+| --------------------- | ----------------------------: | ---------------------------: | -----------------------: |
+| 35277 Darwin baseline |          129.326 s / 125.24 s |         390.200 s / 200.68 s |                  533.5 s |
+| 35284 Linux leaf-edit |          615.264 s / 609.20 s |         479.200 s / 246.26 s |                 1130.4 s |
+
+35277's compile phase was almost fully cached (25 remote executions, 332 remote cache hits). Tests still took 390 s. The approximately 139 s → 115–130 s forecast against [30407](https://buildkite.com/flunge/mono/builds/30407) is not the current job shape and is not met. Current Darwin main already exceeds the 480 s full-job gate with cached compiles because test execution dominates. The Linux 609 s build critical path includes 313 remote executions filling a cold Linux cache for this SHA, not native-leaf invalidation of runtime.
 
 ## Risks / open questions
 
 - **Unattributed delay is material.** Compact logs do not explain the long interval before the recorded spawns in 30812 or why identical completed action keys executed again. Request/profile/scheduler evidence is needed for a causal explanation. The same-key observation rules out describing this pair as changed-source invalidation, but does not identify a cache bug.
-- **The eight-minute requirement is not proven by the forecast.** Ordinary low-wait builds already sometimes meet it; the goal is to make the leaf path structurally small and verify the full job. This design cannot honestly give a measured improvement for an implementation that has not run.
+- **The eight-minute requirement is not met on current main.** Darwin `bazel-build-test` 35277 completed in 533.5 s with cached compiles; tests accounted for 390 s. The leaf-edit experiment confirms the compile-input cut for runtime on Darwin `fastbuild` and does not make the full job faster than 480 s.
 - **Study coverage is bounded.** The 100-PR counts are observed branch-build associations plus a current graph, not 100 controlled counterfactuals or an exhaustive history of every earlier branch attempt. Do not label the table's co-occurrences as exclusive causal attribution.
 - **Moving error types can change behavior.** Check formatting/source chaining and fallback decisions; preserve token confidentiality and storage coordinates. Internal constructor signatures change explicitly, while external socket/protocol behavior stays stable.
 - **Test data dependencies still matter.** Small tools and fixture entry points can rebuild/relink, and test execution may dominate after the compile cut. A lower Rustc count alone is not acceptance.
