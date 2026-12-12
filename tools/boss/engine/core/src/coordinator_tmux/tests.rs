@@ -3,7 +3,7 @@ mod reset_handoff_tests;
 mod session_environment_tests;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use boss_tmux::{CommandOutput, CommandRunner};
