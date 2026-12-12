@@ -678,6 +678,17 @@ fn duration_window_from_sql(
 /// off-stage COUNT run only for smaller ledgers.
 const DURATION_LEDGER_DETAIL_MAX_FAMILIES: usize = 256;
 
+#[derive(bon::Builder)]
+struct UsageWindowSpec<'a> {
+    since_epoch_s: i64,
+    until_epoch_s: i64,
+    include_tokens: bool,
+    include_experiment_matches: bool,
+    experiment_key: Option<&'a str>,
+    primary_stage: Option<&'a str>,
+    family_roots: &'a [&'a str],
+}
+
 fn duration_window_select(
     execution_columns: &str,
     include_task_columns: bool,
@@ -1064,8 +1075,16 @@ impl WorkDb {
     /// snapshot is released, executions whose launch tuple is NULL are
     /// resolved in one batched lookup via [`Self::get_execution_driver_slugs_lenient`].
     pub fn usage_records_for_window(&self, since_epoch_s: i64, until_epoch_s: i64) -> Result<UsageWindowRecords> {
-        self.usage_window_records(since_epoch_s, until_epoch_s, true, false, None, None, &[])
-            .map(|(records, _)| records)
+        self.usage_window_records(UsageWindowSpec {
+            since_epoch_s,
+            until_epoch_s,
+            include_tokens: true,
+            include_experiment_matches: false,
+            experiment_key: None,
+            primary_stage: None,
+            family_roots: &[],
+        })
+        .map(|(records, _)| records)
     }
 
     /// The same execution timing projection without token-window rows. Used by
@@ -1088,27 +1107,27 @@ impl WorkDb {
         primary_stage: Option<&str>,
         family_roots: &[&str],
     ) -> Result<(UsageWindowRecords, u64)> {
-        self.usage_window_records(
+        self.usage_window_records(UsageWindowSpec {
             since_epoch_s,
             until_epoch_s,
-            false,
+            include_tokens: false,
             include_experiment_matches,
             experiment_key,
             primary_stage,
             family_roots,
-        )
+        })
     }
 
-    fn usage_window_records(
-        &self,
-        since_epoch_s: i64,
-        until_epoch_s: i64,
-        include_tokens: bool,
-        include_experiment_matches: bool,
-        experiment_key: Option<&str>,
-        primary_stage: Option<&str>,
-        family_roots: &[&str],
-    ) -> Result<(UsageWindowRecords, u64)> {
+    fn usage_window_records(&self, spec: UsageWindowSpec<'_>) -> Result<(UsageWindowRecords, u64)> {
+        let UsageWindowSpec {
+            since_epoch_s,
+            until_epoch_s,
+            include_tokens,
+            include_experiment_matches,
+            experiment_key,
+            primary_stage,
+            family_roots,
+        } = spec;
         let mut runs;
         let mut duration_executions;
         let mut duration_runs;
