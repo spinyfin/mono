@@ -122,7 +122,7 @@ mod macos_backends {
     }
 
     /// Returns `true` when the `keychain-access-groups` entitlement is present
-    /// in the running process (i.e. this is a Developer ID release build).
+    /// in the running process. Signing alone does not grant the entitlement.
     ///
     /// Mirrors `APIKeyStore.dataProtectionKeychainAvailable()` in the Swift app.
     pub(super) fn data_protection_keychain_available() -> bool {
