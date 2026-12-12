@@ -1079,6 +1079,7 @@ impl WorkDb {
     }
 
     /// Executions whose bound chore is still `active` with no `pr_url`,
+    /// or whose publication was bound during this first run (no pre-run PR head),
     /// or whose own applied PR declaration still needs completion handling.
     /// Both live execution statuses are included; the completion handler
     /// checks driver activity before asking an idle worker to declare done.
@@ -1118,7 +1119,8 @@ impl WorkDb {
                AND t.deleted_at IS NULL
                AND t.kind IN ({CHORE_LIKE_KINDS_SQL}, 'revision')
                AND t.status = 'active'
-               AND (t.pr_url IS NULL OR t.pr_url = '' OR EXISTS (
+               AND (t.pr_url IS NULL OR t.pr_url = ''
+                   OR we.pr_head_before IS NULL OR we.pr_head_before = '' OR EXISTS (
                    SELECT 1 FROM worker_proposals p
                    WHERE p.execution_id = we.id AND p.kind = 'pr_created' AND p.state = 'applied'
                ))
