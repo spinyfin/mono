@@ -320,10 +320,17 @@ nobody reading the PR on GitHub can open it. This applies whether or
 not the evidence server is listening: if it isn't, the image is
 still stored, but that is still not a reason to paste a URL or inline
 it as base64. Summarize registered screenshots by caption in the evidence
-section; that notice does not give GitHub readers access to the images. Where
-a PR body needs evidence a GitHub reader can actually open, use
-something that is — a CI artifact, a deploy preview, a code
-reference.
+section; that notice does not give GitHub readers access to the images.
+Where a PR body needs a GitHub reader to see a screenshot, upload the
+PNG to GitHub and embed the returned URL. POST the file bytes to
+`https://uploads.github.com/user-attachments/assets?name=<file.png>&content_type=image/png&repository_id=<numeric repo id>`
+with `Authorization: token` (an OAuth `gho_` token works; a GitHub App
+installation token does not), `Content-Type: application/octet-stream`,
+and `X-GitHub-Api-Version: 2022-11-28`. The JSON `url` field
+(`https://github.com/user-attachments/assets/<uuid>`) is what goes in
+the body as `![caption](url)`. `gh` 2.99+ `--attach` performs the same
+upload; older `gh` does not. A CI artifact, a deploy preview, or a
+code reference also works when an image is not needed.
 
 ## Probes
 

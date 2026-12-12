@@ -274,10 +274,17 @@ pub(crate) fn telemetry_through_probes(boss: &str, cube: &str) -> String {
          not the evidence server is listening: if it isn't, the image is\n\
          still stored, but that is still not a reason to paste a URL or inline\n\
          it as base64. Summarize registered screenshots by caption in the evidence\n\
-         section; that notice does not give GitHub readers access to the images. Where\n\
-         a PR body needs evidence a GitHub reader can actually open, use\n\
-         something that is — a CI artifact, a deploy preview, a code\n\
-         reference.\n\
+         section; that notice does not give GitHub readers access to the images.\n\
+         Where a PR body needs a GitHub reader to see a screenshot, upload the\n\
+         PNG to GitHub and embed the returned URL. POST the file bytes to\n\
+         `https://uploads.github.com/user-attachments/assets?name=<file.png>&content_type=image/png&repository_id=<numeric repo id>`\n\
+         with `Authorization: token` (an OAuth `gho_` token works; a GitHub App\n\
+         installation token does not), `Content-Type: application/octet-stream`,\n\
+         and `X-GitHub-Api-Version: 2022-11-28`. The JSON `url` field\n\
+         (`https://github.com/user-attachments/assets/<uuid>`) is what goes in\n\
+         the body as `![caption](url)`. `gh` 2.99+ `--attach` performs the same\n\
+         upload; older `gh` does not. A CI artifact, a deploy preview, or a\n\
+         code reference also works when an image is not needed.\n\
          \n\
          ## Probes\n\
          \n\

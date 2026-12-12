@@ -12,7 +12,9 @@ Repo policy forbids committing capture PNGs — `tools/boss/app-macos/README.md`
 
 The gap is that nothing replaced it. Workers render evidence, look at it, delete it, and describe it in prose. Evidence a human cannot look at is not evidence.
 
-**Why there is no workaround.** `gh` has no image-upload command. GitHub's `user-attachments` endpoint — what browser drag-and-drop uses — is not part of the public REST API and needs a browser session plus a CSRF token. There is no supported path from a headless worker to an image a GitHub PR page can render.
+**Why there was no workaround (2026-07-31).** At the time of writing, `gh` had no image-upload command. GitHub's `user-attachments` endpoint — what browser drag-and-drop uses — was not part of the public REST API and needed a browser session plus a CSRF token. There was no supported path from a headless worker to an image a GitHub PR page can render.
+
+**Update (2026-12-11):** GitHub now accepts OAuth-token uploads at `POST https://uploads.github.com/user-attachments/assets`. GitHub CLI 2.99.0 added `--attach` on issue/PR create, edit, and comment for the same endpoint. The local `boss attach` gallery remains the on-machine path and still must not be pasted into a PR body. A GitHub-rendered screenshot uses the returned `https://github.com/user-attachments/assets/<uuid>` URL.
 
 ## Goals
 
@@ -113,7 +115,7 @@ Rejected against the brief's constraint. Review happens on a GitHub PR page; a m
 
 ### C. Post the images to the PR via the API
 
-Rejected as impossible, not undesirable — verified: `gh` has no image-upload command and GitHub's attachment endpoint is not public API. If that ever changes, this design's storage and retention halves are unaffected; only the surfacing half would gain a second route.
+Rejected as impossible at the time of writing (2026-07-31): `gh` had no image-upload command and GitHub's attachment endpoint was not public API. **Update (2026-12-11):** the endpoint now accepts OAuth tokens (see the [GitHub CLI changelog](https://github.blog/changelog/2026-09-01-github-cli-media-in-issues-pull-requests-and-comments/)). Storage and retention of local attachments are unchanged; the surfacing half now has this second route for GitHub-visible PR bodies.
 
 ### D. Bytes over the socket instead of a path
 
@@ -121,7 +123,7 @@ Rejected: it puts multi-megabyte frames through the frontend socket for no gain,
 
 ## Risks
 
-- **A reviewer on a different machine sees nothing.** The link resolves only on the host running the engine. That is inherent to any solution that does not upload to GitHub, which is not available. The gallery is at least explicit about it rather than showing a broken image.
+- **A reviewer on a different machine sees nothing from the loopback gallery.** The gallery link resolves only on the host running the engine. GitHub-hosted `user-attachments` URLs do not have that limit; use those in PR bodies. The gallery remains the on-machine path.
 - **Links die at retention.** Bounded retention is a hard constraint; 90 days is the mitigation, and the tombstone response means a dead link explains itself. A shared blob surviving until its last row ages out means a re-rendered identical image effectively refreshes the bytes.
 - **Port collision between engines.** Handled by bind-then-publish: the loser mints no URLs rather than pointing at the winner's gallery. `BOSS_ATTACHMENT_PORT` moves it.
 - **Any local process can read the store over loopback.** True, and the same is true of `state.db`. The contents are screenshots the worker chose to publish to a reviewer. The `Host` gate and absent CORS headers close the browser-mediated paths, which are the ones a local user does not already have.
