@@ -143,7 +143,7 @@ Common to every Mac:
 | `empiricist`     | Beelink SER (AMD), 57 GiB                                                                  | Linux worker + agents                                 | 20                         | 150 GB    | `~/nativelink/worker-v1.8`              | `rbe.local`                  | `empiricist-1`, `empiricist-2` |
 | `zoologist`      | Intel NUC11PAHi5, 14 GiB                                                                   | Linux worker + agent                                  | 3                          | 150 GB    | `~/nativelink/worker-v1.8`              | `rbe.local`                  | `zoologist-1`                  |
 | `diziet`         | Intel NUC11PAHi5                                                                           | Linux worker + agent                                  | 2                          | 150 GB    | `~/nativelink/worker-v1.8`              | `rbe.local`                  | `diziet-1`                     |
-| `ethicsgradient` | Beelink SER (AMD), 4 TB                                                                    | Being onboarded (2026-12-09): Linux worker + agents   | 24 (J14 36G/40G exception) | 150 GB    | to be chosen (F7)                       | `rbe.local`                  | to be set (I table)            |
+| `ethicsgradient` | Beelink SER (AMD), 4 TB                                                                    | Being onboarded (2026-12-09): Linux worker + agents   | 24 (J14 36G/40G exception) | 150 GB    | to be chosen (F7)                       | `rbe.local`                  | 6 (`spawn=6`; agent 28G/32G)   |
 
 Common to every Linux host:
 
@@ -1306,11 +1306,11 @@ Buildkite checks out over SSH as you, and release steps push tags with the same 
 
 Agent tokens: one per host in the `flunge` org's Default cluster, described `<host> (Mac OS)` on a Mac or `<host> (Linux)` on Linux. I1 and I9 mint the token with `bk api` and write it straight to the host without displaying it. Never paste a token into a document or a ticket.
 
-| Host type    | `macos-arm64` agents       | `bazel-any` agents                        | Notes                                                          |
-| ------------ | -------------------------- | ----------------------------------------- | -------------------------------------------------------------- |
-| Mac mini     | 2 (`<host>-1`, `<host>-2`) | 2 (`<host>-1-any`, `<host>-2-any`)        |                                                                |
-| Mac Studio   | 4 (`spawn=4`)              | 2                                         | Raised on 2026-12-03: `macos-arm64` jobs waited 20 min at p95. |
-| Linux worker | n/a                        | 1–2 (`<host>-1`, `<host>-2`), size by RAM | `os=linux,arch=amd64`                                          |
+| Host type    | `macos-arm64` agents       | `bazel-any` agents                         | Notes                                                          |
+| ------------ | -------------------------- | ------------------------------------------ | -------------------------------------------------------------- |
+| Mac mini     | 2 (`<host>-1`, `<host>-2`) | 2 (`<host>-1-any`, `<host>-2-any`)         |                                                                |
+| Mac Studio   | 4 (`spawn=4`)              | 2                                          | Raised on 2026-12-03: `macos-arm64` jobs waited 20 min at p95. |
+| Linux worker | n/a                        | 1–2 normally; ethicsgradient 6 (`spawn=6`) | `os=linux,arch=amd64`                                          |
 
 Start every new host's `bazel-any` agents on `queue=bazel-any-test`, smoke-test, then go live.
 
@@ -1434,7 +1434,7 @@ Start every new host's `bazel-any` agents on `queue=bazel-any-test`, smoke-test,
 
 - [ ] Write the agent config and environment hook {#i10 who=laptop hosts=linux}
 
-  Replace `<agent-count>` with 1 or 2 from the I table, sized by RAM (a rustc can peak at 2–3 GB). On a host that also runs a worker, `ethicsgradient` (60 GB) runs `spawn=4` with the agent cgroup capped at `16G`/`20G`, while `headcrash` runs `spawn=2` because it also hosts the hub. `priority=10` gives Linux agents higher priority than Mac agents (which stay at the default) so Buildkite hands `bazel-any` jobs to Linux first and only spills to Macs when every Linux agent is busy.
+  Replace `<agent-count>` with the count from the I table, sized by RAM (a rustc can peak at 2–3 GB). On a host that also runs a worker, `ethicsgradient` (60 GB) runs `spawn=6` with the agent cgroup capped at `28G`/`32G`, while `headcrash` runs `spawn=2` because it also hosts the hub. `priority=10` gives Linux agents higher priority than Mac agents (which stay at the default) so Buildkite hands `bazel-any` jobs to Linux first and only spills to Macs when every Linux agent is busy.
 
   ```sh
   sudo install -d -o buildkite-agent -g buildkite-agent /etc/buildkite-agent/hooks /var/lib/buildkite-agent/builds /var/lib/buildkite-agent/plugins
@@ -1493,7 +1493,7 @@ Start every new host's `bazel-any` agents on `queue=bazel-any-test`, smoke-test,
 
 - [ ] Limit the agent's resources on a host that also runs a worker {#i11 who=claude hosts=linux}
 
-  Choose absolute limits so agent + worker + OS fit in RAM (headcrash uses 16G/20G; do not copy those limits to a NUC). The following writes only the coordinator drop-in, including commented or missing settings, without editing the repository template.
+  Choose absolute limits so agent + worker + OS fit in RAM (headcrash uses 16G/20G; ethicsgradient uses 28G/32G; do not copy those limits to a NUC). The following writes only the coordinator drop-in, including commented or missing settings, without editing the repository template.
 
   ```sh
   HIGH='<agent-soft-GiB>' MAX='<agent-hard-GiB>'
@@ -1753,7 +1753,7 @@ Slots: start at the value for the host's class and raise only after a day of rea
   - `OOMScoreAdjust = 300`
   - RAM guard: `MemoryMax <= total_ram_gib - (3 + 2 * agents + (8 if host == 'headcrash' else 0))` (for example, `headcrash` at 16 slots on ~61 GiB with 2 agents gets `32G`/`36G`, `empiricist` at 20 slots on 57 GiB gets `40G`/`44G`, and `zoologist` at 3 slots on 14 GiB gets `6G`/`8G`).
 
-  `ethicsgradient` departs from the per-slot rule on purpose. At 24 slots the rule gives `48G`/`52G`, which fails the RAM guard on its ~60 GiB with 4 agents (budget 49). The repo owner decided on 2026-12-09 to raise it from 20 to 24 slots and keep the limits that were in place at 20 slots: `MemoryHigh=36G`, `MemoryMax=40G`. Measurement over about 80 minutes, including a burst with all 20 slots busy, showed whole-host RAM used p95 26 GB and max 43 GB, with the worker at its 36G soft limit but mostly reclaimable file cache, no OOM kills and negligible memory stalls. Run J14 there with `SLOTS=24 MEMORY_HIGH_GIB=36 MEMORY_MAX_GIB=40`; the RAM guard still applies to the override (40 <= 60 - (3 + 2 \* 4) = 49). Re-measure after a full day of CI at 24 slots and again after the host moves to the 10G switch, then revisit these values. The Buildkite agents' `16G`/`20G` cap is unchanged.
+  `ethicsgradient` departs from the per-slot rule on purpose. At 24 slots the rule gives `48G`/`52G`, which fails the RAM guard on its ~60 GiB with 6 agents (budget 45). The repo owner decided on 2026-12-09 to raise it from 20 to 24 slots and keep the limits that were in place at 20 slots: `MemoryHigh=36G`, `MemoryMax=40G`. Measurement over about 80 minutes, including a burst with all 20 slots busy, showed whole-host RAM used p95 26 GB and max 43 GB, with the worker at its 36G soft limit but mostly reclaimable file cache, no OOM kills and negligible memory stalls. Run J14 there with `SLOTS=24 MEMORY_HIGH_GIB=36 MEMORY_MAX_GIB=40`; the RAM guard still applies to the override (40 <= 60 - (3 + 2 \* 6) = 45). Re-measure after a full day of CI at 24 slots and again after the host moves to the 10G switch, then revisit these values. On 2026-12-11 the repo owner raised Buildkite to `spawn=6` in `/etc/buildkite-agent/buildkite-agent.cfg` and its agent cgroup to `MemoryHigh=28G`, `MemoryMax=32G` in `/etc/systemd/system/buildkite-agent.service.d/50-coordinator.conf`; `Nice=10`, `CPUWeight=20`, and `IOWeight=20` are unchanged. The former four-agent cgroup thrashed at 16G/20G during a local-fallback build (17.5 GB RAM, 33.8 GB swap, about 96% memory pressure), and all agents lost their Buildkite heartbeats. The host has 60 GB, with the remainder available to the NativeLink worker; the worker limits above are unchanged.
 
   During onboarding, this reads `slots` from `~/nativelink/bootstrap-host.json` written in J13. When changing slots later (N2), pass `SLOTS=<new-slots>` before the command.
 
