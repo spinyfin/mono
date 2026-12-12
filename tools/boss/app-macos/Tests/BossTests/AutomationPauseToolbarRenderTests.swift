@@ -138,7 +138,9 @@ final class AutomationPauseToolbarRenderTests: XCTestCase {
             ("bgwork-99+", AnyView(bgWork99), true, .anyAccent, true),
             ("gatekeeper-3", AnyView(gk3), true, .anyAccent, true),
             ("gatekeeper-100", AnyView(gk99), true, .anyAccent, true),
-            ("gatekeeper-unhealthy-!", AnyView(gkUnhealthy), true, .orange, true),
+            // Unhealthy-at-zero has no numeric badge; the orange shield must not
+            // be treated as one. Bounds and glyph visibility still apply.
+            ("gatekeeper-unhealthy", AnyView(gkUnhealthy), false, .red, true),
         ]
 
         for testCase in cases {
@@ -243,7 +245,6 @@ final class AutomationPauseToolbarRenderTests: XCTestCase {
 
     private enum BadgeColorFamily {
         case red
-        case orange
         case anyAccent
     }
 
@@ -251,8 +252,6 @@ final class AutomationPauseToolbarRenderTests: XCTestCase {
         switch family {
         case .red:
             return r > 180 && g < 110 && b < 110
-        case .orange:
-            return r > 200 && g > 90 && g < 210 && b < 100
         case .anyAccent:
             // AccentColor (typically blue on macOS) or any strongly chromatic pill pixel.
             let maxC = max(r, max(g, b))

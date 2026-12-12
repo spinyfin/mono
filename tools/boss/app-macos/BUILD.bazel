@@ -254,8 +254,7 @@ _NAVIGATOR_ATTENTION_SHARD_SRCS = [
     "Tests/BossTests/NavigatorAttentionTests.swift",
 ]
 
-# Mounts a few thousand tasks in a real window. Uncached wall time is in
-# the 50s, so this uses the medium (5 min) budget rather than small (60s).
+# Mounts a few thousand tasks in a real window, so it keeps its own budget.
 _NAVIGATOR_PERFORMANCE_SHARD_SRCS = [
     "Tests/BossTests/NavigatorPerformanceTests.swift",
 ]

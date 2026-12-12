@@ -4,7 +4,11 @@ use super::gatekeeper_routing_tests::{sample_question, start_chore_execution, su
 use crate::WorkDb;
 use crate::gatekeeper_guard::GatekeeperBinding;
 use crate::test_support::{create_test_chore, create_test_product, open_db};
-use boss_protocol::{GatekeeperDisposition, GatekeeperResolution, GatekeeperTriggerKind, OperatorAnswer};
+use crate::{ProposalApplyFlags, SubmitWorkerProposalInput};
+use boss_protocol::{
+    GatekeeperDisposition, GatekeeperEventState, GatekeeperResolution, GatekeeperTriggerKind, OperatorAnswer,
+    ProposalKind, WorkItemPatch, WorkerFailureBasis,
+};
 
 fn binding(event_id: &str) -> GatekeeperBinding {
     GatekeeperBinding {
@@ -329,4 +333,99 @@ fn owner_pending_cap_passthrough_card_and_pushback() {
     )
     .unwrap();
     assert_eq!(db.gatekeeper_digest(None, 20).unwrap().owner_pending_count, 0);
+}
+
+fn submit_followup(db: &WorkDb, exec: &str, task: &str, key: &str, name: &str) {
+    let payload = serde_json::json!({
+        "proposed_name": name,
+        "proposed_description": format!("{name} description."),
+        "rationale": "Follow-on work"
+    })
+    .to_string();
+    db.submit_worker_proposal_with_apply_flags(
+        SubmitWorkerProposalInput {
+            execution_id: exec,
+            work_item_id: task,
+            kind: ProposalKind::FollowupTask,
+            payload_json: &payload,
+            idempotency_key: key,
+        },
+        ProposalApplyFlags {
+            background_coordinator: true,
+            bg_coordinator_followup_triage: true,
+            ..ProposalApplyFlags::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+}
+
+#[test]
+fn owner_pending_counts_one_followup_group_across_passthrough_events() {
+    let (_dir, db) = open_db();
+    db.set_bg_coordinator_available(false).unwrap();
+    let product = create_test_product(&db);
+    let task = create_test_chore(&db, product.id, "Followup origin");
+    let exec = start_chore_execution(&db, &task.id);
+    submit_followup(&db, &exec, &task.id, "fu-a", "Remove dead helper");
+    submit_followup(&db, &exec, &task.id, "fu-b", "Trim unused import");
+    let events = db.list_gatekeeper_events_for_item(&task.id).unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(
+        events.iter().all(|e| e.state == GatekeeperEventState::Passthrough
+            && e.trigger_kind == GatekeeperTriggerKind::FollowupProposals)
+    );
+    assert_eq!(
+        db.gatekeeper_digest(None, 20).unwrap().owner_pending_count,
+        1,
+        "two fail-open follow-up events in one group are one owner item"
+    );
+
+    db.set_bg_coordinator_available(true).unwrap();
+    submit_followup(&db, &exec, &task.id, "fu-c", "Document the helper");
+    let events = db.list_gatekeeper_events_for_item(&task.id).unwrap();
+    assert_eq!(events.len(), 3);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.state == GatekeeperEventState::Queued)
+            .count(),
+        1
+    );
+    assert_eq!(
+        db.gatekeeper_digest(None, 20).unwrap().owner_pending_count,
+        1,
+        "a later queued event for the same group must not double-count passthrough"
+    );
+}
+
+#[test]
+fn owner_pending_counts_one_declared_blocked_task_across_passthrough_events() {
+    let (_dir, db) = open_db();
+    db.set_bg_coordinator_available(false).unwrap();
+    let product = create_test_product(&db);
+    let task = create_test_chore(&db, product.id, "Repeated block");
+    let exec = start_chore_execution(&db, &task.id);
+    db.record_worker_failure_with_gatekeeper(&exec, "first block", WorkerFailureBasis::DeclaredBlocked, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(db.gatekeeper_digest(None, 20).unwrap().owner_pending_count, 1);
+
+    db.update_task(&task.id, WorkItemPatch::builder().status("todo").build(), "human")
+        .unwrap();
+    let exec = start_chore_execution(&db, &task.id);
+    db.record_worker_failure_with_gatekeeper(&exec, "second block", WorkerFailureBasis::DeclaredBlocked, true)
+        .unwrap()
+        .unwrap();
+    let events = db.list_gatekeeper_events_for_item(&task.id).unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(
+        events.iter().all(|e| e.state == GatekeeperEventState::Passthrough
+            && e.trigger_kind == GatekeeperTriggerKind::DeclaredBlocked)
+    );
+    assert_eq!(
+        db.gatekeeper_digest(None, 20).unwrap().owner_pending_count,
+        1,
+        "repeated fail-open declared_blocked on one task is one owner item"
+    );
 }
