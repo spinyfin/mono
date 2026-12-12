@@ -1299,7 +1299,8 @@ extension EngineClient {
         }
         let events = rawEvents.compactMap(parseGatekeeperEventDetail)
         let notes = payload["notes"] as? String ?? ""
-        return GatekeeperDigest(events: events, notes: notes)
+        let ownerPendingCount = parseCoordinatorInt(payload["owner_pending_count"]) ?? 0
+        return GatekeeperDigest(events: events, notes: notes, ownerPendingCount: ownerPendingCount)
     }
 
     func parseGatekeeperEventDetail(_ payload: [String: Any]) -> GatekeeperEventDetail? {

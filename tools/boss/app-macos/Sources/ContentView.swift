@@ -357,10 +357,6 @@ private struct WindowContentView: View, @MainActor Equatable {
             }
 
             ToolbarItem(placement: .primaryAction) {
-                GatekeeperDigestToolbarButton(model: model)
-            }
-
-            ToolbarItem(placement: .primaryAction) {
                 UpdateBadgeToolbarButton(updateModel: updateModel, quitRequest: updateQuitRequest)
             }
         }
@@ -841,7 +837,11 @@ private struct WindowContentView: View, @MainActor Equatable {
                 )
             }
 
-            bossAgentHeader(isCollapsed: isCollapsed)
+            CoordinatorPaneTitlebar(
+                model: model,
+                isCollapsed: isCollapsed,
+                onToggleCollapsed: { model.toggleBossPanelCollapsed() }
+            )
 
             ZStack(alignment: .leading) {
                 WorkBossPanelBody(
@@ -904,57 +904,6 @@ private struct WindowContentView: View, @MainActor Equatable {
             }
         }
         .animation(.snappy(duration: 0.18), value: model.isBossPanelCollapsed)
-    }
-
-    @ViewBuilder
-    private func bossAgentHeader(isCollapsed: Bool) -> some View {
-        HStack(alignment: .center, spacing: 10) {
-            if let portrait = TrekIconAssets.coordinatorPortrait() {
-                Image(nsImage: portrait)
-                    .resizable()
-                    .interpolation(.none)
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 28, height: 28)
-                    .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
-            } else {
-                Image(systemName: "person.crop.circle.badge.checkmark")
-                    .foregroundStyle(Color.accentColor)
-                    .font(.system(size: 13, weight: .semibold))
-                    .frame(width: 22, height: 28)
-            }
-
-            if !isCollapsed {
-                Text("Picard")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-
-                Spacer(minLength: 8)
-            } else {
-                Spacer(minLength: 0)
-            }
-
-            Button {
-                model.toggleBossPanelCollapsed()
-            } label: {
-                Image(systemName: "sidebar.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(isCollapsed ? "Expand Boss panel" : "Collapse Boss panel")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial)
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(Color(nsColor: .separatorColor).opacity(0.6))
-                .frame(height: 0.5)
-        }
     }
 
     private func workBoard() -> some View {

@@ -73,6 +73,7 @@ fn tag_cases() -> Vec<TagCase> {
                     events: vec![],
                     evaluation_requeues: 0,
                     notes: String::new(),
+                    owner_pending_count: 0,
                 },
             },
             expected_tag: "gatekeeper_digest",

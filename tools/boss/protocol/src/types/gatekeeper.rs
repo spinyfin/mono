@@ -208,6 +208,12 @@ pub struct GatekeeperDigest {
     pub evaluation_requeues: u32,
     pub events: Vec<GatekeeperEventDetail>,
     pub notes: String,
+    /// Items still waiting on the owner: open cards the coordinator forwarded
+    /// or raised, plus gatekeeper events not yet resolved. Coordinator-resolved
+    /// activity (answered, pushed back, re-briefed, follow-up triage, effort,
+    /// CI retry) is excluded. Independent of `events` length and time window.
+    #[serde(default)]
+    pub owner_pending_count: u32,
 }
 
 /// Stable refusals for authenticated background requests.

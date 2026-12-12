@@ -1,20 +1,24 @@
+import AppKit
 import SwiftUI
 
-/// Primary-action toolbar button placed beside `BackgroundWorkToolbarButton`
-/// in `ContentView.swift`. Hidden when the rolling 24-hour window has zero
-/// gatekeeper events and the background coordinator is healthy; highlighted in
-/// orange when degraded passthrough events occurred or `bg_coordinator_unhealthy`
-/// is active. Clicking opens the read-only summary popover.
-struct GatekeeperDigestToolbarButton: View {
+/// Coordinator-pane titlebar button for background-coordinator activity.
+/// Highlighted in orange when degraded passthrough events occurred or
+/// `bg_coordinator_unhealthy` is active. The badge counts only items still
+/// waiting on the owner (engine `owner_pending_count`); it is omitted when
+/// that count is zero. Clicking opens the read-only summary popover.
+struct GatekeeperDigestTitlebarButton: View {
     let model: ChatViewModel
-    @StateObject private var presentation: WorkPresentationValue<GatekeeperToolbarPresentation>
+    @StateObject private var presentation: WorkPresentationValue<GatekeeperTitlebarPresentation>
 
     init(model: ChatViewModel, now: Date? = nil) {
         self.model = model
         self.now = now
         _presentation = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) {
-            GatekeeperToolbarPresentation(summary: model.gatekeeperDigest24hSummary(now: now ?? Date()),
-                unhealthy: model.hasBgCoordinatorHealthIssue)
+            GatekeeperTitlebarPresentation(
+                summary: model.gatekeeperDigest24hSummary(now: now ?? Date()),
+                unhealthy: model.hasBgCoordinatorHealthIssue,
+                ownerPendingCount: model.gatekeeperDigest.ownerPendingCount
+            )
         })
     }
     @Environment(\.openWindow) private var openWindow
@@ -30,8 +34,8 @@ struct GatekeeperDigestToolbarButton: View {
         presentation.value.unhealthy
     }
 
-    private var isVisible: Bool {
-        GatekeeperDigestChrome.isVisible(summary24h: summary24h, isUnhealthy: isUnhealthy)
+    private var ownerPendingCount: Int {
+        presentation.value.ownerPendingCount
     }
 
     private var isDegraded: Bool {
@@ -39,54 +43,57 @@ struct GatekeeperDigestToolbarButton: View {
     }
 
     var body: some View {
-        Group {
-            if isVisible {
-                Button {
-                    isPopoverPresented.toggle()
-                } label: {
-                    let badge = GatekeeperDigestChrome.badgeText(
-                        summary24h: summary24h,
-                        isUnhealthy: isUnhealthy
-                    )
-                    Image(systemName: isDegraded ? "exclamationmark.shield.fill" : "shield.lefthalf.filled")
-                        .foregroundStyle(isDegraded ? Color.orange : Color.primary)
-                        .toolbarCountBadge(badge, fill: isDegraded ? Color.orange : Color.accentColor)
-                }
-                .help(GatekeeperDigestChrome.accessibilityLabel(summary24h: summary24h, isUnhealthy: isUnhealthy))
-                .accessibilityLabel(
-                    GatekeeperDigestChrome.accessibilityLabel(summary24h: summary24h, isUnhealthy: isUnhealthy)
-                )
-                .accessibilityIdentifier("boss.gatekeeperDigestToolbar")
-                .popover(isPresented: $isPopoverPresented, arrowEdge: .bottom) {
-                    GatekeeperDigestPopover(
-                        model: model,
-                        now: now,
-                        onOpenFullDigest: {
-                            isPopoverPresented = false
-                            openWindow(id: "gatekeeper-digest")
-                        },
-                        onRevealWorkItem: { workItemID, productID in
-                            isPopoverPresented = false
-                            _ = model.revealWorkCard(workItemID, productID: productID)
-                        }
-                    )
-                }
-            }
+        Button {
+            isPopoverPresented.toggle()
+        } label: {
+            let badge = GatekeeperDigestChrome.badgeText(
+                ownerPendingCount: ownerPendingCount
+            )
+            Image(systemName: isDegraded ? "exclamationmark.shield.fill" : "shield.lefthalf.filled")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(isDegraded ? Color.orange : Color.primary)
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
+                .toolbarCountBadge(badge, fill: isDegraded ? Color.orange : Color.accentColor)
         }
-        .onChange(of: isVisible) { _, visible in
-            if !visible {
-                isPopoverPresented = false
-            }
+        .buttonStyle(.plain)
+        .help(GatekeeperDigestChrome.accessibilityLabel(
+            ownerPendingCount: ownerPendingCount,
+            summary24h: summary24h,
+            isUnhealthy: isUnhealthy
+        ))
+        .accessibilityLabel(
+            GatekeeperDigestChrome.accessibilityLabel(
+                ownerPendingCount: ownerPendingCount,
+                summary24h: summary24h,
+                isUnhealthy: isUnhealthy
+            )
+        )
+        .accessibilityIdentifier("boss.gatekeeperDigestTitlebar")
+        .popover(isPresented: $isPopoverPresented, arrowEdge: .bottom) {
+            GatekeeperDigestPopover(
+                model: model,
+                now: now,
+                onOpenFullDigest: {
+                    isPopoverPresented = false
+                    openWindow(id: "gatekeeper-digest")
+                },
+                onRevealWorkItem: { workItemID, productID in
+                    isPopoverPresented = false
+                    _ = model.revealWorkCard(workItemID, productID: productID)
+                }
+            )
         }
     }
 }
 
-private struct GatekeeperToolbarPresentation: Equatable {
+private struct GatekeeperTitlebarPresentation: Equatable {
     let summary: GatekeeperDigestSummary
     let unhealthy: Bool
+    let ownerPendingCount: Int
 }
 
-/// Read-only 24-hour Gatekeeper Digest popover anchored to the toolbar button.
+/// Read-only 24-hour Gatekeeper Digest popover anchored to the titlebar button.
 struct GatekeeperDigestPopover: View {
     @ObservedObject var model: ChatViewModel
     var now: Date? = nil
@@ -451,3 +458,4 @@ struct GatekeeperActionChipsWrap: View {
         }
     }
 }
+

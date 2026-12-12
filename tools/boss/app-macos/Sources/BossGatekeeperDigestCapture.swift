@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// Quiet, isolated `--capture-to` fixture for the Gatekeeper Digest toolbar
-/// button, summary popover, and full singleton window.
+/// Quiet, isolated `--capture-to` fixture for the Gatekeeper Digest
+/// coordinator-pane titlebar button, summary popover, and full singleton window.
 ///
 /// Usage:
 /// ```sh
@@ -14,8 +14,11 @@ import SwiftUI
 /// ```
 /// Scenes: `window` (default, full window with expanded before/after event),
 /// `window-collapsed` (full window with every event card collapsed),
-/// `popover` (normal toolbar button + summary popover), and `degraded`
-/// (orange degraded-passthrough toolbar button + popover).
+/// `popover` (titlebar button + summary popover), `degraded` (orange
+/// degraded-passthrough titlebar button + popover),
+/// `titlebar-pending` (coordinator titlebar with a non-zero owner-pending
+/// badge), `titlebar-clear` (resolved activity only), and `titlebar-states`
+/// (expanded and collapsed panes with zero, single, multiple, large, and unhealthy counts).
 @MainActor
 enum BossGatekeeperDigestCapture {
     enum Scene: String {
@@ -23,6 +26,9 @@ enum BossGatekeeperDigestCapture {
         case windowCollapsed = "window-collapsed"
         case popover
         case degraded
+        case titlebarPending = "titlebar-pending"
+        case titlebarClear = "titlebar-clear"
+        case titlebarStates = "titlebar-states"
     }
 
     private static var window: NSWindow?
@@ -82,7 +88,21 @@ enum BossGatekeeperDigestCapture {
             case .popover, .degraded:
                 rect = NSRect(x: 0, y: 0, width: 520, height: captureScene == .degraded ? 580 : 560)
                 rootView = AnyView(popoverScene(
-                    caption: captureScene == .degraded ? "Toolbar button (degraded passthrough)" : "Toolbar button (healthy)",
+                    caption: captureScene == .degraded
+                        ? "Coordinator titlebar button (degraded passthrough)"
+                        : "Coordinator titlebar button (healthy)",
+                    model: model,
+                    now: now
+                ))
+            case .titlebarStates:
+                rect = NSRect(x: 0, y: 0, width: 620, height: 800)
+                rootView = AnyView(titlebarStatesScene(now: now))
+            case .titlebarPending, .titlebarClear:
+                rect = NSRect(x: 0, y: 0, width: 460, height: 200)
+                rootView = AnyView(titlebarScene(
+                    caption: captureScene == .titlebarPending
+                        ? "Coordinator titlebar (2 items need the owner)"
+                        : "Coordinator titlebar (nothing pending; no badge)",
                     model: model,
                     now: now
                 ))
@@ -115,15 +135,11 @@ enum BossGatekeeperDigestCapture {
 
     private static func popoverScene(caption: String, model: ChatViewModel, now: Date) -> some View {
         VStack(alignment: .trailing, spacing: 14) {
-            HStack {
-                Text(caption)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                GatekeeperDigestToolbarButton(model: model, now: now)
-                    .padding(8)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
-            }
+            titlebarChrome(model: model, now: now)
+                .frame(width: 380)
+            Text(caption)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
             GatekeeperDigestPopover(
                 model: model,
                 now: now,
@@ -136,6 +152,75 @@ enum BossGatekeeperDigestCapture {
         .padding(20)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .underPageBackgroundColor))
+    }
+
+    private static func titlebarStatesScene(now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            ForEach([0, 1, 2, 105], id: \.self) { count in
+                HStack(alignment: .top, spacing: 20) {
+                    VStack(alignment: .leading) {
+                        Text("Healthy, \(count) pending")
+                        CoordinatorPaneTitlebar(model: stateModel(count: count, unhealthy: false, now: now),
+                            isCollapsed: false, now: now, onToggleCollapsed: {})
+                            .frame(width: 380)
+                    }
+                    CoordinatorPaneTitlebar(model: stateModel(count: count, unhealthy: false, now: now),
+                        isCollapsed: true, now: now, onToggleCollapsed: {})
+                        .frame(width: 88)
+                }
+            }
+            HStack(alignment: .top, spacing: 20) {
+                VStack(alignment: .leading) {
+                    Text("Unhealthy, 0 pending")
+                    CoordinatorPaneTitlebar(model: stateModel(count: 0, unhealthy: true, now: now),
+                        isCollapsed: false, now: now, onToggleCollapsed: {})
+                        .frame(width: 380)
+                }
+                CoordinatorPaneTitlebar(model: stateModel(count: 0, unhealthy: true, now: now),
+                    isCollapsed: true, now: now, onToggleCollapsed: {})
+                    .frame(width: 88)
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private static func stateModel(count: Int, unhealthy: Bool, now: Date) -> ChatViewModel {
+        let model = makeFixtureModel(scene: unhealthy ? .degraded : .titlebarClear, now: now)
+        model.gatekeeperDigest = GatekeeperDigest(events: [], notes: "", ownerPendingCount: count)
+        return model
+    }
+
+    private static func titlebarScene(caption: String, model: ChatViewModel, now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(caption)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            VStack(spacing: 0) {
+                titlebarChrome(model: model, now: now)
+                Color(nsColor: .textBackgroundColor)
+                    .frame(height: 88)
+            }
+            .frame(width: 380)
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+            )
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color(nsColor: .underPageBackgroundColor))
+    }
+
+    private static func titlebarChrome(model: ChatViewModel, now: Date) -> some View {
+        CoordinatorPaneTitlebar(
+            model: model,
+            isCollapsed: false,
+            now: now,
+            onToggleCollapsed: {}
+        )
     }
 
     static func makeFixtureModel(scene: Scene, now: Date) -> ChatViewModel {
@@ -514,6 +599,15 @@ enum BossGatekeeperDigestCapture {
             )
         }
 
+        let ownerPendingCount: Int
+        switch scene {
+        case .titlebarClear:
+            ownerPendingCount = 0
+        case .degraded:
+            ownerPendingCount = 1
+        case .window, .windowCollapsed, .popover, .titlebarPending, .titlebarStates:
+            ownerPendingCount = 2
+        }
         model.gatekeeperDigest = GatekeeperDigest(
             events: events,
             notes: """
@@ -523,7 +617,8 @@ enum BossGatekeeperDigestCapture {
 
             - Workers on macOS toolbar tasks repeatedly missed `ToolbarCountBadge` in `ContentViewChrome.swift`
             - Pointing them at that type resolves the miss without escalating
-            """
+            """,
+            ownerPendingCount: ownerPendingCount
         )
         return model
     }
