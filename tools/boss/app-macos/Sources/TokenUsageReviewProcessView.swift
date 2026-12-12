@@ -88,6 +88,7 @@ extension ReviewScopeProductStats {
 
 struct ReviewRejectionsView: View {
     var state: UsageRequestState<FindingDispositionReport>
+    var products: [(id: String, name: String)] = []
     var reveal: (String, String) -> Void
     @State private var dimension = "Disposition"
     @State private var group: String?
@@ -120,7 +121,7 @@ struct ReviewRejectionsView: View {
                     .font(.caption).foregroundStyle(.secondary)
                 if report.rows.isEmpty { Text("No recorded finding dispositions in this cohort.").foregroundStyle(.secondary) }
                 Text("By product").font(.headline)
-                ReviewDataTable(data: TokenUsageReviewFormatter.rejectionGroups(stats.byProduct))
+                ReviewDataTable(data: TokenUsageReviewFormatter.rejectionProducts(stats.byProduct, products: products))
                 Picker("Breakdown", selection: $dimension) {
                     ForEach(["Disposition", "Severity", "Reviewer source"], id: \.self) { Text($0).tag($0) }
                 }.frame(maxWidth: 420)
@@ -145,7 +146,9 @@ struct ReviewRejectionsView: View {
             }
         }
         .onChange(of: dimension) { _, _ in group = nil }
-        .onChange(of: state.report) { _, _ in group = nil }
+        .onChange(of: state.report) { _, _ in
+            if let group, !groups.contains(where: { $0.key == group }) { self.group = nil }
+        }
     }
 
     private func matches(_ row: FindingDispositionRow) -> Bool {

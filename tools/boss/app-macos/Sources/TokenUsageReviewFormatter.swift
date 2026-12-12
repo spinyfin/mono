@@ -99,9 +99,13 @@ enum TokenUsageReviewFormatter {
         return row.triggeredConfirmation ? "Unanswered" : "Not requested"
     }
 
-    static func rejectionGroups(_ values: [FindingRejectionGroup]) -> ReviewMetricTable {
+    static func rejectionProducts(_ values: [FindingRejectionGroup], products: [(id: String, name: String)]) -> ReviewMetricTable {
+        rejectionGroups(values) { key in products.first { $0.id == key }?.name ?? key }
+    }
+
+    static func rejectionGroups(_ values: [FindingRejectionGroup], name: (String) -> String = label) -> ReviewMetricTable {
         ReviewMetricTable(headers: ["Group", "Findings sent", "Rejected", "Rejection rate"], rows: values.map {
-            [label($0.key), $0.findings.map(String.init) ?? "Unknown", String($0.rejected), rate($0.rejectionRate)]
+            [name($0.key), $0.findings.map(String.init) ?? "Unknown", String($0.rejected), rate($0.rejectionRate)]
         })
     }
 }

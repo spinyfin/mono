@@ -14,7 +14,7 @@ extension ChatViewModel {
     func requestFindingRejections(since: Int64, until: Int64, product: String?) {
         guard isConnected else { return }
         let requestId = engine.sendGetFindingRejections(since: since, until: until, product: product)
-        guard let generation = findingRejections.beginRequest(requestId: requestId, clearingReport: true) else { return }
+        guard let generation = findingRejections.beginRequest(requestId: requestId) else { return }
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 45_000_000_000)
             _ = self?.findingRejections.failOnTimeout(generation: generation)

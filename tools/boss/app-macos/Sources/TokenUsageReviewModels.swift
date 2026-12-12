@@ -220,17 +220,8 @@ struct ReviewScopeFindingRow: Codable, Equatable, Sendable {
 }
 
 extension ReviewYieldReport {
-    static func parse(_ value: Any) -> ReviewYieldReport? { ReviewReportDecoder.decode(value) }
+    static func parse(_ value: Any) -> ReviewYieldReport? { UsageWireDecoder.decode(Self.self, from: value) }
 }
 extension FindingDispositionReport {
-    static func parse(_ value: Any) -> FindingDispositionReport? { ReviewReportDecoder.decode(value) }
-}
-enum ReviewReportDecoder {
-    static func decode<T: Decodable>(_ value: Any) -> T? {
-        guard JSONSerialization.isValidJSONObject(value),
-              let data = try? JSONSerialization.data(withJSONObject: value) else { return nil }
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return try? decoder.decode(T.self, from: data)
-    }
+    static func parse(_ value: Any) -> FindingDispositionReport? { UsageWireDecoder.decode(Self.self, from: value) }
 }

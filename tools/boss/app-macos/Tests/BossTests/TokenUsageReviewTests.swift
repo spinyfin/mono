@@ -5,6 +5,33 @@ import XCTest
 
 @MainActor
 final class TokenUsageReviewTests: XCTestCase {
+    func testRejectionRefreshKeepsLastReportThroughLoadingAndFailure() throws {
+        let model = ChatViewModel(socketPath: "/tmp/boss-review-refresh-\(UUID().uuidString).sock")
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        defer { model.applyEventForTest(.disconnected) }
+        model.requestFindingRejections(since: 100, until: 200, product: "product")
+        let request = try XCTUnwrap(model.findingRejections.pendingRequestId)
+        let report = try rejections()
+        model.applyEventForTest(.findingDispositionReport(report: report, requestId: request))
+        model.requestFindingRejections(since: 100, until: 200, product: "product")
+        XCTAssertTrue(model.findingRejections.loading)
+        XCTAssertEqual(model.findingRejections.report, report)
+        let refresh = try XCTUnwrap(model.findingRejections.pendingRequestId)
+        XCTAssertTrue(model.receiveTokenUsageError(message: "Refresh failed", requestId: refresh))
+        XCTAssertFalse(model.findingRejections.loading)
+        XCTAssertEqual(model.findingRejections.report, report)
+    }
+
+    func testProductBreakdownUsesNamesAndPreservesUnknownIds() throws {
+        var known = try XCTUnwrap(rejections().stats.byProduct.first)
+        known.key = "product_known_id"
+        var unknown = known
+        unknown.key = "product_unknown_id"
+        let table = TokenUsageReviewFormatter.rejectionProducts([known, unknown], products: [("product_known_id", "Example product")])
+        XCTAssertEqual(table.rows.map { $0[0] }, ["Example product", "product_unknown_id"])
+    }
+
     func testWireCountsAreFormattedWithoutReplacingUnknownWithZero() throws {
         let report = try fixture()
         let role = try XCTUnwrap(report.arms.first?.phases.first?.roles.first)
@@ -84,6 +111,10 @@ final class TokenUsageReviewTests: XCTestCase {
         var singleRejection = rejectionReport
         singleRejection.rows = [rejectionReport.rows[0]]
         try render(ReviewRejectionsView(state: UsageRequestState(report: singleRejection), reveal: { _, _ in }, showingFindings: true), name: "review-single-rejection")
+        var clearedRefresh = UsageRequestState(report: rejectionReport)
+        clearedRefresh.beginRequest(requestId: "refresh", clearingReport: true)
+        try render(ReviewRejectionsView(state: clearedRefresh, products: [("product", "Example product")], reveal: { _, _ in }, showingFindings: true), name: "review-rejections-before-refresh")
+        try render(ReviewRejectionsView(state: UsageRequestState(report: rejectionReport, loading: true), products: [("product", "Example product")], reveal: { _, _ in }, showingFindings: true), name: "review-rejections-refreshing")
         var multiple = report
         var criterion = report.arms[0].deep.criteria[0]
         criterion.criterion = "changed_files"
@@ -125,7 +156,7 @@ final class TokenUsageReviewTests: XCTestCase {
     }
 
     private func emptyScope() throws -> ReviewScopeStatsReport {
-        try XCTUnwrap(ReviewReportDecoder.decode([
+        try XCTUnwrap(UsageWireDecoder.decode(ReviewScopeStatsReport.self, from: [
             "products": [], "rows": [], "totals": [
                 "decisions_raised": 0, "findings_held": 0,
                 "by_trigger": ["a": 0, "b": 0, "c": 0, "d": 0],

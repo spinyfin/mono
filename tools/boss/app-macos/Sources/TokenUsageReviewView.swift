@@ -37,7 +37,7 @@ struct TokenUsageReviewView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     if section == .rejections {
                         productPicker
-                        ReviewRejectionsView(state: rejections, reveal: reveal)
+                        ReviewRejectionsView(state: rejections, products: products, reveal: reveal)
                     } else if let report = state.report {
                         Text("Reviews created \(epoch(report.sinceEpochS)) – \(epoch(report.untilEpochS)); outcomes as of \(epoch(report.generatedAtEpochS)).")
                             .font(.caption).foregroundStyle(.secondary)
@@ -77,7 +77,7 @@ struct TokenUsageReviewView: View {
             if let experiment = report.experiment {
                 Text("Experiment: \(experiment). Reviewer rows follow each execution’s arm; batch outcomes use the consensus arm (mixed on disagreement).")
                     .font(.caption)
-                Picker("Arm", selection: $arm) {
+                Picker("Arm", selection: Binding(get: { selectedArm?.arm }, set: { arm = $0 })) {
                     ForEach(report.arms, id: \.arm) { item in
                         Text(TokenUsageReviewFormatter.label(item.arm ?? "all_reviews")).tag(item.arm)
                     }
