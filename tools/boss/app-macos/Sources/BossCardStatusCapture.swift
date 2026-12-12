@@ -468,7 +468,7 @@ enum BossCardStatusCapture {
             guard let blockerState else { return true }
             return heading == (blockerState == "resolved" ? "Blocker resolved" : "Blocker still present")
         }
-        let captureHeight: CGFloat = blockerState == nil ? 2700 : 430
+        let captureHeight: CGFloat = blockerState == nil ? 3800 : 430
         let mergeActions = WorkMergeActionHandlers(startReview: {}, requestMerge: {})
         let view = VStack(alignment: .leading, spacing: 18) {
             Text("Kanban card & Merge status popover review states").font(.title2.bold())
