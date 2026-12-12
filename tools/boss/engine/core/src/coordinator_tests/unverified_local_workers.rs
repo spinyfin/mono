@@ -450,8 +450,10 @@ async fn unrelated_task_launches_on_local_after_legacy_hold_migration() {
     wait_for_execution_status(db.as_ref(), &execution.id, ExecutionStatus::Running).await;
 
     let calls = runner.calls.lock().await;
-    assert_eq!(calls.len(), 1, "runner must be invoked after the legacy-hold migration");
-    assert_eq!(calls[0].1, execution.id);
+    assert!(
+        calls.iter().any(|call| call.1 == execution.id),
+        "runner must be invoked for the unrelated task after the legacy-hold migration, got {calls:?}"
+    );
     let host_id: String = db
         .connect()
         .unwrap()

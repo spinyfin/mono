@@ -310,11 +310,21 @@ fn latest_main_pool_execution_sql(task_alias: &str) -> String {
     )
 }
 
+/// Non-terminal execution statuses, including progression and review rows.
+/// Unminted overflow must not be filled in beside a live run of another kind:
+/// a stuck item already has a `progression` execution, and minting a main-pool
+/// row on every drain would start implementation work the progression run is
+/// there to avoid. A failed or orphaned progression run is the same: the
+/// item is still in the progression system's hands, not overflow.
+const LIVE_EXECUTION_STATUSES_SQL: &str = "'queued', 'ready', 'waiting_dependency', 'claimed', \
+     'running', 'waiting_human', 'waiting_review', 'waiting_merge'";
+
 /// Work the admission pass should consider: queued rows, and eligible tasks
-/// that have no non-terminal main-pool execution yet (overflow the reconciler
-/// refused to mint). Queued rows are included even when autostart is off so a
-/// gate-clear that left a row queued is not stranded. Unminted tasks still
-/// require autostart or `active`, matching ordinary reconcile.
+/// that have no non-terminal execution yet (overflow the reconciler refused to
+/// mint). Queued rows are included even when autostart is off so a gate-clear
+/// that left a row queued is not stranded. Unminted tasks still require
+/// autostart or `active`, matching ordinary reconcile, and must not already
+/// have a live execution of any kind.
 fn pending_admission_candidate_sql() -> String {
     let eligibility = admission_task_eligibility_sql("t");
     let latest = latest_main_pool_execution_sql("t");
@@ -327,14 +337,24 @@ fn pending_admission_candidate_sql() -> String {
            AND ( \
                  (we.status = 'queued' AND we.kind IN ({kinds})) \
                  OR ( \
-                      (we.id IS NULL OR we.status NOT IN ('queued', 'ready', 'waiting_dependency', 'claimed', 'running', 'waiting_human')) \
+                      (we.id IS NULL OR we.status NOT IN ({live})) \
                       AND (t.autostart = 1 OR t.status = 'active') \
+                      AND NOT EXISTS ( \
+                          SELECT 1 FROM work_executions live \
+                          WHERE live.work_item_id = t.id \
+                            AND ( \
+                                 live.status IN ({live}) \
+                                 OR (live.kind = 'progression' \
+                                     AND live.status IN ('failed', 'orphaned')) \
+                            ) \
+                      ) \
                     ) \
                ) \
          ORDER BY {order}",
         latest = latest,
         eligibility = eligibility,
         kinds = MAIN_POOL_IMPLEMENTATION_KINDS_SQL,
+        live = LIVE_EXECUTION_STATUSES_SQL,
         order = order,
     )
 }
@@ -1797,5 +1817,46 @@ mod automatic_admission_tests {
             .unwrap();
         assert_eq!(db.admit_queued_executions(1).unwrap(), 1);
         assert_eq!(execution_statuses(&db, &gated.id), vec![ExecutionStatus::Ready]);
+    }
+
+    #[test]
+    fn admission_does_not_mint_implementation_beside_a_live_progression_run() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        set_concurrency_limit(&db, 8);
+        let stuck = create_test_chore_manual(&db, &product.id, "stuck");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'todo', autostart = 1,
+                        dispatch_failed_reason = 'cube_workspace_lease_failed'
+                 WHERE id = ?1",
+                [&stuck.id],
+            )
+            .unwrap();
+        db.create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(&stuck.id)
+                .kind(ExecutionKind::Progression)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+        assert_eq!(db.admit_queued_executions(8).unwrap(), 0);
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'failed' WHERE work_item_id = ?1",
+                [&stuck.id],
+            )
+            .unwrap();
+        assert_eq!(db.admit_queued_executions(8).unwrap(), 0);
+        let kinds: Vec<ExecutionKind> = db
+            .list_executions(Some(&stuck.id))
+            .unwrap()
+            .into_iter()
+            .map(|execution| execution.kind)
+            .collect();
+        assert_eq!(kinds, vec![ExecutionKind::Progression]);
     }
 }
