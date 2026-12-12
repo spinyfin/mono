@@ -5,8 +5,8 @@
 //! adapter it can no longer be returned to the composer if the user hits Stop.
 //!
 //! Ordering and cancellation rules:
-//! - One FIFO per origin, with [`PromptOrigin::Engine`] prompts dispatched
-//!   ahead of queued [`PromptOrigin::Operator`] prompts.
+//! - Engine prompts ([`PromptOrigin::is_engine`]: `Engine` and `EngineControl`)
+//!   share a FIFO ahead of queued [`PromptOrigin::Operator`] prompts.
 //! - Engine prompts never pre-empt a turn already in flight.
 //! - No prompt is dispatched while an agent-started turn (`async_task_spawned`
 //!   with `taskType: "turn"`) is open, or while a `session/prompt` is in flight
@@ -39,9 +39,12 @@ pub enum PromptOrigin {
 }
 
 impl PromptOrigin {
+    /// Origins that share engine prompt ordering and restart handling.
+    pub const ENGINE_ORIGINS: [Self; 2] = [Self::Engine, Self::EngineControl];
+
     /// True for every engine-generated prompt, including control messages.
     pub fn is_engine(self) -> bool {
-        matches!(self, Self::Engine | Self::EngineControl)
+        Self::ENGINE_ORIGINS.contains(&self)
     }
 
     /// True when the app should not render the prompt in the chat timeline.

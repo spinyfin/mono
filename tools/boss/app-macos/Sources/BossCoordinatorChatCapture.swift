@@ -179,9 +179,8 @@ enum BossCoordinatorChatCapture {
                 into: model, foreground: CommandLine.arguments.contains("--capture-foreground-agents")
             )
         } else if CommandLine.arguments.contains("--capture-engine-control") {
-            // Pass `--capture-engine-control-unflagged` to render the same
-            // transcript as the engine delivered it before control messages
-            // were flagged, i.e. the previous behaviour.
+            // `--capture-engine-control-unflagged` sets hidden_from_chat=false
+            // to show how an unflagged engine control message appears.
             let flagged = !CommandLine.arguments.contains("--capture-engine-control-unflagged")
             func message(_ seq: UInt64, _ role: CoordinatorChatMessageRole, _ text: String, hidden: Bool = false)
                 -> CoordinatorChatItem {
