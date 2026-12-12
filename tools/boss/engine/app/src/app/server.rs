@@ -651,6 +651,7 @@ async fn serve_scoped(
             merge_probe: overrides.merge_probe,
             worker_registry: overrides.worker_registry,
             tmux: overrides.tmux,
+            boss_event_stable_bin_dir: super::server_post_bind::boss_event_stable_bin_dir(isolation.is_test_fixture),
             ..Default::default()
         },
     )?;

@@ -16,6 +16,12 @@ pub struct RunnerConfig {
     pub tmux_socket_path: PathBuf,
     pub max_review_embed_diff_lines: u64,
     pub rollout_discovery_timeout: std::time::Duration,
+    /// Stable-bin-dir candidate for spawn-time `boss-event` resolution.
+    /// Production sets this to the state-root `bin` directory it installs
+    /// into. Fixture engines leave it `None` so their inherited `$HOME`
+    /// cannot resolve the installed engine's shim ahead of this checkout's
+    /// runfiles / bazel-bin build.
+    pub boss_event_stable_bin_dir: Option<PathBuf>,
     pub utility: Arc<dyn crate::utility_model::UtilityModel>,
     pub review_signal_checks: fn(&str) -> &'static [&'static str],
 }

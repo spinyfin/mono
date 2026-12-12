@@ -7,11 +7,32 @@
 //! Fixture engines (`isolation.is_test_fixture`) skip the stable `boss-event`
 //! install, the settings heal, and the ladder-lease reap. Those steps write
 //! under `$HOME` / `$TMPDIR` and talk to the real cube pool, which a
-//! `--socket-path` fixture still inherits.
+//! `--socket-path` fixture still inherits. Fixture worker spawns also omit
+//! the stable-bin-dir candidate so hooks resolve this checkout's build
+//! instead of the installed engine's shim.
 
 use super::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::task::JoinHandle;
+
+/// Stable-bin-dir candidate for spawn-time `boss-event` resolution.
+///
+/// Production engines install the shim into the state-root `bin` and keep
+/// resolving it there. Fixture engines inherit the production `$HOME`, so
+/// that candidate is the installed engine's copy — they pass `None` and let
+/// resolution fall through to their own runfiles / bazel-bin build.
+pub(super) fn boss_event_stable_bin_dir(is_test_fixture: bool) -> Option<PathBuf> {
+    stable_bin_dir_for(is_test_fixture, boss_log_files::default_state_root().as_deref())
+}
+
+/// Pure form of [`boss_event_stable_bin_dir`] so the fixture rule is testable
+/// without the process-global `$HOME` / test state root.
+fn stable_bin_dir_for(is_test_fixture: bool, state_root: Option<&Path>) -> Option<PathBuf> {
+    if is_test_fixture {
+        return None;
+    }
+    state_root.map(|root| root.join("bin"))
+}
 
 /// Copy this build's `boss-event` into `$HOME/Library/Application Support/Boss/bin`
 /// so hook paths baked into worker settings survive a `bazel clean`.
@@ -266,6 +287,48 @@ mod tests {
             install_stable_boss_event(true).is_none(),
             "a fixture must not copy boss-event into $HOME/Library/Application Support/Boss/bin"
         );
+    }
+
+    #[test]
+    fn fixture_engine_omits_stable_bin_dir_from_spawn_resolution() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let engine = dir.path().join("engine");
+        std::fs::write(&engine, b"").unwrap();
+
+        // An installed engine's shim under the state-root bin dir.
+        let state_root = dir.path().join("state-root");
+        let stable_bin = state_root.join("bin");
+        std::fs::create_dir_all(&stable_bin).unwrap();
+        let installed_shim = stable_bin.join("boss-event");
+        std::fs::write(&installed_shim, b"installed").unwrap();
+
+        // The fixture's own checkout build, in runfiles beside the engine.
+        let checkout_shim = dir
+            .path()
+            .join("engine.runfiles/_main/tools/boss/event-shim/boss-event");
+        std::fs::create_dir_all(checkout_shim.parent().unwrap()).unwrap();
+        std::fs::write(&checkout_shim, b"fixture").unwrap();
+
+        let stable = stable_bin_dir_for(true, Some(&state_root));
+        assert!(
+            stable.is_none(),
+            "a fixture must not resolve boss-event from the state root's bin directory"
+        );
+        let resolved = boss_execution_runner::resolve_boss_event_binary(&engine, None, None, None, stable.as_deref());
+        assert_eq!(
+            resolved.as_deref(),
+            Some(checkout_shim.as_path()),
+            "a fixture must fall through to its own checkout build"
+        );
+
+        // The same state root is the production candidate: the assertion
+        // above only means something if passing it would pick the installed
+        // shim.
+        let production_stable = stable_bin_dir_for(false, Some(&state_root));
+        assert_eq!(production_stable.as_deref(), Some(stable_bin.as_path()));
+        let production_resolved =
+            boss_execution_runner::resolve_boss_event_binary(&engine, None, None, None, production_stable.as_deref());
+        assert_eq!(production_resolved.as_deref(), Some(installed_shim.as_path()));
     }
 
     #[tokio::test]
