@@ -738,6 +738,8 @@ async fn corroborated_credit_refusal_survives_reader_restart_without_a_synthetic
     assert!(control.input_ready().unwrap());
     let next = record("turn_start", "continued");
     fx.append(&next);
+    super::native_records::forget(&fx.run);
+    assert!(!control.input_ready().unwrap());
     let events = reader.normalize_progress_events(&next).unwrap();
     assert!(
         events

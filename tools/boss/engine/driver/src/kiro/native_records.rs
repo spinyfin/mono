@@ -47,13 +47,14 @@ impl NativeRecords {
                 self.approvals.record_failure(failure);
             }
         }
-        self.ledger.apply_credit_refusals(&binding.0)?;
+        let refused = TurnLedger::credit_refusals(&binding.0)?;
+        self.ledger.apply_refused_turns(&refused);
         file.seek(SeekFrom::Start(self.offset))?;
         let mut reader = BufReader::new(file);
         let mut line = Vec::new();
         while reader.read_until(b'\n', &mut line)? != 0 {
             if !line.ends_with(b"\n") {
-                self.ledger.apply_credit_refusals(&binding.0)?;
+                self.ledger.apply_refused_turns(&refused);
                 return Ok(false);
             }
             let count = line.len() as u64;
@@ -71,6 +72,7 @@ impl NativeRecords {
                 let key = record_key(&raw);
                 if !self.seen.contains(&key) {
                     let payload = &raw["payload"];
+                    self.ledger.apply_refused_turns(&refused);
                     self.approvals.observe(&raw, self.ledger.active.as_deref())?;
                     let boundary = self.ledger.observe(payload)?;
                     match payload["type"].as_str() {
@@ -86,7 +88,7 @@ impl NativeRecords {
             }
             self.offset += count;
         }
-        self.ledger.apply_credit_refusals(&binding.0)?;
+        self.ledger.apply_refused_turns(&refused);
         ensure!(
             reader.get_ref().metadata()?.ino() == identity.1,
             "Kiro native descriptor changed"

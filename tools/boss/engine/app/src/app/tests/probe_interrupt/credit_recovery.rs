@@ -116,8 +116,34 @@ async fn missing_stop_credit_refusal_resumes_through_real_native_admission_witho
         state.as_ref(),
         &run,
         "Continue after the native Stop".into(),
+        false,
     )
     .await
     .unwrap();
     assert_eq!(ready_runner.text_writes(), vec!["Continue after the native Stop"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn credit_resume_does_not_interrupt_again_while_cancel_boundary_is_unflushed() {
+    let (state, dir) = test_server_state();
+    let run = register_working_worker_with_driver(&state, 1, Some("kiro"));
+    tmux_hosted(&state, &run, 1);
+    let _fixture = KiroNativeFixture::new(&run, dir.path(), 1);
+    let runner = Arc::new(
+        RecordingPaneRunner::with_identity("boss-probe-interrupt", "probe-interrupt-test-token")
+            .capture_text("Kiro is working"),
+    );
+    *state.pane.delivery_tmux_override.write().unwrap() =
+        Some(super::super::tmux_stub::tmux_with_runner(runner.clone()));
+    assert!(!state.boundary_control_for_run(&run).unwrap().input_ready().unwrap());
+    let result = boss_engine_runtime::transient_recovery::WorkerNudger::resume_credit_worker(
+        state.as_ref(),
+        &run,
+        "Continue".into(),
+        true,
+    )
+    .await;
+    assert!(result.is_err(), "unflushed cancellation must not admit input");
+    assert_eq!(runner.escape_presses(), 0);
+    assert!(runner.text_writes().is_empty());
 }

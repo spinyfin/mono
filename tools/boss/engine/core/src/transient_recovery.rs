@@ -177,7 +177,7 @@ pub trait WorkerNudger: Send + Sync {
     async fn nudge_worker(&self, run_id: &str, text: String) -> Result<(), String>;
 
     /// Resume a corroborated credit refusal through the driver's admission control.
-    async fn resume_credit_worker(&self, run_id: &str, text: String) -> Result<(), String> {
+    async fn resume_credit_worker(&self, run_id: &str, text: String, _interrupted: bool) -> Result<(), String> {
         self.nudge_worker(run_id, text).await
     }
 

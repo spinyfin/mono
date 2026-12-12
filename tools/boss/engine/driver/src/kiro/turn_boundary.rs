@@ -110,25 +110,26 @@ impl TurnLedger {
     /// Replay explicit credit-refusal acknowledgements without inventing a
     /// native Stop event. Both the progress reader and input control use this.
     pub fn apply_credit_refusals(&mut self, run: &str) -> anyhow::Result<()> {
-        if self.active.is_none() {
-            return Ok(());
-        }
+        self.apply_refused_turns(&Self::credit_refusals(run)?);
+        Ok(())
+    }
+
+    pub fn credit_refusals(run: &str) -> anyhow::Result<BTreeSet<String>> {
         let path = super::home::control_dir_for_run(run)?.join("credit-refused-turns.json");
         if super::home::check_private_entry(&path).is_err() {
-            return Ok(());
+            return Ok(BTreeSet::new());
         }
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(_) => return Ok(()),
-        };
-        let Ok(refused) = serde_json::from_slice::<BTreeSet<String>>(&bytes) else {
-            return Ok(());
-        };
+        Ok(std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default())
+    }
+
+    pub fn apply_refused_turns(&mut self, refused: &BTreeSet<String>) {
         if let Some(turn) = self.active.clone().filter(|turn| refused.contains(turn)) {
             self.ended.insert(turn);
             self.active = None;
         }
-        Ok(())
     }
 
     pub fn settled(&self) -> bool {

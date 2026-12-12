@@ -471,29 +471,20 @@ async fn silent_retry_loop_skips_reap_when_deadline_has_no_newer_429() {
 }
 
 #[tokio::test]
-async fn ordinary_http_429_retries_hold_as_rate_limit_not_credit_exhaustion() {
+async fn ordinary_http_429_with_long_hint_does_not_hold_dispatch() {
     let f = silent_working_fixture().await;
     let home = crate::driver::kiro::kiro_home_for_run(&f.exec).unwrap();
     let error = serde_json::json!({
-        "turnId": "silent-turn",
-        "timestamp": "2026-12-11T09:14:52Z",
-        "message": r#"q.create_response.http_error {"statusCode":429}"#
-    })
-    .to_string();
+        "turnId": "silent-turn", "timestamp": "2026-12-11T09:14:52Z",
+        "message": r#"q.create_response.http_error {"statusCode":429,"retryAfterHintMs":3600000}"#
+    });
     silent_retry_log(&home, &format!("{error}\n{error}\n"));
     let nudger = KiroNudger {
-        pane: "Kiro is working · 32m".into(),
+        pane: "Kiro is working".into(),
         ..f.nudger(false)
     };
     f.pass(&nudger, 0).await;
-    let held = f.db.list_driver_exhaustion().unwrap();
-    assert_eq!(held["kiro"].until_epoch_s, f.clock + 300);
-    assert!(held["kiro"].provider_message.contains("HTTP 429"));
-    assert!(
-        !held["kiro"]
-            .provider_message
-            .contains("CREDIT_CONSUMPTION_RATE_EXCEEDED")
-    );
+    assert!(f.db.list_driver_exhaustion().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -508,12 +499,11 @@ async fn a_pane_refusal_after_later_progress_starts_a_new_backoff() {
     )
     .unwrap();
     assert_eq!(f.pass(&nudger, 360).await.nudged, 0);
-    std::fs::write(
-        &f.transcript,
-        r#"{"id":"next-turn","payload":{"type":"turn_start","turnId":"next"}}
-{"id":"later","payload":{"type":"assistant","message":{"content":[{"type":"text","text":"more"}]}}}"#,
-    )
-    .unwrap();
+    let healthy = KiroNudger {
+        pane: "> ask a question or describe a task".into(),
+        ..f.nudger(false)
+    };
+    f.pass(&healthy, 380).await;
     assert_eq!(f.pass(&nudger, 400).await.resumed, 0);
     assert_eq!(
         f.db.list_driver_exhaustion().unwrap()["kiro"].until_epoch_s,
@@ -522,3 +512,6 @@ async fn a_pane_refusal_after_later_progress_starts_a_new_backoff() {
     assert_eq!(f.pass(&nudger, 699).await.nudged, 0);
     assert_eq!(f.pass(&nudger, 700).await.nudged, 1);
 }
+
+#[path = "kiro_credit_regression_tests.rs"]
+mod regressions;

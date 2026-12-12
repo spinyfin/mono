@@ -34,6 +34,8 @@ struct Recovery {
     requeue_at: Option<i64>,
     #[serde(default)]
     latest_failure_at: Option<String>,
+    #[serde(default)]
+    evidence_disappeared: bool,
 }
 
 fn progress(lines: &[Value]) -> String {
@@ -90,6 +92,7 @@ pub(super) async fn recover(
         let mut throttle = cx.throttle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         retry_look(&execution.id, &inspection.lines, recovery.as_ref(), now, &mut throttle)
     };
+    let mut pane_absent = false;
     let evidence = match retry {
         RetryLook::Hit(hit) => Some((hit.evidence, hit.identity, hit.latest_failure_at)),
         RetryLook::Skipped if !should_inspect(state.activity) => None,
@@ -122,7 +125,11 @@ pub(super) async fn recover(
                 .capture_worker(&execution.id)
                 .await
                 .ok()
-                .and_then(|text| from_pane(&text))
+                .and_then(|text| {
+                    let refusal = from_pane(&text);
+                    pane_absent = refusal.is_none();
+                    refusal
+                })
                 .map(|text| (text.clone(), text, String::new())),
         },
     };
@@ -132,6 +139,10 @@ pub(super) async fn recover(
                 && !identity.starts_with("kiro-retry-turn:")
                 && message == previous.evidence)
     };
+    if pane_absent && let Some(previous) = recovery.as_mut() {
+        previous.evidence_disappeared = true;
+        cx.work_db.set_metadata(&key, &serde_json::to_string(previous)?)?;
+    }
     if let Some(previous) = recovery.as_mut()
         && !previous.recovered
         && !watermark.is_empty()
@@ -150,7 +161,15 @@ pub(super) async fn recover(
     }
     if let Some((evidence, identity, latest_failure_at)) = evidence
         && recovery.as_ref().is_none_or(|previous| {
-            !same_identity(previous, &evidence, &identity) || (previous.recovered && previous.progress != watermark)
+            !same_identity(previous, &evidence, &identity)
+                || (previous.recovered
+                    && (previous.progress != watermark
+                        || previous.evidence_disappeared
+                        || (!latest_failure_at.is_empty()
+                            && previous
+                                .latest_failure_at
+                                .as_deref()
+                                .is_none_or(|at| latest_failure_at.as_str() > at))))
         })
     {
         let signal = classified_limit(driver.as_ref(), &evidence, now);
@@ -181,6 +200,7 @@ pub(super) async fn recover(
                 .retry_at(retry_at)
                 .progress(watermark.clone())
                 .recovered(false)
+                .evidence_disappeared(false)
                 .maybe_latest_failure_at((!latest_failure_at.is_empty()).then_some(latest_failure_at))
                 .build(),
         );
@@ -195,7 +215,8 @@ pub(super) async fn recover(
     if now < recovery.retry_at {
         return Ok(true);
     }
-    if recovery.identity.starts_with("kiro-retry-turn:")
+    if recovery.resume_at.is_none()
+        && recovery.identity.starts_with("kiro-retry-turn:")
         && !retry_loop_still_live(&execution.id, &inspection.lines, &recovery)
     {
         recovery.recovered = true;
@@ -217,17 +238,19 @@ pub(super) async fn recover(
     } else {
         recovery.resume_at = Some(now);
         cx.work_db.set_metadata(&key, &serde_json::to_string(&recovery)?)?;
-        if recovery.identity.starts_with("kiro-retry-turn:")
-            && let Err(error) = cx.nudger.interrupt_credit_worker(&execution.id).await
-        {
-            tracing::warn!(
-                execution_id = execution.id,
-                %error,
-                "Kiro silent retry interrupt failed; trying in-place resume"
-            );
-        }
+        let interrupted = if recovery.identity.starts_with("kiro-retry-turn:") {
+            match cx.nudger.interrupt_credit_worker(&execution.id).await {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(execution_id = execution.id, %error, "Kiro silent retry interrupt failed; trying in-place resume");
+                    false
+                }
+            }
+        } else {
+            false
+        };
         match cx.nudger.resume_credit_worker(&execution.id,
-            "The Kiro credit-rate backoff has elapsed. Continue your unfinished task in this session, retrying the interrupted step.".into()).await {
+            "The Kiro credit-rate backoff has elapsed. Continue your unfinished task in this session, retrying the interrupted step.".into(), interrupted).await {
             Ok(()) => {
                 outcome.nudged += 1;
                 tracing::info!(execution_id = execution.id, "Kiro credit-rate backoff elapsed; resume sent in place");
@@ -338,3 +361,7 @@ impl CreditRecoveryThrottle {
         Self::due(&mut self.log, id, now)
     }
 }
+
+#[cfg(test)]
+#[path = "tests/credit_recovery_helpers.rs"]
+mod helper_tests;

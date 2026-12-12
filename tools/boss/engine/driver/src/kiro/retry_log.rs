@@ -54,11 +54,8 @@ fn event(row: &Value) -> Option<(&str, Value)> {
 }
 
 fn credit_rate_http_error(fields: &Value) -> bool {
-    match fields["reason"].as_str() {
-        Some(CREDIT_RATE_REASON) => true,
-        Some(_) => false,
-        None => fields["statusCode"] == 429,
-    }
+    // A bare 429 is ordinary throttling, not evidence of a provider-wide credit hold.
+    fields["reason"].as_str() == Some(CREDIT_RATE_REASON)
 }
 
 fn from_log(text: &str, lines: &[Value]) -> Option<RetryEvidence> {
@@ -146,18 +143,18 @@ mod tests {
     #[test]
     fn repeated_structured_retries_require_the_current_open_turn() {
         let lines = vec![json!({"subtype":"turn_start", "turnId":"current", "timestamp":"2026-12-11T09:00:00Z"})];
-        let error = json!({"turnId":"current", "timestamp":"2026-12-11T09:14:52Z", "message":r#"q.create_response.http_error {"statusCode":429,"attempt":2}"#}).to_string();
+        let error = json!({"turnId":"current", "timestamp":"2026-12-11T09:14:52Z", "message":r#"q.create_response.http_error {"statusCode":429,"reason":"CREDIT_CONSUMPTION_RATE_EXCEEDED","attempt":2}"#}).to_string();
         let hint = json!({"turnId":"current", "timestamp":"2026-12-11T09:14:57Z", "message":r#"q-client-retry.retry-after-hint.applied {"rawHintMs":3600000}"#});
         assert!(from_log(&error, &lines).is_none());
         let log = format!("{error}\n{error}\n{hint}\n{{partial");
         let found = from_log(&log, &lines).unwrap();
         assert!(found.evidence.contains("HTTP 429"));
         assert!(found.evidence.contains("retryAfterHintMs: 3600000"));
-        assert!(!found.evidence.contains(CREDIT_RATE_REASON));
+        assert!(found.evidence.contains(CREDIT_RATE_REASON));
         for log in [
             log.replace("current", "old"),
-            log.replace("429", "503"),
-            log.replace("statusCode", "quotedStatusCode"),
+            log.replace(CREDIT_RATE_REASON, "THROTTLING"),
+            log.replace(CREDIT_RATE_REASON, ""),
         ] {
             assert!(from_log(&log, &lines).is_none());
         }
