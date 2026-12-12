@@ -61,6 +61,38 @@ const SELECT: &str = "SELECT id, product_id, project_id, name, description, rati
     effort, work_kind, state, rejection_reason, accepted_task_id, created_at, updated_at,
     rejected_at, closure_reason, duplicate_task_id FROM candidate_tasks";
 
+pub(crate) fn get_candidate_in_tx(tx: &Connection, id: &str) -> Result<Option<CandidateTask>> {
+    Ok(tx
+        .query_row(&format!("{SELECT} WHERE id = ?1"), [id], map_candidate)
+        .optional()?)
+}
+
+/// Origins for one candidate, with PR URL resolved from the origin row then
+/// the origin task then the chain root. Shared by the listing API and the
+/// reviewer payload so those surfaces cannot drift.
+pub(crate) fn candidate_origins_in_tx(conn: &Connection, id: &str) -> Result<Vec<CandidateOrigin>> {
+    let mut stmt = conn.prepare(
+        "SELECT o.source_key, o.work_item_id, o.chain_root_id,
+                COALESCE(o.pr_url, origin.pr_url, root.pr_url), o.rationale, o.created_at
+         FROM candidate_origins o
+         LEFT JOIN tasks origin ON origin.id = o.work_item_id
+         LEFT JOIN tasks root ON root.id = o.chain_root_id
+         WHERE o.candidate_id = ?1 ORDER BY o.created_at, o.source_key",
+    )?;
+    Ok(stmt.query_map([id], map_origin)?.collect::<rusqlite::Result<_>>()?)
+}
+
+fn map_origin(row: &rusqlite::Row<'_>) -> rusqlite::Result<CandidateOrigin> {
+    Ok(CandidateOrigin {
+        source_key: row.get(0)?,
+        work_item_id: row.get(1)?,
+        chain_root_id: row.get(2)?,
+        pr_url: row.get(3)?,
+        rationale: row.get(4)?,
+        created_at: row.get(5)?,
+    })
+}
+
 fn map_candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<CandidateTask> {
     Ok(CandidateTask {
         id: row.get(0)?,
@@ -266,26 +298,7 @@ impl WorkDb {
 
     pub fn candidate_origins(&self, id: &str) -> Result<Vec<CandidateOrigin>> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT o.source_key, o.work_item_id, o.chain_root_id,
-                    COALESCE(o.pr_url, origin.pr_url, root.pr_url), o.rationale, o.created_at
-             FROM candidate_origins o
-             LEFT JOIN tasks origin ON origin.id = o.work_item_id
-             LEFT JOIN tasks root ON root.id = o.chain_root_id
-             WHERE o.candidate_id = ?1 ORDER BY o.created_at, o.source_key",
-        )?;
-        Ok(stmt
-            .query_map([id], |row| {
-                Ok(CandidateOrigin {
-                    source_key: row.get(0)?,
-                    work_item_id: row.get(1)?,
-                    chain_root_id: row.get(2)?,
-                    pr_url: row.get(3)?,
-                    rationale: row.get(4)?,
-                    created_at: row.get(5)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?)
+        candidate_origins_in_tx(&conn, id)
     }
 
     /// Storage operation for future review/owner routing; authorization belongs
@@ -311,6 +324,8 @@ pub(crate) fn stage_proposal(
     work_item_id: &str,
     proposal_id: &str,
     payload_json: &str,
+    execution_id: &str,
+    enqueue_review: bool,
 ) -> Result<crate::proposal_apply::ApplyDecision> {
     use crate::proposal_apply::{ApplyDecision, ApplyOutcome};
     let payload: boss_protocol::FollowupTaskProposalPayload = serde_json::from_str(payload_json)?;
@@ -325,6 +340,9 @@ pub(crate) fn stage_proposal(
         .build();
     Ok(match intake_candidate_in_transaction(tx, &input)? {
         CandidateIntakeOutcome::Created(id) | CandidateIntakeOutcome::Merged(id) => {
+            if enqueue_review {
+                crate::candidate_review::enqueue_candidate_review_in_transaction(tx, &id, Some(execution_id))?;
+            }
             ApplyDecision::Applied(ApplyOutcome {
                 applied_ref: Some(id),
                 decision_reason: Some("Stored as an unreviewed candidate; no task created".into()),

@@ -924,6 +924,28 @@ final class OperatorQuestionKanbanTests: XCTestCase {
         XCTAssertNil(WorkBoardCardOperatorQuestionSlice(snapshot: snapshot))
     }
 
+    func testCandidateRaiseShowsOnOriginWithoutParkingOrRerouting() {
+        var question = makeQuestion()
+        question.provenance = OperatorQuestionProvenance(
+            gatekeeperEventID: "gk_raise",
+            origin: .raisedByCoordinator,
+            decisionSummary: "RAISE: owner must choose",
+            originalQuestion: nil
+        )
+        let active = makeTask(id: "task_origin", status: "active", reason: nil, question: question)
+        XCTAssertFalse(active.isAwaitingOperatorAnswer)
+        XCTAssertTrue(active.showsOperatorQuestionWithoutHold)
+        XCTAssertEqual(active.boardColumn, .doing)
+        let doing = WorkCardSnapshot.build(task: active, context: WorkCardSnapshotContext(column: .doing))
+        XCTAssertEqual(doing.operatorQuestion?.questionID, "oq_1")
+
+        var inReview = active
+        inReview.status = "in_review"
+        XCTAssertEqual(inReview.boardColumn, .review)
+        let review = WorkCardSnapshot.build(task: inReview, context: WorkCardSnapshotContext(column: .review))
+        XCTAssertEqual(review.operatorQuestion?.questionID, "oq_1")
+    }
+
     // MARK: - Helpers
 
     private func basePayload() -> [String: Any] {

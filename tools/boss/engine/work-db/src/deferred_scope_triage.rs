@@ -1,6 +1,8 @@
 //! Durable holds and coordinator verdicts for deferred scope. Judgement belongs
 //! to the coordinator; storage only validates and applies its typed verdict.
 use super::*;
+pub(crate) use crate::review_retry::MAX_REVIEW_ATTEMPTS;
+use crate::review_retry::{QUESTION_KIND_WORKER, REVIEW_RETRY_BACKOFF_ELAPSED_SQL, insert_open_yes_no_question};
 use boss_engine_storage_values::attention_kinds::DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND;
 use boss_protocol::{DeferredScopeVerdict as Verdict, GatekeeperEvent, GatekeeperEventState, GatekeeperTriggerKind};
 
@@ -37,9 +39,6 @@ JSON outcome (situation, decision, reason and evidence, actions).
 RAISE additionally requires --question and --explanation-file scratch/....
 Do not mutate the item separately or use another resolution to release it.
 "#;
-
-/// Review attempts after which automatic retries stop and one attention is filed.
-const MAX_REVIEW_ATTEMPTS: i64 = 8;
 
 fn add_column_if_missing(conn: &Connection, column: &str, ddl: &str) -> Result<()> {
     let present: bool = conn.query_row(
@@ -131,7 +130,7 @@ impl WorkDb {
             return Ok(());
         }
         let rows = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare(&format!(
                 "SELECT r.task_id, r.origin_id, r.marker, origin.pr_url
                  FROM deferred_scope_reviews r JOIN tasks t ON t.id = r.task_id
                  JOIN tasks origin ON origin.id = r.origin_id
@@ -142,10 +141,9 @@ impl WorkDb {
                    AND NOT EXISTS (SELECT 1 FROM gatekeeper_events active
                        WHERE active.work_item_id = t.id AND active.state IN ('queued', 'evaluating'))
                    AND (e.id IS NULL OR (e.state IN ('passthrough', 'resolved')
-                        AND CAST(e.resolved_at AS INTEGER) < CAST(strftime('%s', 'now') AS INTEGER)
-                            - MIN(3600, 60 * (1 << (MAX(r.attempts, 1) - 1)))))
-                 ORDER BY t.created_at, t.id LIMIT ?1",
-            )?;
+                        AND {REVIEW_RETRY_BACKOFF_ELAPSED_SQL}))
+                 ORDER BY t.created_at, t.id LIMIT ?1"
+            ))?;
             stmt.query_map(params![slots as i64, MAX_REVIEW_ATTEMPTS], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -357,12 +355,7 @@ pub(crate) fn resolve_in_tx(
             matches!(question.answer_type, OperatorAnswerType::YesNo),
             "RAISE requires one yes/no owner decision"
         );
-        let id = next_id("oq");
-        tx.execute(
-            "INSERT INTO operator_questions (id, work_item_id, question_json, status, created_at, gatekeeper_event_id)
-            VALUES (?1, ?2, ?3, 'open', ?4, ?5)",
-            params![id, event.work_item_id, serde_json::to_string(question)?, now, event.id],
-        )?;
+        let id = insert_open_yes_no_question(tx, &event.work_item_id, question, &now, &event.id, QUESTION_KIND_WORKER)?;
         crate::gatekeeper_resolution::publish_card(tx, &event.work_item_id, &question.text, &now)?;
         question_id = Some(id);
     } else {

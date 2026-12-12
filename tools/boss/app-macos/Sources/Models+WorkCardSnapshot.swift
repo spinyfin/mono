@@ -199,8 +199,9 @@ struct WorkCardSnapshot: Equatable {
     let terminalTooltip: String
     let deferredScopeItems: [DeferredScopeAttention]
     let deferredScopeActionInFlightIDs: Set<String>
-    /// The inline question + Yes/No block. Non-nil only for a Doing card whose
-    /// task is waiting on a Yes/No answer (`WorkTask.isAwaitingOperatorAnswer`).
+    /// The inline question + Yes/No block. Non-nil for a Doing card whose task
+    /// is waiting on a Yes/No answer (`WorkTask.isAwaitingOperatorAnswer`), or
+    /// for a candidate-raise decision shown on the origin without parking it.
     let operatorQuestion: OperatorQuestionPresentation?
     /// Card fill / border / shadow chrome (see `KanbanBoardStyle`).
     let boardStyle: KanbanBoardStyle
@@ -351,9 +352,12 @@ struct WorkCardSnapshot: Equatable {
         // drag out of Doing must not leave answer buttons on a card that has
         // visibly left the Queued section.
         let operatorQuestion: OperatorQuestionPresentation? = {
-            guard column == .doing, task.isAwaitingOperatorAnswer,
-                  let question = task.operatorQuestion
-            else { return nil }
+            guard let question = task.operatorQuestion else { return nil }
+            if task.isAwaitingOperatorAnswer {
+                guard column == .doing else { return nil }
+            } else if !task.showsOperatorQuestionWithoutHold {
+                return nil
+            }
             return OperatorQuestionPresentation(
                 question: question,
                 answerInFlight: context.operatorAnswerInFlight,

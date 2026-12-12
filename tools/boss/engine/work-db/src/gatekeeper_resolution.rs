@@ -723,6 +723,10 @@ impl WorkDb {
                 let (kind, target, detail) = crate::deferred_scope_triage::resolve_in_tx(tx, pending, event, summary, &resolution)?;
                 return Ok(((), kind, target, detail));
             }
+            if event.trigger_kind == GatekeeperTriggerKind::CandidateReview {
+                let (kind, target, detail) = crate::candidate_review::resolve_in_tx(tx, pending, event, summary, &resolution)?;
+                return Ok(((), kind, target, detail));
+            }
             if event.trigger_kind.is_ci_judgement() {
                 let (disposition, result_question, kind, target) =
                     resolve_ci_judgement_in_tx(tx, pending, event, ci_reason, &resolution, &now)?;
@@ -1021,6 +1025,7 @@ impl WorkDb {
                     (Disposition::ReBriefed, None, Kind::ResolveEvent, event.work_item_id.clone())
                 }
                 GatekeeperResolution::DeferredScope { .. }
+                | GatekeeperResolution::CandidateReview { .. }
                 | GatekeeperResolution::CiClassify { .. }
                 | GatekeeperResolution::CiRefund { .. }
                 | GatekeeperResolution::CiGrantExtraAttempt { .. } => {

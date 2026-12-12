@@ -16,7 +16,10 @@ fn snapshot(db: &WorkDb) -> anyhow::Result<Vec<OperatorDecisionNotification>> {
                      ELSE '#' || t.short_id || ': ' || t.name END
          FROM operator_questions q JOIN tasks t ON t.id = q.work_item_id
          WHERE q.status = 'open' AND t.deleted_at IS NULL
-           AND t.status = 'blocked' AND t.blocked_reason = 'awaiting_operator_answer'
+           AND (
+             (t.status = 'blocked' AND t.blocked_reason = 'awaiting_operator_answer')
+             OR COALESCE(q.question_kind, 'worker') = 'candidate_review'
+           )
          ORDER BY q.id",
     )?;
     let rows = stmt.query_map([], |row| {

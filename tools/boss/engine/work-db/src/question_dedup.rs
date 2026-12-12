@@ -217,7 +217,16 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
                     AND NEW.blocked_reason IS NOT 'awaiting_operator_answer'));
         END;",
     )?;
-    conn.execute_batch(CANONICAL_WITHDRAWN_TRIGGER_SQL)?;
+    install_canonical_withdrawn_trigger(conn, "q2.status = 'open'")?;
+    Ok(())
+}
+
+/// Recreate the promotion trigger. `occupying_open` is the `q2` predicate that
+/// means the worker card slot is taken (`q2.status = 'open'` until
+/// `question_kind` exists, then the worker-only form).
+pub(crate) fn install_canonical_withdrawn_trigger(conn: &Connection, occupying_open: &str) -> Result<()> {
+    conn.execute_batch("DROP TRIGGER IF EXISTS operator_question_links_canonical_withdrawn;")?;
+    conn.execute_batch(&CANONICAL_WITHDRAWN_TRIGGER_SQL.replace("q2.status = 'open'", occupying_open))?;
     Ok(())
 }
 
@@ -881,14 +890,16 @@ pub(super) fn apply_item_answer_in_tx(
         attribution,
     };
     let raise_answer = match ctx.chosen {
-        OperatorAnswer::YesNo { value } if ctx.is_canonical => crate::deferred_scope_triage::answer_raise_in_tx(
-            pending,
-            tx,
-            &question.question.id,
-            *value,
-            ctx.actor,
-            ctx.now,
-        )?,
+        OperatorAnswer::YesNo { value } if ctx.is_canonical => {
+            crate::deferred_scope_triage::answer_raise_in_tx(
+                pending,
+                tx,
+                &question.question.id,
+                *value,
+                ctx.actor,
+                ctx.now,
+            )? || crate::candidate_review::answer_raise_in_tx(pending, tx, &question.question.id, *value, ctx.now)?
+        }
         _ => false,
     };
     match (ctx.chosen, &question.question.answer_type) {

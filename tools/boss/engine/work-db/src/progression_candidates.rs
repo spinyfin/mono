@@ -270,6 +270,7 @@ fn open_attention_sql(a: &str, kind_predicate: &str) -> String {
 /// report reads clause 1 from the clause view rather than keeping a Rust copy.
 fn human_held_sql(a: &str) -> String {
     let not_positioning_held = crate::dispatch_helpers::not_positioning_held_sql(a);
+    let worker = crate::review_retry::WORKER_QUESTION_PREDICATE_SQL;
     // COALESCE: a NULL `blocked_reason` makes several terms NULL, and a NULL hold
     // must read as "not held", not poison the clause that negates it.
     // Positioning refusals use the shared predicate so an open attention item
@@ -279,7 +280,7 @@ fn human_held_sql(a: &str) -> String {
         "COALESCE({a}.deferred = 1 OR {a}.human_driven = 1
           OR {a}.blocked_reason IN ('awaiting_operator_answer', 'awaiting_gatekeeper', 'question_dismissed', 'deletion_signoff')
           OR NOT {not_positioning_held}
-          OR EXISTS (SELECT 1 FROM operator_questions oq WHERE oq.work_item_id = {a}.id AND oq.status IN ('open', 'pending_gatekeeper'))
+          OR EXISTS (SELECT 1 FROM operator_questions oq WHERE oq.work_item_id = {a}.id AND oq.status IN ('open', 'pending_gatekeeper') AND {worker})
           OR EXISTS (SELECT 1 FROM gatekeeper_events ge WHERE ge.work_item_id = {a}.id AND ge.state IN ('queued', 'evaluating'))
           OR EXISTS (SELECT 1 FROM work_executions hx WHERE hx.work_item_id = {a}.id AND hx.status = 'waiting_human')
           OR ({a}.blocked_reason = 'worker_failed' AND COALESCE(
