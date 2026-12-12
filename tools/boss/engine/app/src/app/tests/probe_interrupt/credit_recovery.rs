@@ -103,4 +103,19 @@ async fn missing_stop_credit_refusal_resumes_through_real_native_admission_witho
     // later real boundary without demanding the missing first turn_end.
     fixture.append("turn_end", "continued", None);
     assert!(state.boundary_control_for_run(&run).unwrap().input_ready().unwrap());
+    // A real Stop uses normal admission even after the refusal scrolls away.
+    let ready_runner = Arc::new(RecordingPaneRunner::with_identity(
+        "boss-probe-interrupt",
+        "probe-interrupt-test-token",
+    ));
+    *state.pane.delivery_tmux_override.write().unwrap() =
+        Some(super::super::tmux_stub::tmux_with_runner(ready_runner.clone()));
+    boss_engine_runtime::transient_recovery::WorkerNudger::resume_credit_worker(
+        state.as_ref(),
+        &run,
+        "Continue after the native Stop".into(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ready_runner.text_writes(), vec!["Continue after the native Stop"]);
 }

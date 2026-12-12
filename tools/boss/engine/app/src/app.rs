@@ -2290,11 +2290,13 @@ impl boss_engine_runtime::transient_recovery::WorkerNudger for ServerState {
     }
 
     async fn resume_credit_worker(&self, run_id: &str, text: String) -> Result<(), String> {
-        let pane = self.capture_worker(run_id).await?;
         let control = self
             .boundary_control_for_run(run_id)
             .ok_or("no native boundary control")?;
-        control.prepare_credit_retry(&pane).map_err(|error| error.to_string())?;
+        if !control.input_ready().map_err(|error| error.to_string())? {
+            let pane = self.capture_worker(run_id).await?;
+            control.prepare_credit_retry(&pane).map_err(|error| error.to_string())?;
+        }
         self.nudge_worker(run_id, text).await
     }
 
