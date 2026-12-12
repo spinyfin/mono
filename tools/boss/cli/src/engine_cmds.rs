@@ -22,41 +22,78 @@ async fn resolve_optional_work_item_filter(
     }
 }
 
+/// Opt-in health request. This waits for the accept loop; ordinary status
+/// only performs process discovery so a bound but wedged engine is diagnosable.
+async fn fetch_post_bind_startup(socket_path: &str) -> Option<boss_protocol::EngineHealthReport> {
+    let mut client = BossClient::connect_socket(socket_path).await.ok()?;
+    match client.send_request(&FrontendRequest::GetEngineHealth).await {
+        Ok(FrontendEvent::EngineHealthResult { report }) => Some(report),
+        _ => None,
+    }
+}
+
 pub(crate) async fn run_engine_command(command: EngineCommand, ctx: &RunContext) -> Result<(), CliError> {
     match command {
-        EngineCommand::Status => {
+        EngineCommand::Status { startup_timing } => {
             let discovered = discover_running_engine(&ctx.discovery).await;
             let running = discovered.is_some();
             let socket_path = discovered
                 .as_ref()
                 .map(|engine| engine.socket_path.as_str())
-                .unwrap_or(&ctx.discovery.socket_path);
+                .unwrap_or(&ctx.discovery.socket_path)
+                .to_owned();
             let pid_file_path = discovered
                 .as_ref()
                 .map(|engine| engine.pid_file_path.as_str())
-                .unwrap_or(&ctx.discovery.pid_file_path);
+                .unwrap_or(&ctx.discovery.pid_file_path)
+                .to_owned();
             let pid = discovered.as_ref().and_then(|engine| engine.pid);
-            print_entity(
-                ctx,
-                &serde_json::json!({
-                    "running": running,
-                    "pid": pid,
-                    "socket_path": socket_path,
-                    "pid_file_path": pid_file_path,
-                }),
-                || {
-                    if running {
-                        println!("Boss engine is running.");
-                    } else {
-                        println!("Boss engine is stopped.");
+            let health = if running && startup_timing {
+                fetch_post_bind_startup(&socket_path).await
+            } else {
+                None
+            };
+            let mut json = serde_json::json!({
+                "running": running,
+                "pid": pid,
+                "socket_path": socket_path,
+                "pid_file_path": pid_file_path,
+            });
+            let ledgers = health
+                .as_ref()
+                .into_iter()
+                .flat_map(|report| [report.post_bind_startup.as_ref(), report.background_startup.as_ref()])
+                .flatten();
+            for ledger in ledgers.clone() {
+                json[if ledger.phase == "post_bind" {
+                    "post_bind_startup"
+                } else {
+                    "background_startup"
+                }] = serde_json::to_value(ledger).map_err(CliError::internal)?;
+            }
+            print_entity(ctx, &json, || {
+                if running {
+                    println!("Boss engine is running.");
+                } else {
+                    println!("Boss engine is stopped.");
+                }
+                println!("Socket: {socket_path}");
+                println!("PID file: {pid_file_path}");
+                if let Some(pid) = pid {
+                    println!("PID: {pid}");
+                }
+                for ledger in ledgers {
+                    println!(
+                        "{}: {} ms ({} steps)",
+                        ledger.phase,
+                        ledger.total_ms,
+                        ledger.steps.len()
+                    );
+                    for step in &ledger.steps {
+                        println!("  {}: {} ms", step.name, step.step_ms);
                     }
-                    println!("Socket: {socket_path}");
-                    println!("PID file: {pid_file_path}");
-                    if let Some(pid) = pid {
-                        println!("PID: {pid}");
-                    }
-                },
-            )
+                }
+            })
         }
         EngineCommand::Start => {
             ensure_engine_running(&ctx.discovery)

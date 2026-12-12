@@ -1317,7 +1317,12 @@ pub(crate) struct UninstallArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum EngineCommand {
-    Status,
+    /// Discover the engine process without waiting for it to serve requests.
+    Status {
+        /// Also request startup ledgers; waits until the engine serves health requests.
+        #[arg(long)]
+        startup_timing: bool,
+    },
     Start,
     Stop,
     /// Inspect and manage the merge-conflict resolution attempt table

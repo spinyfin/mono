@@ -456,6 +456,12 @@ pub(super) fn build_engine_health_report(server_state: &Arc<ServerState>) -> bos
         spawn_failure_streaks,
         conditions: conditions::build_current_conditions(server_state),
         conditions_enabled: conditions::conditions_feed_enabled(server_state),
+        post_bind_startup: server_state.post_bind_startup_ledger(),
+        background_startup: server_state
+            .background_startup
+            .read()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|timeline| timeline.snapshot())),
     }
 }
 

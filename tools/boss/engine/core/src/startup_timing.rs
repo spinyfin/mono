@@ -14,14 +14,17 @@
 
 use std::time::{Duration, Instant};
 
+use boss_protocol::{StartupTimingLedger, StartupTimingStep};
+
 /// Running ledger for one startup phase. Create with [`Self::begin`], call
 /// [`Self::mark`] after each step completes, and [`Self::finish`] when the
-/// phase is over. Every call logs at `info`.
+/// phase is over. Every call logs at `info`, and [`Self::finish`] returns
+/// the same numbers so they can be served on `boss engine status --json`.
 pub struct StartupTimeline {
     phase: &'static str,
     started: Instant,
     last_mark: Instant,
-    steps: u32,
+    steps: Vec<StartupTimingStep>,
 }
 
 impl StartupTimeline {
@@ -36,7 +39,7 @@ impl StartupTimeline {
             phase,
             started: now,
             last_mark: now,
-            steps: 0,
+            steps: Vec::new(),
         }
     }
 
@@ -48,33 +51,53 @@ impl StartupTimeline {
     fn mark_at(&mut self, step: &'static str, now: Instant) -> Duration {
         let step_elapsed = now.duration_since(self.last_mark);
         self.last_mark = now;
-        self.steps += 1;
+        let step_ms = step_elapsed.as_millis() as u64;
+        let since_phase_start_ms = now.duration_since(self.started).as_millis() as u64;
         tracing::info!(
             phase = self.phase,
             step,
-            step_ms = step_elapsed.as_millis() as u64,
-            since_phase_start_ms = now.duration_since(self.started).as_millis() as u64,
+            step_ms,
+            since_phase_start_ms,
             "startup timing",
         );
+        self.steps.push(StartupTimingStep {
+            name: step.to_owned(),
+            step_ms,
+            since_phase_start_ms,
+        });
         step_elapsed
+    }
+
+    /// Snapshot completed steps while a background phase is still running.
+    pub fn snapshot(&self) -> StartupTimingLedger {
+        StartupTimingLedger {
+            phase: self.phase.to_owned(),
+            steps: self.steps.clone(),
+            total_ms: self.last_mark.duration_since(self.started).as_millis() as u64,
+        }
     }
 
     /// Close the phase, logging its total. Any time since the last `mark`
     /// is attributed to an implicit `finish` step so nothing is dropped.
-    pub fn finish(self) -> Duration {
+    pub fn finish(self) -> StartupTimingLedger {
         self.finish_at(Instant::now())
     }
 
-    fn finish_at(self, now: Instant) -> Duration {
+    fn finish_at(self, now: Instant) -> StartupTimingLedger {
         let total = now.duration_since(self.started);
+        let total_ms = total.as_millis() as u64;
         tracing::info!(
             phase = self.phase,
-            steps = self.steps,
+            steps = self.steps.len(),
             trailing_ms = now.duration_since(self.last_mark).as_millis() as u64,
-            total_ms = total.as_millis() as u64,
+            total_ms,
             "startup timing: phase complete",
         );
-        total
+        StartupTimingLedger {
+            phase: self.phase.to_owned(),
+            steps: self.steps,
+            total_ms,
+        }
     }
 }
 
@@ -90,9 +113,17 @@ mod tests {
         let second = timeline.mark_at("second", t0 + Duration::from_millis(35));
         assert_eq!(first, Duration::from_millis(30));
         assert_eq!(second, Duration::from_millis(5));
-        assert_eq!(timeline.steps, 2);
-        let total = timeline.finish_at(t0 + Duration::from_millis(40));
-        assert_eq!(total, Duration::from_millis(40));
+        assert_eq!(timeline.steps.len(), 2);
+        assert_eq!(timeline.steps[0].name, "first");
+        assert_eq!(timeline.steps[0].step_ms, 30);
+        assert_eq!(timeline.steps[0].since_phase_start_ms, 30);
+        assert_eq!(timeline.steps[1].name, "second");
+        assert_eq!(timeline.steps[1].step_ms, 5);
+        assert_eq!(timeline.steps[1].since_phase_start_ms, 35);
+        let ledger = timeline.finish_at(t0 + Duration::from_millis(40));
+        assert_eq!(ledger.phase, "test");
+        assert_eq!(ledger.total_ms, 40);
+        assert_eq!(ledger.steps.len(), 2);
     }
 
     #[test]
@@ -101,7 +132,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         let first = timeline.mark("first");
         assert!(first >= Duration::from_millis(5));
-        let total = timeline.finish();
-        assert!(total >= first);
+        let ledger = timeline.finish();
+        assert!(ledger.total_ms >= first.as_millis() as u64);
+        assert_eq!(ledger.steps[0].name, "first");
     }
 }
