@@ -727,11 +727,24 @@ mod spawn_artifacts {
             .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
             .collect();
         entries.sort();
+        let mut expected: Vec<_> = boss_engine_worker_bin::launcher_names()
+            .into_iter()
+            .filter(|name| *name != "checkleft")
+            .collect();
+        expected.sort();
         assert_eq!(
-            entries,
-            vec!["boss".to_owned(), "cube".to_owned()],
-            "workers get `boss` and `cube` launchers; `bossctl` is Boss-tier; checkleft requires REPOBIN.toml",
+            entries, expected,
+            "workers get the registered launchers; checkleft requires REPOBIN.toml",
         );
+        assert!(!bin_dir.join("bossctl").exists(), "bossctl must remain Boss-tier");
+        for name in boss_engine_worker_bin::rust_tools::BARE_RUST_TOOLS {
+            let output = std::process::Command::new(bin_dir.join(name))
+                .arg("--version")
+                .output()
+                .expect("run refusing launcher");
+            assert_eq!(output.status.code(), Some(127), "{name}: {output:?}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("upstream_wrapper:rustfmt"));
+        }
     }
 
     #[test]

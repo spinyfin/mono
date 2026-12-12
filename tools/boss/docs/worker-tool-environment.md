@@ -54,7 +54,9 @@ exports only the launcher directory and optional `BOSS_BIN_DIR` in
 `BOSS_WORKER_TOOL_PATH`. Worker-owned `BASH_ENV` and
 `ZDOTDIR/.zshenv` restore that value as the leading PATH segment in
 noninteractive Bash and zsh tool shells, and install a DEBUG trap that repeats
-the restore before later commands. That covers a driver which sources an
+the restore before later commands. Bash runs the trap before each simple
+command; zsh runs it after each sublist so a sourced PATH assignment is
+restored before returning to `source snapshot && tool`. That covers a driver which sources an
 `export PATH=...` snapshot after startup (Claude Code's Bash tool:
 `source <snapshot> && eval '<cmd>'`). Driver-added private helper directories
 remain available after that segment. Project toolchain prepends (virtualenvs,
@@ -86,6 +88,27 @@ in `boss-engine-worker-bin`; future work can apply the same composition point
 to explicit toolchain manifests, locale and SDK selection, and
 credential-variable inheritance. Those policies should be specified
 independently of this fix.
+
+## Rust toolchain proxies
+
+Every worker tool directory also contains refusing launchers for `rustfmt`,
+`rustc`, `cargo`, and `rustup`. They exit 127 and explain how to use
+`bin/checkleft fix`, `bazel run @rules_rust//tools/upstream_wrapper:rustfmt -- <files>`,
+or the hermetic Cargo wrapper. A host rustup proxy can install an entire
+toolchain into an isolated worker home, including thousands of documentation
+files that are discarded at teardown and installed again in the next run.
+
+These launchers are installed with the shared shell environment for Claude,
+Codex, Grok, Kiro, and Antigravity, independent of their hook support. The
+PreToolUse launch guard additionally rejects bare tool commands wherever that
+guard is installed. The PATH seal covers inherited PATH, nested Bash/zsh,
+login shells, and shell snapshots; explicit host paths or a deliberately
+removed environment seal are outside this lookup protection.
+
+Bazel wrappers and Rust actions execute the resolved toolchain by path and
+remain unaffected. No Rust toolchain or shared Rust home is installed into a
+worker home. The launchers take effect for sessions provisioned by the updated
+engine; existing sessions retain their original environment.
 
 ## Bazel configuration under isolated homes
 

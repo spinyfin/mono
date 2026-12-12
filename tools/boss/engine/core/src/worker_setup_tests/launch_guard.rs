@@ -188,6 +188,8 @@ fn launch_guard_blocks_engine_behind_a_launcher_prefix() {
 fn launch_guard_blocks_bazel_run_engine_without_an_isolating_socket() {
     for command in [
         "bazel run //tools/boss/engine/core:engine",
+        "bazel run -- //tools/boss/engine/core:engine",
+        "bazel run --run_under=//tools/boss/engine/core:engine @rules_rust//tools/upstream_wrapper:rustfmt -- src/lib.rs",
         "bazel run //tools/boss/engine/core:engine -- --socket-path /tmp/boss-engine.sock",
     ] {
         assert_eq!(launch_decision(command), "block", "must block: {command}");
@@ -421,6 +423,44 @@ fn launch_guard_blocks_bare_engine_owned_path_lookups() {
             reason.contains("BOSS_BIN") && reason.contains("CUBE_BIN") && reason.contains("CHECKLEFT_BIN"),
             "reason must tell the worker to name the env var: {reason}"
         );
+    }
+}
+
+#[test]
+fn launch_guard_refuses_bare_rust_tools_but_allows_bazel_wrappers() {
+    for command in [
+        "rustfmt --edition 2024 src/lib.rs",
+        "cargo fmt",
+        "rustc --version",
+        "rustup show",
+        "env RUST_LOG=debug rustfmt src/lib.rs",
+        "bash -lc 'cargo test'",
+        "echo ready && rustc src/main.rs",
+    ] {
+        let (decision, reason) = run_launch_guard(command);
+        assert_eq!(decision, "block", "{command}: {reason}");
+        assert!(reason.contains("bin/checkleft fix"), "{reason}");
+        assert!(
+            reason.contains("bazel run @rules_rust//tools/upstream_wrapper:rustfmt"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("bazel run @rules_rust//tools/upstream_wrapper:cargo"),
+            "{reason}"
+        );
+    }
+    for command in [
+        "bazel run @rules_rust//tools/upstream_wrapper:rustfmt -- src/lib.rs",
+        "bazel run @rules_rust//tools/upstream_wrapper:rustfmt -- tools/boss/engine/core/src/lib.rs",
+        "bazel run @rules_rust//tools/upstream_wrapper:rustfmt -- tools/boss/app-macos/example.rs",
+        "bazel run --config=dev-remote @rules_rust//tools/upstream_wrapper:rustfmt -- tools/boss/engine/core/src/lib.rs",
+        "bazel run @rules_rust//tools/upstream_wrapper:cargo -- update --workspace",
+        "bash -lc 'bazel run @rules_rust//tools/upstream_wrapper:rustfmt -- src/lib.rs'",
+        "bazel build //tools/boss/engine/...",
+        "bazel test //tools/boss/engine/...",
+        "echo 'rustfmt cargo rustc rustup'",
+    ] {
+        assert_eq!(launch_decision(command), "approve", "{command}");
     }
 }
 

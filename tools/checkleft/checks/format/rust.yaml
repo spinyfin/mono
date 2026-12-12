@@ -51,7 +51,7 @@ invocations:
       kind: linelist
       message: "file needs rustfmt formatting"
       remediations:
-        - "If `checkleft fix` cannot resolve it, invoke `rustfmt` directly to reformat, or apply the expected diff shown by `rustfmt --check {{input.file}}`."
+        - "Use `bin/checkleft fix` or `bazel run @rules_rust//tools/upstream_wrapper:rustfmt -- {{input.file}}` to reformat with the hermetic toolchain."
     fix:
       # Drop --check and -l; rustfmt writes the file in place and exits 0 on success.
       # --config-path pin is kept so the repo's rustfmt.toml governs the rewrite.
