@@ -206,7 +206,7 @@ async fn recovered_patch_is_complete_and_position_independent() {
         let before = patch_of(&result.before, LARGE);
         let after = patch_of(&result.after, LARGE);
         assert_eq!(before, after);
-        assert_eq!(before.blob_sha, None);
+        assert_eq!(before.evidence.blob_sha, None);
         let lines: Vec<&str> = before.patch.lines().collect();
         assert_eq!(lines.iter().filter(|line| line.starts_with("@@")).count(), HUNKS);
         assert_eq!(lines.iter().filter(|line| line.starts_with('+')).count(), HUNKS * 5);
@@ -263,7 +263,7 @@ async fn a_changed_large_source_file_still_reaches_the_review() {
 }
 
 /// What cannot be recovered completely never passes for "no change": a
-/// truncated unified diff, a changed file mode, and a binary file each still
+/// truncated unified diff, a changed file mode, and inconsistent line counts each
 /// stop the merge for a person, on both flag settings.
 #[tokio::test]
 async fn unrecoverable_patches_fail_closed() {
@@ -295,17 +295,20 @@ async fn unrecoverable_patches_fail_closed() {
             "mode, flag_enabled={flag_enabled}: {verdict:?}"
         );
 
-        // A binary file reports no line counts, so there is no text to recover.
-        let mut binary = fetcher(&APPROVED, &REPAIRED, compare_diff(&REPAIRED));
-        for side in [&mut binary.before, &mut binary.after] {
+        // Zero counts contradict the nonempty text diff. Recovering the text
+        // must validate those counts rather than treating the file as binary.
+        let mut inconsistent_counts = fetcher(&APPROVED, &REPAIRED, compare_diff(&REPAIRED));
+        for side in [&mut inconsistent_counts.before, &mut inconsistent_counts.after] {
             side["files"][1]["additions"] = json!(0);
             side["files"][1]["deletions"] = json!(0);
         }
-        let verdict = run_gate(flag_enabled, &binary, None, &model).await.unwrap();
+        let verdict = run_gate(flag_enabled, &inconsistent_counts, None, &model)
+            .await
+            .unwrap();
         assert_eq!(
             verdict,
-            Decision::NeedsReview(format!("no complete text patch for {LARGE}")),
-            "binary, flag_enabled={flag_enabled}"
+            Decision::NeedsReview("invalid or truncated unified patch".into()),
+            "inconsistent counts, flag_enabled={flag_enabled}"
         );
     }
     assert!(model.calls.lock().unwrap().is_empty());
