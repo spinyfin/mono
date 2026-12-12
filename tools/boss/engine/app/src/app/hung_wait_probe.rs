@@ -150,7 +150,7 @@ mod tests {
             }),
         );
         let hung = state.queue_engine_probe("run".into(), "suspected hang".into(), ProbeOrigin::HungWait);
-        let requested = state.queue_engine_probe("run".into(), "requested question".into(), ProbeOrigin::Requested);
+        let requested = state.queue_probe("run".into(), "requested question".into(), false);
         state.refresh_worker_liveness().await.unwrap();
         assert_eq!(state.probe_record(&hung).unwrap().state, ProbeDeliveryState::Dropped);
         assert!(
