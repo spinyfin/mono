@@ -11,13 +11,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewSection {
+    /// An open, unanswered owner question with typed answer options.
+    NeedsAttention,
     /// Nothing is left for an agent to do; only review / merge remains.
-    /// Includes merge-intent `needs_review` ("Review before merging") cards;
-    /// owner-action text and CI facts stay on the card.
+    /// Includes merge-intent `needs_review`
+    /// ("Review before merging") cards; owner-action text and CI facts stay visible.
     Ready,
-    /// An unanswered operator question; the worker cannot continue until the
-    /// owner answers. Merge-intent review-before-merging cards sit in Ready.
-    Review,
     /// A revision is running or queued on the PR (the orange "in revision"
     /// badge).
     InRevision,
@@ -37,7 +36,7 @@ impl ReviewSection {
     /// Wire value, identical to the serde representation.
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Review => "review",
+            Self::NeedsAttention => "needs_attention",
             Self::Ready => "ready",
             Self::InRevision => "in_revision",
             Self::AiReview => "ai_review",

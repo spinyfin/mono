@@ -51,7 +51,7 @@ func boardTaskSort(_ lhs: WorkTask, _ rhs: WorkTask) -> Bool {
     return taskSort(lhs, rhs)
 }
 
-/// Shared ordering for Needs Attention (Doing ▸ Needs Attention and
+/// Shared ordering for Needs Attention (Review ▸ Needs Attention and
 /// Navigator ▸ Needs attention): oldest question first (`askedAt` ascending;
 /// missing or unparseable timestamps last, ties by id).
 func needsAttentionDateSort(lhsAsked: Date?, lhsID: String, rhsAsked: Date?, rhsID: String) -> Bool {

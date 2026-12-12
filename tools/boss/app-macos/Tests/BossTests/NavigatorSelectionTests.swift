@@ -134,9 +134,12 @@ final class NavigatorSelectionTests: XCTestCase {
         func wire(_ section: String, detail: String) -> [String: Any] {
             ["id": "root", "product_id": "product", "kind": "task", "name": "Root", "description": "Brief",
              "status": section == "needs_attention" ? "blocked" : "active",
+             "review_section": section == "needs_attention" ? "needs_attention" as Any : NSNull(),
              "blocked_reason": "awaiting_operator_answer",
-             "operator_question": ["id": "question", "text": "Proceed?", "answer_type": ["kind": "yes_no"],
-                                   "explanation": "", "asked_at": "2026-12-09T12:00:00Z", "execution_id": "execution"],
+             "operator_question": section == "needs_attention"
+                 ? ["id": "question", "text": "Proceed?", "answer_type": ["kind": "yes_no"],
+                    "explanation": "", "asked_at": "2026-12-09T12:00:00Z", "execution_id": "execution"] as Any
+                 : NSNull(),
              "created_at": "", "updated_at": "", "navigator": [
                 "version": 1, "root_task_id": "root", "root": [
                     "section": section, "sort_key": "0", "default_detail": detail,

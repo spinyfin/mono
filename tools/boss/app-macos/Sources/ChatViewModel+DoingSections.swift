@@ -17,24 +17,19 @@ enum DoingSection: String, CaseIterable {
 }
 
 extension ChatViewModel {
-    /// Needs Attention (operator decisions, hidden when empty), then the
-    /// engine's Coding / Reviewing membership, then Queued. A decision is a
-    /// card the engine placed in Queued (no live worker) that is parked on an
-    /// operator answer; the dispatcher never takes those, so they do not
-    /// belong in the queue's order.
+    /// Render Coding / Reviewing / Queued from engine membership. Owner
+    /// questions have already moved to Review through the engine projection.
     static func doingSections(
         items: [WorkTask], membership: [String: DoingSection], dispatch: [String: QueuedDispatch] = [:]
     ) -> [WorkBoardSection] {
         // The engine defines absent keys as Queued. This also keeps cards
         // visible while connecting to an older engine or moving optimistically.
         let grouped = Dictionary(grouping: items) { membership[$0.id] ?? .queued }
-        let waiting = grouped[.queued] ?? []
-        let decisions = waiting.filter { $0.isInDoingAttentionSection(membership: membership) }
-        var sections = [needsAttentionSection(items: decisions)].compactMap { $0 }
+        var sections: [WorkBoardSection] = []
         for section in DoingSection.allCases {
             guard let rows = grouped[section], !rows.isEmpty else { continue }
             if section == .queued {
-                if let queued = queuedSection(items: rows.filter { !$0.isInDoingAttentionSection(membership: membership) }, dispatch: dispatch) {
+                if let queued = queuedSection(items: rows, dispatch: dispatch) {
                     sections.append(queued)
                 }
                 continue
@@ -48,8 +43,3 @@ extension ChatViewModel {
     }
 }
 
-extension WorkTask {
-    func isInDoingAttentionSection(membership: [String: DoingSection]) -> Bool {
-        (membership[id] ?? .queued) == .queued && isAwaitingOperatorAnswer
-    }
-}

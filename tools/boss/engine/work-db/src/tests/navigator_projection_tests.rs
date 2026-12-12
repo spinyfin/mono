@@ -175,6 +175,50 @@ fn ask(db: &WorkDb, task: &str, execution: &str) {
 }
 
 #[test]
+fn open_question_placement_tracks_answers_across_prior_lanes() {
+    let db = WorkDb::open(temp_db_path("question-placement")).unwrap();
+    let product = make_revision_product(&db, "question-placement");
+    let root = make_in_review_chore(&db, &product, PR);
+    reviewed_clean_pr(&db, &root);
+    let execution = exec(&db, &root, ExecutionKind::ChoreImplementation, "completed", None);
+    let mut model = None;
+    for status in ["todo", "active", "blocked", "in_review"] {
+        db.connect()
+            .unwrap()
+            .execute("DELETE FROM operator_questions WHERE id = 'oq-navigator'", [])
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute("UPDATE tasks SET status = ?1 WHERE id = ?2", params![status, root])
+            .unwrap();
+        // Ask after placing the item: a manual status edit withdraws an
+        // existing question, which is a separate lifecycle from placement.
+        ask(&db, &root, &execution);
+        step(&db, &product, &mut model);
+        assert_eq!(
+            card(&model, &root).review_section,
+            Some(boss_protocol::ReviewSection::NeedsAttention),
+            "{status}"
+        );
+        assert_eq!(row(&model, &root).section, NavigatorSection::NeedsAttention, "{status}");
+        assert_eq!(actions(&model, &root), [(NavigatorHumanAction::Question, root.clone())]);
+    }
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE operator_questions SET status = 'answered' WHERE id = 'oq-navigator'",
+            [],
+        )
+        .unwrap();
+    step(&db, &product, &mut model);
+    assert_eq!(
+        card(&model, &root).review_section,
+        Some(boss_protocol::ReviewSection::Ready)
+    );
+    assert_eq!(row(&model, &root).section, NavigatorSection::Ready);
+}
+
+#[test]
 fn requested_changes_need_attention_even_with_green_ci_and_a_mergeable_pr() {
     let db = WorkDb::open(temp_db_path("navigator-requested-changes")).unwrap();
     let product = make_revision_product(&db, "navigator-requested-changes");
@@ -1028,15 +1072,12 @@ fn navigator_ready_shares_the_kanban_ready_predicate() {
     assert_eq!(row(&model, &revising).section, NavigatorSection::Backlog);
     assert_eq!(projection(&model, &revision).root_task_id, revising);
 
-    // Unanswered operator questions stay in Review; Navigator keeps question attention.
-    assert_eq!(card(&model, &asked).review_section, Some(ReviewSection::Review));
+    // Both projections put unanswered owner questions in Needs Attention.
+    assert_eq!(card(&model, &asked).review_section, Some(ReviewSection::NeedsAttention));
     assert_eq!(row(&model, &asked).section, NavigatorSection::NeedsAttention);
     assert_eq!(
         actions(&model, &asked),
-        [
-            (NavigatorHumanAction::Question, asked.clone()),
-            (NavigatorHumanAction::Review, asked.clone())
-        ]
+        [(NavigatorHumanAction::Question, asked.clone())]
     );
 
     db.connect()

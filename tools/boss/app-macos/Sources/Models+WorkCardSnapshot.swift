@@ -201,9 +201,8 @@ struct WorkCardSnapshot: Equatable {
     let terminalTooltip: String
     let deferredScopeItems: [DeferredScopeAttention]
     let deferredScopeActionInFlightIDs: Set<String>
-    /// The inline question + Yes/No block. Non-nil for a Doing card whose task
-    /// is waiting on a Yes/No answer (`WorkTask.isAwaitingOperatorAnswer`), or
-    /// for a candidate-raise decision shown on the origin without parking it.
+    /// The inline question and answer controls for Review cards, including
+    /// coordinator-raised decisions whose task continues without a hold.
     let operatorQuestion: OperatorQuestionPresentation?
     /// Card fill / border / shadow chrome (see `KanbanBoardStyle`).
     let boardStyle: KanbanBoardStyle
@@ -351,15 +350,9 @@ struct WorkCardSnapshot: Equatable {
         let mergeQueueDetail: String? = inMerging ? task.mergeQueueDetail : nil
 
         // Gated on the effective column, not just the task: an optimistic
-        // drag out of Doing must not leave answer buttons on a card that has
-        // visibly left the Queued section.
+        // drag out of Review must not leave answer buttons in another lane.
         let operatorQuestion: OperatorQuestionPresentation? = {
-            guard let question = task.operatorQuestion else { return nil }
-            if task.isAwaitingOperatorAnswer {
-                guard column == .doing else { return nil }
-            } else if !task.showsOperatorQuestionWithoutHold {
-                return nil
-            }
+            guard column == .review, let question = task.operatorQuestion else { return nil }
             return OperatorQuestionPresentation(
                 question: question,
                 answerInFlight: context.operatorAnswerInFlight,

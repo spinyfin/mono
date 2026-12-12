@@ -609,7 +609,8 @@ fn attentions(task: &Task, runtime: Option<&TaskRuntime>, inputs: &Inputs) -> Ve
         return Vec::new();
     }
     let mut attentions = Vec::new();
-    if let Some(question) = &task.operator_question {
+    if super::review_section::has_open_owner_question(task) {
+        let question = task.operator_question.as_ref().expect("open owner question");
         attentions.push(nav::Attention {
             id: question.id.clone(),
             kind: nav::HumanAction::Question,
@@ -695,7 +696,7 @@ fn review_attention(root: &Task) -> Option<nav::Attention> {
             .merge_intent
             .as_ref()
             .is_some_and(|intent| intent.status == MERGE_INTENT_NEEDS_REVIEW);
-    let owner_review = root.review_section == Some(ReviewSection::Review) || needs_merge_review;
+    let owner_review = needs_merge_review;
     if !owner_review && root.review_section != Some(ReviewSection::Ready) {
         return None;
     }

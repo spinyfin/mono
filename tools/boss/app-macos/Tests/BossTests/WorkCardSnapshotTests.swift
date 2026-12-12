@@ -733,10 +733,11 @@ final class WorkCardSnapshotTests: XCTestCase {
             ),
             Case(
                 name: "operatorQuestion",
-                context: doing,
+                context: review,
                 base: {
                     var t = Self.makeTask(id: "task_1", status: "blocked")
                     t.blockedReason = "awaiting_operator_answer"
+                    t.reviewSection = .needsAttention
                     t.operatorQuestion = OperatorQuestion(
                         id: "oq_1", text: "Approve the bypass?", answerType: .yesNo,
                         explanation: "why", askedAt: "1791158400", executionID: "exec_1"

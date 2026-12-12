@@ -212,9 +212,8 @@ extension WorkTask {
     func navigatorSection(column: WorkBoardColumnKey, doingMembership: [String: DoingSection]) -> NavigatorSection {
         switch column {
         case .backlog: return .backlog
-        case .review: return .ready
-        case .doing:
-            return isInDoingAttentionSection(membership: doingMembership) ? .needsAttention : .working
+        case .review: return reviewSection == .needsAttention ? .needsAttention : .ready
+        case .doing: return .working
         case .done: return isInMergingSection ? .merging : .landed
         }
     }

@@ -47,7 +47,7 @@ extension ChatViewModel {
         )
     }
 
-    /// Build Doing's Needs Attention section: cards parked on an operator
+    /// Build Review's Needs Attention section: cards awaiting an operator
     /// Yes/No (or multiple-choice) answer. The dispatcher never picks these up,
     /// so they are not part of the queue. Oldest question first (`askedAt`
     /// ascending; missing or unparseable timestamps last, ties by id). Returns
@@ -56,7 +56,7 @@ extension ChatViewModel {
         guard !items.isEmpty else { return nil }
         let sorted = items.sorted(by: needsAttentionSort)
         return WorkBoardSection(
-            id: "doing-needs-attention",
+            id: "review-needs_attention",
             title: "Needs Attention",
             items: sorted,
             isCollapsible: true,
@@ -117,6 +117,7 @@ extension ChatViewModel {
         let grouped = Dictionary(grouping: items) { $0.reviewSection ?? .pending }
         return ReviewSection.allCases.compactMap { section in
             guard let sectionItems = grouped[section], !sectionItems.isEmpty else { return nil }
+            if section == .needsAttention { return needsAttentionSection(items: sectionItems) }
             return WorkBoardSection(
                 id: "review-\(section.rawValue)",
                 title: section.title,
