@@ -705,6 +705,7 @@ fn classify_queued(
         .map(|card| card.task.id.as_str())
         .collect();
     let remintable = abandoned_never_started_among(conn, &abandoned)?;
+    let cap_full = !crate::dispatch_admission::interactive_admission_slots_available(conn)?;
     let (mut revisions, mut unowned) = (Vec::new(), Vec::new());
     for card in cards {
         let task = card.task;
@@ -750,7 +751,7 @@ fn classify_queued(
                     DISPATCH_WAIT_REASON_AWAITING_PARENT_PR
                 } else if remintable.contains(&task.id) {
                     DISPATCH_WAIT_REASON_AWAITING_DISPATCH
-                } else if overflow_held(conn, task).unwrap_or(false) {
+                } else if mint_held_by_cap(cap_full, task) {
                     DISPATCH_WAIT_REASON_INTERACTIVE_CAP
                 } else {
                     DISPATCH_WAIT_REASON_UNCLASSIFIED
@@ -769,7 +770,7 @@ fn classify_queued(
                     DISPATCH_WAIT_REASON_REPO_UNRESOLVED
                 } else if remintable.contains(&task.id) {
                     DISPATCH_WAIT_REASON_AWAITING_DISPATCH
-                } else if overflow_held(conn, task).unwrap_or(false) {
+                } else if mint_held_by_cap(cap_full, task) {
                     DISPATCH_WAIT_REASON_INTERACTIVE_CAP
                 } else {
                     DISPATCH_WAIT_REASON_UNCLASSIFIED
@@ -780,13 +781,9 @@ fn classify_queued(
     Ok(())
 }
 
-/// True when this eligible card has no execution because the interactive
-/// mint budget is full. Distinct from unclassified absence: the reconciler
-/// would have minted one if a slot were free.
-fn overflow_held(conn: &Connection, task: &Task) -> Result<bool> {
-    let kind = execution_kind_for_work_item(conn, &task.id)?;
-    crate::dispatch_admission::automatic_ready_admission_available(conn, &task.id, &kind, None)
-        .map(|available| !available)
+/// Cap-full leftover cards that automatic reconcile would skip minting.
+fn mint_held_by_cap(cap_full: bool, task: &Task) -> bool {
+    cap_full && task.source_automation_id.is_none() && task.priority != crate::critical_priority::PRIORITY_CRITICAL
 }
 
 /// An `active` item with no run pending or live. The orphan sweep is what

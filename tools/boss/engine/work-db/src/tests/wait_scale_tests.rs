@@ -144,7 +144,7 @@ UPDATE tasks SET priority = 'critical' WHERE id = 'task_ws06469';
 /// What [`VARIANTS_SQL`] makes of the rows it touches, with dispatch running.
 const VARIANT_REASONS: &[(&str, &str)] = &[
     ("task_wc00230", "repo_unresolved"),
-    ("task_wc00231", "unclassified"),
+    ("task_wc00231", "interactive_concurrency_cap"),
     ("task_ws00010", "awaiting_merge"),
     ("task_ws00020", "awaiting_merge"),
     ("task_ws03960", "parked"),
@@ -152,7 +152,7 @@ const VARIANT_REASONS: &[(&str, &str)] = &[
     ("task_ws03962", "parked"),
     ("task_ws03963", "parked"),
     ("task_ws03978", "(none)"),
-    ("task_ws03987", "unclassified"),
+    ("task_ws03987", "interactive_concurrency_cap"),
     ("task_ws04024", "deliberate_park"),
     ("task_ws04027", "awaiting_review"),
     ("task_ws04032", "deliberate_park"),
@@ -203,7 +203,7 @@ fn every_item_keeps_the_reason_the_per_item_rules_gave_it() {
             ("review_batch", 8),
             ("review_complete", 26),
             ("run_ended", 12),
-            ("unclassified", 11),
+            ("interactive_concurrency_cap", 11),
         ]),
         "the plain seed"
     );
@@ -231,7 +231,8 @@ fn every_item_keeps_the_reason_the_per_item_rules_gave_it() {
         ("review_reservation", 2),
         ("revision_pending", 2),
         ("run_ended", 12),
-        ("unclassified", 15),
+        ("interactive_concurrency_cap", 13),
+        ("unclassified", 2),
     ]);
     for (label, pause, paused, critical) in [
         ("dispatch running", None, 0, "awaiting_redispatch"),
@@ -333,7 +334,7 @@ fn classification_statements_do_not_grow_with_the_cards_classified() {
     println!("wait-scale classify whole={whole:?}");
     println!("wait-scale classify half={half:?}");
     for (branch, whole, half, cards, bound) in [
-        ("queued", whole.queued, half.queued, 87, 5),
+        ("queued", whole.queued, half.queued, 87, 8),
         ("idle active", whole.idle_active, half.idle_active, 60, 11),
         ("review", whole.review, half.review, 130, 11),
     ] {
@@ -733,20 +734,20 @@ fn board_and_heartbeat_statements_on_the_seeded_board() {
             percentile(&mut annotation_ms, 50),
         );
         if product == PRODUCT {
-            // 277 cards with nothing pending are named with 28 statements
+            // 277 cards with nothing pending are named with 31 statements
             // (positioning-hold lookup, live review-due read, live family
-            // reviews, owner CI, and the focus-held review lookup for cards
-            // awaiting review); one card at a time they
-            // took 1,717.
+            // reviews, owner CI, the focus-held review lookup for cards
+            // awaiting review, and the occupancy/cap read that names overflow);
+            // one card at a time they took 1,717.
             assert_eq!(annotated, 277, "cards named on the seeded board");
-            assert_eq!(annotation_statements, 28, "statements to name {annotated} cards");
+            assert_eq!(annotation_statements, 31, "statements to name {annotated} cards");
             // The epoch read, three point queries plus the queued-display
             // predecessor lookup for each of the 60 cards waiting on a
             // dependency (never cached), and the annotation.
-            assert_eq!(statements, 1 + 240 + 28);
+            assert_eq!(statements, 1 + 240 + 31);
         } else {
-            // 30 cards, 13 statements; one card at a time it was 141.
-            assert_eq!((annotated, annotation_statements, statements), (30, 12, 13));
+            // 30 cards; one card at a time it was 141.
+            assert_eq!((annotated, annotation_statements, statements), (30, 15, 16));
         }
     }
 
@@ -767,15 +768,17 @@ fn board_and_heartbeat_statements_on_the_seeded_board() {
         cost.unscheduled_items,
         cost.classified,
     );
-    assert_eq!(unexplained, 11, "the seed's unclassified queued cards");
+    assert_eq!(unexplained, 0, "overflow queued cards name the interactive cap");
     // 88 pending executions are projected one by one. The 239 items with
-    // nothing pending are read with one statement and named with 28
+    // nothing pending are read with one statement and named with 31
     // (positioning-hold lookup, live review-due read, live family reviews,
-    // owner CI, focus-held review lookup), where one item at a time the whole pass ran
-    // 2,606 statements.
+    // owner CI, focus-held review lookup, occupancy/cap), where one item at a
+    // time the whole pass ran 2,606 statements.
     assert_eq!((cost.pending_executions, cost.unscheduled_items), (88, 239));
-    assert_eq!(cost.classified.statements(), 28, "{:?}", cost.classified);
-    assert!(cost.statements <= 300, "{} statements", cost.statements);
+    assert_eq!(cost.classified.statements(), 31, "{:?}", cost.classified);
+    // Occupancy plus cap (two statements) name overflow; the rest of the
+    // pass is the 88 per-execution projections and the unscheduled load.
+    assert_eq!(cost.statements, 302, "{} statements", cost.statements);
 }
 
 /// Board task-runtimes and queued-display refresh must not rebuild the whole

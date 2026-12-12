@@ -101,6 +101,13 @@ pub(crate) fn automatic_ready_admission_available(
     Ok(admitted_main_pool_count(conn)? < limit)
 }
 
+/// Whether the interactive mint budget still has a free slot. One pair of
+/// statements (the occupying-row count and the persisted cap), so a set-based
+/// wait classifier can name overflow cards without a per-item query.
+pub(crate) fn interactive_admission_slots_available(conn: &Connection) -> Result<bool> {
+    Ok(admitted_main_pool_count(conn)? < dispatch_concurrency_limit(conn)?)
+}
+
 /// Count the main-pool executions that currently occupy a worker slot or
 /// can take one on the next drain: claimed/running/waiting_human rows, and
 /// `ready` rows the drain would actually pick (in focus, not in backoff).
