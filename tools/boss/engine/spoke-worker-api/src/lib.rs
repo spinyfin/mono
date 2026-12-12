@@ -1884,7 +1884,6 @@ mod project_plan_submission_tests {
                         reason: "authoritative validation".into(),
                         result_json: b"{}".to_vec(),
                     })),
-                    ..Default::default()
                 })
                 .unwrap();
             let result = tokio::time::timeout(std::time::Duration::from_secs(3), submit)
