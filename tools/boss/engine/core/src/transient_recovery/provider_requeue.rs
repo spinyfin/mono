@@ -11,7 +11,31 @@ pub(super) async fn requeue(
     now_epoch_secs: i64,
     outcome: &mut TransientRecoveryOutcome,
     occupancy: Option<&dyn WorkspaceOccupancy>,
-    already_observed: bool,
+) {
+    requeue_inner::<false>(cx, execution, driver_name, signal, now_epoch_secs, outcome, occupancy).await;
+}
+
+/// Same as [`requeue`], but the live refusal already counted this stall.
+pub(super) async fn requeue_already_observed(
+    cx: &RecoveryContext<'_>,
+    execution: &WorkExecution,
+    driver_name: &str,
+    signal: &ProviderLimitSignal,
+    now_epoch_secs: i64,
+    outcome: &mut TransientRecoveryOutcome,
+    occupancy: Option<&dyn WorkspaceOccupancy>,
+) {
+    requeue_inner::<true>(cx, execution, driver_name, signal, now_epoch_secs, outcome, occupancy).await;
+}
+
+async fn requeue_inner<const ALREADY_OBSERVED: bool>(
+    cx: &RecoveryContext<'_>,
+    execution: &WorkExecution,
+    driver_name: &str,
+    signal: &ProviderLimitSignal,
+    now_epoch_secs: i64,
+    outcome: &mut TransientRecoveryOutcome,
+    occupancy: Option<&dyn WorkspaceOccupancy>,
 ) {
     let execution_id = &execution.id;
     let RecoveryContext {
@@ -37,7 +61,7 @@ pub(super) async fn requeue(
         "Requeued after {driver_name} provider limit: {}",
         crate::driver::format_quota_terminal_detail(driver_name, signal)
     );
-    let requeue = if already_observed {
+    let requeue = if ALREADY_OBSERVED {
         work_db.requeue_provider_limit_already_observed(execution_id, driver_name, signal, now_epoch_secs, &reason)
     } else {
         work_db.requeue_provider_limit(execution_id, driver_name, signal, now_epoch_secs, &reason)

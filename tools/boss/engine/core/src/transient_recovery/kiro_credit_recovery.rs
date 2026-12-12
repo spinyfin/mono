@@ -218,7 +218,7 @@ pub(super) async fn recover(
         reset_epoch_s: recovery.requeue_at.map(|started| started + BACKOFF_SECS),
         retry_after_secs: None,
     };
-    super::provider_requeue::requeue(cx, execution, "kiro", &signal, now, outcome, occupancy, true).await;
+    super::provider_requeue::requeue_already_observed(cx, execution, "kiro", &signal, now, outcome, occupancy).await;
     if cx.work_db.get_execution(&execution.id)?.status.is_terminal() {
         cx.work_db.delete_metadata(&key)?;
     }
