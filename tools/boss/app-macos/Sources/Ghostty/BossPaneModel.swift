@@ -436,7 +436,7 @@ private let bossFilingGuidanceDirect = """
     3. File with `boss shake ./shake-draft.md`.
     """
 
-private func bossSystemPrompt(directDeveloperMode: Bool) -> String {
+func bossSystemPrompt(directDeveloperMode: Bool) -> String {
     let classification = CoordinatorClassificationRules.text
     return """
     # The Boss
