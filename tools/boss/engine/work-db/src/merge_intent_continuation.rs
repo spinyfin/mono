@@ -454,7 +454,7 @@ impl WorkDb {
         Ok(conn.execute(
             "UPDATE merge_intents SET reason = NULL,
                  detail = 'Merge requested: waiting for automatic repairs'
-             WHERE id = ?1 AND status = 'active' AND reason = 'waiting_for_checks'",
+             WHERE id = ?1 AND status = 'active' AND reason IN ('waiting_for_checks', 'waiting_for_branch_update', 'updating_branch', 'branch_update_ci')",
             [intent_id],
         )? > 0)
     }

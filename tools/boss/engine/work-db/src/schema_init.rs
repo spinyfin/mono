@@ -1780,6 +1780,7 @@ mod floor_tests {
         for (_, apply) in steps {
             apply(&expected);
         }
+        super::super::merge_branch_updates::migrate(&expected).unwrap();
         // Matching WorkDb::init: the views registry entry is a no-op so later
         // table rebuilds cannot fail while the views exist. Recreate them after
         // every schema step.

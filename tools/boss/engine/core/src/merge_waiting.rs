@@ -93,7 +93,10 @@ async fn resume(
     let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
         return Ok(ResumeOutcome::Unchanged);
     };
-    if intent.reason.as_deref() != Some("waiting_for_checks") {
+    if !matches!(
+        intent.reason.as_deref(),
+        Some("waiting_for_checks" | "waiting_for_branch_update" | "branch_update_ci")
+    ) {
         return Ok(ResumeOutcome::Unchanged);
     }
     if db.is_parked_or_assume_not(&candidate.work_item_id, "continue waiting merge") {

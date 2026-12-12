@@ -896,6 +896,7 @@ mod list_filter;
 pub mod lock_stats;
 mod mappers;
 mod merge_blocking;
+mod merge_branch_updates;
 pub mod merge_conflict_handoff;
 mod merge_conflict_merging;
 pub mod merge_evidence;

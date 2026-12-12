@@ -77,6 +77,13 @@ fn blocked() -> Vec<Step> {
 }
 
 #[tokio::test]
+async fn behind_request_is_held_even_without_github_auto_merge() {
+    let error = run(vec![Step::Probe("BEHIND")]).await.unwrap_err();
+    assert!(error.is::<WaitingForBranchUpdate>());
+    assert_eq!(waiting_head(&error), Some("head"));
+}
+
+#[tokio::test]
 async fn disabled_auto_merge_waits_only_for_observed_pending_checks() {
     let mut steps = blocked();
     steps.extend([Step::Probe("BLOCKED"), Step::Checks("pending")]);
