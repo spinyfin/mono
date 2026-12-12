@@ -115,16 +115,19 @@ enum BossWorkSearchCapture {
     static func verifyToolbar(_ window: NSWindow, mode: NavigationMode) {
         let identifiers = window.toolbar?.items.map(\.itemIdentifier.rawValue) ?? []
         let toggles = identifiers.filter { $0.contains("boss.sidebarToggle") }
-        precondition(toggles.count == 1,
+        let expectedToggles = mode.hasNavigator ? 1 : 0
+        precondition(toggles.count == expectedToggles,
                      "Unexpected sidebar toggle count on \(mode): \(identifiers)")
         precondition(!identifiers.contains("com.apple.SwiftUI.navigationSplitView.toggleSidebar"),
                      "Automatic duplicate sidebar toggle remains")
-        let items = window.toolbar!.items
-        let toggleIndex = items.firstIndex { $0.itemIdentifier.rawValue.contains("boss.sidebarToggle") }!
-        precondition(items[..<toggleIndex].allSatisfy {
-            $0.itemIdentifier == .space || $0.itemIdentifier == .flexibleSpace
-                || $0.itemIdentifier.rawValue.contains("trackingSeparator")
-        }, "Sidebar toggle must be the first toolbar control: \(identifiers)")
+        if mode.hasNavigator {
+            let items = window.toolbar!.items
+            let toggleIndex = items.firstIndex { $0.itemIdentifier.rawValue.contains("boss.sidebarToggle") }!
+            precondition(items[..<toggleIndex].allSatisfy {
+                $0.itemIdentifier == .space || $0.itemIdentifier == .flexibleSpace
+                    || $0.itemIdentifier.rawValue.contains("trackingSeparator")
+            }, "Sidebar toggle must be the first toolbar control: \(identifiers)")
+        }
         precondition(identifiers.contains("com.apple.SwiftUI.search") == (mode == .work),
                      "Work search must appear only on Work")
         fputs("Verified \(mode) toolbar: \(toggles.count) sidebar toggles; search \(mode == .work)\n", stderr)

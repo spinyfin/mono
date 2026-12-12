@@ -86,6 +86,35 @@ final class AutomationsSidebarToggleTests: XCTestCase {
         }
     }
 
+    func testAgentsCollapsesWorkSplitWithoutMutatingWorkSidebarState() {
+        withDefaults { defaults in
+            let model = model(defaults)
+            model.isWorkSidebarHidden = false
+            model.setNavigationMode(.work, refreshWorkOnEntry: false)
+            XCTAssertEqual(model.workColumnVisibility.wrappedValue, .all)
+
+            model.setNavigationMode(.agents, refreshWorkOnEntry: false)
+            XCTAssertEqual(model.workColumnVisibility.wrappedValue, .detailOnly)
+            XCTAssertFalse(model.isWorkSidebarHidden)
+
+            model.toggleCurrentSidebar()
+            XCTAssertFalse(model.isWorkSidebarHidden)
+            XCTAssertEqual(model.workColumnVisibility.wrappedValue, .detailOnly)
+
+            model.setNavigationMode(.work, refreshWorkOnEntry: false)
+            XCTAssertEqual(model.workColumnVisibility.wrappedValue, .all)
+            XCTAssertFalse(model.isWorkSidebarHidden)
+
+            model.isWorkSidebarHidden = true
+            model.setNavigationMode(.agents, refreshWorkOnEntry: false)
+            XCTAssertEqual(model.workColumnVisibility.wrappedValue, .detailOnly)
+            XCTAssertTrue(model.isWorkSidebarHidden)
+            model.setNavigationMode(.work, refreshWorkOnEntry: false)
+            XCTAssertEqual(model.workColumnVisibility.wrappedValue, .detailOnly)
+            XCTAssertTrue(model.isWorkSidebarHidden)
+        }
+    }
+
     func testAutomationsSidebarVisibilitySurvivesRelaunch() {
         let name = "automations-sidebar-relaunch.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: name)!

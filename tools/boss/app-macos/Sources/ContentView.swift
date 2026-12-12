@@ -260,12 +260,14 @@ private struct WindowContentView: View, @MainActor Equatable {
             model.startIfNeeded()
         }
         .toolbar {
-            ToolbarItem(id: "boss.sidebarToggle", placement: .navigation) {
-                SidebarToolbarButton(
-                    isEnabled: model.navigationMode != .agents,
-                    action: model.toggleCurrentSidebar
-                )
-                .frame(width: 32, height: 28)
+            if model.navigationMode.hasNavigator {
+                ToolbarItem(id: "boss.sidebarToggle", placement: .navigation) {
+                    SidebarToolbarButton(
+                        isEnabled: true,
+                        action: model.toggleCurrentSidebar
+                    )
+                    .frame(width: 32, height: 28)
+                }
             }
             if WorkSwitcherToolbar.isVisible(model: model) {
                 ToolbarItem(placement: .navigation) { WorkSwitcherToolbar(model: model) }

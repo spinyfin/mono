@@ -38,7 +38,9 @@ extension ChatViewModel {
     }
 
     /// Each page owns its visibility; the window toolbar routes to the active page.
+    /// Tabs without a navigator (`NavigationMode.hasNavigator`) are a no-op.
     func toggleCurrentSidebar() {
+        guard navigationMode.hasNavigator else { return }
         switch navigationMode {
         case .work: isWorkSidebarHidden.toggle()
         case .automations: isAutomationsSidebarHidden.toggle()
@@ -50,7 +52,14 @@ extension ChatViewModel {
 
     var workColumnVisibility: Binding<NavigationSplitViewVisibility> {
         Binding(
-            get: { self.isWorkSidebarHidden ? .detailOnly : .all },
+            get: {
+                // Collapse the mounted Work split when the selected tab has
+                // no navigator so the titlebar does not keep a blank sidebar
+                // segment. `isWorkSidebarHidden` is left alone so returning
+                // to Work restores the previous expanded/collapsed state.
+                if !self.navigationMode.hasNavigator { return .detailOnly }
+                return self.isWorkSidebarHidden ? .detailOnly : .all
+            },
             set: { if self.navigationMode == .work { self.isWorkSidebarHidden = $0 == .detailOnly } }
         )
     }
