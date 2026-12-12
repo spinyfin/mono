@@ -2,6 +2,7 @@
 //! Shared imports for wire submodules (requests, events, etc.); prune names no submodule uses.
 pub(super) use crate::BoardRefusalAction;
 pub(super) use crate::BoardRefusalCode;
+pub(super) use crate::boothby::BoothbyActInput;
 pub(super) use crate::dispatch_focus::DispatchFocusAction;
 pub(super) use crate::dispatch_focus::DispatchFocusState;
 pub(super) use crate::engine_app::EngineToAppRequest;
@@ -115,4 +116,3 @@ pub(super) use crate::types::WorkRun;
 pub(super) use crate::types::WorkerContextBundle;
 pub(super) use crate::types::WorkerProposal;
 pub(super) use crate::types::WorkerTierDenial;
-pub(super) use crate::boothby::BoothbyActInput;

@@ -132,8 +132,8 @@ rust_test(
     shard_count = 8,
     visibility = ["//tools/boss/engine/core:__pkg__"],
     deps = TEST_DEPS + [
-        "//tools/boss/engine/coordinator-chat:mock_host",
         "//tools/boss/engine/boothby-executor:boothby_executor_test_support",
+        "//tools/boss/engine/coordinator-chat:mock_host",
         "//tools/boss/engine/core:runtime_test_support",
         "//tools/boss/engine/prose-vocabulary",
         "//tools/boss/engine/recovery-fixtures",
