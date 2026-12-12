@@ -264,7 +264,7 @@ fn non_writing_kinds_deny_shell_mediated_writes_on_allowed_prefixes() {
             c.is_standard_worker = false;
             c.is_reviewer = kind == WorkerKind::Reviewer;
         });
-        for command in [
+        let commands = [
             "gh pr view 1 --repo spinyfin/mono > ./out.txt",
             "gh pr view 1 --repo spinyfin/mono >> ./out.txt",
             "gh pr view 1 --repo spinyfin/mono >| ./out.txt",
@@ -277,8 +277,14 @@ fn non_writing_kinds_deny_shell_mediated_writes_on_allowed_prefixes() {
             "sed -n 'w out' f",
             "find . -fprint out",
             "sort -o out f",
-        ] {
-            let (body, stderr) = authorize_tools(&fx, command);
+        ];
+        let payloads: Vec<_> = commands.iter().map(|command| run_command_payload(command)).collect();
+        let results = authorize_batch(
+            &fx.process_home,
+            &payloads,
+            &[("BOSS_BIN", BOSS_BIN), ("CUBE_BIN", CUBE_BIN)],
+        );
+        for (command, (_, body, stderr)) in commands.into_iter().zip(results) {
             assert_eq!(decision(&body), "deny", "{kind:?} {command}: {body} {stderr}");
         }
     }
@@ -296,13 +302,19 @@ fn non_writing_kinds_deny_shell_mediated_writes_on_allowed_prefixes() {
         fx.install_with(kind, |c| {
             c.is_standard_worker = false;
         });
-        for (command, expected) in [
+        let cases = [
             ("gh pr view 1 --repo spinyfin/mono 2>&1", gh),
             ("gh pr view 1 > /dev/null", gh),
             ("\"$BOSS_BIN\" pr status", boss),
             ("sed -n '1,5p' f", sed),
-        ] {
-            let (body, stderr) = authorize_tools(&fx, command);
+        ];
+        let payloads: Vec<_> = cases.iter().map(|(command, _)| run_command_payload(command)).collect();
+        let results = authorize_batch(
+            &fx.process_home,
+            &payloads,
+            &[("BOSS_BIN", BOSS_BIN), ("CUBE_BIN", CUBE_BIN)],
+        );
+        for ((command, expected), (_, body, stderr)) in cases.into_iter().zip(results) {
             assert_eq!(decision(&body), expected, "{kind:?} {command}: {body} {stderr}");
         }
     }

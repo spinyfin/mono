@@ -15,6 +15,28 @@ use super::profile::{KIRO_SHELL_GUARD_DEADLINE_SECS, parse_and_validate_agent_pr
 use super::tests::KiroTestFixture;
 use crate::{AgentDriver, WorkerKind};
 
+const TEST_GUARD_DEADLINE_SECS: u64 = 5;
+
+fn deadline_command(control_dir: &Path, input: &crate::PermissionInput) -> String {
+    // Load the installed, attested adapter unchanged, then shorten only the
+    // parent supervisor's deadline. Its child still executes the real guard
+    // chain, and the normal installed-hook test uses production timing.
+    let harness = format!(
+        "import runpy, sys\npath = sys.argv.pop(1)\nsys.argv[0] = path\n\
+         main = runpy.run_path(path)['main']\n\
+         main.__globals__['KIRO_SHELL_GUARD_DEADLINE_SECS'] = {TEST_GUARD_DEADLINE_SECS}\n\
+         main()\n"
+    );
+    let command = super::permissions::pre_tool_use_deny_only_command(control_dir, input);
+    let invocation = "python3 -I ";
+    assert_eq!(command.matches(invocation).count(), 1, "{command}");
+    command.replacen(
+        invocation,
+        &format!("python3 -I -c {} ", boss_ssh_transport::shell_quote(&harness)),
+        1,
+    )
+}
+
 fn invoke(command: &str, workspace: &Path, shell: &str) -> Output {
     let payload = json!({
         "session_id": "shell-guard-test", "hook_event_name": "PreToolUse",
@@ -135,7 +157,7 @@ async fn shell_guard_deadline_denies_a_stalled_policy_guard() {
         ),
     )
     .unwrap();
-    let command = super::permissions::pre_tool_use_deny_only_command(&runtime.control_dir, &input);
+    let command = deadline_command(&runtime.control_dir, &input);
     let result = invoke(&command, &fx.workspace, "pwd");
     assert_eq!(result.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&result.stderr).contains("DENY"));
@@ -178,7 +200,7 @@ async fn shell_guard_deadline_denies_when_detached_descendant_retains_output_pip
         "import os, time\nfrom pathlib import Path\nif os.fork() == 0:\n    os.setsid()\n    Path({}).write_text(str(os.getpid()))\n    time.sleep(60)\nelse:\n    time.sleep(60)\n",
         serde_json::to_string(&pid_file).unwrap(),
     )).unwrap();
-    let command = super::permissions::pre_tool_use_deny_only_command(&runtime.control_dir, &input);
+    let command = deadline_command(&runtime.control_dir, &input);
     let started = Instant::now();
     let result = invoke(&command, &fx.workspace, "pwd");
     let elapsed = started.elapsed();
@@ -193,6 +215,6 @@ async fn shell_guard_deadline_denies_when_detached_descendant_retains_output_pip
         .unwrap();
     assert_eq!(result.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&result.stderr).contains("DENY"));
-    assert!(elapsed >= Duration::from_secs(KIRO_SHELL_GUARD_DEADLINE_SECS));
-    assert!(elapsed < Duration::from_secs(KIRO_SHELL_GUARD_DEADLINE_SECS + 10));
+    assert!(elapsed >= Duration::from_secs(TEST_GUARD_DEADLINE_SECS));
+    assert!(elapsed < Duration::from_secs(TEST_GUARD_DEADLINE_SECS + 10));
 }

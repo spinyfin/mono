@@ -1,7 +1,7 @@
 //! Commands are only JSON input to decision hooks; none are executed.
 use crate::{AgentDriver, ClaudeDriver, ToolUseInterceptionConfig};
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 pub(crate) fn denied() -> Vec<String> {
     let mut commands = [
@@ -383,55 +383,25 @@ fn claude_launch_guard_script() -> tempfile::NamedTempFile {
     script
 }
 
-/// One interpreter for the whole matrix. Spawning python3 per command blew
-/// the small-test 60s shard budget once the deny list grew past ~180 cases.
-const BATCH_RUNNER: &str = r#"
-import json, sys, io, contextlib
-script = open(sys.argv[1]).read()
-results = []
-for cmd in json.load(sys.stdin):
-    buf = io.StringIO()
-    fake_in = io.StringIO(json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}}))
-    with contextlib.redirect_stdout(buf):
-        old = sys.stdin
-        sys.stdin = fake_in
-        try:
-            exec(compile(script, "guard.py", "exec"), {"__name__": "__main__"})
-        except SystemExit:
-            pass
-        finally:
-            sys.stdin = old
-    results.append(json.loads(buf.getvalue()))
-print(json.dumps(results))
-"#;
-
 fn claude_guard_decisions(script: &std::path::Path, commands: &[String]) -> Vec<serde_json::Value> {
-    let mut child = Command::new("python3")
-        // Hook decisions only: these named tools are never executed.
-        .env("BOSS_BIN", "/worker/bin/boss")
-        .env("CUBE_BIN", "/worker/bin/cube")
-        .arg("-c")
-        .arg(BATCH_RUNNER)
-        .arg(script)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(serde_json::to_string(commands).unwrap().as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "batch runner failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).unwrap()
+    let payloads: Vec<_> = commands
+        .iter()
+        .map(|command| serde_json::json!({"tool_name": "Bash", "tool_input": {"command": command}}))
+        .collect();
+    crate::test_support::python_batch::run(
+        Command::new("python3")
+            // Hook decisions only: these named tools are never executed.
+            .env("BOSS_BIN", "/worker/bin/boss")
+            .env("CUBE_BIN", "/worker/bin/cube"),
+        script,
+        &payloads,
+    )
+    .into_iter()
+    .map(|(status, stdout, stderr)| {
+        assert_eq!(status, 0, "{stderr}");
+        serde_json::from_str(&stdout).unwrap()
+    })
+    .collect()
 }
 
 #[test]

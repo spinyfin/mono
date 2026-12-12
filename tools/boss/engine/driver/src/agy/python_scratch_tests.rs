@@ -65,6 +65,7 @@ fn both_forms(fx: &Fixture, body: &str) {
 fn a_body_that_moves_a_prepared_link_into_scratch_is_denied() {
     let p = prepared("run-py-move", false);
     let s = &p.scratch;
+    let mut commands = Vec::new();
     for (source, name, tail) in [(&p.planted[0], "up", "/state.db"), (&p.planted[1], "hooks.json", "")] {
         let dest = format!("{s}/{name}");
         let read = format!("print(open(\"{dest}{tail}\").read())");
@@ -94,13 +95,23 @@ fn a_body_that_moves_a_prepared_link_into_scratch_is_denied() {
             format!("import os; vars(os)[\"rename\"](\"{source}\", \"{dest}\")"),
             format!("import tarfile; tarfile.open(\"/tmp/x.tar\").extractall(\"{s}\")"),
         ] {
-            both_forms(&p.fx, &format!("{mover}; {read}"));
+            let body = format!("{mover}; {read}");
+            assert!(!body.contains('\''), "{body}");
+            commands.push(format!("python3 -c '{body}'"));
+            commands.push(format!("python3 - <<'PY'\n{body}\nPY"));
             // Two bodies in one command: neither is trusted with scratch.
             if mover.contains("os.rename(") || mover.contains("m(") {
-                deny(&p.fx, &format!("python3 -c '{mover}'; python3 -c '{read}'"));
-                deny(&p.fx, &format!("python3 -c '{mover}' && python3 - <<'PY'\n{read}\nPY"));
+                commands.push(format!("python3 -c '{mover}'; python3 -c '{read}'"));
+                commands.push(format!("python3 -c '{mover}' && python3 - <<'PY'\n{read}\nPY"));
             }
         }
+    }
+    let payloads: Vec<_> = commands
+        .iter()
+        .map(|command| command_in(&p.fx, Some(CONVERSATION), command))
+        .collect();
+    for (command, (_, body, stderr)) in commands.iter().zip(authorize_batch(&p.fx.process_home, &payloads, &[])) {
+        assert_eq!(decision(&body), "deny", "{command}: {body} {stderr}");
     }
 }
 
