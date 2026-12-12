@@ -674,8 +674,8 @@ fn duration_window_from_sql(
 }
 
 /// Family ledgers this large already spend the comparison's remaining VM
-/// budget on the recorded-key duration seek. Key-less member seeks and the
-/// off-stage COUNT run only for smaller ledgers.
+/// budget on the recorded-key duration seek. Key-less member seeks run only
+/// for smaller ledgers; recorded-key off-stage counts remain available at any size.
 const DURATION_LEDGER_DETAIL_MAX_FAMILIES: usize = 256;
 
 #[derive(bon::Builder)]
@@ -795,15 +795,25 @@ fn duration_family_member_ids(conn: &Connection, family_roots: &[&str]) -> Resul
 }
 
 fn duration_off_stage_count_sql(stage_predicate: &str) -> String {
+    let task_join = if stage_predicate.contains(" t.") {
+        "LEFT JOIN tasks t ON t.id = we.work_item_id"
+    } else {
+        ""
+    };
+    let member_join = if stage_predicate.contains(" m.") {
+        "LEFT JOIN pr_review_batch_members m ON m.execution_id = we.id"
+    } else {
+        ""
+    };
     format!(
         "SELECT COUNT(*)
          FROM work_executions we
-         LEFT JOIN tasks t ON t.id = we.work_item_id
-         LEFT JOIN pr_review_batch_members m ON m.execution_id = we.id
+         {task_join}
+         {member_join}
          WHERE CAST(COALESCE(we.started_at, we.created_at) AS INTEGER) >= ?1
            AND CAST(COALESCE(we.started_at, we.created_at) AS INTEGER) < ?2
            AND json_extract(we.experiment_arms, ?3) IS NOT NULL
-           AND NOT ({stage_predicate})"
+           AND NOT COALESCE(({stage_predicate}), 0)"
     )
 }
 
@@ -1204,7 +1214,7 @@ impl WorkDb {
                 }
                 executions
             };
-            off_stage_executions = if include_member_arm {
+            off_stage_executions = if restrict_families {
                 if let Some(predicate) = primary_stage.and_then(duration_stage_predicate_sql) {
                     tx.query_row(
                         &duration_off_stage_count_sql(&predicate),
@@ -2271,3 +2281,15 @@ mod run_history_tests;
 #[cfg(test)]
 #[path = "cost_report_db_tests.rs"]
 mod tests;
+
+impl WorkDb {
+    /// Duration membership is independent of the family's opening date: an old
+    /// family can launch a key-less child inside any execution-start window.
+    pub fn duration_ledger_family_roots(&self) -> Result<Vec<String>> {
+        let conn = self.connect()?;
+        conn.prepare("SELECT work_item_id FROM pr_family_outcomes ORDER BY work_item_id")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(Into::into)
+    }
+}
