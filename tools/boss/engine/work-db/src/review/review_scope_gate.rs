@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use super::*;
+use crate::*;
 use boss_pr_review::{ConsolidatedFinding, DroppedScopeFinding, ReviewOrigin, parse_revision_findings};
 use boss_protocol::{
     CreateRevisionInput, ExecutionStatus, OperatorAnswerType, OperatorChoiceItem, OperatorQuestion,
@@ -782,7 +782,7 @@ fn insert_scope_question(
             now,
         ],
     )?;
-    super::finding_decision::enqueue(conn, &question_id, question)?;
+    crate::finding_decision::enqueue(conn, &question_id, question)?;
     Ok(preserved)
 }
 

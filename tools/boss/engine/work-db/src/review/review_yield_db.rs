@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 
-use super::*;
+use crate::*;
 use boss_pr_review::{
     RemediationKind, YieldBatch, YieldMember, YieldRemediation, YieldVerdict, findings_from_report_payload,
     findings_from_verdict_payload,
@@ -49,7 +49,7 @@ const IN_WINDOW: &str = "CAST(b.created_at AS INTEGER) >= ?1 AND CAST(b.created_
 /// merge from before that journal existed reads as not merged.
 fn batches_sql() -> String {
     let pre_merge = ReviewBatchPhase::PreMerge.as_str();
-    let stale_head = super::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD;
+    let stale_head = crate::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD;
     let revision = TaskKind::Revision.as_str();
     format!(
         "SELECT b.id, b.phase, b.classification_json,

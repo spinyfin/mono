@@ -1,6 +1,6 @@
 //! Eligibility shared by review recovery and its board projection.
-use super::review_batches::{MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS, NO_BATCH_MEMBER_STARTED};
-use super::*;
+use crate::review_batches::{MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS, NO_BATCH_MEMBER_STARTED};
+use crate::*;
 use boss_protocol::{ReviewBatch, ReviewBatchPhase, ReviewBatchStatus};
 
 /// Whether a failed pre-merge batch may be replaced at the same target: it
@@ -11,8 +11,8 @@ use boss_protocol::{ReviewBatch, ReviewBatchPhase, ReviewBatchStatus};
 /// fail pre-start during an outage; recovery (`automatic = false`) is bounded
 /// by the sweep's churn guard instead. A `completed` batch is a terminal
 /// decision and needs an explicit review start. The SQL twin is
-/// [`super::review_batches::pre_merge_review_needs_readmission_sql`].
-pub(super) fn failed_batch_is_remintable_in(
+/// [`crate::review_batches::pre_merge_review_needs_readmission_sql`].
+pub(crate) fn failed_batch_is_remintable_in(
     conn: &rusqlite::Connection,
     batch: &ReviewBatch,
     automatic: bool,
@@ -42,7 +42,7 @@ pub(super) fn failed_batch_is_remintable_in(
     let settled: Option<()> = conn
         .query_row(
             "SELECT 1 FROM pr_review_verdicts WHERE batch_id = ?1 AND gate_outcome != ?2 LIMIT 1",
-            params![batch.id, super::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD],
+            params![batch.id, crate::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD],
             |_| Ok(()),
         )
         .optional()?;
@@ -50,7 +50,7 @@ pub(super) fn failed_batch_is_remintable_in(
 }
 
 /// Stamped pre-start failures are owed recovery regardless of generation cap.
-pub(super) fn dispatch_failed_review_due_sql(root: &str) -> String {
+pub(crate) fn dispatch_failed_review_due_sql(root: &str) -> String {
     format!(
         "EXISTS(SELECT 1 FROM tasks recovery_root JOIN pr_review_batches b ON b.cycle_root_id = recovery_root.id
         WHERE recovery_root.id = {root} AND recovery_root.dispatch_failed_reason IS NOT NULL
@@ -67,7 +67,7 @@ pub(super) fn dispatch_failed_review_due_sql(root: &str) -> String {
 /// Selected guide attempt that failed before start, is still the newest epoch,
 /// and has no version at the comparison head. `extra_and` is interpolated
 /// inside the EXISTS (the sweep adds its cooldown here).
-pub(super) fn owed_pre_start_failed_guide_sql(root_expr: &str, extra_and: &str) -> String {
+pub(crate) fn owed_pre_start_failed_guide_sql(root_expr: &str, extra_and: &str) -> String {
     format!(
         "EXISTS(SELECT 1 FROM pr_review_guide_attempts a
          JOIN pr_review_guide_source_series s ON s.id = a.series_id
@@ -89,7 +89,7 @@ pub(super) fn owed_pre_start_failed_guide_sql(root_expr: &str, extra_and: &str) 
 
 /// Executions whose `work_item_id` is the item, union guide executions whose
 /// series root is the item.
-pub(super) fn item_and_guide_execution_ids_sql(item_expr: &str) -> String {
+pub(crate) fn item_and_guide_execution_ids_sql(item_expr: &str) -> String {
     format!(
         "SELECT id FROM work_executions WHERE work_item_id = {item_expr}
          UNION SELECT a.execution_id FROM pr_review_guide_attempts a
@@ -100,7 +100,7 @@ pub(super) fn item_and_guide_execution_ids_sql(item_expr: &str) -> String {
 
 /// Inverse of [`item_and_guide_execution_ids_sql`]: the item id of an
 /// execution, or the series root when the execution is a review guide.
-pub(super) fn item_and_guide_roots_for_execution_sql(execution_expr: &str) -> String {
+pub(crate) fn item_and_guide_roots_for_execution_sql(execution_expr: &str) -> String {
     format!(
         "SELECT work_item_id FROM work_executions WHERE id = {execution_expr} AND kind <> 'progression'
          UNION SELECT s.root_task_id FROM pr_review_guide_attempts a
@@ -119,7 +119,7 @@ pub(super) fn item_and_guide_roots_for_execution_sql(execution_expr: &str) -> St
 ///   [`failed_batch_is_remintable_in`]), so `enqueue` will
 ///   mint the next generation at the same head — or a generation-1 batch at
 ///   the new head if it has since moved; or
-/// - it `completed` with a [`super::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD`]
+/// - it `completed` with a [`crate::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD`]
 ///   verdict: the head had already moved when its verdict landed, so the
 ///   current head is unreviewed and `enqueue` creates its batch.
 ///
@@ -171,8 +171,8 @@ pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> S
             )
         )",
         cap = MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS,
-        stale_head = super::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD,
-        skips = super::review_verdicts::skipped_gate_outcomes_sql(),
-        skip_enabled = super::review_skip_policy::ENABLED_SQL,
+        stale_head = crate::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD,
+        skips = crate::review_verdicts::skipped_gate_outcomes_sql(),
+        skip_enabled = crate::review_skip_policy::ENABLED_SQL,
     )
 }

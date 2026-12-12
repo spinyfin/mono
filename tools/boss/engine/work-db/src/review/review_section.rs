@@ -10,7 +10,7 @@
 use boss_engine_board_gesture::BoardRow;
 use boss_protocol::{BoardColumn, ReviewSection, Task, TaskKind, TaskStatus};
 
-use super::{
+use crate::{
     AI_REVIEW_STATE_NOT_REVIEWED, AI_REVIEW_STATE_REVIEW_QUEUED, AI_REVIEW_STATE_REVIEWED_WITH_FINDINGS,
     AI_REVIEW_STATE_REVIEWING, Connection, Result,
 };
@@ -43,10 +43,10 @@ pub fn classify_review_section(task: &Task) -> Option<ReviewSection> {
         return None;
     }
 
-    if super::review_section_reason::owner_action(task).is_some() {
+    if crate::review_section_reason::owner_action(task).is_some() {
         return Some(ReviewSection::Review);
     }
-    if super::review_section_reason::blocking_reason(task, task.ci_attempt_budget).is_some() {
+    if crate::review_section_reason::blocking_reason(task, task.ci_attempt_budget).is_some() {
         return Some(ReviewSection::Blocked);
     }
     if task.has_in_progress_revision {
@@ -100,7 +100,7 @@ fn is_conflicting_ready(task: &Task) -> bool {
 /// Set `review_section` on every task and chore. Called by `get_work_tree`
 /// and by the single-row projection path after the attaches it reads.
 pub(crate) fn attach_review_section(conn: &Connection, tasks: &mut [Task], chores: &mut [Task]) {
-    let budgets = super::review_section_reason::product_ci_budgets(conn, tasks, chores).unwrap_or_else(|error| {
+    let budgets = crate::review_section_reason::product_ci_budgets(conn, tasks, chores).unwrap_or_else(|error| {
         tracing::warn!(?error, "Review card CI budget lookup failed");
         Default::default()
     });
@@ -108,7 +108,7 @@ pub(crate) fn attach_review_section(conn: &Connection, tasks: &mut [Task], chore
         let budget = task
             .ci_attempt_budget
             .or_else(|| budgets.get(&task.product_id).copied())
-            .map(super::blocking::clamp_ci_budget);
+            .map(crate::blocking::clamp_ci_budget);
         attach_review_card(task, budget);
     }
 }
@@ -117,7 +117,7 @@ fn attach_review_card(task: &mut Task, ci_budget: Option<i64>) {
     task.review_section = classify_review_section(task);
     task.review_blocked_reason = task
         .review_section
-        .and_then(|_| super::review_section_reason::card_reason(task, ci_budget));
+        .and_then(|_| crate::review_section_reason::card_reason(task, ci_budget));
 }
 
 /// Set `pr_updated_at` on every Review-lane card from `tasks.pr_updated_at`

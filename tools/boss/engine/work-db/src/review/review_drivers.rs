@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 use boss_protocol::ReviewDrivers;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::WorkDb;
+use crate::WorkDb;
 
 /// Drivers that may occupy a newly dispatched pre-merge leaf slot. Grok
 /// remains a historical leaf role for persisted batches but is not eligible
@@ -68,7 +68,7 @@ pub(crate) fn migrate_agy_reviewer_role(conn: &Connection) -> Result<()> {
             conn.execute_batch(&index)?;
         }
     }
-    super::board_projection_schema::migrate(conn)?;
+    crate::board_projection_schema::migrate(conn)?;
     Ok(())
 }
 
