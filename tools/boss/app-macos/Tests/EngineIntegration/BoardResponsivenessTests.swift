@@ -83,10 +83,10 @@ final class BoardResponsivenessTests: XCTestCase {
         host.frame = NSRect(x: 0, y: 0, width: 1700, height: 900)
         let window = NSWindow(contentRect: host.frame, styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        let layoutBuildsBeforeMount = UIUpdateCounters.shared.currentCounts().boardLayoutBuilds
         window.contentView = host
         defer { window.close() }
         host.layoutSubtreeIfNeeded()
-        try await Task.sleep(for: .seconds(1))
         model.isBossPanelCollapsed = true
         try await wait("chat collapsed") {
             !descendants(host).contains { ($0 as? NSTextView)?.isEditable == true }
@@ -95,6 +95,7 @@ final class BoardResponsivenessTests: XCTestCase {
         try await wait("chat expanded") {
             descendants(host).contains { ($0 as? NSTextView)?.isEditable == true }
         }
+        try await waitForBoardToSettle(model, productID: "load", layoutBuildsBeforeMount: layoutBuildsBeforeMount)
         print("BOARD_LOAD_PHASE host laid out")
         let input = try XCTUnwrap(descendants(host).compactMap { $0 as? NSTextView }.first { $0.isEditable })
         XCTAssertGreaterThan(input.bounds.width, 100)
@@ -110,9 +111,13 @@ final class BoardResponsivenessTests: XCTestCase {
         var windowPublishes = 0
         let windowSubscription = windowUpdates.objectWillChange.sink { windowPublishes += 1 }
         defer { windowSubscription.cancel() }
-        // Let initial layout settle before recording the steady-state baseline.
-        host.layoutSubtreeIfNeeded()
+        var errorMessages: [String] = []
+        let errorSubscription = model.$workErrorMessage.compactMap { $0 }.sink { errorMessages.append($0) }
+        defer { errorSubscription.cancel() }
+        // The board settled above, so everything counted from here on is
+        // caused by the stream itself.
         let before = UIUpdateCounters.shared.currentCounts()
+        let baselineSequence = model.boardDiagnostics.entries.last?.sequence ?? 0
         let cpuStart = try mainCPUSeconds()
         let wallStart = DispatchTime.now().uptimeNanoseconds
 
@@ -143,8 +148,18 @@ final class BoardResponsivenessTests: XCTestCase {
         let windowBodies = after.windowBodyEvaluations - before.windowBodyEvaluations
         let sorted = latencies.sorted()
         print("BOARD_LOAD done_earlier=\(Self.doneEarlierCardCount) mutations=\(tick) engine_events=\(after.engineEventsMainActor - before.engineEventsMainActor) inputs=\(sorted.count) publications=\(publications) window_publishes=\(windowPublishes) window_triggers=\(windowUpdates.recentTriggers) window_bodies=\(windowBodies) sections=\(sectionBuilds) layouts=\(layoutBuilds) card_snapshots=\(cardSnapshots) main_cpu_pct=\(100 * cpuSeconds / wallSeconds) p50_ms=\(sorted[sorted.count / 2]) p95_ms=\(sorted[sorted.count * 95 / 100]) max_ms=\(sorted.last!)")
-        XCTAssertEqual(sectionBuilds, 0, "payload updates must not rebuild board sections")
-        XCTAssertEqual(layoutBuilds, 0, "payload updates must not rebuild board layout")
+        print("BOARD_LOAD_ERRORS \(errorMessages)")
+        let rebuildCauses = model.boardDiagnostics.entries
+            .filter { $0.sequence > baselineSequence && $0.event != "item-apply" }
+            .map { "\($0.event)\($0.fields)" }
+        XCTAssertEqual(
+            sectionBuilds, 0,
+            "payload updates must not rebuild board sections; board events since the baseline: \(rebuildCauses)"
+        )
+        XCTAssertEqual(
+            layoutBuilds, 0,
+            "payload updates must not rebuild board layout; board events since the baseline: \(rebuildCauses)"
+        )
         XCTAssertTrue(
             windowUpdates.recentTriggers.allSatisfy { $0 == "workErrorMessage" },
             "unexpected WindowPresentationUpdates triggers during board/chat load: \(windowUpdates.recentTriggers)"
@@ -186,6 +201,44 @@ final class BoardResponsivenessTests: XCTestCase {
 
     private func descendants(_ view: NSView) -> [NSView] {
         [view] + view.subviews.flatMap(descendants)
+    }
+
+    /// The zero-rebuild budget measures the stream, so setup has to be finished
+    /// first, and "finished" is a state rather than an elapsed time. The mounted
+    /// board builds its layout lazily, and the engine answers the setup's board
+    /// reads on its own schedule; on a loaded host either lands well after a
+    /// fixed sleep and would be billed to the stream. Settled means the mounted
+    /// board has built its layout, no board read or coalesced refetch is
+    /// outstanding, and nothing has been rebuilt or applied for a quiet second.
+    private func waitForBoardToSettle(
+        _ model: ChatViewModel,
+        productID: String,
+        layoutBuildsBeforeMount: UInt64
+    ) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(60)
+        var last = UIUpdateCounters.shared.currentCounts()
+        var quietSince = clock.now
+        while clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+            let counts = UIUpdateCounters.shared.currentCounts()
+            let readsIdle = model.boardReadFences[productID].map {
+                $0.trees.isEmpty && $0.patchRequestID == nil && !$0.needsTree && $0.queuedPatchItemIDs.isEmpty
+            } ?? true
+            let settled = counts.boardLayoutBuilds > layoutBuildsBeforeMount
+                && readsIdle
+                && model.pendingRefetchBursts.isEmpty
+                && counts.workSectionBuilds == last.workSectionBuilds
+                && counts.boardLayoutBuilds == last.boardLayoutBuilds
+                && counts.applyWorkTree == last.applyWorkTree
+            last = counts
+            if !settled { quietSince = clock.now }
+            else if quietSince.duration(to: clock.now) >= .seconds(1) { return }
+        }
+        throw NSError(domain: "BoardLoad-settle", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: "board did not settle: layouts \(last.boardLayoutBuilds) (before mount \(layoutBuildsBeforeMount)), "
+                + "fence \(String(describing: model.boardReadFences[productID])), bursts \(model.pendingRefetchBursts.keys.sorted())",
+        ])
     }
 }
 
@@ -452,6 +505,35 @@ final class BoardEventBudgetTests: XCTestCase {
         XCTAssertEqual(after.boardLayoutBuilds - before.boardLayoutBuilds, 0)
         XCTAssertEqual(model.task(withID: "task_card-499"), tasks.last)
         withExtendedLifetime((layout, subscription)) {}
+    }
+
+    func testUnchangedProductAndProjectListsDoNotRebuildBoard() {
+        let (model, product, tasks) = fixture()
+        let project = WorkProject(id: "proj-1", productID: product.id, name: "P1", slug: "p1", description: "",
+            goal: "", status: "active", priority: "medium", createdAt: "100", updatedAt: "100")
+        model.applyEventForTest(tree(product, tasks))
+        model.applyEventForTest(.productsList(products: [product]))
+        model.applyEventForTest(.projectsList(productId: product.id, projects: [project]))
+        let layout = WorkPresentationValue(updates: model.presentationUpdates) { WorkBoardLayout(model: model) }
+        model.presentationUpdates.flush()
+        let before = UIUpdateCounters.shared.currentCounts()
+        for _ in 0..<5 {
+            model.applyEventForTest(.productsList(products: [product]))
+            model.applyEventForTest(.projectsList(productId: product.id, projects: [project]))
+            model.presentationUpdates.flush()
+        }
+        let after = UIUpdateCounters.shared.currentCounts()
+        XCTAssertEqual(after.workSectionBuilds - before.workSectionBuilds, 0, "an unchanged list must not rebuild sections")
+        XCTAssertEqual(after.boardLayoutBuilds - before.boardLayoutBuilds, 0, "an unchanged list must not rebuild the layout")
+
+        var renamed = project
+        renamed.name = "Renamed"
+        model.applyEventForTest(.projectsList(productId: product.id, projects: [renamed]))
+        model.presentationUpdates.flush()
+        XCTAssertEqual(model.projectsByProductID[product.id], [renamed])
+        XCTAssertGreaterThan(UIUpdateCounters.shared.currentCounts().boardLayoutBuilds, before.boardLayoutBuilds,
+            "a changed list must still rebuild the layout")
+        withExtendedLifetime(layout) {}
     }
 
     func testPayloadCacheStaysFreshAndStructuralChangesStillRebuild() {
