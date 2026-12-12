@@ -77,6 +77,114 @@ final class WorkCardStatusTests: XCTestCase {
         XCTAssertEqual(WorkCardStatus.Tone.neutral.color, .secondary)
     }
 
+    func testEngineMergeStatusNamesWhoActsNextAndOffersTheStep() {
+        var card = task()
+        card.mergePopoverStatus = WorkMergePopoverStatus.parse([
+            "summary": "Merge: review needed",
+            "detail": "The pull request changed beyond what automatic fixes account for.\nReview these changes, then request the merge again.",
+            "tone": "attention", "next_actor": "human", "next_step": "Waiting on you.", "action": "request_merge",
+        ])
+        let merge = status(card, .merge)
+        XCTAssertEqual(merge.nextStep, "Waiting on you.")
+        XCTAssertTrue(merge.waitsOnPerson)
+        XCTAssertEqual(merge.mergeAction, .requestMerge)
+
+        var requested = 0
+        let handlers = WorkMergeActionHandlers(requestMerge: { requested += 1 })
+        let offered = WorkCardMergeNextStep.offeredButton(status: merge, handlers: handlers)
+        XCTAssertEqual(offered?.title, "Request merge")
+        offered?.handler()
+        XCTAssertEqual(requested, 1)
+        // A card that cannot serve the step shows no button for it, and still says who acts.
+        XCTAssertNil(WorkCardMergeNextStep.offeredButton(status: merge, handlers: WorkMergeActionHandlers()))
+        XCTAssertTrue(WorkCardMergeNextStep.hasContent(status: merge, handlers: WorkMergeActionHandlers()))
+
+        card.mergePopoverStatus = WorkMergePopoverStatus.parse([
+            "summary": "Merge: updating the pull request", "detail": "Boss is working on changes.", "tone": "progress",
+            "next_actor": "boss", "next_step": "Waiting on Boss. Nothing is needed from you.",
+        ])
+        let waiting = status(card, .merge)
+        XCTAssertEqual(waiting.nextStep, "Waiting on Boss. Nothing is needed from you.")
+        XCTAssertFalse(waiting.waitsOnPerson)
+        XCTAssertNil(waiting.mergeAction)
+        XCTAssertNil(WorkCardMergeNextStep.offeredButton(status: waiting, handlers: handlers))
+
+        // A status with no pending step adds nothing to the popover.
+        card.mergePopoverStatus = WorkMergePopoverStatus.parse([
+            "summary": "Merge: merged", "detail": "The pull request has merged.", "tone": "good",
+        ])
+        let merged = status(card, .merge)
+        XCTAssertNil(merged.nextStep)
+        XCTAssertFalse(WorkCardMergeNextStep.hasContent(status: merged, handlers: handlers))
+    }
+
+    func testEveryOfferedMergeStepHasAControlAndPrecedingWorkRunsFirst() {
+        var order: [String] = []
+        func note(_ name: String) -> () -> Void { { order.append(name) } }
+        let handlers = WorkMergeActionHandlers(
+            startReview: note("start_review"), requestMerge: note("request_merge"), openRevision: note("open_revision"),
+            readReviewFindings: note("read_review_findings"), unpark: note("unpark"),
+            unparkProject: note("unpark_project"), resumeDispatch: note("resume_dispatch")
+        ).preceded(by: note("dismiss"))
+        for action in WorkMergePopoverAction.allCases {
+            var card = task()
+            card.mergePopoverStatus = WorkMergePopoverStatus.parse([
+                "summary": "Merge: needs attention", "detail": "Detail.", "tone": "attention",
+                "next_actor": "human", "next_step": "Waiting on you.", "action": action.rawValue,
+            ])
+            let merge = status(card, .merge)
+            XCTAssertEqual(merge.mergeAction, action)
+            if action == .openPullRequest {
+                // The popover's pull request link is the control for this step.
+                XCTAssertNil(action.buttonTitle)
+                XCTAssertEqual(merge.link?.absoluteString, card.prURL)
+                XCTAssertEqual(merge.linkTitle, "Open pull request")
+                continue
+            }
+            order = []
+            let offered = WorkCardMergeNextStep.offeredButton(status: merge, handlers: handlers)
+            XCTAssertEqual(offered?.title.isEmpty, false, action.rawValue)
+            offered?.handler()
+            XCTAssertEqual(order, ["dismiss", action.rawValue])
+        }
+
+        // A step this build does not know is ignored, and the status still reads.
+        var card = task()
+        card.mergePopoverStatus = WorkMergePopoverStatus.parse([
+            "summary": "Merge: needs attention", "detail": "Detail.", "tone": "attention",
+            "next_actor": "human", "next_step": "Waiting on you.", "action": "a_step_added_later",
+        ])
+        let unknown = status(card, .merge)
+        XCTAssertNil(unknown.mergeAction)
+        XCTAssertEqual(unknown.nextStep, "Waiting on you.")
+    }
+
+    func testMergeNextStepRendersTheRequestAndItsConfirmation() throws {
+        var card = task()
+        card.mergePopoverStatus = WorkMergePopoverStatus.parse([
+            "summary": "Merge: review needed", "detail": "Review these changes, then request the merge again.",
+            "tone": "attention", "next_actor": "human", "next_step": "Waiting on you.", "action": "request_merge",
+        ])
+        let merge = status(card, .merge)
+        func height(_ content: WorkCardStatusPopoverContent) -> CGFloat {
+            let host = NSHostingView(rootView: content)
+            host.frame = NSRect(origin: .zero, size: host.fittingSize)
+            host.layoutSubtreeIfNeeded()
+            return host.fittingSize.height
+        }
+        let handlers = WorkMergeActionHandlers(requestMerge: {})
+        let withoutStep = height(WorkCardStatusPopoverContent(status: WorkCardStatus(
+            id: .merge, tone: merge.tone, symbol: merge.symbol, summary: merge.summary,
+            detail: merge.detail, link: merge.link
+        )))
+        let offered = height(WorkCardStatusPopoverContent(status: merge, mergeActions: handlers))
+        let confirming = height(WorkCardStatusPopoverContent(
+            status: merge, mergeActions: handlers, confirmingMergeRequest: true
+        ))
+        XCTAssertGreaterThan(offered, withoutStep)
+        XCTAssertGreaterThan(confirming, offered)
+    }
+
     private func task(id: String = "status-card", kind: String = "chore") -> WorkTask {
         WorkTask(id: id, productID: "fixture", projectID: nil, kind: kind,
                  name: "Card", description: "", status: "in_review", priority: "medium", ordinal: nil,

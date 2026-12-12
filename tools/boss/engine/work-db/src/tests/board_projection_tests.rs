@@ -753,3 +753,108 @@ fn wait_inputs_refresh_the_board_after_attention_pause_parking_and_batch_writes(
         .unwrap();
     check(&db, &product, &mut model, 100);
 }
+
+/// A queued revision held by dispatch pause needs a working resume control;
+/// removing the pause changes both the card wait and its merge next step.
+#[test]
+fn queued_revision_dispatch_pause_has_an_action_that_clears_its_wait() {
+    let db = WorkDb::open(temp_db_path("projection-revision-paused")).unwrap();
+    let product = make_revision_product(&db, "revision-paused");
+    let root = make_in_review_chore(&db, &product, "https://github.com/example/repo/pull/42");
+    let revision = insert_revision_row(&db, &product, &root);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'todo', autostart = 1 WHERE id = ?1",
+            [&revision],
+        )
+        .unwrap();
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&revision)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    db.set_dispatch_wait_reason(&execution.id, "dispatch_paused").unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO metadata(key,value) VALUES ('dispatch_paused','1')",
+            [],
+        )
+        .unwrap();
+    let mut model = None;
+    check(&db, &product, &mut model, 100);
+    let tree = db.get_work_tree_at(&product, 100).unwrap();
+    let parent = tree.chores.iter().find(|t| t.id == root).unwrap();
+    let wait = parent.in_progress_revision_status.as_ref().unwrap();
+    let popover = parent.merge_popover_status.as_ref().unwrap();
+    assert_eq!(wait.dispatch_wait_reason.as_deref(), Some("dispatch_paused"));
+    assert_eq!(popover.next_actor, wait.next_actor);
+    assert_eq!(
+        popover.action.as_deref(),
+        Some(boss_protocol::MERGE_POPOVER_ACTION_RESUME_DISPATCH)
+    );
+    assert_eq!(popover.next_actor.as_deref(), Some(boss_protocol::NEXT_ACTOR_HUMAN));
+    // Resume dispatch clears the pause; the next scheduler pass releases
+    // its recorded hold, using the same dispatch-wait API.
+    db.connect()
+        .unwrap()
+        .execute("UPDATE metadata SET value = '0' WHERE key = 'dispatch_paused'", [])
+        .unwrap();
+    db.clear_dispatch_wait_reason(&execution.id).unwrap();
+    check(&db, &product, &mut model, 100);
+    let tree = db.get_work_tree_at(&product, 100).unwrap();
+    let parent = tree.chores.iter().find(|t| t.id == root).unwrap();
+    let runtime = tree
+        .task_runtimes
+        .iter()
+        .find(|rt| rt.work_item_id == revision)
+        .unwrap();
+    assert_ne!(runtime.dispatch_wait_reason.as_deref(), Some("dispatch_paused"));
+    assert_ne!(
+        parent.merge_popover_status.as_ref().unwrap().action.as_deref(),
+        Some(boss_protocol::MERGE_POPOVER_ACTION_RESUME_DISPATCH)
+    );
+    for (reason, expected_actor, expected_action) in [
+        (
+            "autostart_off",
+            boss_protocol::NEXT_ACTOR_HUMAN,
+            Some(boss_protocol::MERGE_POPOVER_ACTION_OPEN_REVISION),
+        ),
+        (
+            "parked",
+            boss_protocol::NEXT_ACTOR_HUMAN,
+            Some(boss_protocol::MERGE_POPOVER_ACTION_OPEN_REVISION),
+        ),
+        (
+            "focus_mode",
+            boss_protocol::NEXT_ACTOR_HUMAN,
+            Some(boss_protocol::MERGE_POPOVER_ACTION_OPEN_REVISION),
+        ),
+        ("not_before", boss_protocol::NEXT_ACTOR_EXTERNAL, None),
+        ("host_lease_park", boss_protocol::NEXT_ACTOR_EXTERNAL, None),
+    ] {
+        db.set_dispatch_wait_reason(&execution.id, reason).unwrap();
+        check(&db, &product, &mut model, 100);
+        let tree = db.get_work_tree_at(&product, 100).unwrap();
+        let parent = tree.chores.iter().find(|t| t.id == root).unwrap();
+        let runtime = tree
+            .task_runtimes
+            .iter()
+            .find(|rt| rt.work_item_id == revision)
+            .unwrap();
+        let popover = parent.merge_popover_status.as_ref().unwrap();
+        assert_eq!(runtime.next_actor.as_deref(), Some(expected_actor), "{reason}");
+        assert_eq!(popover.next_actor, runtime.next_actor, "{reason}");
+        assert_eq!(
+            popover.next_actor,
+            parent.in_progress_revision_status.as_ref().unwrap().next_actor,
+            "{reason}"
+        );
+        assert_eq!(popover.action.as_deref(), expected_action, "{reason}");
+    }
+}

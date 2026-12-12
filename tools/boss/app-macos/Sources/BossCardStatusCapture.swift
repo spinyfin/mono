@@ -404,6 +404,43 @@ enum BossCardStatusCapture {
         let defaultContext = WorkCardSnapshotContext(
             column: .review, projectName: "Boss", showsTerminalButton: true, showsMergeWhenReady: true
         )
+
+        // 7-9. Engine-authored statuses that name who acts next.
+        var uncomparable = baseTask(id: "mp-7", name: "Automatic fix could not be compared", number: 4267)
+        uncomparable.aiReviewState = "review_not_required"
+        uncomparable.mergePopoverStatus = WorkMergePopoverStatus(
+            summary: "Merge: review needed",
+            detail: """
+            Boss could not confirm that the automatic fix kept the changes you approved.
+            GitHub did not provide the full change to packages/contracts/src/lesson-plan.ts, so Boss could not compare it.
+            Review these changes, then request the merge again.
+            """,
+            tone: "attention", nextActor: "human", nextStep: "Waiting on you.", action: "request_merge"
+        )
+        var revising = baseTask(id: "mp-8", name: "Review findings being addressed", number: 4337)
+        revising.aiReviewState = "reviewed_with_findings"
+        revising.hasInProgressRevision = true
+        revising.mergePopoverStatus = WorkMergePopoverStatus(
+            summary: "Merge: updating the pull request",
+            detail: "Boss is working on changes. Wait for the updated pull request and its review before taking further action.",
+            tone: "progress", nextActor: "boss", nextStep: "Waiting on Boss. Nothing is needed from you."
+        )
+        var checks = baseTask(id: "mp-9", name: "Merge requested; checks running", number: 4340)
+        checks.aiReviewState = "reviewed_all_clear"
+        checks.ciRequiredState = "in_progress"
+        checks.mergeIntent = WorkMergeIntent(status: "active", approvedHeadSha: "0c1d2e3f4a5b")
+        checks.mergePopoverStatus = WorkMergePopoverStatus(
+            summary: "Merge: waiting for checks",
+            detail: "Required checks are running. The merge will continue when its requirements are met.",
+            tone: "progress", nextActor: "external",
+            nextStep: "Waiting on required checks. Nothing is needed from you."
+        )
+        var needsReview = baseTask(id: "mp-10", name: "Conflict fixed; AI review needed", number: 4341)
+        needsReview.mergePopoverStatus = WorkMergePopoverStatus(
+            summary: "Merge: review needed",
+            detail: "Boss fixed the merge conflict. Start AI review of the latest changes before merging.",
+            tone: "attention", nextActor: "human", nextStep: "Waiting on you.", action: "start_review"
+        )
         return [
             ("0. In GitHub merge queue", WorkCardSnapshot.build(task: queued, context: defaultContext)),
             ("1. Findings addressed by R1 (clean head)", WorkCardSnapshot.build(task: addressed, context: addressedContext)),
@@ -416,6 +453,10 @@ enum BossCardStatusCapture {
             ("8. Ended merge; no revision running (your move)", WorkCardSnapshot.build(task: endedIdle, context: defaultContext)),
             ("Blocker still present", WorkCardSnapshot.build(task: endedBlocked, context: defaultContext)),
             ("Blocker resolved", WorkCardSnapshot.build(task: endedCleared, context: defaultContext)),
+            ("9. Waiting on you: request offered (and confirming)", WorkCardSnapshot.build(task: uncomparable, context: defaultContext)),
+            ("10. Waiting on Boss", WorkCardSnapshot.build(task: revising, context: defaultContext)),
+            ("11. Waiting on required checks", WorkCardSnapshot.build(task: checks, context: defaultContext)),
+            ("12. Unreviewed conflict fix: start AI review", WorkCardSnapshot.build(task: needsReview, context: defaultContext)),
         ]
     }
 
@@ -427,7 +468,8 @@ enum BossCardStatusCapture {
             guard let blockerState else { return true }
             return heading == (blockerState == "resolved" ? "Blocker resolved" : "Blocker still present")
         }
-        let captureHeight: CGFloat = blockerState == nil ? 2100 : 430
+        let captureHeight: CGFloat = blockerState == nil ? 3800 : 430
+        let mergeActions = WorkMergeActionHandlers(startReview: {}, requestMerge: {})
         let view = VStack(alignment: .leading, spacing: 18) {
             Text("Kanban card & Merge status popover review states").font(.title2.bold())
             ForEach(Array(items.enumerated()), id: \.offset) { index, pair in
@@ -439,7 +481,7 @@ enum BossCardStatusCapture {
                         WorkBoardCardView(snapshot: snap, onOpenTerminal: {}, onMergeWhenReady: {})
                             .frame(width: 310)
                     }
-                    WorkCardStatusPopoverContent(status: mergeStatus, onRequestMerge: {})
+                    WorkCardStatusPopoverContent(status: mergeStatus, mergeActions: mergeActions)
                         .background(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .fill(Color(nsColor: .controlBackgroundColor))
@@ -449,8 +491,11 @@ enum BossCardStatusCapture {
                                 )
                         )
                         .padding(.top, 20)
-                    if index == items.count - 1 {
-                        WorkCardStatusPopoverContent(status: mergeStatus, onRequestMerge: {}, detailsExpanded: true)
+                    if index == 6 || mergeStatus.mergeAction == .requestMerge {
+                        WorkCardStatusPopoverContent(
+                            status: mergeStatus, detailsExpanded: true,
+                            mergeActions: mergeActions, confirmingMergeRequest: true
+                        )
                             .background(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                                     .fill(Color(nsColor: .controlBackgroundColor))

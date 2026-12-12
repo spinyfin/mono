@@ -62,7 +62,8 @@ pub struct AiReviewBadge {
 
 /// Complete engine-authored merge popover. Clients render these strings without
 /// appending historical queue, conflict, or review diagnostics.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct MergePopoverStatus {
     /// Offer a manual merge request after the earlier blocker cleared.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -73,7 +74,49 @@ pub struct MergePopoverStatus {
     pub detail: String,
     /// Presentation tone: neutral, progress, pending (needs action), attention, or good.
     pub tone: String,
+    /// Who moves the merge forward from here: one of the `NEXT_ACTOR_*`
+    /// values. Absent only when no step is pending on this card: the merge is
+    /// finished, the status lives on another card, or no merge was requested
+    /// and the item is not yet in review to take a request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_actor: Option<String>,
+    /// Plain-language line saying who the merge is waiting on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+    /// The step offered to the person as a button: one of the
+    /// `MERGE_POPOVER_ACTION_*` values. Always present when `next_actor` is
+    /// `"human"`, so a status that waits on a person names what to do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
 }
+
+/// Admit an AI review of the current pull request head.
+pub const MERGE_POPOVER_ACTION_START_REVIEW: &str = "start_review";
+/// Request the merge (again) from the card (`MergePopoverStatus::action`).
+pub const MERGE_POPOVER_ACTION_REQUEST_MERGE: &str = "request_merge";
+/// Open the pull request to inspect or fix it on GitHub.
+pub const MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST: &str = "open_pull_request";
+/// Open the in-progress revision that needs attention.
+pub const MERGE_POPOVER_ACTION_OPEN_REVISION: &str = "open_revision";
+/// Read the AI review findings.
+pub const MERGE_POPOVER_ACTION_READ_REVIEW_FINDINGS: &str = "read_review_findings";
+/// Unpark the item.
+pub const MERGE_POPOVER_ACTION_UNPARK: &str = "unpark";
+/// Unpark the item's project, which is what holds the item parked.
+pub const MERGE_POPOVER_ACTION_UNPARK_PROJECT: &str = "unpark_project";
+/// Resume paused dispatch so a queued review can start.
+pub const MERGE_POPOVER_ACTION_RESUME_DISPATCH: &str = "resume_dispatch";
+/// Every step a merge status can offer. Clients map each to a control.
+pub const MERGE_POPOVER_ACTIONS: &[&str] = &[
+    MERGE_POPOVER_ACTION_START_REVIEW,
+    MERGE_POPOVER_ACTION_REQUEST_MERGE,
+    MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST,
+    MERGE_POPOVER_ACTION_OPEN_REVISION,
+    MERGE_POPOVER_ACTION_READ_REVIEW_FINDINGS,
+    MERGE_POPOVER_ACTION_UNPARK,
+    MERGE_POPOVER_ACTION_UNPARK_PROJECT,
+    MERGE_POPOVER_ACTION_RESUME_DISPATCH,
+];
 
 /// Boss is resolving a merge conflict (`MergeBlockingState::kind`).
 pub const MERGE_BLOCKING_KIND_RESOLVING_CONFLICT: &str = "resolving_conflict";
@@ -1892,6 +1935,9 @@ pub struct StatusReasonSummary {
     #[serde(default, skip_serializing_if = "is_false")]
     #[builder(default)]
     pub reason_unknown: bool,
+    /// Dispatch reason behind an open revision summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_wait_reason: Option<String>,
 }
 
 /// Input to the `SetTaskDocPointer` RPC: point a work item at its

@@ -140,6 +140,33 @@ struct WorkBoardCardItem: View {
             showsMergeWhenReady: snapshot.showsMergeWhenReady, isRequestingMerge: isRequestingMerge
         )
 
+        let revealActiveRevision = {
+            guard let revision = model.mostRecentActiveRevision(forParentID: task.id) else {
+                model.workErrorMessage = "Couldn't find the in-progress revision for \(task.name) — it may have just finished or been deleted."
+                return
+            }
+            switch model.revealWorkCard(revision.id, productID: revision.productID) {
+            case .revealed, .deferred:
+                break
+            case .unreachable(let reason):
+                model.workErrorMessage = "Couldn't reveal the in-progress revision for \(task.name): \(reason)"
+            }
+        }
+        // Each step the merge popover can offer is served by the action the
+        // card already has for it; a step this card cannot serve has none.
+        let parkedProjectID = task.isParkedViaProject ? task.parkedVia.map { String($0.dropFirst("project:".count)) } : nil
+        let mergeActions = WorkMergeActionHandlers(
+            workItemID: task.id,
+            startReview: task.prURL.map { url in { model.engine.sendStartPrReview(prURL: url) } },
+            requestMerge: onMergeWhenReady,
+            willConfirmMergeRequest: { model.presentInitialMergeConfirmation(for: task.id) },
+            openRevision: task.hasInProgressRevision ? revealActiveRevision : nil,
+            readReviewFindings: popover.onRevealFindings,
+            unpark: task.hasOwnParkStamp && !task.isParkedViaProject ? { model.unpark(id: task.id) } : nil,
+            unparkProject: parkedProjectID.map { projectID in { model.unpark(id: projectID) } },
+            resumeDispatch: { model.resumeDispatch() }
+        )
+
         let selectCard = { model.selectWorkCard(snapshot.isSelected ? nil : task.id) }
         VStack(alignment: .leading, spacing: 6) {
             WorkBoardCardView(
@@ -160,22 +187,12 @@ struct WorkBoardCardItem: View {
                 onRevisionBadgeHover: { hovering in
                     model.setRevisionBadgeHover(hovering ? task.id : nil)
                 },
-                onRevisionBadgeTap: {
-                    guard let revision = model.mostRecentActiveRevision(forParentID: task.id) else {
-                        model.workErrorMessage = "Couldn't find the in-progress revision for \(task.name) — it may have just finished or been deleted."
-                        return
-                    }
-                    switch model.revealWorkCard(revision.id, productID: revision.productID) {
-                    case .revealed, .deferred:
-                        break
-                    case .unreachable(let reason):
-                        model.workErrorMessage = "Couldn't reveal the in-progress revision for \(task.name): \(reason)"
-                    }
-                },
+                onRevisionBadgeTap: revealActiveRevision,
                 onGrantCiFixAttempt: popover.onGrantCiFixAttempt,
                 onStartAIReview: { target in
                     model.startAIReview(target: target)
                 },
+                mergeActions: mergeActions,
                 onOpenTerminal: onOpenTerminal,
                 onPresentMergeConfirmation: { model.presentInitialMergeConfirmation(for: task.id) },
                 onMergeWhenReady: onMergeWhenReady,
@@ -478,6 +495,8 @@ struct WorkBoardCardView: View, @MainActor Equatable {
     /// Grant one extra CI-fix attempt from the exhausted CI popover.
     var onGrantCiFixAttempt: ((String) -> Void)? = nil
     var onStartAIReview: ((WorkCardStatus.StartAIReviewTarget) -> Void)? = nil
+    /// The steps the merge status popover can offer on this card.
+    var mergeActions = WorkMergeActionHandlers()
     /// Invoked when the user taps the terminal icon. `nil` hides the
     /// button (also gated by `snapshot.showsTerminalButton`).
     var onOpenTerminal: (() -> Void)? = nil
@@ -597,7 +616,8 @@ struct WorkBoardCardView: View, @MainActor Equatable {
                 onRevealRevision: onRevisionBadgeTap,
                 onRevisionHover: onRevisionBadgeHover,
                 onGrantCiFixAttempt: onGrantCiFixAttempt,
-                onStartAIReview: onStartAIReview
+                onStartAIReview: onStartAIReview,
+                mergeActions: mergeActions
             )
             .equatable()
             if !footerSlice.isEmpty || footerActions.hasActions {

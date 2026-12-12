@@ -774,3 +774,39 @@ async fn member_insert_failure_rolls_back_batch_and_all_executions() {
     assert_eq!(batch(&state, &id, "head").generation, 1);
     assert_eq!(state.work_db.list_executions(Some(&id)).unwrap().len(), 2);
 }
+
+/// Starting review with an active merge request admits the current head and
+/// preserves the existing merge decision while reviewers advance the gate.
+#[tokio::test]
+async fn explicit_review_advances_an_unreviewed_head_with_an_active_merge_intent() {
+    let (state, _dir) = state();
+    let id = seed(&state, "example/repo", 42);
+    let pr = "https://github.com/example/repo/pull/42";
+    let intent = state
+        .work_db
+        .record_merge_intent(&id, pr, Some("approved-head"))
+        .unwrap();
+    assert!(
+        state
+            .work_db
+            .review_batch_for_target(&id, ReviewBatchPhase::PreMerge, "conflict-fixed-head")
+            .unwrap()
+            .is_none()
+    );
+    let execution = triggered(request(&state, 42, Some("example/repo"), Ok(metadata("conflict-fixed-head"))).await);
+    let batch = batch(&state, &id, "conflict-fixed-head");
+    assert_eq!(batch.target_sha, "conflict-fixed-head");
+    assert!(
+        state
+            .work_db
+            .review_batch_members(&batch.id)
+            .unwrap()
+            .iter()
+            .any(|member| member.execution_id.as_deref() == Some(execution.id.as_str()))
+    );
+    assert_eq!(execution.status, ExecutionStatus::Ready);
+    assert_eq!(
+        state.work_db.active_merge_intent(&id, pr).unwrap().unwrap().id,
+        intent.id
+    );
+}

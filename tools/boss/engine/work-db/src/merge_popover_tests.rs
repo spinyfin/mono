@@ -286,7 +286,7 @@ fn merge_review_preserves_full_finding_and_removes_presentation_prefixes() {
     assert_eq!(
         result.detail,
         format!(
-            "{}\nCompare the conflict-fix commits with the approved changes. Accept the fix and request the merge, or request a revision.",
+            "Boss could not confirm that the automatic fix kept the changes you approved.\n{}\nReview these changes, then request the merge again.",
             finding.trim()
         )
     );
@@ -993,6 +993,11 @@ fn current_findings_do_not_replace_the_recorded_end_reason_or_required_action() 
         ),
     ] {
         let mut task = card();
+        if reason == MERGE_INTENT_REASON_PARKED {
+            task.parked_at = Some("2026-01-01T00:00:00Z".into());
+        } else if reason == MERGE_INTENT_REASON_BLOCKED {
+            task.status = TaskStatus::Blocked;
+        }
         intent_with(&mut task, "invalidated", Some(reason), None, None);
         if reason == MERGE_INTENT_REASON_BLOCKED {
             task.blocked_reason = Some("owner_question".into());
@@ -1000,7 +1005,7 @@ fn current_findings_do_not_replace_the_recorded_end_reason_or_required_action() 
         task.ai_review_state = Some("reviewed_with_findings".into());
         task.merge_revision_work = Some("Fix CI is running".into());
         let result = resolve(&task, None);
-        assert_eq!(result.tone, "progress");
+        assert_eq!(result.tone, "attention");
         assert!(result.detail.contains(cause), "{}", result.detail);
         assert!(result.detail.contains(action), "{}", result.detail);
         assert!(!result.detail.contains("automatic review asked"));
@@ -1159,6 +1164,7 @@ fn conflict_and_blocked_states_identify_the_failure_and_where_to_look() {
     assert!(result.detail.contains("src/enrollment.rs"));
     assert!(result.detail.contains("conflict list"));
     task.pr_mergeable_state = Some("mergeable".into());
+    task.status = TaskStatus::Blocked;
     intent(&mut task, "invalidated", None);
     task.merge_intent.as_mut().unwrap().reason = Some(MERGE_INTENT_REASON_BLOCKED.into());
     task.blocked_detail = Some("The repair needs a decision about enrollment rules.".into());
@@ -1253,10 +1259,10 @@ fn review_fix_hold_and_minor_continuation_popovers_are_clear() {
 #[test]
 fn review_guidance_uses_stored_kind_even_when_summary_mentions_another_kind() {
     let review = boss_protocol::MergeRepairReview::fallback("The conflict repair mentions a review fix.");
-    let conflict = review_status_for_kind(review, false);
+    let conflict = review_status_for_kind(&card(), review, false);
     assert!(conflict.detail.contains("Compare the conflict-fix commits"));
     let review = boss_protocol::MergeRepairReview::fallback("The updated changes need attention.");
-    let finding = review_status_for_kind(review, true);
+    let finding = review_status_for_kind(&card(), review, true);
     assert!(finding.detail.contains("Compare the updated commits"));
 }
 

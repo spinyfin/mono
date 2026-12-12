@@ -1,0 +1,79 @@
+import Foundation
+
+/// The step the engine offers the person in the merge popover. The raw
+/// values are the engine's `MERGE_POPOVER_ACTION_*` strings; a work-db test
+/// reads this file so the two lists cannot drift.
+enum WorkMergePopoverAction: String, CaseIterable {
+    case startReview = "start_review"
+    case requestMerge = "request_merge"
+    case openPullRequest = "open_pull_request"
+    case openRevision = "open_revision"
+    case readReviewFindings = "read_review_findings"
+    case unpark = "unpark"
+    case unparkProject = "unpark_project"
+    case resumeDispatch = "resume_dispatch"
+
+    /// Label of the popover button. The pull request is opened by the link
+    /// the popover already carries, so that step adds no second control.
+    var buttonTitle: String? {
+        switch self {
+        case .startReview: "Start AI review"
+        case .requestMerge: "Request merge"
+        case .openPullRequest: nil
+        case .openRevision: "Show revisions"
+        case .readReviewFindings: "Read findings"
+        case .unpark: "Unpark"
+        case .unparkProject: "Unpark project"
+        case .resumeDispatch: "Resume dispatch"
+        }
+    }
+}
+
+/// What a card can do for each offered step. A step the card cannot serve
+/// has no handler, and the popover shows no button for it.
+struct WorkMergeActionHandlers {
+    /// Work item named in the merge-request diagnostics log.
+    var workItemID: String? = nil
+    /// Admits current-head AI review through the explicit review path.
+    var startReview: (() -> Void)? = nil
+    /// Sends the merge request, after the person confirms it.
+    var requestMerge: (() -> Void)? = nil
+    /// Records that the confirmation is on screen, before it is answered.
+    var willConfirmMergeRequest: (() -> Void)? = nil
+    var openRevision: (() -> Void)? = nil
+    var readReviewFindings: (() -> Void)? = nil
+    var unpark: (() -> Void)? = nil
+    var unparkProject: (() -> Void)? = nil
+    var resumeDispatch: (() -> Void)? = nil
+
+    func handler(for action: WorkMergePopoverAction) -> (() -> Void)? {
+        switch action {
+        case .startReview: startReview
+        case .requestMerge: requestMerge
+        case .openPullRequest: nil
+        case .openRevision: openRevision
+        case .readReviewFindings: readReviewFindings
+        case .unpark: unpark
+        case .unparkProject: unparkProject
+        case .resumeDispatch: resumeDispatch
+        }
+    }
+
+    /// The same handlers, each running `first` before its own work.
+    func preceded(by first: @escaping () -> Void) -> Self {
+        func wrap(_ action: (() -> Void)?) -> (() -> Void)? {
+            action.map { action in { first(); action() } }
+        }
+        return Self(
+            workItemID: workItemID,
+            startReview: wrap(startReview),
+            requestMerge: wrap(requestMerge),
+            willConfirmMergeRequest: willConfirmMergeRequest,
+            openRevision: wrap(openRevision),
+            readReviewFindings: wrap(readReviewFindings),
+            unpark: wrap(unpark),
+            unparkProject: wrap(unparkProject),
+            resumeDispatch: wrap(resumeDispatch)
+        )
+    }
+}
