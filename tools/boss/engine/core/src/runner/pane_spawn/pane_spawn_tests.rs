@@ -668,7 +668,6 @@ async fn assert_driver_retired_instruction_channel_absence(
     expected_channel: Option<&str>,
     treated: bool,
 ) {
-    use crate::driver::TERSE_WORKER_OUTPUT_DIRECTIVE;
     use crate::feature_flags::{
         FeatureFlagsStore, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
     };
@@ -761,7 +760,10 @@ async fn assert_driver_retired_instruction_channel_absence(
     assert!(persisted_payloads.is_empty(), "{driver}");
     assert!(persisted_directives.is_empty(), "{driver}");
     assert_eq!(records[0].instruction_payload, None);
-    assert!(!persisted_prompt.contains(TERSE_WORKER_OUTPUT_DIRECTIVE), "{driver}");
+    assert!(
+        !persisted_prompt.contains("**Do not narrate between tool calls.**"),
+        "{driver}"
+    );
     if let Some(channel) = expected_channel {
         assert_eq!(
             extract_launch_flag_value(&launch_script, channel),

@@ -1663,7 +1663,6 @@ impl ExecutionRunner for PaneSpawnRunner {
             codex_background_terminal_timeout_ms: launch_options.codex_background_terminal_timeout_ms,
             skip_prepush_checkleft_gate: launch_options.skip_prepush_checkleft_gate,
         };
-        let instruction_payloads = driver.launch_instruction_payloads(&launch_options);
         let experiment_directives = launch_experiment_directives(driver.as_ref(), &applications);
         self.work_db.record_launch_evidence(
             &crate::work::LaunchEvidenceInput::builder()
@@ -1674,8 +1673,7 @@ impl ExecutionRunner for PaneSpawnRunner {
                 .maybe_arms(evidence_arms.as_deref())
                 .applications(&applications)
                 .transport("local")
-                .maybe_instruction_payload(instruction_payloads.first().map(|p| p.payload.as_str()))
-                .instruction_payloads(&instruction_payloads)
+                .instruction_payloads(&[])
                 .experiment_directives(&experiment_directives)
                 .maybe_launch_options((!recorded_launch_options.is_empty()).then_some(&recorded_launch_options))
                 .build(),

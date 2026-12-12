@@ -1226,10 +1226,7 @@ pub fn build_codex_command(request: &SpawnRequest<'_>) -> String {
 /// to [`build_codex_command`]; a set
 /// [`LaunchOptions::codex_background_terminal_timeout_ms`] appends one
 /// per-launch `-c background_terminal_max_timeout=<ms>` override, which
-/// `--strict-config` accepts on the pinned Codex. A set
-/// [`LaunchOptions::worker_output_directive`] appends a per-launch
-/// `-c developer_instructions=<TOML string>` override, Codex's developer
-/// instruction channel.
+/// `--strict-config` accepts on the pinned Codex.
 pub fn build_codex_command_with_options(request: &SpawnRequest<'_>, options: &LaunchOptions) -> String {
     let SpawnRequest {
         model,
@@ -1264,16 +1261,6 @@ pub fn build_codex_command_with_options(request: &SpawnRequest<'_>, options: &La
     }
     if let Some(timeout_ms) = options.codex_background_terminal_timeout_ms {
         cmd.push_str(&format!(" -c background_terminal_max_timeout={timeout_ms}"));
-    }
-    if let Some(directive) = options.worker_output_directive {
-        // Codex's developer-instructions channel: a per-launch `-c` override
-        // that `--strict-config` accepts. Boss renders no
-        // `developer_instructions` into `config.toml`, so nothing is replaced.
-        cmd.push_str(" -c ");
-        cmd.push_str(&shell_quote(&format!(
-            "developer_instructions={}",
-            toml_basic_string(directive)
-        )));
     }
     cmd.push('\n');
     super::initial_prompt::launcher_command(CODEX_DESCRIPTOR.config_dir, &cmd)
@@ -2061,10 +2048,6 @@ impl AgentDriver for CodexDriver {
         // literals, their stability evidence, and why the startup banner
         // alone cannot carry agent detection.
         Some(pane_monitor::spec())
-    }
-
-    fn instruction_channel(&self) -> Option<&'static str> {
-        Some("developer_instructions")
     }
 
     fn spawn_invocation(&self, request: SpawnRequest<'_>) -> SpawnPlan {

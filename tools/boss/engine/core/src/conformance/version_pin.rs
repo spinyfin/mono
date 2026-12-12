@@ -564,33 +564,6 @@ fn hidden_trust_flag_still_parses_on_installed_grok() {
 }
 
 #[test]
-fn inline_rules_still_parse_and_append_on_installed_grok() {
-    if !grok_cli_available() {
-        return;
-    }
-    let output = Command::new(grok_cli_binary().unwrap_or_else(|| "grok".into()))
-        .args([
-            "--rules",
-            "Keep project rules; it's quiet time, not a file path.",
-            "--help",
-        ])
-        .output()
-        .expect("grok confirmed available");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "inline --rules rejected: {stdout} {stderr}");
-    assert!(
-        stdout.contains("Extra rules to append to the system prompt"),
-        "Grok must retain the additive --rules contract; got {stdout}"
-    );
-    let negative = Command::new(grok_cli_binary().unwrap_or_else(|| "grok".into()))
-        .args(["--boss-invalid-rules-flag", "--help"])
-        .output()
-        .expect("negative control");
-    assert!(!negative.status.success(), "--help must still reject unknown options");
-}
-
-#[test]
 fn grok_models_menu_matches_pinned_descriptor() {
     // `grok models` requires auth (spike Q1/Q9), so an availability probe
     // that only checks `--help` (which needs no login) is not sufficient
@@ -1113,21 +1086,6 @@ fn installed_claude_accepts_lean_launch_flags_when_present() {
 
     let cases = [
         (
-            "worker_output_instruction_channel",
-            SpawnRequest {
-                model: "sonnet",
-                effort: None,
-                settings_path: Some(settings_path.as_path()),
-                non_opus_auto_mode: false,
-                permission_mode_override: None,
-                run_id: None,
-            },
-            LaunchOptions {
-                worker_output_directive: Some("Keep project rules; it's quiet time."),
-                ..LaunchOptions::default()
-            },
-        ),
-        (
             "lean_only_opus_auto",
             SpawnRequest {
                 model: "opus",
@@ -1351,7 +1309,6 @@ fn installed_claude_lean_flags_exclude_user_env_and_keep_hooks_when_present() {
         spawn_req,
         &LaunchOptions {
             lean_environment: true,
-            worker_output_directive: Some("WORKER_OUTPUT_DIRECTIVE_SENTINEL"),
             ..LaunchOptions::default()
         },
     );
@@ -1387,11 +1344,6 @@ fn installed_claude_lean_flags_exclude_user_env_and_keep_hooks_when_present() {
         "control launch must still load user-level CLAUDE.md so the treated exclusion is meaningful"
     );
     let raw_msg = messages.last().expect("treated /messages body");
-    assert!(
-        raw_msg.contains("WORKER_OUTPUT_DIRECTIVE_SENTINEL"),
-        "--append-system-prompt must deliver the directive alongside project rules"
-    );
-
     assert!(
         !raw_msg.contains(user_sentinel),
         "user-level ~/.claude/CLAUDE.md must be excluded by --setting-sources project,local"

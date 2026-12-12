@@ -165,7 +165,7 @@ async fn execution_rpcs_live_states_and_launch_prompt_handler_serve_recorded_exp
     );
     // Historical payloads must remain readable after retirement, including
     // completed launches whose recorded application was true.
-    let directive = boss_engine_runtime::driver::TERSE_WORKER_OUTPUT_DIRECTIVE;
+    let directive = "**Do not narrate between tool calls.**";
     let payloads = [boss_protocol::LaunchInstructionPayload {
         channel: "--append-system-prompt".into(),
         payload: directive.into(),

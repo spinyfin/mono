@@ -106,8 +106,10 @@ fn retired_terse_arms_never_select_a_directive_or_payload() {
             for arm in [ExperimentArm::Treatment, ExperimentArm::Control, ExperimentArm::Stopped] {
                 for standard in [true, false] {
                     let options = worker_launch_options_in(&registry, slug, standard, &arms_for(key, arm));
-                    assert_eq!(options.worker_output_directive, None, "{slug} {key} {arm:?}");
-                    assert!(driver.launch_instruction_payloads(&options).is_empty(), "{slug}");
+                    assert_eq!(
+                        options,
+                        worker_launch_options_in(&registry, slug, standard, &ExperimentArmSet::new())
+                    );
                     // Even stale applied evidence must not select a new directive.
                     let applications = [(key.to_owned(), TreatmentApplication::applied(Some("instructions")))]
                         .into_iter()
@@ -735,17 +737,16 @@ fn retired_instruction_treatment_is_absent_from_launch_lines_and_persisted_paylo
         .with_driver("kiro", Arc::new(KiroDriver::default()));
     let treated_arms = arms_for(TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT, ExperimentArm::Treatment);
     let control_arms = ExperimentArmSet::new();
-    let directive = crate::driver::TERSE_WORKER_OUTPUT_DIRECTIVE;
-    for (slug, model, expected_channel) in [
-        ("claude", "sonnet", Some("--append-system-prompt")),
-        ("codex", "gpt-5.6-terra", Some("developer_instructions")),
-        ("grok", "grok-4", Some("--rules")),
-        ("agy", "gemini-4-neon", None),
-        ("agy-3p", "sonnet", None),
-        ("kiro", "claude-sonnet-4-5", None),
+    let directive = "**Do not narrate between tool calls.**";
+    for (slug, model) in [
+        ("claude", "sonnet"),
+        ("codex", "gpt-5.6-terra"),
+        ("grok", "grok-4"),
+        ("agy", "gemini-4-neon"),
+        ("agy-3p", "sonnet"),
+        ("kiro", "claude-sonnet-4-5"),
     ] {
         let driver = registry.require(slug).unwrap();
-        assert_eq!(driver.instruction_channel(), expected_channel, "{slug}");
 
         for (treated, arms) in [(true, &treated_arms), (false, &control_arms)] {
             let chore = db
@@ -770,7 +771,6 @@ fn retired_instruction_treatment_is_absent_from_launch_lines_and_persisted_paylo
                 .unwrap();
 
             let options = worker_launch_options_in(&registry, slug, true, arms);
-            let payloads = driver.launch_instruction_payloads(&options);
             let cmd = driver
                 .spawn_invocation_with_options(
                     SpawnRequest {
@@ -817,8 +817,7 @@ fn retired_instruction_treatment_is_absent_from_launch_lines_and_persisted_paylo
                     .maybe_arms(encoded_arms.as_deref())
                     .applications(&applications)
                     .transport("local")
-                    .maybe_instruction_payload(payloads.first().map(|p| p.payload.as_str()))
-                    .instruction_payloads(&payloads)
+                    .instruction_payloads(&[])
                     .experiment_directives(&directives)
                     .build(),
             )

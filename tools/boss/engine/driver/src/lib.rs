@@ -1946,7 +1946,6 @@ pub fn default_structured_output_wiring(request: &StructuredOutputRequest<'_>) -
 mod launch_options;
 pub use launch_options::{
     CLAUDE_WORKER_AUTO_COMPACT_WINDOW, CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS, LaunchOptions,
-    TERSE_WORKER_OUTPUT_DIRECTIVE,
 };
 
 /// Driver-neutral inputs for the [`Capability::Spawn`] capability. Every
@@ -2146,35 +2145,10 @@ pub trait AgentDriver: Send + Sync {
     /// launch line, so the many `SpawnRequest` struct-literal sites stay
     /// on the control path. Claude always passes `--autocompact` with
     /// [`CLAUDE_WORKER_AUTO_COMPACT_WINDOW`] and applies
-    /// [`LaunchOptions::lean_environment`]; Claude, Codex and Grok apply
-    /// [`LaunchOptions::worker_output_directive`] through their own
-    /// instruction channels.
+    /// [`LaunchOptions::lean_environment`].
     fn spawn_invocation_with_options(&self, request: SpawnRequest<'_>, options: &LaunchOptions) -> SpawnPlan {
         let _ = options;
         self.spawn_invocation(request)
-    }
-
-    /// Flag or config key used by this driver's launch-time instruction
-    /// channel (e.g. `"--append-system-prompt"`, `"developer_instructions"`,
-    /// `"--rules"`), or `None` when the driver has no launch-time instruction
-    /// channel and directives are inlined in the prompt body.
-    fn instruction_channel(&self) -> Option<&'static str> {
-        None
-    }
-
-    /// Exact instruction-channel payloads passed to this driver for `options`,
-    /// paired with the flag or config key used.
-    fn launch_instruction_payloads(&self, options: &LaunchOptions) -> Vec<boss_protocol::LaunchInstructionPayload> {
-        let Some(channel) = self.instruction_channel() else {
-            return Vec::new();
-        };
-        let Some(directive) = options.worker_output_directive.filter(|d| !d.is_empty()) else {
-            return Vec::new();
-        };
-        vec![boss_protocol::LaunchInstructionPayload {
-            channel: channel.to_owned(),
-            payload: directive.to_owned(),
-        }]
     }
 
     /// Substrings the engine uses to screen-scrape this driver's tmux pane

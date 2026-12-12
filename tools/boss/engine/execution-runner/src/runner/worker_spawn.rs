@@ -2023,7 +2023,6 @@ pub async fn compose_worker_spawn(
         &execution.kind,
         &mut applications,
     );
-    spawn_config.worker_output_channel = None;
     let prompt_text = match prompt_addendum_to_prepend(&execution.kind, spawn_config.prompt_addendum) {
         Some(addendum) => format!("{}\n\n{}", addendum, prompt_text),
         None => prompt_text,

@@ -878,12 +878,6 @@ pub fn claude_spawn_args(request: SpawnRequest<'_>, options: &LaunchOptions) -> 
     }
     args.push("--autocompact".to_owned());
     args.push(crate::CLAUDE_WORKER_AUTO_COMPACT_WINDOW.to_owned());
-    if let Some(directive) = options.worker_output_directive {
-        // Appended to Claude's own system prompt, never replacing it, so the
-        // directive rides the instruction channel instead of the prompt body.
-        args.push("--append-system-prompt".to_owned());
-        args.push(directive.to_owned());
-    }
     args
 }
 
@@ -998,10 +992,6 @@ impl AgentDriver for ClaudeDriver {
         })
     }
 
-    fn instruction_channel(&self) -> Option<&'static str> {
-        Some("--append-system-prompt")
-    }
-
     fn spawn_invocation(&self, request: SpawnRequest<'_>) -> SpawnPlan {
         self.spawn_invocation_with_options(request, &LaunchOptions::default())
     }
@@ -1010,7 +1000,6 @@ impl AgentDriver for ClaudeDriver {
         let args = claude_spawn_args(request, options);
         let mut cmd = String::from("claude");
         let mut quote_next = false;
-        let mut shell_quote_next = false;
         for arg in args {
             cmd.push(' ');
             if quote_next {
@@ -1021,14 +1010,8 @@ impl AgentDriver for ClaudeDriver {
                 cmd.push_str(&arg);
                 cmd.push('\'');
                 quote_next = false;
-            } else if shell_quote_next {
-                // Free text (the worker output directive) can hold quotes and
-                // shell metacharacters, so it gets full shell quoting.
-                cmd.push_str(&shell_quote(&arg));
-                shell_quote_next = false;
             } else {
                 quote_next = arg == "--settings";
-                shell_quote_next = arg == "--append-system-prompt";
                 cmd.push_str(&arg);
             }
         }
@@ -1583,8 +1566,6 @@ fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     std::fs::write(&tmp, contents)?;
     std::fs::rename(&tmp, path)
 }
-#[cfg(test)]
-mod worker_output_directive_tests;
 
 #[cfg(test)]
 mod review_guide_recognizer_tests {
