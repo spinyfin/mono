@@ -1090,7 +1090,7 @@ impl WorkDb {
             until_epoch_s: filter.until_epoch_s,
             products,
             totals: totals.finish(),
-            rows: self.review_scope_finding_rows(filter)?,
+            rows: crate::review_scope_report::review_scope_finding_rows(&conn, filter)?,
         })
     }
 

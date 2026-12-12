@@ -2,15 +2,12 @@
 use crate::*;
 use boss_protocol::{ReviewScopeFindingRow, ReviewScopeStatsFilter};
 
-#[work_db_boundary::instrument]
-impl WorkDb {
-    pub(crate) fn review_scope_finding_rows(
-        &self,
-        filter: &ReviewScopeStatsFilter,
-    ) -> Result<Vec<ReviewScopeFindingRow>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT d.id, d.product_id, d.work_item_id, COALESCE(t.name, d.work_item_id),
+pub(crate) fn review_scope_finding_rows(
+    conn: &rusqlite::Connection,
+    filter: &ReviewScopeStatsFilter,
+) -> Result<Vec<ReviewScopeFindingRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT d.id, d.product_id, d.work_item_id, COALESCE(t.name, d.work_item_id),
                     COALESCE(d.pr_url, t.pr_url), d.finding_id, d.finding_title, d.scope_reason,
                     d.answer, d.raised_at, d.answered_at
              FROM pr_review_scope_decisions d
@@ -20,35 +17,34 @@ impl WorkDb {
                AND (?2 IS NULL OR d.raised_at >= ?2)
                AND (?3 IS NULL OR d.raised_at <= ?3)
              ORDER BY d.raised_at, d.id",
-        )?;
-        let rows = stmt.query_map(
-            params![filter.product, filter.since_epoch_s, filter.until_epoch_s],
-            |row| {
-                let raised_at: i64 = row.get(9)?;
-                let answered_at: Option<i64> = row.get(10)?;
-                let answer: String = row.get(8)?;
-                let time_to_answer_secs = if answer == "unanswered" {
-                    None
-                } else {
-                    answered_at.map(|value| value.saturating_sub(raised_at).max(0))
-                };
-                Ok(ReviewScopeFindingRow {
-                    id: row.get(0)?,
-                    product_id: row.get(1)?,
-                    work_item_id: row.get(2)?,
-                    work_item_name: row.get(3)?,
-                    pr_url: row.get(4)?,
-                    finding_id: row.get(5)?,
-                    finding_title: row.get(6)?,
-                    scope_reason: row.get(7)?,
-                    answer,
-                    raised_at,
-                    time_to_answer_secs,
-                })
-            },
-        )?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
+    )?;
+    let rows = stmt.query_map(
+        params![filter.product, filter.since_epoch_s, filter.until_epoch_s],
+        |row| {
+            let raised_at: i64 = row.get(9)?;
+            let answered_at: Option<i64> = row.get(10)?;
+            let answer: String = row.get(8)?;
+            let time_to_answer_secs = if answer == "unanswered" {
+                None
+            } else {
+                answered_at.map(|value| value.saturating_sub(raised_at).max(0))
+            };
+            Ok(ReviewScopeFindingRow {
+                id: row.get(0)?,
+                product_id: row.get(1)?,
+                work_item_id: row.get(2)?,
+                work_item_name: row.get(3)?,
+                pr_url: row.get(4)?,
+                finding_id: row.get(5)?,
+                finding_title: row.get(6)?,
+                scope_reason: row.get(7)?,
+                answer,
+                raised_at,
+                time_to_answer_secs,
+            })
+        },
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 #[cfg(test)]
@@ -73,6 +69,7 @@ mod tests {
                 params![id, product.id, task.id, answer, raised, answered],
             ).unwrap();
         }
+        drop(conn);
         let report = db
             .review_yield_report(
                 &boss_protocol::ReviewYieldRequest {
