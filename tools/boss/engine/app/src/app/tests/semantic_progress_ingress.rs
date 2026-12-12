@@ -10,6 +10,7 @@ use boss_protocol::RequestExecutionInput;
 use boss_protocol::WorkerEvent;
 
 const SLOT: u8 = 1;
+const SESSION: &str = "driver-session";
 
 #[path = "hung_progress_broadcast.rs"]
 mod hung_progress_broadcast;
@@ -27,7 +28,7 @@ async fn yielded_control_checkpoint_survives_persistence_and_resume() {
             &state,
             &hook(
                 WorkerEvent::ToolPoll {
-                    session_id: "codex-session".into(),
+                    session_id: SESSION.into(),
                     awaiting_model,
                 },
                 &execution,
@@ -127,7 +128,7 @@ fn hook(event: WorkerEvent, execution_id: &str) -> boss_engine_runtime::events_s
 fn pre_tool_use(execution_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
     hook(
         WorkerEvent::PreToolUse {
-            session_id: "claude-sess-1".into(),
+            session_id: SESSION.into(),
             tool_name: "Bash".into(),
             tool_input: serde_json::Value::Null,
         },
@@ -138,7 +139,7 @@ fn pre_tool_use(execution_id: &str) -> boss_engine_runtime::events_socket::Incom
 fn post_tool_use(execution_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
     hook(
         WorkerEvent::PostToolUse {
-            session_id: "claude-sess-1".into(),
+            session_id: SESSION.into(),
             tool_name: "Bash".into(),
             tool_input: serde_json::Value::Null,
             tool_response: serde_json::Value::Null,
@@ -150,7 +151,7 @@ fn post_tool_use(execution_id: &str) -> boss_engine_runtime::events_socket::Inco
 fn session_start(execution_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
     hook(
         WorkerEvent::SessionStart {
-            session_id: "claude-sess-1".into(),
+            session_id: SESSION.into(),
             source: boss_protocol::SessionStartSource::Startup,
             model: None,
         },
@@ -161,7 +162,7 @@ fn session_start(execution_id: &str) -> boss_engine_runtime::events_socket::Inco
 fn user_prompt_submit(execution_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
     hook(
         WorkerEvent::UserPromptSubmit {
-            session_id: "claude-sess-1".into(),
+            session_id: SESSION.into(),
             prompt: String::new(),
         },
         execution_id,
@@ -171,7 +172,7 @@ fn user_prompt_submit(execution_id: &str) -> boss_engine_runtime::events_socket:
 fn stop(execution_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
     hook(
         WorkerEvent::Stop {
-            session_id: "claude-sess-1".into(),
+            session_id: SESSION.into(),
             stop_hook_active: false,
             stop_reason: boss_protocol::StopReason::Completed,
         },
@@ -182,7 +183,7 @@ fn stop(execution_id: &str) -> boss_engine_runtime::events_socket::IncomingHookE
 fn notification(execution_id: &str) -> boss_engine_runtime::events_socket::IncomingHookEvent {
     hook(
         WorkerEvent::Notification {
-            session_id: "claude-sess-1".into(),
+            session_id: SESSION.into(),
             message: "guard-trace replay".into(),
         },
         execution_id,

@@ -230,6 +230,28 @@ mod tests {
     }
 
     #[test]
+    fn a_poll_only_yields_the_call_in_its_own_session() {
+        let reg = LiveWorkerStateRegistry::new();
+        reg.register_spawn(1, "run", "codex", 42, None);
+        apply(&reg, "Bash", "A", 1, false);
+        for (session, expected) in [
+            ("other-session", SemanticToolCondition::InFlight),
+            ("session", SemanticToolCondition::Yielded),
+        ] {
+            reg.apply_tool_hook_event(
+                1,
+                HookOrigin::default(),
+                &WorkerEvent::ToolPoll {
+                    session_id: session.into(),
+                    awaiting_model: true,
+                },
+                Some("A"),
+            );
+            assert_eq!(reg.semantic_progress_for_slot(1).unwrap().tool_condition, expected);
+        }
+    }
+
+    #[test]
     fn yielded_sibling_does_not_hide_a_blocking_call() {
         let reg = LiveWorkerStateRegistry::new();
         reg.register_spawn(1, "run", "codex", 42, None);
