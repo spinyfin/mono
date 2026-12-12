@@ -32,6 +32,12 @@ impl DispatchEventSink for FanOutDispatchEventSink {
             sink.emit(event.clone()).await;
         }
     }
+
+    fn emit_sync(&self, event: DispatchEvent) {
+        for sink in &self.sinks {
+            sink.emit_sync(event.clone());
+        }
+    }
 }
 
 /// Dispatch stages that arm a Boothby pass when they fire — each represents
@@ -70,6 +76,10 @@ impl BoothbyEventSink {
 #[async_trait]
 impl DispatchEventSink for BoothbyEventSink {
     async fn emit(&self, event: DispatchEvent) {
+        self.emit_sync(event);
+    }
+
+    fn emit_sync(&self, event: DispatchEvent) {
         let is_trigger_stage = BOOTHBY_TRIGGER_STAGES.iter().any(|stage| stage.as_str() == event.stage);
         if is_trigger_stage {
             let now = boss_engine_utils::epoch_time::now_epoch_secs();
@@ -101,6 +111,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fan_out_sink_forwards_sync_emits_to_every_sink() {
+        let a = Arc::new(RecordingDispatchEventSink::new());
+        let b = Arc::new(RecordingDispatchEventSink::new());
+        let fan_out = FanOutDispatchEventSink::new(vec![a.clone(), b.clone()]);
+
+        fan_out.emit_sync(DispatchEvent::new(Stage::RequestRecorded, Outcome::Ok, "exec-1"));
+
+        assert_eq!(a.events().await.len(), 1);
+        assert_eq!(b.events().await.len(), 1);
+    }
+
+    #[tokio::test]
     async fn boothby_event_sink_arms_the_queue_for_a_trigger_stage() {
         let queue = crate::boothby_events::BoothbyEventQueue::new(Arc::new(tokio::sync::Notify::new()));
         let sink = BoothbyEventSink::new(queue.clone());
@@ -126,6 +148,19 @@ mod tests {
             queue.take_due(boss_engine_utils::epoch_time::now_epoch_secs() + 10_000, 0),
             None,
             "pane_spawned is not a Boothby trigger stage"
+        );
+    }
+
+    #[tokio::test]
+    async fn boothby_event_sink_arms_the_queue_on_sync_emit() {
+        let queue = crate::boothby_events::BoothbyEventQueue::new(Arc::new(tokio::sync::Notify::new()));
+        let sink = BoothbyEventSink::new(queue.clone());
+
+        sink.emit_sync(DispatchEvent::new(Stage::DeadPidReconcile, Outcome::Ok, "exec-1"));
+
+        assert_eq!(
+            queue.take_due(boss_engine_utils::epoch_time::now_epoch_secs() + 10_000, 0),
+            Some("event:dead_pid_reconcile".to_owned()),
         );
     }
 }
