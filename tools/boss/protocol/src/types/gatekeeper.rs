@@ -19,6 +19,17 @@ pub struct GatekeeperOutcome {
 }
 
 impl GatekeeperOutcome {
+    /// Complete text fallback for readers that do not render the structured audit.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} — {}\nSituation: {}\nActions:\n- {}",
+            self.decision,
+            self.reason,
+            self.situation,
+            self.actions.join("\n- ")
+        )
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         for (field, value) in [
             ("situation", &self.situation),

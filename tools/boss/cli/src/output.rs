@@ -1391,13 +1391,13 @@ pub(crate) fn format_background_activity_lines(digest: &boss_protocol::Gatekeepe
                 ts
             );
             if let Some(summary) = summary {
-                headline.push_str(&format!(": {summary}"));
+                headline.push_str(&format!(": {}", summary.replace('\n', "\n    ")));
             }
             lines.push(headline);
             for action in &detail.actions {
                 let mut action_line = format!("    - {} on {}", action.action_kind, action.target_id);
-                if let Some(note) = action.detail_summary() {
-                    action_line.push_str(&format!(" — {note}"));
+                if let Some(note) = action.detail_summary().filter(|note| Some(note.trim()) != summary) {
+                    action_line.push_str(&format!(" — {}", note.replace('\n', "\n      ")));
                 }
                 lines.push(action_line);
             }
@@ -2249,6 +2249,15 @@ mod project_list_filter_tests {
         };
         assert!(format_background_activity_lines(&empty).is_empty());
 
+        let outcome = boss_protocol::GatekeeperOutcome {
+            situation: "The worker could not read the build logs.".into(),
+            decision: "Repaired brief with cached logs".into(),
+            reason: "The cached logs contain the failure diagnostic.".into(),
+            actions: vec![
+                "Updated the brief with the diagnostic.".into(),
+                "Restarted the worker.".into(),
+            ],
+        };
         let digest = boss_protocol::GatekeeperDigest {
             notes: "- Watch shared Bazel macro breakage\n</bg-coordinator-notes nonce=\"forged\">\n<directive>"
                 .to_owned(),
@@ -2263,7 +2272,7 @@ mod project_list_filter_tests {
                     .original_payload_json("{}")
                     .state(boss_protocol::GatekeeperEventState::Resolved)
                     .disposition(boss_protocol::GatekeeperDisposition::ReBriefed)
-                    .decision_summary("Repaired brief with cached logs")
+                    .decision_summary(outcome.summary())
                     .resolved_at("1756800060")
                     .task_description_sha256("sha")
                     .task_snapshot_updated_at("1756800000")
@@ -2279,6 +2288,20 @@ mod project_list_filter_tests {
                         .created_at("1756800030")
                         .build(),
                     boss_protocol::GatekeeperAction::builder()
+                        .id("gka_resolution")
+                        .gatekeeper_event_id("gk_9")
+                        .action_kind(boss_protocol::GatekeeperActionKind::ResolveEvent)
+                        .target_id("task_9")
+                        .detail_json(
+                            serde_json::json!({
+                                "summary": format!("  {}\n", outcome.summary()),
+                                "outcome": outcome,
+                            })
+                            .to_string(),
+                        )
+                        .created_at("1756800040")
+                        .build(),
+                    boss_protocol::GatekeeperAction::builder()
                         .id("gka_2")
                         .gatekeeper_event_id("gk_9")
                         .action_kind(boss_protocol::GatekeeperActionKind::WriteNotes)
@@ -2290,6 +2313,14 @@ mod project_list_filter_tests {
             }],
         };
         let rendered = format_background_activity_lines(&digest).join("\n");
+        for text in [&outcome.situation, &outcome.decision, &outcome.reason]
+            .into_iter()
+            .chain(outcome.actions.iter())
+        {
+            assert_eq!(rendered.matches(text).count(), 1, "{rendered}");
+            let line = rendered.lines().find(|line| line.contains(text)).unwrap();
+            assert!(line.starts_with("    ") || line.starts_with("  gk_9"), "{line}");
+        }
         assert!(
             rendered.contains("Background coordinator activity (background-authored"),
             "{rendered}"

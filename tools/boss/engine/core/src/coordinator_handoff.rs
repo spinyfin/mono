@@ -330,19 +330,19 @@ pub fn render_background_activity_section(
                 event.status_label(),
                 ts
             ));
-            if let Some(summary) = event
+            let summary = event
                 .decision_summary
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                out.push_str(&format!(": {}", escape_untrusted_data(summary)));
+                .filter(|s| !s.is_empty());
+            if let Some(summary) = summary {
+                out.push_str(&format!(": {}", escape_untrusted_data(summary).replace('\n', "\n    ")));
             }
             out.push('\n');
             for action in &detail.actions {
                 out.push_str(&format!("  - `{}` on `{}`", action.action_kind, action.target_id));
-                if let Some(note) = action.detail_summary() {
-                    out.push_str(&format!(" — {}", escape_untrusted_data(&note)));
+                if let Some(note) = action.detail_summary().filter(|note| Some(note.trim()) != summary) {
+                    out.push_str(&format!(" — {}", escape_untrusted_data(&note).replace('\n', "\n    ")));
                 }
                 out.push('\n');
             }
@@ -811,6 +811,15 @@ mod tests {
 
     #[test]
     fn brief_renders_background_activity_and_notes_explicitly_labelled_background_authored() {
+        let outcome = boss_protocol::GatekeeperOutcome {
+            situation: "The worker could not read the build logs.".into(),
+            decision: "Repaired brief with cached logs".into(),
+            reason: "The cached logs contain the failure diagnostic.".into(),
+            actions: vec![
+                "Updated the brief with the diagnostic.".into(),
+                "Restarted the worker.".into(),
+            ],
+        };
         let digest = GatekeeperDigest {
             notes: "- Three workers hit the same broken Bazel macro".to_owned(),
             evaluation_requeues: 0,
@@ -824,7 +833,7 @@ mod tests {
                     .original_payload_json("{}")
                     .state(boss_protocol::GatekeeperEventState::Resolved)
                     .disposition(boss_protocol::GatekeeperDisposition::ReBriefed)
-                    .decision_summary("Inlined missing measurement into brief")
+                    .decision_summary(outcome.summary())
                     .resolved_at((NOW - 120).to_string())
                     .task_description_sha256("abc")
                     .task_snapshot_updated_at((NOW - 180).to_string())
@@ -838,6 +847,20 @@ mod tests {
                         .target_id("task_1")
                         .detail_json(r#"{"summary":"Updated task description"}"#)
                         .created_at((NOW - 150).to_string())
+                        .build(),
+                    boss_protocol::GatekeeperAction::builder()
+                        .id("gka_resolution")
+                        .gatekeeper_event_id("gk_1")
+                        .action_kind(boss_protocol::GatekeeperActionKind::ResolveEvent)
+                        .target_id("task_1")
+                        .detail_json(
+                            serde_json::json!({
+                                "summary": format!("  {}\n", outcome.summary()),
+                                "outcome": outcome,
+                            })
+                            .to_string(),
+                        )
+                        .created_at((NOW - 140).to_string())
                         .build(),
                     boss_protocol::GatekeeperAction::builder()
                         .id("gka_2")
@@ -860,6 +883,15 @@ mod tests {
                 .background_activity(&digest)
                 .build(),
         );
+        for part in [&outcome.situation, &outcome.decision, &outcome.reason]
+            .into_iter()
+            .chain(outcome.actions.iter())
+        {
+            assert_eq!(text.matches(part).count(), 1, "{text}");
+            let line = text.lines().find(|line| line.contains(part)).unwrap();
+            assert!(line.starts_with("    ") || line.starts_with("- `gk_1`"), "{line}");
+        }
+        assert!(text.contains("  - `resolve_event` on `task_1`\n"), "{text}");
         assert!(
             text.contains("Background coordinator activity (background-authored"),
             "{text}"
