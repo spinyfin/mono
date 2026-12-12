@@ -268,6 +268,9 @@ pub enum FrontendEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bytes: Option<u64>,
     },
+    /// The guarded Boothby executor verdict, including ordinary refusals.
+    #[worker(passthrough)]
+    BoothbyActed { outcome: crate::BoothbyActOutcome },
     #[worker(passthrough)]
     ChoresList { product_id: String, chores: Vec<Task> },
     /// Response to [`FrontendRequest::GetCiBudget`].
@@ -653,9 +656,6 @@ pub enum FrontendEvent {
         attempt_id: String,
         pr_url: String,
     },
-    /// The guarded Boothby executor verdict, including ordinary refusals.
-    #[worker(passthrough)]
-    BoothbyActed { outcome: crate::BoothbyActOutcome },
     /// Reply for [`FrontendRequest::GetConflictRules`]: the per-path conflict
     /// rules the engine is configured with (empty when none are configured).
     #[worker(passthrough)]
