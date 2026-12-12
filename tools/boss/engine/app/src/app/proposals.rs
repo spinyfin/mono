@@ -557,6 +557,17 @@ struct AfterAck {
     apply_proposal_id: Option<String>,
 }
 
+fn review_outcomes_include_fixed(canonical_json: &str) -> bool {
+    serde_json::from_str::<boss_protocol::ReviewOutcomesProposalPayload>(canonical_json)
+        .ok()
+        .is_some_and(|payload| {
+            payload
+                .outcomes
+                .iter()
+                .any(|outcome| outcome.outcome == boss_protocol::ReviewFindingDisposition::Fixed)
+        })
+}
+
 /// Submit a validated proposal for an attributed caller: everything a
 /// `SubmitProposal` does except attribute the caller and send the answer.
 ///
@@ -672,20 +683,20 @@ pub(super) async fn submit_for_caller(
     }
 
     if kind == ProposalKind::ReviewOutcomes
+        && review_outcomes_include_fixed(canonical_json)
         && work_db
             .review_remediation_needs_pr(&caller.execution_id)
             .map_err(|err| ProposalSubmissionError::new(ProposalErrorCode::Internal, err.to_string()))?
-    {
-        server_state
+        && let Err(err) = server_state
             .completion_handler
             .bind_published_pr_before_outcomes(&caller.execution_id)
             .await
-            .map_err(|err| {
-                ProposalSubmissionError::new(
-                    ProposalErrorCode::Internal,
-                    format!("Could not bind published PR: {err:#}"),
-                )
-            })?;
+    {
+        tracing::warn!(
+            execution_id = %caller.execution_id,
+            error = %err,
+            "publication recovery before review outcomes failed; continuing with outcome validation"
+        );
     }
 
     // Validate the wait read-only first so a duration/cap refusal never
