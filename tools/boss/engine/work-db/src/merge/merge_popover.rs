@@ -546,10 +546,17 @@ fn review_status_for_kind(
     } else {
         "Inspect the file differences below."
     };
-    let detail = format!(
-        "{}\n{inspect} Accept the fix and request the merge, or request a revision.",
-        review.primary_concern.as_deref().unwrap_or(&review.summary)
-    );
+    // The persisted review keeps the comparison's own wording in
+    // `repair_review.detail`. The popover restates it the same way the
+    // unresolved-comparison path does, so the card never leads with a
+    // raw failure string.
+    let cause = sanitize_cause(review.primary_concern.as_deref().unwrap_or(&review.summary));
+    let lead = if cause.is_empty() {
+        UNREVIEWED.to_owned()
+    } else {
+        format!("{REPAIR_UNCONFIRMED}\n{cause}")
+    };
+    let detail = format!("{lead}\n{inspect} Accept the fix and request the merge, or request a revision.");
     let mut status = build(task, "Merge: review needed", detail, "attention", ASK_AGAIN);
     status.repair_review = Some(review.normalized());
     status

@@ -1719,5 +1719,32 @@ fn merge_order_stagger_keeps_scheduled_not_before() {
     assert!(wait.dispatch_failures.is_empty());
 }
 
+#[test]
+fn unscheduled_wait_names_the_next_actor_from_the_reason() {
+    let db = db();
+    let product = create_test_product(&db);
+    let item = create_test_chore(&db, &product.id, "pull request already open");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = 'https://github.com/test/repo/pull/7' WHERE id = ?1",
+            [&item.id],
+        )
+        .unwrap();
+    let runtime = wait_of(&db, &product.id, &item.id);
+    assert_eq!(
+        runtime.dispatch_wait_reason.as_deref(),
+        Some(DISPATCH_WAIT_REASON_PR_OPEN)
+    );
+    assert!(
+        runtime.wait_chain.is_empty(),
+        "this unscheduled wait has no root walk to name an actor"
+    );
+    assert_eq!(
+        runtime.next_actor.as_deref(),
+        Some(actor_for_wait_reason(DISPATCH_WAIT_REASON_PR_OPEN))
+    );
+}
+
 #[path = "dispatch_failure_history_tests.rs"]
 mod dispatch_failure_history_tests;

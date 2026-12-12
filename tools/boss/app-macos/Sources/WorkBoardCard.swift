@@ -164,7 +164,20 @@ struct WorkBoardCardItem: View {
         let parkedProjectID = task.isParkedViaProject ? task.parkedVia.map { String($0.dropFirst("project:".count)) } : nil
         let mergeActions = WorkMergeActionHandlers(
             workItemID: task.id,
-            startReview: task.prURL.map { url in { model.engine.sendStartPrReview(prURL: url) } },
+            startReview: task.prURL.flatMap { url in
+                guard let identity = parseGitHubPRURL(url), let prNumber = Int(identity.number) else {
+                    return nil
+                }
+                return {
+                    model.startAIReview(
+                        target: WorkCardStatus.StartAIReviewTarget(
+                            workItemID: task.id,
+                            prNumber: prNumber,
+                            repo: "\(identity.org)/\(identity.repo)"
+                        )
+                    )
+                }
+            },
             requestMerge: onMergeWhenReady,
             willConfirmMergeRequest: { model.presentInitialMergeConfirmation(for: task.id) },
             openRevision: task.hasInProgressRevision ? revealActiveRevision : nil,

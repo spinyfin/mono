@@ -17,12 +17,8 @@ use super::review_badge::{ReviewKey, review_family_cte};
 use super::work_dependencies as deps;
 use super::*;
 use boss_engine_storage_values::dispatch_wait::{
-    DISPATCH_WAIT_REASON_AUTOMATION_PAUSED, DISPATCH_WAIT_REASON_AUTOSTART_OFF,
-    DISPATCH_WAIT_REASON_AWAITING_REDISPATCH, DISPATCH_WAIT_REASON_DEFERRED, DISPATCH_WAIT_REASON_DELIBERATE_PARK,
-    DISPATCH_WAIT_REASON_DISPATCH_PAUSED, DISPATCH_WAIT_REASON_DRIVER_QUOTA, DISPATCH_WAIT_REASON_FOCUS_MODE,
-    DISPATCH_WAIT_REASON_HOST_LEASE_PARK, DISPATCH_WAIT_REASON_HUMAN_DRIVEN, DISPATCH_WAIT_REASON_HUMAN_REVIEW,
-    DISPATCH_WAIT_REASON_KIRO_CONCURRENCY, DISPATCH_WAIT_REASON_NOT_BEFORE, DISPATCH_WAIT_REASON_PARKED,
-    DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT, DISPATCH_WAIT_REASON_RECOVERY_ATTENTION, dispatch_wait_phrase,
+    DISPATCH_WAIT_REASON_AWAITING_REDISPATCH, DISPATCH_WAIT_REASON_DISPATCH_PAUSED, actor_for_wait_reason,
+    dispatch_wait_phrase,
 };
 use boss_github::pr_url::repo_pr_label;
 use boss_protocol::{DispatchWaitBlocker, NEXT_ACTOR_BOSS, NEXT_ACTOR_EXTERNAL, NEXT_ACTOR_HUMAN, WaitBlockerRef};
@@ -654,33 +650,6 @@ fn classify_ready_live(live: &LiveExec) -> (String, &'static str) {
         return (dispatch_wait_phrase(reason), actor_for_wait_reason(reason));
     }
     ("queued".to_owned(), NEXT_ACTOR_BOSS)
-}
-
-fn actor_for_wait_reason(reason: &str) -> &'static str {
-    match reason {
-        DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT
-        | DISPATCH_WAIT_REASON_DRIVER_QUOTA
-        | DISPATCH_WAIT_REASON_KIRO_CONCURRENCY
-        | DISPATCH_WAIT_REASON_NOT_BEFORE
-        | DISPATCH_WAIT_REASON_HOST_LEASE_PARK => NEXT_ACTOR_EXTERNAL,
-        DISPATCH_WAIT_REASON_DISPATCH_PAUSED
-        | DISPATCH_WAIT_REASON_FOCUS_MODE
-        | DISPATCH_WAIT_REASON_AUTOSTART_OFF
-        | DISPATCH_WAIT_REASON_HUMAN_DRIVEN
-        | DISPATCH_WAIT_REASON_PARKED
-        | DISPATCH_WAIT_REASON_DEFERRED
-        | DISPATCH_WAIT_REASON_RECOVERY_ATTENTION
-        | DISPATCH_WAIT_REASON_DELIBERATE_PARK
-        | DISPATCH_WAIT_REASON_HUMAN_REVIEW
-        | DISPATCH_WAIT_REASON_AUTOMATION_PAUSED
-        | boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DISPATCH_FAILED
-        | boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_WORKSPACE_POSITIONING_REFUSED => {
-            NEXT_ACTOR_HUMAN
-        }
-        "run_ended" | "repo_unresolved" | "pr_open" => NEXT_ACTOR_HUMAN,
-        "unclassified" | "" => "",
-        _ => NEXT_ACTOR_BOSS,
-    }
 }
 
 fn load_nodes(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, NodeRow>> {
