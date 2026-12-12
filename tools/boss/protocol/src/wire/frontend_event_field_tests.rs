@@ -31,6 +31,7 @@ fn driver_traffic_split_result_pins_nested_share_field_names() {
     assert!(v.get("effective").is_none(), "{v}");
     assert!(v.get("exclusions").is_none(), "{v}");
     assert!(v.get("all_unavailable").is_none(), "{v}");
+    assert!(v.get("kiro_concurrency").is_none(), "{v}");
 }
 
 #[test]
@@ -57,6 +58,7 @@ fn driver_traffic_split_result_round_trips_effective_routing() {
             effective: Some(DriverTrafficSplit::new(0, 33, 67, 0)),
             exclusions: vec!["agy excluded: quota exhausted until 2026-01-01T00:00:00Z".into()],
             all_unavailable: false,
+            kiro_concurrency: None,
         },
     };
     let v = serde_json::to_value(&event).unwrap();
@@ -75,6 +77,7 @@ fn driver_traffic_split_result_round_trips_effective_routing() {
                 vec!["agy excluded: quota exhausted until 2026-01-01T00:00:00Z"]
             );
             assert!(!routing.all_unavailable);
+            assert!(routing.kiro_concurrency.is_none());
         }
         other => panic!("{other:?}"),
     }

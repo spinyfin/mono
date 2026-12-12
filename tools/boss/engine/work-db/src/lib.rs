@@ -887,6 +887,7 @@ mod host_timing;
 mod ideas;
 mod ingress_writer;
 mod insert_helpers;
+mod kiro_concurrency;
 mod launch_evidence;
 mod legacy_store_cleanup;
 mod list_filter;
@@ -1108,6 +1109,7 @@ pub use host_timing::{
     StoredHostTimingBracketOutcome,
 };
 pub use insert_helpers::*;
+pub use kiro_concurrency::KiroConcurrencyConfig;
 pub use launch_evidence::{
     LAUNCH_PROMPT_RETENTION_SECS, LaunchEvidenceInput, LaunchEvidenceSummary, LaunchPrompt, StoredLaunchEvidence,
     TreatmentApplication, TreatmentApplications,

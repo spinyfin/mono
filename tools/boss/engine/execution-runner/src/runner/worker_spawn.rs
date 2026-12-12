@@ -28,7 +28,8 @@ use crate::effort::{
 };
 use crate::structured_output::StructuredOutputKind;
 use crate::work::{
-    REASON_ALLOCATION, REASON_CAPABILITY, REASON_LEGACY_PERCENTAGE, WorkDb, WorkExecution, WorkItem, pin_is_honourable,
+    REASON_ALLOCATION, REASON_ALLOCATION_OVERFLOW, REASON_CAPABILITY, REASON_LEGACY_PERCENTAGE, WorkDb, WorkExecution,
+    WorkItem, pin_is_honourable,
 };
 use boss_execution_contracts::{PoolDispatchPolicy, REVIEW_GUIDE_DRIVER, pool_dispatch_policy_for_worker_id};
 use boss_protocol::{
@@ -1186,7 +1187,7 @@ pub async fn compose_worker_spawn(
             .filter(|decision| {
                 matches!(
                     decision.reason,
-                    REASON_ALLOCATION | REASON_CAPABILITY | REASON_LEGACY_PERCENTAGE
+                    REASON_ALLOCATION | REASON_ALLOCATION_OVERFLOW | REASON_CAPABILITY | REASON_LEGACY_PERCENTAGE
                 )
             })
             .and_then(|decision| decision.driver)

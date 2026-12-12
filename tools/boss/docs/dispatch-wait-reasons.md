@@ -137,3 +137,5 @@ The chain decides which task the engine starts next, so it no longer applies to 
 Quota signals without a reset time are held for 15 minutes before a real dispatch probes the entitlement. The first claim after expiry holds that driver for 120 seconds, preventing a burst of simultaneous probes. The probing execution retains permission through its launch recheck. Availability is stored in metadata and survives engine restarts.
 
 `provider_rate_limit` is a short throttle (at most 15 minutes when a duration is supplied). It delays the successor until retry-after without excluding its driver. Provider-limited runs preserve both retry counters and do not count toward the terminal-execution churn guard. Errors without a provider-limit signal retain ordinary failure handling.
+
+`kiro_concurrency` means allocation picked Kiro, Kiro is at its adaptive credit-rate cap, and no other eligible driver can take the row. The configured Kiro share is unchanged; work that can overflow onto remaining drivers does so with reason `allocation_overflow` instead of waiting. The wait is rechecked on a short rolling deadline so occupancy dropping can admit work before the next step-up.

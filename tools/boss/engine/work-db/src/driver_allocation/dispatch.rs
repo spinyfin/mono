@@ -84,11 +84,12 @@ pub(crate) fn refresh_execution_driver_decision_conn(
     // equality early return so the card is no longer "Waiting for quota".
     conn.execute(
         "UPDATE work_executions SET dispatch_not_before=NULL, dispatch_not_before_source=NULL, dispatch_wait_reason=NULL
-         WHERE id=?1 AND dispatch_not_before_source IN (?2, ?3)",
+         WHERE id=?1 AND dispatch_not_before_source IN (?2, ?3, ?4)",
         params![
             execution_id,
             boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA,
-            boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION
+            boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION,
+            boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_KIRO_CONCURRENCY
         ],
     )?;
     if previous.as_ref() == Some(&decision) {

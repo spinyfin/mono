@@ -112,18 +112,18 @@ async fn pane_refusal_holds_dispatch_then_resumes_the_same_worker() {
     assert_eq!(held["kiro"].until_epoch_s, f.clock + 300);
     assert!(held["kiro"].provider_message.contains("example-request"));
     let availability = f.db.driver_availability().unwrap();
-    assert!(
-        availability
-            .blocked
-            .iter()
-            .any(|b| b.driver == "kiro" && b.provider_message.contains(MESSAGE))
-    );
+    assert!(availability.blocked.iter().all(|block| block.driver != "kiro"));
     assert!(
         availability
             .exclusions
             .iter()
-            .any(|line| line.starts_with("kiro excluded:"))
+            .all(|line| !line.starts_with("kiro excluded: quota"))
     );
+    let cap = availability
+        .kiro_concurrency
+        .expect("credit-rate applies the adaptive cap");
+    assert_eq!(cap.limit, 1);
+    assert!(cap.last_signal.contains("example-request") || cap.last_signal.contains(MESSAGE));
     assert_eq!(f.pass(&nudger, 299).await.nudged, 0);
     assert_eq!(
         f.db.list_driver_exhaustion().unwrap()["kiro"].until_epoch_s,
