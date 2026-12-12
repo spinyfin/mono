@@ -203,6 +203,8 @@ mod tests {
             LiveSpawnRouting::none(),
             ReadoptionEvidence::LiveShellPid,
         );
+        assert!(before.last_event_at.is_some());
+        assert!(before.last_tool_ended_at.is_some());
         assert_eq!(reg.get(1).unwrap(), before);
         apply(&reg, "run_terminal_command", "B", 4, true);
         assert!(reg.get(1).unwrap().current_tool.is_none());

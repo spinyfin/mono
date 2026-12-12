@@ -15,6 +15,18 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Read tool identity from the supported native hook and stdout dialects.
+pub fn hook_tool_call_id(raw: &serde_json::Value) -> Option<String> {
+    ["tool_use_id", "toolUseId", "toolCallId"]
+        .iter()
+        .find_map(|key| raw.get(key).and_then(serde_json::Value::as_str))
+        .or_else(|| raw.pointer("/toolCall/id").and_then(serde_json::Value::as_str))
+        .or_else(|| raw.pointer("/payload/toolCallId").and_then(serde_json::Value::as_str))
+        .or_else(|| raw.pointer("/item/id").and_then(serde_json::Value::as_str))
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WorkerEvent {

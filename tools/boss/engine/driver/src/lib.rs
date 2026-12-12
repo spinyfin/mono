@@ -1455,14 +1455,6 @@ pub trait ProgressIdentityStore: Send + Sync {
     fn progress_run_is_non_terminal(&self, run_id: &str) -> Result<bool, String>;
 }
 
-fn hex_encode(value: &str) -> String {
-    value.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn json_string(value: &str) -> String {
-    serde_json::to_string(value).expect("string JSON encoding is infallible")
-}
-
 /// Wrap a PreToolUse guard so a deny/block still forwards a call-scoped close.
 ///
 /// Env keys and the shim path are hex-encoded so this wrapper is not itself
@@ -1471,6 +1463,8 @@ fn json_string(value: &str) -> String {
 /// settings golden can normalise them) and repeated as arguments to `:` so
 /// settings tests still see its env prefixes, script paths, and inline source.
 pub fn guard_with_call_completion(command: &str, config: &ProgressObservationConfig) -> String {
+    let hex_encode = |value: &str| value.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let json_string = |value: &str| serde_json::to_string(value).expect("string JSON encoding is infallible");
     // Preserve the guard's decision verbatim; only add a terminal observation
     // when it refuses execution, since the provider may never emit a result.
     let script = format!(
@@ -1522,17 +1516,7 @@ sys.exit(result.returncode)
     )
 }
 
-/// Read tool identity from the supported native hook and stdout dialects.
-pub fn hook_tool_call_id(raw: &serde_json::Value) -> Option<String> {
-    ["tool_use_id", "toolUseId", "toolCallId"]
-        .iter()
-        .find_map(|key| raw.get(key).and_then(serde_json::Value::as_str))
-        .or_else(|| raw.pointer("/toolCall/id").and_then(serde_json::Value::as_str))
-        .or_else(|| raw.pointer("/payload/toolCallId").and_then(serde_json::Value::as_str))
-        .or_else(|| raw.pointer("/item/id").and_then(serde_json::Value::as_str))
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
-}
+pub use boss_protocol::hook_tool_call_id;
 
 /// Mutable normalizer owned by one progress ingress.
 ///
