@@ -94,6 +94,32 @@ final class NavigatorPerformanceTests: XCTestCase {
         XCTAssertEqual(model.projectName(for: project.id), project.name)
     }
 
+    func testUnchangedNavigatorSectionsKeepTheirRowBuffers() throws {
+        let ready = NavigatorTestFixture.task("ready", section: "ready", project: "alpha")
+        var working = NavigatorTestFixture.task("working", project: "alpha")
+        let model = NavigatorTestFixture.model([ready, working])
+        let before = model.navigatorSnapshot
+
+        working.name = "Updated working row"
+        model.applyIncrementalTaskUpdate(working, isChore: false)
+        let after = model.navigatorSnapshot
+        XCTAssertNotEqual(before.revision, after.revision)
+        XCTAssertEqual(after.sections.first { $0.section == .working }?.rows.first?.task.name, working.name)
+
+        let previousReady = try XCTUnwrap(before.sections.first { $0.section == .ready })
+        let nextReady = try XCTUnwrap(after.sections.first { $0.section == .ready })
+        _ = NavigatorWorkCounters.shared.drain()
+        XCTAssertEqual(previousReady, nextReady)
+        XCTAssertEqual(NavigatorWorkCounters.shared.drain()[.rowComparison, default: 0], 0,
+                       "Unchanged sections compare without walking their rows")
+
+        model.workSearchText = "Updated working"
+        let filtered = model.navigatorSnapshot
+        XCTAssertTrue(try XCTUnwrap(filtered.sections.first { $0.section == .ready }).rows.isEmpty)
+        XCTAssertEqual(filtered.sections.first { $0.section == .ready }?.total, 1)
+        XCTAssertEqual(filtered.sections.first { $0.section == .working }?.rows.first?.id, working.id)
+    }
+
     private func largeBoard() -> ChatViewModel {
         let model = NavigatorTestFixture.model([])
         let product = NavigatorTestFixture.product
@@ -137,6 +163,7 @@ final class NavigatorPerformanceTests: XCTestCase {
     /// them caused, per kind of work.
     private func measure(_ name: String, _ model: ChatViewModel, _ host: NSView,
                          _ steps: [() -> Void]) async throws -> [NavigatorWork: Int] {
+        let started = ContinuousClock.now
         var worst: [NavigatorWork: Int] = [:]
         for step in steps {
             _ = NavigatorWorkCounters.shared.drain()
@@ -145,7 +172,7 @@ final class NavigatorPerformanceTests: XCTestCase {
             worst.merge(NavigatorWorkCounters.shared.drain(), uniquingKeysWith: max)
         }
         let line = NavigatorWork.allCases.map { "\($0)=\(worst[$0, default: 0])" }.joined(separator: " ")
-        print("NAVIGATOR_PERF \(name) steps=\(steps.count) worst_per_step: \(line)")
+        print("NAVIGATOR_PERF \(name) steps=\(steps.count) elapsed=\(started.duration(to: .now)) worst_per_step: \(line)")
         return worst
     }
 
