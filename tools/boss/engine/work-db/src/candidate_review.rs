@@ -157,31 +157,8 @@ fn install_candidate_raise_origin_deleted_trigger(conn: &Connection) -> Result<(
     Ok(())
 }
 
-fn load_origins(tx: &Connection, candidate_id: &str) -> Result<Vec<CandidateOrigin>> {
-    let mut stmt = tx.prepare(
-        "SELECT o.source_key, o.work_item_id, o.chain_root_id,
-                COALESCE(o.pr_url, origin.pr_url, root.pr_url), o.rationale, o.created_at
-         FROM candidate_origins o
-         LEFT JOIN tasks origin ON origin.id = o.work_item_id
-         LEFT JOIN tasks root ON root.id = o.chain_root_id
-         WHERE o.candidate_id = ?1 ORDER BY o.created_at, o.source_key",
-    )?;
-    Ok(stmt
-        .query_map([candidate_id], |row| {
-            Ok(CandidateOrigin {
-                source_key: row.get(0)?,
-                work_item_id: row.get(1)?,
-                chain_root_id: row.get(2)?,
-                pr_url: row.get(3)?,
-                rationale: row.get(4)?,
-                created_at: row.get(5)?,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
 fn payload_json(tx: &Connection, candidate: &CandidateTask) -> Result<String> {
-    let origins = load_origins(tx, &candidate.id)?;
+    let origins = crate::candidate_tasks::candidate_origins_in_tx(tx, &candidate.id)?;
     Ok(serde_json::json!({
         "candidate_id": candidate.id,
         "name": candidate.name,
@@ -201,7 +178,7 @@ fn payload_json(tx: &Connection, candidate: &CandidateTask) -> Result<String> {
 }
 
 fn live_origin(tx: &Connection, candidate_id: &str) -> Result<Option<Task>> {
-    let origins = load_origins(tx, candidate_id)?;
+    let origins = crate::candidate_tasks::candidate_origins_in_tx(tx, candidate_id)?;
     for origin in origins {
         if let Some(task) = query_task(tx, &origin.work_item_id)?.filter(|task| task.deleted_at.is_none()) {
             return Ok(Some(task));

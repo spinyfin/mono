@@ -2415,7 +2415,11 @@ fn select_target_question<'a>(
     matching.into_iter().max_by(|a, b| {
         let a_open = a.status == boss_protocol::OperatorQuestionStatus::Open;
         let b_open = b.status == boss_protocol::OperatorQuestionStatus::Open;
-        // Candidate Raises are inserted without an execution; worker cards always have one.
+        // Rank a non-empty execution_id as a worker card. Candidate Raises and
+        // gatekeeper RaiseCard inserts both store a NULL execution_id, so they
+        // rank as non-worker even when the RaiseCard is worker-kind. Harmless
+        // here: this selector only decides per-item `--choice` parsing, and
+        // those execution-less cards cannot be PerItemChoice.
         let a_worker = !a.question.execution_id.is_empty();
         let b_worker = !b.question.execution_id.is_empty();
         (a_open, a_worker, a.question.asked_at.as_str(), a.question.id.as_str()).cmp(&(
