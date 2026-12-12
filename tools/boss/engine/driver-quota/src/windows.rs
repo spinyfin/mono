@@ -213,6 +213,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![true, true, true, false]
         );
+        assert_eq!(
+            reading.windows.iter().map(|w| w.is_summary).collect::<Vec<_>>(),
+            vec![false, true, false, false],
+            "the all-models week is the provider-selected summary"
+        );
         assert!(
             !reading
                 .windows
@@ -253,6 +258,11 @@ mod tests {
                 panic!("expected reading: {outcome:?}")
             };
             assert_eq!(reading.windows.len(), 2);
+            assert_eq!(
+                reading.windows.iter().map(|w| w.is_summary).collect::<Vec<_>>(),
+                vec![true, false],
+                "the parser's summary window carries the all-models mark"
+            );
             assert!(
                 !reading
                     .windows

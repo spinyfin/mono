@@ -9,7 +9,7 @@
 
 use boss_protocol::{
     KiroAllowanceSource, KiroCreditPool, KiroPlanReport, QuotaCalibrationReport, QuotaCalibrationStatus,
-    QuotaClassWeight, QuotaClassWeightStatus, QuotaFitQuality, QuotaIntervalCounts, QuotaModelTokens, QuotaRefusalKind,
+    QuotaClassWeight, QuotaClassWeightStatus, QuotaFitQuality, QuotaIntervalCounts, QuotaModelTokens,
     QuotaSeriesCalibration,
 };
 
@@ -112,7 +112,7 @@ fn series_lines(series: &QuotaSeriesCalibration, tz: &DisplayTz) -> Vec<String> 
         ));
     }
     for reason in &series.reasons {
-        lines.push(format!("  Why not ({}): {}", refusal_label(reason.kind), reason.detail));
+        lines.push(format!("  Why not ({}): {}", reason.kind.label(), reason.detail));
     }
     if !series.weights.is_empty() {
         lines.push("  Weights, in points per million tokens ± one standard error:".to_owned());
@@ -366,20 +366,6 @@ fn kiro_allowance_line(kiro: &KiroCreditPool) -> String {
     }
 }
 
-fn refusal_label(kind: QuotaRefusalKind) -> &'static str {
-    match kind {
-        QuotaRefusalKind::NoUsableIntervals => "no usable intervals",
-        QuotaRefusalKind::NoBossTokens => "no engine tokens",
-        QuotaRefusalKind::TooFewSamples => "too few samples",
-        QuotaRefusalKind::TooLittleMovement => "too little quota movement",
-        QuotaRefusalKind::ReadingsTooCoarse => "readings too coarse",
-        QuotaRefusalKind::NotCumulative => "quota not cumulative",
-        QuotaRefusalKind::PoorFit => "poor fit",
-        QuotaRefusalKind::Contaminated => "too much usage outside Boss",
-        QuotaRefusalKind::ClassesNotSeparable => "token classes not separable",
-    }
-}
-
 fn span_label(seconds: i64) -> String {
     if seconds > 0 && seconds % 86_400 == 0 {
         format!("{} d", seconds / 86_400)
@@ -392,7 +378,7 @@ fn span_label(seconds: i64) -> String {
 
 /// Three significant digits without scientific notation, so a weight of
 /// `0.000412` and a movement of `85.2` both read at a glance.
-fn significant(value: f64) -> String {
+pub(super) fn significant(value: f64) -> String {
     if !value.is_finite() {
         return "unknown".to_owned();
     }
@@ -405,7 +391,9 @@ fn significant(value: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use boss_protocol::{DriverQuotaWindow, QuotaCalibrationRefusal, QuotaDriverGap, QuotaTokenClass};
+    use boss_protocol::{
+        DriverQuotaWindow, QuotaCalibrationRefusal, QuotaDriverGap, QuotaRefusalKind, QuotaTokenClass,
+    };
     use clap::Parser;
 
     use super::*;

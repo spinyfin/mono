@@ -102,6 +102,13 @@ pub struct DriverQuotaLimit {
     pub id: String,
     pub label: String,
     pub model_group: Option<String>,
+    /// True for the window the provider parser selected as this reading's
+    /// summary. For providers that report a whole-plan weekly allowance this
+    /// is the allowance that covers every model; it is a provider-derived
+    /// mark, never inferred from the label or from a missing model group.
+    #[serde(default)]
+    #[builder(default)]
+    pub is_summary: bool,
     /// False for a group that Boss does not dispatch through this driver.
     pub applies_to_dispatch: bool,
     pub used_percent: f64,
@@ -128,7 +135,13 @@ impl DriverQuotaLimit {
 
 impl DriverQuotaReading {
     /// Retain a provider window as the compatibility summary, never an average.
-    pub fn from_windows(windows: Vec<DriverQuotaLimit>, summary: usize) -> Self {
+    pub fn from_windows(mut windows: Vec<DriverQuotaLimit>, summary: usize) -> Self {
+        // The parser's selected summary is the provider-derived mark of the
+        // allowance that covers every model. Keep it on the window itself so
+        // it survives persistence and reaches the stored calibration.
+        for (index, window) in windows.iter_mut().enumerate() {
+            window.is_summary = index == summary;
+        }
         let first = &windows[summary];
         Self {
             used_percent: first.used_percent,
@@ -300,6 +313,12 @@ pub struct DriverQuotaHistoryInterval {
     /// Optional model group from [`DriverQuotaLimit::model_group`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_group: Option<String>,
+    /// True when the underlying allowance was the provider parser's summary
+    /// window for the reading. Carries the provider-derived all-models mark
+    /// through history into the stored calibration.
+    #[serde(default)]
+    #[builder(default)]
+    pub is_summary: bool,
     /// The provider window reset between the two readings; no delta is meaningful.
     #[serde(default)]
     #[builder(default)]

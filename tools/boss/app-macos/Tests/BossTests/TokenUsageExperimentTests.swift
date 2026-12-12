@@ -1279,6 +1279,102 @@ final class TokenUsageExperimentTests: XCTestCase {
         XCTAssertEqual(trend.selectedFilterValues, [.driver: ["claude"]])
     }
 
+    func testQuotaShareRowsShowSeparateAllowancesGapsAndKiro() {
+        let snapshot = ExperimentComparisonBuilder.previewSnapshotForDeltaColors()
+        let rows = snapshot.quotaShareRows
+        XCTAssertEqual(rows.map(\.id), [
+            "quota-claude-weekly:all",
+            "quota-claude-weekly:sonnet",
+            "quota-codex-codex:primary",
+            "quota-kiro",
+        ])
+        XCTAssertTrue(
+            rows[0].metric.contains("claude") && rows[0].metric.contains("Current week (all models)"),
+            rows[0].metric
+        )
+        XCTAssertEqual(rows[0].treatment.text, "1.23% ± 0.0400")
+        XCTAssertEqual(rows[1].treatment.text, "2.00% ± 0.100")
+        XCTAssertTrue(rows[1].metric.contains("Current week (Sonnet)"), rows[1].metric)
+        XCTAssertTrue(rows[2].treatment.isUnknown)
+        XCTAssertEqual(rows[2].treatment.annotation, "not calibrated (too few samples: 3 blocks; 12 needed)")
+        XCTAssertEqual(rows[3].metric, "% of Kiro credit allowance per merged family")
+        XCTAssertEqual(rows[3].treatment.text, "1.50%")
+        XCTAssertEqual(rows[3].treatment.annotation, "lower bound")
+        XCTAssertEqual(rows[3].control.text, "0.400%")
+        XCTAssertNil(rows[3].control.annotation)
+        XCTAssertFalse(rows.contains { $0.metric.lowercased().contains("total") })
+        XCTAssertEqual(rows.filter { $0.metric.contains("claude") }.count, 2)
+
+        let unset = ExperimentComparisonBuilder.buildQuotaShareRows(
+            treatment: ArmOutcomes(
+                arm: "treatment",
+                outcomes: FamilyOutcomeMetrics.empty,
+                byDriver: [],
+                kiroQuotaShare: KiroQuotaShare()
+            ),
+            control: ArmOutcomes(
+                arm: "control",
+                outcomes: FamilyOutcomeMetrics.empty,
+                byDriver: [],
+                kiroQuotaShare: KiroQuotaShare()
+            ),
+            deltas: [],
+            kiroDelta: KiroQuotaShareDelta(notComparableReason: "allowance not set")
+        )
+        XCTAssertEqual(unset.count, 1)
+        XCTAssertEqual(unset[0].id, "quota-kiro")
+        XCTAssertTrue(unset[0].treatment.isUnknown)
+        XCTAssertEqual(unset[0].treatment.annotation, "allowance not set")
+        XCTAssertEqual(unset[0].delta?.annotation, "allowance not set")
+    }
+
+    func testQuotaShareRowsDisambiguateCollidingLabelsAndShowModelGroups() {
+        let treatment = ArmOutcomes(
+            arm: "treatment",
+            outcomes: FamilyOutcomeMetrics.empty,
+            byDriver: [],
+            quotaShare: [
+                QuotaShareLine(
+                    driver: "codex",
+                    limitId: "codex:primary",
+                    limitLabel: "secondary",
+                    modelGroup: "codex",
+                    percentPerMergedFamily: 0.5
+                ),
+                QuotaShareLine(
+                    driver: "codex",
+                    limitId: "codex-spark:secondary",
+                    limitLabel: "secondary",
+                    modelGroup: "codex-spark",
+                    percentPerMergedFamily: 0.25
+                ),
+            ]
+        )
+        let rows = ExperimentComparisonBuilder.buildQuotaShareRows(
+            treatment: treatment,
+            control: nil,
+            deltas: [
+                QuotaShareDelta(
+                    driver: "codex",
+                    limitId: "codex:primary",
+                    limitLabel: "secondary",
+                    modelGroup: "codex",
+                    percentPerMergedFamily: 0.25
+                )
+            ],
+            kiroDelta: nil
+        )
+        XCTAssertEqual(rows.map(\.id), [
+            "quota-codex-codex:primary",
+            "quota-codex-codex-spark:secondary",
+        ])
+        XCTAssertTrue(rows[0].metric.contains("(codex:primary)"), rows[0].metric)
+        XCTAssertTrue(rows[0].metric.contains("model group: codex;"), rows[0].metric)
+        XCTAssertTrue(rows[1].metric.contains("(codex-spark:secondary)"), rows[1].metric)
+        XCTAssertTrue(rows[1].metric.contains("model group: codex-spark;"), rows[1].metric)
+        XCTAssertEqual(rows[0].delta?.annotation?.contains("model group: codex"), true)
+    }
+
     func testCaptureScenesParseExperimentScenes() {
         XCTAssertEqual(
             TokenUsageCapture.parseScene(from: ["Boss", "--capture-token-usage-scene=experiments"]),

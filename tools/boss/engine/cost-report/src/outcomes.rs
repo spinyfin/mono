@@ -25,10 +25,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod cost;
 mod health;
+mod quota_share;
 
 use boss_protocol::{
     AffectedStageRunDeltas, AffectedStageRunStats, ArmOutcomes, DriverComparison, DriverOutcomes, ExperimentListEntry,
-    ExperimentOutcomeDeltas, ExperimentOutcomes, FamilyOutcomeMetrics, StageTokens, StageTokensDelta,
+    ExperimentOutcomeDeltas, ExperimentOutcomes, FamilyOutcomeMetrics, KiroCreditPool, QuotaCalibrationReport,
+    StageTokens, StageTokensDelta,
 };
 use boss_usage_report::{PIPELINE_STAGES, RunFold, median, pipeline_stage_of, trimmed_mean};
 
@@ -141,6 +143,12 @@ pub struct ExperimentOutcomesOptions<'a> {
     pub applicable_drivers: Option<&'a [&'a str]>,
     pub since_epoch_s: Option<i64>,
     pub until_epoch_s: Option<i64>,
+    /// Stored quota-weight calibration. When absent, quota-share lines read
+    /// as not calibrated.
+    pub quota_calibration: Option<&'a QuotaCalibrationReport>,
+    /// Kiro credit allowance used by the quota-share Kiro line. When absent
+    /// and the arm has Kiro runs, that line reads "allowance not set".
+    pub kiro: Option<&'a KiroCreditPool>,
 }
 
 /// Active stage scope for an experiment with a registered `primary_stage`.
@@ -288,8 +296,27 @@ pub fn build_experiment_outcomes_with_options(
     }
     let arms: Vec<ArmOutcomes> = arm_labels
         .iter()
-        .map(|arm| arm_outcomes(arm, &cohorts[arm], stage_scope, reached_stage))
+        .map(|arm| {
+            arm_outcomes(
+                arm,
+                &cohorts[arm],
+                stage_scope,
+                reached_stage,
+                options.quota_calibration,
+                options.kiro,
+            )
+        })
         .collect();
+    let (quota_share_deltas, kiro_quota_share_delta) = if experiment.is_some() && arms.len() == 2 {
+        quota_share::deltas(
+            scoped_merged(&cohorts[TREATMENT], stage_scope, reached_stage),
+            scoped_merged(&cohorts[CONTROL], stage_scope, reached_stage),
+            options.quota_calibration,
+            options.kiro,
+        )
+    } else {
+        (Vec::new(), None)
+    };
     let (comparable, not_comparable_reason, deltas, estimated_usd_not_comparable_reason) = if experiment.is_some() {
         let treatment = &arms[0].outcomes;
         let control = &arms[1].outcomes;
@@ -353,6 +380,8 @@ pub fn build_experiment_outcomes_with_options(
         .pricing_table_as_of(boss_cost_pricing::PRICING_TABLE_AS_OF)
         .maybe_estimated_usd_not_comparable_reason(estimated_usd_not_comparable_reason)
         .by_driver(by_driver)
+        .quota_share_deltas(quota_share_deltas)
+        .maybe_kiro_quota_share_delta(kiro_quota_share_delta)
         .notes(report_notes)
         .build()
 }
@@ -657,12 +686,35 @@ fn arm_outcomes(
     cohort: &[&FamilyOutcomeRecord],
     stage_scope: Option<StageScope<'_>>,
     reached_stage: bool,
+    calibration: Option<&QuotaCalibrationReport>,
+    kiro: Option<&KiroCreditPool>,
 ) -> ArmOutcomes {
+    let (quota_share, kiro_quota_share) =
+        quota_share::for_arm(scoped_merged(cohort, stage_scope, reached_stage), calibration, kiro);
     ArmOutcomes {
         arm: arm.to_owned(),
         outcomes: metrics_scoped(cohort, stage_scope, reached_stage),
         by_driver: by_driver_scoped(cohort, stage_scope, reached_stage),
+        quota_share,
+        kiro_quota_share,
     }
+}
+
+fn scoped_merged<'a>(
+    enrolled: &'a [&'a FamilyOutcomeRecord],
+    stage_scope: Option<StageScope<'_>>,
+    reached_stage: bool,
+) -> Vec<&'a FamilyOutcomeRecord> {
+    let cohort: Vec<&FamilyOutcomeRecord> = if reached_stage && let Some(scope) = stage_scope {
+        enrolled
+            .iter()
+            .copied()
+            .filter(|family| scope.family_qualifies(family))
+            .collect()
+    } else {
+        enrolled.to_vec()
+    };
+    cohort.into_iter().filter(|family| family.merged).collect()
 }
 
 pub(super) fn by_driver(cohort: &[&FamilyOutcomeRecord]) -> Vec<DriverOutcomes> {
@@ -1077,6 +1129,7 @@ fn notes(
             cost::MAX_UNPRICED_SHARE_FOR_COST_DELTA * 100.0,
         ),
         "Tokens, output tokens, input tokens, cache-creation tokens and cache-read tokens per merged family average only merged families whose every run, up to the merge, recorded that figure, with excluded counts reported; missing classes and unmeasured runs are never priced as zero. The median and the trimmed mean (highest and lowest 10% of families dropped, rounded down) are over the same families; one runaway family moves the mean but not them. Per-stage means count a family that ran nothing in a stage as zero, so they add up to the mean. Post-merge reviews run after the merge and are not in these figures: read them with `boss cost rows`.".into(),
+        "Estimated % of weekly quota per merged family is fitted from the stored quota-weight calibration (boss cost quota-weights), not a provider figure. Tokens are grouped by the driver of each run. Each weekly allowance of a driver is its own pool and is never added to another; agy and agy-3p are separate. Kiro is credits over the plan allowance, never tokens.".into(),
     ]);
     notes
 }

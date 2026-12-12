@@ -96,6 +96,8 @@ fn experiment_report(experiment: Option<&str>, master: bool) -> boss_protocol::E
                         outcomes: outcome_metrics(4, 2, None),
                     },
                 ],
+                quota_share: Vec::new(),
+                kiro_quota_share: None,
             }])
             .mixed_families(3)
             .stopped_families(1)
@@ -860,6 +862,250 @@ fn post_merge_review_sonnet_readout_prints_stage_cost_findings_and_followup_disp
         text.contains(
             "Post-merge review quality (treatment - control): findings/review -0.25; confirmed follow-ups/merged PR -0.05; rejected follow-ups/merged PR +0.10"
         ),
+        "{text}"
+    );
+}
+
+fn quota_arm(
+    arm: &str,
+    quota_share: Vec<boss_protocol::QuotaShareLine>,
+    kiro_quota_share: Option<boss_protocol::KiroQuotaShare>,
+) -> boss_protocol::ArmOutcomes {
+    boss_protocol::ArmOutcomes {
+        arm: arm.to_owned(),
+        outcomes: outcome_metrics(15, 15, Some(1_000.0)),
+        by_driver: Vec::new(),
+        quota_share,
+        kiro_quota_share,
+    }
+}
+
+#[test]
+fn quota_share_lines_print_each_allowance_and_never_a_total() {
+    let claude_all = boss_protocol::QuotaShareLine::builder()
+        .driver("claude")
+        .covers_all_models(true)
+        .limit_id("weekly:all")
+        .limit_label("Current week (all models)")
+        .percent_per_merged_family(1.23)
+        .standard_error(0.04)
+        .fitted_at_epoch_s(1_800_000_000)
+        .r_squared(0.91)
+        .active_blocks(40)
+        .excluded_classes(vec!["cache_creation".into()])
+        .build();
+    let claude_sonnet = boss_protocol::QuotaShareLine::builder()
+        .driver("claude")
+        .limit_id("weekly:sonnet")
+        .limit_label("Current week (Sonnet)")
+        .percent_per_merged_family(2.0)
+        .standard_error(0.1)
+        .fitted_at_epoch_s(1_800_000_000)
+        .r_squared(0.91)
+        .active_blocks(40)
+        .build();
+    let agy = boss_protocol::QuotaShareLine::builder()
+        .driver("agy")
+        .covers_all_models(true)
+        .limit_id("agy:week")
+        .limit_label("Gemini Models week")
+        .percent_per_merged_family(3.0)
+        .build();
+    let agy_3p = boss_protocol::QuotaShareLine::builder()
+        .driver("agy-3p")
+        .covers_all_models(true)
+        .limit_id("agy-3p:week")
+        .limit_label("3p week")
+        .percent_per_merged_family(5.0)
+        .build();
+    let report = boss_protocol::ExperimentOutcomesReport {
+        master_switch_on: true,
+        experiments: vec![],
+        outcomes: boss_protocol::ExperimentOutcomes::builder()
+            .experiment("quota_readout")
+            .arms(vec![
+                quota_arm("treatment", vec![claude_all, claude_sonnet, agy, agy_3p], None),
+                quota_arm("control", Vec::new(), None),
+            ])
+            .comparable(true)
+            .min_comparable_families(15)
+            .build(),
+    };
+    let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    assert!(
+        text.contains(
+            "estimated % of claude weekly quota per merged family (Current week (all models)): 1.23 ± 0.0400; estimate excludes cache_creation  [ESTIMATE"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("estimated % of claude weekly quota per merged family (Current week (Sonnet)): 2.00"),
+        "{text}"
+    );
+    assert!(
+        text.contains("estimated % of agy weekly quota per merged family (Gemini Models week): 3.00"),
+        "{text}"
+    );
+    assert!(
+        text.contains("estimated % of agy-3p weekly quota per merged family (3p week): 5.00"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("8.00") && !text.contains("9.00") && !text.contains("11.23"),
+        "must not print a total across allowances or providers:\n{text}"
+    );
+}
+
+#[test]
+fn quota_share_lines_name_model_groups_and_disambiguate_colliding_labels() {
+    let claude_all = boss_protocol::QuotaShareLine::builder()
+        .driver("claude")
+        .covers_all_models(true)
+        .limit_id("weekly:all")
+        .limit_label("Current week (all models)")
+        .model_group("all models")
+        .percent_per_merged_family(1.0)
+        .build();
+    let claude_sonnet = boss_protocol::QuotaShareLine::builder()
+        .driver("claude")
+        .limit_id("weekly:sonnet")
+        .limit_label("Current week (Sonnet)")
+        .model_group("Sonnet")
+        .percent_per_merged_family(2.0)
+        .build();
+    let codex_primary = boss_protocol::QuotaShareLine::builder()
+        .driver("codex")
+        .limit_id("codex:primary")
+        .limit_label("secondary")
+        .model_group("codex")
+        .percent_per_merged_family(0.5)
+        .build();
+    let codex_spark = boss_protocol::QuotaShareLine::builder()
+        .driver("codex")
+        .limit_id("codex-spark:secondary")
+        .limit_label("secondary")
+        .model_group("codex-spark")
+        .percent_per_merged_family(0.25)
+        .build();
+    let report = boss_protocol::ExperimentOutcomesReport {
+        master_switch_on: true,
+        experiments: vec![],
+        outcomes: boss_protocol::ExperimentOutcomes::builder()
+            .experiment("quota_labels")
+            .arms(vec![
+                quota_arm(
+                    "treatment",
+                    vec![claude_all, claude_sonnet, codex_primary, codex_spark],
+                    None,
+                ),
+                quota_arm("control", Vec::new(), None),
+            ])
+            .comparable(true)
+            .min_comparable_families(15)
+            .quota_share_deltas(vec![
+                boss_protocol::QuotaShareDelta::builder()
+                    .driver("codex")
+                    .limit_id("codex:primary")
+                    .limit_label("secondary")
+                    .model_group("codex")
+                    .percent_per_merged_family(0.25)
+                    .build(),
+            ])
+            .build(),
+    };
+    let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    assert!(
+        text.contains("estimated % of claude weekly quota per merged family (Current week (all models)): 1.00"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("model group: all models"),
+        "the all-models allowance must not be labelled as model-scoped:\n{text}"
+    );
+    assert!(
+        text.contains(
+            "estimated % of claude weekly quota per merged family (Current week (Sonnet)) \
+             [model group: Sonnet; weights average over the driver's model mix]: 2.00"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("estimated % of codex weekly quota per merged family (codex:primary) "),
+        "colliding labels must fall back to the limit id:\n{text}"
+    );
+    assert!(
+        text.contains(
+            "(codex:primary) [model group: codex; weights average over the driver's model mix] \
+             (treatment - control): 0.250"
+        ),
+        "the delta must carry the same model-group scope:\n{text}"
+    );
+}
+
+#[test]
+fn quota_share_lines_print_not_calibrated_and_kiro_states() {
+    let refused = boss_protocol::QuotaShareLine::builder()
+        .driver("claude")
+        .covers_all_models(true)
+        .limit_id("weekly:all")
+        .limit_label("Current week (all models)")
+        .not_calibrated_reason("too few samples: 3 blocks; 12 needed")
+        .build();
+    let kiro = boss_protocol::KiroQuotaShare::builder()
+        .lower_bound(true)
+        .allowance_credits(1_000.0)
+        .allowance_source(boss_protocol::KiroAllowanceSource::ProviderReport)
+        .percent_per_merged_family(1.5)
+        .build();
+    let kiro_unset = boss_protocol::KiroQuotaShare::builder().build();
+    let report = boss_protocol::ExperimentOutcomesReport {
+        master_switch_on: true,
+        experiments: vec![],
+        outcomes: boss_protocol::ExperimentOutcomes::builder()
+            .experiment("quota_gaps")
+            .arms(vec![
+                quota_arm("treatment", vec![refused.clone()], Some(kiro)),
+                quota_arm("control", vec![refused], Some(kiro_unset)),
+            ])
+            .comparable(true)
+            .min_comparable_families(15)
+            .quota_share_deltas(vec![
+                boss_protocol::QuotaShareDelta::builder()
+                    .driver("claude")
+                    .covers_all_models(true)
+                    .limit_label("Current week (all models)")
+                    .not_calibrated_reason("too few samples: 3 blocks; 12 needed")
+                    .build(),
+            ])
+            .kiro_quota_share_delta(
+                boss_protocol::KiroQuotaShareDelta::builder()
+                    .lower_bound(true)
+                    .percent_per_merged_family(1.5)
+                    .build(),
+            )
+            .build(),
+    };
+    let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    assert!(
+        text.contains(
+            "estimated % of claude weekly quota per merged family (Current week (all models)): not calibrated (too few samples: 3 blocks; 12 needed)"
+        ),
+        "{text}"
+    );
+    assert!(
+        !text.contains("not calibrated (too few samples: 3 blocks; 12 needed)") || !text.contains("1.23"),
+        "{text}"
+    );
+    assert!(
+        text.contains("% of Kiro credit allowance per merged family: 1.50  (plan total Kiro reported)  [lower bound]"),
+        "{text}"
+    );
+    assert!(
+        text.contains("% of Kiro credit allowance per merged family: allowance not set"),
+        "{text}"
+    );
+    assert!(
+        text.contains("% of Kiro credit allowance per merged family (treatment - control): +1.50  [lower bound]"),
         "{text}"
     );
 }

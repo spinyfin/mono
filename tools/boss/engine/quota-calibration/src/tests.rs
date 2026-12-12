@@ -265,6 +265,14 @@ fn only_series(history: &DriverQuotaHistory) -> QuotaSeriesCalibration {
     calibration.series.remove(0)
 }
 
+#[test]
+fn series_keeps_the_provider_summary_mark() {
+    let mut history = Series::exact("claude").history(&[Tick::idle()]);
+    assert!(!only_series(&history).is_summary);
+    history.intervals[0].is_summary = true;
+    assert!(only_series(&history).is_summary);
+}
+
 fn refusal_kinds(series: &QuotaSeriesCalibration) -> Vec<QuotaRefusalKind> {
     series.reasons.iter().map(|reason| reason.kind).collect()
 }

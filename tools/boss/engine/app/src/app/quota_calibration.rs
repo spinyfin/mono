@@ -114,7 +114,7 @@ async fn fit(work_db: &WorkDb, now: i64) -> anyhow::Result<QuotaCalibrationRepor
 /// The last scheduled fit. A value this build cannot parse (written by a
 /// build with a different report shape) reads as never fitted, so the next
 /// tick replaces it.
-fn load_stored(work_db: &WorkDb) -> Option<QuotaCalibrationReport> {
+pub(crate) fn load_stored(work_db: &WorkDb) -> Option<QuotaCalibrationReport> {
     let json = match work_db.get_metadata(STORED_REPORT_KEY) {
         Ok(json) => json?,
         Err(err) => {
@@ -188,7 +188,11 @@ fn load_kiro_plan(work_db: &WorkDb) -> Option<KiroPlanReport> {
     }
 }
 
-async fn kiro_pool(server_state: &ServerState, work_db: &WorkDb, now: i64) -> anyhow::Result<KiroCreditPool> {
+pub(crate) async fn kiro_pool(
+    server_state: &ServerState,
+    work_db: &WorkDb,
+    now: i64,
+) -> anyhow::Result<KiroCreditPool> {
     let settings = &server_state.settings;
     let allowance = settings.get_int(KIRO_CREDIT_ALLOWANCE_SETTING).unwrap_or(0);
     let plan = load_kiro_plan(work_db);

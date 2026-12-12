@@ -1141,6 +1141,111 @@ pub struct StageTokensDelta {
     pub median_estimated_usd_per_merged_family: Option<f64>,
 }
 
+/// Estimated share of one provider weekly allowance per merged family.
+///
+/// Built from the stored quota-weight calibration. The figure is an estimate
+/// of percentage points of that allowance, never a provider reading, and is
+/// omitted when the series is not calibrated or the arm has tokens in a class
+/// the fit reports as having no tokens. One driver can have several weekly
+/// allowances; each is its own line and they are never added.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct QuotaShareLine {
+    /// Driver slug of the runs this line measures, not the family's first
+    /// launch driver: a quota pool is charged by whoever ran.
+    pub driver: String,
+    /// True when the provider did not scope this allowance to a model group.
+    #[serde(default)]
+    #[builder(default)]
+    pub covers_all_models: bool,
+    /// Token classes left out because the driver does not record them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub excluded_classes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_blocks: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitted_at_epoch_s: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_group: Option<String>,
+    /// Why no number is shown. Present exactly when
+    /// [`Self::percent_per_merged_family`] is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_calibrated_reason: Option<String>,
+    /// Estimated percentage points of the weekly quota per merged family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent_per_merged_family: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r_squared: Option<f64>,
+    /// One standard error of [`Self::percent_per_merged_family`], from the
+    /// stored weight covariance. Uncertainty in the weights only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standard_error: Option<f64>,
+}
+
+/// Treatment-minus-control of one weekly allowance, using the difference of
+/// the two token vectors and the same stored covariance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct QuotaShareDelta {
+    pub driver: String,
+    #[serde(default)]
+    #[builder(default)]
+    pub covers_all_models: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub excluded_classes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_calibrated_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent_per_merged_family: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standard_error: Option<f64>,
+}
+
+/// Kiro credit share per merged family. Credits are never converted to tokens
+/// and this line is never added to a token-metered provider.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+pub struct KiroQuotaShare {
+    /// True when any Kiro run in the arm lacked recorded main credits, so
+    /// [`Self::percent_per_merged_family`] is a floor.
+    #[serde(default)]
+    #[builder(default)]
+    pub lower_bound: bool,
+    /// Plan credits per billing period: the `kiro.credit_allowance` setting
+    /// when set, otherwise the plan total Kiro last reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowance_credits: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowance_source: Option<super::KiroAllowanceSource>,
+    /// Mean main credits per merged family as a percentage of the allowance.
+    /// Absent when the allowance is not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent_per_merged_family: Option<f64>,
+}
+
+/// Treatment-minus-control of the Kiro credit share.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, bon::Builder)]
+pub struct KiroQuotaShareDelta {
+    #[serde(default)]
+    #[builder(default)]
+    pub lower_bound: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_comparable_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent_per_merged_family: Option<f64>,
+}
+
 /// [`FamilyOutcomeMetrics`] for the families whose first launched execution
 /// ran on one driver.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1184,6 +1289,15 @@ pub struct ArmOutcomes {
     pub outcomes: FamilyOutcomeMetrics,
     /// Sorted by driver slug.
     pub by_driver: Vec<DriverOutcomes>,
+    /// Estimated weekly quota share per merged family, grouped by the driver
+    /// of each run (not the family's first launch). One line per weekly
+    /// allowance; never a total across allowances or providers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_share: Vec<QuotaShareLine>,
+    /// Kiro credit share per merged family. Absent when the arm has no Kiro
+    /// run and no Kiro allowance was supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kiro_quota_share: Option<KiroQuotaShare>,
 }
 
 /// PR-family outcomes for one experiment, or for every family when none is
@@ -1290,6 +1404,13 @@ pub struct ExperimentOutcomes {
     #[serde(default)]
     #[builder(default)]
     pub by_driver: Vec<DriverComparison>,
+    /// Treatment-minus-control estimated weekly quota share, one line per
+    /// allowance. Never a total across allowances or providers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub quota_share_deltas: Vec<QuotaShareDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kiro_quota_share_delta: Option<KiroQuotaShareDelta>,
     #[builder(default)]
     pub notes: Vec<String>,
 }
@@ -1404,7 +1525,37 @@ mod experiment_outcomes_wire_tests {
         assert_eq!(json["deltas"]["merge_rate"], 0.1);
         assert_eq!(json["deltas"]["output_tokens_per_merged_family"], -1200.0);
         assert_eq!(json["deltas"]["cache_read_tokens_per_merged_family"], -3500.0);
+        assert!(json.get("quota_share_deltas").is_none());
+        assert!(json.get("kiro_quota_share_delta").is_none());
         assert_eq!(serde_json::from_value::<ExperimentOutcomes>(json).unwrap(), comparable);
+    }
+
+    #[test]
+    fn quota_share_fields_round_trip_and_omit_when_empty() {
+        let line = QuotaShareLine::builder()
+            .driver("claude")
+            .covers_all_models(true)
+            .limit_id("weekly:all")
+            .limit_label("Current week (all models)")
+            .percent_per_merged_family(1.25)
+            .standard_error(0.04)
+            .fitted_at_epoch_s(1_800_000_000)
+            .r_squared(0.91)
+            .active_blocks(40)
+            .excluded_classes(vec!["cache_creation".into()])
+            .build();
+        let json = serde_json::to_value(&line).unwrap();
+        assert_eq!(json["driver"], "claude");
+        assert_eq!(json["percent_per_merged_family"], 1.25);
+        assert!(json.get("not_calibrated_reason").is_none());
+        assert!(json.get("model_group").is_none());
+        let back: QuotaShareLine = serde_json::from_value(json).unwrap();
+        assert_eq!(back, line);
+
+        let empty = ExperimentOutcomes::builder().build();
+        let json = serde_json::to_value(&empty).unwrap();
+        assert!(json.get("quota_share_deltas").is_none());
+        assert!(json.get("kiro_quota_share_delta").is_none());
     }
     use serde_json::Value;
 

@@ -115,6 +115,8 @@ struct ExperimentComparisonSnapshot: Equatable, Sendable {
     var affectedStageRunRows: [ExperimentComparisonRow] = []
     var outcomeSubtitle: String
     var outcomeRows: [ExperimentComparisonRow]
+    var quotaShareSubtitle: String? = nil
+    var quotaShareRows: [ExperimentComparisonRow] = []
     var comparable: Bool
     var showDeltaColumn: Bool
     var notComparableReason: String?
@@ -322,6 +324,78 @@ extension TokenUsageFormatter {
         }
         let sign = value > 0 ? "+" : "-"
         return .known("\(sign)\(usdAmount(abs(value)))")
+    }
+
+    /// Model-group scope note for a non-all-models allowance. Its fitted
+    /// weights are an average over the driver's model mix.
+    fileprivate static func quotaModelScopeNote(coversAllModels: Bool, modelGroup: String?) -> String? {
+        guard !coversAllModels, let modelGroup, !modelGroup.isEmpty else { return nil }
+        return "model group: \(modelGroup); weights average over the driver's model mix"
+    }
+
+    /// Estimated percentage points of a weekly quota per merged family.
+    static func quotaShareFigure(_ line: QuotaShareLine?) -> Figure {
+        guard let line else { return .unknown("no runs") }
+        if let percent = line.percentPerMergedFamily {
+            let se = line.standardError.map { " ± \(quotaPoints($0))" } ?? ""
+            return .known("\(quotaPoints(percent))%\(se)")
+        }
+        if let reason = line.notCalibratedReason, !reason.isEmpty {
+            return .unknown("not calibrated (\(reason))")
+        }
+        return .unknown("not calibrated")
+    }
+
+    static func quotaShareDeltaFigure(_ delta: QuotaShareDelta?) -> Figure? {
+        guard let delta else { return nil }
+        let scope = quotaModelScopeNote(coversAllModels: delta.coversAllModels, modelGroup: delta.modelGroup)
+        if let percent = delta.percentPerMergedFamily {
+            let se = delta.standardError.map { " ± \(quotaPoints($0))" } ?? ""
+            return .known("\(signedQuotaPoints(percent))%\(se)", annotation: scope)
+        }
+        if let reason = delta.notCalibratedReason, !reason.isEmpty {
+            let base = "not calibrated (\(reason))"
+            return .unknown(scope.map { "\(base); \($0)" } ?? base)
+        }
+        return .unknown(scope.map { "not calibrated; \($0)" } ?? "not calibrated")
+    }
+
+    static func kiroQuotaShareFigure(_ share: KiroQuotaShare?) -> Figure {
+        guard let share else { return .unknown("no Kiro runs") }
+        if let percent = share.percentPerMergedFamily {
+            var figure = Figure.known("\(quotaPoints(percent))%")
+            if share.lowerBound {
+                figure.annotation = "lower bound"
+            }
+            return figure
+        }
+        return .unknown("allowance not set")
+    }
+
+    static func kiroQuotaShareDeltaFigure(_ delta: KiroQuotaShareDelta?) -> Figure? {
+        guard let delta else { return nil }
+        if let percent = delta.percentPerMergedFamily {
+            var figure = Figure.known("\(signedQuotaPoints(percent))%")
+            if delta.lowerBound {
+                figure.annotation = "lower bound"
+            }
+            return figure
+        }
+        return .unknown(delta.notComparableReason ?? "allowance not set")
+    }
+
+    fileprivate static func quotaPoints(_ value: Double) -> String {
+        guard value.isFinite else { return "unknown" }
+        if value == 0 { return "0" }
+        let decimals = min(max(2.0 - floor(log10(abs(value))), 0.0), 9.0)
+        return String(format: "%.\(Int(decimals))f", value)
+    }
+
+    fileprivate static func signedQuotaPoints(_ value: Double) -> String {
+        guard value.isFinite else { return "unknown" }
+        if value == 0 { return "0" }
+        let body = quotaPoints(abs(value))
+        return value > 0 ? "+\(body)" : "-\(body)"
     }
 
     /// Signed duration delta in seconds (`-15m`, `+1h 5m`, `0s`).
@@ -613,6 +687,15 @@ enum ExperimentComparisonBuilder {
             affectedStageRunRows: affectedStageRuns.rows,
             outcomeSubtitle: outcomeSubtitle,
             outcomeRows: outcomeRows,
+            quotaShareSubtitle: activeDriver == nil ? Self.quotaShareSubtitle : nil,
+            quotaShareRows: activeDriver == nil
+                ? buildQuotaShareRows(
+                    treatment: treatmentOutcomeArm,
+                    control: controlOutcomeArm,
+                    deltas: matchedOutcomes?.quotaShareDeltas ?? [],
+                    kiroDelta: matchedOutcomes?.kiroQuotaShareDelta
+                )
+                : [],
             comparable: comparable,
             showDeltaColumn: deltas != nil,
             notComparableReason: notComparableReason,
@@ -1275,6 +1358,177 @@ enum ExperimentComparisonBuilder {
         return costMetrics.map(makeRow) + stageRows + otherMetrics.map(makeRow)
     }
 
+    fileprivate static let quotaShareSubtitle =
+        "Estimated share of each provider weekly allowance per merged family. Each allowance is its own pool; agy and agy-3p are not added. Fitted from the stored quota-weight calibration, not a provider reading."
+
+    static func buildQuotaShareRows(
+        treatment: ArmOutcomes?,
+        control: ArmOutcomes?,
+        deltas: [QuotaShareDelta],
+        kiroDelta: KiroQuotaShareDelta?
+    ) -> [ExperimentComparisonRow] {
+        var keys: [(driver: String, limitId: String?)] = []
+        var seen = Set<String>()
+        func remember(driver: String, limitId: String?) {
+            let id = quotaShareRowId(driver: driver, limitId: limitId)
+            if seen.insert(id).inserted {
+                keys.append((driver, limitId))
+            }
+        }
+        for line in (treatment?.quotaShare ?? []) + (control?.quotaShare ?? []) {
+            remember(driver: line.driver, limitId: line.limitId)
+        }
+        for delta in deltas {
+            remember(driver: delta.driver, limitId: delta.limitId)
+        }
+        var idsByLabel: [String: Set<String>] = [:]
+        func rememberLabel(driver: String, label: String?, limitId: String?) {
+            guard let label, !label.isEmpty else { return }
+            let key = quotaShareLabelKey(driver: driver, label: label)
+            idsByLabel[key, default: []].insert(limitId ?? "")
+        }
+        for line in (treatment?.quotaShare ?? []) + (control?.quotaShare ?? []) {
+            rememberLabel(driver: line.driver, label: line.limitLabel, limitId: line.limitId)
+        }
+        for delta in deltas {
+            rememberLabel(driver: delta.driver, label: delta.limitLabel, limitId: delta.limitId)
+        }
+        let collidingLabels = Set(idsByLabel.filter { $0.value.count > 1 }.keys)
+        let treatmentByKey = Dictionary(
+            uniqueKeysWithValues: (treatment?.quotaShare ?? []).map {
+                (quotaShareRowId(driver: $0.driver, limitId: $0.limitId), $0)
+            }
+        )
+        let controlByKey = Dictionary(
+            uniqueKeysWithValues: (control?.quotaShare ?? []).map {
+                (quotaShareRowId(driver: $0.driver, limitId: $0.limitId), $0)
+            }
+        )
+        let deltaByKey = Dictionary(
+            uniqueKeysWithValues: deltas.map {
+                (quotaShareRowId(driver: $0.driver, limitId: $0.limitId), $0)
+            }
+        )
+        var rows = keys.map { key in
+            let id = quotaShareRowId(driver: key.driver, limitId: key.limitId)
+            let treatmentLine = treatmentByKey[id]
+            let controlLine = controlByKey[id]
+            let delta = deltaByKey[id]
+            let sample = treatmentLine ?? controlLine
+            let label = sample?.limitLabel ?? delta?.limitLabel
+            let title = quotaShareTitle(
+                driver: key.driver,
+                limitLabel: label,
+                limitId: key.limitId,
+                modelGroup: sample?.modelGroup ?? delta?.modelGroup,
+                coversAllModels: sample?.coversAllModels ?? delta?.coversAllModels ?? false,
+                collidingLabels: collidingLabels
+            )
+            return ExperimentComparisonRow(
+                id: id,
+                metric: title,
+                detail: quotaShareDetail(treatmentLine ?? controlLine),
+                treatment: TokenUsageFormatter.quotaShareFigure(treatmentLine),
+                control: TokenUsageFormatter.quotaShareFigure(controlLine),
+                delta: TokenUsageFormatter.quotaShareDeltaFigure(delta),
+                betterWhen: .lower
+            )
+        }
+        if treatment?.kiroQuotaShare != nil || control?.kiroQuotaShare != nil || kiroDelta != nil {
+            let kiroTreatment = treatment?.kiroQuotaShare
+            let kiroControl = control?.kiroQuotaShare
+            rows.append(
+                ExperimentComparisonRow(
+                    id: "quota-kiro",
+                    metric: "% of Kiro credit allowance per merged family",
+                    detail: kiroQuotaDetail(kiroTreatment ?? kiroControl),
+                    treatment: TokenUsageFormatter.kiroQuotaShareFigure(kiroTreatment),
+                    control: TokenUsageFormatter.kiroQuotaShareFigure(kiroControl),
+                    delta: TokenUsageFormatter.kiroQuotaShareDeltaFigure(kiroDelta),
+                    betterWhen: .lower
+                )
+            )
+        }
+        return rows
+    }
+
+    private static func quotaShareRowId(driver: String, limitId: String?) -> String {
+        "quota-\(driver)-\(limitId ?? "none")"
+    }
+
+    private static func quotaShareTitle(
+        driver: String,
+        limitLabel: String?,
+        limitId: String?,
+        modelGroup: String?,
+        coversAllModels: Bool,
+        collidingLabels: Set<String>
+    ) -> String {
+        let label = limitLabel.flatMap { $0.isEmpty ? nil : $0 }
+        let collides = label.map { collidingLabels.contains(quotaShareLabelKey(driver: driver, label: $0)) } ?? false
+        let allowance: String
+        if collides, let limitId, !limitId.isEmpty {
+            allowance = " (\(limitId))"
+        } else if let label {
+            allowance = " (\(label))"
+        } else {
+            allowance = ""
+        }
+        var title = "estimated % of \(driver) weekly quota per merged family\(allowance)"
+        if let note = TokenUsageFormatter.quotaModelScopeNote(coversAllModels: coversAllModels, modelGroup: modelGroup) {
+            title += " [\(note)]"
+        }
+        return title
+    }
+
+    private static func quotaShareLabelKey(driver: String, label: String) -> String {
+        "\(driver)\u{0}\(label)"
+    }
+
+    private static func quotaShareDetail(_ line: QuotaShareLine?) -> String? {
+        guard let line else { return "ESTIMATE" }
+        var parts = ["ESTIMATE"]
+        if let fitted = line.fittedAtEpochS {
+            parts.append("fitted \(utcDate(fitted))")
+        }
+        if let rSquared = line.rSquared {
+            parts.append(String(format: "R² %.3f", rSquared))
+        }
+        if let blocks = line.activeBlocks {
+            parts.append("\(blocks) active blocks")
+        }
+        if !line.excludedClasses.isEmpty {
+            parts.append("excludes \(line.excludedClasses.joined(separator: ", "))")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func kiroQuotaDetail(_ share: KiroQuotaShare?) -> String? {
+        var parts: [String] = []
+        switch share?.allowanceSource {
+        case .setting:
+            parts.append("from the kiro.credit_allowance setting")
+        case .providerReport:
+            parts.append("plan total Kiro reported")
+        case nil:
+            if share?.percentPerMergedFamily == nil {
+                parts.append("allowance not set")
+            }
+        }
+        if share?.lowerBound == true {
+            parts.append("lower bound: some Kiro runs recorded no main credits")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private static func utcDate(_ epoch: Int64) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(epoch)))
+    }
+
     private static func buildDriverBreakdowns(
         treatment: [DriverOutcomes],
         control: [DriverOutcomes],
@@ -1361,7 +1615,47 @@ enum ExperimentComparisonBuilder {
                         byDriver: [
                             DriverOutcomes(driver: "claude", outcomes: metrics(families: 12, merged: 10)),
                             DriverOutcomes(driver: "codex", outcomes: metrics(families: 8, merged: 6)),
-                        ]
+                        ],
+                        quotaShare: [
+                            QuotaShareLine(
+                                driver: "claude",
+                                coversAllModels: true,
+                                excludedClasses: ["cache_creation"],
+                                activeBlocks: 40,
+                                fittedAtEpochS: 1_800_000_000,
+                                limitId: "weekly:all",
+                                limitLabel: "Current week (all models)",
+                                modelGroup: "all models",
+                                percentPerMergedFamily: 1.23,
+                                rSquared: 0.91,
+                                standardError: 0.04
+                            ),
+                            QuotaShareLine(
+                                driver: "claude",
+                                activeBlocks: 40,
+                                fittedAtEpochS: 1_800_000_000,
+                                limitId: "weekly:sonnet",
+                                limitLabel: "Current week (Sonnet)",
+                                modelGroup: "Sonnet",
+                                percentPerMergedFamily: 2.0,
+                                rSquared: 0.91,
+                                standardError: 0.1
+                            ),
+                            QuotaShareLine(
+                                driver: "codex",
+                                coversAllModels: true,
+                                limitId: "codex:primary",
+                                limitLabel: "primary",
+                                modelGroup: "codex",
+                                notCalibratedReason: "too few samples: 3 blocks; 12 needed"
+                            ),
+                        ],
+                        kiroQuotaShare: KiroQuotaShare(
+                            lowerBound: true,
+                            allowanceCredits: 1000,
+                            allowanceSource: .providerReport,
+                            percentPerMergedFamily: 1.5
+                        )
                     ),
                     ArmOutcomes(
                         arm: "control",
@@ -1369,7 +1663,46 @@ enum ExperimentComparisonBuilder {
                         byDriver: [
                             DriverOutcomes(driver: "claude", outcomes: metrics(families: 10, merged: 7)),
                             DriverOutcomes(driver: "codex", outcomes: metrics(families: 8, merged: 5)),
-                        ]
+                        ],
+                        quotaShare: [
+                            QuotaShareLine(
+                                driver: "claude",
+                                coversAllModels: true,
+                                excludedClasses: ["cache_creation"],
+                                activeBlocks: 40,
+                                fittedAtEpochS: 1_800_000_000,
+                                limitId: "weekly:all",
+                                limitLabel: "Current week (all models)",
+                                modelGroup: "all models",
+                                percentPerMergedFamily: 0.80,
+                                rSquared: 0.91,
+                                standardError: 0.03
+                            ),
+                            QuotaShareLine(
+                                driver: "claude",
+                                activeBlocks: 40,
+                                fittedAtEpochS: 1_800_000_000,
+                                limitId: "weekly:sonnet",
+                                limitLabel: "Current week (Sonnet)",
+                                modelGroup: "Sonnet",
+                                percentPerMergedFamily: 1.5,
+                                rSquared: 0.91,
+                                standardError: 0.08
+                            ),
+                            QuotaShareLine(
+                                driver: "codex",
+                                coversAllModels: true,
+                                limitId: "codex:primary",
+                                limitLabel: "primary",
+                                modelGroup: "codex",
+                                notCalibratedReason: "too few samples: 3 blocks; 12 needed"
+                            ),
+                        ],
+                        kiroQuotaShare: KiroQuotaShare(
+                            allowanceCredits: 1000,
+                            allowanceSource: .providerReport,
+                            percentPerMergedFamily: 0.4
+                        )
                     ),
                 ],
                 comparable: true,
@@ -1394,7 +1727,39 @@ enum ExperimentComparisonBuilder {
                         deltas: ExperimentOutcomeDeltas(mergeRate: 0.1, ciFixLoopsPerFamily: -0.2)
                     ),
                     DriverComparison(driver: "codex", comparable: false, notComparableReason: "fixture"),
-                ]
+                ],
+                quotaShareDeltas: [
+                    QuotaShareDelta(
+                        driver: "claude",
+                        coversAllModels: true,
+                        excludedClasses: ["cache_creation"],
+                        limitId: "weekly:all",
+                        limitLabel: "Current week (all models)",
+                        modelGroup: "all models",
+                        percentPerMergedFamily: 0.43,
+                        standardError: 0.05
+                    ),
+                    QuotaShareDelta(
+                        driver: "claude",
+                        limitId: "weekly:sonnet",
+                        limitLabel: "Current week (Sonnet)",
+                        modelGroup: "Sonnet",
+                        percentPerMergedFamily: 0.5,
+                        standardError: 0.13
+                    ),
+                    QuotaShareDelta(
+                        driver: "codex",
+                        coversAllModels: true,
+                        limitId: "codex:primary",
+                        limitLabel: "primary",
+                        modelGroup: "codex",
+                        notCalibratedReason: "too few samples: 3 blocks; 12 needed"
+                    ),
+                ],
+                kiroQuotaShareDelta: KiroQuotaShareDelta(
+                    lowerBound: true,
+                    percentPerMergedFamily: 1.1
+                )
             )
         )
         return buildExperiment(

@@ -321,6 +321,26 @@ struct TokenUsageExperimentsView: View {
                     experimentKey: nil
                 )
 
+                if !snapshot.quotaShareRows.isEmpty {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Estimated weekly quota share")
+                            .font(.subheadline.weight(.semibold))
+                        if let subtitle = snapshot.quotaShareSubtitle {
+                            Text(subtitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        comparisonTable(
+                            rows: snapshot.quotaShareRows,
+                            treatmentTitle: snapshot.treatmentColumnTitle,
+                            controlTitle: snapshot.controlColumnTitle,
+                            showDelta: snapshot.quotaShareRows.contains { $0.delta != nil },
+                            experimentKey: nil
+                        )
+                    }
+                }
+
                 if splitByDriver && snapshot.supportsDriverSplit {
                     Divider()
                     driverSplitSection(snapshot)
