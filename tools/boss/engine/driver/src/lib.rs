@@ -1459,9 +1459,8 @@ pub trait ProgressIdentityStore: Send + Sync {
 ///
 /// Env keys and the shim path are hex-encoded so this wrapper is not itself
 /// counted as a `boss-event` / `BOSS_RUN_ID=` forwarder. The original command
-/// is JSON-encoded for execution (so host temp paths stay plaintext and the
-/// settings golden can normalise them) and repeated as arguments to `:` so
-/// settings tests still see its env prefixes, script paths, and inline source.
+/// is passed once as a quoted argument, retaining readable guard source
+/// without doubling its size beyond Linux's per-argument limit.
 pub fn guard_with_call_completion(command: &str, config: &ProgressObservationConfig) -> String {
     let hex_encode = |value: &str| value.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
     let json_string = |value: &str| serde_json::to_string(value).expect("string JSON encoding is infallible");
@@ -1470,7 +1469,7 @@ pub fn guard_with_call_completion(command: &str, config: &ProgressObservationCon
     let script = format!(
         r#"
 import json,os,subprocess,sys
-cmd={cmd}
+cmd=sys.argv[1]
 raw=sys.stdin.buffer.read()
 result=subprocess.run(['/bin/sh','-c',cmd],input=raw,stdout=subprocess.PIPE)
 try:
@@ -1495,7 +1494,6 @@ if denied:
 sys.stdout.buffer.write(result.stdout)
 sys.exit(result.returncode)
 "#,
-        cmd = json_string(command),
         sock_key = hex_encode("BOSS_EVENTS_SOCKET"),
         sock = json_string(&config.events_socket_path.display().to_string()),
         lease_key = hex_encode("BOSS_LEASE_ID"),
@@ -1506,13 +1504,14 @@ sys.exit(result.returncode)
         ws = json_string(&config.workspace_path.display().to_string()),
         shim = hex_encode(&config.forwarder_binary.display().to_string()),
     );
-    // Flattened so this is extra arguments to `:`, not extra commands. The
-    // wrapper's exit status is restored afterwards.
-    let visible = command.replace(['\n', '\r'], " ");
+    let command = command
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "\\$")
+        .replace('`', "\\`");
     format!(
-        "python3 -c {script}\n_boss_s=$?\n: {visible}\nexit $_boss_s",
+        "python3 -c {script} \"{command}\"",
         script = boss_ssh_transport::shell_quote(&script),
-        visible = visible,
     )
 }
 

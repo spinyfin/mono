@@ -274,7 +274,8 @@ async fn guard_denial_forwards_a_terminal_call_through_the_real_shim() {
     };
     let command =
         boss_engine_driver::guard_with_call_completion(boss_engine_driver::claude::BOSS_LAUNCH_GUARD_COMMAND, &config);
-    let client = tokio::task::spawn_blocking(move || {
+    assert!(command.len() < 128 * 1024, "guard must fit Linux's per-argument limit");
+    let mut client = tokio::task::spawn_blocking(move || {
         use std::io::Write;
         use std::process::{Command, Stdio};
         let mut child = Command::new("/bin/sh")
@@ -299,7 +300,11 @@ async fn guard_denial_forwards_a_terminal_call_through_the_real_shim() {
             .unwrap();
         child.wait_with_output().unwrap()
     });
-    let (stream, _) = listener.accept().await.unwrap();
+    let (stream, _) = tokio::select! {
+        connection = listener.accept() => connection.unwrap(),
+        result = &mut client => panic!("guard exited without forwarding: {result:?}"),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => panic!("guard did not connect"),
+    };
     let incoming = handle_connection(stream, &registry, &db).await.unwrap().unwrap();
     assert_eq!(incoming.run_id.as_deref(), Some(run.as_str()));
     assert_eq!(incoming.tool_call_id.as_deref(), Some("denied-call"));
