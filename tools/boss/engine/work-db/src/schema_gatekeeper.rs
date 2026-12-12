@@ -359,7 +359,7 @@ pub(super) fn migrate_followup_proposals_trigger(conn: &Connection) -> Result<()
     install_followup_proposals_trigger(conn, false)
 }
 
-fn install_followup_proposals_trigger(conn: &Connection, protect_operator_edits: bool) -> Result<()> {
+pub(crate) fn install_followup_proposals_trigger(conn: &Connection, protect_operator_edits: bool) -> Result<()> {
     let engine = boss_protocol::LAST_STATUS_ACTOR_ENGINE;
     let followup_exception = if protect_operator_edits {
         "1"
@@ -387,6 +387,7 @@ fn install_followup_proposals_trigger(conn: &Connection, protect_operator_edits:
              WHERE work_item_id = NEW.id
                AND state IN ('queued', 'evaluating')
                AND trigger_kind != 'unparkable_question'
+               AND (NEW.deleted_at IS NOT NULL OR trigger_kind != 'candidate_review')
                AND (NEW.deleted_at IS NOT NULL
                  OR ({followup_exception}
                    AND COALESCE((SELECT actor FROM task_status_audit_context), '{engine}') != '{engine}'))
@@ -407,6 +408,7 @@ fn install_followup_proposals_trigger(conn: &Connection, protect_operator_edits:
            SET state = 'resolved', disposition = 'superseded_by_operator', resolved_at = strftime('%s', 'now')
            WHERE state IN ('queued', 'evaluating')
              AND ({operator_exception})
+             AND (NEW.deleted_at IS NOT NULL OR trigger_kind != 'candidate_review')
              AND (
                work_item_id = NEW.id
                OR id IN (SELECT gatekeeper_event_id FROM gatekeeper_actions WHERE target_id = NEW.id)

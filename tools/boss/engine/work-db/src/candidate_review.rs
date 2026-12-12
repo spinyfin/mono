@@ -153,15 +153,17 @@ fn install_candidate_question_surface(conn: &Connection) -> Result<()> {
                  ) AS view_json
              FROM operator_questions oq
              WHERE oq.status = 'open'
-               AND oq.id = (
-                   SELECT oq2.id FROM operator_questions oq2
-                   WHERE oq2.work_item_id = oq.work_item_id AND oq2.status = 'open'
-                   ORDER BY CASE COALESCE(oq2.question_kind, 'worker')
-                       WHEN 'candidate_review' THEN 1 ELSE 0 END,
-                       oq2.created_at DESC, oq2.id DESC
-                   LIMIT 1
+               AND oq.id = COALESCE(
+                   (SELECT id FROM operator_questions
+                    WHERE work_item_id = oq.work_item_id AND status = 'open' AND question_kind = 'worker'),
+                   (SELECT id FROM operator_questions
+                    WHERE work_item_id = oq.work_item_id AND status = 'open'
+                      AND question_kind = 'candidate_review')
                );",
     ))?;
+    // Recreate the event-override trigger after this questions trigger so
+    // human/boss origin edits still resolve as superseded_by_operator.
+    crate::schema_gatekeeper::install_followup_proposals_trigger(conn, true)?;
     Ok(())
 }
 
