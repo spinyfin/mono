@@ -57,7 +57,14 @@ extension ChatViewModel {
         if let cachedNavigatorSnapshot { return cachedNavigatorSnapshot }
         NavigatorWorkCounters.shared.record(.sectionDerivation)
         let visibleProjectIDs = visibleSelectedProjectFilterIDs
-        let sections = deriveNavigatorSections(visibleProjectIDs: visibleProjectIDs)
+        let sections = deriveNavigatorSections(visibleProjectIDs: visibleProjectIDs).map { next in
+            // A single changed row must not replace every section's array.
+            // SwiftUI compares these arrays repeatedly through nested list
+            // closures; retaining equal buffers makes those comparisons cheap.
+            if let previous = lastNavigatorSnapshot?.sections.first(where: { $0.id == next.id }),
+               previous == next { return previous }
+            return next
+        }
         var projectNames: [String: String] = [:]
         if visibleProjectIDs.count != 1 {
             for section in sections {
