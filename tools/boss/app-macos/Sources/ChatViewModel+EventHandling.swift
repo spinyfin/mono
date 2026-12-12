@@ -204,7 +204,11 @@ extension ChatViewModel {
         case .productsList(let products):
             noteProductListReceived()
             selectionHistory.pruneProducts(validIDs: Set(products.filter { $0.status != "archived" }.map(\.id)))
-            self.products = products.sorted(by: { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending })
+            // `products` invalidates the derived board caches on assignment.
+            // Repeated reads often return the same list, so publish only an
+            // actual change instead of rebuilding every board column.
+            let sortedProducts = products.sorted(by: { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending })
+            if self.products != sortedProducts { self.products = sortedProducts }
             let activeIDs = Set(activeProducts.map(\.id))
             if let selectedWorkProductID,
                !activeIDs.contains(selectedWorkProductID) {
@@ -227,7 +231,12 @@ extension ChatViewModel {
             refreshWorkSubscriptions()
         case .projectsList(let productId, let projects):
             selectionHistory.pruneProjects(productID: productId, validIDs: Set(projects.filter { $0.status != "archived" }.map(\.id)))
-            projectsByProductID[productId] = projects.sorted(by: projectSort)
+            // Same rule as `applyWorkTree`: an unchanged slice must not drop
+            // the board caches or republish to the mounted columns.
+            let sortedProjects = projects.sorted(by: projectSort)
+            if projectsByProductID[productId] != sortedProjects {
+                projectsByProductID[productId] = sortedProjects
+            }
         case .workTree(let product, let projects, let tasks, let chores, let taskRuntimes, let dependencies, let ideas, let attentionItems, let attentionGroups, let attentionMembers, let plannerRuns, let requestID, let revision, let doneMetadata):
             if let urls = doneMetadata.repositoryURLs {
                 repositoryHistoryByProductID[product.id] = urls
