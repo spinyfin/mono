@@ -10,7 +10,7 @@ async-trait = { workspace = true }
 bon = { workspace = true }
 boss-engine-utils = { path = "../engine/utils" }
 boss-github = { path = "../github" }
-boss-keychain = { path = "../keychain" }
+boss-credential-store = { path = "../credential-store" }
 boss-protocol = { path = "../protocol" }
 reqwest = { workspace = true, features = ["json"] }
 serde = { workspace = true, features = ["derive"] }

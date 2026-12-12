@@ -10,12 +10,15 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
-    # Minimal visibility: only the two OS-keychain-backed token stores use this.
+    # Minimal visibility: the app composition root constructs the native
+    # store; the OS-keychain-backed Trunk token store consumes it.
     visibility = [
-        "//tools/boss/github_tracker:__pkg__",
+        "//tools/boss/engine/app:__pkg__",
         "//tools/boss/trunk_auth:__pkg__",
     ],
-    deps = all_crate_deps(normal = True),
+    deps = [
+        "//tools/boss/credential-store",
+    ] + all_crate_deps(normal = True),
 )
 
 rust_test(

@@ -6,20 +6,20 @@
 //! token string, a JSON-serialized record, etc.) via [`KeychainStore::get_raw`]
 //! / [`KeychainStore::set_raw`]. [`KeystoreBackend`] is exposed so tests can
 //! inject an in-memory fake instead of touching the real keychain.
+//!
+//! Runtime and GitHub tracker code must stay on the `boss_credential_store`
+//! contract; only native composition roots may name this implementation.
 
-/// Error type for [`KeychainStore`] operations.
-#[derive(Debug, thiserror::Error)]
-pub enum TokenStoreError {
-    #[error("keychain error: {0}")]
-    Keychain(#[from] keyring::Error),
-}
+pub use boss_credential_store::{CredentialStore, CredentialStoreError};
 
-/// Low-level storage backend abstraction. The production impl uses the
-/// platform keychain; tests inject an in-memory fake.
-pub trait KeystoreBackend: Send + Sync {
-    fn get_raw(&self) -> Result<Option<String>, TokenStoreError>;
-    fn set_raw(&self, value: &str) -> Result<(), TokenStoreError>;
-    fn delete_raw(&self) -> Result<(), TokenStoreError>;
+/// Backwards-compatible name for the shared contract's error type.
+pub type TokenStoreError = CredentialStoreError;
+
+/// The native backend implements the lower-level [`CredentialStore`] contract.
+pub use boss_credential_store::CredentialStore as KeystoreBackend;
+
+fn keychain_error(error: keyring::Error) -> CredentialStoreError {
+    CredentialStoreError::with_source(format!("keychain error: {error}"), error)
 }
 
 /// Production backend on non-macOS: delegates to the OS credential store via
@@ -33,25 +33,25 @@ struct KeyringBackend {
 #[cfg(not(target_os = "macos"))]
 impl KeystoreBackend for KeyringBackend {
     fn get_raw(&self) -> Result<Option<String>, TokenStoreError> {
-        let entry = keyring::Entry::new(&self.service, &self.account)?;
+        let entry = keyring::Entry::new(&self.service, &self.account).map_err(keychain_error)?;
         match entry.get_password() {
             Ok(s) => Ok(Some(s)),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(TokenStoreError::Keychain(e)),
+            Err(e) => Err(keychain_error(e)),
         }
     }
 
     fn set_raw(&self, value: &str) -> Result<(), TokenStoreError> {
-        let entry = keyring::Entry::new(&self.service, &self.account)?;
-        entry.set_password(value).map_err(TokenStoreError::Keychain)
+        let entry = keyring::Entry::new(&self.service, &self.account).map_err(keychain_error)?;
+        entry.set_password(value).map_err(keychain_error)
     }
 
     fn delete_raw(&self) -> Result<(), TokenStoreError> {
-        let entry = keyring::Entry::new(&self.service, &self.account)?;
+        let entry = keyring::Entry::new(&self.service, &self.account).map_err(keychain_error)?;
         match entry.delete_credential() {
             Ok(()) => Ok(()),
             Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(TokenStoreError::Keychain(e)),
+            Err(e) => Err(keychain_error(e)),
         }
     }
 }
@@ -86,7 +86,7 @@ impl KeystoreBackend for KeyringBackend {
 /// item without a user prompt, even after a re-sign.
 #[cfg(target_os = "macos")]
 mod macos_backends {
-    use super::{KeystoreBackend, TokenStoreError};
+    use super::{CredentialStoreError, KeystoreBackend, TokenStoreError, keychain_error};
 
     use core_foundation::base::TCFType;
     use core_foundation::string::CFString;
@@ -179,10 +179,10 @@ mod macos_backends {
         opts
     }
 
-    /// Converts a `security_framework` error to `TokenStoreError` by wrapping
+    /// Converts a `security_framework` error to [`CredentialStoreError`] by wrapping
     /// it as a `keyring` platform failure.
     fn sec_err(e: security_framework::base::Error) -> TokenStoreError {
-        TokenStoreError::Keychain(keyring::Error::PlatformFailure(Box::new(e)))
+        keychain_error(keyring::Error::PlatformFailure(Box::new(e)))
     }
 
     // ── DataProtectionKeychainBackend ──────────────────────────────────────────
@@ -240,8 +240,9 @@ mod macos_backends {
         }
     }
 
-    fn io_err(e: std::io::Error) -> TokenStoreError {
-        TokenStoreError::Keychain(keyring::Error::PlatformFailure(Box::new(e)))
+    fn io_err(e: std::io::Error) -> CredentialStoreError {
+        let e = keyring::Error::PlatformFailure(Box::new(e));
+        CredentialStoreError::with_source(format!("keychain error: {e}"), e)
     }
 
     impl KeystoreBackend for FileBackend {
@@ -360,6 +361,20 @@ impl KeychainStore {
     }
 }
 
+impl CredentialStore for KeychainStore {
+    fn get_raw(&self) -> Result<Option<String>, CredentialStoreError> {
+        KeychainStore::get_raw(self)
+    }
+
+    fn set_raw(&self, value: &str) -> Result<(), CredentialStoreError> {
+        KeychainStore::set_raw(self, value)
+    }
+
+    fn delete_raw(&self) -> Result<(), CredentialStoreError> {
+        KeychainStore::delete_raw(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,6 +435,16 @@ mod tests {
         let store = KeychainStore::with_backend(FakeStore::prefilled("old"));
         store.set_raw("new").unwrap();
         assert_eq!(store.get_raw().unwrap().as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn native_store_is_usable_through_the_low_level_contract() {
+        let store: Box<dyn CredentialStore> = Box::new(KeychainStore::with_backend(FakeStore::empty()));
+        assert!(store.get_raw().unwrap().is_none());
+        store.set_raw("secret_abc").unwrap();
+        assert_eq!(store.get_raw().unwrap().as_deref(), Some("secret_abc"));
+        store.delete_raw().unwrap();
+        assert!(store.get_raw().unwrap().is_none());
     }
 
     /// Behavior tests for the real filesystem-backed `FileBackend`, the macOS
