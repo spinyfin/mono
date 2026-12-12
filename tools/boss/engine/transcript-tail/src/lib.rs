@@ -201,6 +201,8 @@ const CHECKPOINT_BYTES: u64 = 4096;
 /// Result of [`TranscriptTail::poll_lenient`].
 #[derive(Debug, Default)]
 pub struct LenientPoll {
+    /// Bytes after the last newline, awaiting a complete record.
+    pub incomplete_tail: bool,
     /// Newly read, valid JSON lines.
     pub values: Vec<serde_json::Value>,
     /// Complete lines skipped because they were not valid UTF-8 or JSON.
@@ -381,8 +383,10 @@ impl TranscriptTail {
         let mut buf = Vec::with_capacity((size - self.offset) as usize);
         (&mut file).take(size - self.offset).read_to_end(&mut buf).await?;
         let Some(last_newline) = buf.iter().rposition(|byte| *byte == b'\n') else {
+            poll.incomplete_tail = !buf.is_empty();
             return Ok(poll);
         };
+        poll.incomplete_tail = last_newline + 1 < buf.len();
         for raw in buf[..last_newline].split(|byte| *byte == b'\n') {
             let Ok(line) = std::str::from_utf8(raw) else {
                 poll.skipped_lines += 1;
@@ -972,6 +976,7 @@ mod tests {
         assert_eq!(ns, vec![1, 2], "good lines on both sides of a corrupt line survive");
         assert_eq!(poll.skipped_lines, 2);
         assert!(poll.first_skip_error.is_some());
+        assert!(poll.incomplete_tail);
 
         // The mid-write trailing line is picked up once it completes, and the
         // corrupt lines are not re-counted.
@@ -985,5 +990,6 @@ mod tests {
         assert_eq!(next.values.len(), 1);
         assert_eq!(next.values[0]["n"], 3);
         assert_eq!(next.skipped_lines, 0);
+        assert!(!next.incomplete_tail);
     }
 }

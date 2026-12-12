@@ -389,3 +389,27 @@ fn arms_group_and_filter_coordinator_usage_by_the_existing_dimension() {
     assert_eq!(by_arm["{}"].compactions, Some(2));
     assert_eq!(by_arm["not_recorded"].sessions, 1);
 }
+
+#[test]
+fn journal_context_reading_without_completed_call_contributes_to_peak() {
+    let report = build(
+        &query(BASE_EPOCH_S - DAY, BASE_EPOCH_S + DAY),
+        &records(
+            vec![slice(
+                "reading",
+                SESSION_A,
+                BASE_EPOCH_S,
+                None,
+                Some(900_000),
+                Some(1),
+                Some(0),
+            )],
+            vec![],
+        ),
+    );
+    let summary = report.bg_coordinator_context.as_ref();
+    assert!(summary.is_none());
+    let day = &coordinator_session(&report, SESSION_A).coordinator_days[0];
+    assert_eq!(day.peak_context_tokens, Some(900_000));
+    assert_eq!(day.compactions, Some(1));
+}

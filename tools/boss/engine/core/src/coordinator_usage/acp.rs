@@ -3,6 +3,7 @@
 //! before journalling, so replay never depends on earlier journal records.
 use super::*;
 use crate::work::bg_coordinator::BgCoordinatorRecord;
+use boss_engine_coordinator_chat::{Direction, WireRecord};
 
 const OWNER_FILE: &str = "usage-owner.json";
 const SOURCE: &str = "acp_model_usage";
@@ -134,10 +135,20 @@ struct Capture {
     #[builder(default)]
     results: HashSet<String>,
     #[builder(default)]
+    compaction_calls: HashSet<String>,
+    #[builder(default)]
     pending_prompts: HashSet<String>,
     #[builder(default)]
     facts: BTreeMap<String, CoordinatorUsageSlice>,
     gap: Option<String>,
+    #[builder(default)]
+    work_started: bool,
+    #[builder(default)]
+    journal_present: bool,
+    #[builder(default)]
+    journal_incomplete: bool,
+    #[builder(default)]
+    last_seq: u64,
     #[builder(default = true)]
     dirty: bool,
     last_active: Option<bool>,
@@ -163,9 +174,14 @@ impl Capture {
             self.gap = Some("Coordinator usage journal disappeared; known usage retained".into());
             self.dirty = true;
         }
+        self.journal_present = self.tail.path().is_file();
         let generation = self.tail.generation();
         match self.tail.poll_lenient().await {
             Ok(poll) => {
+                if self.journal_incomplete != poll.incomplete_tail {
+                    self.journal_incomplete = poll.incomplete_tail;
+                    self.dirty = true;
+                }
                 if poll.skipped_lines > 0 || generation != self.tail.generation() {
                     self.gap = Some(
                         "Coordinator usage journal was truncated or contained unreadable records; known usage retained"
@@ -174,7 +190,13 @@ impl Capture {
                     self.dirty = true;
                 }
                 for value in poll.values {
-                    self.apply(&value);
+                    match serde_json::from_value::<WireRecord>(value) {
+                        Ok(record) if record.invalid.is_none() => self.apply(&record),
+                        _ => {
+                            self.gap = Some("Coordinator usage journal contains an invalid wire record".into());
+                            self.dirty = true;
+                        }
+                    }
                 }
             }
             Err(error) => {
@@ -184,26 +206,27 @@ impl Capture {
         }
     }
 
-    fn apply(&mut self, record: &Value) {
-        let Some(line) = record["line"].as_str() else {
-            return;
-        };
-        let Ok(rpc) = serde_json::from_str::<Value>(line) else {
+    fn apply(&mut self, record: &WireRecord) {
+        if record.seq != self.last_seq.saturating_add(1) {
+            self.gap =
+                Some("Coordinator usage journal has missing or reordered records; known usage is a floor".into());
+            self.dirty = true;
+        }
+        self.last_seq = record.seq;
+        let Ok(rpc) = serde_json::from_str::<Value>(&record.line) else {
             self.gap = Some("Coordinator usage journal contains an invalid driver message".into());
             self.dirty = true;
             return;
         };
-        if record["dir"] == "to_agent" {
+        if record.dir == Direction::ToAgent {
             if rpc["method"] == "session/prompt" {
+                self.work_started = true;
                 self.pending_prompts.insert(rpc["id"].to_string());
                 self.dirty = true;
             }
             return;
         }
-        if record["dir"] != "from_agent" {
-            return;
-        }
-        if self.pending_prompts.remove(&rpc["id"].to_string()) {
+        if rpc.get("method").is_none() && self.pending_prompts.remove(&rpc["id"].to_string()) {
             self.dirty = true;
             if !rpc["error"].is_null() {
                 self.gap = Some("Driver prompt failed; known usage may omit its unfinished work".into());
@@ -220,7 +243,54 @@ impl Capture {
         if params["sessionId"].as_str() != self.session.as_deref() {
             return;
         }
-        let usage = &params["update"]["_meta"][USAGE_META];
+        let Ok(timestamp) = i64::try_from(record.ts_ms / 1000) else {
+            self.gap = Some("Coordinator usage result has no valid journal timestamp".into());
+            self.dirty = true;
+            return;
+        };
+        let update = &params["update"];
+        if matches!(
+            update["sessionUpdate"].as_str(),
+            Some(
+                "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update" | "async_task_spawned"
+            )
+        ) {
+            // Autonomous work can start without a client prompt and end before a result.
+            self.work_started = true;
+            self.dirty = true;
+        }
+        if update["sessionUpdate"] == "usage_update" && update["_meta"]["dev.spinyfin.boss/contextKnown"] != false {
+            // Context readings are never spend. Ignore old adapter zero placeholders.
+            if let Some(used) = update["used"].as_i64().filter(|used| *used > 0) {
+                let key = format!("context:{}", hour_bucket(timestamp));
+                let mut fact = self.slice(timestamp);
+                fact.peak_context_tokens = Some(used).max(self.facts.get(&key).and_then(|f| f.peak_context_tokens));
+                self.facts.insert(key, fact);
+                self.dirty = true;
+            }
+        }
+        if matches!(update["sessionUpdate"].as_str(), Some("tool_call" | "tool_call_update"))
+            && update["parentToolCallId"].is_null()
+            && update.pointer("/_meta/boss/agentSessionId").is_none()
+            && let Some(id) = update["toolCallId"].as_str()
+        {
+            if update.pointer("/_meta/jetbrains/air/contextCompaction").is_some()
+                || update["name"]
+                    .as_str()
+                    .or_else(|| update.pointer("/_meta/claudeCode/toolName").and_then(Value::as_str))
+                    .is_some_and(|name| name.eq_ignore_ascii_case("compact"))
+            {
+                self.compaction_calls.insert(id.to_owned());
+            }
+            let key = format!("compaction:{id}");
+            if self.compaction_calls.contains(id) && update["status"] == "completed" && !self.facts.contains_key(&key) {
+                let mut fact = self.slice(timestamp);
+                fact.compactions = Some(1);
+                self.facts.insert(key, fact);
+                self.dirty = true;
+            }
+        }
+        let usage = &update["_meta"][USAGE_META];
         if usage.is_null() {
             return;
         }
@@ -237,12 +307,7 @@ impl Capture {
             self.dirty = true;
             return;
         };
-        let Some(timestamp) = record["ts_ms"].as_i64().filter(|ts| *ts >= 0).map(|ts| ts / 1000) else {
-            self.gap = Some("Coordinator usage result has no valid journal timestamp".into());
-            self.dirty = true;
-            return;
-        };
-        for (model, counters) in models {
+        for (index, (model, counters)) in models.iter().enumerate() {
             let delta = [
                 "inputTokens",
                 "outputTokens",
@@ -255,6 +320,20 @@ impl Capture {
             }
             let mut slice = self.slice(timestamp);
             slice.model = Some(model.clone());
+            // Driver-reported calls belong to the result, not to each model entry.
+            slice.rounds = if index == 0 {
+                usage["rounds"].as_i64().filter(|n| *n >= 0)
+            } else {
+                Some(0)
+            };
+            slice.peak_context_tokens = if index == 0 {
+                self.facts
+                    .get(&format!("context:{}", hour_bucket(timestamp)))
+                    .and_then(|f| f.peak_context_tokens)
+            } else {
+                Some(0)
+            };
+            slice.context_unknown = index == 0 && slice.peak_context_tokens.is_none();
             slice.input_tokens = delta[0];
             slice.output_tokens = delta[1];
             slice.cache_creation_tokens = delta[2];
@@ -280,6 +359,7 @@ impl Capture {
             .bucket_start_epoch_s(hour_bucket(ts))
             .first_event_at(ts)
             .last_event_at(ts)
+            .compactions(0)
             .build()
     }
 
@@ -298,10 +378,17 @@ impl Capture {
                 facts.insert(format!("gatekeeper:{}", event.event_id), fact);
             }
         }
-        let gap = self.gap.clone().or_else(|| {
-            (!active && !self.pending_prompts.is_empty())
-                .then(|| "Session ended with an unfinished driver prompt; known usage is a floor".to_owned())
-        });
+        let gap = self
+            .gap
+            .clone()
+            .or_else(|| {
+                (!active && self.journal_incomplete)
+                    .then(|| "Session ended with an incomplete wire record; known usage is a floor".to_owned())
+            })
+            .or_else(|| {
+                (!active && !self.pending_prompts.is_empty())
+                    .then(|| "Session ended with an unfinished driver prompt; known usage is a floor".to_owned())
+            });
         let mut snapshot = CoordinatorSessionSnapshot::builder()
             .kind(BG_COORDINATOR_USAGE_KIND)
             .session_id(self.session_id())
@@ -314,7 +401,12 @@ impl Capture {
             .full_replacement(false)
             .facts_complete(false)
             .build();
-        if self.facts.is_empty() {
+        let has_usage = self.facts.keys().any(|key| key.starts_with("acp:"));
+        if has_usage {
+            let mut status_fact = self.slice(self.owner.started_at);
+            status_fact.status = status.to_owned();
+            facts.insert("usage-status".into(), status_fact);
+        } else {
             let reason = if self.session.is_none() {
                 "Background coordinator launch has no established driver session; usage unknown"
             } else {
@@ -322,11 +414,23 @@ impl Capture {
             };
             let mut slice = self.slice(self.owner.started_at);
             slice.status = status.to_owned();
-            slice.usage_unavailable = Some(reason.to_owned());
-            snapshot.slices.push(slice);
-        } else {
-            snapshot.facts = Some(facts);
+            let known_zero = !active
+                && self.journal_present
+                && self.gap.is_none()
+                && !self.journal_incomplete
+                && !self.work_started
+                && self.results.is_empty();
+            if known_zero {
+                slice.input_tokens = Some(0);
+                slice.output_tokens = Some(0);
+                slice.cache_creation_tokens = Some(0);
+                slice.cache_read_tokens = Some(0);
+            } else {
+                slice.usage_unavailable = Some(reason.to_owned());
+            }
+            facts.insert("usage-status".into(), slice);
         }
+        snapshot.facts = Some(facts);
         snapshot
     }
 }

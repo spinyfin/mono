@@ -135,17 +135,19 @@ diff --git a/src/v1/acp-agent.ts b/src/v1/acp-agent.ts
                      sessionUpdate: "usage_update",
 @@ -5884,1 +5884,1 @@
 -                    used: lastAssistantTotalUsage,
-+                    used: lastAssistantTotalUsage ?? 0,
-@@ -5890,3 +5890,9 @@
++                    used: lastAssistantTotalUsage ?? session.contextUsedTokens ?? 0,
+@@ -5890,3 +5890,11 @@
 -                    ...(message.origin && {
 -                      _meta: { "_claude/origin": message.origin },
 -                    }),
 +                    _meta: {
 +                      ...(message.origin && { "_claude/origin": message.origin }),
++                      "dev.spinyfin.boss/contextKnown": lastAssistantTotalUsage !== null || session.contextUsedTokens !== undefined,
 +                      // Stable per-result increments; absent classes stay unknown.
 +                      // Includes autonomous, cancelled and error results.
 +                      "dev.spinyfin.boss/modelUsage": {
 +                        resultId: message.uuid,
++                        rounds: message.num_turns,
 +                        models: bossUsageIncrement(session, message.modelUsage),
 +                      },
 +                    },

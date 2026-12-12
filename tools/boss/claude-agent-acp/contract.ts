@@ -1026,6 +1026,14 @@ console.log("PASS: SDK duration mapping and emitted lifecycle sequences match re
       )
       .filter((usage) => usage !== undefined);
   assert.deepEqual(reportedUsage().at(-1)?.models, resultFrame().modelUsage);
+  const noAssistantUsage = f.updates
+    .map((e) => e.update)
+    .find((u) => u._meta?.["dev.spinyfin.boss/modelUsage"] !== undefined);
+  assert.equal(
+    noAssistantUsage?._meta?.["dev.spinyfin.boss/contextKnown"],
+    false,
+    "a result without an assistant reports spend without inventing a context reading",
+  );
   assert.equal(typeof reportedUsage().at(-1)?.resultId, "string");
   await send({
     type: "system",
@@ -1035,7 +1043,15 @@ console.log("PASS: SDK duration mapping and emitted lifecycle sequences match re
     summary: "stale summary from transcript-only wake",
   });
   await send({ type: "system", subtype: "session_state_changed", state: "idle" });
+  f.sessionRecord.contextUsedTokens = 321;
   await runUserPrompt("second");
+  const preservedContext = f.usageUpdates().at(-1);
+  assert.equal(
+    preservedContext?.used,
+    321,
+    "a result without an assistant preserves the session's last known context",
+  );
+  assert.equal(preservedContext?._meta?.["dev.spinyfin.boss/contextKnown"], true);
   await send({ type: "system", subtype: "session_state_changed", state: "idle" });
   await send({ type: "system", subtype: "status", status: "requesting" });
   assert.equal(autonomousSpawns().length, 1);

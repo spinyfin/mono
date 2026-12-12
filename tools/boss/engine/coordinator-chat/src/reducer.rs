@@ -1509,7 +1509,10 @@ impl ConversationReducer {
             .maybe_cost_currency(usage.cost.as_ref().map(|cost| self.redactor.redact_str(&cost.currency)))
             .maybe_model(model)
             .build();
-        self.state.usage = Some(summary.clone());
+        // A result can carry spending metadata before any context reading exists.
+        if meta.get("dev.spinyfin.boss/contextKnown").and_then(Value::as_bool) != Some(false) {
+            self.state.usage = Some(summary.clone());
+        }
 
         if let Some(source) = meta.get("_claude/origin") {
             let origin_kind = source.get("kind").and_then(Value::as_str).unwrap_or("unknown");
@@ -1551,7 +1554,10 @@ impl ConversationReducer {
         // Do not split an active streaming message/thought with a Usage item,
         // and keep `items` monotonically ordered by creation `seq`.
         let is_streaming = self.items.streaming.message.is_some() || self.items.streaming.thought.is_some();
-        if !is_streaming && (summary.size > 0 || summary.used > 0) {
+        if !is_streaming
+            && (summary.size > 0 || summary.used > 0)
+            && meta.get("dev.spinyfin.boss/contextKnown").and_then(Value::as_bool) != Some(false)
+        {
             let item_id = format!("usage-{}", record.seq);
             self.insert_item(CoordinatorChatItem {
                 id: item_id.clone(),

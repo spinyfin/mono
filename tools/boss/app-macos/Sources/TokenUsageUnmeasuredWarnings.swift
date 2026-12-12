@@ -5,7 +5,7 @@ struct UnmeasuredCoordinatorGroup: Identifiable, Equatable {
     let rows: [CostUnmeasuredCoordinatorRow]
 
     var summary: String {
-        let noun = id == "bg_coordinator" ? "background-coordinator" : "coordinator"
+        let noun = id == TokenUsageTree.bgCoordinatorKind ? "background-coordinator" : "coordinator"
         let reasons = Set(rows.map { row in
             guard let reason = row.reason, !reason.isEmpty else { return "capture unavailable" }
             if reason.hasPrefix("Coordinator transcript not found")
@@ -20,7 +20,8 @@ struct UnmeasuredCoordinatorGroup: Identifiable, Equatable {
 
     static func groups(_ report: TopCostReport) -> [Self] {
         let groups = Dictionary(grouping: report.unmeasuredCoordinator) { row in
-            row.executionId.hasPrefix("bg_coord_sess_") ? "bg_coordinator" : "coordinator"
+            row.executionId.hasPrefix(TokenUsageTree.bgCoordinatorSessionPrefix)
+                ? TokenUsageTree.bgCoordinatorKind : TokenUsageTree.coordinatorKind
         }
         return groups.keys.sorted().map { Self(id: $0, rows: groups[$0] ?? []) }
     }

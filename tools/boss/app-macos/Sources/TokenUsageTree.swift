@@ -170,6 +170,7 @@ struct CoordinatorContextFigures: Hashable {
 enum TokenUsageTree {
     static let coordinatorKind = "coordinator"
     static let coordinatorName = "Coordinator"
+    static let bgCoordinatorSessionPrefix = "bg_coord_sess_"
     static let bgCoordinatorKind = "bg_coordinator"
     static let bgCoordinatorName = "Background Coordinator"
     static let tasklessHeaderID = "taskless"

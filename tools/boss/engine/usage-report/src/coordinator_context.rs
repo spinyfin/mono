@@ -11,8 +11,9 @@
 //!
 //! A slice that made no call (an event-only slice, which carries one
 //! compaction or one inbound turn and nothing else) says nothing about the
-//! peak, so only slices with rounds take part in it. That slice still folds
-//! here; token measurement and coverage skip it so it does not count as an
+//! peak. Explicit journal context readings also participate even when their
+//! bucket has no completed result. Token measurement and coverage skip
+//! event-only slices so they do not count as an
 //! unmeasured run.
 
 use std::collections::BTreeSet;
@@ -57,7 +58,7 @@ struct ContextFold {
 
 impl ContextFold {
     fn add(&mut self, rec: &UsageRunRecord) {
-        if rec.rounds.unwrap_or(0) > 0 {
+        if rec.rounds.unwrap_or(0) > 0 || rec.peak_context_tokens.is_some() {
             match rec.peak_context_tokens {
                 // Subagent calls only: no coordinator prompt to measure.
                 Some(0) => {}

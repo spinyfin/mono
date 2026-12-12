@@ -12,6 +12,11 @@ fn owner() -> BgCoordinatorRecord {
 }
 
 fn append(dir: &Path, seq: i64, rpc: Value) {
+    let count = std::fs::read_to_string(dir.join("wire.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+        + 1;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -20,7 +25,7 @@ fn append(dir: &Path, seq: i64, rpc: Value) {
     writeln!(
         file,
         "{}",
-        json!({"seq":seq,"ts_ms":seq*1000,"dir":"from_agent","line":rpc.to_string()})
+        json!({"seq":count,"ts_ms":seq*1000,"dir":"from_agent","line":rpc.to_string()})
     )
     .unwrap();
 }
@@ -28,7 +33,7 @@ fn append(dir: &Path, seq: i64, rpc: Value) {
 fn result(id: &str, models: Value) -> Value {
     json!({"method":"session/update","params":{"sessionId":"claude-session","update":{
         "sessionUpdate":"usage_update","used":900000,"size":1000000,
-        "_meta":{USAGE_META:{"resultId":id,"models":models}}
+        "_meta":{USAGE_META:{"resultId":id,"rounds":1,"models":models}}
     }}})
 }
 
@@ -71,8 +76,9 @@ async fn driver_results_survive_replay_retirement_and_transcript_retention_witho
     recorder.sync(&db, &context).await.unwrap();
     let before = db.usage_records_for_window(0, i64::MAX).unwrap().runs;
     assert_eq!(before.len(), 1);
-    assert_eq!(before[0].input_tokens, None);
-    assert!(before[0].usage_unavailable.is_some());
+
+    assert!(before[0].usage_unavailable.is_none());
+    assert_eq!(before[0].input_tokens, Some(0));
     append(
         &dir,
         3602,
@@ -136,9 +142,9 @@ async fn absent_usage_and_missing_classes_stay_unknown_without_using_context_as_
     let temp = tempfile::tempdir().unwrap();
     let mut capture = Capture::new(temp.path(), owner());
     let missing = capture.snapshot(false, None);
-    assert!(missing.slices[0].input_tokens.is_none());
+    assert!(missing.facts.as_ref().unwrap()["usage-status"].input_tokens.is_none());
     assert!(
-        missing.slices[0]
+        missing.facts.as_ref().unwrap()["usage-status"]
             .usage_unavailable
             .as_ref()
             .unwrap()
@@ -159,14 +165,12 @@ async fn absent_usage_and_missing_classes_stay_unknown_without_using_context_as_
     assert_eq!(facts.values().filter_map(|f| f.input_tokens).sum::<i64>(), 175);
     assert_eq!(facts.values().filter_map(|f| f.output_tokens).sum::<i64>(), 30);
     assert_eq!(facts["acp:b:opus"].input_tokens, None);
-    assert!(
-        facts.values().all(|f| f.peak_context_tokens.is_none()),
-        "context used is not billed tokens"
-    );
+    assert_eq!(facts["acp:a:opus"].peak_context_tokens, Some(900000));
     assert!(facts.values().all(|f| f.inbound_turns.is_none()));
-    let request = json!({"dir":"to_agent","line":json!({"id":99,"method":"session/prompt"}).to_string()});
+    let request =
+        json!({"seq":1,"ts_ms":1,"dir":"to_agent","line":json!({"id":99,"method":"session/prompt"}).to_string()});
     let mut unfinished = Capture::new(temp.path(), owner());
-    unfinished.apply(&request);
+    unfinished.apply(&serde_json::from_value(request).unwrap());
     assert!(
         unfinished
             .snapshot(false, None)
@@ -201,4 +205,138 @@ async fn corrupt_journal_keeps_known_usage_and_pending_writes_retry() {
     assert_eq!(source.collect(&context).await.collection.snapshots, first);
     source.acknowledge(&["claude-session".into()]).await;
     assert!(source.collect(&context).await.collection.snapshots.is_empty());
+}
+
+fn apply(capture: &mut Capture, seq: u64, dir: Direction, rpc: Value) {
+    capture.apply(&WireRecord {
+        seq,
+        ts_ms: seq * 1000,
+        dir,
+        line: rpc.to_string(),
+        invalid: None,
+    });
+}
+
+#[tokio::test]
+async fn context_and_resolution_facts_survive_retirement_and_restart_without_usage() {
+    let (_db_dir, db) = crate::test_support::open_db();
+    let temp = tempfile::tempdir().unwrap();
+    let paths = crate::bg_coordinator::environment::Paths::under(temp.path());
+    let dir = paths.generations.join("generation");
+    std::fs::create_dir_all(&dir).unwrap();
+    write_owner(&dir, &owner()).unwrap();
+    append(&dir, 3601, json!({"result":{"sessionId":"claude-session"}}));
+    let request = WireRecord {
+        seq: 2,
+        ts_ms: 3602000,
+        dir: Direction::ToAgent,
+        line: json!({"id":3,"method":"session/prompt"}).to_string(),
+        invalid: None,
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("wire.jsonl"))
+        .unwrap();
+    writeln!(file, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+    drop(file);
+    let event = BgResolvedGatekeeperEvent {
+        event_id: "resolved".into(),
+        spawn_token: "launch-token".into(),
+        resolved_at_epoch_s: 3602,
+    };
+    let mut capture = Capture::new(&dir, owner());
+    capture.poll().await;
+    db.upsert_coordinator_session_usage(&capture.snapshot(false, Some(std::slice::from_ref(&event))))
+        .unwrap();
+    // Retirement without a new event query must preserve previously stored facts.
+    persist_retired(&db, &paths, &owner()).await.unwrap();
+    let mut restarted = Capture::new(&dir, owner());
+    restarted.poll().await;
+    db.upsert_coordinator_session_usage(&restarted.snapshot(false, Some(&[])))
+        .unwrap();
+    let rows = db.usage_records_for_window(0, i64::MAX).unwrap().runs;
+    assert_eq!(rows.iter().filter_map(|r| r.inbound_turns).sum::<i64>(), 1);
+    assert!(rows.iter().any(|r| r.usage_unavailable.is_some()));
+    assert!(rows.iter().all(|r| r.input_tokens.is_none()));
+
+    append(&dir, 3603, result("a", json!({"opus":counters(100)})));
+    for seq in [3604, 3605] {
+        append(
+            &dir,
+            seq,
+            json!({"method":"session/update","params":{"sessionId":"claude-session","update":{
+                "sessionUpdate":"tool_call_update","toolCallId":"compact-1","name":"compact","status":"completed"
+            }}}),
+        );
+    }
+    restarted.poll().await;
+    db.upsert_coordinator_session_usage(&restarted.snapshot(false, Some(&[])))
+        .unwrap();
+    persist_retired(&db, &paths, &owner()).await.unwrap();
+    assert_eq!(db.bg_coordinator_peak_context("launch-token").unwrap(), 900000);
+    let rows = db.usage_records_for_window(0, i64::MAX).unwrap().runs;
+    assert_eq!(rows.iter().filter_map(|r| r.compactions).sum::<i64>(), 1);
+    assert_eq!(rows.iter().filter_map(|r| r.input_tokens).sum::<i64>(), 100);
+}
+
+#[tokio::test]
+async fn intact_idle_launches_are_zero_but_incomplete_or_corrupt_journals_are_unknown() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("wire.jsonl"), "").unwrap();
+    let mut capture = Capture::new(temp.path(), owner());
+    capture.poll().await;
+    assert_eq!(
+        capture.snapshot(false, None).facts.unwrap()["usage-status"].input_tokens,
+        Some(0)
+    );
+    append(temp.path(), 1, json!({"result":{"sessionId":"claude-session"}}));
+    capture.poll().await;
+    assert_eq!(
+        capture.snapshot(false, None).facts.unwrap()["usage-status"].input_tokens,
+        Some(0)
+    );
+    apply(
+        &mut capture,
+        2,
+        Direction::ToAgent,
+        json!({"id":7,"method":"session/prompt"}),
+    );
+    apply(
+        &mut capture,
+        3,
+        Direction::FromAgent,
+        json!({"id":7,"method":"session/request_permission"}),
+    );
+    assert!(
+        capture
+            .snapshot(false, None)
+            .capture_gap
+            .unwrap()
+            .contains("unfinished")
+    );
+    apply(
+        &mut capture,
+        4,
+        Direction::FromAgent,
+        json!({"id":7,"error":{"code":-1}}),
+    );
+    assert!(capture.snapshot(false, None).capture_gap.unwrap().contains("failed"));
+    assert!(
+        capture.snapshot(false, None).facts.unwrap()["usage-status"]
+            .usage_unavailable
+            .is_some()
+    );
+
+    std::fs::write(temp.path().join("wire.jsonl"), "{\"seq\":").unwrap();
+    let mut torn = Capture::new(temp.path(), owner());
+    torn.poll().await;
+    assert!(
+        torn.snapshot(false, None).facts.unwrap()["usage-status"]
+            .usage_unavailable
+            .is_some()
+    );
+    std::fs::write(temp.path().join("wire.jsonl"), "{}\n").unwrap();
+    let mut corrupt = Capture::new(temp.path(), owner());
+    corrupt.poll().await;
+    assert!(corrupt.snapshot(false, None).capture_gap.is_some());
 }
