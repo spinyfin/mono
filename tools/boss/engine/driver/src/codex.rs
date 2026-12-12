@@ -22,7 +22,7 @@ use boss_codex_auth::{
     AuthSnapshot, adopt_refresh_if_newer, resolve_operator_auth_path, snapshot_auth_into_codex_home,
 };
 use boss_engine_codex_hook_trust::{ArmRequest, CommandHookSpec, HookEvent, arm_and_attest, write_attestation_file};
-use boss_engine_codex_rollout::flatten_tool_output_text;
+use boss_engine_codex_rollout::{canonical_rollout_tool_output, flatten_tool_output_text};
 use boss_engine_structured_output::StructuredOutputKind;
 use boss_engine_structured_output::fallback::{FallbackCandidate, json_object_candidates};
 use boss_protocol::{EffortLevel, NormalizeError, PaneMonitorSpec, ReasoningMode, ReviewModelTier, WorkerEvent};
@@ -2561,15 +2561,19 @@ impl AgentDriver for CodexDriver {
             return None;
         }
         let command = crate::command_from_tool_input(tool_input);
+        let text = flatten_tool_output_text(tool_response);
+        let output = if let Some(cell) = boss_engine_codex_rollout::cell::parse_cell_output(&text) {
+            canonical_rollout_tool_output(&serde_json::Value::String(cell.payload))
+        } else {
+            canonical_rollout_tool_output(tool_response)
+        };
+        if output.is_error {
+            return None;
+        }
+        // Unwrap the shell result before publication parsing, so the verified
+        // `head` line is not hidden inside a JSON-escaped output field.
         Some(PrUrlCaptureFeed {
-            // Rollout tool completion is
-            // `response_item.payload.output`, observed as either a string
-            // (`function_call_output`) or text-content array
-            // (`custom_tool_call_output`) — flattened by the same shared
-            // helper cell classification uses, so capture and classification
-            // can never see two different texts for one value. Not pretended
-            // to be stdout's `aggregated_output`.
-            output_text: flatten_tool_output_text(tool_response),
+            output_text: output.body,
             command,
         })
     }

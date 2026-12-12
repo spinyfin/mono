@@ -16,8 +16,8 @@ fn revision_implementation_adds_gh_pr_create_guard_to_pre_tool_use() {
     // gh-pr-create guard.
     assert_eq!(
         pre.len(),
-        8,
-        "revision_implementation PreToolUse must have shim + path guard + git store guard + boss-launch guard + github-repo-admin guard + PR redirect guard + checkleft push guard + revision pr guard, got {pre:?}",
+        9,
+        "revision PreToolUse must have shim + path + git store + boss-launch + github-repo-admin + PR redirect + checkleft + revision + CI polling, got {pre:?}",
     );
     // The revision pr-guard is the Bash-matcher entry whose command inspects
     // `cube pr ensure`; both the PR redirect guard and the boss-launch guard are
@@ -159,8 +159,8 @@ fn chore_implementation_has_pr_redirect_guard_but_no_revision_guard() {
     // The revision-only `gh pr create` guard (which blocks `cube pr ensure`) must NOT be present.
     assert_eq!(
         pre.len(),
-        7,
-        "chore_implementation PreToolUse must have shim + path guard + git store guard + boss-launch guard + github-repo-admin guard + PR redirect guard + checkleft push guard, got {pre:?}",
+        8,
+        "chore PreToolUse must have shim + path + git store + boss-launch + github-repo-admin + PR redirect + checkleft + CI polling, got {pre:?}",
     );
     assert_eq!(
         pre[0]["matcher"],
