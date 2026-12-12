@@ -36,8 +36,7 @@ use boss_engine_runtime::events_socket::{bind_events_socket, peer_pid};
 use boss_engine_runtime::external_tracker::WorkDbOrgStateSink;
 use boss_engine_runtime::external_tracker::auth_forwarder::run_auth_forwarder;
 use boss_engine_runtime::external_tracker::github_oauth::{
-    DeviceFlow, FILE_FALLBACK_NAME, GitHubAuthController, GitHubAuthState, KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE,
-    KeychainTokenStore, probe_and_record_org_state,
+    DeviceFlow, GitHubAuthController, GitHubAuthState, KeychainTokenStore, probe_and_record_org_state,
 };
 use boss_engine_runtime::host_adapter::LocalHostAdapter;
 use boss_engine_runtime::ipc_log::IpcLogger;
@@ -69,16 +68,10 @@ use tokio::time::{Duration, timeout};
 /// the claim sweep can reconcile it.
 const PANE_RELEASE_ACK_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Builds the native OS credential store shared by GitHub OAuth consumers.
-///
-/// Native keychain construction lives in the app composition root so the
-/// runtime's GitHub tracker depends only on the `credential-store` contract.
-fn native_github_credential_store() -> Arc<boss_keychain::KeychainStore> {
-    Arc::new(boss_keychain::KeychainStore::new(
-        KEYCHAIN_SERVICE,
-        KEYCHAIN_ACCOUNT,
-        FILE_FALLBACK_NAME,
-    ))
+/// Storage supplied by the engine facade, shared by auth handlers and API readers.
+pub struct Credentials {
+    pub github: Arc<dyn boss_credential_store::CredentialStore>,
+    pub trunk: Arc<dyn boss_credential_store::CredentialStore>,
 }
 
 mod agent_launch_guard;
@@ -208,7 +201,7 @@ mod worker_events;
 
 // Re-export public items from server module for external callers.
 pub use server::{
-    BgCoordinatorOverrides, ServeOverrides, process_is_alive, run, serve, serve_with_merge_probe, serve_with_overrides,
+    BgCoordinatorOverrides, ServeDependencies, ServeOverrides, process_is_alive, run, serve_with_overrides,
 };
 
 use background_state::BackgroundState;
@@ -694,7 +687,7 @@ struct ServerState {
     /// instead of constructing their own `CommandMergeProbe`, so tests can
     /// inject a fake and exercise the green/pending/red classification
     /// without shelling out to `gh`. Defaults to `CommandMergeProbe::new()`
-    /// in production (see [`Self::new_arc_with_app_pid_and_merge_probe`]).
+    /// in production (see [`Self::new_arc_with_credentials`]).
     merge_probe: Arc<dyn MergeProbe>,
     /// Shared PR-head observations for worker request handlers and the merge poller.
     ci_observations: boss_observation_contracts::ci_observations::CiObservations,
@@ -710,7 +703,7 @@ struct ServerState {
     /// Executes the Direct merge-mechanism side effect (`gh pr merge --auto
     /// --squash`) for `handle_merge_when_ready`'s `MergeMechanism::Direct`
     /// branch. Defaults to `CommandDirectMergeExecutor` in production (see
-    /// [`Self::new_arc_with_app_pid_and_merge_probe`]); tests inject a fake
+    /// [`Self::new_arc_with_credentials`]); tests inject a fake
     /// so exercising the Direct routing decision never shells out to a real
     /// `gh` process.
     direct_merge_executor: Arc<dyn merge_when_ready::DirectMergeExecutor>,
@@ -1209,7 +1202,7 @@ impl ServerState {
     }
 
     /// Construct `ServerState` with optional collaborator overrides.
-    /// Production (via [`server::serve`]) passes
+    /// Production (via [`server::serve_with_overrides`]) passes
     /// [`ServerStateOverrides::default`] and gets the real
     /// `CommandMergeProbe` (shell out to `gh`), `boss_trunk_auth::TrunkTokenStore`
     /// (OS keychain), a `TrunkClient` built from that same store,
@@ -1222,11 +1215,12 @@ impl ServerState {
     /// [`boss_engine_runtime::test_support::AlwaysSucceedsRunner`] to claim without a
     /// real cube/pane, or a cloned registry so a subprocess `boss propose`
     /// can be attributed as a live worker.
-    fn new_arc_with_app_pid_and_merge_probe(
+    fn new_arc_with_credentials(
         cfg: Arc<RuntimeConfig>,
         app_pid: Option<libc::pid_t>,
         control_token: Option<Arc<String>>,
         overrides: ServerStateOverrides,
+        credentials: Credentials,
     ) -> Result<Arc<Self>> {
         let ServerStateOverrides {
             work_db: work_db_override,
@@ -1542,39 +1536,20 @@ impl ServerState {
         // GitHub OAuth device-flow controller (single per-host: github.com).
         // Backed by the OS keychain; the forwarder spawned in `serve` restores
         // any persisted token at boot and pushes state transitions to the app.
-        let github_credential_store = native_github_credential_store();
+        let github_credential_store = credentials.github;
         let (github_auth_controller, _github_auth_rx) = GitHubAuthController::with_store(
             DeviceFlow::production(github_auth::github_oauth_http_client()),
             Arc::new(KeychainTokenStore::from_shared(github_credential_store.clone())),
         );
         let github_auth_for_state = Arc::new(github_auth_controller);
 
-        // Trunk org API token store (env override or OS keychain). Backs
-        // `boss engine trunk set-token` / `trunk status`. Production (via
-        // `server::serve`) passes `None` and gets the real
-        // `boss_trunk_auth::TrunkTokenStore`; tests that need to exercise
-        // the handlers without touching the real OS keychain inject a fake
-        // via `trunk_token_store_override` — see
-        // `trunk_auth::TrunkTokenSource`'s doc comment.
+        // Set/status and API reads share the injected storage. Policy still
+        // reads the environment override before each API request.
+        let trunk_store = Arc::new(boss_trunk_auth::TrunkTokenStore::from_shared(credentials.trunk));
         let trunk_token_store_for_state: Arc<dyn trunk_auth::TrunkTokenSource> =
-            trunk_token_store_override.unwrap_or_else(|| Arc::new(boss_trunk_auth::TrunkTokenStore::new()));
-
-        // Trunk queue REST client. Builds its own `TrunkTokenStore` — it reads
-        // the same env override / keychain entry as `trunk_token_store`
-        // above, but the two traits (`TrunkTokenSource` for set/status,
-        // `TrunkTokenProvider` for API calls) are distinct, so the instance
-        // above can't be passed here directly; both stores are stateless
-        // (every read goes straight to the env var / keychain), so a second
-        // instance behaves identically to sharing one. Note that
-        // `trunk_token_store_override` alone therefore does not affect this
-        // client — a test needs `trunk_client_override` to control the token
-        // the client actually sends. Tests point `trunk_client_override` at a
-        // `wiremock::MockServer` via `CallConfig::with_base_url`.
-        let trunk_client_for_state: boss_trunk_client::TrunkClient = trunk_client_override.unwrap_or_else(|| {
-            boss_trunk_client::TrunkClient::new(
-                Arc::new(boss_trunk_auth::TrunkTokenStore::new()),
-                boss_trunk_client::CallConfig::default(),
-            )
+            trunk_token_store_override.unwrap_or_else(|| trunk_store.clone());
+        let trunk_client_for_state = trunk_client_override.unwrap_or_else(|| {
+            boss_trunk_client::TrunkClient::new(trunk_store, boss_trunk_client::CallConfig::default())
         });
 
         let tracker_credential_resolver: Arc<

@@ -335,10 +335,13 @@ async fn isolated_engine_agy_review_flow_renders_supervisor_input_and_applies_ve
             Some(events_for_serve),
             None,
             None,
-            ServeOverrides {
-                worker_registry: Some(registry_for_serve),
-                tmux: Some(fake_tmux),
-                ..Default::default()
+            crate::app::ServeDependencies {
+                overrides: ServeOverrides {
+                    worker_registry: Some(registry_for_serve),
+                    tmux: Some(fake_tmux),
+                    ..Default::default()
+                },
+                credentials: crate::app::tests::test_credentials(),
             },
         )
         .await

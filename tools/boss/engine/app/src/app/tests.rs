@@ -1,5 +1,6 @@
 use super::*;
 mod blocking_dialog;
+mod credentials;
 mod frontend_metrics;
 mod guardrail_events;
 mod mismatch_answer_dispatch;
@@ -55,7 +56,14 @@ pub(super) fn test_server_state() -> (Arc<ServerState>, tempfile::TempDir) {
 }
 
 pub(super) fn test_server_state_with_overrides(
+    overrides: ServerStateOverrides,
+) -> (Arc<ServerState>, tempfile::TempDir) {
+    test_server_state_with_credentials(overrides, test_credentials())
+}
+
+fn test_server_state_with_credentials(
     mut overrides: ServerStateOverrides,
+    credentials: Credentials,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
     overrides
         .run_cost_capture
@@ -79,7 +87,7 @@ pub(super) fn test_server_state_with_overrides(
             .build(),
         None,
     ));
-    let state = ServerState::new_arc_with_app_pid_and_merge_probe(cfg, None, None, overrides).unwrap();
+    let state = ServerState::new_arc_with_credentials(cfg, None, None, overrides, credentials).unwrap();
     (state, temp)
 }
 
@@ -887,3 +895,39 @@ mod background_confinement;
 mod bg_ci_verbs;
 mod bg_coordinator_handoff_sync;
 mod gatekeeper_adversarial;
+
+/// Every app unit test owns fresh storage; no native backend is in this crate.
+#[derive(Default)]
+pub(crate) struct MemoryCredentialStore(std::sync::Mutex<Option<String>>);
+
+impl boss_credential_store::CredentialStore for MemoryCredentialStore {
+    fn get_raw(&self) -> Result<Option<String>, boss_credential_store::CredentialStoreError> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+    fn set_raw(&self, value: &str) -> Result<(), boss_credential_store::CredentialStoreError> {
+        *self.0.lock().unwrap() = Some(value.to_owned());
+        Ok(())
+    }
+    fn delete_raw(&self) -> Result<(), boss_credential_store::CredentialStoreError> {
+        *self.0.lock().unwrap() = None;
+        Ok(())
+    }
+}
+
+pub(crate) fn test_credentials() -> Credentials {
+    Credentials {
+        github: Arc::new(MemoryCredentialStore::default()),
+        trunk: Arc::new(MemoryCredentialStore::default()),
+    }
+}
+
+impl ServerState {
+    pub(super) fn new_arc_with_app_pid_and_merge_probe(
+        cfg: Arc<RuntimeConfig>,
+        app_pid: Option<libc::pid_t>,
+        control_token: Option<Arc<String>>,
+        overrides: ServerStateOverrides,
+    ) -> Result<Arc<Self>> {
+        Self::new_arc_with_credentials(cfg, app_pid, control_token, overrides, test_credentials())
+    }
+}

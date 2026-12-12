@@ -10,12 +10,8 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
-    # Minimal visibility: the app composition root constructs the native
-    # store; the OS-keychain-backed Trunk token store consumes it.
-    visibility = [
-        "//tools/boss/engine/app:__pkg__",
-        "//tools/boss/trunk_auth:__pkg__",
-    ],
+    # Only the thin engine facade constructs native credential storage.
+    visibility = ["//tools/boss/engine/core:__pkg__"],
     deps = [
         "//tools/boss/credential-store",
     ] + all_crate_deps(normal = True),

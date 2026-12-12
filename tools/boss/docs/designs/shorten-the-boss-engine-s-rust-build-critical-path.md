@@ -287,6 +287,35 @@ The revision merge base is `2bf98e9b3457fa1bdaad835eeae44f507caeeec6`. The aquer
 
 The outstanding experiment must record the baseline, base and head SHAs; every build attempt; runtime, runtime_test_support and engine_lib_test Rustc action digests and cache/runner outcomes; app as the positive control; build/test critical paths; and full-job duration against the forecast, with unchanged cache settings. No qualifying baseline/leaf-edit pair or action-digest comparison has yet been collected.
 
+### App composition boundary — implementation record
+
+Native GitHub and Trunk construction now belongs to `core/bootstrap.rs`, explicitly outside runtime's `src/**/*.rs` glob. The facade preserves `boss_engine::app::{run, serve, serve_with_merge_probe, serve_with_overrides}`; these entry points share one native credential factory and delegate to app with an explicit storage bundle. Existing socket integration fixtures continue to use those facade entry points. App unit tests supply independent in-memory stores instead of constructing native backends.
+
+Trunk now applies its existing token policy over `CredentialStore`. Its storage coordinates, error prefix/source chain, environment precedence, and synchronous read behavior are unchanged. Set/status and API reads share the same injected storage. In particular, status still surfaces a storage read failure even when the environment supplies an override, while API-token resolution still returns a nonempty override before attempting storage. GitHub restore, sync resolution, and disconnect share the injected GitHub store as before.
+
+The persistent compile guard now checks every runtime, GitHub, Trunk, and app production/test root separately. Each must reach the storage contract and must exclude native credential dependencies and the bootstrap source. The facade is the positive control: it must include keychain and bootstrap. Native dependencies hidden behind aliases, fixture/test dependencies, source attributes, and compile-data attributes are rejected; runfiles-only edges remain permitted. Keychain visibility is restricted to core.
+
+Local validation on the implementation based on `3452cfb9417a59363dd778787be2f4053a16dfc7`:
+
+- `bazel test //tools/boss/trunk_auth:trunk_auth_test //tools/boss/engine/core:credential_compile_boundary_test`: both targets passed (115.227 s elapsed, 109.10 s Bazel critical path; reported test execution 0.3 s and 1.0 s).
+- `bazel test //tools/boss/engine/app:app_test --test_filter=app::tests::credentials`: passed across the existing eight shards (497.202 s elapsed, 496.69 s critical path, maximum shard execution 5.2 s). It exercises GitHub restore/sync/disconnect, Trunk set/status/API reads across replacement, and unavailable-storage behavior. An earlier attempt exited 34 because source formatting overlapped upload preparation and changed three input sizes; the stable-input rerun passed. This was a local invocation race, not a test flake.
+- `bazel run @rules_rust//tools/upstream_wrapper:cargo -- update --workspace` and `bazel mod deps --lockfile_mode=update`: succeeded; only first-party dependency entries changed in `Cargo.lock`, and `MODULE.bazel.lock` remained unchanged.
+- `bin/checkleft run`: 26 checks passed on the 19 implementation files before this evidence update.
+
+After a clean rebase onto `6fa927755b244f46d55e69fd887bba674f738cbe`, configured Darwin `bazel aquery 'mnemonic("Rustc", set(//tools/boss/engine/core:runtime //tools/boss/engine/core:runtime_test_support //tools/boss/engine/core:engine_lib_test //tools/boss/engine/app:app //tools/boss/engine/app:app_test //tools/boss/engine/core:engine_lib))' --output=jsonproto` confirmed:
+
+| Rustc action                                | Contract rlib | Native keychain/keyring inputs | Bootstrap source |
+| ------------------------------------------- | ------------- | ------------------------------ | ---------------- |
+| Runtime, runtime fixture, runtime unit test | Present       | Absent                         | Absent           |
+| App, app unit test                          | Present       | Absent                         | Absent           |
+| Facade                                      | Present       | Present                        | Present          |
+
+The query included the `fastbuild` actions and the `opt-exec` variants of runtime, runtime fixture, app, and facade; all satisfied the same boundary. This is configured input evidence, not an elapsed-time measurement.
+
+The ordinary main baseline [35277](https://buildkite.com/flunge/mono/builds/35277), at the original base SHA, completed `bazel-build-test` in **533.523 s**, from 04:37:11.474 to 04:46:04.997 UTC on 2026-12-12. Build elapsed/critical path were 129.326/125.24 s; test elapsed/critical path were 390.200/200.68 s. The five large Rustc actions were remote-cache hits. This is context for the full-job acceptance target, not a controlled leaf-edit comparison. The same-SHA merge-queue build [35265](https://buildkite.com/flunge/mono/builds/35265) took 482.287 s but skipped test execution, so it is excluded from full-CI acceptance.
+
+The reference forecast remains 115–130 s before and 80–110 s after. Neither the dependency cut nor a passing compile-input guard establishes that forecast or the separate <480 s full-job target. The leaf-edit experiment must compare the implementation baseline with native-only descendant edits under unchanged CI/cache settings, recording both platform configurations and every slow or failed attempt.
+
 ## Risks / open questions
 
 - **Unattributed delay is material.** Compact logs do not explain the long interval before the recorded spawns in 30812 or why identical completed action keys executed again. Request/profile/scheduler evidence is needed for a causal explanation. The same-key observation rules out describing this pair as changed-source invalidation, but does not identify a cache bug.

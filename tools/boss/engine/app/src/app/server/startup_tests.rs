@@ -336,9 +336,12 @@ mod hub_startup_tests {
                 None,
                 None,
                 None,
-                ServeOverrides {
-                    hub_listener_ready: Some(tx),
-                    ..Default::default()
+                crate::app::ServeDependencies {
+                    overrides: ServeOverrides {
+                        hub_listener_ready: Some(tx),
+                        ..Default::default()
+                    },
+                    credentials: crate::app::tests::test_credentials(),
                 },
             ));
             let state = match tokio::time::timeout(Duration::from_secs(60), rx)
@@ -538,10 +541,13 @@ mod unverified_local_worker_adoption_tests {
                 None,
                 None,
                 None,
-                ServeOverrides {
-                    worker_registry: Some(reg_for_server),
-                    tmux: Some(fake_tmux),
-                    ..Default::default()
+                crate::app::ServeDependencies {
+                    overrides: ServeOverrides {
+                        worker_registry: Some(reg_for_server),
+                        tmux: Some(fake_tmux),
+                        ..Default::default()
+                    },
+                    credentials: crate::app::tests::test_credentials(),
                 },
             )
             .await

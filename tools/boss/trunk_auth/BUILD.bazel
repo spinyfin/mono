@@ -16,7 +16,7 @@ rust_library(
         "//tools/boss/engine/core:__pkg__",
     ],
     deps = [
-        "//tools/boss/keychain",
+        "//tools/boss/credential-store",
         "//tools/boss/trunk_client",
     ] + all_crate_deps(normal = True),
 )
@@ -31,7 +31,7 @@ rust_test(
         proc_macro_dev = True,
     ),
     deps = [
-        "//tools/boss/keychain",
+        "//tools/boss/credential-store",
         "//tools/boss/trunk_client",
     ] + all_crate_deps(
         normal = True,
