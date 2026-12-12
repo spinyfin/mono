@@ -420,6 +420,11 @@ fn persistent_evidence_failure_backs_off_then_stops_with_one_attention() {
     drop(conn);
     db.enqueue_deferred_scope_reviews().unwrap();
     db.promote_all_active_gatekeeper_events_unavailable().unwrap();
+    assert_eq!(
+        db.gatekeeper_digest(None, 20).unwrap().owner_pending_count,
+        0,
+        "a review waiting for automatic retry does not yet need the owner"
+    );
     // Inside the backoff window a failed event is not replaced.
     db.connect()
         .unwrap()
@@ -446,6 +451,11 @@ fn persistent_evidence_failure_backs_off_then_stops_with_one_attention() {
     assert_eq!(attentions.len(), 1);
     assert_eq!(attentions[0].work_item_id.as_deref(), Some(task.id.as_str()));
     assert!(!current(&db, &task).autostart);
+    assert_eq!(
+        db.gatekeeper_digest(None, 20).unwrap().owner_pending_count,
+        1,
+        "only the latest review's open stalled attention counts, not its historical retries"
+    );
 }
 
 #[test]

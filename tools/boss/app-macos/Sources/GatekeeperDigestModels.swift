@@ -406,6 +406,9 @@ struct GatekeeperEventDetail: Identifiable, Equatable, Hashable, Sendable {
 struct GatekeeperDigest: Equatable, Hashable, Sendable {
     let events: [GatekeeperEventDetail]
     let notes: String
+    /// Engine-computed count of items still waiting on the owner. Independent
+    /// of `events` length. Defaults to 0 when the field is absent.
+    var ownerPendingCount: Int = 0
 
     static let empty = GatekeeperDigest(events: [], notes: "")
 }
@@ -433,7 +436,7 @@ enum GatekeeperTimeWindow: String, CaseIterable, Identifiable, Equatable, Hashab
     }
 }
 
-/// Disposition filter pills shared between the toolbar popover and full window.
+/// Disposition filter pills shared between the titlebar popover and full window.
 enum GatekeeperDigestFilter: String, CaseIterable, Identifiable, Equatable, Hashable, Sendable {
     case all
     case answered
@@ -572,18 +575,12 @@ struct GatekeeperDigestSummary: Equatable, Sendable {
     }
 }
 
-/// Pure chrome rules for the toolbar button, popover, and window filtering.
+/// Pure chrome rules for the titlebar button, popover, and window filtering.
 /// Tested directly without a SwiftUI host (mirrors `BackgroundWorkToolbarChrome`).
 enum GatekeeperDigestChrome {
     /// Popover shows the most recent rows in the 24h window; full history lives
     /// in the dedicated Gatekeeper Digest window.
     static let popoverRowLimit = 12
-
-    /// Hidden when zero events exist in the rolling 24h window and the
-    /// background coordinator has no unhealthy engine-health issue.
-    static func isVisible(summary24h: GatekeeperDigestSummary, isUnhealthy: Bool) -> Bool {
-        summary24h.total > 0 || isUnhealthy
-    }
 
     /// Highlighted in orange whenever degraded passthrough occurred in the 24h
     /// window or the engine reports `bg_coordinator_unhealthy`.
@@ -591,24 +588,29 @@ enum GatekeeperDigestChrome {
         summary24h.bypassed > 0 || isUnhealthy
     }
 
-    /// Compact numeric badge on the toolbar button; falls back to `"!"` if the
-    /// button is shown solely because the coordinator is unhealthy with 0 events.
-    static func badgeText(summary24h: GatekeeperDigestSummary, isUnhealthy: Bool) -> String? {
-        if let numeric = BackgroundWorkToolbarChrome.badgeText(count: summary24h.total) {
-            return numeric
-        }
-        return isUnhealthy ? "!" : nil
+    /// Exact count of items still waiting on the owner. Coordinator health
+    /// remains visible through the shield, tooltip, and popover at zero.
+    static func badgeText(ownerPendingCount: Int) -> String? {
+        ownerPendingCount > 0 ? String(ownerPendingCount) : nil
     }
 
-    /// Spoken label and tooltip copy for the toolbar button.
-    static func accessibilityLabel(summary24h: GatekeeperDigestSummary, isUnhealthy: Bool) -> String {
-        if isUnhealthy && summary24h.total == 0 {
-            return "Gatekeeper Digest: background coordinator unavailable"
+    /// Spoken label and tooltip copy for the titlebar button.
+    static func accessibilityLabel(
+        ownerPendingCount: Int,
+        summary24h: GatekeeperDigestSummary,
+        isUnhealthy: Bool
+    ) -> String {
+        if isUnhealthy && ownerPendingCount == 0 {
+            return "Background coordinator activity: coordinator unavailable"
         }
+        if ownerPendingCount == 0 {
+            return "Background coordinator activity: \(summary24h.headline)"
+        }
+        let noun = ownerPendingCount == 1 ? "item needs" : "items need"
         if isDegraded(summary24h: summary24h, isUnhealthy: isUnhealthy) {
-            return "Gatekeeper Digest (degraded): \(summary24h.headline)"
+            return "Background coordinator activity (degraded): \(ownerPendingCount) \(noun) your attention. \(summary24h.headline)"
         }
-        return "Gatekeeper Digest: \(summary24h.headline)"
+        return "Background coordinator activity: \(ownerPendingCount) \(noun) your attention. \(summary24h.headline)"
     }
 
     /// Filter digest details by window, optional product, and disposition pill,

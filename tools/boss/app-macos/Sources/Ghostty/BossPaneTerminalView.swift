@@ -2,8 +2,8 @@ import AppKit
 import SwiftUI
 
 /// SwiftUI host for the Boss session's libghostty pane. Renders just
-/// the terminal surface — pane chrome (title, collapse) lives in the
-/// parent's single `bossAgentHeader` row.
+/// the terminal surface — pane chrome (title, collapse, background-
+/// coordinator activity) lives in the parent's `CoordinatorPaneTitlebar`.
 struct BossPaneTerminalView: View {
     @ObservedObject var boss: BossPaneModel
     var isSurfaceVisible: Bool = true

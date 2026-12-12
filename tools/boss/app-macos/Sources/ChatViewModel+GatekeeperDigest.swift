@@ -1,7 +1,7 @@
 import Foundation
 
 /// Live state, request correlation, and invalidation coalescing for the
-/// Gatekeeper Digest toolbar popover and singleton window.
+/// Gatekeeper Digest titlebar popover and singleton window.
 ///
 /// Mirrors the generation-gated pattern used by `ChatViewModel+BackgroundWork`
 /// and `ChatViewModel+TokenUsage`: out-of-order replies are dropped, rapid
@@ -18,8 +18,8 @@ extension ChatViewModel {
         engineHealthIssues.contains { $0.kind == Self.bgCoordinatorUnhealthyHealthKind }
     }
 
-    /// Rolling 24-hour summary across all products, backing the main-window
-    /// toolbar button and its popover header.
+    /// Rolling 24-hour summary across all products, backing the coordinator-pane
+    /// titlebar button and its popover header.
     func gatekeeperDigest24hSummary(now: Date = Date()) -> GatekeeperDigestSummary {
         GatekeeperDigestSummary.compute(
             from: gatekeeperDigest.events,
@@ -39,7 +39,7 @@ extension ChatViewModel {
             || !gatekeeperDigest.events.isEmpty
     }
 
-    /// Keep product-filtered window reads separate from the toolbar snapshot.
+    /// Keep product-filtered window reads separate from the titlebar snapshot.
     func refreshGatekeeperWindow(productID: String?) {
         if gatekeeperWindowProductID != productID {
             gatekeeperWindowDigest = .empty
@@ -68,7 +68,7 @@ extension ChatViewModel {
     }
 
     /// Fetch the latest gatekeeper digest from the engine.
-    /// Always reads across all products for the toolbar snapshot.
+    /// Always reads across all products for the titlebar snapshot.
     func refreshGatekeeperDigest(
         limit: Int = ChatViewModel.gatekeeperDigestDefaultLimit
     ) {
@@ -187,7 +187,11 @@ extension ChatViewModel {
         if let index = gatekeeperDigest.events.firstIndex(where: { $0.event.id == detail.event.id }) {
             var updated = gatekeeperDigest.events
             updated[index] = detail
-            gatekeeperDigest = GatekeeperDigest(events: updated, notes: gatekeeperDigest.notes)
+            gatekeeperDigest = GatekeeperDigest(
+                events: updated,
+                notes: gatekeeperDigest.notes,
+                ownerPendingCount: gatekeeperDigest.ownerPendingCount
+            )
         }
     }
 
