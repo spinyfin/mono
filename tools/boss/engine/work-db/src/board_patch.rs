@@ -181,10 +181,11 @@ pub(super) fn attach_board_derivations(
         Vec::new()
     };
     let mut tasks = revision_helpers::attach_revision_projections_with_context(tasks, chores, &revision_context);
-    // Compute has_in_progress_revision for every chain-root task that
-    // has at least one descendant revision that
-    // `TaskStatus::can_still_change_pr`.
-    attach_in_progress_revision_flag(&mut tasks, chores);
+    // Include restarted writers whose revision status still says in_review.
+    if let Err(err) = revision_helpers::attach_revision_writer_flags(conn, &mut tasks, chores) {
+        tracing::warn!(?err, "{caller}: failed to load revision writers; using task status");
+        attach_in_progress_revision_flag(&mut tasks, chores);
+    }
     if let Err(err) = super::status_reason::attach(conn, &mut tasks, chores, runtimes, Some(trace)) {
         tracing::warn!(?err, "{caller}: failed to attach status_reason summaries; ignoring");
     }

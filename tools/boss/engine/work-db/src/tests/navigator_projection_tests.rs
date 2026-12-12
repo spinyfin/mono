@@ -1028,7 +1028,7 @@ fn navigator_ready_shares_the_kanban_ready_predicate() {
     assert_eq!(row(&model, &revising).section, NavigatorSection::Backlog);
     assert_eq!(projection(&model, &revision).root_task_id, revising);
 
-    // Owner decisions belong in Review, while Navigator keeps its question attention.
+    // Unanswered operator questions stay in Review; Navigator keeps question attention.
     assert_eq!(card(&model, &asked).review_section, Some(ReviewSection::Review));
     assert_eq!(row(&model, &asked).section, NavigatorSection::NeedsAttention);
     assert_eq!(
@@ -1057,6 +1057,72 @@ fn navigator_ready_shares_the_kanban_ready_predicate() {
     step(&db, &product, &mut model);
     assert_eq!(card(&model, &ready).review_section, Some(ReviewSection::Ready));
     assert_eq!(row(&model, &ready).section, NavigatorSection::Ready);
+}
+
+#[test]
+fn revision_writer_outranks_owner_review_until_it_finishes() {
+    let db = WorkDb::open(temp_db_path("revision-owner-review")).unwrap();
+    let product = make_revision_product(&db, "revision-owner-review");
+    let root = make_in_review_chore(&db, &product, PR);
+    reviewed_clean_pr(&db, &root);
+    let intent = db.record_merge_intent(&root, PR, Some(HEAD)).unwrap();
+    db.end_merge_intent(
+        &intent.id,
+        &crate::MergeIntentEnd {
+            status: boss_protocol::MERGE_INTENT_NEEDS_REVIEW,
+            reason: boss_protocol::MERGE_INTENT_REASON_NO_DECISION,
+            detail: Some("Review the conflict fix before merging".into()),
+            decided_head_sha: Some(HEAD.into()),
+        },
+    )
+    .unwrap();
+    let revision = insert_revision_row(&db, &product, &root);
+    update(&db, "UPDATE tasks SET status = 'in_review' WHERE id = ?1", &revision);
+    let mut model = None;
+    step(&db, &product, &mut model);
+    assert_eq!(card(&model, &root).review_section, Some(ReviewSection::Ready));
+
+    let execution = exec(&db, &revision, ExecutionKind::RevisionImplementation, "queued", None);
+    for status in ["queued", "ready", "claimed", "running"] {
+        set_exec(&db, &execution, status);
+        step(&db, &product, &mut model);
+        let parent = card(&model, &root);
+        assert_eq!(parent.status, TaskStatus::InReview);
+        assert_eq!(parent.review_section, Some(ReviewSection::InRevision), "{status}");
+        assert_eq!(
+            parent.review_blocked_reason.as_deref(),
+            Some("Review the conflict fix before merging")
+        );
+        assert_eq!(projection(&model, &revision).root_task_id, root);
+        assert!(
+            !actions(&model, &root)
+                .iter()
+                .any(|(kind, _)| *kind == NavigatorHumanAction::Review)
+        );
+        let single = match db.get_work_item(&root).unwrap() {
+            WorkItem::Chore(task) | WorkItem::Task(task) => task,
+            other => panic!("unexpected item: {other:?}"),
+        };
+        assert_eq!(single.review_section, parent.review_section);
+    }
+    set_exec(&db, &execution, "ready");
+    db.start_execution_run(&execution, "synthetic", "repo", "lease", "ws", "/tmp/ws")
+        .unwrap();
+    step(&db, &product, &mut model);
+    assert_eq!(card(&model, &root).review_section, Some(ReviewSection::InRevision));
+    assert_eq!(row(&model, &root).section, NavigatorSection::Working);
+    set_exec(&db, &execution, "completed");
+    set_run(&db, &execution, "exited");
+    update(&db, "UPDATE tasks SET status = 'in_review' WHERE id = ?1", &revision);
+    step(&db, &product, &mut model);
+    assert_eq!(card(&model, &root).review_section, Some(ReviewSection::Ready));
+    assert!(actions(&model, &root).contains(&(NavigatorHumanAction::Review, root.clone())));
+
+    // Automated review is not a revision writer and must not steal the subgroup.
+    exec(&db, &revision, ExecutionKind::PrReview, "running", Some("running"));
+    update(&db, "UPDATE tasks SET status = 'in_review' WHERE id = ?1", &revision);
+    step(&db, &product, &mut model);
+    assert_eq!(card(&model, &root).review_section, Some(ReviewSection::Ready));
 }
 
 /// Kanban Ready includes a deferred-conflict PR that is otherwise reviewable

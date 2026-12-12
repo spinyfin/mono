@@ -655,6 +655,35 @@ pub(crate) fn attach_revision_projections_with_context(
 /// by [`crate::github_dequeue_identity::attach_in_progress_ci_fix_revision_flag`]
 /// using structured CI-fix intent and target head/attempt matching.
 pub(crate) fn attach_in_progress_revision_flag(tasks: &mut [Task], chores: &mut [Task]) {
+    attach_revision_flags(tasks, chores, &Default::default());
+}
+
+/// Restarted revisions can keep their published status until dispatch. Include
+/// their pending/live writers, but never read-only review or guide executions.
+pub(crate) fn attach_revision_writer_flags(conn: &Connection, tasks: &mut [Task], chores: &mut [Task]) -> Result<()> {
+    let ids: Vec<&str> = tasks
+        .iter()
+        .filter(|t| t.kind == TaskKind::Revision)
+        .map(|t| t.id.as_str())
+        .collect();
+    if ids.is_empty() {
+        attach_in_progress_revision_flag(tasks, chores);
+        return Ok(());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT work_item_id FROM work_executions
+         WHERE work_item_id IN (SELECT value FROM json_each(?1))
+           AND kind = 'revision_implementation'
+           AND status IN ('queued', 'ready', 'waiting_dependency', 'claimed', 'running', 'waiting_human')",
+    )?;
+    let writers = stmt
+        .query_map([serde_json::to_string(&ids)?], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+    attach_revision_flags(tasks, chores, &writers);
+    Ok(())
+}
+
+fn attach_revision_flags(tasks: &mut [Task], chores: &mut [Task], writers: &std::collections::HashSet<String>) {
     for item in tasks.iter_mut().chain(chores.iter_mut()) {
         item.has_in_progress_revision = false;
         item.in_revision_blocked_only = false;
@@ -690,10 +719,11 @@ pub(crate) fn attach_in_progress_revision_flag(tasks: &mut [Task], chores: &mut 
             && t.deleted_at.is_none()
             && t.archived_at.is_none()
             && t.archived_by.is_none()
-            && t.status.can_still_change_pr()
+            && !t.status.is_terminal()
+            && (t.status.can_still_change_pr() || writers.contains(&t.id))
             && let Some(root_id) = walk_to_root(&t.id, &lookup)
         {
-            let running = t.status != TaskStatus::Blocked;
+            let running = t.status != TaskStatus::Blocked || writers.contains(&t.id);
             let entry = open_roots.entry(root_id).or_insert(false);
             *entry |= running;
         }
@@ -1753,7 +1783,7 @@ fn attach_task_projections_with_merge_presentation(
     let (mut tasks, mut chores) = load_chain_slices_for_projection(conn, task)?;
     trace.set_items(tasks.len() + chores.len());
     tasks = attach_revision_projections(tasks, &chores);
-    attach_in_progress_revision_flag(&mut tasks, &mut chores);
+    attach_revision_writer_flags(conn, &mut tasks, &mut chores)?;
     let mut open_rev_ids: Vec<String> = tasks
         .iter()
         .filter(|t| t.kind == TaskKind::Revision && t.status.can_still_change_pr() && t.status != TaskStatus::Blocked)

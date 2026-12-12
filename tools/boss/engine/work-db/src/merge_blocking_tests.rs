@@ -712,7 +712,7 @@ fn github_merge_queue_ci_eviction_and_ended_intent_surface() {
         item.ready_for_review,
         "owner review does not change the CI readiness fact"
     );
-    assert_eq!(item.review_section, Some(ReviewSection::Review));
+    assert_eq!(item.review_section, Some(ReviewSection::Ready));
     assert_eq!(
         item.review_blocked_reason.as_deref(),
         Some("Review the change, then merge again.")

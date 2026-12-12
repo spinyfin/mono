@@ -625,7 +625,7 @@ async fn a_needs_review_card_requests_owner_review_with_a_visible_action() {
     .unwrap();
     match f.db.get_work_item(id).unwrap() {
         WorkItem::Task(task) | WorkItem::Chore(task) => {
-            assert_eq!(task.review_section, Some(ReviewSection::Review));
+            assert_eq!(task.review_section, Some(ReviewSection::Ready));
             assert_eq!(
                 task.review_blocked_reason.as_deref(),
                 Some("Review the change, then merge again.")

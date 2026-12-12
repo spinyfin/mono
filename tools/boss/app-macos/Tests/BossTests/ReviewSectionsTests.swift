@@ -18,22 +18,40 @@ final class ReviewSectionsTests: XCTestCase {
             makeReviewItem(id: "ai", section: .aiReview),
             makeReviewItem(id: "revision", section: .inRevision),
             makeReviewItem(id: "ready", section: .ready),
+            makeReviewItem(id: "review", section: .review),
         ]]
 
         let sections = model.workSections(in: .review)
 
-        XCTAssertEqual(sections.map(\.title), ["Ready", "In Revision", "AI Review", "Pending", "Blocked"])
+        XCTAssertEqual(sections.map(\.title), ["Ready", "Review", "In Revision", "AI Review", "Pending", "Blocked"])
         XCTAssertEqual(
             sections.map { $0.items.map(\.id) },
-            [["ready"], ["revision"], ["ai"], ["pending"], ["blocked"]]
+            [["ready"], ["review"], ["revision"], ["ai"], ["pending"], ["blocked"]]
         )
     }
 
     func testReviewReasonsRenderWithoutOpeningAWindow() throws {
+        let before = ChatViewModel.reviewSections(items: BossReviewSectionCapture.fixtures(previousProjection: true))
+        XCTAssertEqual(before.map(\.title), ["Review", "Pending", "Blocked"])
+        XCTAssertEqual(before.map { $0.items.map(\.id) }, [
+            ["review-section-0", "review-section-1", "review-section-6"],
+            ["review-section-5"],
+            ["review-section-2", "review-section-3", "review-section-4"],
+        ])
+
+        let after = ChatViewModel.reviewSections(items: BossReviewSectionCapture.fixtures(previousProjection: false))
+        XCTAssertEqual(after.map(\.title), ["Ready", "Review", "Pending", "Blocked"])
+        XCTAssertEqual(after.map { $0.items.map(\.id) }, [
+            ["review-section-0", "review-section-1"],
+            ["review-section-6"],
+            ["review-section-5"],
+            ["review-section-2", "review-section-3", "review-section-4"],
+        ])
+
         for previous in [true, false] {
             let host = NSHostingView(rootView: BossReviewSectionCapture.view(previousProjection: previous))
             host.appearance = NSAppearance(named: .aqua)
-            host.frame = NSRect(x: 0, y: 0, width: 988, height: 850)
+            host.frame = NSRect(x: 0, y: 0, width: 1280, height: 850)
             host.layoutSubtreeIfNeeded()
             XCTAssertGreaterThan(host.fittingSize.height, 0)
             XCTAssertNil(host.window)
@@ -47,14 +65,65 @@ final class ReviewSectionsTests: XCTestCase {
         }
     }
 
-    func testOwnerReviewUsesEngineSectionEvenWhenChecksFail() {
+    func testRevisionLifecycleRendersWithoutOpeningAWindow() throws {
+        let running = ChatViewModel.reviewSections(items: BossReviewSectionCapture.revisionFixtures(phase: "Revision running"))
+        XCTAssertEqual(running.map(\.title), ["Ready", "In Revision"])
+        XCTAssertEqual(running.map { $0.items.map(\.id) }, [
+            ["review-section-5"],
+            ["review-section-0", "review-section-1"],
+        ])
+
+        let finished = ChatViewModel.reviewSections(items: BossReviewSectionCapture.revisionFixtures(phase: "Revision finished"))
+        XCTAssertEqual(finished.map(\.title), ["Ready"])
+        XCTAssertEqual(finished.first?.items.map(\.id), ["review-section-0", "review-section-5", "review-section-1"])
+
+        let empty = ChatViewModel.reviewSections(items: BossReviewSectionCapture.revisionFixtures(phase: "Empty"))
+        XCTAssertTrue(empty.isEmpty)
+
+        let host = NSHostingView(rootView: BossReviewSectionCapture.revisionView())
+        host.appearance = NSAppearance(named: .aqua)
+        host.frame = NSRect(x: 0, y: 0, width: 988, height: 1000)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertNil(host.window)
+        let image = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: image)
+        let png = try XCTUnwrap(image.representation(using: .png, properties: [:]))
+        if let output = ProcessInfo.processInfo.environment["TEST_UNDECLARED_OUTPUTS_DIR"] {
+            try png.write(to: URL(fileURLWithPath: output).appendingPathComponent("review-revision-lifecycle.png"))
+        }
+    }
+
+    func testNeedsReviewStaysReadyEvenWhenChecksFail() {
         let model = makeModel()
-        var card = makeReviewItem(id: "owner-review", section: .review)
+        var card = makeReviewItem(id: "owner-review", section: .ready)
         card.ciRequiredState = "fail"
+        card.mergeIntent = WorkMergeIntent(status: "needs_review", detail: "Review the conflict fix before merging")
         card.reviewBlockedReason = "Review the conflict fix before merging\nCI failing on mac-app-build — retry or fix"
         model.choresByProductID = ["prod_test": [card]]
         let sections = model.workSections(in: .review)
+        XCTAssertEqual(sections.map(\.title), ["Ready"])
+        XCTAssertEqual(sections.first?.items.map(\.id), ["owner-review"])
+        let snapshot = WorkCardSnapshot.build(task: card, context: WorkCardSnapshotContext(
+            column: .review, blockedBy: "A cached dependency title"
+        ))
+        let title = WorkBoardCardTitleRowSlice(snapshot: snapshot)
+        XCTAssertEqual(title.blockedBy, card.reviewBlockedReason)
+        XCTAssertNil(title.blockedByPrefix)
+    }
+
+    func testOperatorQuestionUsesReviewSectionEvenWhenChecksFail() {
+        let model = makeModel()
+        var card = makeReviewItem(id: "asked", section: .review)
+        card.ciRequiredState = "fail"
+        card.operatorQuestion = OperatorQuestion(
+            id: "oq_asked", text: "Proceed with the split?", answerType: .yesNo,
+            explanation: "Need a decision.", askedAt: "1", executionID: "exec_asked"
+        )
+        card.reviewBlockedReason = "Answer to continue: Proceed with the split?\nCI failing on mac-app-build — retry or fix"
+        model.choresByProductID = ["prod_test": [card]]
+        let sections = model.workSections(in: .review)
         XCTAssertEqual(sections.map(\.title), ["Review"])
+        XCTAssertEqual(sections.first?.items.map(\.id), ["asked"])
         let snapshot = WorkCardSnapshot.build(task: card, context: WorkCardSnapshotContext(
             column: .review, blockedBy: "A cached dependency title"
         ))

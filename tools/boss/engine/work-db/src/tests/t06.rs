@@ -2029,7 +2029,12 @@ fn get_work_tree_flag_cleared_when_revision_in_review() {
     let checker = FakePrStateChecker::always(PrOpenState::Open);
     let revision = db.create_revision(revision_input(&parent_id), &checker).unwrap();
 
-    // Move the revision to in_review (simulates the worker completing and opening a PR).
+    // Complete the writer as well as publishing the revision. A pending restart
+    // must still count even while the task retains its in_review status.
+    db.connect().unwrap().execute(
+        "UPDATE work_executions SET status = 'completed' WHERE work_item_id = ?1 AND kind = 'revision_implementation'",
+        [&revision.id],
+    ).unwrap();
     db.force_task_status_for_test(&revision.id, "in_review").unwrap();
 
     let tree = db.get_work_tree(&product_id).unwrap();

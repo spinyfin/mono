@@ -49,8 +49,8 @@ use boss_engine_storage_values::dispatch_wait::{
 };
 use boss_protocol::{
     CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_MERGE_CONFLICT_PREFIX, ExecutionKind, ExecutionStatus,
-    NAVIGATOR_PROJECTION_VERSION, NavigatorProjection, NavigatorRoot, ReviewSection, Task, TaskKind, TaskRuntime,
-    TaskStatus,
+    MERGE_INTENT_NEEDS_REVIEW, NAVIGATOR_PROJECTION_VERSION, NavigatorProjection, NavigatorRoot, ReviewSection, Task,
+    TaskKind, TaskRuntime, TaskStatus,
 };
 use boss_work_navigator as nav;
 use std::cmp::Reverse;
@@ -687,8 +687,15 @@ fn intervention_reason(task: &Task, reason: Option<&str>, cycle_decision: bool) 
 /// (GitHub still reports CONFLICTING) so merge-intent settle can keep a
 /// standing request; Navigator Ready does not. Those cards stay Backlog with
 /// `DeferredConflict` and must not grow a Review or Merge action.
+/// Merge-intent `needs_review` sits in Ready on the kanban and still needs
+/// a Review action, including when GitHub reports a conflict.
 fn review_attention(root: &Task) -> Option<nav::Attention> {
-    let owner_review = root.review_section == Some(ReviewSection::Review);
+    let needs_merge_review = root.review_section == Some(ReviewSection::Ready)
+        && root
+            .merge_intent
+            .as_ref()
+            .is_some_and(|intent| intent.status == MERGE_INTENT_NEEDS_REVIEW);
+    let owner_review = root.review_section == Some(ReviewSection::Review) || needs_merge_review;
     if !owner_review && root.review_section != Some(ReviewSection::Ready) {
         return None;
     }
