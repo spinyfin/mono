@@ -1035,9 +1035,9 @@ fn combined_state_lookup_propagates_rate_limit_and_swallows_other_errors() {
         combined_state_lookup_outcome(Err("connection reset".into())).unwrap(),
         None
     );
-    assert_eq!(
-        combined_state_lookup_outcome(Err(crate::probe_budget::PROBE_DEADLINE_EXHAUSTED.to_owned())).unwrap(),
-        None
+    assert!(
+        combined_state_lookup_outcome(Err(crate::probe_budget::PROBE_DEADLINE_EXHAUSTED.to_owned())).is_err(),
+        "an empty rollup whose REST lookup did not finish must not classify as Clean"
     );
     assert_eq!(
         combined_state_lookup_outcome(Ok(Some("pending".into())))

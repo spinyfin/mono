@@ -36,8 +36,12 @@ async fn old_fetch_cannot_replace_a_completed_new_head_observation() {
 }
 
 fn observed(head: &str, conclusion: &str) -> PrLifecycleProbe {
+    observed_at(PR, head, conclusion)
+}
+
+fn observed_at(url: &str, head: &str, conclusion: &str) -> PrLifecycleProbe {
     crate::probe::parse_probe_json(
-        PR,
+        url,
         &serde_json::json!({
             "state": "OPEN", "headRefOid": head, "baseRefName": "main", "defaultBranch": "main",
             "ciRollupComplete": true, "mergeable": "MERGEABLE",
@@ -311,6 +315,22 @@ fn retains_failures_pending_optional_and_human_checks_using_existing_classificat
     assert_eq!(optional.verdict, boss_github::LeafVerdict::Pass);
 }
 
+#[test]
+fn empty_details_url_falls_back_to_target_url() {
+    let root = serde_json::json!({"state":"OPEN", "headRefOid":"head", "ciRollupComplete":true,
+    "statusCheckRollup":[
+        {"name":"build", "conclusion":"SUCCESS", "detailsUrl":"", "targetUrl":"https://example.test/target"}
+    ]});
+    let checks = crate::probe::parse_probe_json(PR, &root.to_string(), None)
+        .unwrap()
+        .ci_checks
+        .unwrap();
+    assert_eq!(
+        checks.checks[0].details_url.as_deref(),
+        Some("https://example.test/target")
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn late_consumer_does_not_reset_backoff_or_an_announced_newer_head() {
     let service = CiObservations::default();
@@ -326,8 +346,12 @@ async fn late_consumer_does_not_reset_backoff_or_an_announced_newer_head() {
     let third = service.subscribe(PR);
     assert_eq!(first.current("head"), CiReading::Pending);
     assert_eq!(second.current("head"), CiReading::Pending);
-    assert!(!service.claim(PR).unwrap().publish(&Ok(observed("head", "SUCCESS"))));
-    assert_eq!(third.current("head"), CiReading::Pending);
+    assert!(
+        service.claim(PR).unwrap().publish(&Ok(observed("head", "SUCCESS"))),
+        "a GitHub-lagging head is still published; lifecycle writes keep it"
+    );
+    assert_eq!(third.current("new"), CiReading::Pending);
+    assert!(read(&third, "head").result.as_ref().unwrap().settled());
     tokio::time::advance(MIN_CI_INTERVAL).await;
     assert!(service.claim(PR).unwrap().publish(&Ok(observed("new", "SUCCESS"))));
     assert!(read(&third, "new").result.as_ref().unwrap().settled());
@@ -451,4 +475,66 @@ async fn defer_due_prevents_an_unclaimed_interest_from_firing_immediately() {
     tokio::time::advance(MIN_CI_INTERVAL).await;
     assert_eq!(service.due_urls(), vec![PR.to_owned()]);
     assert!(service.claim(PR).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_announced_head_backs_off_keeps_lifecycle_and_unblocks_waiters() {
+    const LIVE: &str = "https://github.com/foo/bar/pull/19";
+    let service = CiObservations::default();
+    let interest = service.subscribe(LIVE);
+    service.announce_head(LIVE, "stale");
+    let upstream = StubProbe::new();
+    upstream.set_probe(LIVE, observed_at(LIVE, "live", ""));
+    let probe = CiObservationProbe::new(upstream.clone(), service.clone());
+    for interval in [30, 60, 120, 240, 240] {
+        let results = probe_full_batch(&probe, &[LIVE.to_owned()]).await;
+        assert!(
+            results.contains_key(LIVE),
+            "head mismatch must not drop the lifecycle observation"
+        );
+        assert!(results[LIVE].is_ok());
+        let wait = service.next_due().unwrap() - tokio::time::Instant::now();
+        assert_eq!(wait, Duration::from_secs(interval));
+        tokio::time::advance(wait).await;
+    }
+    assert_eq!(interest.current("stale"), CiReading::Stale);
+    assert!(!read(&interest, "live").result.as_ref().unwrap().settled());
+    assert_eq!(upstream.call_count(LIVE), 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn due_within_coalesces_staggered_interests_and_lets_them_be_claimed() {
+    const OTHER: &str = "https://github.com/foo/bar/pull/20";
+    let service = CiObservations::default();
+    let _first = service.subscribe(PR);
+    service.claim(PR).unwrap().publish(&Ok(observed("head", "")));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let _second = service.subscribe(OTHER);
+    service
+        .claim(OTHER)
+        .unwrap()
+        .publish(&Ok(observed_at(OTHER, "head", "")));
+    tokio::time::advance(MIN_CI_INTERVAL - Duration::from_secs(5)).await;
+    assert_eq!(service.due_urls(), vec![PR.to_owned()]);
+    assert_eq!(
+        service.due_within(crate::schedule::ADAPTIVE_COALESCE_WINDOW),
+        vec![PR.to_owned(), OTHER.to_owned()]
+    );
+    assert!(service.claim(OTHER).is_some(), "coalesced interest is claimable now");
+}
+
+#[tokio::test(start_paused = true)]
+async fn interest_wait_stretches_under_low_hourly_quota() {
+    let service = CiObservations::default();
+    let _interest = service.subscribe(PR);
+    service.claim(PR).unwrap().publish(&Ok(observed("head", "SUCCESS")));
+    assert_eq!(crate::shared_ci::interest_wait(&service), Some(MIN_CI_INTERVAL));
+    crate::poll_metrics::TEST_RATE_LIMIT_REMAINING
+        .scope(std::sync::atomic::AtomicI64::new(0), async {
+            assert_eq!(
+                crate::shared_ci::interest_wait(&service),
+                Some(MIN_CI_INTERVAL.mul_f64(8.0))
+            );
+        })
+        .await;
 }

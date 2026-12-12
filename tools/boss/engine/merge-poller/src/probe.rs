@@ -321,8 +321,10 @@ impl ProbeDepth {
 /// - `contexts(first: 30)` — the CI rollup on the head commit, and
 ///   deliberately **not** trimmed further even though the sampled PRs all
 ///   carry 3. This connection is the only one whose truncation is not
-///   cosmetic: pageInfo and totalCount explicitly mark a truncated response
-///   incomplete, preventing a dropped failure from reading as green.
+///   cosmetic: a dropped failing context still reads as green to the
+///   lifecycle classifier, so this page is not trimmed. totalCount and
+///   pageInfo mark a truncated page incomplete for CI observations
+///   (`CiChecks::settled`), which never settle from a partial page.
 ///
 /// Together these cut a typical probe from ~300 requested nodes to ~51 —
 /// roughly a 6x GraphQL-cost reduction with no behavioural loss for any
@@ -1096,8 +1098,9 @@ impl CommandMergeProbe {
     /// probe-deadline failures are returned as `Err`. The batched caller
     /// keeps rate-limit and deadline errors and treats transport/HTTP
     /// failures as absent combined state so mergeability and review still
-    /// land. The CLI path ([`combined_state_lookup_outcome`]) still treats
-    /// every non-rate-limit failure as absent combined state.
+    /// land. The CLI path ([`combined_state_lookup_outcome`]) treats
+    /// rate-limit and probe-deadline failures as errors and every other
+    /// lookup failure as absent combined state.
     ///
     /// This is the one sub-signal in the probe fetched over REST rather
     /// than GraphQL, so it's the one that can use a conditional request:
@@ -1170,15 +1173,17 @@ impl CommandMergeProbe {
     }
 }
 
-/// Rate-limit rejections must stop the probe so the pass backs off.
-/// Any other lookup failure is ignored: the empty-rollup classifier
-/// still has mergeability, review, and labels.
+/// Rate-limit rejections and a probe deadline that ran out before the
+/// REST lookup finished must stop the probe so an empty rollup is not
+/// classified as Clean. Any other lookup failure is ignored: the
+/// empty-rollup classifier still has mergeability, review, and labels.
 pub(crate) fn combined_state_lookup_outcome(
     result: std::result::Result<Option<String>, String>,
 ) -> std::result::Result<Option<String>, String> {
     match result {
         Ok(state) => Ok(state),
         Err(err) if crate::poll_metrics::is_rate_limit_error(&err) => Err(err),
+        Err(err) if crate::probe_budget::is_deadline_error(&err) => Err(err),
         Err(err) => {
             tracing::debug!(
                 error = %err,
