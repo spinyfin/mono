@@ -7,6 +7,17 @@ import XCTest
 /// better/worse colouring can be inspected without launching the live app.
 @MainActor
 final class TokenUsageExperimentDeltaRenderTests: XCTestCase {
+    func testRendersExperimentVerdictScenarios() throws {
+        let destinations = try outputDirectory()
+        for scenario in ["clear", "early", "incomplete", "expanded", "inapplicable"] {
+            let rep = try render(snapshot: ExperimentComparisonBuilder.previewSnapshotForVerdict(scenario),
+                appearance: .aqua, healthExpanded: scenario == "expanded" || scenario == "inapplicable")
+            XCTAssertFalse(isUniformlyBlank(rep), "Expected the experiment view for \(scenario)")
+            let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            try data.write(to: destinations.appendingPathComponent("experiment-\(scenario).png"))
+        }
+    }
+
     func testRendersBetterWorseAndNeutralDeltasInLightAndDark() throws {
         let snapshot = ExperimentComparisonBuilder.previewSnapshotForDeltaColors()
         XCTAssertEqual(snapshot.outcomeRows.first { $0.id == "outcome-merge-rate" }?.displayedDeltaTone, .better)
@@ -36,13 +47,15 @@ final class TokenUsageExperimentDeltaRenderTests: XCTestCase {
 
     private func render(
         snapshot: ExperimentComparisonSnapshot,
-        appearance: NSAppearance.Name
+        appearance: NSAppearance.Name,
+        healthExpanded: Bool = false
     ) throws -> NSBitmapImageRep {
         let root = TokenUsageExperimentsView(
             snapshot: snapshot,
             loading: false,
             connected: true,
             initialSplitByDriver: true,
+            initialHealthExpanded: healthExpanded,
             onDrillDown: { _, _ in },
             onJumpToOverTime: { _ in }
         )

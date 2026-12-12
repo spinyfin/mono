@@ -88,6 +88,7 @@ struct ExperimentDriverComparison: Identifiable, Equatable, Sendable {
 
 struct ExperimentComparisonSnapshot: Equatable, Sendable {
     var health: ExperimentHealth? = nil
+    var applicableDrivers: [String] = []
     var target: ExperimentComparisonTarget
     var title: String
     var treatmentColumnTitle: String
@@ -658,6 +659,7 @@ enum ExperimentComparisonBuilder {
 
         return ExperimentComparisonSnapshot(
             health: matchedOutcomes?.health,
+            applicableDrivers: matchedOutcomes?.applicableDrivers ?? [],
             target: .experiment(key),
             title: key,
             treatmentColumnTitle: "Treatment",
