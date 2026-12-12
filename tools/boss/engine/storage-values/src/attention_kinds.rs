@@ -193,14 +193,15 @@ declare_attention_kinds! {
          decision (spin up a followup, or accept the gap) with its own verb, \
          `resolve_deferred_scope_attention`.";
 
-    /// `work_attention_items.kind` filed once when the coordinator review of a
-    /// held deferred-scope item has failed repeatedly (for example the
-    /// originating PR is unreachable) and automatic retries have stopped. The
-    /// item stays held in Backlog.
+    /// `work_attention_items.kind` filed once when a held deferred-scope item
+    /// cannot be reviewed: retries are exhausted, the origin finished without
+    /// a pull request, or no review event was created after the coordinator
+    /// queue bound. The item stays held in Backlog.
     DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND = "deferred_scope_review_stalled",
         ClearedBy::HumanDecision,
-        "Automatic review retries for this held item are exhausted, so only a person can restore the \
-         originating PR reference or release the item. The item remains held until then.";
+        "Review of this held item has not started or has stopped retrying, so only a person can \
+         enable the background coordinator, restore the originating PR reference, or release the \
+         item. A later successful verdict also clears it. The item remains held until then.";
 
     DESIGN_DOC_POINTER_CONFLICT_ATTENTION_KIND = "design_doc_pointer_conflict",
         ClearedBy::HumanDecision,

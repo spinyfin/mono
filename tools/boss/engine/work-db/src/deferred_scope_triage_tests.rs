@@ -470,3 +470,70 @@ fn origin_that_finishes_without_a_pr_files_one_attention_and_stays_held() {
     assert!(db.latest_execution_for_work_item(&task.id).unwrap().is_none());
     assert!(!current(&db, &task).autostart);
 }
+
+fn age_held_item(db: &WorkDb, task_id: &str, older_than_secs: i64) {
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET created_at = CAST(strftime('%s', 'now') AS INTEGER) - ?2 WHERE id = ?1",
+            rusqlite::params![task_id, older_than_secs],
+        )
+        .unwrap();
+}
+
+fn stalled_attentions(db: &WorkDb) -> Vec<boss_protocol::WorkAttentionItem> {
+    db.list_open_attention_items_of_kind(DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND)
+        .unwrap()
+}
+
+#[test]
+fn held_item_with_no_review_event_files_one_attention_after_the_queue_bound() {
+    let (_dir, db, _origin, task) = fixture();
+    db.set_bg_coordinator_available(false).unwrap();
+    db.file_deferred_scope_review_stalls().unwrap();
+    assert!(stalled_attentions(&db).is_empty());
+    age_held_item(&db, &task.id, HELD_WITHOUT_REVIEW_SECS - 1);
+    db.file_deferred_scope_review_stalls().unwrap();
+    assert!(stalled_attentions(&db).is_empty());
+    age_held_item(&db, &task.id, HELD_WITHOUT_REVIEW_SECS);
+    db.file_deferred_scope_review_stalls().unwrap();
+    db.file_deferred_scope_review_stalls().unwrap();
+    let attentions = stalled_attentions(&db);
+    assert_eq!(attentions.len(), 1);
+    assert_eq!(attentions[0].work_item_id.as_deref(), Some(task.id.as_str()));
+    assert!(attentions[0].title.contains("has not started"));
+    assert!(!current(&db, &task).autostart);
+    assert!(db.get_active_gatekeeper_event_for_item(&task.id).unwrap().is_none());
+}
+
+#[test]
+fn held_item_without_origin_pr_files_after_the_queue_bound_while_origin_is_still_open() {
+    let (_dir, db, origin, task) = fixture();
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_url = NULL WHERE id = ?1", [&origin])
+        .unwrap();
+    db.enqueue_deferred_scope_reviews().unwrap();
+    assert!(db.get_active_gatekeeper_event_for_item(&task.id).unwrap().is_none());
+    assert!(stalled_attentions(&db).is_empty());
+    age_held_item(&db, &task.id, HELD_WITHOUT_REVIEW_SECS);
+    db.enqueue_deferred_scope_reviews().unwrap();
+    let attentions = stalled_attentions(&db);
+    assert_eq!(attentions.len(), 1);
+    assert!(attentions[0].title.contains("has not started"));
+    assert!(!current(&db, &task).autostart);
+}
+
+#[test]
+fn starting_review_clears_the_held_without_review_attention() {
+    let (_dir, db, _origin, task) = fixture();
+    db.set_bg_coordinator_available(false).unwrap();
+    age_held_item(&db, &task.id, HELD_WITHOUT_REVIEW_SECS);
+    db.file_deferred_scope_review_stalls().unwrap();
+    assert_eq!(stalled_attentions(&db).len(), 1);
+    db.set_bg_coordinator_available(true).unwrap();
+    db.enqueue_deferred_scope_reviews().unwrap();
+    assert!(db.get_active_gatekeeper_event_for_item(&task.id).unwrap().is_some());
+    assert!(stalled_attentions(&db).is_empty());
+    assert!(!current(&db, &task).autostart);
+}

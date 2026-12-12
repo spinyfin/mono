@@ -60,6 +60,11 @@
   intervals for the two singleton sweeps, and what each one's cost scales
   with):
   [`tools/boss/docs/background-sweep-telemetry.md`](background-sweep-telemetry.md)
+- Deferred-scope triage (why a declared remainder sits in Backlog, that
+  review requires `background_coordinator` and an origin pull request,
+  what fail-open does not do, and when one stalled-review attention is
+  filed):
+  [`tools/boss/docs/deferred-scope-triage.md`](deferred-scope-triage.md)
 - Work DB read volume (how the engine attributes `state.db` page reads to
   a caller and statement, the `work DB heavy read` / `db read summary` /
   `database size report` log lines, and the rules and read-budget test that

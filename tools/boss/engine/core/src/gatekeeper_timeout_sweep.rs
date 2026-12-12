@@ -34,6 +34,16 @@
 //! are never paced and the dispatcher claims them ahead of follow-up events
 //! (see `WorkDb::active_bg_coordinator_events`). Batch progress is logged at
 //! `info` so a flush is visible in the engine log.
+//!
+//! # Deferred-scope holds
+//!
+//! Held deferred-scope follow-ups are reviewed only while
+//! `background_coordinator` is on (default off) and the origin has a pull
+//! request. Fail-open of a `deferred_scope` event does not release the hold.
+//! Every pass still files one `deferred_scope_review_stalled` attention for a
+//! hold that has had no review event for the coordinator queue bound, whose
+//! origin finished without a pull request, or whose review retries are
+//! exhausted, so those items are never silent in Backlog.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -269,6 +279,12 @@ impl GatekeeperTimeoutSweep {
 
     /// Execute one sweep pass at `now_epoch` and report what fired.
     pub async fn run_pass_report(&self, now_epoch: i64) -> SweepReport {
+        // Visibility for held deferred-scope items is independent of whether
+        // the coordinator can currently review them. Enqueue still requires
+        // `background_coordinator` and an origin pull request.
+        if let Err(error) = self.work_db.file_deferred_scope_review_stalls() {
+            tracing::warn!(%error, "Could not file stalled deferred scope review attentions");
+        }
         let promoted = if !self.is_any_gatekeeper_active() {
             match self.work_db.promote_all_active_gatekeeper_events_unavailable() {
                 Ok(promoted) => promoted,
@@ -673,6 +689,89 @@ mod tests {
             Some(GatekeeperDisposition::PassthroughUnavailable)
         );
         assert!(load_task(&db, &chore2).operator_question.is_some());
+    }
+
+    #[tokio::test]
+    async fn coordinator_off_files_stalled_attention_for_a_held_deferred_scope_item() {
+        use crate::work::deferred_scope_triage::HELD_WITHOUT_REVIEW_SECS;
+        use boss_engine_storage_values::attention_kinds::DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND;
+
+        let (dir, db) = open_db();
+        let db = Arc::new(db);
+        let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
+        flags.load().unwrap();
+        flags.set("background_coordinator", false).unwrap();
+
+        let product = create_product(&db);
+        let origin = create_active_chore(&db, &product, "Origin change");
+        let exec = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(origin.clone())
+                    .kind(ExecutionKind::ChoreImplementation)
+                    .status(boss_protocol::ExecutionStatus::Ready)
+                    .repo_remote_url("git@github.com:spinyfin/mono.git")
+                    .build(),
+            )
+            .unwrap();
+        db.start_execution_run(&exec.id, "w", "s", "lease", "ws", "/tmp/ws")
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/spinyfin/mono/pull/77' WHERE id = ?1",
+                [&origin],
+            )
+            .unwrap();
+        let outcome = db
+            .submit_worker_proposal_with_apply_flags(
+                SubmitWorkerProposalInput {
+                    execution_id: &exec.id,
+                    work_item_id: &origin,
+                    kind: ProposalKind::DeferredScope,
+                    payload_json: r#"{"summary":"parser recovery","reason":"Separate parser change"}"#,
+                    idempotency_key: "deferred-1",
+                },
+                ProposalApplyFlags {
+                    background_coordinator: false,
+                    ..ProposalApplyFlags::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let followup_id = outcome
+            .proposal
+            .applied_ref
+            .clone()
+            .expect("deferred-scope follow-up id");
+
+        let sweep = GatekeeperTimeoutSweep::builder()
+            .work_db(db.clone())
+            .feature_flags(flags)
+            .is_available(Arc::new(|| false))
+            .build();
+        sweep.run_pass_report(0).await;
+        assert!(
+            db.list_open_attention_items_of_kind(DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND)
+                .unwrap()
+                .is_empty()
+        );
+
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET created_at = CAST(strftime('%s', 'now') AS INTEGER) - ?2 WHERE id = ?1",
+                rusqlite::params![followup_id, HELD_WITHOUT_REVIEW_SECS],
+            )
+            .unwrap();
+        sweep.run_pass_report(0).await;
+        let attentions = db
+            .list_open_attention_items_of_kind(DEFERRED_SCOPE_REVIEW_STALLED_ATTENTION_KIND)
+            .unwrap();
+        assert_eq!(attentions.len(), 1);
+        assert_eq!(attentions[0].work_item_id.as_deref(), Some(followup_id.as_str()));
+        assert!(attentions[0].title.contains("has not started"));
+        assert!(db.get_active_gatekeeper_event_for_item(&followup_id).unwrap().is_none());
     }
 
     #[tokio::test]
