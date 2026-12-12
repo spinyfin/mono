@@ -1129,6 +1129,20 @@ pub(crate) fn reconcile_work_item_execution_with_limit(
     Ok(())
 }
 
+/// SQL true when `{work_item_expr}` already has a non-progression worker
+/// attached or cube setup in flight. `{work_item_expr}` is a compile-time
+/// column or bound parameter (`t.id`, `?1`), never user input.
+pub(crate) fn work_item_has_in_flight_execution_sql(work_item_expr: &str) -> String {
+    format!(
+        "EXISTS(
+             SELECT 1 FROM work_executions
+             WHERE work_item_id = {work_item_expr}
+               AND kind != 'progression'
+               AND status IN ('running', 'waiting_human', 'claimed')
+         )"
+    )
+}
+
 /// True when a worker is already attached or cube setup is in flight for
 /// `work_item_id`. Matches [`query_live_execution_for_work_item`] (`running`,
 /// `waiting_human`) and also treats `claimed` as in-flight, as
@@ -1136,15 +1150,25 @@ pub(crate) fn reconcile_work_item_execution_with_limit(
 /// a duplicate ready row beside the spawn is the same abandon-churn loop.
 fn work_item_has_in_flight_execution(conn: &Connection, work_item_id: &str) -> Result<bool> {
     Ok(conn.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM work_executions
-             WHERE work_item_id = ?1
-               AND kind != 'progression'
-               AND status IN ('running', 'waiting_human', 'claimed')
-         )",
+        &format!("SELECT {}", work_item_has_in_flight_execution_sql("?1")),
         [work_item_id],
         |row| row.get(0),
     )?)
+}
+
+/// SQL true when `{we}` is an abandoned never-started execution (no run
+/// row). Shared with dispatch admission so a cap-full undefer is picked up
+/// when a slot frees. `{we}` is a compile-time table alias, never user input.
+pub(crate) fn abandoned_never_started_sql(we: &str) -> String {
+    debug_assert!(
+        we.chars().all(|c| c.is_ascii_alphabetic()),
+        "SQL alias must be a plain identifier, got {we:?}"
+    );
+    format!(
+        "{we}.status = 'abandoned'
+         AND {we}.started_at IS NULL
+         AND NOT EXISTS (SELECT 1 FROM work_runs wr WHERE wr.execution_id = {we}.id)"
+    )
 }
 
 /// True when this execution was withdrawn before a worker ever started:
@@ -1162,14 +1186,67 @@ fn work_item_has_in_flight_execution(conn: &Connection, work_item_id: &str) -> R
 /// that actually started, or that sits beneath a live/claimed sibling, is
 /// still not reminted.
 pub(crate) fn abandoned_never_started(conn: &Connection, execution: &WorkExecution) -> Result<bool> {
-    if execution.status != ExecutionStatus::Abandoned || execution.started_at.is_some() {
-        return Ok(false);
-    }
+    let predicate = abandoned_never_started_sql("we");
     Ok(conn.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM work_runs WHERE execution_id = ?1)",
+        &format!("SELECT EXISTS(SELECT 1 FROM work_executions we WHERE we.id = ?1 AND {predicate})"),
         params![execution.id],
         |row| row.get(0),
     )?)
+}
+
+const TERMINAL_EXECUTION_STATUSES_SQL: &str = "'completed', 'failed', 'abandoned', 'cancelled', 'orphaned'";
+
+/// SQL true when `{we}` is a terminal row whose item still has open
+/// `repo_unresolved` attention and now resolves a repo — the reconcile
+/// continuation arm. `{we}` and `{t}` are compile-time aliases.
+fn answered_repo_unresolved_continuation_sql(we: &str, t: &str) -> String {
+    debug_assert!(
+        we.chars().all(|c| c.is_ascii_alphabetic()),
+        "SQL alias must be a plain identifier, got {we:?}"
+    );
+    debug_assert!(
+        t.chars().all(|c| c.is_ascii_alphabetic()),
+        "SQL alias must be a plain identifier, got {t:?}"
+    );
+    let kind = boss_engine_storage_values::attention_kinds::REPO_UNRESOLVED_ATTENTION_KIND;
+    let repo = work_item_repo_resolves_sql(t);
+    format!(
+        "{we}.status IN ({terminal})
+         AND EXISTS (SELECT 1 FROM work_attention_items attn
+                     WHERE attn.work_item_id = {t}.id
+                       AND attn.kind = '{kind}'
+                       AND attn.status = 'open')
+         AND {repo}",
+        terminal = TERMINAL_EXECUTION_STATUSES_SQL,
+        kind = kind,
+        repo = repo,
+        we = we,
+        t = t,
+    )
+}
+
+/// SQL true when latest main-pool row `{we}` for task `{t}` is a terminal
+/// the reconciler remints as absent: a never-started park cancel, a
+/// never-started abandon, or an answered `repo_unresolved` continuation.
+/// Failed and orphaned rows outside those arms stay with the orphan
+/// sweep. Aliases are compile-time identifiers.
+pub(crate) fn mintable_overflow_terminal_sql(we: &str, t: &str) -> String {
+    debug_assert!(
+        we.chars().all(|c| c.is_ascii_alphabetic()),
+        "SQL alias must be a plain identifier, got {we:?}"
+    );
+    debug_assert!(
+        t.chars().all(|c| c.is_ascii_alphabetic()),
+        "SQL alias must be a plain identifier, got {t:?}"
+    );
+    let cancelled = crate::parking_reconcile::cancelled_by_park_sql(we);
+    let abandoned = abandoned_never_started_sql(we);
+    let continuation = answered_repo_unresolved_continuation_sql(we, t);
+    let in_flight = work_item_has_in_flight_execution_sql(&format!("{t}.id"));
+    format!(
+        "(({cancelled})
+          OR (NOT ({in_flight}) AND (({abandoned}) OR ({continuation}))))"
+    )
 }
 
 /// Look up the chain root's task for a revision (the first non-revision

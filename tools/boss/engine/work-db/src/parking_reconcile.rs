@@ -186,17 +186,35 @@ pub(crate) fn release_row(tx: &Connection, task: &Task, actor: &str) -> Result<U
     })
 }
 
+/// SQL true when `{we}` is a never-started park cancel whose task is
+/// un-parked and still open. Shared with dispatch admission so a cap-full
+/// un-park is picked up when a slot frees. `{we}` is a compile-time table
+/// alias, never user input.
+pub(crate) fn cancelled_by_park_sql(we: &str) -> String {
+    debug_assert!(
+        we.chars().all(|c| c.is_ascii_alphabetic()),
+        "SQL alias must be a plain identifier, got {we:?}"
+    );
+    format!(
+        "{we}.status = 'cancelled'
+         AND {we}.started_at IS NULL
+         AND EXISTS (SELECT 1 FROM parking_cancelled_executions pce
+                     WHERE pce.execution_id = {we}.id)
+         AND EXISTS (SELECT 1 FROM tasks park_t
+                     WHERE park_t.id = {we}.work_item_id
+                       AND park_t.deleted_at IS NULL
+                       AND park_t.status IN ('todo', 'blocked')
+                       AND park_t.parked_at IS NULL)"
+    )
+}
+
 /// True only for never-started executions cancelled in a parking transaction.
 /// Explicit cancellations remain decisions about the work, regardless of time.
 pub(crate) fn cancelled_by_park(conn: &Connection, execution: &WorkExecution) -> Result<bool> {
-    if execution.status != ExecutionStatus::Cancelled || execution.started_at.is_some() {
-        return Ok(false);
-    }
+    let predicate = cancelled_by_park_sql("we");
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM parking_cancelled_executions WHERE execution_id = ?1)
-         AND EXISTS(SELECT 1 FROM tasks WHERE id = ?2 AND deleted_at IS NULL
-                    AND status IN ('todo', 'blocked') AND parked_at IS NULL)",
-        params![execution.id, execution.work_item_id],
+        &format!("SELECT EXISTS(SELECT 1 FROM work_executions we WHERE we.id = ?1 AND {predicate})"),
+        params![execution.id],
         |row| row.get(0),
     )?)
 }

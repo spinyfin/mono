@@ -327,20 +327,26 @@ fn latest_main_pool_execution_sql(task_alias: &str) -> String {
 const LIVE_EXECUTION_STATUSES_SQL: &str = "'queued', 'ready', 'waiting_dependency', 'claimed', \
      'running', 'waiting_human', 'waiting_review', 'waiting_merge'";
 
-/// Work the admission pass should consider: queued rows, and eligible tasks
-/// that have never been minted a main-pool execution (overflow the reconciler
-/// refused to mint). Queued rows are included even when autostart is off so a
-/// gate-clear that left a row queued is not stranded. Unminted tasks still
-/// require autostart or `active`, matching ordinary reconcile, and must not
-/// already have a live execution of any kind.
+/// Work the admission pass should consider: queued rows, eligible tasks
+/// that have never been minted a main-pool execution (overflow the
+/// reconciler refused to mint), and eligible tasks whose latest main-pool
+/// row is a mintable terminal the reconciler treats as absent (a park
+/// cancel, a never-started abandon, or an answered `repo_unresolved`
+/// continuation). Queued rows are included even when autostart is off so a
+/// gate-clear that left a row queued is not stranded. Unminted and
+/// mintable-terminal tasks still require autostart or `active`, matching
+/// ordinary reconcile, and must not already have a live execution of any
+/// kind.
 ///
-/// Failed, orphaned, or otherwise terminal main-pool rows are left to the
-/// orphan sweep, which applies recovery-attention, review-recovery, and churn
-/// holds. This pass must not remint those on every drain.
+/// Failed, orphaned, or otherwise terminal main-pool rows outside those
+/// mintable shapes are left to the orphan sweep, which applies
+/// recovery-attention, review-recovery, and churn holds. This pass must
+/// not remint those on every drain.
 fn pending_admission_candidate_sql() -> String {
     let eligibility = admission_task_eligibility_sql("t");
     let latest = latest_main_pool_execution_sql("t");
     let order = crate::dispatch_class::dispatch_task_queue_order_sql("t");
+    let mintable_terminal = crate::dispatch_helpers::mintable_overflow_terminal_sql("we", "t");
     format!(
         "SELECT t.id \
          FROM tasks t \
@@ -349,7 +355,7 @@ fn pending_admission_candidate_sql() -> String {
            AND ( \
                  (we.status = 'queued' AND we.kind IN ({kinds})) \
                  OR ( \
-                      we.id IS NULL \
+                      (we.id IS NULL OR ({mintable_terminal})) \
                       AND (t.autostart = 1 OR t.status = 'active') \
                       AND NOT EXISTS ( \
                           SELECT 1 FROM work_executions live \
@@ -368,6 +374,7 @@ fn pending_admission_candidate_sql() -> String {
         kinds = MAIN_POOL_IMPLEMENTATION_KINDS_SQL,
         live = LIVE_EXECUTION_STATUSES_SQL,
         order = order,
+        mintable_terminal = mintable_terminal,
     )
 }
 
@@ -1522,7 +1529,7 @@ mod automatic_admission_tests {
     };
     use boss_protocol::{
         CreateProjectInput, CreateRevisionInput, CreateTaskInput, DispatchFocus, DispatchFocusTargetKind,
-        ExecutionKind, ExecutionStatus, RequestExecutionInput, WorkItemPatch,
+        ExecutionKind, ExecutionStatus, LAST_STATUS_ACTOR_HUMAN, RequestExecutionInput, WorkItemPatch,
     };
 
     fn set_concurrency_limit(db: &crate::WorkDb, limit: usize) {
@@ -1605,6 +1612,51 @@ mod automatic_admission_tests {
         assert_eq!(count_status(&statuses, ExecutionStatus::Queued), 0);
         assert_eq!(count_status(&statuses, ExecutionStatus::Cancelled), 1);
         assert_eq!(statuses.iter().filter(|row| row.is_empty()).count(), 2);
+    }
+
+    #[test]
+    fn admission_mints_a_park_cancelled_row_after_a_slot_frees() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        set_concurrency_limit(&db, 1);
+        let target = create_test_chore(&db, &product.id, "parked then released");
+        db.reconcile_product_executions(&product.id).unwrap();
+        assert_eq!(execution_statuses(&db, &target.id), vec![ExecutionStatus::Ready]);
+
+        db.park_work_item_as_actor(&target.id, true, Some("not now"), LAST_STATUS_ACTOR_HUMAN)
+            .unwrap();
+        assert_eq!(execution_statuses(&db, &target.id), vec![ExecutionStatus::Cancelled]);
+
+        let filler = create_test_chore(&db, &product.id, "filler");
+        db.reconcile_product_executions(&product.id).unwrap();
+        assert_eq!(execution_statuses(&db, &filler.id), vec![ExecutionStatus::Ready]);
+
+        db.park_work_item_as_actor(&target.id, false, None, LAST_STATUS_ACTOR_HUMAN)
+            .unwrap();
+        db.reconcile_item_execution(&target.id).unwrap();
+        assert_eq!(
+            execution_statuses(&db, &target.id),
+            vec![ExecutionStatus::Cancelled],
+            "un-parking at the cap leaves the park cancel in place"
+        );
+
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'cancelled' WHERE work_item_id = ?1",
+                [&filler.id],
+            )
+            .unwrap();
+        assert_eq!(db.admit_queued_executions(1).unwrap(), 1);
+        let statuses = execution_statuses(&db, &target.id);
+        assert!(
+            statuses.contains(&ExecutionStatus::Ready),
+            "admission must mint the un-parked item once a slot is free: {statuses:?}"
+        );
+        assert!(
+            statuses.contains(&ExecutionStatus::Cancelled),
+            "the park cancel stays in history: {statuses:?}"
+        );
     }
 
     #[test]
