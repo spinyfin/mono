@@ -72,40 +72,48 @@ pub(super) async fn recover(
     };
     // Structured, flagged provider errors take precedence. Pane matching is
     // only a fallback when the native tail supplies no error at all.
-    let evidence = match inspection.trailing_error.as_deref() {
-        Some(error) if is_credit_rate_limit(error) => {
-            let idle = should_inspect(state.activity)
-                || cx
-                    .nudger
-                    .capture_worker(&execution.id)
-                    .await
-                    .ok()
-                    .and_then(|text| from_pane(&text))
-                    .is_some();
-            if !idle && recovery.is_none() {
-                return Ok(false);
+    let retry_evidence = crate::driver::kiro::retry_log::for_run(&execution.id, &inspection.lines);
+    let evidence = if retry_evidence.is_some() {
+        retry_evidence
+    } else {
+        match inspection.trailing_error.as_deref() {
+            Some(error) if is_credit_rate_limit(error) => {
+                let idle = should_inspect(state.activity)
+                    || cx
+                        .nudger
+                        .capture_worker(&execution.id)
+                        .await
+                        .ok()
+                        .and_then(|text| from_pane(&text))
+                        .is_some();
+                if !idle && recovery.is_none() {
+                    return Ok(false);
+                }
+                let identity = inspection
+                    .lines
+                    .iter()
+                    .rev()
+                    .find(|line| line["isApiErrorMessage"] == true)
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| error.to_owned());
+                Some((error.to_owned(), identity))
             }
-            let identity = inspection
-                .lines
-                .iter()
-                .rev()
-                .find(|line| line["isApiErrorMessage"] == true)
-                .map(Value::to_string)
-                .unwrap_or_else(|| error.to_owned());
-            Some((error.to_owned(), identity))
+            Some(_) => None,
+            None if !should_inspect(state.activity) && !capture_due(&execution.id, now) => None,
+            None => cx
+                .nudger
+                .capture_worker(&execution.id)
+                .await
+                .ok()
+                .and_then(|text| from_pane(&text))
+                .map(|text| (text.clone(), text)),
         }
-        Some(_) => None,
-        None if !should_inspect(state.activity) && !capture_due(&execution.id, now) => None,
-        None => cx
-            .nudger
-            .capture_worker(&execution.id)
-            .await
-            .ok()
-            .and_then(|text| from_pane(&text))
-            .map(|text| (text.clone(), text)),
     };
     let same_observation = |previous: &Recovery, message: &str, identity: &str| {
-        identity == previous.identity || (inspection.trailing_error.is_none() && message == previous.evidence)
+        identity == previous.identity
+            || (inspection.trailing_error.is_none()
+                && !identity.starts_with("kiro-retry-turn:")
+                && message == previous.evidence)
     };
     if let Some(previous) = recovery.as_mut()
         && !previous.recovered

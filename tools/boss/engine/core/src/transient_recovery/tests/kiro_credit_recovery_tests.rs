@@ -348,3 +348,47 @@ async fn working_pane_capture_is_throttled_between_sweeps() {
     f.pass(&nudger, 60).await;
     assert_eq!(nudger.captures.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn silent_structured_retry_loop_holds_working_kiro_then_requeues_after_backoff() {
+    let row = r#"{"id":"open","payload":{"type":"turn_start","turnId":"silent-turn"}}"#;
+    let f = Fixture::new(&[row]).await;
+    let state = f.live.snapshot().into_iter().next().unwrap();
+    f.live.apply_event(
+        state.slot_id,
+        &WorkerEvent::UserPromptSubmit {
+            session_id: "s".into(),
+            prompt: "work".into(),
+        },
+    );
+    let home = crate::driver::kiro::kiro_home_for_run(&f.exec).unwrap();
+    let log_dir = home.join("logs/20261211T000000-1");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log = log_dir.join("kiro.log");
+    let error =
+        serde_json::json!({"turnId":"silent-turn", "message":r#"q.create_response.http_error {"statusCode":429}"#});
+    let hint = serde_json::json!({"turnId":"silent-turn", "message":r#"q-client-retry.retry-after-hint.applied {"rawHintMs":3600000}"#});
+    let nudger = KiroNudger {
+        pane: "Kiro is working · 32m".into(),
+        ..f.nudger(true)
+    };
+    std::fs::write(&log, format!("{error}\n")).unwrap();
+    f.pass(&nudger, 0).await;
+    assert!(f.db.list_driver_exhaustion().unwrap().is_empty());
+    std::fs::write(&log, format!("{error}\n{error}\n{hint}\n")).unwrap();
+    f.pass(&nudger, 60).await;
+    assert_eq!(
+        f.db.list_driver_exhaustion().unwrap()["kiro"].until_epoch_s,
+        f.clock + 3660
+    );
+    // Further retries in this open turn must not slide the recovery deadline.
+    f.pass(&nudger, 3600).await;
+    assert_eq!(
+        f.db.list_driver_exhaustion().unwrap()["kiro"].until_epoch_s,
+        f.clock + 3660
+    );
+    assert_eq!(f.pass(&nudger, 3660).await.resumed, 1);
+    assert_eq!(f.reaper.reaped_ids().await, vec![f.exec.clone()]);
+    assert_eq!(f.db.get_execution(&f.exec).unwrap().transient_failure_count, 2);
+    std::fs::remove_file(log).unwrap();
+}

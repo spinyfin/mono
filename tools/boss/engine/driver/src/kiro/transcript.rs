@@ -295,6 +295,11 @@ fn lifecycle_system(subtype: &str, message: &str) -> Value {
 }
 
 fn stamp(mut out: Value, raw: &Value) -> Value {
+    // Preserve parent-turn correlation even when a bounded consumer tail no
+    // longer includes the turn_start record from a long-running turn.
+    if let Some(turn) = raw.pointer("/payload/turnId") {
+        out["turnId"] = turn.clone();
+    }
     if let Some(timestamp) = raw.get("timestamp") {
         out["timestamp"] = timestamp.clone();
     }
