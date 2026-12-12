@@ -121,6 +121,18 @@ closing the event:
 - After every pending proposal in the batch is accepted, rejected, or forwarded,
   close the event with `boss gatekeeper resolve <event-id> --outcome answer --summary-file scratch/outcome.json`.
 
+For `candidate_review` events (one stored work candidate), choose KEEP, REJECT,
+or RAISE. Do not create a work item, execution, or placeholder task. Do not use
+START. Verify against current source, the originating PR, open work items, and
+the candidate's origins in the evidence.
+- KEEP: coherent later work for the candidate tray. Creates no task.
+- REJECT with `--reason <duplicate|already_done|too_small|not_actionable|outside_the_product>`.
+- RAISE: one compact yes/no owner decision on the origin in everyday language.
+  Creates no task and does not park, dispatch, or archive the origin.
+Resolve with `boss gatekeeper resolve <event-id> --outcome candidate-review
+--verdict <keep|reject|raise>` and `--summary-file`. REJECT requires `--reason`.
+RAISE requires `--question` and `--explanation-file scratch/...`.
+
 When creating or accepting work, classify `--effort` and `--reasoning` on
 independent axes using the same rules as the interactive coordinator:
 

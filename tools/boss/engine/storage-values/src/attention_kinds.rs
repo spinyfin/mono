@@ -82,6 +82,13 @@ declare_attention_kinds! {
         "Host-level spawn capability, not per-item state. One item starting elsewhere is not \
          evidence the unhealthy host recovered.";
 
+    /// Filed on a candidate's origin once automatic background review has
+    /// failed `MAX_REVIEW_ATTEMPTS` times in a row and retries have stopped.
+    CANDIDATE_REVIEW_STALLED_ATTENTION_KIND = "candidate_review_stalled",
+        ClearedBy::HumanDecision,
+        "Automatic review retries for this stored candidate are exhausted, so only a person can \
+         tell exhausted candidates from ones still waiting. The candidate stays unreviewed until then.";
+
     /// `work_attention_items.kind` filed when a `ready` execution has been
     /// repeatedly deferred behind the SAME `chain_serialized` live sibling for
     /// at least `CHAIN_SERIALIZED_STALL_THRESHOLD_SECS` — the 2026-07-09

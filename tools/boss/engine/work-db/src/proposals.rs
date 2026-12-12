@@ -586,6 +586,8 @@ impl WorkDb {
                     input.work_item_id,
                     &id,
                     input.payload_json,
+                    input.execution_id,
+                    flags.background_coordinator,
                 )?)
             } else if input.kind == ProposalKind::ReviewOutcomes {
                 Some(super::review_outcomes::accept(

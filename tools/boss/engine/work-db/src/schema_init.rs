@@ -1748,6 +1748,10 @@ mod floor_tests {
             Box::new(|c| super::super::deferred_scope_triage::migrate(c).unwrap()),
         ));
         steps.push((
+            super::super::candidate_review::MIGRATION_ID,
+            Box::new(|c| super::super::candidate_review::migrate(c).unwrap()),
+        ));
+        steps.push((
             candidate_tasks::MIGRATION_ID,
             Box::new(|c| candidate_tasks::migrate(c).unwrap()),
         ));

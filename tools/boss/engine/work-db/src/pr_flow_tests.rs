@@ -170,7 +170,7 @@ fn migration_survives_reopen_and_enforces_one_open_question() {
     let indexes: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN
-         ('operator_questions_one_open_per_item', 'operator_questions_by_item')",
+         ('operator_questions_one_open_per_item_kind', 'operator_questions_by_item')",
             [],
             |row| row.get(0),
         )

@@ -307,6 +307,8 @@ pub fn compose_turn_prompt(
 
     let instruction = if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::DeferredScope {
         boss_work_db::deferred_scope_triage::GUIDANCE
+    } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::CandidateReview {
+        boss_work_db::candidate_review::GUIDANCE
     } else if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::FollowupProposals {
         "Triage every pending worker follow-up proposal in this batch using `boss gatekeeper followup accept|reject|forward`, \
          verifying each proposal against current source and existing work items first. Before accept or forward, \
@@ -439,5 +441,39 @@ mod followup_prompt_tests {
         assert!(sys.contains("boss gatekeeper followup reject"));
         assert!(sys.contains("boss gatekeeper followup accept"));
         assert!(sys.contains("boss gatekeeper followup forward"));
+    }
+
+    #[test]
+    fn candidate_review_prompt_and_system_guidance_cover_keep_reject_raise() {
+        let (_dir, db) = open_db();
+        let product = create_product(&db);
+        let chore = create_active_chore(&db, &product, "Origin chore");
+        let event = GatekeeperEvent::builder()
+            .id("gk_candidate")
+            .work_item_id(chore)
+            .product_id(product)
+            .execution_id("")
+            .trigger_kind(GatekeeperTriggerKind::CandidateReview)
+            .original_payload_json(
+                serde_json::json!({
+                    "candidate_id": "cdt_1",
+                    "name": "Extract shared parser",
+                    "origins": [{"source_key": "prp_1", "work_item_id": "task_1"}],
+                })
+                .to_string(),
+            )
+            .task_snapshot_updated_at("0")
+            .task_description_sha256("unused")
+            .state(boss_protocol::GatekeeperEventState::Evaluating)
+            .created_at("0")
+            .build();
+        let prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
+        assert!(prompt.contains(boss_work_db::candidate_review::GUIDANCE));
+        assert!(prompt.contains("Extract shared parser"));
+        let sys = super::super::environment::SYSTEM_PROMPT;
+        assert!(sys.contains("candidate_review"));
+        assert!(sys.contains("--outcome candidate-review"));
+        assert!(sys.contains("already_done"));
+        assert!(sys.contains("Creates no task"));
     }
 }

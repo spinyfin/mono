@@ -219,6 +219,18 @@ impl WorkDb {
                 "Deferred scope can only be changed through its recorded triage verdict.",
             ));
         }
+        if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::CandidateReview
+            && kind != GatekeeperActionKind::WriteNotes
+            && (!matches!(
+                kind,
+                GatekeeperActionKind::ResolveEvent | GatekeeperActionKind::RaiseCard
+            ) || detail.get("verdict").is_none())
+        {
+            return Err(refuse(
+                GatekeeperRefusal::Scope,
+                "A stored candidate can only be changed through its recorded review verdict.",
+            ));
+        }
         let created = {
             let mut statement = tx.prepare("SELECT id, autostart FROM tasks WHERE rowid > ?1")?;
             statement
@@ -229,6 +241,12 @@ impl WorkDb {
         };
         let prior_count: i64 = tx.query_row("SELECT COUNT(*) FROM gatekeeper_actions WHERE gatekeeper_event_id = ?1 AND action_kind IN ('create_followup', 'create_prerequisite', 'create_revision')", [&event.id], |row| row.get(0))?;
         let is_bug_filing = kind == GatekeeperActionKind::FileBossBug;
+        if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::CandidateReview && !created.is_empty() {
+            return Err(refuse(
+                GatekeeperRefusal::CreationLimit,
+                "Candidate review must not create a work item.",
+            ));
+        }
         let is_followup_triage =
             event.trigger_kind == boss_protocol::GatekeeperTriggerKind::FollowupProposals && !is_bug_filing;
         if is_bug_filing && (created.len() != 1 || created[0].0 != target || !created[0].1) {

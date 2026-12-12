@@ -35,6 +35,40 @@ async fn open_question_is_hidden_until_task_is_awaiting_an_answer() {
     }
 }
 
+#[tokio::test]
+async fn candidate_raise_is_visible_on_an_unparked_origin() {
+    let (state, _dir, _execution, task_id) = parked_question_task().await;
+    let conn = state.work_db.connect().unwrap();
+    conn.execute(
+        "UPDATE operator_questions SET question_kind = 'candidate_review' WHERE work_item_id = ?1",
+        [&task_id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'in_review', blocked_reason = NULL WHERE id = ?1",
+        [&task_id],
+    )
+    .unwrap();
+    let still_open: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status = 'open')",
+            [&task_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(still_open, "candidate raise must survive an origin status change");
+    drop(conn);
+    let (tx, _rx) = tokio::sync::oneshot::channel::<()>();
+    let sink = Arc::new(SessionSink::new(tx, crate::app::frontend_metrics::test_registry()));
+    state.topic_broker.register_session("decisions", sink.clone()).await;
+    state
+        .topic_broker
+        .subscribe("decisions", &["work.decisions".into()])
+        .await;
+    state.topic_broker.refresh_decisions(&state.work_db, true).await;
+    assert_eq!(next_snapshot(&sink).await.len(), 1);
+}
+
 async fn next_snapshot(sink: &SessionSink) -> Vec<boss_protocol::OperatorDecisionNotification> {
     let envelope = tokio::time::timeout(std::time::Duration::from_secs(2), sink.next())
         .await

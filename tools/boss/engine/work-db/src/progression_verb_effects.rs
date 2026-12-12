@@ -550,7 +550,10 @@ pub(crate) fn refuse_restart_holds(conn: &Connection, item: &Task, verb: Proposa
 
 pub(super) fn refuse_owner_holds(conn: &Connection, item: &Task, verb: ProposalKind) -> VerbResult<()> {
     let question_open: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status = 'open')",
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM operator_questions WHERE work_item_id = ?1 AND status = 'open' AND {worker})",
+            worker = crate::review_retry::WORKER_QUESTION_PREDICATE_SQL
+        ),
         [&item.id],
         |row| row.get(0),
     )?;
