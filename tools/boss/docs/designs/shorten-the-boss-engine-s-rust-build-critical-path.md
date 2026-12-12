@@ -285,7 +285,7 @@ The revision merge base is `2bf98e9b3457fa1bdaad835eeae44f507caeeec6`. The aquer
 
 **Measurement deferred, explicitly recorded:** the native-only baseline/leaf-edit CI experiment is recorded as deferred scope for review finding C1 on [PR #4709](https://github.com/spinyfin/mono/pull/4709). The revision is restricted to updating that PR and cannot create the separate stacked PR requested for the experiment. After the boundary merges, a separate ordinary-CI PR containing only a behavior-preserving comment edit in `tools/boss/keychain/src/lib.rs` can isolate the effect. This measurement is incomplete, and the approximately 139 s → 115–130 s forecast against [30407](https://buildkite.com/flunge/mono/builds/30407) remains unverified; neither implementation duration is evidence for that forecast.
 
-The outstanding experiment must record the baseline, base and head SHAs; every build attempt; runtime, runtime_test_support and engine_lib_test Rustc action digests and cache/runner outcomes; app as the positive control; build/test critical paths; and full-job duration against the forecast, with unchanged cache settings. No qualifying baseline/leaf-edit pair or action-digest comparison has yet been collected.
+The outstanding experiment must record the baseline, base and head SHAs; every build attempt; runtime, runtime_test_support and engine_lib_test Rustc action digests and cache/runner outcomes; app as the positive control; build/test critical paths; and full-job duration against the forecast, with unchanged cache settings. At that first-cut review, no qualifying baseline/leaf-edit pair or action-digest comparison had been collected. The app-composition record below measures the combined final boundary; it does not retroactively establish the first-cut-only forecast.
 
 ### App composition boundary — implementation record
 
@@ -300,7 +300,7 @@ Local validation on the implementation based on `3452cfb9417a59363dd778787be2f40
 - `bazel test //tools/boss/trunk_auth:trunk_auth_test //tools/boss/engine/core:credential_compile_boundary_test`: both targets passed (115.227 s elapsed, 109.10 s Bazel critical path; reported test execution 0.3 s and 1.0 s).
 - `bazel test //tools/boss/engine/app:app_test --test_filter=app::tests::credentials`: passed across the existing eight shards (497.202 s elapsed, 496.69 s critical path, maximum shard execution 5.2 s). It exercises GitHub restore/sync/disconnect, Trunk set/status/API reads across replacement, and unavailable-storage behavior. An earlier attempt exited 34 because source formatting overlapped upload preparation and changed three input sizes; the stable-input rerun passed. This was a local invocation race, not a test flake.
 - `bazel run @rules_rust//tools/upstream_wrapper:cargo -- update --workspace` and `bazel mod deps --lockfile_mode=update`: succeeded; only first-party dependency entries changed in `Cargo.lock`, and `MODULE.bazel.lock` remained unchanged.
-- `bin/checkleft run`: 26 checks passed on the 19 implementation files before this evidence update.
+- `bin/checkleft run`: 26 checks passed on the 21 changed files, including the native leaf edits and evidence update.
 
 After a clean rebase onto `6fa927755b244f46d55e69fd887bba674f738cbe`, configured Darwin `bazel aquery 'mnemonic("Rustc", set(//tools/boss/engine/core:runtime //tools/boss/engine/core:runtime_test_support //tools/boss/engine/core:engine_lib_test //tools/boss/engine/app:app //tools/boss/engine/app:app_test //tools/boss/engine/core:engine_lib))' --output=jsonproto` confirmed:
 
@@ -314,12 +314,113 @@ The query included the `fastbuild` actions and the `opt-exec` variants of runtim
 
 The ordinary main baseline [35277](https://buildkite.com/flunge/mono/builds/35277), at the original base SHA, completed `bazel-build-test` in **533.523 s**, from 04:37:11.474 to 04:46:04.997 UTC on 2026-12-12. Build elapsed/critical path were 129.326/125.24 s; test elapsed/critical path were 390.200/200.68 s. The five large Rustc actions were remote-cache hits. This is context for the full-job acceptance target, not a controlled leaf-edit comparison. The same-SHA merge-queue build [35265](https://buildkite.com/flunge/mono/builds/35265) took 482.287 s but skipped test execution, so it is excluded from full-CI acceptance.
 
-The reference forecast remains 115–130 s before and 80–110 s after. Neither the dependency cut nor a passing compile-input guard establishes that forecast or the separate <480 s full-job target. The leaf-edit experiment must compare the implementation baseline with native-only descendant edits under unchanged CI/cache settings, recording both platform configurations and every slow or failed attempt.
+### Ordinary CI leaf-edit measurements (2026-12-12)
+
+**The compile boundary passes; the <480-second full-job acceptance requirement does not.** Three distinct native-only observations per platform are Darwin builds 35309, 35310, and 35344, and Linux builds 35312, 35320, and 35319. Darwin took 161.884, 134.066, and 67.501 seconds. Linux took 636.287, 421.585, and 578.232 seconds. Keep the two slow Linux results in the acceptance sample: a green test suite is not a green latency result.
+
+The first series uses default-branch base `6fa927755b244f46d55e69fd887bba674f738cbe`, implementation baseline `fbe12662313dee2bd0e8d6deb166eb54bc47322c`, and native-only descendants `aaf6b66dc2177a74be92b15b2452926259fbda2a`, `a75b7561f5ef0716b7a6131a7293ddb76f3c6b9b`, and `091c893616c4a19766ad1848d07acf1128e24f8d`. Each successive edit changes only comments in `tools/boss/keychain/src/lib.rs`. The initial Darwin build 35300 compiled app/app_test concurrently with the implementation baseline at identical action digests, so it is retained but excluded from the warm leaf-edit sample.
+
+After incorporating upstream coordinator changes, the second series uses base `df991e2426aace5b60cf5a50fc9c19aeb7cae4e7`, baseline `6293c00cd10a708a102a9378502d1353b0dc7886`, and native-only descendant `f5f20f724571b34e3b6b9d52019223bf564115a8`. The last edit corrects the entitlement-detection comment: signing alone does not grant keychain access. Baseline jobs completed on both configurations before that edit was published. This pair is compared within its own base; upstream-induced changes to runtime/app keys are not credited to credential isolation.
+
+All runs use the normal `bazel-any` queue, CI configuration, Clippy aspect, optimization, cache settings, target set, and sandboxed tests. Queue placement selected the platform; additional attempts needed for coverage are all listed below. Several jobs overlapped on the shared pool. These are real fleet observations, not an isolated causal estimate of wall-time savings. Full duration is `finished_at - started_at`, including setup, all build/test phases, retries, and artifacts; the wait before Buildkite starts the job is excluded. Main build and test phase durations are reported separately and do not sum to the full job because helper builds and setup also take time.
+
+| Build                                                   | Configuration | SHA            | Main build elapsed / critical (s) | Test elapsed / critical (s) | Full job (s) | Retried tests |
+| ------------------------------------------------------- | ------------- | -------------- | --------------------------------- | --------------------------- | ------------ | ------------- |
+| [35300](https://buildkite.com/flunge/mono/builds/35300) | Darwin arm64  | `091c893616c4` | 257.338 / 249.59                  | 223.232 / 135.09            | 509.014      | 0             |
+| [35302](https://buildkite.com/flunge/mono/builds/35302) | Darwin arm64  | `fbe12662313d` | 225.626 / 220.62                  | 223.901 / 136.82            | 473.824      | 0             |
+| [35303](https://buildkite.com/flunge/mono/builds/35303) | Linux amd64   | `fbe12662313d` | 497.904 / 490.55                  | 331.834 / 187.00            | 928.490      | 0             |
+| [35309](https://buildkite.com/flunge/mono/builds/35309) | Darwin arm64  | `aaf6b66dc217` | 123.992 / 121.91                  | 20.374 / 17.29              | 161.884      | 0             |
+| [35310](https://buildkite.com/flunge/mono/builds/35310) | Darwin arm64  | `a75b7561f5ef` | 105.548 / 101.59                  | 10.984 / 8.39               | 134.066      | 0             |
+| [35312](https://buildkite.com/flunge/mono/builds/35312) | Linux amd64   | `aaf6b66dc217` | 279.417 / 270.45                  | 249.755 / 244.46            | 636.287      | 2             |
+| [35313](https://buildkite.com/flunge/mono/builds/35313) | Darwin arm64  | `a75b7561f5ef` | 59.840 / 54.27                    | 34.648 / 31.21              | 112.540      | 0             |
+| [35314](https://buildkite.com/flunge/mono/builds/35314) | Darwin arm64  | `091c893616c4` | 39.654 / 37.00                    | 33.602 / 31.13              | 81.800       | 0             |
+| [35315](https://buildkite.com/flunge/mono/builds/35315) | Darwin arm64  | `a75b7561f5ef` | 21.603 / 3.99                     | 59.586 / 45.52              | 95.965       | 0             |
+| [35316](https://buildkite.com/flunge/mono/builds/35316) | Darwin arm64  | `091c893616c4` | 20.065 / 5.01                     | 58.692 / 44.50              | 94.347       | 0             |
+| [35318](https://buildkite.com/flunge/mono/builds/35318) | Darwin arm64  | `a75b7561f5ef` | 5.322 / 0.36                      | 2.065 / 0.22                | 14.970       | 0             |
+| [35319](https://buildkite.com/flunge/mono/builds/35319) | Linux amd64   | `091c893616c4` | 349.361 / 318.19                  | 146.369 / 125.98            | 578.232      | 0             |
+| [35320](https://buildkite.com/flunge/mono/builds/35320) | Linux amd64   | `a75b7561f5ef` | 264.237 / 257.35                  | 87.033 / 84.42              | 421.585      | 0             |
+| [35325](https://buildkite.com/flunge/mono/builds/35325) | Darwin arm64  | `6293c00cd10a` | 242.748 / 239.70                  | 213.463 / 210.56            | 473.289      | 0             |
+| [35327](https://buildkite.com/flunge/mono/builds/35327) | Darwin arm64  | `6293c00cd10a` | 197.300 / 171.36                  | 212.750 / 191.80            | 445.909      | 0             |
+| [35328](https://buildkite.com/flunge/mono/builds/35328) | Linux amd64   | `6293c00cd10a` | 424.234 / 415.80                  | 131.496 / 94.85             | 628.271      | 0             |
+| [35338](https://buildkite.com/flunge/mono/builds/35338) | Linux amd64   | `f5f20f724571` | 140.363 / 135.20                  | 172.681 / 144.84            | 367.602      | 0             |
+| [35339](https://buildkite.com/flunge/mono/builds/35339) | Linux amd64   | `f5f20f724571` | 116.196 / 111.33                  | 174.291 / 152.97            | 346.629      | 0             |
+| [35340](https://buildkite.com/flunge/mono/builds/35340) | Linux amd64   | `f5f20f724571` | 74.998 / 71.33                    | 157.662 / 143.32            | 287.418      | 0             |
+| [35344](https://buildkite.com/flunge/mono/builds/35344) | Darwin arm64  | `f5f20f724571` | 41.700 / 35.75                    | 9.856 / 7.39                | 67.501       | 0             |
+
+Builds 35313, 35314, 35315, 35316, and 35318 repeat already-observed Darwin native digests. They are cache observations, not additional qualifying edits; in particular the 14.970-second replay cannot be used as the improvement. Any repeated final-leaf digest is treated the same way. All listed jobs passed. No test retry is hidden by replacing a run with its fastest attempt.
+
+#### Configured action evidence
+
+Compact execution-log artifacts are under each linked job's `bazel-execlogs/<job-id>/02-build.bin.zst` (and the other numbered build/test logs); retry evidence is in `flaky-tests.json` and its referenced logs. Decoding `ExecLogEntry.Spawn` provides target, action digest, runner/cache result, metrics, and transitive input-set paths. Both configurations show the contract rlib in the five large actions and exclude keychain/keyring/bootstrap inputs; the facade includes those native inputs as the positive control. This confirms the Linux configured inputs in real CI in addition to the local Darwin aquery.
+
+The large-action digests below remain equal to the corresponding baseline whenever emitted in a leaf run. On Darwin 35309/35310 and Linux 35320, Bazel incrementality emits no spawn for the already-up-to-date large actions. Linux 35312 records all five cache hits, while 35319 records app/app_test hits and reuses the runtime actions incrementally. Darwin cache observations 35313/35314 also record all five matching keys. Absence of a spawn is reported as incremental reuse, not as an invented remote-cache hit. Cached metrics can contain historical timestamps; only non-cached spawn execution is counted as work in that invocation.
+
+| Baseline build | Large Rustc action     | Action digest                                                      |
+| -------------- | ---------------------- | ------------------------------------------------------------------ |
+| 35302          | `runtime`              | `035e741e7d35a3d74790aa260a3ffaf2681b7fb565b2d12c4add89534abb8ebb` |
+| 35302          | `engine_lib_test`      | `6d47ebedee88aaa06a809a25cf7cde26f249218d8413aaee886f490a85095c42` |
+| 35302          | `runtime_test_support` | `521557a7e4e221b2a39a22aa290ba2e6fce58ad152c7b25376afbc16586f9999` |
+| 35302          | `app`                  | `c59ef893a88ab30ec21eb7cd5beffc3ef5d52fb0913de7b5cfb253a8127115fe` |
+| 35302          | `app_test`             | `713d5eb85ac8ce710722e8f45041d1659fbc0595fc6822939a5f18f2660a5c85` |
+| 35303          | `runtime_test_support` | `2865c5266b8b413fce97384638a3399237f60cb7d36f4e54b196d7f4debed85c` |
+| 35303          | `engine_lib_test`      | `fcc25acd8a1648a023f7017aee707994ee9842b67fee8494ddaf76afee58a4af` |
+| 35303          | `runtime`              | `fa73b95b33958de022654f4281a745a3f1d42379b4e720c3499213575314e192` |
+| 35303          | `app`                  | `9f5279f583af88735de9619d9064ee0358127407f98407bb5a24e64149b76e43` |
+| 35303          | `app_test`             | `7e3aa0aae62c8ad1732bf4480490eaafabc8adad5a7ab4471a7fe7a2920abfd5` |
+| 35325          | `runtime`              | `b5721187ce8bed8c429ace709cae4ca52ed9abfb2d1380bff3a5af03724f1e28` |
+| 35325          | `runtime_test_support` | `8c281c9a07c50a0dce0b662fc694ec0528bae476314d333d2456572b5d03bb62` |
+| 35325          | `engine_lib_test`      | `a527e2b9f75513b05ca2ffb10386673a7f75361ab354aac4c3baffd07096356f` |
+| 35325          | `app_test`             | `863c0c54dd7d2f6260653bc304113cd62f387ac70a5e7160fec4246020968a54` |
+| 35325          | `app`                  | `0aa19899d36ce8825b534bba58e1870ccd2386723afd776bb4e3083b7f910a30` |
+| 35328          | `runtime_test_support` | `6fbd6c7c1c38d057db8f55cb0e5afb905c0dc0a63f492a92619ba81f8987fe81` |
+| 35328          | `runtime`              | `4f360075bf3ca35858308495b776ff39a6f156e08a6608f194c156abc4d61620` |
+| 35328          | `engine_lib_test`      | `db1c1a73f5b9ea5e6ea88ad6e087a86577318010c43155e46ca46da29ed946d0` |
+| 35328          | `app`                  | `63848c4a29d7c6bc087d5ec20fa8918ca2fb743f50a1af7c1226213a74685db4` |
+| 35328          | `app_test`             | `63bb2e6797ba614f513289ef2c70e32259bebf7254ff9947988ef4999efb42f8` |
+
+Darwin 35344 has a new native production digest and matching protected keys, but the native production crate and facade are shared-cache hits. Its native unit-test Rustc action actually executes under new digest `0cd86dc0999845ede4139585ba0e1f3e39e951cc6db5b29ed9b0ea5734d52078` (2.033 seconds total, 0.019 queued, 0.741 executing). It is a source-changing leaf observation, not a wholly cached no-change replay; its 67.501-second duration must still be read with those cache outcomes, not attributed entirely to the dependency cut.
+
+Native and facade action keys change with the source variants, while the protected large keys do not. The positive-control keys and runners are:
+
+| Build | Native keychain Rustc digest                                       | Facade Rustc digest                                                | Native / facade runner              |
+| ----- | ------------------------------------------------------------------ | ------------------------------------------------------------------ | ----------------------------------- |
+| 35300 | `7818aef89c5504570097cd81da480fe203e04cc89485adcfc3330e9967dc4edb` | `d8347effbc0ce199ab5539824b5f88d6db79df255ee0e2a23738efdd34853319` | remote / remote                     |
+| 35302 | `a1de82c53327a66dd06848473fd08e45b7ee4cbb4054fe2a91d45ed27d1943eb` | `0a3621f7fb4c8e3acde41bd014ddce173188d989ca90efb0f65f4f58c0f83104` | disk cache hit / remote             |
+| 35303 | `e5e7d9da049678daaffd9f6ea8889d3fbefdeb5d075dfae578a53fe348ea4d7d` | `25ebfa03c6345c3f8007997815c66c5ed1faeacbe0cf4dd5d1eb32f01ab182c7` | disk cache hit / remote             |
+| 35309 | `a88b11936b32b250cb1c3484087a1cd298a7161442adb737423f9565e5e85588` | `b8ea0b811741f3b5ff7955700f14afb4aa4a287275c891ad6d8bec145dbf4d8b` | remote / remote                     |
+| 35310 | `8b7d5214456f2e64162e5f50e969bc37b1bd003e12d93f76fd5822cb64179347` | `f817e02751fd5f3373d62db7a005b7b603c07488fe43db6b148c941cf5fd1559` | remote / remote                     |
+| 35312 | `d5f4853f1e18704fbf5afbcbacae06805b8927463e457e2984ea0fd0562c236c` | `de7167d5ce4cb5c5ed67dfd61d2647b30033b22e8c1ff860bcec5d0036f155bf` | remote / remote                     |
+| 35313 | `8b7d5214456f2e64162e5f50e969bc37b1bd003e12d93f76fd5822cb64179347` | `f817e02751fd5f3373d62db7a005b7b603c07488fe43db6b148c941cf5fd1559` | remote cache hit / remote cache hit |
+| 35314 | `7818aef89c5504570097cd81da480fe203e04cc89485adcfc3330e9967dc4edb` | `d8347effbc0ce199ab5539824b5f88d6db79df255ee0e2a23738efdd34853319` | remote cache hit / remote cache hit |
+| 35315 | `8b7d5214456f2e64162e5f50e969bc37b1bd003e12d93f76fd5822cb64179347` | `f817e02751fd5f3373d62db7a005b7b603c07488fe43db6b148c941cf5fd1559` | remote cache hit / remote cache hit |
+| 35316 | `7818aef89c5504570097cd81da480fe203e04cc89485adcfc3330e9967dc4edb` | `d8347effbc0ce199ab5539824b5f88d6db79df255ee0e2a23738efdd34853319` | disk cache hit / disk cache hit     |
+| 35318 | incremental, no spawn                                              | incremental, no spawn                                              | no execution / no execution         |
+| 35319 | `9b96b316c57259184a7adecf15b0ee9681bd17f60e02462ac2148bc02ed9793d` | `ae6a13814bfc766891148b099ead59e1406d3754c39b288283f717733dcdcdab` | remote / remote                     |
+| 35320 | `4428d0b1d78feaf5e81cec86a124aefa845c903b10bbd8611a9e2fa3a4a0e0f0` | `18ae5d20c7312aefe8caa70354a30e56ed5f850ad05b49364555c15630bf5a53` | remote / remote                     |
+| 35325 | `7818aef89c5504570097cd81da480fe203e04cc89485adcfc3330e9967dc4edb` | `2a7b27c052230599bdfc166c2735be2a482de34618eb45ff56962be3d6709caa` | disk cache hit / remote             |
+| 35327 | `7818aef89c5504570097cd81da480fe203e04cc89485adcfc3330e9967dc4edb` | `2a7b27c052230599bdfc166c2735be2a482de34618eb45ff56962be3d6709caa` | disk cache hit / disk cache hit     |
+| 35328 | `9b96b316c57259184a7adecf15b0ee9681bd17f60e02462ac2148bc02ed9793d` | `627f562295de4b872f8ddda393a86f69df803a75d89124606aec772216888c26` | disk cache hit / remote             |
+| 35338 | `29fe08f6de959b9961b1883f351ef6a2428b4699caf52cabfe356e02a115cf73` | `647e42ee9bc440e712f145ed5d4382312f4aed6fec2e3c97671579bda3a9b7a2` | remote / remote                     |
+| 35339 | `29fe08f6de959b9961b1883f351ef6a2428b4699caf52cabfe356e02a115cf73` | `647e42ee9bc440e712f145ed5d4382312f4aed6fec2e3c97671579bda3a9b7a2` | remote cache hit / remote           |
+| 35340 | `29fe08f6de959b9961b1883f351ef6a2428b4699caf52cabfe356e02a115cf73` | `647e42ee9bc440e712f145ed5d4382312f4aed6fec2e3c97671579bda3a9b7a2` | remote cache hit / remote cache hit |
+| 35344 | `303c1ab8b25d2f7247e72f0e33c58119a4f9651b6e17c080fb8fcd2291425d13` | `dd1330c5639da7478f00a3468748ae7814651610f895c12fcdbe639c4bee2e93` | disk cache hit / disk cache hit     |
+
+#### Slow-run classification and revised next cut
+
+Linux 35312 spent 66.623 seconds queued and 0.071 seconds executing the native production Rustc action; the facade spent 57.995 seconds queued and 0.449 seconds executing. Its test phase took 249.755 seconds with a 244.46-second critical path. Two coordinator targets failed on attempt one and passed unchanged on attempt two. `bg_coordinator_e2e_test::flag_on_parks_pending_gatekeeper_then_timeout_sweep_fails_open` observed `Open` where it expected `PendingGatekeeper`, after enabling a one-second evaluation deadline and a 100-ms sweep. `ci_bg_coordinator_judgement_e2e_test::unavailable_and_timeout_fall_back_to_deterministic_behaviour_never_pass` timed out waiting for the mock prompt. Their failed attempts queued for 78.388 and 83.876 seconds, respectively; the passing attempts queued for 24.638 and 29.004 seconds. The failure logs and second-attempt results are preserved in build 35312 artifacts.
+
+These are classified as unrelated timing-sensitive coordinator-test failures: the native-only source change does not alter coordinator state transitions, the same implementation baseline passed, and both reruns passed without a code change. The mock-prompt race is the one addressed by upstream [PR #4715](https://github.com/spinyfin/mono/pull/4715), included by the clean rebase. The initial-state assertion remains a separate fixture-ordering issue; do not dismiss it merely because a retry passed or raise its deadline to hide it. The rebased Linux baseline passed with no recorded retries.
+
+Linux 35319 exceeded 480 seconds without test retries. Its main build took 349.361 seconds and tests 146.369 seconds. The five large actions did not recompile, but native-dependent CLI integration actions still did: `task_show_runs_test` queued 91.539 seconds and executed 24.657 seconds; `task_list_search_test` queued 95.483 seconds and executed 39.248 seconds. The source cut therefore removes the giant runtime/app compile chain but does not remove the facade's downstream test-link fan-out or remote queue delay.
+
+The 115–130 → 80–110-second reference projection is not validated by these observations and does not explain build 30812. The revised design keeps <480 seconds unchanged and requires a bounded next experiment: capture client profiles with the existing per-invocation artifact allocation and correlate ready/queued/executing intervals for one Linux native edit; separately make the coordinator fixture hold its timeout sweep until the initial pending state has been observed, then release it to test the real timeout transition. For the remaining Rust fan-out, prototype one CLI socket test using the engine executable as a runfiles dependency instead of a facade compile dependency, preserving fixture isolation and the real socket path. Compare its action key and full-job timing before extending that split. Repeat the three-edit sample on both configurations before claiming project acceptance. Do not change caching, skip tests, weaken assertions, or infer that another source-file split alone fixes remote waiting.
+
+GitHub's check watcher briefly exited with a GraphQL rate-limit error; Buildkite watches continued, and the GitHub watcher subsequently recovered. This was a monitoring interruption, not a CI failure.
 
 ## Risks / open questions
 
 - **Unattributed delay is material.** Compact logs do not explain the long interval before the recorded spawns in 30812 or why identical completed action keys executed again. Request/profile/scheduler evidence is needed for a causal explanation. The same-key observation rules out describing this pair as changed-source invalidation, but does not identify a cache bug.
-- **The eight-minute requirement is not proven by the forecast.** Ordinary low-wait builds already sometimes meet it; the goal is to make the leaf path structurally small and verify the full job. This design cannot honestly give a measured improvement for an implementation that has not run.
+- **The eight-minute requirement is not proven by the forecast.** Ordinary low-wait builds already sometimes meet it; the goal is to make the leaf path structurally small and verify the full job. The measured combined boundary passes its structural checks, but two qualifying Linux samples still exceed the full-job requirement.
 - **Study coverage is bounded.** The 100-PR counts are observed branch-build associations plus a current graph, not 100 controlled counterfactuals or an exhaustive history of every earlier branch attempt. Do not label the table's co-occurrences as exclusive causal attribution.
 - **Moving error types can change behavior.** Check formatting/source chaining and fallback decisions; preserve token confidentiality and storage coordinates. Internal constructor signatures change explicitly, while external socket/protocol behavior stays stable.
 - **Test data dependencies still matter.** Small tools and fixture entry points can rebuild/relink, and test execution may dominate after the compile cut. A lower Rustc count alone is not acceptance.
