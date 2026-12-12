@@ -144,7 +144,9 @@ fn execution_durations_keep_actual_driver_and_unpublished_executions_separate_fr
     assert_eq!(arm(&family_report, "treatment").outcomes.families, 1);
     assert_eq!(arm(&family_report, "treatment").by_driver[0].driver, "claude");
     assert_eq!(arm(&family_report, "control").outcomes.families, 0);
-    let records = db.usage_duration_records_for_window(100, 101).unwrap();
+    let records = db
+        .usage_duration_records_for_window(100, 101, true, None, None)
+        .unwrap();
     assert!(
         records.runs.is_empty(),
         "execution-only projection skips token-window rows"
@@ -247,7 +249,9 @@ fn duration_outcomes_for(
 ) -> boss_protocol::ExperimentExecutionOutcomes {
     use crate::cost_report::duration_outcomes::{ExperimentExecutionCohort, build_experiment_execution_outcomes};
     use boss_usage_report::UsageRowsQuery;
-    let records = db.usage_duration_records_for_window(since, until).unwrap();
+    let records = db
+        .usage_duration_records_for_window(since, until, true, None, None)
+        .unwrap();
     let ids: Vec<_> = records
         .duration_executions
         .iter()
@@ -362,7 +366,9 @@ fn execution_durations_select_matching_ci_fix_revisions_and_drop_non_matching_on
         .find(|exclusion| exclusion.reason == "execution_outside_affected_stage")
         .expect("root chore is outside the affected stage");
     assert_eq!(outside_stage.executions, 1);
-    let records = db.usage_duration_records_for_window(100, 101).unwrap();
+    let records = db
+        .usage_duration_records_for_window(100, 101, true, None, None)
+        .unwrap();
     let matching_run = records
         .duration_runs
         .iter()

@@ -57,9 +57,9 @@ async fn experiment_comparison_rpc_at_scale() {
         );
         // Keep the RPC's database work bounded even when shared CI load makes
         // its elapsed time exceed an otherwise healthy unloaded measurement.
-        // Measured 1,902,000 (7d) / 8,521,000 (all-time) VM steps, matching the
-        // work-db scale test. The all-time limit has about 15% headroom and
-        // rejects losing the shared run read (10,100,000 steps).
+        // Family comparison is 1,902,000 (7d) / 8,521,000 (all-time). Duration
+        // projection of the enrolled cohort must stay inside the remaining
+        // budget; the all-time limit rejects a full-fleet duration scan.
         let budget = if since.is_some() { 2_400_000 } else { 9_800_000 };
         assert!(vm_steps > 0, "the RPC's production connection must be measured");
         assert!(vm_steps < budget, "{label}: {vm_steps} VM steps (budget {budget})");

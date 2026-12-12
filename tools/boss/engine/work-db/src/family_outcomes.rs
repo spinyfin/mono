@@ -377,6 +377,9 @@ impl WorkDb {
     /// the execution-start window: every launch up to the family's merge counts,
     /// including launches before the window, so family eligibility and
     /// arm-consistency are the same rules the family outcomes report uses.
+    ///
+    /// Roots with no `pr_family_outcomes` row have no launch history to read
+    /// and are omitted; callers treat a missing record as not recorded.
     pub fn experiment_family_enrolment_records(
         &self,
         experiment: &str,
@@ -386,29 +389,33 @@ impl WorkDb {
             return Ok(Vec::new());
         }
         let conn = self.connect()?;
-        let roots: BTreeSet<String> = family_roots.iter().map(|root| (*root).to_owned()).collect();
-        let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+        let requested: BTreeSet<String> = family_roots.iter().map(|root| (*root).to_owned()).collect();
+        let requested_refs: Vec<&str> = requested.iter().map(String::as_str).collect();
+        let first_drivers: HashMap<String, Option<String>> = conn
+            .prepare(
+                "SELECT work_item_id, first_driver FROM pr_family_outcomes
+                 WHERE work_item_id IN (SELECT value FROM json_each(?1))",
+            )?
+            .query_map([query_ensure::id_array(&requested_refs)], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        if first_drivers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let root_refs: Vec<&str> = first_drivers.keys().map(String::as_str).collect();
         // The family report's own set-based read: one roots table shared by the
         // launch scan, rather than re-deriving the family tree per statement.
         populate_temp_family_roots(&conn, &root_refs)?;
         let launch_arms = read_launch_arms_from_temp(&conn, experiment);
         let _ = drop_temp_family_roots(&conn);
         let mut launch_arms = launch_arms?;
-        let first_drivers: HashMap<String, Option<String>> = conn
-            .prepare(
-                "SELECT work_item_id, first_driver FROM pr_family_outcomes
-                 WHERE work_item_id IN (SELECT value FROM json_each(?1))",
-            )?
-            .query_map([query_ensure::id_array(&root_refs)], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(roots
+        Ok(first_drivers
             .into_iter()
-            .map(|root| FamilyEnrolmentRecord {
-                first_driver: first_drivers.get(&root).cloned().flatten(),
+            .map(|(root, first_driver)| FamilyEnrolmentRecord {
                 launch_arms: launch_arms.remove(&root).unwrap_or_default(),
                 family_root: root,
+                first_driver,
             })
             .collect())
     }

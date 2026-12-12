@@ -505,9 +505,13 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             .capture_start_epoch_s(boss_engine_runtime::cost_report::TOKEN_CAPTURE_START_EPOCH_S)
             .retention_max_age_secs(boss_work_db::DEFAULT_RETENTION_MAX_AGE_SECS)
             .build();
-        let duration_records = match work_db
-            .usage_duration_records_for_window(duration_query.since_epoch_s, duration_query.until_epoch_s)
-        {
+        let duration_records = match work_db.usage_duration_records_for_window(
+            duration_query.since_epoch_s,
+            duration_query.until_epoch_s,
+            run_predicate.is_some(),
+            Some(key),
+            spec.map(|spec| spec.focus.primary_stage),
+        ) {
             Ok(records) => records,
             Err(err) => return send_work_error(&sink, &request_id, &err),
         };
@@ -520,23 +524,30 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             .collect();
         let mut family_enrolments: Vec<boss_engine_storage_values::FamilyEnrolmentRecord> = records
             .iter()
-            .filter(|family| execution_roots.contains(family.family_root.as_str()))
             .map(|family| boss_engine_storage_values::FamilyEnrolmentRecord {
                 family_root: family.family_root.clone(),
                 first_driver: family.first_driver.clone(),
                 launch_arms: family.launch_arms.clone(),
             })
             .collect();
-        let covered: std::collections::HashSet<&str> =
-            records.iter().map(|family| family.family_root.as_str()).collect();
-        let uncovered: Vec<&str> = execution_roots
+        let covered: std::collections::HashSet<&str> = family_enrolments
             .iter()
-            .copied()
-            .filter(|root| !covered.contains(root))
+            .map(|family| family.family_root.as_str())
             .collect();
-        match work_db.experiment_family_enrolment_records(key, &uncovered) {
-            Ok(extra) => family_enrolments.extend(extra),
-            Err(err) => return send_work_error(&sink, &request_id, &err),
+        // An unbounded family window already read every ledger family's
+        // launches. Only a bounded window can leave enrolled families out of
+        // `records` (opened before `since`) while still having executions in
+        // the duration window.
+        if since_epoch_s.is_some() {
+            let uncovered: Vec<&str> = execution_roots
+                .iter()
+                .copied()
+                .filter(|root| !covered.contains(root))
+                .collect();
+            match work_db.experiment_family_enrolment_records(key, &uncovered) {
+                Ok(extra) => family_enrolments.extend(extra),
+                Err(err) => return send_work_error(&sink, &request_id, &err),
+            }
         }
         let execution_ids: Vec<_> = duration_records
             .duration_executions
@@ -1662,7 +1673,18 @@ mod tests {
         assert_eq!(group.duration.wall.median_ms, Some(60_000.0));
         let reasons: Vec<&str> = durations.exclusions.iter().map(|e| e.reason.as_str()).collect();
         assert!(reasons.contains(&"execution_predicate_not_matched"), "{reasons:?}");
-        assert!(reasons.contains(&"execution_outside_affected_stage"), "{reasons:?}");
+        assert!(
+            durations
+                .groups
+                .iter()
+                .all(|group| group.duration.pipeline_stage == "ci_fix_revision"),
+            "the family's filed-work execution is outside the affected stage and is not projected: {:?}",
+            durations
+                .groups
+                .iter()
+                .map(|group| group.duration.pipeline_stage.as_str())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]
