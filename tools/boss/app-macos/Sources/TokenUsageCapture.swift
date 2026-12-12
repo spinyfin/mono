@@ -191,16 +191,27 @@ enum TokenUsageCapture {
             )
             captureWindow.title = "Token Usage [agent capture]"
             captureWindow.appearance = appearance
+            var report = agy3pFixtureReport()
+            if CommandLine.arguments.contains("--capture-local-days") {
+                report.timeZone = TimeZone.current.identifier
+                let start = UsageSeriesGeometry.plotDate(
+                    Date(timeIntervalSince1970: TimeInterval(report.sinceEpochS)), in: .current
+                )
+                report.sinceEpochS = Int64(start.timeIntervalSince1970)
+                report.untilEpochS = Int64(Calendar.current.dateInterval(of: .day, for: start)!.end.timeIntervalSince1970)
+                report.buckets[0].startEpochS = report.sinceEpochS
+            }
             captureWindow.contentView = NSHostingView(
                 rootView: TokenUsageOverTimeView(
-                    report: agy3pFixtureReport(),
+                    report: report,
                     loading: false,
                     estimateUsd: true,
                     connected: true,
                     requestedGroupBy: .driver,
                     initial: TokenUsageOverTimeInitial(
+                        workMetric: CommandLine.arguments.contains("--capture-local-days") ? .distinctPrs : nil,
                         tokensByClass: false,
-                        hover: TokenUsageHover(bucketIndex: 0, card: .usd)
+                        hover: TokenUsageHover(bucketIndex: 0, card: CommandLine.arguments.contains("--capture-local-days") ? .work : .usd)
                     )
                 )
                 .frame(width: 1180, height: 1200)

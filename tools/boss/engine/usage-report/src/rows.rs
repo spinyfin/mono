@@ -82,6 +82,8 @@ pub mod note {
 #[derive(Debug, Clone, bon::Builder)]
 #[builder(on(String, into))]
 pub struct UsageRowsQuery {
+    /// Client calendar-day zone. Older clients retain UTC buckets.
+    pub time_zone: Option<String>,
     pub experiment: Option<String>,
     pub since_epoch_s: i64,
     pub until_epoch_s: i64,
@@ -106,6 +108,7 @@ pub struct UsageRowsQuery {
 impl UsageRowsQuery {
     /// Rejects a request the reply shape cannot express.
     pub fn validate(&self) -> Result<(), String> {
+        crate::calendar_day::parse_zone(self.time_zone.as_deref())?;
         if self.group_by.len() > MAX_GROUP_LEVELS {
             return Err(format!(
                 "group_by takes at most {MAX_GROUP_LEVELS} levels, got {}",
@@ -210,6 +213,7 @@ pub fn build_usage_rows_report(
         tasks: &tasks,
         in_window_per_task: &in_window_per_task,
         roll_up: query.roll_up_revisions,
+        time_zone: crate::calendar_day::parse_zone(query.time_zone.as_deref()).expect("validated time zone"),
     };
     let (task_nodes, taskless, groups) = if query.group_by.is_empty() {
         let (task_nodes, taskless) = build_tree(&ctx, &kept);
@@ -475,6 +479,7 @@ struct TreeCtx<'a> {
     tasks: &'a HashMap<&'a str, &'a UsageTaskRecord>,
     in_window_per_task: &'a HashMap<&'a str, u32>,
     roll_up: bool,
+    time_zone: chrono_tz::Tz,
 }
 
 impl TreeCtx<'_> {
@@ -561,7 +566,7 @@ fn build_groups(
 fn build_tree(ctx: &TreeCtx<'_>, runs: &[&RunFacts<'_>]) -> (Vec<TaskUsageNode>, Vec<ExecutionUsageNode>) {
     let (task_runs, taskless_runs): (Vec<&RunFacts<'_>>, Vec<&RunFacts<'_>>) =
         runs.iter().copied().partition(|facts| facts.task.is_some());
-    let taskless = execution_nodes(&taskless_runs);
+    let taskless = execution_nodes(&taskless_runs, ctx.time_zone);
 
     let mut by_task: BTreeMap<&str, Vec<&RunFacts<'_>>> = BTreeMap::new();
     for facts in task_runs {
@@ -637,7 +642,7 @@ fn task_node(ctx: &TreeCtx<'_>, task: &UsageTaskRecord, runs: &[&RunFacts<'_>]) 
         .runs_outside_window(task.run_count_all_time.saturating_sub(in_window))
         .status(&task.status)
         .by_spend_class(spend_class_buckets(runs))
-        .executions(execution_nodes(runs))
+        .executions(execution_nodes(runs, ctx.time_zone))
         .maybe_completed_at_epoch_s(task.completed_at_epoch_s)
         .maybe_effort_current(task.effort_level.clone())
         .maybe_pr_url(task.pr_url.clone())
@@ -647,7 +652,7 @@ fn task_node(ctx: &TreeCtx<'_>, task: &UsageTaskRecord, runs: &[&RunFacts<'_>]) 
         .build()
 }
 
-fn execution_nodes(runs: &[&RunFacts<'_>]) -> Vec<ExecutionUsageNode> {
+fn execution_nodes(runs: &[&RunFacts<'_>], time_zone: chrono_tz::Tz) -> Vec<ExecutionUsageNode> {
     let mut by_execution: BTreeMap<&str, Vec<&RunFacts<'_>>> = BTreeMap::new();
     for facts in runs {
         by_execution
@@ -684,7 +689,7 @@ fn execution_nodes(runs: &[&RunFacts<'_>]) -> Vec<ExecutionUsageNode> {
                 )
                 .maybe_experiment_arms(rec.experiment_arms.clone())
                 .coordinator_days(if is_coordinator_usage_kind(&rec.execution_kind) {
-                    coordinator_days(&members)
+                    coordinator_days(&members, time_zone)
                 } else {
                     Vec::new()
                 })

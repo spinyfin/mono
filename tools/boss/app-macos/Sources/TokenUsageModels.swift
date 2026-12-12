@@ -421,7 +421,7 @@ struct RunUsageRow: Codable, Equatable, Hashable, Sendable, Identifiable {
     }
 }
 
-/// One coordinator session's context shape on one UTC day.
+/// One coordinator session's context shape on one local calendar day.
 struct CoordinatorDayUsage: Codable, Equatable, Hashable, Sendable, Identifiable {
     var dayStartEpochS: Int64
     var peakContextTokens: Int64?

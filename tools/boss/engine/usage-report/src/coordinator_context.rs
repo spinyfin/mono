@@ -22,8 +22,6 @@ use boss_protocol::{CoordinatorContextSummary, CoordinatorDayUsage};
 use crate::classify::RunFacts;
 use crate::record::UsageRunRecord;
 
-const SECONDS_PER_DAY: i64 = 86_400;
-
 /// One figure that is a sum, unknown if any member is.
 #[derive(Debug, Default)]
 struct KnownSum {
@@ -113,15 +111,15 @@ pub(crate) fn coordinator_context_for(runs: &[&RunFacts<'_>], kind: &str) -> Opt
     })
 }
 
-/// One entry per UTC day of one coordinator session's slices, oldest first.
-pub(crate) fn coordinator_days(members: &[&RunFacts<'_>]) -> Vec<CoordinatorDayUsage> {
+/// One entry per client calendar day of one coordinator session's slices, oldest first.
+pub(crate) fn coordinator_days(members: &[&RunFacts<'_>], time_zone: chrono_tz::Tz) -> Vec<CoordinatorDayUsage> {
     let mut days: std::collections::BTreeMap<i64, ContextFold> = std::collections::BTreeMap::new();
     for rec in members
         .iter()
         .map(|facts| facts.rec)
         .filter(|rec| boss_protocol::is_coordinator_usage_kind(&rec.execution_kind))
     {
-        let day = rec.run_created_at_epoch_s.div_euclid(SECONDS_PER_DAY) * SECONDS_PER_DAY;
+        let day = crate::calendar_day::day_start(rec.run_created_at_epoch_s, time_zone);
         days.entry(day).or_default().add(rec);
     }
     days.into_iter()

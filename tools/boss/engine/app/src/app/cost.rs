@@ -562,6 +562,7 @@ pub(super) async fn handle_get_token_usage_rows(ctx: Dispatch, req: FrontendRequ
         ..
     } = ctx;
     let FrontendRequest::GetTokenUsageRows(boss_protocol::TokenUsageRowsRequest {
+        time_zone,
         since_epoch_s,
         until_epoch_s,
         filters,
@@ -574,6 +575,7 @@ pub(super) async fn handle_get_token_usage_rows(ctx: Dispatch, req: FrontendRequ
         unreachable!()
     };
     let query = UsageRowsQuery::builder()
+        .maybe_time_zone(time_zone)
         .since_epoch_s(since_epoch_s)
         .until_epoch_s(until_epoch_s)
         .generated_at_epoch_s(boss_engine_utils::epoch_time::now_epoch_secs())
@@ -607,6 +609,7 @@ pub(super) async fn handle_get_token_usage_series(ctx: Dispatch, req: FrontendRe
         ..
     } = ctx;
     let FrontendRequest::GetTokenUsageSeries(boss_protocol::TokenUsageSeriesRequest {
+        time_zone,
         since_epoch_s,
         until_epoch_s,
         bucket,
@@ -619,6 +622,7 @@ pub(super) async fn handle_get_token_usage_series(ctx: Dispatch, req: FrontendRe
         unreachable!()
     };
     let query = UsageSeriesQuery::builder()
+        .maybe_time_zone(time_zone)
         .since_epoch_s(since_epoch_s)
         .until_epoch_s(until_epoch_s)
         .generated_at_epoch_s(boss_engine_utils::epoch_time::now_epoch_secs())
@@ -756,6 +760,7 @@ mod tests {
 
     fn request(group_by: Vec<UsageDimension>, filters: Vec<UsageFilter>) -> FrontendRequest {
         FrontendRequest::GetTokenUsageRows(boss_protocol::TokenUsageRowsRequest {
+            time_zone: None,
             since_epoch_s: 1_000,
             until_epoch_s: 9_000,
             filters,
@@ -858,6 +863,7 @@ mod tests {
         drop(conn);
 
         let req = FrontendRequest::GetTokenUsageRows(boss_protocol::TokenUsageRowsRequest {
+            time_zone: None,
             since_epoch_s: 1_000,
             until_epoch_s: 9_000,
             filters: Vec::new(),
