@@ -19,6 +19,7 @@ pub type TokenStoreError = CredentialStoreError;
 pub use boss_credential_store::CredentialStore as KeystoreBackend;
 
 fn keychain_error(error: keyring::Error) -> CredentialStoreError {
+    // Preserve native diagnostics behind the contract without exposing a native error type.
     CredentialStoreError::with_source(format!("keychain error: {error}"), error)
 }
 
