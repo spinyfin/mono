@@ -2550,10 +2550,13 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
                     decision = decision,
                     "{}", message,
                 );
-                let next_status = if matches!(
-                    existing.status,
-                    ExecutionStatus::WaitingDependency | ExecutionStatus::Queued
-                ) {
+                // Waiting-dependency rows promote once their gate is clear.
+                // Queued rows are a capacity hold: only an explicit or forced
+                // start may jump the admission budget. Automatic callers
+                // (orphan sweep, startup reconcile) leave them queued.
+                let next_status = if existing.status == ExecutionStatus::WaitingDependency
+                    || (existing.status == ExecutionStatus::Queued && (explicit_start || force))
+                {
                     ExecutionStatus::Ready
                 } else {
                     existing.status.clone()

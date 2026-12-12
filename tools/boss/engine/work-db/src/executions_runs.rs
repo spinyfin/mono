@@ -1005,8 +1005,9 @@ impl WorkDb {
         // order), not by the class of the item it is bound to: it competes only
         // with other progression runs, for the progression pool's own slots.
         // `dispatch_queue_order_sql` carries that rule, the dispatch classes
-        // and the critical-priority exemption; `admit_queued_executions` uses
-        // the same string so promoting a queued row cannot reorder the queue.
+        // and the critical-priority exemption. Admission of unminted overflow
+        // uses `dispatch_task_queue_order_sql`, which shares the class CASE
+        // and ranks TEXT task priority numerically.
         let order = super::dispatch_class::dispatch_queue_order_sql("we", "t");
         let sql = format!(
             "SELECT {EXECUTION_COLUMNS} \
