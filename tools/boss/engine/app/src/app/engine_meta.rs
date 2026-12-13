@@ -1039,7 +1039,6 @@ pub(super) async fn handle_get_driver_quota_usage(ctx: Dispatch, req: FrontendRe
     }
 }
 
-
 fn with_driver_pacing(
     work_db: &boss_work_db::WorkDb,
     mut snapshot: boss_protocol::DriverQuotaSnapshot,
@@ -1268,7 +1267,6 @@ async fn reply_review_drivers(ctx: Dispatch, proposed: ReviewDrivers, result: an
         }
     }
 }
-
 
 pub(super) async fn handle_set_driver_pacing_override(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {

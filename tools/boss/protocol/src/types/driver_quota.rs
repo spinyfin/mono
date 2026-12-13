@@ -280,7 +280,6 @@ pub struct DriverQuotaSnapshot {
     pub history: Option<DriverQuotaHistory>,
 }
 
-
 /// Manual policy overriding automatic short-window concurrency pacing for one driver.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
