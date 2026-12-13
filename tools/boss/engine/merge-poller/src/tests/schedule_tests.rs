@@ -319,3 +319,60 @@ fn reconcile_batch_budget_grows_with_size_and_is_capped() {
         "a large due set must not hold the wait loop as long as a full pass may",
     );
 }
+
+// ── Sweep kill switch ──────────────────────────────────────────────────
+
+/// With the `merge_poller_sweep` flag off, the full sweep and adaptive
+/// polling stand down, while keyed reconcile requests (merge requests) and
+/// the merge-queue observer keep running.
+#[test]
+fn sweep_flag_off_stops_sweep_and_adaptive_but_not_requested_or_merge_queue() {
+    let off = loop_arms(false);
+    assert!(!off.full_sweep);
+    assert!(!off.adaptive);
+    assert!(off.requested, "merge requests must still reconcile");
+    assert!(off.merge_queue, "merge-queue observation must keep running");
+
+    let on = loop_arms(true);
+    assert!(on.full_sweep && on.adaptive && on.requested && on.merge_queue);
+}
+
+/// The flag mirror is read live, so a flip takes effect without a restart.
+#[test]
+fn sweep_flag_mirror_reads_back_the_latest_value() {
+    set_sweep_enabled(false);
+    assert!(!sweep_enabled());
+    set_sweep_enabled(true);
+    assert!(sweep_enabled());
+}
+
+/// The keyed request path itself ignores the sweep flag: a merge request
+/// still probes its PR while the sweep is off.
+#[tokio::test]
+async fn requested_reconcile_still_probes_while_sweep_is_off() {
+    use boss_event_bus::Event;
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/example/repo/pull/7";
+    make_chore_in_review(&db, "requested while sweep off", pr);
+    let probe = StubProbe::new();
+    probe.set(pr, PrLifecycleState::Open(OpenPrStatus::clean()));
+    let publisher = RecordingPublisher::default();
+    let metrics = Registry::new();
+    crate::init(&metrics);
+    let mut closed = false;
+    let arms = loop_arms(false);
+    assert!(arms.requested);
+    handle_pr_reconcile_request(
+        Some(Event::PrReconcileRequested { pr_url: pr.into() }),
+        &mut closed,
+        PrReconcileServices::builder()
+            .work_db(&db)
+            .probe(probe.as_ref())
+            .publisher(&publisher)
+            .build(),
+        &metrics,
+    )
+    .await;
+    assert_eq!(*probe.calls.lock().unwrap(), [pr.to_owned()]);
+}

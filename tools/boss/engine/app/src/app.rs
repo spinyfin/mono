@@ -1473,6 +1473,9 @@ impl ServerState {
         boss_engine_merge_poller::set_merge_mutation_rate_limit_guard_enabled(
             feature_flags.is_enabled(boss_feature_flags::MERGE_MUTATION_RATE_LIMIT_GUARD_FLAG),
         );
+        boss_engine_merge_poller::set_sweep_enabled(
+            feature_flags.is_enabled(boss_feature_flags::MERGE_POLLER_SWEEP_FLAG),
+        );
         work_db.set_driver_credential_availability(
             feature_flags.is_enabled(boss_work_db::DRIVER_CREDENTIAL_AVAILABILITY_FLAG),
         )?;
