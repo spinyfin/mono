@@ -1,5 +1,11 @@
 use serde::{Deserialize, Serialize};
 
+/// Feature-flag key controlling all engine-originated GitHub API and `gh` CLI traffic.
+pub const GITHUB_API_TRAFFIC_FLAG_NAME: &str = "github_api_traffic";
+
+/// `EngineHealthIssue.kind` emitted whenever runtime GitHub API traffic is paused.
+pub const GITHUB_TRAFFIC_PAUSED_ISSUE_KIND: &str = "github_traffic_paused";
+
 /// Engine-side health snapshot returned by
 /// [`FrontendEvent::EngineHealthResult`]. The chore that introduced
 /// this surface (#699) was triggered by silent summarization failure
@@ -84,6 +90,15 @@ pub struct EngineHealthReport {
     pub background_startup: Option<StartupTimingLedger>,
 }
 
+impl EngineHealthReport {
+    /// True when engine-originated GitHub API traffic is currently paused.
+    pub fn is_github_traffic_paused(&self) -> bool {
+        self.issues
+            .iter()
+            .any(|issue| issue.kind == GITHUB_TRAFFIC_PAUSED_ISSUE_KIND)
+    }
+}
+
 /// One named step in a startup-phase ledger. `step_ms` is this step's own
 /// duration; `since_phase_start_ms` is the running total from the phase's
 /// begin.
@@ -108,6 +123,7 @@ pub struct StartupTimingLedger {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum ConditionKind {
+    GithubTrafficPaused,
     DriverCliAdmissionRefused,
     DriverQuotaExhausted,
     DriverQuotaNearLimit,
@@ -130,6 +146,7 @@ pub enum ConditionKind {
 impl ConditionKind {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::GithubTrafficPaused => "github_traffic_paused",
             Self::DriverCliAdmissionRefused => "driver_cli_admission_refused",
             Self::DriverQuotaExhausted => "driver_quota_exhausted",
             Self::DriverQuotaProbeFailure => "driver_quota_probe_failure",

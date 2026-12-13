@@ -102,7 +102,10 @@ impl WorkerCompletionHandler {
         if !include_metadata || execution.pr_head_before.is_none() {
             match self.branch_verifier.fetch_pr_head_oid(&repo_slug, pr_number).await {
                 Ok(head_oid) => self.work_db.set_execution_pr_head_before(execution_id, &head_oid)?,
-                Err(err) if !include_metadata && git_utils::gh_cli::is_deterministic(&err) => {
+                Err(err)
+                    if !include_metadata
+                        && (git_utils::gh_cli::is_deterministic(&err) || git_utils::gh_cli::is_github_paused(&err)) =>
+                {
                     tracing::warn!(
                         execution_id,
                         ?err,

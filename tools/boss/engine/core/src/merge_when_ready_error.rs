@@ -1,5 +1,9 @@
 //! Classify merge refusals once, without exposing GitHub command output in cards.
 
+/// User-facing explanation returned when a merge is requested while runtime
+/// GitHub API traffic is paused.
+pub const GITHUB_PAUSED_MERGE_MESSAGE: &str = "GitHub traffic is paused; resume GitHub traffic before merging.";
+
 /// Whose job it is to act on a [`MergeFailure`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeFailureKind {
@@ -103,6 +107,8 @@ merge_failures! {
     MissingHead => NotAConflict, "missing_head",
     RequiredChecksUnreadable => NotAConflict, "required_checks_unreadable",
     RequiredChecksUnconfirmed => NotAConflict, "required_checks_unconfirmed",
+    /// Runtime GitHub API traffic is paused; no `gh` command was executed.
+    Paused => NotAConflict, "paused",
     /// `gh` got no answer from GitHub (it did not run, or the request hit the
     /// network, a server error or a rate limit). Carries the diagnostic for logs;
     /// it is never shown on a card.
@@ -147,7 +153,8 @@ fn is_terminal_without_fallback_guarded(err: &MergeFailure, guard: bool) -> bool
     (guard && matches!(err, MergeFailure::NotAnswered(_)))
         || matches!(
             err,
-            MergeFailure::Conflict
+            MergeFailure::Paused
+                | MergeFailure::Conflict
                 | MergeFailure::Closed
                 | MergeFailure::Permission
                 | MergeFailure::HeadChanged
@@ -247,6 +254,7 @@ impl std::fmt::Display for MergeFailure {
             Self::RequiredChecksUnconfirmed => {
                 "Required checks could not be confirmed; check the PR on GitHub and try again."
             }
+            Self::Paused => GITHUB_PAUSED_MERGE_MESSAGE,
         })
     }
 }
