@@ -598,6 +598,66 @@ fn redispatch_on_a_deliberate_park_clears_the_stamp_and_resolves_its_attention_i
     let execution = fx.db.get_execution(&minted).unwrap();
     assert_eq!(execution.status, ExecutionStatus::Ready);
     assert_eq!(fx.created_via(&minted), Some(format!("progression:{run}")));
+    let owner_started_at: Option<String> = fx
+        .db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT owner_started_at FROM work_executions WHERE id = ?1",
+            [&minted],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        owner_started_at, None,
+        "progression redispatch must not stamp owner_started_at"
+    );
+    assert!(
+        fx.db.list_ready_executions().unwrap().iter().any(|e| e.id == minted),
+        "progression redispatch on an autostart=0 todo item must be admitted to the ready queue"
+    );
+    assert_eq!(
+        fx.db.claim_execution_for_dispatch(&minted).unwrap(),
+        DispatchClaimOutcome::Won
+    );
+    assert_eq!(
+        fx.db
+            .start_execution_run(&minted, "worker", "repo", "lease", "ws", "/tmp/ws")
+            .unwrap()
+            .0
+            .status,
+        ExecutionStatus::Running
+    );
+}
+
+#[test]
+fn redispatch_admission_is_revoked_by_a_later_owner_pause() {
+    let fx = fx();
+    let item = fx.chore("Worker-failed item");
+    fx.fail(&item, "declared_blocked");
+    fx.sql(&format!("UPDATE tasks SET autostart = 0 WHERE id = '{item}'"));
+    let run = fx.run(&item, FINGERPRINT, STUCK);
+
+    let minted = fx.applied(&run, ProposalKind::Redispatch, json!({}));
+    assert!(fx.db.list_ready_executions().unwrap().iter().any(|e| e.id == minted));
+
+    fx.db
+        .update_work_item(&item, WorkItemPatch::builder().autostart(false).build())
+        .unwrap();
+
+    assert!(
+        fx.db.list_ready_executions().unwrap().iter().all(|e| e.id != minted),
+        "a later owner pause must revoke progression redispatch admission"
+    );
+    assert_eq!(
+        fx.db.claim_execution_for_dispatch(&minted).unwrap(),
+        DispatchClaimOutcome::Rejected
+    );
+    let err = fx
+        .db
+        .start_execution_run(&minted, "worker", "repo", "lease", "ws", "/tmp/ws")
+        .unwrap_err();
+    assert!(err.is::<WorkItemDispatchHold>());
 }
 
 #[test]

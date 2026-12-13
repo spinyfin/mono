@@ -538,7 +538,12 @@ pub(super) fn all() -> Vec<Migration> {
                 if !table_has_column(conn, "work_executions", "continuation_admitted")? {
                     conn.execute_batch(
                         "ALTER TABLE work_executions ADD COLUMN continuation_admitted INTEGER NOT NULL DEFAULT 0;
-                         UPDATE work_executions SET continuation_admitted = 1 WHERE started_at IS NOT NULL;",
+                         UPDATE work_executions
+                         SET continuation_admitted = 1
+                         WHERE (started_at IS NOT NULL AND EXISTS (
+                                   SELECT 1 FROM tasks t WHERE t.id = work_executions.work_item_id AND t.status <> 'todo'
+                               ))
+                            OR (owner_started_at IS NOT NULL AND started_at IS NULL);",
                     )?;
                 }
                 Ok(())

@@ -21,17 +21,19 @@ pub struct WorkItemDispatchHold;
 
 /// Shared by queue selection and the transactional claim/start backstops.
 /// Review and administrative runs have their own lifecycle; the single-shot
-/// autostart flag controls implementation/design admission. A started run can
-/// carry admission into crash recovery until a later pause revokes it. Parking
-/// holds every kind.
+/// autostart flag controls automatic implementation/design admission.
+/// `continuation_admitted` carries revocable execution-scoped admission for
+/// explicit starts, progression redispatches, and active-item recovery until a
+/// later pause, Backlog move, or human-driven mark revokes it. Historical
+/// `owner_started_at` provenance is kept separately for supersede checks.
+/// Parking holds every kind.
 pub(crate) fn work_item_admission_sql(execution: &str, task: &str) -> String {
     let parked = parking::parked_task_sql(task);
     format!(
         "({task}.id IS NULL OR (NOT {parked} AND (
             {execution}.kind IN ('pr_review', 'pr_review_guide', 'progression', 'answer_agent', 'automation_triage', 'ci_remediation', 'conflict_resolution')
             OR {task}.autostart = 1
-            OR {execution}.owner_started_at IS NOT NULL
-            OR ({execution}.continuation_admitted = 1 AND {task}.status <> 'todo')
+            OR {execution}.continuation_admitted = 1
         )))"
     )
 }
@@ -44,12 +46,20 @@ pub(crate) fn hold_unadmitted_execution(
     if work_item_admits_execution(conn, execution_id)? {
         return Ok(false);
     }
-    conn.execute(
-        "UPDATE work_executions SET status = 'ready' WHERE id = ?1 AND status = 'claimed'",
+    let updated = conn.execute(
+        "UPDATE work_executions
+         SET status = 'ready',
+             dispatch_wait_reason = CASE WHEN dispatch_wait_reason IN
+                 ('dispatching', 'leasing_workspace', 'preparing_workspace') THEN NULL ELSE dispatch_wait_reason END,
+             dispatch_wait_since = CASE WHEN dispatch_wait_reason IN
+                 ('dispatching', 'leasing_workspace', 'preparing_workspace') THEN NULL ELSE dispatch_wait_since END
+         WHERE id = ?1 AND status = 'claimed'",
         [execution_id],
     )?;
-    let held = query_execution(conn, execution_id).require("execution", execution_id)?;
-    stage_execution_status_changed(pending, &held);
+    if updated > 0 {
+        let held = query_execution(conn, execution_id).require("execution", execution_id)?;
+        stage_execution_status_changed(pending, &held);
+    }
     Ok(true)
 }
 
@@ -77,30 +87,54 @@ pub(crate) fn continuation_admitted_for_recovery(conn: &Connection, execution_id
         .unwrap_or(false))
 }
 
-/// Restore single-shot autostart for a preempted automation victim unless it was paused while running.
-pub(crate) fn rearm_preempted_autostart_if_admitted(
+/// Prior explicit-start stamp columns captured before a forced or board launch
+/// so a refused or rolled-back launch restores the row without leaving a
+/// durable admission grant behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplicitStartStampSnapshot {
+    pub owner_started_at: Option<String>,
+    pub continuation_admitted: bool,
+    pub created_via: Option<String>,
+}
+
+pub(crate) fn snapshot_explicit_start_stamp(
     conn: &Connection,
-    victim_execution_id: &str,
-    work_item_id: &str,
-    actor: &str,
+    execution_id: &str,
+) -> Result<ExplicitStartStampSnapshot> {
+    conn.query_row(
+        "SELECT owner_started_at, continuation_admitted = 1, created_via
+         FROM work_executions WHERE id = ?1",
+        [execution_id],
+        |row| {
+            Ok(ExplicitStartStampSnapshot {
+                owner_started_at: row.get(0)?,
+                continuation_admitted: row.get(1)?,
+                created_via: row.get(2)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| anyhow::anyhow!("execution {execution_id} not found"))
+}
+
+pub(crate) fn restore_explicit_start_stamp(
+    conn: &Connection,
+    execution_id: &str,
+    snapshot: &ExplicitStartStampSnapshot,
 ) -> Result<()> {
-    let victim_admitted = conn
-        .query_row(
-            "SELECT continuation_admitted = 1 FROM work_executions WHERE id = ?1",
-            [victim_execution_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .unwrap_or(false);
-    if victim_admitted {
-        crate::task_status_audit::execute(
-            conn,
-            "preemption_requeue",
-            actor,
-            "UPDATE tasks SET autostart = 1 WHERE id = ?1",
-            [work_item_id],
-        )?;
-    }
+    conn.execute(
+        "UPDATE work_executions
+         SET owner_started_at = ?2,
+             continuation_admitted = ?3,
+             created_via = ?4
+         WHERE id = ?1",
+        params![
+            execution_id,
+            snapshot.owner_started_at,
+            i64::from(snapshot.continuation_admitted),
+            snapshot.created_via,
+        ],
+    )?;
     Ok(())
 }
 
@@ -221,12 +255,62 @@ pub(crate) fn demote_gated_execution(
 }
 
 impl WorkDb {
-    /// Record explicit operator forced-launch intent before claiming `execution_id`.
-    pub fn record_operator_forced_start(&self, execution_id: &str) -> Result<()> {
+    /// Atomically stamp explicit operator forced-launch intent and claim
+    /// `execution_id`. If the claim is rejected, already held, or refused by
+    /// driver allocation, the prior explicit-start columns are restored in the
+    /// same transaction so a refused launch never leaves a durable grant.
+    pub fn claim_execution_for_forced_dispatch(
+        &self,
+        execution_id: &str,
+    ) -> Result<(DispatchClaimOutcome, Option<ExplicitStartStampSnapshot>)> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let snapshot = snapshot_explicit_start_stamp(&tx, execution_id)?;
         crate::dispatch_helpers::stamp_owner_or_board_start(&tx, execution_id)?;
+        let mut pending = PendingEvents::new();
+        match claim_execution_in_tx(&tx, &mut pending, execution_id) {
+            Ok(DispatchClaimOutcome::Won) => {
+                commit_and_publish(tx, pending, self.event_bus())?;
+                Ok((DispatchClaimOutcome::Won, Some(snapshot)))
+            }
+            Ok(outcome) => {
+                restore_explicit_start_stamp(&tx, execution_id, &snapshot)?;
+                commit_and_publish(tx, pending, self.event_bus())?;
+                Ok((outcome, None))
+            }
+            Err(err) if err.downcast_ref::<crate::DriverAllocationRefused>().is_some() => {
+                restore_explicit_start_stamp(&tx, execution_id, &snapshot)?;
+                tx.commit()?;
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Undo a forced-dispatch claim when worker reservation fails after
+    /// [`Self::claim_execution_for_forced_dispatch`] won the claim, restoring
+    /// both `claimed -> ready` and the prior explicit-start columns atomically.
+    pub fn release_forced_dispatch_claim(
+        &self,
+        execution_id: &str,
+        snapshot: &ExplicitStartStampSnapshot,
+    ) -> Result<bool> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE work_executions
+             SET status = 'ready',
+                 dispatch_wait_reason = CASE WHEN dispatch_wait_reason IN
+                     ('dispatching', 'leasing_workspace', 'preparing_workspace') THEN NULL ELSE dispatch_wait_reason END,
+                 dispatch_wait_since = CASE WHEN dispatch_wait_reason IN
+                     ('dispatching', 'leasing_workspace', 'preparing_workspace') THEN NULL ELSE dispatch_wait_since END
+             WHERE id = ?1 AND status = 'claimed'",
+            [execution_id],
+        )?;
+        if updated > 0 {
+            restore_explicit_start_stamp(&tx, execution_id, snapshot)?;
+        }
         tx.commit()?;
-        Ok(())
+        Ok(updated > 0)
     }
 }

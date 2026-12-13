@@ -828,15 +828,16 @@ impl WorkDb {
         if moved_to_backlog {
             crate::dispatch_claim::cancel_pending_for_backlog(tx, pending, id)?;
         }
-        if patch.autostart == Some(false) || moved_to_backlog {
+        if patch.autostart == Some(false) || moved_to_backlog || patch.human_driven == Some(true) {
+            // Revoke execution-level admission on every row of the item
+            // (including running rows that may later be requeued in place),
+            // while keeping historical `owner_started_at` provenance intact.
             tx.execute(
                 "UPDATE work_executions SET continuation_admitted = 0 WHERE work_item_id = ?1",
                 [id],
             )?;
-            // A later pause revokes an earlier queued explicit start. Keep its
-            // provenance, but require a fresh start to admit it again.
             tx.execute(
-                "UPDATE work_executions SET owner_started_at = NULL, explicit_start_queued = 0
+                "UPDATE work_executions SET explicit_start_queued = 0
                  WHERE work_item_id = ?1 AND started_at IS NULL
                    AND status IN ('queued', 'ready', 'waiting_dependency', 'claimed')",
                 [id],

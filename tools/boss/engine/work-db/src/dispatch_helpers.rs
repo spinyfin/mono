@@ -2046,7 +2046,10 @@ pub(crate) fn request_execution_in_tx_as_actor<F: FnOnce(&str) -> bool>(
 /// that start cannot be abandoned as automatic work.
 pub(crate) fn stamp_owner_or_board_start(conn: &Connection, execution_id: &str) -> Result<()> {
     conn.execute(
-        "UPDATE work_executions SET owner_started_at = COALESCE(owner_started_at, ?2) WHERE id = ?1",
+        "UPDATE work_executions
+         SET owner_started_at = COALESCE(owner_started_at, ?2),
+             continuation_admitted = 1
+         WHERE id = ?1",
         params![execution_id, now_string()],
     )?;
     conn.execute(
@@ -2080,13 +2083,24 @@ pub(crate) fn request_execution_in_tx_with_pr_checker<F: FnOnce(&str) -> bool>(
     let work_item_id = input.work_item_id.clone();
     let explicit_start = input.explicit_start;
     let execution = request_execution_in_tx_body(pending, conn, input, is_live, actor, false, pr_checker)?;
-    if explicit_start && actor != boss_protocol::LAST_STATUS_ACTOR_PROGRESSION {
-        // An owner or board start labels only rows with no provenance or a
-        // reconcile stamp. A reused pending row already stamped
-        // `progression:<exec>` keeps that stamp, matching restart_item.
-        // `owner_started_at` still records the human start so supersede
-        // can refuse even while the progression stamp stays.
-        stamp_owner_or_board_start(conn, &execution.id)?;
+    if explicit_start {
+        if actor == boss_protocol::LAST_STATUS_ACTOR_PROGRESSION {
+            // Progression-authorized redispatch grants revocable execution-level
+            // admission in this transaction without recording an owner-start
+            // stamp, preserving progression provenance while letting a later
+            // owner pause revoke admission.
+            conn.execute(
+                "UPDATE work_executions SET continuation_admitted = 1 WHERE id = ?1",
+                [&execution.id],
+            )?;
+        } else {
+            // An owner or board start labels only rows with no provenance or a
+            // reconcile stamp. A reused pending row already stamped
+            // `progression:<exec>` keeps that stamp, matching restart_item.
+            // `owner_started_at` still records the human start so supersede
+            // can refuse even while the progression stamp stays.
+            stamp_owner_or_board_start(conn, &execution.id)?;
+        }
     }
     if restore_review && execution.kind == ExecutionKind::PrReview {
         super::dispatch_review_recovery::restore_review_in(conn, &work_item_id, actor)?;
@@ -2731,10 +2745,14 @@ pub(crate) fn request_execution_in_tx_body<F: FnOnce(&str) -> bool>(
                 stage_execution_terminal(pending, conn, &existing.id, &work_item_id)?;
             }
         } else {
-            if existing.status == ExecutionStatus::Orphaned {
+            if matches!(
+                existing.status,
+                ExecutionStatus::Orphaned
+                    | ExecutionStatus::Failed
+                    | ExecutionStatus::Abandoned
+                    | ExecutionStatus::Cancelled
+            ) {
                 continuation_admitted = super::dispatch_claim::continuation_admitted_for_recovery(conn, &existing.id)?;
-            } else if audit_basis.as_deref() == Some("preemption_requeue") {
-                super::dispatch_claim::rearm_preempted_autostart_if_admitted(conn, &existing.id, &work_item_id, actor)?;
             }
             tracing::info!(
                 work_item_id = %work_item_id,

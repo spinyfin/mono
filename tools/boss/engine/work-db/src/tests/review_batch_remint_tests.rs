@@ -530,7 +530,7 @@ fn refused_board_launch_keeps_the_admitted_batch_with_the_item_in_review() {
     assert!(prepared.claimed);
     assert!(matches!(
         prepared.rollback,
-        Some(BoardExecutionRollback::ReleaseToReady)
+        Some(BoardExecutionRollback::ReleaseToReady { .. })
     ));
     db.rollback_board_execution(&prepared.execution.id, prepared.rollback.unwrap(), "review pool full")
         .unwrap();

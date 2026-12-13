@@ -317,6 +317,13 @@ fn effort_escalation_release_retains_admission_unless_paused_mid_run() {
         .unwrap()
         .unwrap();
     let successor = release.successor_execution.expect("admitted run queues a successor");
+    assert!(
+        !query_task(&db.connect().unwrap(), &_task.id)
+            .unwrap()
+            .unwrap()
+            .autostart,
+        "effort escalation release must carry continuation admission without re-enabling tasks.autostart"
+    );
     assert!(db.list_ready_executions().unwrap().iter().any(|e| e.id == successor.id));
     assert_eq!(
         db.claim_execution_for_dispatch(&successor.id).unwrap(),
@@ -349,5 +356,368 @@ fn backlog_move_on_queued_todo_item_clears_autostart_and_cancels_pending() {
         db.get_execution(&execution.id).unwrap().status,
         ExecutionStatus::Cancelled
     );
+    assert_held(&db, &execution);
+}
+
+#[test]
+fn failed_predecessor_on_active_item_carries_continuation_admission_through_redispatch() {
+    for pause_before_redispatch in [false, true] {
+        let (db, task, execution) = fixture("failed-predecessor-retry");
+        let (_, run) = db
+            .start_execution_run(&execution.id, "worker", "repo", "lease", "ws", "/tmp/ws")
+            .unwrap();
+        assert!(!query_task(&db.connect().unwrap(), &task.id).unwrap().unwrap().autostart);
+        db.finish_execution_run(
+            FinishExecutionRunInput::builder()
+                .execution_id(&execution.id)
+                .run_id(&run.id)
+                .execution_status(ExecutionStatus::Failed)
+                .run_status("failed")
+                .build(),
+        )
+        .unwrap();
+        assert_eq!(
+            query_task(&db.connect().unwrap(), &task.id).unwrap().unwrap().status,
+            TaskStatus::Active
+        );
+        if pause_before_redispatch {
+            db.update_work_item(&task.id, WorkItemPatch::builder().autostart(false).build())
+                .unwrap();
+        }
+        let replacement = db
+            .request_execution_with_live_check(RequestExecutionInput::builder().work_item_id(&task.id).build(), |_| {
+                false
+            })
+            .unwrap();
+        assert_ne!(replacement.id, execution.id);
+        if pause_before_redispatch {
+            assert_held(&db, &replacement);
+        } else {
+            assert!(
+                db.list_ready_executions()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.id == replacement.id)
+            );
+            assert_eq!(
+                db.claim_execution_for_dispatch(&replacement.id).unwrap(),
+                DispatchClaimOutcome::Won
+            );
+            assert_eq!(
+                db.start_execution_run(&replacement.id, "retry-worker", "repo", "lease", "ws", "/tmp/ws")
+                    .unwrap()
+                    .0
+                    .status,
+                ExecutionStatus::Running
+            );
+        }
+    }
+}
+
+#[test]
+fn pause_while_running_revokes_explicit_start_grant_after_in_place_requeue() {
+    let db = WorkDb::open(temp_db_path("pause-running-requeue")).unwrap();
+    let product = create_test_product(&db);
+    let task = create_test_chore_manual(&db, product.id, "Manual explicit start");
+    let execution = db
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(&task.id)
+                .explicit_start(true)
+                .build(),
+        )
+        .unwrap();
+    db.start_execution_run(&execution.id, "worker", "repo", "lease", "ws", "/tmp/ws")
+        .unwrap();
+    db.update_work_item(&task.id, WorkItemPatch::builder().autostart(false).build())
+        .unwrap();
+    let owner_started_at: Option<String> = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT owner_started_at FROM work_executions WHERE id = ?1",
+            [&execution.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        owner_started_at.is_some(),
+        "historical owner_started_at provenance must survive a pause"
+    );
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let wait = crate::DriverAllocationWait {
+        drivers: vec!["claude".to_owned()],
+        until_epoch_s: now - 1,
+        split: None,
+        credentials: false,
+        admission: None,
+        kiro_concurrency: false,
+    };
+    db.defer_provider_launch(&execution.id, &wait).unwrap();
+    assert_eq!(db.get_execution(&execution.id).unwrap().status, ExecutionStatus::Ready);
+    assert_held(&db, &execution);
+}
+
+#[test]
+fn refused_or_rolled_back_forced_and_board_launches_leave_row_held() {
+    let db = WorkDb::open(temp_db_path("refused-forced-and-board")).unwrap();
+    let product = create_test_product(&db);
+    let task = create_test_chore_manual(&db, product.id, "Manual work");
+
+    let owner_started_at = |db: &WorkDb, id: &str| -> Option<String> {
+        db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT owner_started_at FROM work_executions WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+
+    // 1. Forced CLI launch rejected because the item is parked.
+    db.park_work_item_as_actor(&task.id, true, Some("Later"), "human")
+        .unwrap();
+    let execution = create_ready_chore_execution(&db, &task.id);
+    let (outcome, snapshot) = db.claim_execution_for_forced_dispatch(&execution.id).unwrap();
+    assert_eq!(outcome, DispatchClaimOutcome::Rejected);
+    assert!(snapshot.is_none());
+    db.park_work_item_as_actor(&task.id, false, None, "human").unwrap();
+    assert_eq!(owner_started_at(&db, &execution.id), None);
+    assert_held(&db, &execution);
+
+    // 2. Forced CLI launch wins claim, then reservation fails and rolls back.
+    let (outcome, snapshot) = db.claim_execution_for_forced_dispatch(&execution.id).unwrap();
+    assert_eq!(outcome, DispatchClaimOutcome::Won);
+    let snapshot = snapshot.expect("won forced claim must return stamp snapshot");
+    assert!(db.release_forced_dispatch_claim(&execution.id, &snapshot).unwrap());
+    assert_eq!(owner_started_at(&db, &execution.id), None);
+    assert_held(&db, &execution);
+
+    // 3. Board prepare wins claim, then rolls back on refusal.
+    let prepared = db
+        .prepare_board_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(&task.id)
+                .explicit_start(true)
+                .build(),
+            |_| false,
+        )
+        .unwrap();
+    assert!(prepared.claimed);
+    assert_eq!(prepared.execution.id, execution.id);
+    assert!(
+        db.rollback_board_execution(&execution.id, prepared.rollback.unwrap(), "paused")
+            .unwrap()
+    );
+    assert_eq!(owner_started_at(&db, &execution.id), None);
+    assert_held(&db, &execution);
+
+    // 4. Board prepare rejected by a provider hold (`!claimed`) does not leave a stamp.
+    let future = boss_engine_utils::epoch_time::now_epoch_secs() + 3600;
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions
+             SET dispatch_not_before = ?2,
+                 dispatch_not_before_source = ?3
+             WHERE id = ?1",
+            params![
+                execution.id,
+                future.to_string(),
+                boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT,
+            ],
+        )
+        .unwrap();
+    let prepared = db
+        .prepare_board_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(&task.id)
+                .explicit_start(true)
+                .build(),
+            |_| false,
+        )
+        .unwrap();
+    assert!(!prepared.claimed);
+    assert_eq!(prepared.execution.id, execution.id);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions
+             SET dispatch_not_before = NULL, dispatch_not_before_source = NULL
+             WHERE id = ?1",
+            [&execution.id],
+        )
+        .unwrap();
+    assert_eq!(owner_started_at(&db, &execution.id), None);
+    assert_held(&db, &execution);
+
+    // 5. Intentional queue-for-next-slot board path keeps its admission grant.
+    let prepared = db
+        .prepare_board_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(&task.id)
+                .explicit_start(true)
+                .build(),
+            |_| false,
+        )
+        .unwrap();
+    assert!(prepared.claimed);
+    assert_eq!(prepared.execution.id, execution.id);
+    db.queue_board_launch(
+        RequestExecutionInput::builder()
+            .work_item_id(&task.id)
+            .explicit_start(true)
+            .force(true)
+            .build(),
+        &execution.id,
+        boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_EXPLICIT_START_QUEUED,
+    )
+    .unwrap();
+    assert!(owner_started_at(&db, &execution.id).is_some());
+    assert!(db.list_ready_executions().unwrap().iter().any(|e| e.id == execution.id));
+    assert_eq!(
+        db.claim_execution_for_dispatch(&execution.id).unwrap(),
+        DispatchClaimOutcome::Won
+    );
+}
+
+#[test]
+fn preemption_requeue_carries_continuation_without_rearming_autostart() {
+    let (db, task, execution) = fixture("preemption-requeue-continuation");
+    db.start_execution_run(&execution.id, "worker", "repo", "lease", "ws", "/tmp/ws")
+        .unwrap();
+    assert!(!query_task(&db.connect().unwrap(), &task.id).unwrap().unwrap().autostart);
+    // Matches `requeue_preempted_automation`: cancels the running execution
+    // while leaving the work item `active`.
+    db.cancel_running_execution(&execution.id).unwrap();
+    let replacement = db
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(&task.id)
+                .audit_basis("preemption_requeue")
+                .build(),
+        )
+        .unwrap();
+    assert!(
+        !query_task(&db.connect().unwrap(), &task.id).unwrap().unwrap().autostart,
+        "preemption requeue must scope admission to the successor instead of re-enabling tasks.autostart"
+    );
+    assert!(
+        db.list_ready_executions()
+            .unwrap()
+            .iter()
+            .any(|e| e.id == replacement.id)
+    );
+    assert_eq!(
+        db.claim_execution_for_dispatch(&replacement.id).unwrap(),
+        DispatchClaimOutcome::Won
+    );
+
+    // If the task is no longer active (e.g. demoted to Backlog), preemption
+    // requeue must not admit the replacement.
+    let (db_inactive, inactive_task, inactive_exec) = fixture("preemption-requeue-inactive");
+    db_inactive
+        .start_execution_run(&inactive_exec.id, "worker", "repo", "lease", "ws", "/tmp/ws")
+        .unwrap();
+    db_inactive
+        .cancel_execution_with(
+            &inactive_exec.id,
+            CancelExecutionOpts {
+                reason: Some("stopped".into()),
+                queued_only: false,
+                record_failure_reason: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        query_task(&db_inactive.connect().unwrap(), &inactive_task.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::Todo
+    );
+    let inactive_replacement = db_inactive
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(&inactive_task.id)
+                .audit_basis("preemption_requeue")
+                .build(),
+        )
+        .unwrap();
+    assert_held(&db_inactive, &inactive_replacement);
+}
+
+#[tokio::test]
+async fn holding_unadmitted_execution_clears_transient_wait_and_skips_spurious_event() {
+    let (db, task, execution) = fixture("hold-clears-wait-reason");
+    assert_eq!(
+        db.claim_execution_for_dispatch(&execution.id).unwrap(),
+        DispatchClaimOutcome::Won
+    );
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions
+             SET dispatch_wait_reason = 'preparing_workspace', dispatch_wait_since = '100'
+             WHERE id = ?1",
+            [&execution.id],
+        )
+        .unwrap();
+    db.update_work_item(&task.id, WorkItemPatch::builder().autostart(false).build())
+        .unwrap();
+
+    let mut rx = db.event_bus().subscribe(boss_event_bus::TopicFilter::kind(
+        boss_event_bus::EventKind::ExecutionStatusChanged,
+    ));
+    let err = db
+        .start_execution_run(&execution.id, "worker", "repo", "lease", "ws", "/tmp/ws")
+        .unwrap_err();
+    assert!(err.is::<WorkItemDispatchHold>());
+    let held = db.get_execution(&execution.id).unwrap();
+    assert_eq!(held.status, ExecutionStatus::Ready);
+    assert_eq!(held.dispatch_wait_reason, None);
+    assert_eq!(held.dispatch_wait_since, None);
+    let event = tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv())
+        .await
+        .expect("claimed -> ready hold must emit ExecutionStatusChanged")
+        .expect("event bus open");
+    assert!(
+        matches!(
+            event,
+            boss_event_bus::Event::ExecutionStatusChanged { ref execution_id, .. } if execution_id == &execution.id
+        ),
+        "unexpected event: {event:?}"
+    );
+
+    // Repeating claim on the already-ready unadmitted row must not emit a spurious status event.
+    assert_eq!(
+        db.claim_execution_for_dispatch(&execution.id).unwrap(),
+        DispatchClaimOutcome::Rejected
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv())
+            .await
+            .is_err(),
+        "no-op hold on an already-ready row must not emit ExecutionStatusChanged"
+    );
+}
+
+#[test]
+fn marking_human_driven_revokes_existing_admission_markers() {
+    let db = WorkDb::open(temp_db_path("human-driven-revokes")).unwrap();
+    let product = create_test_product(&db);
+    let task = create_test_chore_manual(&db, product.id, "Manual work");
+    let execution = db
+        .request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(&task.id)
+                .explicit_start(true)
+                .build(),
+        )
+        .unwrap();
+    assert!(db.list_ready_executions().unwrap().iter().any(|e| e.id == execution.id));
+    db.update_work_item(&task.id, WorkItemPatch::builder().human_driven(true).build())
+        .unwrap();
     assert_held(&db, &execution);
 }

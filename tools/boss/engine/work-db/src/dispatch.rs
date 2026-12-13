@@ -26,14 +26,20 @@ pub enum BoardExecutionRollback {
     /// example reparked to `waiting_dependency`): cancel if still never-started
     /// and not `claimed` by another dispatch.
     CancelUnclaimedNew,
-    /// A pre-existing `ready` row: release `claimed -> ready`.
-    ReleaseToReady,
+    /// A pre-existing `ready` row: release `claimed -> ready` and restore its
+    /// prior explicit-start stamp.
+    ReleaseToReady {
+        prior_start_stamp: super::dispatch_claim::ExplicitStartStampSnapshot,
+    },
     /// A pre-existing `waiting_dependency` row promoted during preparation:
-    /// restore directly `claimed -> waiting_dependency`.
-    RestoreWaitingDependency,
+    /// restore directly `claimed -> waiting_dependency` and its prior
+    /// explicit-start stamp.
+    RestoreWaitingDependency {
+        prior_start_stamp: super::dispatch_claim::ExplicitStartStampSnapshot,
+    },
     /// A pre-existing stale `ci_remediation` row requeued in place during
-    /// preparation: restore its prior status and workspace fields directly
-    /// while still `claimed`.
+    /// preparation: restore its prior status, workspace fields, and
+    /// explicit-start stamp directly while still `claimed`.
     RestoreStaleCiRemediation {
         status: ExecutionStatus,
         cube_lease_id: Option<String>,
@@ -44,6 +50,7 @@ pub enum BoardExecutionRollback {
         pre_start_failure_count: i64,
         dispatch_not_before: Option<String>,
         last_error: Option<String>,
+        prior_start_stamp: super::dispatch_claim::ExplicitStartStampSnapshot,
     },
 }
 
@@ -187,6 +194,7 @@ impl WorkDb {
                 true,
                 self.pr_state_checker.as_ref(),
             )?;
+            let prior_start_stamp = super::dispatch_claim::snapshot_explicit_start_stamp(tx, &execution.id)?;
             // Keep a reused progression stamp: the redispatch bound and churn
             // guard count by it. Overwrite only unattributed or reconcile rows.
             // Record the board start so supersede can see it on that stamp.
@@ -207,12 +215,24 @@ impl WorkDb {
             } else {
                 false
             };
+            let is_live_status = matches!(
+                execution.status,
+                ExecutionStatus::Claimed | ExecutionStatus::Running | ExecutionStatus::WaitingHuman
+            );
+            if !claimed && !is_live_status {
+                // Refused claim (parked item, provider hold, gating prereq,
+                // driver allocation refusal): never leave an explicit-start
+                // grant behind on an unclaimed row.
+                super::dispatch_claim::restore_explicit_start_stamp(tx, &execution.id, &prior_start_stamp)?;
+            }
             let is_new = prior_governing.as_ref().map(|prior| prior.id.as_str()) != Some(execution.id.as_str());
             let rollback = if claimed {
                 match prior_governing {
                     Some(prior) if prior.id == execution.id => match prior.status {
-                        ExecutionStatus::WaitingDependency => Some(BoardExecutionRollback::RestoreWaitingDependency),
-                        ExecutionStatus::Ready => Some(BoardExecutionRollback::ReleaseToReady),
+                        ExecutionStatus::WaitingDependency => {
+                            Some(BoardExecutionRollback::RestoreWaitingDependency { prior_start_stamp })
+                        }
+                        ExecutionStatus::Ready => Some(BoardExecutionRollback::ReleaseToReady { prior_start_stamp }),
                         status if prior.kind == ExecutionKind::CiRemediation && !status.is_pre_run() => {
                             Some(BoardExecutionRollback::RestoreStaleCiRemediation {
                                 status,
@@ -224,9 +244,10 @@ impl WorkDb {
                                 pre_start_failure_count: prior.pre_start_failure_count,
                                 dispatch_not_before: prior.dispatch_not_before,
                                 last_error: prior.last_error,
+                                prior_start_stamp,
                             })
                         }
-                        _ => Some(BoardExecutionRollback::ReleaseToReady),
+                        _ => Some(BoardExecutionRollback::ReleaseToReady { prior_start_stamp }),
                     },
                     _ => Some(BoardExecutionRollback::CancelNew),
                 }
@@ -295,7 +316,7 @@ impl WorkDb {
                     },
                 )?;
             }
-            BoardExecutionRollback::ReleaseToReady => {
+            BoardExecutionRollback::ReleaseToReady { prior_start_stamp } => {
                 tx.execute(
                     "UPDATE work_executions SET status = 'ready',
                          dispatch_wait_reason = CASE WHEN dispatch_wait_reason IN
@@ -305,8 +326,9 @@ impl WorkDb {
                      WHERE id = ?1 AND status = 'claimed'",
                     [execution_id],
                 )?;
+                super::dispatch_claim::restore_explicit_start_stamp(&tx, execution_id, &prior_start_stamp)?;
             }
-            BoardExecutionRollback::RestoreWaitingDependency => {
+            BoardExecutionRollback::RestoreWaitingDependency { prior_start_stamp } => {
                 tx.execute(
                     "UPDATE work_executions
                      SET status = 'waiting_dependency',
@@ -315,6 +337,7 @@ impl WorkDb {
                      WHERE id = ?1 AND status = 'claimed'",
                     [execution_id],
                 )?;
+                super::dispatch_claim::restore_explicit_start_stamp(&tx, execution_id, &prior_start_stamp)?;
                 if let Some(restored) = query_execution(&tx, execution_id)? {
                     stage_execution_status_changed(&mut pending, &restored);
                 }
@@ -329,6 +352,7 @@ impl WorkDb {
                 pre_start_failure_count,
                 dispatch_not_before,
                 last_error,
+                prior_start_stamp,
             } => {
                 tx.execute(
                     "UPDATE work_executions
@@ -357,6 +381,7 @@ impl WorkDb {
                         last_error,
                     ],
                 )?;
+                super::dispatch_claim::restore_explicit_start_stamp(&tx, execution_id, &prior_start_stamp)?;
                 if let Some(restored) = query_execution(&tx, execution_id)? {
                     stage_execution_status_changed(&mut pending, &restored);
                 }

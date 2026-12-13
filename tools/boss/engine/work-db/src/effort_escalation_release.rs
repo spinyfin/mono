@@ -136,13 +136,6 @@ impl WorkDb {
             && !super::parking::is_parked(&tx, &task.id)?
             && super::deps::gating_prereqs_for(&tx, &task.id)?.is_empty()
         {
-            crate::task_status_audit::execute(
-                &tx,
-                "effort_escalation_release",
-                boss_protocol::LAST_STATUS_ACTOR_ENGINE,
-                "UPDATE tasks SET autostart = 1 WHERE id = ?1",
-                [&task.id],
-            )?;
             let prefer_is_soft = preferred_workspace_id.is_some() || existing.prefer_is_soft;
             let allow_dirty = preferred_workspace_id.is_some() || existing.allow_dirty;
             // Canonical insert: also records the driver allocation decision.
@@ -163,6 +156,7 @@ impl WorkDb {
             tx.execute(
                 "UPDATE work_executions
                  SET transient_failure_count = ?2,
+                     continuation_admitted = 1,
                      owner_task_id = (SELECT owner_task_id FROM work_executions WHERE id = ?3)
                  WHERE id = ?1",
                 params![inserted.id, existing.transient_failure_count, execution_id],
