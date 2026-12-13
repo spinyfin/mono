@@ -874,6 +874,107 @@ async fn exhausted_ci_retry_grant_failure_does_not_record_merge_request() {
     );
 }
 
+/// When `grant_ci_fix_attempt` crosses a second boundary between inserting the
+/// `ci_remediations` row and returning (e.g. while gathering CI logs), the
+/// standing merge request recorded on success must still credit the granted
+/// attempt as pending and credit the head it later pushes.
+#[tokio::test]
+async fn exhausted_ci_retry_grant_credits_attempt_created_before_grant_returns() {
+    let server = MockServer::start().await;
+    let pr_url = "https://github.com/spinyfin/mono/pull/4032";
+    let direct_executor = Arc::new(FakeDirectMergeExecutor::returning("head-old"));
+    let cube = RebaseCube::clean_pushed();
+    let probe = ScriptedMergeProbe::new(failing_probe(pr_url, "head-old", "BLOCKED"), false);
+    let (state, _temp) = test_server(
+        trunk_client_for(server.uri()),
+        direct_executor.clone(),
+        cube.clone(),
+        probe.clone(),
+    );
+    let (_product_id, chore_id) =
+        seed_ci_blocked_chore(&state.work_db, "ci-exhausted-grant-clock", pr_url, true, false);
+    // Simulate `grant_ci_fix_attempt` taking multiple seconds after inserting
+    // the `ci_remediations` row before returning to record the merge intent.
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER test_backdate_granted_ci_attempt
+             AFTER INSERT ON ci_remediations
+             BEGIN
+                 UPDATE ci_remediations
+                    SET created_at = CAST(CAST(NEW.created_at AS INTEGER) - 5 AS TEXT)
+                  WHERE id = NEW.id;
+             END;",
+        )
+        .unwrap();
+    let sink = make_session_sink();
+
+    handle_merge_when_ready(
+        dispatch_ctx(&state, &sink),
+        FrontendRequest::MergeWhenReady {
+            work_item_id: chore_id.clone(),
+            confirmed_revisions: vec![],
+        },
+    )
+    .await;
+
+    let envelope = tokio::time::timeout(Duration::from_secs(5), sink.next())
+        .await
+        .unwrap()
+        .expect("expected accepted retry");
+    match envelope.payload {
+        FrontendEvent::MergeWhenReadyAccepted { action, .. } => {
+            assert_eq!(action, "merge_requested");
+        }
+        other => panic!("expected MergeWhenReadyAccepted, got {other:?}"),
+    }
+
+    let attempts = state
+        .work_db
+        .list_ci_remediations(None, &[], Some(&chore_id), None)
+        .unwrap();
+    let granted = attempts.first().expect("granted CI remediation must exist");
+    let now_after_return = boss_engine_utils::epoch_time::now_epoch_secs();
+    assert!(
+        granted.created_at.parse::<i64>().unwrap() < now_after_return,
+        "test setup must place attempt.created_at ({}) earlier than grant return ({now_after_return})",
+        granted.created_at
+    );
+
+    let active_intent = state
+        .work_db
+        .active_merge_intent(&chore_id, pr_url)
+        .unwrap()
+        .expect("standing merge request must be recorded after grant succeeds");
+    assert!(
+        state.work_db.merge_intent_repair_pending(&active_intent).unwrap(),
+        "granted CI-fix attempt created before grant returned must count as pending repair"
+    );
+
+    // Once the granted attempt pushes a fix head, the standing request must credit it.
+    let finished_at = now_after_return.to_string();
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE ci_remediations
+                SET status = 'succeeded', head_sha_after = 'head-fixed', finished_at = ?2
+              WHERE id = ?1",
+            rusqlite::params![granted.id, finished_at],
+        )
+        .unwrap();
+    assert!(
+        state
+            .work_db
+            .merge_intent_repaired_head(&active_intent, "head-fixed")
+            .unwrap(),
+        "pushed head from granted CI-fix attempt must be credited to the standing merge request"
+    );
+}
+
 /// (d) Rebased head still red → returns to existing CI-failure handling with
 /// visible reason `"rebased onto main; CI still failing"`, disarms auto-merge,
 /// does not merge, and does not loop rebases. Also verifies stale probes for the

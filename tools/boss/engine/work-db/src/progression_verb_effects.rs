@@ -411,99 +411,120 @@ fn stalled_linked_revision(conn: &Connection, revision_task_id: Option<&str>) ->
     }))
 }
 
+struct RestartRemediationCandidate {
+    attempt_id: String,
+    pr_url: String,
+    revision: Task,
+    label: &'static str,
+}
+
 fn latest_failed_ci_remediation(conn: &Connection, work_item_id: &str) -> Result<Option<CiRemediation>> {
-    let id: Option<String> = conn
+    let newest: Option<(String, String)> = conn
         .query_row(
-            "SELECT id FROM ci_remediations
-              WHERE work_item_id = ?1 AND status = 'failed'
-              ORDER BY created_at DESC, id DESC
+            "SELECT id, status FROM ci_remediations
+              WHERE work_item_id = ?1
+                AND NOT EXISTS (
+                    SELECT 1 FROM ci_remediations
+                     WHERE work_item_id = ?1
+                       AND status IN ('pending', 'running')
+                )
+              ORDER BY CAST(created_at AS INTEGER) DESC, id DESC
               LIMIT 1",
             [work_item_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    match id {
-        Some(id) => crate::mappers::query_ci_remediation(conn, &id),
-        None => Ok(None),
+    match newest {
+        Some((id, status)) if status == "failed" => crate::mappers::query_ci_remediation(conn, &id),
+        _ => Ok(None),
     }
 }
 
 fn latest_failed_conflict_resolution(conn: &Connection, work_item_id: &str) -> Result<Option<ConflictResolution>> {
-    let id: Option<String> = conn
+    let newest: Option<(String, String, Option<String>)> = conn
         .query_row(
-            "SELECT id FROM conflict_resolutions
+            "SELECT id, status, failure_reason FROM conflict_resolutions
               WHERE work_item_id = ?1
-                AND status = 'failed'
-                AND failure_reason LIKE ?2 || '%'
-                AND event_source NOT IN ('speculative_predicted', ?3)
-              ORDER BY created_at DESC, id DESC
+                AND event_source NOT IN ('speculative_predicted', ?2)
+                AND NOT EXISTS (
+                    SELECT 1 FROM conflict_resolutions
+                     WHERE work_item_id = ?1
+                       AND status IN ('pending', 'running')
+                       AND event_source NOT IN ('speculative_predicted', ?2)
+                )
+              ORDER BY CAST(created_at AS INTEGER) DESC, id DESC
               LIMIT 1",
-            params![
-                work_item_id,
-                crate::remediation_state::CONFLICT_AGENT_REVISION_FAILED_PREFIX,
-                crate::CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE,
-            ],
-            |row| row.get(0),
+            params![work_item_id, crate::CONFLICT_EVENT_SOURCE_CI_MERGE_REBASE],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    match id {
-        Some(id) => crate::mappers::query_conflict_resolution(conn, &id),
-        None => Ok(None),
+    match newest {
+        Some((id, status, failure_reason))
+            if status == "failed"
+                && failure_reason.as_deref().is_some_and(|r| {
+                    r.starts_with(crate::remediation_state::CONFLICT_AGENT_REVISION_FAILED_PREFIX)
+                }) =>
+        {
+            crate::mappers::query_conflict_resolution(conn, &id)
+        }
+        _ => Ok(None),
     }
 }
 
-fn restart_in_review_ci_remediation_revision(
+fn select_stalled_remediation_candidate<T>(
+    conn: &Connection,
+    active_attempts: &[T],
+    label: &'static str,
+    latest_failed: impl FnOnce() -> Result<Option<T>>,
+    fields: impl Fn(&T) -> (&str, &str, Option<&str>),
+) -> Result<Option<RestartRemediationCandidate>> {
+    for attempt in active_attempts {
+        let (attempt_id, pr_url, rev_id) = fields(attempt);
+        if let Some(revision) = stalled_linked_revision(conn, rev_id)? {
+            return Ok(Some(RestartRemediationCandidate {
+                attempt_id: attempt_id.to_owned(),
+                pr_url: pr_url.to_owned(),
+                revision,
+                label,
+            }));
+        }
+    }
+    if active_attempts.is_empty()
+        && let Some(failed) = latest_failed()?
+    {
+        let (attempt_id, pr_url, rev_id) = fields(&failed);
+        if let Some(revision) = stalled_linked_revision(conn, rev_id)? {
+            return Ok(Some(RestartRemediationCandidate {
+                attempt_id: attempt_id.to_owned(),
+                pr_url: pr_url.to_owned(),
+                revision,
+                label,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+fn dispatch_remediation_revision_restart(
     conn: &Connection,
     pending: &mut PendingEvents,
     item: &Task,
+    candidate: RestartRemediationCandidate,
     opts: &RestartOpts<'_>,
     pr_checker: &dyn PrStateChecker,
     verb: ProposalKind,
 ) -> VerbResult<WorkExecution> {
-    let attempts = crate::blocking::active_ci_remediations_in_tx(conn, &item.id)?;
-    let mut candidate = None;
-    for attempt in &attempts {
-        if let Some(revision) = stalled_linked_revision(conn, attempt.revision_task_id.as_deref())? {
-            candidate = Some((attempt, revision));
-            break;
-        }
-    }
-    let failed = if candidate.is_none() {
-        latest_failed_ci_remediation(conn, &item.id)?
-    } else {
-        None
-    };
-    let Some((attempt, revision)) = (if let Some(found) = candidate {
-        Some(found)
-    } else if let Some(attempt) = failed.as_ref() {
-        stalled_linked_revision(conn, attempt.revision_task_id.as_deref())?.map(|revision| (attempt, revision))
-    } else {
-        None
-    }) else {
-        let message = if let Some(newest) = attempts.first() {
-            format!(
-                "{} has active CI remediation {} with no stalled CI-fix revision to restart; \
-                 restarting PR review will not reconcile CI failure",
-                item.id, newest.id
-            )
-        } else {
-            format!(
-                "{} is in review with failing CI and no stalled CI-fix revision to restart; \
-                 restarting PR review will not reconcile CI failure",
-                item.id
-            )
-        };
-        return Err(ProgressionVerbRefusal::Precondition {
-            verb: verb.to_string(),
-            message,
-        }
-        .into());
-    };
+    let RestartRemediationCandidate {
+        attempt_id,
+        pr_url: attempt_pr_url,
+        revision,
+        label,
+    } = candidate;
     refuse_restart_holds(conn, &revision, verb)?;
     if work_item_is_human_driven(conn, &revision.id)? || parking::unpark_first_refusal(conn, &revision.id)?.is_some() {
         return Err(ProgressionVerbRefusal::Precondition {
             verb: verb.to_string(),
-            message: format!("CI-fix revision {} is human-driven or parked", revision.id),
+            message: format!("{label} revision {} is human-driven or parked", revision.id),
         }
         .into());
     }
@@ -511,11 +532,11 @@ fn restart_in_review_ci_remediation_revision(
         .pr_url
         .as_deref()
         .filter(|url| !url.is_empty())
-        .unwrap_or(attempt.pr_url.as_str());
+        .unwrap_or(attempt_pr_url.as_str());
     if pr_url.is_empty() {
         return Err(ProgressionVerbRefusal::Precondition {
             verb: verb.to_string(),
-            message: format!("{} has no open PR for CI remediation {}", item.id, attempt.id),
+            message: format!("{} has no open PR for {label} attempt {attempt_id}", item.id),
         }
         .into());
     }
@@ -554,6 +575,45 @@ fn restart_in_review_ci_remediation_revision(
     stamp_progression_actor(conn, &revision.id)?;
     stage_task_board_change(pending, conn, &revision.id)?;
     Ok(execution)
+}
+
+fn restart_in_review_ci_remediation_revision(
+    conn: &Connection,
+    pending: &mut PendingEvents,
+    item: &Task,
+    opts: &RestartOpts<'_>,
+    pr_checker: &dyn PrStateChecker,
+    verb: ProposalKind,
+) -> VerbResult<WorkExecution> {
+    let attempts = crate::blocking::active_ci_remediations_in_tx(conn, &item.id)?;
+    let Some(candidate) = select_stalled_remediation_candidate(
+        conn,
+        &attempts,
+        "CI-fix",
+        || latest_failed_ci_remediation(conn, &item.id),
+        |a| (a.id.as_str(), a.pr_url.as_str(), a.revision_task_id.as_deref()),
+    )?
+    else {
+        let message = if let Some(newest) = attempts.first() {
+            format!(
+                "{} has active CI remediation {} with no stalled CI-fix revision to restart; \
+                 restarting PR review will not reconcile CI failure",
+                item.id, newest.id
+            )
+        } else {
+            format!(
+                "{} is in review with failing CI and no stalled CI-fix revision to restart; \
+                 restarting PR review will not reconcile CI failure",
+                item.id
+            )
+        };
+        return Err(ProgressionVerbRefusal::Precondition {
+            verb: verb.to_string(),
+            message,
+        }
+        .into());
+    };
+    dispatch_remediation_revision_restart(conn, pending, item, candidate, opts, pr_checker, verb)
 }
 
 enum RestartRemediationBinding {
@@ -785,7 +845,7 @@ fn restart_in_review_conflict_remediation_revision(
           WHERE work_item_id = ?1
             AND status IN ('pending', 'running')
             AND event_source NOT IN ('speculative_predicted', ?2)
-          ORDER BY created_at DESC, id DESC",
+          ORDER BY CAST(created_at AS INTEGER) DESC, id DESC",
         crate::mappers::CONFLICT_RESOLUTION_COLUMNS
     ))?;
     let attempts: Vec<ConflictResolution> = stmt
@@ -795,82 +855,17 @@ fn restart_in_review_conflict_remediation_revision(
         )?
         .collect::<rusqlite::Result<_>>()?;
     drop(stmt);
-    let mut candidate = None;
-    for attempt in &attempts {
-        if let Some(revision) = stalled_linked_revision(conn, attempt.revision_task_id.as_deref())? {
-            candidate = Some((attempt, revision));
-            break;
-        }
-    }
-    let failed = if candidate.is_none() {
-        latest_failed_conflict_resolution(conn, &item.id)?
-    } else {
-        None
-    };
-    let Some((attempt, revision)) = (if let Some(found) = candidate {
-        Some(found)
-    } else if let Some(attempt) = failed.as_ref() {
-        stalled_linked_revision(conn, attempt.revision_task_id.as_deref())?.map(|revision| (attempt, revision))
-    } else {
-        None
-    }) else {
+    let Some(candidate) = select_stalled_remediation_candidate(
+        conn,
+        &attempts,
+        "conflict-fix",
+        || latest_failed_conflict_resolution(conn, &item.id),
+        |a| (a.id.as_str(), a.pr_url.as_str(), a.revision_task_id.as_deref()),
+    )?
+    else {
         return Ok(None);
     };
-    refuse_restart_holds(conn, &revision, verb)?;
-    if work_item_is_human_driven(conn, &revision.id)? || parking::unpark_first_refusal(conn, &revision.id)?.is_some() {
-        return Err(ProgressionVerbRefusal::Precondition {
-            verb: verb.to_string(),
-            message: format!("conflict-fix revision {} is human-driven or parked", revision.id),
-        }
-        .into());
-    }
-    let pr_url = item
-        .pr_url
-        .as_deref()
-        .filter(|url| !url.is_empty())
-        .unwrap_or(attempt.pr_url.as_str());
-    if pr_url.is_empty() {
-        return Err(ProgressionVerbRefusal::Precondition {
-            verb: verb.to_string(),
-            message: format!("{} has no open PR for conflict resolution {}", item.id, attempt.id),
-        }
-        .into());
-    }
-    match via_engine_path(verb, pr_checker.check(pr_url))? {
-        PrOpenState::Open => {}
-        PrOpenState::ClosedUnmerged => {
-            return Err(ProgressionVerbRefusal::PrNotOpen {
-                detail: format!("PR {pr_url} is closed (not merged)"),
-            }
-            .into());
-        }
-        PrOpenState::Merged => {
-            return Err(ProgressionVerbRefusal::PrNotOpen {
-                detail: format!("PR {pr_url} is already merged"),
-            }
-            .into());
-        }
-    }
-    if let Some((execution_id, addendum)) = opts.brief_addendum {
-        append_progression_note(conn, &revision, execution_id, addendum, verb)?;
-    }
-    let execution = via_engine_path(
-        verb,
-        crate::dispatch_helpers::request_execution_in_tx_with_pr_checker(
-            pending,
-            conn,
-            RequestExecutionInput::builder()
-                .work_item_id(revision.id.clone())
-                .explicit_start(true)
-                .build(),
-            |_| true,
-            PROGRESSION,
-            pr_checker,
-        ),
-    )?;
-    stamp_progression_actor(conn, &revision.id)?;
-    stage_task_board_change(pending, conn, &revision.id)?;
-    Ok(Some(execution))
+    dispatch_remediation_revision_restart(conn, pending, item, candidate, opts, pr_checker, verb).map(Some)
 }
 
 pub(super) fn redispatch(

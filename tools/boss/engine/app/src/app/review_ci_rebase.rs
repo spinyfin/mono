@@ -273,6 +273,7 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                     head_sha: probe.head_ref_oid.clone(),
                     head_ref_name: probe.head_ref_name.clone(),
                 };
+                let requested_at = boss_engine_utils::epoch_time::now_epoch_secs().to_string();
                 match boss_engine_merge_poller::ci_watch::grant_ci_fix_attempt(
                     &work_db,
                     publisher.as_ref(),
@@ -281,9 +282,33 @@ pub(super) async fn handle_ci_failure_merge_rebase(ctx: CiFailureMergeRebaseCont
                 )
                 .await
                 {
-                    Ok(_granted) => {
-                        let intent_recorded =
-                            remember_merge_request(&work_db, &work_item_id, &pr_url, probe.head_ref_oid.as_deref());
+                    Ok(granted) => {
+                        let requested_at = match (
+                            requested_at.parse::<i64>().ok(),
+                            granted.attempt.created_at.parse::<i64>().ok(),
+                        ) {
+                            (Some(captured), Some(attempt_ts)) if attempt_ts < captured => {
+                                granted.attempt.created_at.as_str()
+                            }
+                            _ => requested_at.as_str(),
+                        };
+                        let intent_recorded = match work_db.record_merge_intent_at(
+                            &work_item_id,
+                            &pr_url,
+                            probe.head_ref_oid.as_deref(),
+                            requested_at,
+                        ) {
+                            Ok(_) => true,
+                            Err(err) => {
+                                tracing::warn!(
+                                    %work_item_id,
+                                    %pr_url,
+                                    ?err,
+                                    "merge_when_ready: could not record the standing merge request"
+                                );
+                                false
+                            }
+                        };
                         let kept = intent_recorded
                             && work_db
                                 .attach_confirmed_merge_revisions(&work_item_id, &pr_url, &confirmation)

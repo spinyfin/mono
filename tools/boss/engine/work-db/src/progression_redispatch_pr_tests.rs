@@ -658,3 +658,185 @@ fn in_review_conflict_remediation_redispatch_restarts_after_failed_attempt() {
     assert!(row.failure_reason.is_none());
     assert!(row.head_sha_after.is_none());
 }
+
+#[test]
+fn in_review_ci_remediation_redispatch_does_not_revive_superseded_failed_attempt() {
+    // 1. Newer pending attempt with no revision yet must prevent reviving the older failed attempt.
+    {
+        let fx = fx();
+        let s = seed_stalled_merge_queue_remediation(&fx);
+        fx.sql(&format!(
+            "UPDATE ci_remediations
+                SET status = 'failed',
+                    failure_reason = 'execution_failed',
+                    finished_at = CAST(created_at AS INTEGER) + 1
+              WHERE id = '{}'",
+            s.attempt_id
+        ));
+        let newer = fx
+            .db
+            .insert_ci_remediation(CiRemediationInsertInput {
+                product_id: fx.product.clone(),
+                work_item_id: s.parent.clone(),
+                pr_url: fx.task(&s.parent).pr_url.unwrap(),
+                pr_number: 4756,
+                head_branch: "feature".into(),
+                head_sha_at_trigger: "head-2".into(),
+                attempt_kind: "fix".into(),
+                consumes_budget: 1,
+                failed_checks: "[]".into(),
+                failure_kind: "pr_branch_ci".into(),
+                before_commit_sha: None,
+            })
+            .unwrap()
+            .unwrap();
+        fx.sql(&format!(
+            "UPDATE ci_remediations
+                SET created_at = CAST((SELECT CAST(created_at AS INTEGER) + 10 FROM ci_remediations WHERE id = '{}') AS TEXT)
+              WHERE id = '{}'",
+            s.attempt_id, newer.id
+        ));
+        let run = fx.run(&s.parent, FINGERPRINT, "S6_ci_failure");
+        let err = fx.refused(&run, ProposalKind::Redispatch, json!({}));
+        assert!(
+            err.contains(&newer.id),
+            "expected refusal naming newer active attempt: {err}"
+        );
+        assert_eq!(
+            fx.db.get_ci_remediation(&s.attempt_id).unwrap().unwrap().status,
+            "failed",
+            "old failed CI attempt must not be reopened when a newer active attempt exists"
+        );
+    }
+
+    // 2. Newer succeeded attempt must also prevent reviving the older failed attempt.
+    {
+        let fx = fx();
+        let s = seed_stalled_merge_queue_remediation(&fx);
+        fx.sql(&format!(
+            "UPDATE ci_remediations
+                SET status = 'failed',
+                    failure_reason = 'execution_failed',
+                    finished_at = CAST(created_at AS INTEGER) + 1
+              WHERE id = '{}'",
+            s.attempt_id
+        ));
+        let newer = fx
+            .db
+            .insert_ci_remediation(CiRemediationInsertInput {
+                product_id: fx.product.clone(),
+                work_item_id: s.parent.clone(),
+                pr_url: fx.task(&s.parent).pr_url.unwrap(),
+                pr_number: 4756,
+                head_branch: "feature".into(),
+                head_sha_at_trigger: "head-2".into(),
+                attempt_kind: "fix".into(),
+                consumes_budget: 1,
+                failed_checks: "[]".into(),
+                failure_kind: "pr_branch_ci".into(),
+                before_commit_sha: None,
+            })
+            .unwrap()
+            .unwrap();
+        fx.sql(&format!(
+            "UPDATE ci_remediations
+                SET status = 'succeeded',
+                    created_at = CAST((SELECT CAST(created_at AS INTEGER) + 10 FROM ci_remediations WHERE id = '{}') AS TEXT),
+                    finished_at = CAST((SELECT CAST(created_at AS INTEGER) + 15 FROM ci_remediations WHERE id = '{}') AS TEXT)
+              WHERE id = '{}'",
+            s.attempt_id, s.attempt_id, newer.id
+        ));
+        let run = fx.run(&s.parent, FINGERPRINT, "S6_ci_failure");
+        let err = fx.refused(&run, ProposalKind::Redispatch, json!({}));
+        assert!(
+            err.contains("no stalled CI-fix revision to restart"),
+            "expected refusal when newer succeeded attempt supersedes failed attempt: {err}"
+        );
+        assert_eq!(
+            fx.db.get_ci_remediation(&s.attempt_id).unwrap().unwrap().status,
+            "failed",
+            "old failed CI attempt must not be reopened when a newer attempt succeeded"
+        );
+    }
+}
+
+#[test]
+fn in_review_conflict_remediation_redispatch_does_not_revive_superseded_failed_attempt() {
+    for newer_status in ["pending", "succeeded"] {
+        let fx = fx();
+        let parent = fx.pr_item("Conflicting in-review PR", "success");
+        let pr_url = fx.task(&parent).pr_url.expect("pr_item binds a PR");
+        fx.sql(&format!(
+            "UPDATE tasks SET pr_mergeable_state = 'CONFLICTING' WHERE id = '{parent}'"
+        ));
+        let old_attempt = fx
+            .db
+            .insert_conflict_resolution(ConflictResolutionInsertInput {
+                product_id: fx.product.clone(),
+                work_item_id: parent.clone(),
+                pr_url: pr_url.clone(),
+                pr_number: 4756,
+                head_branch: "feature".into(),
+                base_branch: "main".into(),
+                base_sha_at_trigger: Some("base-1".into()),
+                head_sha_before: Some("head-approved".into()),
+            })
+            .unwrap()
+            .unwrap();
+        let old_revision = fx.revision_of(&parent, "Resolve merge conflict with main", "todo");
+        fx.sql(&format!(
+            "UPDATE tasks SET created_via = 'merge-conflict:{attempt}', autostart = 0 WHERE id = '{old_revision}';
+             UPDATE conflict_resolutions
+                SET revision_task_id = '{old_revision}',
+                    status = 'failed',
+                    failure_reason = 'agent_revision_failed:execution_failed',
+                    finished_at = CAST(created_at AS INTEGER) + 1
+              WHERE id = '{attempt}'",
+            attempt = old_attempt.id
+        ));
+        fx.db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&old_revision)
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .status(ExecutionStatus::Cancelled)
+                    .build(),
+            )
+            .unwrap();
+
+        let newer = fx
+            .db
+            .insert_conflict_resolution(ConflictResolutionInsertInput {
+                product_id: fx.product.clone(),
+                work_item_id: parent.clone(),
+                pr_url: pr_url.clone(),
+                pr_number: 4756,
+                head_branch: "feature".into(),
+                base_branch: "main".into(),
+                base_sha_at_trigger: Some("base-2".into()),
+                head_sha_before: Some("head-2".into()),
+            })
+            .unwrap()
+            .unwrap();
+        fx.sql(&format!(
+            "UPDATE conflict_resolutions
+                SET status = '{newer_status}',
+                    created_at = CAST((SELECT CAST(created_at AS INTEGER) + 10 FROM conflict_resolutions WHERE id = '{}') AS TEXT)
+              WHERE id = '{}'",
+            old_attempt.id, newer.id
+        ));
+
+        let run = fx.run(&parent, FINGERPRINT, "S5_merge_conflict");
+        let exec_id = fx.applied(&run, ProposalKind::Redispatch, json!({}));
+        let exec = fx.db.get_execution(&exec_id).unwrap();
+        assert_ne!(
+            exec.work_item_id, old_revision,
+            "old failed conflict revision must not be restarted when a newer {newer_status} attempt exists"
+        );
+        assert_eq!(
+            fx.db.get_conflict_resolution(&old_attempt.id).unwrap().unwrap().status,
+            "failed",
+            "old failed conflict attempt must remain failed when a newer {newer_status} attempt exists"
+        );
+    }
+}
