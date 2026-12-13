@@ -982,7 +982,7 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
                 badge_label: "Merge blocked".to_owned(),
                 tooltip: format!("{detail}\n{next_step}"),
                 status_line: detail,
-                next_actor: Some(MERGE_NEXT_ACTOR_HUMAN.to_owned()),
+                next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
                 next_step: Some(next_step),
                 popover_title: None,
             });

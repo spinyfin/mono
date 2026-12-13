@@ -1378,7 +1378,7 @@ fn skipped_noop_review_baseline_never_suppresses_current_head_repair_review() {
         ],
         detail: "Compare retry admission before and after the conflict fix.".into(),
     };
-    db.end_merge_intent_after_structured_review(&request.id, "repaired999", &review)
+    db.hold_merge_intent_after_structured_review(&request.id, "repaired999", &review)
         .unwrap();
 
     let tree = db.get_work_tree(&product.id).unwrap();
