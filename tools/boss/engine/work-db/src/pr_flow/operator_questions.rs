@@ -76,9 +76,43 @@ pub(crate) fn migrate_operator_questions(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Newest open worker question, then an open candidate Raise, then history.
-pub(crate) const SELECT_OPEN_QUESTION_BY_ITEM_ORDER_SQL: &str =
-    "(status = 'open') DESC, (COALESCE(question_kind, 'worker') = 'worker') DESC, created_at DESC, id DESC";
+/// Priority order for open operator questions on one work item: worker cards
+/// first, then candidate Raise cards, then origin-gap decisions. Shared
+/// between `open_operator_questions` (as indexed point lookups, avoiding a
+/// temp B-tree sort on board reads) and task-id lookups
+/// (`select_open_question_by_item_order_sql`).
+pub(crate) const OPEN_QUESTION_KIND_PRIORITY: &[&str] = &["worker", "candidate_review", "origin_gap"];
+
+/// `WHERE` predicate for `open_operator_questions` derived from
+/// [`OPEN_QUESTION_KIND_PRIORITY`] using indexed `COALESCE` point lookups so
+/// board lane reads never sort in SQLite.
+pub(crate) fn open_operator_questions_priority_filter_sql() -> String {
+    let lookups: Vec<String> = OPEN_QUESTION_KIND_PRIORITY
+        .iter()
+        .map(|kind| {
+            format!(
+                "(SELECT id FROM operator_questions \
+                  WHERE work_item_id = oq.work_item_id AND status = 'open' \
+                    AND question_kind = '{kind}')"
+            )
+        })
+        .collect();
+    format!("oq.id = COALESCE({})", lookups.join(", "))
+}
+
+/// Newest open question ordered by [`OPEN_QUESTION_KIND_PRIORITY`] (worker,
+/// then candidate Raise, then origin gap), then history.
+pub(crate) fn select_open_question_by_item_order_sql() -> String {
+    let whens: String = OPEN_QUESTION_KIND_PRIORITY
+        .iter()
+        .enumerate()
+        .map(|(rank, kind)| format!("WHEN '{kind}' THEN {rank} "))
+        .collect();
+    let fallback = OPEN_QUESTION_KIND_PRIORITY.len();
+    format!(
+        "(status = 'open') DESC, CASE COALESCE(question_kind, 'worker') {whens}ELSE {fallback} END ASC, created_at DESC, id DESC"
+    )
+}
 
 pub(crate) fn withdraw_questions(conn: &Connection, work_item_id: &str, reason: &str) -> Result<()> {
     conn.execute(
@@ -279,11 +313,12 @@ impl WorkDb {
     ) -> Result<OperatorAnswerOutcome> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let order = select_open_question_by_item_order_sql();
         let direct = tx
             .query_row(
                 &format!(
                     "{OPERATOR_QUESTION_RECORD_SELECT} WHERE id = ?1 OR work_item_id = ?1
-                     ORDER BY {SELECT_OPEN_QUESTION_BY_ITEM_ORDER_SQL} LIMIT 1"
+                     ORDER BY {order} LIMIT 1"
                 ),
                 [id],
                 map_question,
@@ -414,22 +449,27 @@ impl WorkDb {
             },
             &ctx,
         )?;
-        let linked_ctx = crate::question_dedup::ItemAnswerContext::builder()
-            .pr_checker(pr_checker)
-            .chosen(&answer)
-            .maybe_disposition(disposition)
-            .maybe_existing_prerequisite_id(effect.prerequisite_work_item_id.as_deref())
-            .answered_at(answered_at)
-            .now(&now)
-            .actor(actor)
-            .maybe_provenance(provenance)
-            .suppress_start(suppress_start)
-            .is_canonical(false)
-            .build();
-        let linked =
-            crate::question_dedup::apply_answer_to_linked_items_in_tx(self, &mut pending, &tx, &question, &linked_ctx)?;
-        effect.merge(linked);
         if !origin_gap {
+            let linked_ctx = crate::question_dedup::ItemAnswerContext::builder()
+                .pr_checker(pr_checker)
+                .chosen(&answer)
+                .maybe_disposition(disposition)
+                .maybe_existing_prerequisite_id(effect.prerequisite_work_item_id.as_deref())
+                .answered_at(answered_at)
+                .now(&now)
+                .actor(actor)
+                .maybe_provenance(provenance)
+                .suppress_start(suppress_start)
+                .is_canonical(false)
+                .build();
+            let linked = crate::question_dedup::apply_answer_to_linked_items_in_tx(
+                self,
+                &mut pending,
+                &tx,
+                &question,
+                &linked_ctx,
+            )?;
+            effect.merge(linked);
             crate::conflict_resume::apply_post_answer_resume_in_tx(
                 &mut pending,
                 &tx,

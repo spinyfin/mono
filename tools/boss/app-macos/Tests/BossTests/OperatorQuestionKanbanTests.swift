@@ -946,6 +946,41 @@ final class OperatorQuestionKanbanTests: XCTestCase {
         XCTAssertEqual(review.operatorQuestion?.questionID, "oq_1")
     }
 
+    func testOriginGapDecisionShowsOnOriginCardWithoutHoldInAnyColumn() {
+        let parsed = OperatorQuestion.parse([
+            "id": "oq_gap_1",
+            "text": "Use the shared environment for the blocked work?",
+            "answer_type": ["kind": "yes_no"],
+            "explanation": "Context:\nChoose environment.\nYes:\nUse shared.\nNo:\nLeave blocked.\nRecommendation:\nI recommend Yes.",
+            "asked_at": "1790000000",
+            "execution_id": "",
+            "question_kind": "origin_gap",
+        ])
+        XCTAssertEqual(parsed?.questionKind, "origin_gap")
+        XCTAssertNil(parsed?.provenance)
+
+        let active = makeTask(id: "task_gap_origin", status: "active", reason: nil, question: parsed)
+        XCTAssertFalse(active.isAwaitingOperatorAnswer)
+        XCTAssertTrue(active.showsOperatorQuestionWithoutHold)
+        XCTAssertEqual(active.boardColumn, .doing)
+        let doing = WorkCardSnapshot.build(task: active, context: WorkCardSnapshotContext(column: .doing))
+        XCTAssertEqual(doing.operatorQuestion?.questionID, "oq_gap_1")
+        XCTAssertNotNil(WorkBoardCardOperatorQuestionSlice(snapshot: doing))
+
+        var inReview = active
+        inReview.status = "in_review"
+        XCTAssertEqual(inReview.boardColumn, .review)
+        let review = WorkCardSnapshot.build(task: inReview, context: WorkCardSnapshotContext(column: .review))
+        XCTAssertEqual(review.operatorQuestion?.questionID, "oq_gap_1")
+
+        var done = active
+        done.status = "done"
+        XCTAssertEqual(done.boardColumn, .done)
+        let doneSnapshot = WorkCardSnapshot.build(task: done, context: WorkCardSnapshotContext(column: .done))
+        XCTAssertEqual(doneSnapshot.operatorQuestion?.questionID, "oq_gap_1")
+        XCTAssertNotNil(WorkBoardCardOperatorQuestionSlice(snapshot: doneSnapshot))
+    }
+
     // MARK: - Helpers
 
     private func basePayload() -> [String: Any] {

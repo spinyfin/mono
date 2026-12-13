@@ -596,6 +596,7 @@ fn shareable_open_candidates(conn: &Connection, asking_task: &Task) -> Result<Ve
          FROM operator_questions oq
          JOIN tasks t ON t.id = oq.work_item_id
          WHERE oq.status = 'open'
+           AND COALESCE(oq.question_kind, 'worker') = 'worker'
            AND oq.complete_item_on_yes = 0
            AND oq.work_item_id <> ?1
            AND oq.conflict_resolution_id IS NULL

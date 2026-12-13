@@ -680,12 +680,15 @@ extension WorkTask {
             && operatorQuestion != nil
     }
 
-    /// A candidate-raise decision on this origin. The origin is not parked;
-    /// the card still shows Yes/No on whatever column it already occupies.
+    /// A candidate-raise or origin-gap decision on this origin. The origin is
+    /// not parked; the card still shows the decision on whatever column it
+    /// already occupies (including Done when an origin completes with an open
+    /// gap decision).
     var showsOperatorQuestionWithoutHold: Bool {
         operatorQuestion != nil
             && !isAwaitingOperatorAnswer
-            && operatorQuestion?.provenance?.origin == .raisedByCoordinator
+            && (operatorQuestion?.provenance?.origin == .raisedByCoordinator
+                || operatorQuestion?.questionKind == "origin_gap")
     }
 
     /// `true` when the task's PR is either in GitHub's merge queue or has

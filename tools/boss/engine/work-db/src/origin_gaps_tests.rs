@@ -540,3 +540,375 @@ fn origin_gaps_migration_creates_the_table_on_upgrade() {
     assert_eq!(applied, 1);
     drop(dir);
 }
+
+#[test]
+fn projected_open_question_view_includes_origin_gap_question_kind() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let origin = create_active_chore(&db, &product, "Investigate records");
+    let mut input = intake(&origin, "projected-kind", BlockerKind::OwnerDecision);
+    input.question = Some(yes_no_question());
+    let gap = recorded(db.record_origin_gap(&input).unwrap());
+    let question_id = open_question_id(&gap);
+
+    let active_task = query_task(&db.connect().unwrap(), &origin).unwrap().unwrap();
+    let projected = active_task
+        .operator_question
+        .expect("active origin should project its open origin-gap question");
+    assert_eq!(projected.id, question_id);
+    assert_eq!(projected.question_kind.as_deref(), Some("origin_gap"));
+    assert!(projected.provenance.is_none());
+
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'done', completed_at = ?2 WHERE id = ?1",
+            params![origin, now_string()],
+        )
+        .unwrap();
+    let done_task = query_task(&db.connect().unwrap(), &origin).unwrap().unwrap();
+    let projected_done = done_task
+        .operator_question
+        .expect("completed origin must keep projecting its open origin-gap question");
+    assert_eq!(projected_done.id, question_id);
+    assert_eq!(projected_done.question_kind.as_deref(), Some("origin_gap"));
+}
+
+#[test]
+fn task_id_answer_and_dismiss_follow_view_priority_when_candidate_and_gap_coexist() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let origin = create_active_chore(&db, &product, "Investigate records");
+    // Insert an older candidate_review card first, then a newer origin_gap card.
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO operator_questions (id, work_item_id, question_json, status, created_at, question_kind)
+             VALUES (?1, ?2, ?3, 'open', '1000', 'candidate_review')",
+            params![
+                "oq_candidate_older",
+                &origin,
+                serde_json::to_string(&yes_no_question()).unwrap()
+            ],
+        )
+        .unwrap();
+    let mut input = intake(&origin, "coexist-newer-gap", BlockerKind::OwnerDecision);
+    input.question = Some(yes_no_question());
+    let gap = recorded(db.record_origin_gap(&input).unwrap());
+    let gap_qid = open_question_id(&gap);
+
+    // The view prefers candidate_review over origin_gap even when the gap is newer.
+    let task = query_task(&db.connect().unwrap(), &origin).unwrap().unwrap();
+    assert_eq!(
+        task.operator_question.as_ref().map(|q| q.id.as_str()),
+        Some("oq_candidate_older")
+    );
+
+    // Dismissing by origin task id must hit the visible candidate_review card,
+    // leaving the unseen origin_gap card open.
+    crate::task_status_audit::execute(
+        &db.connect().unwrap(),
+        "test_setup",
+        "engine",
+        "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer' WHERE id = ?1",
+        [&origin],
+    )
+    .unwrap();
+    db.dismiss_operator_question_from(&origin, None, Some("skip candidate"), "human", None)
+        .unwrap();
+    let questions = db.list_operator_questions(&origin).unwrap();
+    let candidate_q = questions
+        .iter()
+        .find(|q| q.question.id == "oq_candidate_older")
+        .unwrap();
+    let gap_q = questions.iter().find(|q| q.question.id == gap_qid).unwrap();
+    assert_eq!(candidate_q.status, boss_protocol::OperatorQuestionStatus::Dismissed);
+    assert_eq!(gap_q.status, boss_protocol::OperatorQuestionStatus::Open);
+    assert_eq!(reload_gap(&db, &gap.id).state, "open");
+
+    // Reopen a fresh candidate_review card older than the gap and verify
+    // answering by origin task id also hits the visible candidate_review card.
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO operator_questions (id, work_item_id, question_json, status, created_at, question_kind)
+             VALUES (?1, ?2, ?3, 'open', '1001', 'candidate_review')",
+            params![
+                "oq_candidate_answer",
+                &origin,
+                serde_json::to_string(&yes_no_question()).unwrap()
+            ],
+        )
+        .unwrap();
+    crate::task_status_audit::execute(
+        &db.connect().unwrap(),
+        "test_setup",
+        "engine",
+        "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer' WHERE id = ?1",
+        [&origin],
+    )
+    .unwrap();
+    db.answer_operator_question(&origin, OperatorAnswer::YesNo { value: false })
+        .unwrap();
+    let questions = db.list_operator_questions(&origin).unwrap();
+    let candidate_q = questions
+        .iter()
+        .find(|q| q.question.id == "oq_candidate_answer")
+        .unwrap();
+    let gap_q = questions.iter().find(|q| q.question.id == gap_qid).unwrap();
+    assert_eq!(candidate_q.status, boss_protocol::OperatorQuestionStatus::Answered);
+    assert_eq!(gap_q.status, boss_protocol::OperatorQuestionStatus::Open);
+    assert_eq!(reload_gap(&db, &gap.id).state, "open");
+}
+
+#[test]
+fn origin_gap_question_is_excluded_from_dedup_and_never_restarts_related_items() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let root = create_active_chore(&db, &product, "Origin work");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = 'https://github.com/spinyfin/mono/pull/88' WHERE id = ?1",
+            [&root],
+        )
+        .unwrap();
+    let revision = db
+        .create_revision(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(&root)
+                .description("revision scope")
+                .build(),
+            &crate::FakePrStateChecker::always(crate::PrOpenState::Open),
+        )
+        .unwrap();
+
+    // Open an origin-gap decision on the root.
+    let mut input = intake(&root, "dedup-root-gap", BlockerKind::OwnerDecision);
+    input.question = Some(yes_no_question());
+    let gap = recorded(db.record_origin_gap(&input).unwrap());
+    let gap_qid = open_question_id(&gap);
+
+    // Related-question discovery for the revision must not offer the origin-gap card.
+    assert!(
+        db.list_related_open_questions(&revision.id).unwrap().is_empty(),
+        "origin_gap cards must not be shareable dedup candidates"
+    );
+
+    // A matching worker question on the revision must get its own card rather
+    // than linking to the origin-gap card.
+    let rev_exec = create_execution_started_now(&db, &revision.id);
+    let conn = db.connect().unwrap();
+    let mut ignored = Vec::new();
+    let outcome = crate::pr_flow::insert_question_with_liveness(
+        &conn,
+        &rev_exec,
+        "prp_rev_1",
+        &yes_no_question(),
+        None,
+        Some(&serde_json::json!({})),
+        &mut ignored,
+    )
+    .unwrap();
+    let worker_qid = match outcome {
+        crate::pr_flow::QuestionInsertOutcome::Opened(id) => id,
+        crate::pr_flow::QuestionInsertOutcome::Linked(id) => {
+            panic!("worker question must not link to origin-gap card {id}")
+        }
+        crate::pr_flow::QuestionInsertOutcome::NotParkable => panic!("revision should be parkable"),
+    };
+    assert_ne!(worker_qid, gap_qid);
+
+    // Explicit --same-as pointing at the origin-gap card must also be rejected.
+    let explicit_err = crate::pr_flow::insert_question_with_liveness(
+        &conn,
+        &rev_exec,
+        "prp_rev_2",
+        &yes_no_question(),
+        None,
+        Some(&serde_json::json!({ "same_as_question_id": gap_qid })),
+        &mut ignored,
+    );
+    assert!(
+        explicit_err.is_err(),
+        "explicit --same-as must reject an origin-gap question"
+    );
+    crate::task_status_audit::execute(
+        &conn,
+        "worker_question_park",
+        "engine",
+        "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer' WHERE id = ?1",
+        [&revision.id],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Answering the origin-gap decision must not create any execution or resume
+    // the revision.
+    let (_, _, executions_before) = work_counts(&db);
+    db.answer_operator_question(&gap_qid, OperatorAnswer::YesNo { value: true })
+        .unwrap();
+    let (_, _, executions_after) = work_counts(&db);
+    assert_eq!(executions_after, executions_before);
+    let rev_after = query_task(&db.connect().unwrap(), &revision.id).unwrap().unwrap();
+    assert_eq!(rev_after.status, TaskStatus::Blocked);
+    assert_eq!(
+        rev_after.operator_question.as_ref().map(|q| q.id.as_str()),
+        Some(worker_qid.as_str())
+    );
+}
+
+#[test]
+fn origin_gap_card_does_not_mark_blocked_conflict_revision_as_live() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let root = create_active_chore(&db, &product, "Origin work");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = 'https://github.com/spinyfin/mono/pull/89' WHERE id = ?1",
+            [&root],
+        )
+        .unwrap();
+    let revision = db
+        .create_revision(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(&root)
+                .description("conflict revision")
+                .build(),
+            &crate::FakePrStateChecker::always(crate::PrOpenState::Open),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'blocked', blocked_reason = 'ci_failure' WHERE id = ?1",
+            [&revision.id],
+        )
+        .unwrap();
+    let mut input = intake(&revision.id, "conflict-rev-gap", BlockerKind::OwnerDecision);
+    input.question = Some(yes_no_question());
+    let _gap = recorded(db.record_origin_gap(&input).unwrap());
+
+    assert!(
+        !db.is_conflict_revision_running_or_queued(&revision.id).unwrap(),
+        "an open origin-gap card does not park the revision and must not make it look live"
+    );
+}
+
+#[test]
+fn deleting_a_revision_parks_its_gap_pending_when_root_slot_is_occupied() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let root = create_active_chore(&db, &product, "Origin work");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = 'https://github.com/spinyfin/mono/pull/78' WHERE id = ?1",
+            [&root],
+        )
+        .unwrap();
+    let revision = db
+        .create_revision(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(&root)
+                .description("revision scope")
+                .build(),
+            &crate::FakePrStateChecker::always(crate::PrOpenState::Open),
+        )
+        .unwrap();
+
+    // Occupy the root's single origin-gap card slot first.
+    let mut root_input = intake(&root, "root-gap-occupied", BlockerKind::OwnerDecision);
+    root_input.question = Some(yes_no_question());
+    let root_gap = recorded(db.record_origin_gap(&root_input).unwrap());
+    let root_qid = open_question_id(&root_gap);
+
+    // Record an open owner-decision gap on the revision.
+    let mut rev_input = intake(&revision.id, "rev-gap-collision", BlockerKind::OwnerDecision);
+    rev_input.question = Some(multi_question());
+    let rev_gap = recorded(db.record_origin_gap(&rev_input).unwrap());
+    let rev_qid = open_question_id(&rev_gap);
+
+    // Delete the revision: its gap moves to root as pending and its card is withdrawn.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET deleted_at = ?2 WHERE id = ?1",
+            params![revision.id, now_string()],
+        )
+        .unwrap();
+
+    let moved = reload_gap(&db, &rev_gap.id);
+    assert_eq!(moved.origin_task_id, root);
+    assert_eq!(moved.state, "pending");
+    assert!(moved.question_id.is_none());
+
+    let withdrawn = db
+        .list_operator_questions(&revision.id)
+        .unwrap()
+        .into_iter()
+        .find(|q| q.question.id == rev_qid)
+        .unwrap();
+    assert_eq!(withdrawn.status, boss_protocol::OperatorQuestionStatus::Withdrawn);
+    assert_eq!(withdrawn.withdrawn_reason.as_deref(), Some("origin_deleted"));
+
+    // Root's existing origin-gap card remains untouched; answering it promotes the moved gap.
+    assert_eq!(open_origin_gap_question_count(&db, &root), 1);
+    db.answer_operator_question(&root_qid, OperatorAnswer::YesNo { value: true })
+        .unwrap();
+    let promoted = reload_gap(&db, &rev_gap.id);
+    assert_eq!(promoted.state, "open");
+    assert!(promoted.question_id.is_some());
+}
+
+#[test]
+fn deleting_a_chain_root_keeps_live_revision_gaps_open_on_the_revision() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let root = create_active_chore(&db, &product, "Origin work");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = 'https://github.com/spinyfin/mono/pull/79' WHERE id = ?1",
+            [&root],
+        )
+        .unwrap();
+    let revision = db
+        .create_revision(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(&root)
+                .description("revision scope")
+                .build(),
+            &crate::FakePrStateChecker::always(crate::PrOpenState::Open),
+        )
+        .unwrap();
+
+    let mut rev_input = intake(&revision.id, "root-deleted-rev-alive", BlockerKind::OwnerDecision);
+    rev_input.question = Some(yes_no_question());
+    let rev_gap = recorded(db.record_origin_gap(&rev_input).unwrap());
+    let rev_qid = open_question_id(&rev_gap);
+    assert_eq!(rev_gap.chain_root_id, root);
+
+    // Delete the chain root while the revision is still live.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET deleted_at = ?2 WHERE id = ?1",
+            params![root, now_string()],
+        )
+        .unwrap();
+
+    let kept = reload_gap(&db, &rev_gap.id);
+    assert_eq!(kept.origin_task_id, revision.id);
+    assert_eq!(kept.chain_root_id, revision.id);
+    assert_eq!(kept.state, "open");
+    let question = db
+        .list_operator_questions(&revision.id)
+        .unwrap()
+        .into_iter()
+        .find(|q| q.question.id == rev_qid)
+        .unwrap();
+    assert_eq!(question.status, boss_protocol::OperatorQuestionStatus::Open);
+    assert_eq!(question.work_item_id, revision.id);
+}

@@ -69,6 +69,79 @@ async fn candidate_raise_is_visible_on_an_unparked_origin() {
     assert_eq!(next_snapshot(&sink).await.len(), 1);
 }
 
+#[tokio::test]
+async fn origin_gap_decision_is_visible_on_unparked_and_done_origin_and_clears_on_answer() {
+    let (state, _dir, _execution, task_id) = parked_question_task().await;
+    let conn = state.work_db.connect().unwrap();
+    conn.execute(
+        "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'setup' WHERE work_item_id = ?1",
+        [&task_id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'active', blocked_reason = NULL WHERE id = ?1",
+        [&task_id],
+    )
+    .unwrap();
+    drop(conn);
+
+    let question = boss_protocol::OperatorQuestion {
+        text: "Use the shared environment for the blocked work?".into(),
+        explanation: "Context:\nChoose whether to use the shared environment.\nYes:\nUse it.\nNo:\nLeave blocked.\nRecommendation:\nI recommend Yes because it is available.".into(),
+        answer_type: boss_protocol::OperatorAnswerType::YesNo,
+    };
+    let outcome = state
+        .work_db
+        .record_origin_gap(
+            &boss_work_db::OriginGapIntake::builder()
+                .source_key("notif-origin-gap")
+                .origin_task_id(&task_id)
+                .blocker_kind(boss_work_db::BlockerKind::OwnerDecision)
+                .summary("Run migration on staging")
+                .reason("Needs owner approval")
+                .unblock_condition("Owner chooses environment")
+                .question(question)
+                .build(),
+        )
+        .unwrap();
+    let gap_qid = match outcome {
+        boss_work_db::OriginGapIntakeOutcome::Recorded(gap) => gap.question_id.unwrap(),
+        other => panic!("expected recorded gap, got {other:?}"),
+    };
+
+    let (tx, _rx) = tokio::sync::oneshot::channel::<()>();
+    let sink = Arc::new(SessionSink::new(tx, crate::app::frontend_metrics::test_registry()));
+    state.topic_broker.register_session("decisions", sink.clone()).await;
+    state
+        .topic_broker
+        .subscribe("decisions", &["work.decisions".into()])
+        .await;
+    state.topic_broker.refresh_decisions(&state.work_db, true).await;
+    let active_snapshot = next_snapshot(&sink).await;
+    assert_eq!(active_snapshot.len(), 1);
+    assert_eq!(active_snapshot[0].question_id, gap_qid);
+
+    // Completing the origin must keep the open origin-gap decision in the feed.
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&task_id])
+        .unwrap();
+    state.topic_broker.refresh_decisions(&state.work_db, true).await;
+    let done_snapshot = next_snapshot(&sink).await;
+    assert_eq!(done_snapshot.len(), 1);
+    assert_eq!(done_snapshot[0].question_id, gap_qid);
+
+    // Answering clears it from the feed.
+    state
+        .work_db
+        .answer_operator_question(&gap_qid, boss_protocol::OperatorAnswer::YesNo { value: true })
+        .unwrap();
+    state.topic_broker.refresh_decisions(&state.work_db, true).await;
+    assert!(next_snapshot(&sink).await.is_empty());
+}
+
 async fn next_snapshot(sink: &SessionSink) -> Vec<boss_protocol::OperatorDecisionNotification> {
     let envelope = tokio::time::timeout(std::time::Duration::from_secs(2), sink.next())
         .await

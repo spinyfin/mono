@@ -512,21 +512,8 @@ fn install_question_surface(conn: &Connection) -> Result<()> {
          CREATE UNIQUE INDEX operator_questions_one_open_per_item_kind
              ON operator_questions(work_item_id, question_kind) WHERE status = 'open';",
     )?;
-    crate::schema_gatekeeper::install_open_operator_questions_view(
-        conn,
-        Some(
-            "oq.id = COALESCE(
-                 (SELECT id FROM operator_questions
-                  WHERE work_item_id = oq.work_item_id AND status = 'open' AND question_kind = 'worker'),
-                 (SELECT id FROM operator_questions
-                  WHERE work_item_id = oq.work_item_id AND status = 'open'
-                    AND question_kind = 'candidate_review'),
-                 (SELECT id FROM operator_questions
-                  WHERE work_item_id = oq.work_item_id AND status = 'open'
-                    AND question_kind = 'origin_gap')
-             )",
-        ),
-    )?;
+    let view_filter = crate::pr_flow::open_operator_questions_priority_filter_sql();
+    crate::schema_gatekeeper::install_open_operator_questions_view(conn, Some(&view_filter))?;
     crate::question_dedup::install_canonical_withdrawn_trigger(
         conn,
         "q2.status = 'open' AND COALESCE(q2.question_kind, 'worker') = 'worker'",
