@@ -2362,12 +2362,10 @@ final class WorkCardSnapshotTests: XCTestCase {
         }
 
         let needsYou = slice(reason: "Needs you: merge conflict with main")
-        XCTAssertNil(needsYou.blockedByPrefix)
         XCTAssertEqual(needsYou.blockedBy, "Review needs attention")
         XCTAssertEqual(needsYou.blockedByDetails, "Needs you: merge conflict with main")
 
         let retrying = slice(reason: "CI retrying: HTTP 504 in checks (1/2)")
-        XCTAssertNil(retrying.blockedByPrefix)
         XCTAssertEqual(retrying.blockedBy, "Review needs attention")
         XCTAssertEqual(retrying.blockedByDetails, "CI retrying: HTTP 504 in checks (1/2)")
     }
@@ -2393,19 +2391,35 @@ final class WorkCardSnapshotTests: XCTestCase {
                     ),
                 ]
             )
+            task.reviewCardSummary = "Waiting on prerequisites"
             let slice = WorkBoardCardTitleRowSlice(
                 snapshot: WorkCardSnapshot.build(
                     task: task,
                     context: WorkCardSnapshotContext(
-                        column: .doing,
+                        column: .backlog,
                         blockedBy: "Add parser support"
                     )
                 )
             )
-            XCTAssertNil(slice.blockedByPrefix)
             XCTAssertEqual(slice.blockedBy, "Waiting on prerequisites")
             XCTAssertEqual(slice.blockedByDetails, "Waiting for Add parser support — isse#259 (\(state), dependency)")
             XCTAssertFalse(slice.blockedBy?.hasPrefix("Blocked by") ?? false)
+        }
+    }
+
+    func testBacklogTitlePreservesEngineCauseWithoutResolvedBlockers() {
+        for (reason, summary) in [
+            ("worker_failed", "Blocked: worker failed"),
+            ("dependency", "Waiting on prerequisites")
+        ] {
+            var task = Self.makeTask(status: "blocked")
+            task.blockedReason = reason
+            task.reviewCardSummary = summary
+            task.blockedStatusSummary = StatusReasonSummary(tone: "pending", summary: "Full engine reason", detail: "More context")
+            let slice = WorkBoardCardTitleRowSlice(snapshot: WorkCardSnapshot.build(
+                task: task, context: WorkCardSnapshotContext(column: .backlog)))
+            XCTAssertEqual(slice.blockedBy, summary)
+            XCTAssertEqual(slice.blockedByDetails, "Full engine reason\n\nMore context")
         }
     }
 

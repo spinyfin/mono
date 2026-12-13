@@ -15,8 +15,6 @@ struct WorkBoardCardTitleRowSlice: Equatable {
     let name: String
     /// Used only for the revision 2-line name cap.
     let kind: String
-    /// Optional lead-in, kept separate from the complete explanation.
-    let blockedByPrefix: String?
     let blockedBy: String?
     let blockedByDetails: String?
     let hasTagChips: Bool
@@ -29,23 +27,19 @@ struct WorkBoardCardTitleRowSlice: Equatable {
         if let reason = snapshot.reviewBlockedReason, !reason.isEmpty {
             self.blockedBy = snapshot.reviewCardSummary ?? "Review needs attention"
             self.blockedByDetails = reason
-            self.blockedByPrefix = nil
         } else if snapshot.status == "blocked",
            let summary = snapshot.blockedStatusSummary,
            !summary.summary.isEmpty {
             // Keep titles, PR state, and the full engine explanation behind
             // the click; arbitrary prerequisite names can be paragraphs long.
-            self.blockedBy = summary.blockers.isEmpty ? "Blocked: action needed" : "Waiting on prerequisites"
+            self.blockedBy = snapshot.reviewCardSummary ?? summary.summary
             self.blockedByDetails = [summary.summary, summary.detail].compactMap { $0 }.joined(separator: "\n\n")
-            self.blockedByPrefix = nil
         } else if let blockedBy = snapshot.blockedBy, !blockedBy.isEmpty {
             self.blockedBy = "Waiting on prerequisites"
             self.blockedByDetails = blockedBy
-            self.blockedByPrefix = nil
         } else {
             self.blockedBy = nil
             self.blockedByDetails = nil
-            self.blockedByPrefix = nil
         }
         self.hasTagChips = snapshot.hasTagChips
         self.tags = snapshot.tags
@@ -83,9 +77,8 @@ struct WorkBoardCardTitleRow: View, @MainActor Equatable {
                             .truncationMode(.tail)
                     }
                     if let blockedBy = slice.blockedBy {
-                        let line = slice.blockedByPrefix.map { "\($0) \(blockedBy)" } ?? blockedBy
                         Button { showsReason = true } label: {
-                            Text(line)
+                            Text(blockedBy)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -95,10 +88,10 @@ struct WorkBoardCardTitleRow: View, @MainActor Equatable {
                         }
                         .buttonStyle(.plain)
                         .help("Show full reason")
-                        .accessibilityLabel(line)
+                        .accessibilityLabel(blockedBy)
                         .accessibilityHint("Show full reason")
                         .popover(isPresented: $showsReason) {
-                            WorkCardReasonDetails(text: slice.blockedByDetails ?? line)
+                            WorkCardReasonDetails(text: slice.blockedByDetails ?? blockedBy)
                         }
                     }
                 }
@@ -134,13 +127,20 @@ struct WorkCardReasonDetails: View {
     let text: String
 
     var body: some View {
-        ScrollView {
-            Text(text)
-                .font(.body)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(16)
+        ViewThatFits(in: .vertical) {
+            explanation
+            ScrollView { explanation }
         }
-        .frame(width: 540, height: 520)
+        .frame(width: 540)
+        .frame(maxHeight: 520)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var explanation: some View {
+        Text(text)
+            .font(.body)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
     }
 }

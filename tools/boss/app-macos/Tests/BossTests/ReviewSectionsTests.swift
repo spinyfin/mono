@@ -110,7 +110,6 @@ final class ReviewSectionsTests: XCTestCase {
         let title = WorkBoardCardTitleRowSlice(snapshot: snapshot)
         XCTAssertEqual(title.blockedBy, card.reviewCardSummary)
         XCTAssertEqual(title.blockedByDetails, card.reviewBlockedReason)
-        XCTAssertNil(title.blockedByPrefix)
     }
 
     func testOperatorQuestionUsesReviewSectionEvenWhenChecksFail() {
@@ -133,7 +132,6 @@ final class ReviewSectionsTests: XCTestCase {
         let title = WorkBoardCardTitleRowSlice(snapshot: snapshot)
         XCTAssertEqual(title.blockedBy, card.reviewCardSummary)
         XCTAssertEqual(title.blockedByDetails, card.reviewBlockedReason)
-        XCTAssertNil(title.blockedByPrefix)
     }
 
     func testLongReasonKeepsDetailsAndBoundsCardHeight() throws {
@@ -153,6 +151,16 @@ final class ReviewSectionsTests: XCTestCase {
         ))
         XCTAssertEqual(oldTitle.blockedBy, "Review needs attention")
         XCTAssertEqual(oldTitle.blockedByDetails, task.reviewBlockedReason)
+    }
+
+    func testReasonDetailsSizesShortTextAndCapsLongText() {
+        let short = NSHostingView(rootView: WorkCardReasonDetails(text: "Waiting for Add parser support"))
+        let long = NSHostingView(rootView: WorkCardReasonDetails(text: String(repeating: "A full explanation of the failure.\n", count: 100)))
+        short.layoutSubtreeIfNeeded()
+        long.layoutSubtreeIfNeeded()
+        XCTAssertLessThan(short.fittingSize.height, 100)
+        XCTAssertGreaterThan(long.fittingSize.height, short.fittingSize.height)
+        XCTAssertLessThanOrEqual(long.fittingSize.height, 520)
     }
 
     func testEmptySectionsAreHidden() {

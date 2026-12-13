@@ -1498,7 +1498,8 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_blocked_reason: Option<String>,
 
-    /// Compact card subtitle; the complete explanation remains in review_blocked_reason.
+    /// Compact card subtitle for Review or blocked cards; full explanations remain
+    /// in review_blocked_reason or blocked_status_summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_card_summary: Option<String>,
 

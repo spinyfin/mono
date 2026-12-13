@@ -1860,8 +1860,9 @@ fn attach_task_projections_with_merge_presentation(
     if present_merging {
         crate::merge_conflict_merging::project(conn, &mut tasks, &mut chores);
     }
-    // Reads `ai_review_state`, so it must follow attach_ai_review_state.
     crate::merge_popover::attach(conn, &mut tasks, &mut chores, &rev_runtime_index);
+    // Reads `ai_review_state`, so it must follow attach_ai_review_state.
+    // merge_popover::attach must run first: the card summary reads merge_popover_status.
     attach_review_section(conn, &mut tasks, &mut chores);
     if let Err(err) = attach_pr_updated_at(conn, &mut tasks, &mut chores) {
         tracing::warn!(?err, task_id = %task.id, "attach_task_derived_projections: pr_updated_at failed; ignoring");

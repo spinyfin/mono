@@ -116,27 +116,51 @@ pub(crate) fn card_reason(task: &Task, ci_budget: Option<i64>) -> Option<String>
     }
 }
 
-/// Card copy is bounded by categories and structured file counts, never model prose.
+/// Card copy uses categories, structured file counts, or bounded status labels.
 /// Keep card_reason intact for the details surface and for section classification.
 pub(crate) fn card_summary(task: &Task) -> String {
     if task.operator_question.is_some() {
         return "Answer needed to continue".into();
+    }
+    if task.has_in_progress_ci_fix_revision || (task.has_in_progress_revision && !task.in_revision_blocked_only) {
+        return match task.blocked_reason.as_deref() {
+            Some("merge_conflict") => "Merge conflict: repair running",
+            Some("ci_failure" | "ci_failure_exhausted") => "CI failing: repair running",
+            _ if task.has_in_progress_ci_fix_revision || task.ci_required_state.as_deref() == Some("fail") => {
+                "CI failing: repair running"
+            }
+            _ if task
+                .merge_blocking_state
+                .as_ref()
+                .is_some_and(|state| state.blocks_review_progress()) =>
+            {
+                "Merge blocked: repair running"
+            }
+            _ => "Revision running",
+        }
+        .into();
     }
     if let Some(intent) = task
         .merge_intent
         .as_ref()
         .filter(|intent| intent.status == MERGE_INTENT_NEEDS_REVIEW)
     {
-        let fallback = task
-            .merge_popover_status
-            .is_none()
-            .then(|| crate::merge_popover::resolve_ended_intent(task, intent, None, "attention"));
-        if let Some(review) = task
+        if intent.is_ci_budget_exhausted() {
+            return "CI failing: repair budget exhausted".into();
+        }
+        let fallback;
+        let review = task
             .merge_popover_status
             .as_ref()
-            .or(fallback.as_ref())
-            .and_then(|status| status.repair_review.as_ref())
-        {
+            .and_then(|status| status.repair_review.as_ref());
+        let review = match review {
+            Some(review) => Some(review),
+            None => {
+                fallback = crate::merge_popover::resolve_ended_intent(task, intent, None, "attention");
+                fallback.repair_review.as_ref()
+            }
+        };
+        if let Some(review) = review {
             let count = review
                 .items
                 .iter()
@@ -153,12 +177,7 @@ pub(crate) fn card_summary(task: &Task) -> String {
         return "Review before merging: changes need your review".into();
     }
     if task.ci_required_state.as_deref() == Some("fail") {
-        return if task.has_in_progress_ci_fix_revision {
-            "CI failing: repair running"
-        } else {
-            "CI failing: action needed"
-        }
-        .into();
+        return "CI failing: action needed".into();
     }
     if task
         .merge_blocking_state
@@ -175,7 +194,23 @@ pub(crate) fn card_summary(task: &Task) -> String {
         Some("review_feedback") => "Reviewer requested changes",
         Some("dependency") => "Waiting on prerequisites",
         Some("ci_failure" | "ci_failure_exhausted") => "CI failing: action needed",
-        _ => "Blocked: action needed",
+        _ => {
+            let summary = task
+                .blocked_status_summary
+                .as_ref()
+                .map(|summary| summary.summary.as_str())
+                .unwrap_or("Blocked: reason unknown");
+            // Custom labels may be arbitrary prose. Bound the card while the
+            // status summary and detail remain available in the popover.
+            let summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut chars = summary.chars();
+            let line: String = chars.by_ref().take(100).collect();
+            return if chars.next().is_some() {
+                format!("{line}…")
+            } else {
+                line
+            };
+        }
     }
     .into()
 }

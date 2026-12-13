@@ -465,7 +465,7 @@ struct WorkCardSnapshot: Equatable {
             isAutoBlocked: context.isAutoBlocked,
             autoBlockTooltip: autoBlockTooltip,
             reviewBlockedReason: column == .review || column == .doing ? task.reviewBlockedReason : nil,
-            reviewCardSummary: column == .review || column == .doing ? task.reviewCardSummary : nil,
+            reviewCardSummary: task.reviewCardSummary,
             repoChip: context.repoChip,
             ciFailureBadge: context.ciFailureBadge,
             isFrontierHighlighted: context.isFrontierHighlighted,

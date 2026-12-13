@@ -172,11 +172,48 @@ enum BossReviewSectionCapture {
         }.frame(width: 340).padding(24)
     }
 
+    static func blockedReasonStates() -> some View {
+        let examples = [
+            ("CI retry", "Blocked: CI re-run after flaky failure", "Blocked: CI re-run after flaky failure"),
+            ("Worker failed", "Blocked: worker failed", "Blocked: worker failed"),
+            ("Missing prerequisite", "Waiting for missing dependency (missing)", "Waiting on prerequisites"),
+            ("One prerequisite", "Waiting for Add parser support (todo, dependency)", "Waiting on prerequisites"),
+            ("Several prerequisites", "Waiting for Add parser support and 2 other dependencies", "Waiting on prerequisites"),
+            ("Custom label", "Blocked: " + String(repeating: "An extended custom label. ", count: 12), "Blocked: " + String(repeating: "An extended custom label. ", count: 3) + "…"),
+            ("Conflict repair running", "Merge conflict: action needed", "Merge conflict: repair running"),
+            ("CI repair while checks pending", "CI failing: action needed", "CI failing: repair running"),
+            ("CI repair budget exhausted", "Review before merging: changes need your review", "CI failing: repair budget exhausted")
+        ]
+        return VStack(alignment: .leading, spacing: 12) {
+            ForEach(examples.indices, id: \.self) { index in
+                let example = examples[index]
+                var task = longReasonTask()
+                let _ = {
+                    task.name = example.0
+                    task.status = "blocked"
+                    task.reviewBlockedReason = index >= 6 ? example.1 : nil
+                    task.reviewCardSummary = index >= 6 && CommandLine.arguments.contains("--capture-before-summary") ? example.1 : example.2
+                    task.blockedStatusSummary = StatusReasonSummary(tone: "pending", summary: example.1, detail: "The complete engine explanation remains available here.")
+                }()
+                WorkBoardCardView(snapshot: WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: index >= 6 ? .review : .backlog)),
+                    onFocusAgent: { _ in }, onOpenTerminal: {})
+            }
+        }.frame(width: 340).padding(24)
+    }
+
     static func start(path: String) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let captureWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 850),
                                      styleMask: [.titled], backing: .buffered, defer: false)
-        if CommandLine.arguments.contains("--capture-card-reason-details") {
+        if CommandLine.arguments.contains("--capture-blocked-reasons") {
+            let host = NSHostingView(rootView: blockedReasonStates())
+            captureWindow.setContentSize(host.fittingSize)
+            captureWindow.contentView = host
+        } else if CommandLine.arguments.contains("--capture-short-reason-details") {
+            let host = NSHostingView(rootView: WorkCardReasonDetails(text: "Waiting for Add parser support"))
+            captureWindow.setContentSize(host.fittingSize)
+            captureWindow.contentView = host
+        } else if CommandLine.arguments.contains("--capture-card-reason-details") {
             captureWindow.setContentSize(NSSize(width: 540, height: 520))
             captureWindow.contentView = NSHostingView(rootView: WorkCardReasonDetails(text: longReasonTask().reviewBlockedReason!))
         } else if CommandLine.arguments.contains("--capture-card-reason") {
