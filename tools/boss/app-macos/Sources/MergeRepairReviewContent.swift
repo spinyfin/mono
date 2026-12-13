@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import SwiftUI
+import Textual
 
 /// The engine validates and owns all review wording; the app only lays it out.
 struct WorkMergeRepairReview: Hashable {
@@ -109,7 +110,11 @@ struct MergeRepairReviewDetail: View {
                         }
                     }
                     if !review.detail.isEmpty && review.detail != review.primaryConcern {
-                        Text(review.detail).font(.body).textSelection(.enabled)
+                        StructuredText(markdown: review.detail)
+                            .bossMarkdown()
+                            .textual.textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
