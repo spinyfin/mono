@@ -1,6 +1,7 @@
 use super::*;
 
 fn solo(db: &WorkDb, product: &str, number: i64) -> (ReviewBatch, WorkExecution) {
+    db.set_light_review_agy_fallback(false).unwrap();
     let root = create_test_chore_manual(db, product, format!("review recovery {number}"));
     let mut input = review_batch_input(&root.id);
     input.pr_number = number;
@@ -56,13 +57,35 @@ fn recovered_batches_wait_for_capacity_without_stale_quota_deadlines() {
         crate::review_batch_quota::parked_wait_code(waiting.quota_parked_reason.as_deref().unwrap()),
         "review_reservation"
     );
-    assert_eq!(db.get_execution(&execution.id).unwrap().dispatch_not_before, None);
+    let loaded = db.get_execution(&execution.id).unwrap();
+    assert_eq!(loaded.dispatch_not_before, None);
+    assert_eq!(loaded.dispatch_wait_reason.as_deref(), Some("review_reservation"));
+    assert_eq!(
+        db.get_task_runtime(&loaded.work_item_id)
+            .unwrap()
+            .dispatch_wait_reason
+            .as_deref(),
+        Some("review_reservation")
+    );
+    assert!(
+        db.list_unexplained_dispatch_waits()
+            .unwrap()
+            .iter()
+            .all(|wait| wait.execution.as_ref().is_none_or(|found| found.id != execution.id))
+    );
     assert_eq!(db.review_pool_reserved_units().unwrap().0, 4);
     assert_eq!(
         db.claim_execution_for_dispatch(&execution.id).unwrap(),
         DispatchClaimOutcome::Rejected
     );
 
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET dispatch_wait_reason='unclassified' WHERE id=?1",
+            [&execution.id],
+        )
+        .unwrap();
     let (finished, _) = batches.iter().find(|(batch, _)| batch.id != waiting.id).unwrap();
     db.connect()
         .unwrap()
@@ -73,6 +96,7 @@ fn recovered_batches_wait_for_capacity_without_stale_quota_deadlines() {
         .unwrap();
     assert_eq!(db.reconcile_review_batches_for_quota().unwrap().readmitted, 1);
     assert_eq!(db.review_batch(&waiting.id).unwrap().unwrap().quota_parked_reason, None);
+    assert_eq!(db.get_execution(&execution.id).unwrap().dispatch_wait_reason, None);
     assert_eq!(
         db.claim_execution_for_dispatch(&execution.id).unwrap(),
         DispatchClaimOutcome::Won

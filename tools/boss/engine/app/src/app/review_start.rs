@@ -196,6 +196,7 @@ where
                     )
             })
     {
+        db.record_explicit_launch(&batch.cycle_root_id)?;
         let executions = db
             .review_batch_members(&batch.id)?
             .into_iter()

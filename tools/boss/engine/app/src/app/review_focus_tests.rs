@@ -131,6 +131,48 @@ async fn explicit_review_start_dispatches_every_member_outside_focus() {
     );
 }
 
+#[tokio::test]
+async fn review_start_dispatches_parked_post_merge_reviewer_outside_focus() {
+    let (state, _dir) = focused_state();
+    let root = seed(&state, "example/repo", 42);
+    let mut input = boss_engine_completion::review_batch_input_from_metadata(
+        &state.work_db,
+        &root,
+        "https://github.com/example/repo/pull/42",
+        metadata("merge"),
+    )
+    .unwrap();
+    input.phase = ReviewBatchPhase::PostMerge;
+    input.merge_sha = Some("merge".into());
+    input.classification.profile = boss_protocol::ReviewProfile::Deep;
+    let boss_work_db::ReviewBatchDispatch::Created { batch, executions } = state
+        .work_db
+        .create_post_merge_review_batch(input, "example/repo")
+        .unwrap()
+    else {
+        panic!("expected post-merge batch");
+    };
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status='done', explicitly_launched=0 WHERE id=?1",
+            [&root],
+        )
+        .unwrap();
+    state.work_db.set_review_quota_hold(false).unwrap();
+    seed_stale_quota_park(&state, &batch.id);
+    let mut merged = metadata("head");
+    merged["state"] = "MERGED".into();
+    merged["mergeCommit"] = serde_json::json!({"oid": "merge"});
+    let ids: Vec<_> = executions.iter().map(|execution| execution.id.clone()).collect();
+    triggered_with_batch(request(&state, 42, None, Ok(merged)).await, Some(&batch), &ids, true);
+    for id in &ids {
+        wait_running(&state, id).await;
+    }
+}
+
 async fn cli(args: &[&str]) -> std::process::Output {
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
         tokio::process::Command::new(std::env::var("BOSSCTL_TEST_BINARY").unwrap())

@@ -18,6 +18,7 @@ use anyhow::Result;
 use boss_engine_driver::HardDriverRefusal;
 use boss_engine_storage_values::dispatch_wait::{
     DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION, DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+    DISPATCH_WAIT_REASON_REVIEW_RESERVATION, DISPATCH_WAIT_REASON_UNCLASSIFIED,
 };
 use boss_protocol::{
     ExecutionKind, ExecutionStatus, ReviewBatch, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase,
@@ -138,7 +139,7 @@ const RESERVATION_PARK_REASON: &str = "waiting for review pool reservation capac
 /// suffix.
 pub(crate) fn parked_wait_code(reason: &str) -> &'static str {
     if reason == RESERVATION_PARK_REASON || reason.ends_with("; waiting for review-pool reservation") {
-        boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_REVIEW_RESERVATION
+        DISPATCH_WAIT_REASON_REVIEW_RESERVATION
     } else if reason.ends_with(ADMISSION_PARK_SUFFIX) {
         DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION
     } else {
@@ -249,6 +250,36 @@ fn stamp_parked_member_in_tx(
         stage_execution_status_changed(pending, &updated);
     }
     Ok(true)
+}
+
+/// Name a recovered member's wait as pool capacity, without a quota deadline.
+/// Idempotent: an already-stamped `review_reservation` keeps its `since`.
+fn stamp_reservation_wait_in_tx(tx: &Transaction<'_>, exec_id: &str, pending: &mut PendingEvents) -> Result<()> {
+    let now = now_string();
+    let changed = tx.execute(
+        "UPDATE work_executions
+         SET dispatch_not_before = NULL,
+             dispatch_not_before_source = NULL,
+             dispatch_wait_blocker_id = NULL,
+             dispatch_wait_since = CASE
+                 WHEN dispatch_wait_reason IS ?2 THEN dispatch_wait_since
+                 ELSE ?3
+             END,
+             dispatch_wait_reason = ?2
+         WHERE id = ?1 AND status = 'ready'
+           AND (dispatch_wait_reason IS NOT ?2
+                OR dispatch_not_before IS NOT NULL
+                OR dispatch_not_before_source IS NOT NULL
+                OR dispatch_wait_blocker_id IS NOT NULL
+                OR dispatch_wait_since IS NULL)",
+        params![exec_id, DISPATCH_WAIT_REASON_REVIEW_RESERVATION, now],
+    )?;
+    if changed > 0
+        && let Some(updated) = query_execution(tx, exec_id)?
+    {
+        stage_execution_status_changed(pending, &updated);
+    }
+    Ok(())
 }
 
 /// Park `batch` and stamp its blocked members for `waits`. Idempotent: when
@@ -537,18 +568,18 @@ fn try_readmit_parked_batch_in_tx(
             for id in &ready_members {
                 stamp_parked_member_in_tx(tx, id, &plan, pending)?;
             }
-        } else if batch.quota_parked_reason.as_deref() != Some(RESERVATION_PARK_REASON)
-            || batch.quota_parked_until.is_some()
-        {
-            tx.execute(
-                "UPDATE pr_review_batches SET quota_parked_reason = ?2,
-                 quota_parked_until = NULL, updated_at = ?3 WHERE id = ?1",
-                params![batch.id, RESERVATION_PARK_REASON, now_string()],
-            )?;
+        } else {
+            if batch.quota_parked_reason.as_deref() != Some(RESERVATION_PARK_REASON)
+                || batch.quota_parked_until.is_some()
+            {
+                tx.execute(
+                    "UPDATE pr_review_batches SET quota_parked_reason = ?2,
+                     quota_parked_until = NULL, updated_at = ?3 WHERE id = ?1",
+                    params![batch.id, RESERVATION_PARK_REASON, now_string()],
+                )?;
+            }
             for id in &ready_members {
-                if let Some(exec) = query_execution(tx, id)? {
-                    stage_execution_status_changed(pending, &exec);
-                }
+                stamp_reservation_wait_in_tx(tx, id, pending)?;
             }
         }
         return Ok(false);
@@ -576,6 +607,25 @@ fn clear_batch_park_in_tx(tx: &Transaction<'_>, batch: &ReviewBatch, pending: &m
            AND dispatch_not_before_source IN (?2, ?3)",
         params![
             batch.id,
+            DISPATCH_WAIT_REASON_DRIVER_QUOTA,
+            DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION
+        ],
+    )?;
+    tx.execute(
+        "UPDATE work_executions
+         SET dispatch_not_before = NULL,
+             dispatch_not_before_source = NULL,
+             dispatch_wait_reason = NULL,
+             dispatch_wait_since = NULL,
+             dispatch_wait_blocker_id = NULL
+         WHERE id IN (SELECT execution_id FROM pr_review_batch_members WHERE batch_id = ?1)
+           AND status = 'ready'
+           AND (dispatch_wait_reason IN (?2, ?3)
+                OR dispatch_not_before_source IN (?4, ?5))",
+        params![
+            batch.id,
+            DISPATCH_WAIT_REASON_REVIEW_RESERVATION,
+            DISPATCH_WAIT_REASON_UNCLASSIFIED,
             DISPATCH_WAIT_REASON_DRIVER_QUOTA,
             DISPATCH_WAIT_REASON_DRIVER_CLI_ADMISSION
         ],
