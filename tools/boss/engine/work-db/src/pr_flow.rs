@@ -9,7 +9,7 @@ pub use operator_questions::{AnswerFlags, OperatorAnswerOutcome};
 pub(crate) use operator_questions::{
     OPERATOR_QUESTION_RECORD_SELECT, QuestionInsertOutcome, authorization_block, choice_block, declined_block,
     file_count_bypass_authorization_block, insert_question_with_liveness, map_question, question_parkable,
-    question_restart, withdraw_questions,
+    question_restart, select_open_question_by_item_order_sql, withdraw_questions,
 };
 use poll::{read_pr_observation_columns, retain_known_poll_value, stage_merge_flow_poll_events};
 #[doc(hidden)]

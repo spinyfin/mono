@@ -577,7 +577,12 @@ pub(crate) fn reconcile_work_item_execution_with_limit(
     if query_task(conn, work_item_id)?.is_some_and(|task| {
         matches!(
             task.blocked_reason.as_deref(),
-            Some("worker_failed" | "awaiting_operator_answer" | "question_dismissed" | boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER)
+            Some(
+                "worker_failed"
+                    | "awaiting_operator_answer"
+                    | "question_dismissed"
+                    | boss_protocol::BLOCKED_REASON_AWAITING_GATEKEEPER
+            )
         ) || crate::declared_incomplete::holds_dispatch(&task)
     }) || positioning_hold_active(conn, work_item_id)?
     {

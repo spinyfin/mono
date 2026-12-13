@@ -76,6 +76,22 @@ impl WorkDb {
             crate::origin_gaps::dismiss_question_in_tx(&tx, &question.question.id, note, actor, &now)?;
         } else {
             crate::project_plans::dismiss_escalation_in_tx(&tx, &question.question.id, note, actor, &now)?;
+            // A plan escalation keeps the item's status: record the dismissal on
+            // it unless another question still holds the item for the owner.
+            if plan_escalation
+                && !matches!(task.status, TaskStatus::Done | TaskStatus::Archived)
+                && !crate::question_lookup::item_has_open_operator_question(&tx, &task.id)?
+            {
+                crate::task_status_audit::execute(
+                    &tx,
+                    &basis,
+                    actor,
+                    "UPDATE tasks SET blocked_reason = 'question_dismissed', blocked_detail = ?2,
+                     autostart = 0, last_status_actor = ?3, updated_at = ?4
+                     WHERE id = ?1 AND status NOT IN ('done', 'archived')",
+                    params![task.id, note, actor, now],
+                )?;
+            }
         }
         let mut pending = PendingEvents::new();
         let mut touched_work_item_ids = crate::question_dedup::dismiss_linked_items_in_tx(
@@ -89,9 +105,11 @@ impl WorkDb {
         )?;
         let preserve_live_execution = matches!(task.status, TaskStatus::Active | TaskStatus::Todo)
             && crate::question_lookup::item_has_non_terminal_execution(&tx, &task.id)?;
-        // Candidate Raises and origin gaps do not own the origin item's worker hold.
+        // Candidate Raises and origin gaps do not own the origin item's worker hold;
+        // plan escalations are recorded above.
         if !candidate_raise
             && !origin_gap
+            && !plan_escalation
             && !preserve_live_execution
             && !matches!(task.status, TaskStatus::Done | TaskStatus::Archived)
         {
