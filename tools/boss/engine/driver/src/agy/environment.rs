@@ -155,14 +155,7 @@ impl AgyProcessEnvironment {
 
     pub fn apply_to_command(&self, command: &mut Command) {
         for directive in self.directives() {
-            match directive {
-                EnvDirective::Set(key, value) => {
-                    command.env(key, value);
-                }
-                EnvDirective::Unset(key) => {
-                    command.env_remove(key);
-                }
-            }
+            directive.apply_to_command(command);
         }
     }
 }

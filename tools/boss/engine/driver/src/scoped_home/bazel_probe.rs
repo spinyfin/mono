@@ -6,7 +6,6 @@ use std::process::{Command, Output};
 use anyhow::{Context, ensure};
 
 use super::HostToolPaths;
-use crate::EnvDirective;
 
 /// Run in an empty fixture host HOME; all files and servers stay in the fixture.
 pub fn run(directory: &Path) -> anyhow::Result<()> {
@@ -40,14 +39,7 @@ pub fn run(directory: &Path) -> anyhow::Result<()> {
             let mut cmd = Command::new("bazel");
             cmd.current_dir(&workspace).env("HOME", home).env_remove("TEST_TMPDIR");
             for directive in tools.env_directives() {
-                match directive {
-                    EnvDirective::Set(key, value) => {
-                        cmd.env(key, value);
-                    }
-                    EnvDirective::Unset(key) => {
-                        cmd.env_remove(key);
-                    }
-                }
+                directive.apply_to_command(&mut cmd);
             }
             if label == "control" {
                 cmd.env("TEST_TMPDIR", &tools.caches.bazel_output_root);

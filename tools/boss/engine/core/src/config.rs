@@ -533,6 +533,7 @@ impl AgentConfig {
 
     fn load_for_engine(work: &WorkConfig, engine_path: &Path) -> Result<Self> {
         let anthropic_api_key = anthropic_api_key_from_env();
+        crate::driver::capture_bedrock_bearer_token_from_env();
 
         let (cube_command, cube_args) = match std::env::var("BOSS_CUBE_CMD") {
             Ok(command) => parse_command_line("BOSS_CUBE_CMD", command)?,

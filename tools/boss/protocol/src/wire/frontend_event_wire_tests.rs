@@ -1567,6 +1567,7 @@ fn tag_cases() -> Vec<TagCase> {
                     engine_version: "1.0.4-dev-abc123".into(),
                     engine_git_sha: "abc123".into(),
                     anthropic_api_key_present: true,
+                    bedrock_token_present: false,
                     dispatch_paused: false,
                     automation_paused: false,
                     review_guide_reenqueue: None,

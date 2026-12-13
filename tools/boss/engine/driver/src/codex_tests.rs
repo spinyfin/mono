@@ -912,6 +912,36 @@ fn codex_progress_ingress_is_run_correlated_rollout_jsonl() {
 }
 
 #[test]
+fn bedrock_progress_ingress_watches_the_bedrock_transcript_leaf() {
+    let tmp = TempDir::new().unwrap();
+    let _transcripts = crate::test_support::transcript_store_override(&tmp.path().join("transcripts"));
+    let config = ProgressObservationConfig {
+        events_socket_path: PathBuf::from("/tmp/events.sock"),
+        lease_id: "lease".into(),
+        run_id: "run-bedrock".into(),
+        workspace_path: PathBuf::from("/ws"),
+        forwarder_binary: PathBuf::from("/bin/boss-event"),
+    };
+    let driver = CodexDriver::new(CodexProvider::Bedrock);
+    match driver.progress_observation_wiring(&config) {
+        ProgressIngress::AgentJsonlFile(file) => {
+            assert_eq!(
+                file.directory,
+                durable_sessions_dir(
+                    &transcript_store_root().unwrap(),
+                    boss_protocol::DRIVER_SLUG_BEDROCK,
+                    "run-bedrock"
+                )
+                .unwrap()
+            );
+        }
+        ProgressIngress::StdoutJsonl | ProgressIngress::HookCallback(_) => {
+            panic!("Bedrock progress must use the rollout file, not pane stdout or hooks")
+        }
+    }
+}
+
+#[test]
 fn codex_pr_capture_reads_rollout_payload_output_shapes() {
     let driver = CodexDriver::default();
     let input = serde_json::json!({"command":"gh pr create --title rollout"});
@@ -1526,7 +1556,7 @@ fn reviewer_has_no_os_sandbox_or_relocated_cwd() {
 #[test]
 fn reviewer_hook_context_matches_checkout_like_every_other_worker_kind() {
     let workspace = Path::new("/ws/example-checkout");
-    let (base_config, hook_cwd) = codex_hook_context(workspace);
+    let (base_config, hook_cwd) = codex_hook_context(workspace, CodexProvider::OpenAi);
 
     assert_eq!(
         hook_cwd, workspace,
@@ -1964,4 +1994,178 @@ fn non_quota_http_400_stays_indeterminate() {
         CodexDriver::default().classify_error(text),
         WorkerErrorClass::Indeterminate
     );
+}
+
+#[test]
+fn bedrock_http_429_is_rate_limit() {
+    let driver = CodexDriver::new(CodexProvider::Bedrock);
+    let text = "HTTP 429 Too Many Requests from bedrock-runtime.us-east-2.amazonaws.com";
+    let signal = driver
+        .extract_provider_limit(text, 0)
+        .expect("Bedrock 429 is a rate-limit signal");
+    assert_eq!(signal.kind, crate::ProviderLimitKind::RateLimit);
+    assert_eq!(driver.classify_error(text), WorkerErrorClass::Transient);
+}
+
+#[test]
+fn bedrock_descriptor_is_ergo_only() {
+    let driver = CodexDriver::new(CodexProvider::Bedrock);
+    let d = driver.descriptor();
+    assert_eq!(d.name, boss_protocol::DRIVER_SLUG_BEDROCK);
+    assert_eq!(d.label, boss_protocol::DRIVER_LABEL_BEDROCK);
+    assert_eq!(d.harness, crate::HARNESS_CODEX);
+    assert_eq!(d.binary, "codex");
+    assert_eq!(d.model_menu.engine_default, ERGO_MODEL);
+    assert!((d.model_menu.model_belongs_to_driver)(ERGO_MODEL));
+    assert!((d.model_menu.model_belongs_to_driver)("Global.Amazon.Ergo-1.0"));
+    assert!(!(d.model_menu.model_belongs_to_driver)("gpt-6-astra"));
+    assert_eq!(
+        driver.model_api_base_url(&|_| Some("https://example.invalid".into())),
+        Some(BEDROCK_RUNTIME_BASE_URL.to_owned())
+    );
+}
+
+#[test]
+fn bedrock_config_toml_declares_the_runtime_provider_and_excludes_the_token() {
+    let toml = render_base_config_toml_for(Path::new("/ws"), CodexProvider::Bedrock);
+    assert!(toml.contains("model_provider = \"bedrock-runtime\""));
+    assert!(toml.contains("model_context_window = 1048568"));
+    assert!(toml.contains("[model_providers.bedrock-runtime]"));
+    assert!(toml.contains("name = \"Amazon Bedrock\""));
+    assert!(toml.contains(&format!("base_url = \"{BEDROCK_RUNTIME_BASE_URL}\"")));
+    assert!(toml.contains("env_key = \"AWS_BEARER_TOKEN_BEDROCK\""));
+    assert!(toml.contains("wire_api = \"responses\""));
+    assert!(toml.contains("exclude = [\"AWS_BEARER_TOKEN_BEDROCK\"]"));
+    let openai = render_base_config_toml(Path::new("/ws"));
+    assert!(!openai.contains("bedrock-runtime"));
+    assert!(!openai.contains("AWS_BEARER_TOKEN_BEDROCK"));
+}
+
+#[test]
+fn bedrock_spawn_exports_region_and_token_from_file() {
+    let plan = CodexDriver::new(CodexProvider::Bedrock).spawn_invocation(spawn_request(ERGO_MODEL, "run-bedrock-1"));
+    assert!(
+        plan.env.iter().any(|d| matches!(
+            d,
+            EnvDirective::Set(k, v) if k == "AWS_REGION" && v == BEDROCK_AWS_REGION
+        )),
+        "must export AWS_REGION: {:?}",
+        plan.env
+    );
+    assert!(
+        plan.env.iter().any(|d| matches!(
+            d,
+            EnvDirective::ExportFromFile(k, p)
+                if k == AWS_BEARER_TOKEN_BEDROCK_ENV && p.ends_with(BEDROCK_TOKEN_FILENAME)
+        )),
+        "must export the bearer token from the per-run file: {:?}",
+        plan.env
+    );
+    assert!(
+        !plan
+            .env
+            .iter()
+            .any(|d| matches!(d, EnvDirective::Set(k, _) if k == AWS_BEARER_TOKEN_BEDROCK_ENV)),
+        "must not Set the bearer token: {:?}",
+        plan.env
+    );
+    let rendered: String = plan.env.iter().map(crate::render_env_directive).collect();
+    assert!(
+        rendered.contains("export AWS_BEARER_TOKEN_BEDROCK=\"$(cat "),
+        "scripts must cat the token file: {rendered}"
+    );
+}
+
+#[test]
+fn bedrock_provision_writes_token_file_and_skips_chatgpt_auth() {
+    let tmp = TempDir::new().unwrap();
+    let homes = tmp.path().join("homes");
+    let workspace = tmp.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let _homes = crate::test_support::codex_homes_override(&homes);
+    let _transcripts = crate::test_support::transcript_store_override(&tmp.path().join("transcripts"));
+    let _token_lock = BEDROCK_TOKEN_ENV_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    reset_captured_bedrock_token_for_tests();
+    let token = "test-bedrock-token";
+    // SAFETY: BEDROCK_TOKEN_ENV_TEST_LOCK is held for this test.
+    unsafe { std::env::set_var(BOSS_BEDROCK_BEARER_TOKEN_ENV, token) };
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let driver = CodexDriver::new(CodexProvider::Bedrock);
+            let state = driver
+                .provision_workspace(&workspace, "hello prompt", "run-bedrock-prov")
+                .await
+                .expect("provision")
+                .expect("Bedrock must return runtime state");
+            let runtime = CodexRuntimeState::from_driver_runtime_state(&state).unwrap();
+            assert!(runtime.auth_policy.is_empty());
+            assert!(!runtime.codex_home.join("auth.json").exists());
+            let token_path = runtime.codex_home.join(BEDROCK_TOKEN_FILENAME);
+            assert_eq!(fs::read_to_string(&token_path).unwrap(), token);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(fs::metadata(&token_path).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+            let config = fs::read_to_string(runtime.codex_home.join("config.toml")).unwrap();
+            assert!(config.contains("[model_providers.bedrock-runtime]"));
+            assert!(!config.contains(token), "config.toml must not contain the token");
+        });
+
+    unsafe { std::env::remove_var(BOSS_BEDROCK_BEARER_TOKEN_ENV) };
+    reset_captured_bedrock_token_for_tests();
+}
+
+#[test]
+fn bedrock_provision_fails_closed_without_a_token() {
+    let tmp = TempDir::new().unwrap();
+    let homes = tmp.path().join("homes");
+    let workspace = tmp.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let _homes = crate::test_support::codex_homes_override(&homes);
+    let _transcripts = crate::test_support::transcript_store_override(&tmp.path().join("transcripts"));
+    let _token_lock = BEDROCK_TOKEN_ENV_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    reset_captured_bedrock_token_for_tests();
+    // SAFETY: BEDROCK_TOKEN_ENV_TEST_LOCK is held for this test.
+    unsafe { std::env::remove_var(BOSS_BEDROCK_BEARER_TOKEN_ENV) };
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let err = CodexDriver::new(CodexProvider::Bedrock)
+                .provision_workspace(&workspace, "hello prompt", "run-bedrock-missing")
+                .await
+                .expect_err("missing token must fail closed");
+            let unavailable = err
+                .downcast_ref::<crate::DriverCredentialsUnavailable>()
+                .expect("DriverCredentialsUnavailable");
+            assert_eq!(unavailable.driver, boss_protocol::DRIVER_SLUG_BEDROCK);
+        });
+}
+
+#[test]
+fn capture_bedrock_token_removes_it_from_the_process_environment() {
+    let _token_lock = BEDROCK_TOKEN_ENV_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    reset_captured_bedrock_token_for_tests();
+    // SAFETY: BEDROCK_TOKEN_ENV_TEST_LOCK is held for this test.
+    unsafe { std::env::set_var(BOSS_BEDROCK_BEARER_TOKEN_ENV, "captured-bedrock-token") };
+    capture_bedrock_bearer_token_from_env();
+    assert!(
+        std::env::var(BOSS_BEDROCK_BEARER_TOKEN_ENV).is_err(),
+        "capture must strip the engine env var so tmux cannot inherit it"
+    );
+    assert!(bedrock_token_present());
+    reset_captured_bedrock_token_for_tests();
 }

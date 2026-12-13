@@ -462,6 +462,7 @@ pub(super) fn build_engine_health_report_with_post_start(
         engine_version: boss_engine_runtime::build_info::version().to_owned(),
         engine_git_sha: boss_engine_runtime::build_info::git_sha().to_owned(),
         anthropic_api_key_present,
+        bedrock_token_present: boss_engine_runtime::driver::bedrock_token_present(),
         dispatch_paused,
         automation_paused,
         review_guide_reenqueue: server_state.review_guide_reenqueue_summary(),

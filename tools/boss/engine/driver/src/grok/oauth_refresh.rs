@@ -41,7 +41,6 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, bail};
 
 use super::environment::{oauth_only_directives, shared_credential_directive, wait_for_grok_auth_refresh_with_timeout};
-use crate::EnvDirective;
 use crate::bounded_command::run_bounded_as;
 
 /// The line `grok models` prints when the shared credential is usable (after
@@ -159,14 +158,7 @@ fn credential_pass_command(program: &Path, auth_path: &Path) -> Command {
     let mut command = Command::new(program);
     command.arg("models").current_dir("/").stdin(Stdio::null());
     for directive in std::iter::once(shared_credential_directive(auth_path)).chain(oauth_only_directives()) {
-        match directive {
-            EnvDirective::Set(key, value) => {
-                command.env(key, value);
-            }
-            EnvDirective::Unset(key) => {
-                command.env_remove(key);
-            }
-        }
+        directive.apply_to_command(&mut command);
     }
     command
 }

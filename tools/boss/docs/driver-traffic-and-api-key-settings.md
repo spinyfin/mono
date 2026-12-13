@@ -70,7 +70,7 @@ apply to that live work. Only `fix` attempts ride `revision_implementation`.
 Automated pre-merge two-reviewer code review runs on a persisted pair of two
 distinct review-capable drivers, defaulting to **`claude` + `codex`**. The
 eligible review drivers are **`agy`** (Antigravity), **`claude`**, and
-**`codex`**; other drivers (`grok`, `agy-3p`, `kiro`) are not eligible for new
+**`codex`**; other drivers (`grok`, `agy-3p`, `kiro`, `bedrock`) are not eligible for new
 review pairs.
 
 - **Configuring.** Pick the two reviewers in **Settings → Engine → Code Review
@@ -280,6 +280,27 @@ Where it's stored depends on whether the running build holds the
 Either way the entry is keyed by `APIKeyStore.service` — check that
 service identifier first when debugging where a key actually went (e.g.
 inspecting Keychain Access, or finding the Application Support file).
+
+## Amazon Bedrock (Codex harness)
+
+`bedrock` runs the Codex CLI against Amazon Bedrock's OpenAI-compatible
+runtime (`global.amazon.ergo-1.0` in `us-east-2`). It is a provider
+variant of the Codex driver, not a forked launcher: pin work with
+`--driver bedrock`. It is not a traffic-split share, so allocated
+dispatch never selects it.
+
+The engine reads `BOSS_BEDROCK_BEARER_TOKEN` at startup, removes it from
+its own environment so tmux worker panes cannot inherit it, and writes
+the value to a `0600` file inside the per-run `CODEX_HOME` (outside the
+workspace). The pane exports `AWS_BEARER_TOKEN_BEDROCK` by catting that
+file. A missing token fails closed (`DriverCredentialsUnavailable`);
+the engine never launches Bedrock without it. Agent tool shells exclude
+`AWS_BEARER_TOKEN_BEDROCK` via Codex `[shell_environment_policy]`.
+`boss engine health --json` reports `bedrock_token_present`.
+
+There is no Bedrock quota probe; AWS throttling is classified through
+the shared Codex provider-limit parser. Settings storage for the token
+is described in the next section.
 
 ## Bedrock bearer-token store (engine-readable contract)
 

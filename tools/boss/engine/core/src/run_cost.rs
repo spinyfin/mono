@@ -1449,7 +1449,7 @@ pub fn discover_execution_transcript_path(
     let (discovered, persist) = match driver.descriptor().name {
         "grok" => discover_grok_transcript_in_root(execution_id, root).map(|path| (path, true))?,
         "agy" | "agy-3p" => discover_agy_transcript_in_root(work_db, execution_id, root)?,
-        "codex" => discover_codex_transcript_in_root(work_db, execution_id, root)?,
+        "codex" | "bedrock" => discover_codex_transcript_in_root(work_db, execution_id, root)?,
         _ => return None,
     };
     if persist {

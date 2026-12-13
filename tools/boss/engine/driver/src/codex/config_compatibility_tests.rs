@@ -464,10 +464,7 @@ fn a_progression_launch_in_a_symlinked_workspace_attaches_its_rollout() {
             .stdout(std::process::Stdio::null())
             .stderr(fs::File::create(run.root.join("pane.err")).unwrap());
         for directive in &plan.env {
-            match directive {
-                EnvDirective::Set(key, value) => pane_command.env(key, value),
-                EnvDirective::Unset(key) => pane_command.env_remove(key),
-            };
+            directive.apply_to_command(pane_command);
         }
     });
 
@@ -651,5 +648,99 @@ fn strict_config_probe_rejects_an_unknown_timeout_key() {
     assert!(
         seen.contains("unknown configuration field") || seen.contains("Error loading config.toml"),
         "an unknown key must fail under --strict-config: {seen}"
+    );
+}
+
+#[test]
+fn bedrock_worker_config_loads_under_strict_config_on_pinned_codex() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    let binary = PathBuf::from(std::env::var_os("BOSS_TEST_CODEX").expect("Bazel must provide pinned Codex"))
+        .canonicalize()
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(
+        home.join("config.toml"),
+        render_base_config_toml_for(&workspace, CodexProvider::Bedrock),
+    )
+    .unwrap();
+
+    let mut child = Command::new(&binary)
+        .current_dir(&workspace)
+        .env("CODEX_HOME", &home)
+        .env(AWS_BEARER_TOKEN_BEDROCK_ENV, "test-bedrock-token")
+        .args([
+            "exec",
+            "--json",
+            "--strict-config",
+            "--skip-git-repo-check",
+            "-c",
+            r#"model_providers.bedrock-runtime.base_url="http://127.0.0.1:1/v1""#,
+            "hi",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = mpsc::channel::<String>();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let stdout_tx = tx.clone();
+    let readers = [
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                if stdout_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        }),
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        }),
+    ];
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(45);
+    let mut seen = String::new();
+    while std::time::Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(line) => {
+                seen.push_str(&line);
+                seen.push('\n');
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if seen.contains("\"thread.started\"")
+            || seen.contains("Error loading config.toml")
+            || seen.contains("unknown configuration field")
+        {
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(rx);
+    for reader in readers {
+        let _ = reader.join();
+    }
+    assert!(
+        !seen.contains("Error loading config.toml") && !seen.contains("unknown configuration field"),
+        "Bedrock per-run config.toml must load under --strict-config: {seen}"
+    );
+    assert!(
+        seen.contains("\"thread.started\""),
+        "the pinned Codex must get past config load with the Bedrock provider table: {seen}"
     );
 }

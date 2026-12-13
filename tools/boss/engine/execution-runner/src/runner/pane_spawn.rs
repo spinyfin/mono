@@ -193,9 +193,10 @@ pub(crate) fn assemble_worker_command(
     let env_prefix: String = plan.env.iter().map(render_env_directive).collect();
     let environment = boss_engine_worker_bin::environment::shell_environment_clause(worker_bin_dir);
     format!(
-        "{priority}{}{}{env_prefix}{environment}{}",
+        "{priority}{}{}unset {}; {env_prefix}{environment}{}",
         path_prepend_clause("BOSS_BIN_DIR"),
         path_prepend_clause(boss_engine_worker_bin::WORKER_BIN_DIR_ENV),
+        crate::driver::BOSS_BEDROCK_BEARER_TOKEN_ENV,
         plan.command,
     )
 }
@@ -229,6 +230,44 @@ mod render_env_directive_tests {
                 "/Users/a b/it's".to_string()
             )),
             "export CODEX_HOME='/Users/a b/it'\\''s'; "
+        );
+    }
+
+    #[test]
+    fn renders_export_from_file_without_inlining_the_contents() {
+        assert_eq!(
+            render_env_directive(&EnvDirective::ExportFromFile(
+                "AWS_BEARER_TOKEN_BEDROCK".to_string(),
+                "/tmp/boss-codex-homes/run/bedrock-token".into()
+            )),
+            "export AWS_BEARER_TOKEN_BEDROCK=\"$(cat '/tmp/boss-codex-homes/run/bedrock-token')\"; "
+        );
+    }
+}
+
+#[cfg(test)]
+mod assemble_worker_command_tests {
+    use super::assemble_worker_command;
+    use crate::driver::{EnvDirective, SpawnPlan};
+    use std::path::Path;
+
+    #[test]
+    fn unsets_bedrock_engine_token_for_every_driver() {
+        let command = assemble_worker_command(
+            "",
+            Path::new("/opt/worker-bin"),
+            &SpawnPlan {
+                env: vec![EnvDirective::Set("CODEX_HOME".into(), "/tmp/home".into())],
+                command: "codex\n".into(),
+            },
+        );
+        assert!(
+            command.contains("unset BOSS_BEDROCK_BEARER_TOKEN; "),
+            "every worker pane must drop the engine-only Bedrock token: {command}"
+        );
+        assert!(
+            !command.contains("export BOSS_BEDROCK_BEARER_TOKEN="),
+            "the engine token must never be exported into the pane: {command}"
         );
     }
 }
@@ -483,15 +522,18 @@ fn resolve_run_launch_wiring(
 }
 
 fn worker_launch_options_in(
-    _registry: &crate::driver::DriverRegistry,
+    registry: &crate::driver::DriverRegistry,
     driver: &str,
     standard_worker: bool,
     arms: &crate::feature_flags::ExperimentArmSet,
 ) -> crate::driver::LaunchOptions {
     let is_claude = driver == "claude";
+    let uses_codex_harness = registry
+        .get(driver)
+        .is_some_and(|d| d.descriptor().uses_harness(crate::driver::HARNESS_CODEX));
     crate::driver::LaunchOptions {
         lean_environment: is_claude && arms.is_treated(crate::feature_flags::CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
-        codex_background_terminal_timeout_ms: (driver == "codex"
+        codex_background_terminal_timeout_ms: (uses_codex_harness
             && standard_worker
             && arms.is_treated(crate::feature_flags::BLOCKING_WAITS_EXPERIMENT))
         .then_some(crate::driver::CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS),

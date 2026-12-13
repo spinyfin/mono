@@ -41,7 +41,10 @@ impl ServerState {
         let capture = async {
             let resolved = tokio::task::spawn_blocking(move || {
                 let driver = boss_engine_completion::driver_transcript::driver_for_spawned_execution(&db, &id)?;
-                if !matches!(driver.descriptor().name, "claude" | "codex" | "agy" | "agy-3p") {
+                if !matches!(
+                    driver.descriptor().name,
+                    "claude" | "codex" | "bedrock" | "agy" | "agy-3p"
+                ) {
                     return None;
                 }
                 if let Some(path) = cache.get(&id) {

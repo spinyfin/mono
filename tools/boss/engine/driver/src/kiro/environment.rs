@@ -503,14 +503,7 @@ impl KiroProcessEnvironment {
         }
         command.env("TERM", "xterm-256color");
         for directive in self.directives() {
-            match directive {
-                EnvDirective::Set(key, value) => {
-                    command.env(key, value);
-                }
-                EnvDirective::Unset(key) => {
-                    command.env_remove(key);
-                }
-            }
+            directive.apply_to_command(command);
         }
     }
 }

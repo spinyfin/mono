@@ -1165,6 +1165,8 @@ fn tmux_session_config_is_codex_only_and_session_scoped() {
     );
     assert_eq!(tmux_session_config_for("claude"), None);
     assert_eq!(tmux_session_config_for("grok"), None);
+    let bedrock_config = tmux_session_config_for("bedrock").expect("bedrock shares the Codex harness tmux config");
+    assert_eq!(bedrock_config, codex_config);
 }
 
 #[test]

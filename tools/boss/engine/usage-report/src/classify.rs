@@ -8,10 +8,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use boss_protocol::{
-    ActiveSleepOverlap, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK,
-    DRIVER_SLUG_KIRO, DriverSource, EFFORT_SOURCE_NO_KNOB, ExecutionKind, InputConvention, MIXED_MODEL_SENTINEL,
-    REPORTED_EFFORT_NONE, RunActiveTiming, RunCoverage, RunToolCalls, SpendClass, TokenClasses, UsageCaveat,
-    UsageDimension, coordinator_usage_kind_label, is_coordinator_usage_kind,
+    ActiveSleepOverlap, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P, DRIVER_SLUG_BEDROCK, DRIVER_SLUG_CLAUDE,
+    DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DRIVER_SLUG_KIRO, DriverSource, EFFORT_SOURCE_NO_KNOB, ExecutionKind,
+    InputConvention, MIXED_MODEL_SENTINEL, REPORTED_EFFORT_NONE, RunActiveTiming, RunCoverage, RunToolCalls,
+    SpendClass, TokenClasses, UsageCaveat, UsageDimension, coordinator_usage_kind_label, is_coordinator_usage_kind,
 };
 
 use crate::end_reason::{EndReason, EndReasonInput, classify_end_reason};
@@ -452,9 +452,10 @@ pub fn spend_class(kind: &str) -> SpendClass {
 /// wire enum so older peers can decode it. See `tools/boss/docs/run-token-usage.md`.
 pub fn input_convention(driver: Option<&str>) -> InputConvention {
     match driver {
-        Some(DRIVER_SLUG_CLAUDE | DRIVER_SLUG_GROK | DRIVER_SLUG_AGY | DRIVER_SLUG_AGY_3P | DRIVER_SLUG_CODEX) => {
-            InputConvention::Net
-        }
+        Some(
+            DRIVER_SLUG_CLAUDE | DRIVER_SLUG_GROK | DRIVER_SLUG_AGY | DRIVER_SLUG_AGY_3P | DRIVER_SLUG_CODEX
+            | DRIVER_SLUG_BEDROCK,
+        ) => InputConvention::Net,
         _ => InputConvention::Unknown,
     }
 }
@@ -463,7 +464,7 @@ pub fn input_convention(driver: Option<&str>) -> InputConvention {
 /// reads. Codex's provider `input_tokens` is gross and is stored verbatim at
 /// ingest, so its `cache_read_tokens` is a subset of `input_tokens`.
 fn stores_gross_input(driver: Option<&str>) -> bool {
-    driver == Some(DRIVER_SLUG_CODEX)
+    driver == Some(DRIVER_SLUG_CODEX) || driver == Some(DRIVER_SLUG_BEDROCK)
 }
 
 /// The run's stored token classes on the net convention, so summing the four
@@ -549,7 +550,7 @@ pub(crate) fn known_total(rec: &UsageRunRecord, coverage: RunCoverage) -> Option
 fn cache_writes_unreported_by_capture(driver: Option<&str>) -> bool {
     matches!(
         driver,
-        Some(DRIVER_SLUG_GROK | DRIVER_SLUG_AGY | DRIVER_SLUG_AGY_3P | DRIVER_SLUG_CODEX)
+        Some(DRIVER_SLUG_GROK | DRIVER_SLUG_AGY | DRIVER_SLUG_AGY_3P | DRIVER_SLUG_CODEX | DRIVER_SLUG_BEDROCK)
     )
 }
 

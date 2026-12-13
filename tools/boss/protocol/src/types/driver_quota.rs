@@ -228,6 +228,7 @@ pub struct DriverQuotaEntry {
     /// Driver slug — one of [`crate::DRIVER_SLUG_CLAUDE`],
     /// [`crate::DRIVER_SLUG_CODEX`], [`crate::DRIVER_SLUG_GROK`], [`crate::DRIVER_SLUG_AGY`],
     /// [`crate::DRIVER_SLUG_AGY_3P`], [`crate::DRIVER_SLUG_KIRO`].
+    /// [`crate::DRIVER_SLUG_BEDROCK`] has no quota probe and is absent here.
     pub driver: String,
     /// Epoch seconds when this outcome was produced. Present on failures
     /// too: "we tried at 14:03 and it failed" is information.

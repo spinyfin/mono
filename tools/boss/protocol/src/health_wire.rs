@@ -31,6 +31,13 @@ pub struct EngineHealthReport {
     /// gets a single boolean without having to grep through the issues
     /// array.
     pub anthropic_api_key_present: bool,
+    /// True iff the engine captured a Bedrock bearer token at startup
+    /// (`BOSS_BEDROCK_BEARER_TOKEN`). Surfaced as a top-level bit so
+    /// `boss engine health --json | jq .bedrock_token_present` works.
+    /// Older payloads omit the field and decode as false.
+    #[serde(default)]
+    #[builder(default)]
+    pub bedrock_token_present: bool,
     /// True when dispatch is globally paused. A paused engine will not
     /// dispatch new executions from any source until explicitly resumed via
     /// `SetDispatchPaused { paused: false }`. Surfaced as a top-level field

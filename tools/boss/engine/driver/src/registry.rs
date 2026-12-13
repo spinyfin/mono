@@ -53,6 +53,7 @@ impl Default for DriverRegistry {
         let mut drivers: HashMap<&'static str, Arc<dyn AgentDriver>> = HashMap::new();
         drivers.insert("claude", Arc::new(ClaudeDriver));
         drivers.insert("codex", Arc::new(CodexDriver::default()));
+        drivers.insert("bedrock", Arc::new(CodexDriver::new(crate::CodexProvider::Bedrock)));
         drivers.insert("grok", Arc::new(GrokDriver::default()));
         drivers.insert("agy", Arc::new(AgyDriver::default()));
         drivers.insert(
@@ -799,7 +800,10 @@ mod tests {
         let reg = default_registry();
         let mut slugs: Vec<&str> = reg.slugs().collect();
         slugs.sort_unstable();
-        assert_eq!(slugs, vec!["agy", "agy-3p", "claude", "codex", "grok", "kiro"]);
+        assert_eq!(
+            slugs,
+            vec!["agy", "agy-3p", "bedrock", "claude", "codex", "grok", "kiro"]
+        );
         for slug in reg.slugs() {
             assert!(reg.require(slug).is_ok(), "enumerated slug must resolve: {slug}");
         }
@@ -941,6 +945,7 @@ mod tests {
         for (slug, expected_harness) in [
             ("claude", crate::HARNESS_CLAUDE),
             ("codex", crate::HARNESS_CODEX),
+            ("bedrock", crate::HARNESS_CODEX),
             ("grok", crate::HARNESS_GROK),
             ("agy", crate::HARNESS_AGY),
             ("agy-3p", crate::HARNESS_AGY),
@@ -956,6 +961,7 @@ mod tests {
             );
         }
         assert_eq!(reg.slugs_for_harness(crate::HARNESS_AGY), vec!["agy", "agy-3p"]);
+        assert_eq!(reg.slugs_for_harness(crate::HARNESS_CODEX), vec!["bedrock", "codex"]);
     }
 
     #[test]

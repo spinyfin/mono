@@ -834,6 +834,11 @@ fn input_convention_is_net_for_every_known_driver_once_codex_is_normalised() {
         InputConvention::Net,
         "Codex's gross input is normalised to net before any sum"
     );
+    assert_eq!(
+        input_convention(Some("bedrock")),
+        InputConvention::Net,
+        "Bedrock uses the Codex harness token convention"
+    );
     assert_eq!(input_convention(Some("someday")), InputConvention::Unknown);
     assert_eq!(input_convention(None), InputConvention::Unknown);
 }

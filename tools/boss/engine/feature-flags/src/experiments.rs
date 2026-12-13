@@ -102,9 +102,10 @@ pub enum ApplicableDrivers {
 impl ApplicableDrivers {
     /// Whether `driver` is inside this token experiment's applicable set.
     pub fn includes(self, driver: &str) -> bool {
-        // Kiro reports credits, never tokens: even an all-driver token
-        // experiment must record not_applicable for this population.
-        if driver == "kiro" {
+        // Kiro reports credits, never tokens. Bedrock has no priced token
+        // row yet. Even an all-driver token experiment must record
+        // not_applicable for both populations.
+        if driver == "kiro" || driver == "bedrock" {
             return false;
         }
         match self {
